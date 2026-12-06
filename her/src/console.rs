@@ -7985,6 +7985,7 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
             "ok": true,
             "pid": std::process::id(),
             "port": context.console_port().unwrap_or(*CONSOLE_PORT.get().unwrap_or(&DEFAULT_PORT)),
+            "gateway": crate::gateway_health::published_status_for(context, cfg),
         });
         if crate::restore::recovery_pending(context) {
             payload["ok"] = json!(false);
@@ -8287,7 +8288,7 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
                     );
                 }
             };
-            (200, "application/json; charset=utf-8".to_string(), agent::finish_status(caller, payload).to_string())
+            (200, "application/json; charset=utf-8".to_string(), agent::finish_status(caller, cfg, payload).to_string())
         }
         ("GET", "/api/socialV2/state") => {
             let key = req
@@ -23460,6 +23461,96 @@ pub(super) mod tests {
             "6th change-password attempt after 5 failures must be throttled with 429: {}",
             throttled.body
         );
+    }
+
+    #[test]
+    fn t570_health_and_status_expose_onebot11_gateway_readiness_slice() {
+        let (root, context) = fixture_runtime("t570-gateway-health-slice", "fixture-gw-slice-tok");
+        let mut cfg = context.load_config().unwrap();
+        cfg["gateway"] = json!({"kind": "onebot11", "accessToken": "ob11-secret-tok"});
+        std::fs::write(root.0.join("config/config.json"), cfg.to_string()).unwrap();
+
+        // Without a live owner, /api/health and /api/status must report onebot11 disconnected/unready.
+        let (h_status, _, h_body) = route_test(&req("GET", "/api/health", None), &cfg, &context);
+        assert_eq!(h_status, 200);
+        let health: Value = serde_json::from_str(&h_body).unwrap();
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["gateway"]["gatewayKind"], "onebot11", "{health}");
+        assert_eq!(health["gateway"]["connected"], false, "{health}");
+        assert_eq!(health["gateway"]["ready"], false, "{health}");
+
+        let (s_status, _, s_body) = route_test(
+            &req("GET", "/api/status", Some("fixture-gw-slice-tok")),
+            &cfg,
+            &context,
+        );
+        assert_eq!(s_status, 200);
+        let status: Value = serde_json::from_str(&s_body).unwrap();
+        assert_eq!(status["gateway"]["gatewayKind"], "onebot11", "{status}");
+        assert_eq!(status["gateway"]["ready"], false, "{status}");
+        assert_eq!(status["snowluma"]["ready"], false, "{status}");
+
+        // With an active live owner lock and matching dependency-health.json, readiness turns true.
+        let gate = crate::lifecycle::OwnerGate::for_role(
+            context.data_dir(),
+            crate::lifecycle::OwnerRole::Live,
+        );
+        let id = crate::lifecycle::current_identity().unwrap();
+        let pid = id.pid;
+        let crate::lifecycle::Acquire::Acquired(_guard) = gate.acquire(
+            "live",
+            id,
+            Some(vec!["group:1".into()]),
+            1_000,
+            std::time::Duration::ZERO,
+        ) else {
+            panic!("acquire live owner gate");
+        };
+        let wall_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        std::fs::write(
+            context.data_dir().join(crate::gateway_health::HEALTH_FILE),
+            json!({
+                "ts": wall_ms,
+                "pid": pid,
+                "snowluma": {
+                    "gatewayKind": "onebot11",
+                    "connected": true,
+                    "loginOk": true,
+                    "ready": true,
+                    "accountOnline": true,
+                    "good": null,
+                    "goodSource": null,
+                    "goodError": null,
+                    "lastPacketAgoMs": 50,
+                    "lastPacketKind": "meta_event/heartbeat",
+                    "silent": false,
+                    "degraded": false,
+                    "hint": null
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (h_status, _, h_body) = route_test(&req("GET", "/api/health", None), &cfg, &context);
+        assert_eq!(h_status, 200);
+        let health: Value = serde_json::from_str(&h_body).unwrap();
+        assert_eq!(health["gateway"]["connected"], true, "{health}");
+        assert_eq!(health["gateway"]["ready"], true, "{health}");
+        assert!(!h_body.contains("ob11-secret-tok"), "health must never leak secrets");
+
+        let (s_status, _, s_body) = route_test(
+            &req("GET", "/api/status", Some("fixture-gw-slice-tok")),
+            &cfg,
+            &context,
+        );
+        assert_eq!(s_status, 200);
+        let status: Value = serde_json::from_str(&s_body).unwrap();
+        assert_eq!(status["gateway"]["ready"], true, "{status}");
+        assert_eq!(status["snowluma"]["ready"], true, "{status}");
     }
 
     mod memory_ticket17_tests { include!("memory_ticket17_tests.rs"); }

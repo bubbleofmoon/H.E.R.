@@ -18,6 +18,9 @@ use serde_json::Value;
 pub const HEARTBEAT_FRESH_MS: i64 = 90_000;
 /// Consecutive bad heartbeats before a living owner is stopped and restarted.
 pub const STALE_LIMIT: u32 = 2;
+/// Minimum elapsed time between consecutive stale-heartbeat counts for a verified live owner,
+/// so a host stall / sleep wake does not trigger two ticks before the 15 s heartbeat timer runs.
+pub const STALE_RECHECK_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
 /// How long [`apply`] waits for a stopped owner to release its lock.
 pub const RELEASE_POLLS: u32 = 20;
 pub const RELEASE_POLL_MS: u64 = 250;
@@ -421,6 +424,46 @@ pub fn decide(obs: &Observation, previous: &WatchState) -> Decision {
         }
     }
     d
+}
+
+pub fn decide_with_stall_grace(
+    obs: &Observation,
+    previous: &WatchState,
+    last_stale_elapsed: Option<std::time::Duration>,
+) -> Decision {
+    if previous.stale_count == 1
+        && last_stale_elapsed.is_some_and(|elapsed| elapsed < STALE_RECHECK_GRACE)
+        && matches!(&obs.heartbeat, Heartbeat::Stale { .. })
+        && matches!(
+            &obs.live,
+            LiveObservation::Held { marker, liveness: Liveness::Matches }
+                if previous.stale_owner.as_ref() == Some(&marker.identity)
+        )
+    {
+        let mut hold = obs.clone();
+        if let LiveObservation::Held { marker, .. } = &obs.live {
+            if let Ok(target) = &obs.target {
+                let serving = marker.groups.clone().unwrap_or_default();
+                if matches!(obs.desired, Effective::Act { wants, .. } if wants.live && !target.groups.is_empty())
+                    && same_groups(&serving, &target.groups)
+                {
+                    hold.heartbeat = Heartbeat::Fresh {
+                        live: true,
+                        groups: serving,
+                    };
+                    let mut decision = decide(&hold, previous);
+                    decision.state = previous.clone();
+                    decision.notes.push(format!(
+                        "live owner pid {} heartbeat is stale within {}s stall grace; waiting for heartbeat refresh",
+                        marker.identity.pid,
+                        STALE_RECHECK_GRACE.as_secs()
+                    ));
+                    return decision;
+                }
+            }
+        }
+    }
+    decide(obs, previous)
 }
 
 /// The side effects of a tick. The real implementation probes the owner lock, kills through
@@ -1060,6 +1103,38 @@ mod tests {
         let second = decide(&o, &first.state);
         assert_eq!(
             second.actions,
+            vec![Action::StopLive {
+                identity: owner_id,
+                restart: Some(groups(&["g1", "g2"])),
+            }]
+        );
+    }
+
+    #[test]
+    fn t570_stall_grace_holds_stale_count_until_heartbeat_refresh_window_elapses() {
+        let owner_id = identity(77);
+        let o = obs(
+            running(),
+            held(77, &["g1", "g2"], Liveness::Matches),
+            Heartbeat::Stale { age_ms: 95_000 },
+        );
+        let first = decide_with_stall_grace(&o, &WatchState::default(), None);
+        assert!(first.actions.is_empty());
+        assert_eq!(first.state.stale_count, 1);
+
+        // A quick re-check right after host resume (< STALE_RECHECK_GRACE) must not kill live.
+        let within_grace = decide_with_stall_grace(
+            &o,
+            &first.state,
+            Some(std::time::Duration::from_secs(2)),
+        );
+        assert!(within_grace.actions.is_empty(), "{within_grace:?}");
+        assert_eq!(within_grace.state.stale_count, 1);
+
+        // After the grace window elapses and the owner is still stale, StopLive triggers.
+        let past_grace = decide_with_stall_grace(&o, &within_grace.state, Some(STALE_RECHECK_GRACE));
+        assert_eq!(
+            past_grace.actions,
             vec![Action::StopLive {
                 identity: owner_id,
                 restart: Some(groups(&["g1", "g2"])),

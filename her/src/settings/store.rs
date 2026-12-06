@@ -32,6 +32,16 @@ pub(crate) const STORE_SIDECARS: [&str; 3] = SIDECARS;
 /// Global settings start at v1, conversation settings need v2, and durable console authentication needs v3.
 const SCHEMA_VERSION: i64 = 3;
 const SECRET_MARKER: &str = "(hidden)";
+const SNOWLUMA_AUDIT_SECRET_MARKER: &str = "(已隐藏)";
+const SNOWLUMA_ACTOR: &str = "snowluma-heal";
+const SNOWLUMA_ACCESS_TOKEN_KEY: &str = "snowluma.accessToken";
+const SNOWLUMA_WS_URL_KEY: &str = "snowluma.wsUrl";
+const SNOWLUMA_HTTP_URL_KEY: &str = "snowluma.httpUrl";
+const SNOWLUMA_FIELDS: [(&str, &str); 3] = [
+    (SNOWLUMA_ACCESS_TOKEN_KEY, "/snowluma/accessToken"),
+    (SNOWLUMA_WS_URL_KEY, "/snowluma/wsUrl"),
+    (SNOWLUMA_HTTP_URL_KEY, "/snowluma/httpUrl"),
+];
 const SCRUBBED_ENDPOINT_HASHES_KEY: &str = "__scrubbed.harness.apiBaseUrl";
 const KNOWN_SECRET_HASHES_KEY: &str = "__scrubbed.knownSecretHashes";
 const SCRUB_CLEANUP_PENDING_KEY: &str = "__scrubbed.pendingCleanup";
@@ -111,10 +121,64 @@ pub(crate) fn overlay_values(document: &mut Value, values: &[(&'static Setting, 
 /// Applies the overlay only after a successful read, so durable repairs can refuse to use file-only values.
 pub(crate) fn overlay_checked(context: &RuntimeContext, document: &mut Value) -> Result<(), String> {
     if document.is_object() {
-        let values = stored_values(context)?;
+        let (values, snowluma) = read_store(context, |conn| match conn {
+            None => Ok((Vec::new(), Vec::new())),
+            Some(conn) => read_snapshot_tx(conn, |tx| {
+                Ok((read_stored_values_checked(tx)?, read_snowluma_overrides_checked(tx)?))
+            }),
+        })?;
         overlay_values(document, &values);
+        apply_snowluma_overrides(document, &snowluma);
     }
     Ok(())
+}
+
+pub(crate) fn snowluma_overrides(context: &RuntimeContext) -> Result<Vec<(&'static str, String)>, String> {
+    read_store(context, |conn| match conn {
+        None => Ok(Vec::new()),
+        Some(conn) => read_snapshot_tx(conn, read_snowluma_overrides_checked),
+    })
+}
+
+fn read_snowluma_overrides_checked(conn: &Connection) -> Result<Vec<(&'static str, String)>, InspectError> {
+    let mut out = Vec::new();
+    for (key, pointer) in SNOWLUMA_FIELDS {
+        let Some((text, _)) = stored_row_sqlite(conn, key).map_err(InspectError::from_sqlite)? else {
+            continue;
+        };
+        if let Ok(value) = serde_json::from_str::<String>(&text) {
+            if !value.is_empty() {
+                out.push((pointer, value));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_snowluma_secret(conn: &Connection) -> Result<Option<String>, InspectError> {
+    let Some((text, _)) =
+        stored_row_sqlite(conn, SNOWLUMA_ACCESS_TOKEN_KEY).map_err(InspectError::from_sqlite)?
+    else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str::<String>(&text)
+        .ok()
+        .filter(|s| !s.is_empty()))
+}
+
+fn apply_snowluma_overrides(document: &mut Value, overrides: &[(&'static str, String)]) -> bool {
+    if !document.is_object() {
+        return false;
+    }
+    let mut changed = false;
+    for (pointer, value) in overrides {
+        if document.pointer(pointer).and_then(Value::as_str) != Some(value.as_str())
+            && set_at(document, pointer, json!(value))
+        {
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Fill the timing settings in the effective runtime snapshot. Raw documents and mirror writes keep their spelling.
@@ -1155,7 +1219,13 @@ fn collect_known_secrets_and_hashes(
     harness_key: Option<&str>,
 ) -> Result<(Vec<String>, Vec<String>), InspectError> {
     let secrets = secrets_in_checked(conn)?;
-    let known_secrets = collect_known_secrets(&secrets, harness_key);
+    let mut known_secrets = collect_known_secrets(&secrets, harness_key);
+    if let Some(snowluma_secret) = read_snowluma_secret(conn)? {
+        if !known_secrets.contains(&snowluma_secret) {
+            known_secrets.push(snowluma_secret);
+            known_secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
+        }
+    }
     let scrubbed_hashes = read_scrubbed_endpoint_hashes(conn)?;
     Ok((known_secrets, scrubbed_hashes))
 }
@@ -1552,8 +1622,18 @@ pub(crate) fn secret_revision(context: &RuntimeContext, setting: &Setting) -> Op
 }
 
 pub(crate) fn stored_secrets(context: &RuntimeContext) -> Result<Vec<String>, String> {
-    let mut secrets: Vec<_> = read_secrets(context)?.into_iter().map(|(_, _, credential)| credential).collect();
+    let mut secrets: Vec<_> = read_secrets(context)?
+        .into_iter()
+        .map(|(_, _, credential)| credential)
+        .collect();
+    if let Some(snowluma) = read_store(context, |conn| match conn {
+        None => Ok(None),
+        Some(conn) => read_snowluma_secret(conn),
+    })? {
+        secrets.push(snowluma);
+    }
     secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets.dedup();
     Ok(secrets)
 }
 
@@ -1568,8 +1648,7 @@ pub(crate) fn route_redaction_material(
             Ok((keys, Vec::new()))
         }
         Some(conn) => read_snapshot_tx(conn, |tx| {
-            let secrets = secrets_in_checked(tx)?;
-            let keys = collect_known_secrets(&secrets, disk_key.as_deref());
+            let (keys, _) = collect_known_secrets_and_hashes(tx, disk_key.as_deref())?;
             let hashes = read_known_secret_hashes(tx)?;
             Ok((keys, hashes))
         }),
@@ -2051,9 +2130,8 @@ fn read_endpoint_write_guard(
     harness_disk_key: Option<&str>,
     fail_on_unscrubbed_malformed: bool,
 ) -> Result<EndpointWriteGuard, InspectError> {
-    let secrets = secrets_in_checked(conn)?;
-    let known_secrets = collect_known_secrets(&secrets, harness_disk_key);
-    let scrubbed_hashes = read_scrubbed_endpoint_hashes(conn)?;
+    let (known_secrets, scrubbed_hashes) =
+        collect_known_secrets_and_hashes(conn, harness_disk_key)?;
     let endpoint_suppressed = match stored_model_endpoint_override(conn)? {
         Some(StoredEndpointOverride::Suppressed) => true,
         Some(StoredEndpointOverride::Value { raw_text, raw, canonical }) => {
@@ -2137,6 +2215,7 @@ fn should_scrub_config_endpoint(
 fn apply_stored_for_config(
     document: &mut Value,
     stored: Vec<(&'static Setting, Value)>,
+    snowluma: &[(&'static str, String)],
     guard: &EndpointWriteGuard,
 ) -> (bool, Vec<&'static str>) {
     let (filtered_stored, scrubbed) = filter_stored_for_config(stored, guard);
@@ -2145,6 +2224,9 @@ fn apply_stored_for_config(
         .any(|(setting, _)| setting.key == HARNESS_API_BASE_URL.key);
     let scrub_endpoint = should_scrub_config_endpoint(document, has_stored_endpoint, scrubbed, guard);
     let (mut changed, blocked) = place(document, filtered_stored);
+    if apply_snowluma_overrides(document, snowluma) {
+        changed = true;
+    }
     if scrub_endpoint {
         remove_at(document, HARNESS_API_BASE_URL.pointer);
         changed = true;
@@ -2154,16 +2236,21 @@ fn apply_stored_for_config(
 
 pub(crate) fn write_back(context: &RuntimeContext) -> Result<Vec<&'static str>, String> {
     let harness_key = harness_credential(context);
-    let (stored, guard) = read_store(context, |conn| match conn {
-        None => Ok((Vec::new(), EndpointWriteGuard::from_disk_key(harness_key.as_deref()))),
+    let (stored, snowluma, guard) = read_store(context, |conn| match conn {
+        None => Ok((
+            Vec::new(),
+            Vec::new(),
+            EndpointWriteGuard::from_disk_key(harness_key.as_deref()),
+        )),
         Some(conn) => read_snapshot_tx(conn, |tx| {
             Ok((
                 read_stored_values_checked(tx)?,
+                read_snowluma_overrides_checked(tx)?,
                 read_endpoint_write_guard(tx, harness_key.as_deref(), true)?,
             ))
         }),
     })?;
-    write_back_values(context, stored, &guard, None)
+    write_back_values(context, stored, &snowluma, &guard, None)
 }
 
 fn collect_value_strings<'a>(value: &'a Value, out: &mut Vec<std::borrow::Cow<'a, str>>) {
@@ -2214,17 +2301,18 @@ fn config_has_leaked_endpoint(
 fn write_back_values(
     context: &RuntimeContext,
     stored: Vec<(&'static Setting, Value)>,
+    snowluma: &[(&'static str, String)],
     guard: &EndpointWriteGuard,
     authority: Option<&crate::runtime::AuthorityGuard<'_>>,
 ) -> Result<Vec<&'static str>, String> {
-    if stored.is_empty() && !guard.endpoint_suppressed && !guard.can_scrub() {
+    if stored.is_empty() && snowluma.is_empty() && !guard.endpoint_suppressed && !guard.can_scrub() {
         return Ok(Vec::new());
     }
     let mut document = raw_config(context)?;
     if crate::config::canonical_config(&document).is_err() {
         return Err(CONFIG_ERROR.to_string());
     }
-    let (changed, blocked) = apply_stored_for_config(&mut document, stored, guard);
+    let (changed, blocked) = apply_stored_for_config(&mut document, stored, snowluma, guard);
     if changed {
         #[cfg(test)]
         if FAIL_WRITE_BACK.with(|fail| fail.replace(false)) {
@@ -2250,17 +2338,20 @@ fn write_back_values(
 fn mirror_after_commit(
     context: &RuntimeContext,
     stored: Result<Vec<(&'static Setting, Value)>, String>,
+    snowluma: Result<Vec<(&'static str, String)>, String>,
     guard: Result<&EndpointWriteGuard, &str>,
     authority: Option<&crate::runtime::AuthorityGuard<'_>>,
 ) -> Option<String> {
-    let mirror_error = match (stored, guard) {
-        (Ok(stored), Ok(guard)) => match write_back_values(context, stored, guard, authority) {
-            Ok(blocked) if blocked.is_empty() => None,
-            Ok(blocked) => Some(format!("config.json cannot hold {}", blocked.join(", "))),
-            Err(error) => Some(error),
-        },
-        (Err(error), _) => Some(error),
-        (_, Err(error)) => Some(error.to_string()),
+    let mirror_error = match (stored, snowluma, guard) {
+        (Ok(stored), Ok(snowluma), Ok(guard)) => {
+            match write_back_values(context, stored, &snowluma, guard, authority) {
+                Ok(blocked) if blocked.is_empty() => None,
+                Ok(blocked) => Some(format!("config.json cannot hold {}", blocked.join(", "))),
+                Err(error) => Some(error),
+            }
+        }
+        (Err(error), _, _) | (_, Err(error), _) => Some(error),
+        (_, _, Err(error)) => Some(error.to_string()),
     };
     if let Some(error) = &mirror_error {
         crate::safe_eprintln!("[settings] config.json does not hold the stored settings: {error}");
@@ -2278,16 +2369,21 @@ pub(crate) fn mirror_into(context: &RuntimeContext, document: &mut Value) -> Res
         return Ok(false);
     }
     let harness_key = harness_credential(context);
-    let (stored, guard) = read_store(context, |conn| match conn {
-        None => Ok((Vec::new(), EndpointWriteGuard::from_disk_key(harness_key.as_deref()))),
+    let (stored, snowluma, guard) = read_store(context, |conn| match conn {
+        None => Ok((
+            Vec::new(),
+            Vec::new(),
+            EndpointWriteGuard::from_disk_key(harness_key.as_deref()),
+        )),
         Some(conn) => read_snapshot_tx(conn, |tx| {
             Ok((
                 read_stored_values_checked(tx)?,
+                read_snowluma_overrides_checked(tx)?,
                 read_endpoint_write_guard(tx, harness_key.as_deref(), true)?,
             ))
         }),
     })?;
-    let (changed, _) = apply_stored_for_config(document, stored, &guard);
+    let (changed, _) = apply_stored_for_config(document, stored, &snowluma, &guard);
     if changed {
         keep_pre_settings_copy(context)?;
     }
@@ -2454,7 +2550,7 @@ fn write_store_scrubbable<T>(
     let unavailable = |error: String| -> (u16, String) { (503, error) };
     let harness_key = harness_credential(context);
     let mut cleanup_failed = false;
-    let (result, stored, guard) = {
+    let (result, stored, snowluma, guard) = {
         let _gate = store_gate(context, std::time::Instant::now() + WAL_SWITCH_WAIT)
             .map_err(unavailable)?;
         if existing_only && matches!(inspect(context).map_err(unavailable)?, Inspection::Missing | Inspection::Fresh) {
@@ -2491,6 +2587,7 @@ fn write_store_scrubbable<T>(
         // Read on this connection, so its read-write close below stays the store's last close and removes the WAL and
         // its index; reading before cleanup also lets us mirror scrubbed config.json if cleanup hits 503.
         let stored = read_stored_values(&conn);
+        let snowluma = read_snowluma_overrides_checked(&conn).map_err(InspectError::into_message);
         let guard = read_endpoint_write_guard(&conn, harness_key.as_deref(), false)
             .map_err(InspectError::into_message);
         if needs_cleanup {
@@ -2526,14 +2623,131 @@ fn write_store_scrubbable<T>(
                 }
             }
         }
-        (result, stored, guard)
+        (result, stored, snowluma, guard)
     };
-    let mirror_error =
-        mirror_after_commit(context, stored, guard.as_ref().map_err(String::as_str), authority);
+    let mirror_error = mirror_after_commit(
+        context,
+        stored,
+        snowluma,
+        guard.as_ref().map_err(String::as_str),
+        authority,
+    );
     if cleanup_failed {
         return Err(unavailable(STORAGE_ERROR.to_string()));
     }
     Ok((result, mirror_error))
+}
+
+/// Authoritatively commits healed SnowLuma credentials/endpoints to `settings.db` (Step 1)
+/// without writing `config.json` yet; `config_tx::persist_snowluma_endpoint` performs the
+/// `config.json` mirror write as Step 2 after this transaction commits.
+/// Caller holds `config_gate` -> `authority.lock`; this helper acquires `store_gate` (#6).
+pub(crate) fn persist_snowluma_settings(
+    context: &RuntimeContext,
+    access_token: &str,
+    ws_url: Option<&str>,
+    http_url: Option<&str>,
+) -> Result<(), String> {
+    let entries: Vec<(&'static str, &str)> = [
+        (SNOWLUMA_ACCESS_TOKEN_KEY, Some(access_token)),
+        (SNOWLUMA_WS_URL_KEY, ws_url),
+        (SNOWLUMA_HTTP_URL_KEY, http_url),
+    ]
+    .into_iter()
+    .filter_map(|(key, val)| val.filter(|s| !s.is_empty()).map(|s| (key, s)))
+    .collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let harness_key = harness_credential(context);
+    let _gate = store_gate(context, std::time::Instant::now() + WAL_SWITCH_WAIT)?;
+    let document = raw_config(context)?;
+    let mut conn = open_for_write(context)?;
+    keep_pre_settings_copy(context)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| STORAGE_ERROR.to_string())?;
+    seed(&tx, &document, now_ms(), &[], harness_key.as_deref())
+        .map_err(|(_, error)| error)?;
+    if let Some(disk_key) = harness_key.as_deref() {
+        record_known_secret_hashes(&tx, &[disk_key], SEED_ACTOR).map_err(|(_, error)| error)?;
+    }
+
+    let mut snowluma_secrets: Vec<String> = Vec::new();
+    if !access_token.is_empty() {
+        snowluma_secrets.push(access_token.to_string());
+    }
+    if let Some(prev) = read_snowluma_secret(&tx).map_err(InspectError::into_message)? {
+        if !snowluma_secrets.contains(&prev) {
+            snowluma_secrets.push(prev);
+        }
+    }
+    if let Some(cfg_tok) = document
+        .pointer("/snowluma/accessToken")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if !snowluma_secrets.iter().any(|s| s == cfg_tok) {
+            snowluma_secrets.push(cfg_tok.to_string());
+        }
+    }
+    if !snowluma_secrets.is_empty() {
+        let refs: Vec<&str> = snowluma_secrets.iter().map(String::as_str).collect();
+        record_known_secret_hashes(&tx, &refs, SNOWLUMA_ACTOR).map_err(|(_, error)| error)?;
+        for secret in &snowluma_secrets {
+            let _ = scrub_leaked_endpoint_for_secret(&tx, secret, SNOWLUMA_ACTOR)
+                .map_err(|(_, error)| error)?;
+            let _ = scrub_routes_for_secret(&tx, secret, SNOWLUMA_ACTOR)
+                .map_err(|(_, error)| error)?;
+        }
+    }
+
+    let at = now_ms();
+    let req_id = request_id(at);
+    let marker = json!(SNOWLUMA_AUDIT_SECRET_MARKER).to_string();
+    for (key, value) in entries {
+        let old = stored_row(&tx, key).map_err(|(_, error)| error)?;
+        let text = json!(value).to_string();
+        if old.as_ref().map(|(prev, _)| prev.as_str()) == Some(text.as_str()) {
+            continue;
+        }
+        let revision = match &old {
+            Some((_, rev)) => rev + 1,
+            None => {
+                let count: i64 = tx
+                    .query_row(
+                        "SELECT count(*) FROM settings_audit WHERE scope='global' AND key=?1",
+                        [key],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| STORAGE_ERROR.to_string())?;
+                count + 1
+            }
+        };
+        tx.execute(
+            "INSERT INTO settings(key, value, revision, updated_ms, updated_by) VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, revision=excluded.revision,
+             updated_ms=excluded.updated_ms, updated_by=excluded.updated_by",
+            params![key, text, revision, at, SNOWLUMA_ACTOR],
+        )
+        .map_err(|_| STORAGE_ERROR.to_string())?;
+        let (old_audit, new_audit): (Option<&str>, Option<&str>) =
+            if key == SNOWLUMA_ACCESS_TOKEN_KEY {
+                (old.as_ref().map(|_| marker.as_str()), Some(marker.as_str()))
+            } else {
+                (old.as_ref().map(|(prev, _)| prev.as_str()), Some(text.as_str()))
+            };
+        tx.execute(
+            "INSERT INTO settings_audit(at_ms, actor, source, scope, key, old_value, new_value, request_id)
+             VALUES(?1, ?2, ?3, 'global', ?4, ?5, ?6, ?7)",
+            params![at, SNOWLUMA_ACTOR, SNOWLUMA_ACTOR, key, old_audit, new_audit, req_id],
+        )
+        .map_err(|_| STORAGE_ERROR.to_string())?;
+    }
+
+    tx.commit().map_err(|_| STORAGE_ERROR.to_string())?;
+    let _ = conn.close();
+    Ok(())
 }
 
 pub(crate) fn migrate_store_v2(conn: &Connection) -> Result<(), String> {
@@ -4256,10 +4470,11 @@ pub(crate) fn models_snapshot(
                 Vec::new(),
                 None,
             )?;
-            Ok((Vec::new(), Some(endpoint_snapshot), Vec::new(), Vec::new()))
+            Ok((Vec::new(), Vec::new(), Some(endpoint_snapshot), Vec::new(), Vec::new()))
         }
         Some(conn) => read_snapshot_tx(conn, |tx| {
             let stored = read_stored_values_checked(tx)?;
+            let snowluma = read_snowluma_overrides_checked(tx)?;
             let secrets = secrets_in_checked(tx)?;
             let endpoint_snapshot = resolve_model_endpoint_from_parts(
                 Some(tx),
@@ -4271,17 +4486,18 @@ pub(crate) fn models_snapshot(
             )?;
             let conv_values = conversation::read_values_checked(tx)?;
             let known_secret_hashes = read_known_secret_hashes(tx)?;
-            Ok((stored, Some(endpoint_snapshot), conv_values, known_secret_hashes))
+            Ok((stored, snowluma, Some(endpoint_snapshot), conv_values, known_secret_hashes))
         }),
     });
-    let (stored, endpoint_snapshot, conv_values, known_secret_hashes, store_error) = match snapshot_read {
-        Ok((stored, endpoint_snapshot, conv_values, known_secret_hashes)) => {
-            (stored, endpoint_snapshot, conv_values, known_secret_hashes, None)
+    let (stored, snowluma, endpoint_snapshot, conv_values, known_secret_hashes, store_error) = match snapshot_read {
+        Ok((stored, snowluma, endpoint_snapshot, conv_values, known_secret_hashes)) => {
+            (stored, snowluma, endpoint_snapshot, conv_values, known_secret_hashes, None)
         }
-        Err(error) => (Vec::new(), None, Vec::new(), Vec::new(), Some(error)),
+        Err(error) => (Vec::new(), Vec::new(), None, Vec::new(), Vec::new(), Some(error)),
     };
     let mut effective_doc = raw_doc;
     overlay_values(&mut effective_doc, &stored);
+    apply_snowluma_overrides(&mut effective_doc, &snowluma);
     complete_timing(&mut effective_doc);
     resolve_live_batch(&mut effective_doc);
     let cfg = context

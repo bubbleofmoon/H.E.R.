@@ -89,7 +89,7 @@ pub fn publish(context: &RuntimeContext) {
 }
 
 /// What the administrator status reports from the live bridge: the SnowLuma snapshot read from
-/// `dependency-health.json`, or `unknown_json()` when no fresh snapshot exists.
+/// `dependency-health.json`, or `unknown_json()` when no fresh snapshot from a held live owner exists.
 pub fn published_status(context: &RuntimeContext) -> Value {
     let now = wall_ms();
     let Some(v) = context
@@ -103,13 +103,36 @@ pub fn published_status(context: &RuntimeContext) -> Value {
     if now - v.get("ts").and_then(Value::as_i64).unwrap_or(0) > SNAPSHOT_FRESH_MS {
         return unknown_json();
     }
+    let owner_matches = match crate::lifecycle::OwnerGate::for_role(
+        context.data_dir(),
+        crate::lifecycle::OwnerRole::Live,
+    )
+    .probe_existing()
+    {
+        crate::lifecycle::OwnerProbe::Held { marker: Some(marker) } => {
+            v.get("pid").and_then(Value::as_u64) == Some(u64::from(marker.identity.pid))
+        }
+        _ => false,
+    };
+    if !owner_matches {
+        return unknown_json();
+    }
     v.get("snowluma").cloned().unwrap_or_else(unknown_json)
+}
+
+pub fn published_status_for(context: &RuntimeContext, cfg: &Value) -> Value {
+    let mut status = published_status(context);
+    if status.get("gatewayKind").is_none() {
+        status["gatewayKind"] = json!(crate::onebot::GatewayKind::from_config(cfg).as_str());
+    }
+    status
 }
 
 #[derive(Debug, Clone)]
 pub struct GatewayHealth {
     pub gateway_kind: crate::onebot::GatewayKind,
     pub connected: bool,
+    pub login_ok: Option<bool>,
     pub account_online: Option<bool>,
     pub good: Option<bool>,
     pub good_source: String,
@@ -132,6 +155,7 @@ impl GatewayHealth {
         Self {
             gateway_kind: crate::onebot::GatewayKind::Snowluma,
             connected: false,
+            login_ok: None,
             account_online: None,
             good: None,
             good_source: String::new(),
@@ -141,6 +165,36 @@ impl GatewayHealth {
             silence_warn_ms: crate::settings::GATEWAY_SILENCE_WARN.integer(&Value::Null),
             degraded: false,
         }
+    }
+
+    pub fn note_connected(&mut self) {
+        self.connected = true;
+        self.login_ok = None;
+        self.account_online = None;
+        self.good = None;
+        self.good_source.clear();
+        self.good_error.clear();
+    }
+
+    pub fn note_disconnected(&mut self) {
+        self.connected = false;
+        self.login_ok = None;
+        self.account_online = None;
+        self.good = None;
+        self.good_source.clear();
+    }
+
+    pub fn note_login(&mut self, ok: bool) {
+        self.login_ok = Some(ok);
+    }
+
+    pub fn is_ready(&self, now_ms: i64) -> bool {
+        let ago = (self.last_packet_at > 0).then(|| now_ms - self.last_packet_at);
+        let silent = self.last_packet_at > 0 && ago.is_some_and(|a| a > self.silence_warn_ms);
+        let login_confirmed = self.login_ok == Some(true) || self.account_online == Some(true);
+        let login_healthy = self.login_ok != Some(false) && self.account_online != Some(false);
+        let receive_healthy = self.good != Some(false) && !silent;
+        self.connected && login_confirmed && login_healthy && receive_healthy
     }
 
     pub fn configure(&mut self, cfg: &Value) {
@@ -172,7 +226,11 @@ impl GatewayHealth {
                 self.good_source.clear();
                 self.good_error.clear();
             }
-            None => {}
+            None => {
+                if source == "get_status" {
+                    self.good_error.clear();
+                }
+            }
         }
     }
 
@@ -204,9 +262,12 @@ impl GatewayHealth {
         } else {
             None
         };
+        let ready = self.is_ready(now_ms);
         json!({
             "gatewayKind": self.gateway_kind.as_str(),
             "connected": self.connected,
+            "loginOk": self.login_ok,
+            "ready": ready,
             "accountOnline": self.account_online,
             "good": self.good,
             "goodSource": if self.good_source.is_empty() { Value::Null } else { json!(self.good_source) },
@@ -251,7 +312,7 @@ pub fn snapshot_json(now_ms: i64) -> Value {
 /// What the console reports when no live bridge has published a fresh snapshot.
 pub fn unknown_json() -> Value {
     json!({
-        "connected": false, "accountOnline": null, "good": null, "goodSource": null, "goodError": null,
+        "connected": false, "loginOk": null, "ready": false, "accountOnline": null, "good": null, "goodSource": null, "goodError": null,
         "lastPacketAgoMs": null, "lastPacketKind": null, "silent": false, "degraded": false, "hint": null,
     })
 }
@@ -354,5 +415,82 @@ mod tests {
             assert_eq!(h.report(4_000), Report::Recovered, "source={source}");
             assert_eq!(h.report(5_000), Report::Steady, "source={source}");
         }
+    }
+
+    #[test]
+    fn t570_gateway_health_readiness_and_stale_live_lock_reconciliation() {
+        let mut h = GatewayHealth::new();
+        h.configure(&json!({"gateway": {"kind": "onebot11"}}));
+        assert_eq!(h.snapshot(1_000)["ready"], false);
+
+        // Connected without confirmed login/online must not claim ready yet.
+        h.connected = true;
+        assert_eq!(h.snapshot(1_000)["ready"], false);
+
+        // Confirming accountOnline makes onebot11 ready; losing online or marking good=false fails ready.
+        h.account_online = Some(true);
+        assert_eq!(h.snapshot(2_000)["ready"], true);
+
+        h.account_online = Some(false);
+        assert_eq!(h.snapshot(2_000)["ready"], false);
+
+        h.account_online = Some(true);
+        h.note_good(Some(false), "heartbeat", 3_000);
+        assert_eq!(h.snapshot(3_000)["ready"], false);
+
+        h.note_status_ok(None, "get_status");
+        assert_eq!(h.snapshot(4_000)["ready"], true);
+
+        h.connected = false;
+        assert_eq!(h.snapshot(4_000)["ready"], false);
+        assert_eq!(unknown_json()["ready"], false);
+
+        // Stale dependency-health.json with a fresh timestamp but no held live owner lock
+        // must reconcile to unknown (connected=false, ready=false).
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-t570-gw-health-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data/logs", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("config/config.json"),
+            r#"{"consoleToken":"fixture-token-abcdefghij","gateway":{"kind":"onebot11"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let stale_payload = json!({
+            "ts": wall_ms(),
+            "pid": 999_999u32,
+            "snowluma": {
+                "gatewayKind": "onebot11",
+                "connected": true,
+                "ready": true,
+                "accountOnline": true,
+                "good": null,
+                "goodSource": null,
+                "goodError": null,
+                "lastPacketAgoMs": 100,
+                "lastPacketKind": "meta_event/heartbeat",
+                "silent": false,
+                "degraded": false,
+                "hint": null
+            }
+        });
+        std::fs::write(
+            root.join("data").join(HEALTH_FILE),
+            stale_payload.to_string(),
+        )
+        .unwrap();
+        let status = published_status(&context);
+        assert_eq!(status["connected"], false, "unheld live lock must invalidate stale snapshot: {status}");
+        assert_eq!(status["ready"], false, "unheld live lock must fail readiness: {status}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

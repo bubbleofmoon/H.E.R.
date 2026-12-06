@@ -15,9 +15,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 
@@ -195,6 +195,43 @@ fn db_err(error: rusqlite::Error) -> String {
     format!("入站数据库错误：{error}")
 }
 
+#[derive(Debug, Clone)]
+enum JournalError {
+    Busy(String),
+    Other(String),
+}
+
+impl JournalError {
+    fn from_sqlite(error: rusqlite::Error) -> Self {
+        let is_busy = matches!(
+            error,
+            rusqlite::Error::SqliteFailure(ref ffi, _)
+                if matches!(
+                    ffi.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        );
+        let msg = db_err(error);
+        if is_busy {
+            Self::Busy(msg)
+        } else {
+            Self::Other(msg)
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Busy(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+const TOTAL_RETRY_BUDGET: Duration = Duration::from_millis(5_000);
+const ATTEMPT_BUSY_CAP: Duration = Duration::from_millis(100);
+const RETRY_BASE_DELAY_MS: u64 = 20;
+const RETRY_MAX_DELAY_MS: u64 = 250;
+
 /// 同一事件的稳定身份。OneBot 消息以 `message_id` 为准（补收与实时收到的同一条得到同一个键）；
 /// 没有消息号的事件（通知等）以原始报文的哈希为准。
 pub fn event_key(conversation: &str, post_type: &str, message_id: Option<&str>, raw: &str) -> String {
@@ -208,14 +245,74 @@ pub fn event_key(conversation: &str, post_type: &str, message_id: Option<&str>, 
     }
 }
 
+struct SharedInner {
+    journal: Mutex<Journal>,
+    in_flight: AtomicUsize,
+    drained: tokio::sync::Notify,
+}
+
+struct InFlightGuard(Arc<SharedInner>);
+
+impl InFlightGuard {
+    fn enter(inner: &Arc<SharedInner>) -> Self {
+        inner.in_flight.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(inner))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.0.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.drained.notify_waiters();
+        }
+    }
+}
+
+struct BusyTimeoutReset<'a>(&'a Journal);
+
+impl<'a> BusyTimeoutReset<'a> {
+    fn new(journal: &'a Journal, attempt_timeout: Duration) -> Result<Self, JournalError> {
+        journal
+            .conn
+            .busy_timeout(attempt_timeout)
+            .map_err(JournalError::from_sqlite)?;
+        Ok(Self(journal))
+    }
+}
+
+impl Drop for BusyTimeoutReset<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.conn.busy_timeout(DEFAULT_BUSY_TIMEOUT);
+    }
+}
+
+fn retry_delay_for_attempt(attempt: u32, remaining: Duration) -> Duration {
+    let shift = attempt.min(6);
+    let base_ms = RETRY_BASE_DELAY_MS
+        .saturating_mul(1u64 << shift)
+        .min(RETRY_MAX_DELAY_MS);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    // Shortening-only jitter in [75%, 100%] of base delay.
+    let pct = 75 + ((nanos ^ u64::from(attempt.wrapping_mul(31))) % 26);
+    let jittered_ms = (base_ms.saturating_mul(pct) / 100).max(1);
+    Duration::from_millis(jittered_ms).min(remaining)
+}
+
 /// 可跨线程共享的入站库句柄。所有 SQLite 操作（含 fsync 提交）都在阻塞线程池里执行，
 /// 异步主循环只 `await`，不会因磁盘提交而卡住 WebSocket 读取。
 #[derive(Clone)]
-pub struct SharedJournal(Arc<Mutex<Journal>>);
+pub struct SharedJournal(Arc<SharedInner>);
 
 impl SharedJournal {
     pub fn new(journal: Journal) -> Self {
-        Self(Arc::new(Mutex::new(journal)))
+        Self(Arc::new(SharedInner {
+            journal: Mutex::new(journal),
+            in_flight: AtomicUsize::new(0),
+            drained: tokio::sync::Notify::new(),
+        }))
     }
 
     pub async fn run<T, F>(&self, f: F) -> Result<T, String>
@@ -223,45 +320,142 @@ impl SharedJournal {
         T: Send + 'static,
         F: FnOnce(&Journal) -> Result<T, String> + Send + 'static,
     {
-        let inner = self.0.clone();
+        let inner = Arc::clone(&self.0);
+        let in_flight = InFlightGuard::enter(&self.0);
         tokio::task::spawn_blocking(move || {
-            let guard = inner.lock().map_err(|_| "入站数据库锁已损坏".to_string())?;
+            let _in_flight = in_flight;
+            let guard = inner.journal.lock().map_err(|_| "入站数据库锁已损坏".to_string())?;
             f(&guard)
         })
         .await
         .map_err(|e| format!("入站数据库任务失败：{e}"))?
     }
 
+    /// Runs a retryable SQLite operation outside `SharedJournal::run`, dropping both the
+    /// SQLite transaction and the `Mutex<Journal>` guard on `SQLITE_BUSY` / `SQLITE_LOCKED`
+    /// before sleeping asynchronously under a single shared total deadline.
+    async fn run_retryable_with_budget<T, F>(
+        &self,
+        total_budget: Duration,
+        op: F,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: Fn(&Journal) -> Result<T, JournalError> + Send + Sync + 'static,
+    {
+        let op = Arc::new(op);
+        let deadline = Instant::now() + total_budget;
+        let _retry_in_flight = InFlightGuard::enter(&self.0);
+        let mut attempt: u32 = 0;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("入站数据库错误：database is locked".to_string());
+            }
+            let inner = Arc::clone(&self.0);
+            let op_attempt = Arc::clone(&op);
+            let in_flight = InFlightGuard::enter(&self.0);
+            let outcome = tokio::task::spawn_blocking(move || {
+                let _in_flight = in_flight;
+                let guard = inner
+                    .journal
+                    .lock()
+                    .map_err(|_| JournalError::Other("入站数据库锁已损坏".to_string()))?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(JournalError::Busy(
+                        "入站数据库错误：database is locked".to_string(),
+                    ));
+                }
+                let attempt_cap = remaining.min(ATTEMPT_BUSY_CAP);
+                let _reset = BusyTimeoutReset::new(&guard, attempt_cap)?;
+                op_attempt(&guard)
+            })
+            .await
+            .map_err(|e| format!("入站数据库任务失败：{e}"))?;
+
+            match outcome {
+                Ok(value) => return Ok(value),
+                Err(JournalError::Other(msg)) => return Err(msg),
+                Err(JournalError::Busy(msg)) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(msg);
+                    }
+                    let delay = retry_delay_for_attempt(attempt, remaining);
+                    tokio::time::sleep(delay).await;
+                    if Instant::now() >= deadline {
+                        return Err(msg);
+                    }
+                    attempt = attempt.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    async fn run_retryable<T, F>(&self, op: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: Fn(&Journal) -> Result<T, JournalError> + Send + Sync + 'static,
+    {
+        self.run_retryable_with_budget(TOTAL_RETRY_BUDGET, op).await
+    }
+
+    /// Waits for all in-flight `spawn_blocking` journal tasks to drop their `Journal` lock/handle
+    /// (ensuring clean SQLite close before Windows temp directory removal or shutdown).
+    pub async fn drain(&self) {
+        loop {
+            let notified = self.0.drained.notified();
+            if self.0.in_flight.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub async fn record_received(&self, event_key: String, conversation: String, raw: String, now: i64) -> Result<Receipt, String> {
-        self.run(move |j| j.record_received(&event_key, &conversation, &raw, now)).await
+        self.run_retryable(move |j| j.record_inner(&event_key, &conversation, "live", "received", &raw, now, now))
+            .await
     }
 
     pub async fn mark_processing(&self, keys: Vec<String>, now: i64) -> Result<(), String> {
-        self.run(move |j| j.mark_processing(&keys, now)).await
+        self.run_retryable(move |j| j.transition_inner(&keys, now, "received", "processing"))
+            .await
     }
 
     pub async fn requeue_unsubmitted(&self, keys: Vec<String>, now: i64) -> Result<(), String> {
-        self.run(move |j| j.requeue_unsubmitted(&keys, now)).await
+        self.run_retryable(move |j| j.transition_inner(&keys, now, "processing", "received"))
+            .await
     }
 
     pub async fn mark_handled(&self, keys: Vec<String>, now: i64) -> Result<(), String> {
-        self.run(move |j| j.mark_handled(&keys, now)).await
+        self.run_retryable(move |j| j.mark_handled_inner(&keys, now))
+            .await
+    }
+
+    pub async fn settle_events(&self, keys: Vec<String>, to: String, now: i64) -> Result<(), String> {
+        self.run_retryable(move |j| j.settle_events_inner(&keys, &to, now))
+            .await
     }
 
     pub async fn touch_seen(&self, now: i64) -> Result<(), String> {
-        self.run(move |j| j.touch_seen(now)).await
+        self.run_retryable(move |j| j.touch_seen_inner(now)).await
     }
 
     pub async fn recover_interrupted(&self, now: i64) -> Result<Vec<String>, String> {
-        self.run(move |j| j.recover_interrupted(now)).await
+        self.run_retryable(move |j| j.recover_interrupted_inner(now))
+            .await
     }
 
     pub async fn replayable_with_seq(&self) -> Result<Vec<(i64, Replayable)>, String> {
-        self.run(|j| j.replayable_with_seq()).await
+        self.run_retryable(|j| j.replayable_with_seq_inner()).await
     }
 
     pub async fn set_voice_transcript(&self, event_key: String, transcript: String) -> Result<(), String> {
-        self.run(move |j| j.set_voice_transcript(&event_key, &transcript)).await
+        self.run_retryable(move |j| {
+            j.set_voice_transcript_record_inner(&event_key, &transcript, None, &[])
+        })
+        .await
     }
 
     pub async fn set_voice_transcript_record(
@@ -271,20 +465,41 @@ impl SharedJournal {
         emotion: Option<String>,
         events: Vec<String>,
     ) -> Result<(), String> {
-        self.run(move |j| {
-            j.set_voice_transcript_record(&event_key, &transcript, emotion.as_deref(), &events)
+        self.run_retryable(move |j| {
+            j.set_voice_transcript_record_inner(&event_key, &transcript, emotion.as_deref(), &events)
         })
         .await
     }
 
     #[cfg(test)]
     pub async fn cached_voice_transcript(&self, cache_key: String, now: i64) -> Result<Option<String>, String> {
-        self.run(move |j| j.cached_voice_transcript(&cache_key, now)).await
+        self.run_retryable(move |j| {
+            Ok(j.cached_voice_transcript_record_inner(&cache_key, now)?
+                .map(|r| r.transcript))
+        })
+        .await
     }
 
     #[cfg(test)]
     pub async fn cache_voice_transcript(&self, cache_key: String, transcript: String, now: i64) -> Result<(), String> {
-        self.run(move |j| j.cache_voice_transcript(&cache_key, &transcript, now)).await
+        self.run_retryable(move |j| {
+            j.cache_voice_transcript_record_inner(&cache_key, &transcript, None, &[], now)
+        })
+        .await
+    }
+
+    pub async fn open_reconnect_gaps(
+        &self,
+        groups: Vec<String>,
+        privates: Vec<String>,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.run_retryable(move |j| open_reconnect_gaps_inner(j, &groups, &privates, now))
+            .await
+    }
+
+    pub async fn prune(&self, now: i64) -> Result<(usize, usize, usize), String> {
+        self.run_retryable(move |j| j.prune_inner(now)).await
     }
 }
 
@@ -550,24 +765,46 @@ impl Journal {
         received_ms: i64,
         now: i64,
     ) -> Result<Receipt, String> {
-        let changed = self
-            .conn
+        self.record_inner(event_key, conversation, origin, stage, raw, received_ms, now)
+            .map_err(JournalError::into_string)
+    }
+
+    fn record_inner(
+        &self,
+        event_key: &str,
+        conversation: &str,
+        origin: &str,
+        stage: &str,
+        raw: &str,
+        received_ms: i64,
+        now: i64,
+    ) -> Result<Receipt, JournalError> {
+        let tx = self.immediate_tx_inner()?;
+        let changed = tx
             .execute(
                 "INSERT OR IGNORE INTO inbound_events
                    (event_key, conversation, origin, stage, received_ms, updated_ms, raw)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![event_key, conversation, origin, stage, received_ms, now, raw],
             )
-            .map_err(db_err)?;
-        if changed == 1 {
-            Ok(Receipt::New)
+            .map_err(JournalError::from_sqlite)?;
+        let receipt = if changed == 1 {
+            Receipt::New
         } else {
-            self.bump_meta("duplicates")?;
-            Ok(Receipt::Duplicate)
-        }
+            tx.execute(
+                "INSERT INTO inbound_meta (key, value) VALUES (?1, 1)
+                 ON CONFLICT(key) DO UPDATE SET value = value + 1",
+                params!["duplicates"],
+            )
+            .map_err(JournalError::from_sqlite)?;
+            Receipt::Duplicate
+        };
+        tx.commit().map_err(JournalError::from_sqlite)?;
+        Ok(receipt)
     }
 
     /// 实时事件：保存为 `received`。调用方必须在保存成功后才进入唤醒。
+    #[cfg(test)]
     pub fn record_received(
         &self,
         event_key: &str,
@@ -591,40 +828,53 @@ impl Journal {
     }
 
     /// 唤醒已触发：`received` → `processing`。只推进仍在 `received` 的事件。
+    #[cfg(test)]
     pub fn mark_processing(&self, keys: &[String], now: i64) -> Result<(), String> {
         self.transition(keys, now, "received", "processing")
     }
 
-    /// Dispatch preparation failed before a task could submit work. Keep the events replayable.
-    pub fn requeue_unsubmitted(&self, keys: &[String], now: i64) -> Result<(), String> {
-        self.transition(keys, now, "processing", "received")
-    }
-
     /// 回合结束或事件不产生工作：`received`/`processing` → `handled`。
     pub fn mark_handled(&self, keys: &[String], now: i64) -> Result<(), String> {
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        self.mark_handled_inner(keys, now)
+            .map_err(JournalError::into_string)
+    }
+
+    fn mark_handled_inner(&self, keys: &[String], now: i64) -> Result<(), JournalError> {
+        let tx = self.immediate_tx_inner()?;
         for key in keys {
             tx.execute(
                 "UPDATE inbound_events SET stage = 'handled', updated_ms = ?1
                  WHERE event_key = ?2 AND stage IN ('received', 'processing')",
                 params![now, key],
             )
-            .map_err(db_err)?;
+            .map_err(JournalError::from_sqlite)?;
         }
-        tx.commit().map_err(db_err)
+        tx.commit().map_err(JournalError::from_sqlite)
     }
 
+    #[cfg(test)]
     fn transition(&self, keys: &[String], now: i64, from: &str, to: &str) -> Result<(), String> {
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        self.transition_inner(keys, now, from, to)
+            .map_err(JournalError::into_string)
+    }
+
+    fn transition_inner(
+        &self,
+        keys: &[String],
+        now: i64,
+        from: &str,
+        to: &str,
+    ) -> Result<(), JournalError> {
+        let tx = self.immediate_tx_inner()?;
         for key in keys {
             tx.execute(
                 "UPDATE inbound_events SET stage = ?1, updated_ms = ?2
                  WHERE event_key = ?3 AND stage = ?4",
                 params![to, now, key, from],
             )
-            .map_err(db_err)?;
+            .map_err(JournalError::from_sqlite)?;
         }
-        tx.commit().map_err(db_err)
+        tx.commit().map_err(JournalError::from_sqlite)
     }
 
     /// 仍需重放的实时事件（`received`），按保存顺序。
@@ -635,13 +885,18 @@ impl Journal {
 
     /// 仍需重放的实时事件及库内严格递增序号（`received`），按保存顺序。
     pub fn replayable_with_seq(&self) -> Result<Vec<(i64, Replayable)>, String> {
+        self.replayable_with_seq_inner()
+            .map_err(JournalError::into_string)
+    }
+
+    fn replayable_with_seq_inner(&self) -> Result<Vec<(i64, Replayable)>, JournalError> {
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT seq, event_key, conversation, raw FROM inbound_events
                  WHERE stage = 'received' AND origin = 'live' ORDER BY seq",
             )
-            .map_err(db_err)?;
+            .map_err(JournalError::from_sqlite)?;
         let rows = stmt
             .query_map([], |row| {
                 Ok((
@@ -653,28 +908,38 @@ impl Journal {
                     },
                 ))
             })
-            .map_err(db_err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+            .map_err(JournalError::from_sqlite)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(JournalError::from_sqlite)
     }
 
     /// 启动时调用：仍为 `processing` 的事件状态未知，改为 `interrupted` 并返回其键。
     /// 不会重新放入唤醒，避免整轮重提交。
+    #[cfg(test)]
     pub fn recover_interrupted(&self, now: i64) -> Result<Vec<String>, String> {
+        self.recover_interrupted_inner(now)
+            .map_err(JournalError::into_string)
+    }
+
+    fn recover_interrupted_inner(&self, now: i64) -> Result<Vec<String>, JournalError> {
         // Reserve before reading so SQLite can wait for a competing writer.
-        let tx = self.immediate_tx()?;
+        let tx = self.immediate_tx_inner()?;
         let keys = {
             let mut stmt = tx
                 .prepare("SELECT event_key FROM inbound_events WHERE stage = 'processing' ORDER BY seq")
-                .map_err(db_err)?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(db_err)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+                .map_err(JournalError::from_sqlite)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(JournalError::from_sqlite)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(JournalError::from_sqlite)?
         };
         tx.execute(
             "UPDATE inbound_events SET stage = 'interrupted', updated_ms = ?1 WHERE stage = 'processing'",
             params![now],
         )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
+        .map_err(JournalError::from_sqlite)?;
+        tx.commit().map_err(JournalError::from_sqlite)?;
         Ok(keys)
     }
 
@@ -766,20 +1031,25 @@ impl Journal {
     /// （明确未执行且仍有效，交回重放）。只动 `interrupted`，以及被暂缓后已标 `handled` 的事件
     /// 交回时的 `handled`；其它阶段原样保留。
     pub fn settle_events(&self, keys: &[String], to: &str, now: i64) -> Result<(), String> {
+        self.settle_events_inner(keys, to, now)
+            .map_err(JournalError::into_string)
+    }
+
+    fn settle_events_inner(&self, keys: &[String], to: &str, now: i64) -> Result<(), JournalError> {
         let from = match to {
             "handled" => "('interrupted')",
             "received" => "('interrupted', 'handled')",
-            other => return Err(format!("不支持的目标阶段：{other}")),
+            other => return Err(JournalError::Other(format!("不支持的目标阶段：{other}"))),
         };
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let tx = self.immediate_tx_inner()?;
         for key in keys {
             tx.execute(
                 &format!("UPDATE inbound_events SET stage = ?1, updated_ms = ?2 WHERE event_key = ?3 AND stage IN {from}"),
                 params![to, now, key],
             )
-            .map_err(db_err)?;
+            .map_err(JournalError::from_sqlite)?;
         }
-        tx.commit().map_err(db_err)
+        tx.commit().map_err(JournalError::from_sqlite)
     }
 
     pub fn stage_of(&self, event_key: &str) -> Result<Option<String>, String> {
@@ -836,14 +1106,26 @@ impl Journal {
         emotion: Option<&str>,
         events: &[String],
     ) -> Result<(), String> {
+        self.set_voice_transcript_record_inner(event_key, transcript, emotion, events)
+            .map_err(JournalError::into_string)
+    }
+
+    fn set_voice_transcript_record_inner(
+        &self,
+        event_key: &str,
+        transcript: &str,
+        emotion: Option<&str>,
+        events: &[String],
+    ) -> Result<(), JournalError> {
         let clean_emotion = sanitize_voice_emotion(emotion);
         let clean_events = serialize_voice_events(events);
-        self.conn
-            .execute(
-                "UPDATE inbound_events SET transcript = ?1, emotion = ?2, events = ?3 WHERE event_key = ?4",
-                params![transcript, clean_emotion, clean_events, event_key],
-            )
-            .map_err(db_err)?;
+        let tx = self.immediate_tx_inner()?;
+        tx.execute(
+            "UPDATE inbound_events SET transcript = ?1, emotion = ?2, events = ?3 WHERE event_key = ?4",
+            params![transcript, clean_emotion, clean_events, event_key],
+        )
+        .map_err(JournalError::from_sqlite)?;
+        tx.commit().map_err(JournalError::from_sqlite)?;
         Ok(())
     }
 
@@ -859,6 +1141,15 @@ impl Journal {
         cache_key: &str,
         now: i64,
     ) -> Result<Option<StoredVoiceTranscript>, String> {
+        self.cached_voice_transcript_record_inner(cache_key, now)
+            .map_err(JournalError::into_string)
+    }
+
+    fn cached_voice_transcript_record_inner(
+        &self,
+        cache_key: &str,
+        now: i64,
+    ) -> Result<Option<StoredVoiceTranscript>, JournalError> {
         let row: Option<(String, Option<String>, Option<String>, i64)> = self
             .conn
             .query_row(
@@ -867,7 +1158,7 @@ impl Journal {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
-            .map_err(db_err)?;
+            .map_err(JournalError::from_sqlite)?;
         Ok(row.and_then(|(transcript, emotion, events, updated_ms)| {
             (now.saturating_sub(updated_ms) < VOICE_CACHE_RETAIN_MS).then(|| StoredVoiceTranscript {
                 transcript,
@@ -890,23 +1181,35 @@ impl Journal {
         events: &[String],
         now: i64,
     ) -> Result<(), String> {
+        self.cache_voice_transcript_record_inner(cache_key, transcript, emotion, events, now)
+            .map_err(JournalError::into_string)
+    }
+
+    fn cache_voice_transcript_record_inner(
+        &self,
+        cache_key: &str,
+        transcript: &str,
+        emotion: Option<&str>,
+        events: &[String],
+        now: i64,
+    ) -> Result<(), JournalError> {
         let clean_emotion = sanitize_voice_emotion(emotion);
         let clean_events = serialize_voice_events(events);
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let tx = self.immediate_tx_inner()?;
         tx.execute(
             "INSERT OR REPLACE INTO voice_transcript_cache (cache_key, transcript, updated_ms, emotion, events)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![cache_key, transcript, now, clean_emotion, clean_events],
         )
-        .map_err(db_err)?;
+        .map_err(JournalError::from_sqlite)?;
         tx.execute(
             "DELETE FROM voice_transcript_cache WHERE seq IN (
                SELECT seq FROM voice_transcript_cache
                ORDER BY updated_ms DESC, seq DESC LIMIT -1 OFFSET ?1)",
             params![VOICE_CACHE_MAX_ROWS as i64],
         )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
+        .map_err(JournalError::from_sqlite)?;
+        tx.commit().map_err(JournalError::from_sqlite)?;
         Ok(())
     }
 
@@ -958,36 +1261,20 @@ impl Journal {
     }
 
     /// 连接存活的最后时刻（任何入站帧都会刷新）。断线后用它作为缺口的起点。
+    #[cfg(test)]
     pub fn touch_seen(&self, now: i64) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT INTO inbound_meta (key, value) VALUES ('last_seen_ms', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![now],
-            )
-            .map_err(db_err)?;
-        Ok(())
+        self.touch_seen_inner(now).map_err(JournalError::into_string)
     }
 
-    pub fn last_seen_ms(&self) -> Result<Option<i64>, String> {
-        self.conn
-            .query_row(
-                "SELECT value FROM inbound_meta WHERE key = 'last_seen_ms'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)
-    }
-
-    fn bump_meta(&self, key: &str) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT INTO inbound_meta (key, value) VALUES (?1, 1)
-                 ON CONFLICT(key) DO UPDATE SET value = value + 1",
-                params![key],
-            )
-            .map_err(db_err)?;
+    fn touch_seen_inner(&self, now: i64) -> Result<(), JournalError> {
+        let tx = self.immediate_tx_inner()?;
+        tx.execute(
+            "INSERT INTO inbound_meta (key, value) VALUES ('last_seen_ms', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now],
+        )
+        .map_err(JournalError::from_sqlite)?;
+        tx.commit().map_err(JournalError::from_sqlite)?;
         Ok(())
     }
 
@@ -1004,16 +1291,31 @@ impl Journal {
             .unwrap_or(0))
     }
 
+    #[cfg(test)]
     pub fn open_gap(&self, conversation: &str, from_ms: i64, to_ms: i64, now: i64) -> Result<i64, String> {
-        self.conn
-            .execute(
-                "INSERT INTO inbound_gaps
-                   (conversation, from_ms, to_ms, status, reason, detail, recovered, opened_ms, updated_ms)
-                 VALUES (?1, ?2, ?3, ?4, '', '', 0, ?5, ?5)",
-                params![conversation, from_ms, to_ms, GapStatus::Open.as_str(), now],
-            )
-            .map_err(db_err)?;
-        Ok(self.conn.last_insert_rowid())
+        self.open_gap_inner(conversation, from_ms, to_ms, now)
+            .map_err(JournalError::into_string)
+    }
+
+    #[cfg(test)]
+    fn open_gap_inner(
+        &self,
+        conversation: &str,
+        from_ms: i64,
+        to_ms: i64,
+        now: i64,
+    ) -> Result<i64, JournalError> {
+        let tx = self.immediate_tx_inner()?;
+        tx.execute(
+            "INSERT INTO inbound_gaps
+               (conversation, from_ms, to_ms, status, reason, detail, recovered, opened_ms, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, '', '', 0, ?5, ?5)",
+            params![conversation, from_ms, to_ms, GapStatus::Open.as_str(), now],
+        )
+        .map_err(JournalError::from_sqlite)?;
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(JournalError::from_sqlite)?;
+        Ok(id)
     }
 
     /// 写入补收结果。`recovered_add` 为本次新补入的条数（累加）。
@@ -1026,25 +1328,50 @@ impl Journal {
         recovered_add: i64,
         now: i64,
     ) -> Result<(), String> {
-        let attempts: i64 = self
-            .conn
+        self.set_gap_result_inner(id, status, reason, detail, recovered_add, now)
+            .map_err(JournalError::into_string)
+    }
+
+    fn set_gap_result_inner(
+        &self,
+        id: i64,
+        status: GapStatus,
+        reason: &str,
+        detail: &str,
+        recovered_add: i64,
+        now: i64,
+    ) -> Result<(), JournalError> {
+        let tx = self.immediate_tx_inner()?;
+        let attempts: i64 = tx
             .query_row("SELECT attempts FROM inbound_gaps WHERE id = ?1", params![id], |row| row.get(0))
             .optional()
-            .map_err(db_err)?
+            .map_err(JournalError::from_sqlite)?
             .unwrap_or(0)
             + 1;
-        self.conn
-            .execute(
-                "UPDATE inbound_gaps
-                 SET status = ?1, reason = ?2, detail = ?3, recovered = recovered + ?4, updated_ms = ?5,
-                     attempts = ?7, next_retry_ms = ?8,
-                     notified_ms = CASE WHEN ?1 = 'recovered' AND recovered + ?4 = 0 AND notified_ms = 0 AND notice_state = 'pending' THEN ?5 ELSE notified_ms END,
-                     notice_state = CASE WHEN ?1 = 'recovered' AND recovered + ?4 = 0 AND notified_ms = 0 AND notice_state = 'pending' THEN 'sent' ELSE notice_state END
-                 WHERE id = ?6",
-                params![status.as_str(), reason, detail, recovered_add, now, id, attempts,
-                    if reason == "private-history-unverified" { 0 } else { now + gap_backoff_ms(attempts) }],
-            )
-            .map_err(db_err)?;
+        tx.execute(
+            "UPDATE inbound_gaps
+             SET status = ?1, reason = ?2, detail = ?3, recovered = recovered + ?4, updated_ms = ?5,
+                 attempts = ?7, next_retry_ms = ?8,
+                 notified_ms = CASE WHEN ?1 = 'recovered' AND recovered + ?4 = 0 AND notified_ms = 0 AND notice_state = 'pending' THEN ?5 ELSE notified_ms END,
+                 notice_state = CASE WHEN ?1 = 'recovered' AND recovered + ?4 = 0 AND notified_ms = 0 AND notice_state = 'pending' THEN 'sent' ELSE notice_state END
+             WHERE id = ?6",
+            params![
+                status.as_str(),
+                reason,
+                detail,
+                recovered_add,
+                now,
+                id,
+                attempts,
+                if reason == "private-history-unverified" {
+                    0
+                } else {
+                    now + gap_backoff_ms(attempts)
+                }
+            ],
+        )
+        .map_err(JournalError::from_sqlite)?;
+        tx.commit().map_err(JournalError::from_sqlite)?;
         Ok(())
     }
 
@@ -1097,15 +1424,24 @@ impl Journal {
 
     /// Start an immediate SQLite write transaction so `PRAGMA busy_timeout` waits on competing writers.
     fn immediate_tx(&self) -> Result<rusqlite::Transaction<'_>, String> {
+        self.immediate_tx_inner().map_err(JournalError::into_string)
+    }
+
+    fn immediate_tx_inner(&self) -> Result<rusqlite::Transaction<'_>, JournalError> {
         rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
-            .map_err(db_err)
+            .map_err(JournalError::from_sqlite)
     }
 
     /// Called once by the exclusive live owner at startup, before any notice worker.
     /// A queued job has not reached network I/O; unknown attempts must never be reset.
     pub fn recover_queued_gap_notices(&self) -> Result<(), String> {
-        self.conn.execute("UPDATE inbound_gaps SET notice_state = 'pending' WHERE notice_state = 'queued' AND notified_ms = 0", []).map_err(db_err)?;
-        Ok(())
+        let tx = self.immediate_tx()?;
+        tx.execute(
+            "UPDATE inbound_gaps SET notice_state = 'pending' WHERE notice_state = 'queued' AND notified_ms = 0",
+            [],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)
     }
 
     /// All represented windows are claimed together or none are. Selection may race,
@@ -1148,7 +1484,11 @@ impl Journal {
 
     /// 按文件头部的保留策略清理，返回 (删除的事件行数, 清空的原始报文数, 删除的缺口行数)。
     pub fn prune(&self, now: i64) -> Result<(usize, usize, usize), String> {
-        let tx = self.immediate_tx()?;
+        self.prune_inner(now).map_err(JournalError::into_string)
+    }
+
+    fn prune_inner(&self, now: i64) -> Result<(usize, usize, usize), JournalError> {
+        let tx = self.immediate_tx_inner()?;
         let blanked = tx
             .execute(
                 "UPDATE inbound_events SET raw = '', transcript = NULL, emotion = NULL, events = NULL
@@ -1157,7 +1497,7 @@ impl Journal {
                    AND updated_ms < ?1",
                 params![now - RAW_RETAIN_MS],
             )
-            .map_err(db_err)?;
+            .map_err(JournalError::from_sqlite)?;
         let mut events = tx
             .execute(
                 "DELETE FROM inbound_events
@@ -1165,7 +1505,7 @@ impl Journal {
                     OR (stage = 'interrupted' AND updated_ms < ?2)",
                 params![now - FINISHED_RETAIN_MS, now - INTERRUPTED_RETAIN_MS],
             )
-            .map_err(db_err)?;
+            .map_err(JournalError::from_sqlite)?;
         events += tx
             .execute(
                 "DELETE FROM inbound_events WHERE seq IN (
@@ -1173,26 +1513,26 @@ impl Journal {
                    ORDER BY seq DESC LIMIT -1 OFFSET ?1)",
                 params![RETAIN_MAX_FINISHED_ROWS],
             )
-            .map_err(db_err)?;
+            .map_err(JournalError::from_sqlite)?;
         let gaps = tx
             .execute(
                 "DELETE FROM inbound_gaps WHERE status = 'recovered' AND updated_ms < ?1",
                 params![now - RECOVERED_GAP_RETAIN_MS],
             )
-            .map_err(db_err)?;
+            .map_err(JournalError::from_sqlite)?;
         tx.execute(
             "DELETE FROM voice_transcript_cache WHERE updated_ms <= ?1",
             params![now - VOICE_CACHE_RETAIN_MS],
         )
-        .map_err(db_err)?;
+        .map_err(JournalError::from_sqlite)?;
         tx.execute(
             "DELETE FROM voice_transcript_cache WHERE seq IN (
                SELECT seq FROM voice_transcript_cache
                ORDER BY updated_ms DESC, seq DESC LIMIT -1 OFFSET ?1)",
             params![VOICE_CACHE_MAX_ROWS as i64],
         )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
+        .map_err(JournalError::from_sqlite)?;
+        tx.commit().map_err(JournalError::from_sqlite)?;
         Ok((events, blanked, gaps))
     }
 
@@ -1417,29 +1757,55 @@ pub fn backfill_window(
 
 /// 每次（重）连接后立即调用（快，仅写库）：以上次存活时刻为起点，为每个允许会话记录缺口。
 /// 必须在读取新帧之前完成，否则 `last_seen_ms` 会被新帧刷新而丢掉缺口起点。
-pub fn open_reconnect_gaps(
+fn open_reconnect_gaps_inner(
     journal: &Journal,
     groups: &[String],
     privates: &[String],
     now: i64,
-) -> Result<usize, String> {
+) -> Result<usize, JournalError> {
+    let tx = journal.immediate_tx_inner()?;
+    let last_seen: Option<i64> = tx
+        .query_row(
+            "SELECT value FROM inbound_meta WHERE key = 'last_seen_ms'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(JournalError::from_sqlite)?;
     let mut opened = 0;
-    if let Some(last_seen) = journal.last_seen_ms()? {
+    if let Some(last_seen) = last_seen {
         if last_seen < now {
             for group in groups {
-                journal.open_gap(&format!("group:{group}"), last_seen, now, now)?;
+                tx.execute(
+                    "INSERT INTO inbound_gaps
+                       (conversation, from_ms, to_ms, status, reason, detail, recovered, opened_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, '', '', 0, ?5, ?5)",
+                    params![format!("group:{group}"), last_seen, now, GapStatus::Open.as_str(), now],
+                )
+                .map_err(JournalError::from_sqlite)?;
                 opened += 1;
             }
             for private in privates {
-                let id = journal.open_gap(&format!("private:{private}"), last_seen, now, now)?;
-                journal.set_gap_result(
-                    id, GapStatus::Unrecovered, "private-history-unverified",
-                    "no verified private-chat history capability in the gateway contract", 0, now,
-                )?;
+                tx.execute(
+                    "INSERT INTO inbound_gaps
+                       (conversation, from_ms, to_ms, status, reason, detail, recovered, opened_ms, updated_ms, attempts, next_retry_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7, 1, 0)",
+                    params![
+                        format!("private:{private}"),
+                        last_seen,
+                        now,
+                        GapStatus::Unrecovered.as_str(),
+                        "private-history-unverified",
+                        "no verified private-chat history capability in the gateway contract",
+                        now,
+                    ],
+                )
+                .map_err(JournalError::from_sqlite)?;
                 opened += 1;
             }
         }
     }
+    tx.commit().map_err(JournalError::from_sqlite)?;
     Ok(opened)
 }
 
@@ -2679,5 +3045,201 @@ mod tests {
             .unwrap();
         assert_eq!((raw, tr, emo, ev), (String::new(), None, None, None));
         assert!(journal.cached_voice_transcript_record(key, now).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn t570_shared_journal_retries_outside_lock_allowing_concurrent_ops_between_attempts() {
+        let dir = TempDb::new("t570-retry-outside-lock");
+        let journal = Journal::open_at(&dir.db()).unwrap();
+        let k1 = event_key("group:1", "message", Some("570-1"), "");
+        let k2 = event_key("group:1", "message", Some("570-2"), "");
+        journal.record_received(&k1, "group:1", "raw-1", 10).unwrap();
+        journal.record_received(&k2, "group:1", "raw-2", 20).unwrap();
+        let shared = SharedJournal::new(journal);
+
+        // Hold an external SQLite write transaction on inbound.db so attempt 1 hits SQLITE_BUSY.
+        let ext_conn = Connection::open(dir.db()).unwrap();
+        ext_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let mutator_journal = shared.clone();
+        let mutator_key = k1.clone();
+        let mutator = tokio::spawn(async move {
+            mutator_journal.mark_handled(vec![mutator_key], 30).await
+        });
+
+        // Give attempt 1 enough time to enter SharedJournal::run and hit the per-attempt busy cap,
+        // then drop inner.lock() before sleeping outside the lock.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        // Prove a separate SharedJournal read (`replayable_with_seq`) acquires `inner.lock()`
+        // and completes *between* retry attempts while the external writer still holds the SQLite lock!
+        let mid_replay = tokio::time::timeout(
+            Duration::from_millis(600),
+            shared.replayable_with_seq(),
+        )
+        .await
+        .expect("replayable_with_seq must acquire inner.lock() between retry attempts")
+        .expect("replayable_with_seq succeeds under WAL while external writer is active");
+        assert_eq!(mid_replay.len(), 2);
+
+        // Now commit the external writer so the next retry attempt succeeds.
+        ext_conn.execute_batch("COMMIT;").unwrap();
+        drop(ext_conn);
+
+        tokio::time::timeout(Duration::from_secs(6), mutator)
+            .await
+            .expect("mutator must complete within total retry budget")
+            .expect("mutator task join")
+            .expect("mark_handled must succeed after external writer commits");
+
+        let after = shared.replayable_with_seq().await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].1.event_key, k2);
+
+        let closed = shared.run(|j| Ok(j.drop_notify())).await.unwrap();
+        shared.drain().await;
+        drop(shared);
+        tokio::time::timeout(Duration::from_secs(5), closed.notified())
+            .await
+            .expect("Journal background task must drop its handle before directory removal");
+        fs::remove_dir_all(&dir.0).expect("clean temp dir removal on Windows");
+    }
+
+    #[tokio::test]
+    async fn t570_shared_journal_busy_budget_bounds_total_elapsed_and_drains_on_cancel() {
+        let dir = TempDb::new("t570-busy-budget");
+        let journal = Journal::open_at(&dir.db()).unwrap();
+        let key = event_key("group:1", "message", Some("570-budget"), "");
+        journal.record_received(&key, "group:1", "raw", 10).unwrap();
+        let shared = SharedJournal::new(journal);
+
+        let ext_conn = Connection::open(dir.db()).unwrap();
+        ext_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let started = Instant::now();
+        let keys = vec![key.clone()];
+        let err = shared
+            .run_retryable_with_budget(Duration::from_millis(400), move |j| {
+                j.mark_handled_inner(&keys, 20)
+            })
+            .await
+            .expect_err("persistent external writer must exhaust shared retry budget");
+        let elapsed = started.elapsed();
+        assert!(
+            err.contains("database is locked") || err.contains("busy"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(1200),
+            "shared total deadline must bound busy_timeout + sleeps together, elapsed={elapsed:?}"
+        );
+
+        // Cancel a default-budget call mid-retry via tokio::time::timeout, then drain before dir removal.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(150),
+            shared.cache_voice_transcript("k-570".into(), "text".into(), 30),
+        )
+        .await;
+        assert!(cancelled.is_err(), "timeout must cancel outer retry loop");
+        shared.drain().await;
+
+        ext_conn.execute_batch("COMMIT;").unwrap();
+        drop(ext_conn);
+
+        // Verify all converted immediate_tx mutators succeed cleanly once external lock clears.
+        shared.mark_processing(vec![key.clone()], 40).await.unwrap();
+        shared.requeue_unsubmitted(vec![key.clone()], 50).await.unwrap();
+        shared.mark_handled(vec![key.clone()], 60).await.unwrap();
+        shared
+            .settle_events(vec![key.clone()], "received".into(), 70)
+            .await
+            .unwrap();
+        shared
+            .cache_voice_transcript("k-570".into(), "text".into(), 80)
+            .await
+            .unwrap();
+
+        let closed = shared.run(|j| Ok(j.drop_notify())).await.unwrap();
+        shared.drain().await;
+        drop(shared);
+        tokio::time::timeout(Duration::from_secs(5), closed.notified())
+            .await
+            .expect("Journal background task must drop its handle before directory removal");
+        fs::remove_dir_all(&dir.0).expect("clean temp dir removal on Windows");
+    }
+
+    #[tokio::test]
+    async fn t570_open_reconnect_gaps_is_atomic_under_sqlite_busy_retry() {
+        let dir = TempDb::new("t570-reconnect-gaps-atomic");
+        let journal = Journal::open_at(&dir.db()).unwrap();
+        journal.touch_seen(100).unwrap();
+        let shared = SharedJournal::new(journal);
+
+        let ext_conn = Connection::open(dir.db()).unwrap();
+        ext_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let sj = shared.clone();
+        let opener = tokio::spawn(async move {
+            sj.open_reconnect_gaps(
+                vec!["101".into(), "102".into()],
+                vec!["201".into()],
+                200,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        ext_conn.execute_batch("COMMIT;").unwrap();
+        drop(ext_conn);
+
+        let count = opener.await.unwrap().unwrap();
+        assert_eq!(count, 3);
+        let gaps = shared.run(|j| j.gaps()).await.unwrap();
+        assert_eq!(gaps.len(), 3, "retried reconnect gaps must not duplicate rows: {gaps:?}");
+        assert!(gaps.iter().any(|g| g.conversation == "group:101" && g.status == GapStatus::Open.as_str()));
+        assert!(gaps.iter().any(|g| g.conversation == "group:102" && g.status == GapStatus::Open.as_str()));
+        assert!(gaps.iter().any(|g| g.conversation == "private:201" && g.status == GapStatus::Unrecovered.as_str()));
+
+        let closed = shared.run(|j| Ok(j.drop_notify())).await.unwrap();
+        shared.drain().await;
+        drop(shared);
+        tokio::time::timeout(Duration::from_secs(5), closed.notified()).await.unwrap();
+        fs::remove_dir_all(&dir.0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn t570_shared_journal_mutex_wait_past_deadline_does_not_execute_op() {
+        let dir = TempDb::new("t570-mutex-deadline");
+        let journal = Journal::open_at(&dir.db()).unwrap();
+        let shared = SharedJournal::new(journal);
+
+        let inner_arc = Arc::clone(&shared.0);
+        let held = std::thread::spawn(move || {
+            let _guard = inner_arc.journal.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(350));
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let executed = Arc::new(AtomicBool::new(false));
+        let executed_flag = Arc::clone(&executed);
+        let err = shared
+            .run_retryable_with_budget(Duration::from_millis(120), move |_j| {
+                executed_flag.store(true, Ordering::Release);
+                Ok(())
+            })
+            .await
+            .expect_err("waiting on journal mutex past deadline must fail");
+        assert!(err.contains("database is locked"), "{err}");
+        held.join().unwrap();
+        assert!(
+            !executed.load(Ordering::Acquire),
+            "op must not run after budget deadline expired while waiting for mutex"
+        );
+
+        let closed = shared.run(|j| Ok(j.drop_notify())).await.unwrap();
+        shared.drain().await;
+        drop(shared);
+        tokio::time::timeout(Duration::from_secs(5), closed.notified()).await.unwrap();
+        fs::remove_dir_all(&dir.0).unwrap();
     }
 }

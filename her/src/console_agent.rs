@@ -1928,7 +1928,7 @@ pub(super) fn route(caller: &front::VerifiedCaller, req: &Request) -> Option<(u1
 
 /// `GET /api/status`: the real mode (JS `currentMode`); an agent call only gets the minimal object, never the
 /// administrator fields (owner, allow-lists, activity).
-pub(super) fn finish_status(caller: &front::VerifiedCaller, mut payload: Value) -> Value {
+pub(super) fn finish_status(caller: &front::VerifiedCaller, cfg: &Value, mut payload: Value) -> Value {
     let context = &caller.context;
     let mode = current_mode_for(context).unwrap_or_default();
     let role = read_role_state(context).unwrap_or_else(|_| json!({}));
@@ -1945,7 +1945,9 @@ pub(super) fn finish_status(caller: &front::VerifiedCaller, mut payload: Value) 
     payload["roleMode"] = role_mode;
     // Administrator-only: the summary carries other conversations' text.
     payload["activity"] = json!(crate::activity::tail(context, 100));
-    payload["snowluma"] = crate::gateway_health::published_status(context);
+    let gateway = crate::gateway_health::published_status_for(context, cfg);
+    payload["snowluma"] = gateway.clone();
+    payload["gateway"] = gateway;
     payload
 }
 
