@@ -1532,3 +1532,77 @@ async fn t260_concurrent_ok_and_empty_settle_overlapping_outage_notice_never_dro
         "for_message overlapping Ok settle must not drop recovery notice: {told:?}"
     );
 }
+
+#[test]
+fn stale_episode_down_notify_does_not_mark_next_episode_told() {
+    use std::sync::atomic::AtomicBool;
+    type Hook = Box<dyn FnOnce() + Send>;
+    struct TwoEpisodeNotifier {
+        admit_down: AtomicBool,
+        told: Mutex<Vec<String>>,
+        on_first_down: Mutex<Option<Hook>>,
+    }
+    impl OutageNotifier for TwoEpisodeNotifier {
+        fn notify(&self, _context: &RuntimeContext, _cfg: &Value, _text: &str, key: &str) -> bool {
+            let admitted = if key == DOWN_KEY {
+                self.admit_down.load(Ordering::SeqCst)
+            } else {
+                true
+            };
+            if admitted {
+                self.told.lock().unwrap().push(key.to_string());
+            }
+            if key == DOWN_KEY {
+                let hook = self.on_first_down.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    std::thread::spawn(hook).join().unwrap();
+                }
+            }
+            admitted
+        }
+    }
+
+    let (root, context, journal) = runtime("t260-stale-episode-down", Value::Null);
+    let cfg = json!({});
+    let notifier = Arc::new(TwoEpisodeNotifier {
+        admit_down: AtomicBool::new(true),
+        told: Mutex::new(Vec::new()),
+        on_first_down: Mutex::new(None),
+    });
+    let vt = Arc::new(
+        VoiceTranscriber::new(context.clone(), journal)
+            .with_notifier(Arc::clone(&notifier) as Arc<dyn OutageNotifier>),
+    );
+    let vt_hook = Arc::clone(&vt);
+    let cfg_hook = cfg.clone();
+    let notifier_hook = Arc::clone(&notifier);
+    *notifier.on_first_down.lock().unwrap() = Some(Box::new(move || {
+        // Episode 1 recovers before its DOWN_KEY finishes, then Episode 2 starts while DOWN_KEY is rate-limited.
+        vt_hook.settle_outcome(&cfg_hook, Ok(()));
+        notifier_hook.admit_down.store(false, Ordering::SeqCst);
+        vt_hook.settle_outcome(&cfg_hook, Err(Failure::Unreachable));
+    }));
+
+    vt.settle_outcome(&cfg, Err(Failure::Unreachable));
+    let (down, told_flag, _) = vt.health_snapshot();
+    assert!(down, "Episode 2 must remain down");
+    assert!(
+        !told_flag,
+        "stale Episode 1 DOWN_KEY return must not mark Episode 2 as told"
+    );
+    assert_eq!(
+        notifier.told.lock().unwrap().as_slice(),
+        [DOWN_KEY],
+        "must not emit UP_KEY while Episode 2 is actively down"
+    );
+
+    // Once Episode 2's DOWN_KEY retry is admitted, recovery must emit UP_KEY.
+    notifier.admit_down.store(true, Ordering::SeqCst);
+    vt.settle_outcome(&cfg, Err(Failure::Unreachable));
+    assert!(vt.health_snapshot().1);
+    vt.settle_outcome(&cfg, Ok(()));
+    let told = notifier.told.lock().unwrap().clone();
+    drop(vt);
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(told, vec![DOWN_KEY, DOWN_KEY, UP_KEY]);
+}

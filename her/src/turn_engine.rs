@@ -510,7 +510,6 @@ pub(crate) struct TurnEngine {
     context: RuntimeContext,
     ob: OneBot,
     live: bool,
-    secrets: Vec<String>,
     owner_interactions: Option<Arc<crate::harness::interactions::Mailbox>>,
     use_preview_wake_snapshot: bool,
     #[cfg(test)]
@@ -539,16 +538,6 @@ impl TurnEngine {
             .to_string();
         let token = crate::onebot::access_token_from_config(cfg);
 
-        let mut secrets = vec![token.clone()];
-        let ws_token = crate::onebot::ws_token_from_config(cfg);
-        if !ws_token.is_empty() && ws_token != token {
-            secrets.push(ws_token);
-        }
-        let console_token = context.effective_console_token(cfg);
-        if !console_token.is_empty() {
-            secrets.push(console_token);
-        }
-
         let _workspace_dir = context
             .resolve_path(RuntimeArea::Data, "agents", PathIntent::CreateDirectory)
             .map_err(str::to_string)?;
@@ -559,7 +548,6 @@ impl TurnEngine {
             context: context.clone(),
             ob,
             live,
-            secrets,
             owner_interactions: None,
             use_preview_wake_snapshot: false,
             #[cfg(test)]
@@ -1775,8 +1763,10 @@ impl TurnEngine {
             ) {
                 return Err("conversation already replied or has an unresolved send".into());
             }
-            let mut secrets = self.secrets.clone();
-            secrets.push(probe.turn_token.clone());
+            let mut secrets = crate::pipeline::outbound_secrets(&self.context, &cfg);
+            if !probe.turn_token.is_empty() && !secrets.contains(&probe.turn_token) {
+                secrets.push(probe.turn_token.clone());
+            }
             if crate::pipeline::configured_outbound_violation(&cfg, &line, &secrets).is_some() {
                 return Err("persona failure line blocked by outbound policy".into());
             }
@@ -1897,13 +1887,13 @@ impl TurnEngine {
     fn alert_blocked_reply(&self, cfg: &Value, key: &str) {
         let guard_cfg = self.context.load_config().unwrap_or_else(|_| cfg.clone());
         if !crate::pipeline::outbound_guard_enabled(&guard_cfg)
-            || !crate::settings::INTERCEPT_NOTIFY.switch(cfg)
+            || !crate::settings::INTERCEPT_NOTIFY.switch(&guard_cfg)
         {
             return;
         }
         crate::admin_alert::notify_admin(
             &self.context,
-            cfg,
+            &guard_cfg,
             "blocked-reply",
             &format!("⚠️ 外发内容触发安全校验（疑似含路径、凭据或会话令牌），已拦截未发。（{key}）"),
         );
@@ -1929,13 +1919,35 @@ impl TurnEngine {
         if active.silent {
             return DeliveryOutcome::Ok;
         }
-        let reply_cfg = self.context.load_config().unwrap_or_else(|_| cfg.clone());
+        let ctx = self.context.clone();
+        let fallback_cfg = cfg.clone();
+        let conv_key = key.clone();
+        let (reply_cfg, secrets, silent_for_members) =
+            match tokio::task::spawn_blocking(move || {
+                let reply_cfg = ctx.load_config().unwrap_or(fallback_cfg);
+                let mut secrets = crate::pipeline::outbound_secrets(&ctx, &reply_cfg);
+                if let Ok(Some(token)) = crate::social_state::token(&ctx, &conv_key) {
+                    if !token.is_empty() && !secrets.contains(&token) {
+                        secrets.push(token);
+                    }
+                }
+                let silent_for_members = crate::social_state::role_state(&ctx)
+                    .ok()
+                    .is_some_and(|state| {
+                        state.get("mode").and_then(|m| m.as_str()) == Some("silent")
+                    })
+                    && !crate::chat::is_owner_key(&reply_cfg, &conv_key);
+                (reply_cfg, secrets, silent_for_members)
+            })
+            .await
+            {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    return DeliveryOutcome::Failed(format!("reply check task failed: {err}"));
+                }
+            };
         let audit = crate::pipeline::outbound_guard_enabled(&reply_cfg)
-            && (active.mode != Mode::ClosedAgent || !crate::chat::is_owner_key(cfg, key));
-        let mut secrets = self.secrets.clone();
-        if let Ok(Some(token)) = crate::social_state::token(&self.context, key) {
-            secrets.push(token);
-        }
+            && (active.mode != Mode::ClosedAgent || !crate::chat::is_owner_key(&reply_cfg, key));
         match crate::chat::reply_plan_with_audit(end_kind, text, send_tool_ok, &secrets, audit) {
             crate::chat::Reply::Silent(why) => println!("[chat] {key} 不发送（{why}）"),
             crate::chat::Reply::Blocked(why) => {
@@ -1950,7 +1962,13 @@ impl TurnEngine {
                         if has_token { "或会话令牌" } else { "" }
                     ),
                 );
-                self.alert_blocked_reply(cfg, key);
+                let engine = self.clone();
+                let alert_cfg = reply_cfg.clone();
+                let alert_key = key.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    engine.alert_blocked_reply(&alert_cfg, &alert_key);
+                })
+                .await;
                 println!("[chat] {key} 外发回复未通过安全检查（{why}），已阻断")
             }
             crate::chat::Reply::Stopped => {
@@ -1965,12 +1983,6 @@ impl TurnEngine {
                 }
             }
             crate::chat::Reply::Send(plain) => {
-                let silent_for_members = crate::social_state::role_state(&self.context)
-                    .ok()
-                    .is_some_and(|state| {
-                        state.get("mode").and_then(|m| m.as_str()) == Some("silent")
-                    })
-                    && !crate::chat::is_owner_key(cfg, key);
                 if silent_for_members {
                     crate::activity::append(
                         &self.context,
@@ -3334,6 +3346,7 @@ impl AuthorityCheckError {
     }
 }
 
+#[derive(Debug)]
 enum DeliveryOutcome {
     Ok,
     PausedUnknown(String),
@@ -5467,9 +5480,10 @@ mod tests {
                 }
             }),
         );
-        let engine = TurnEngine::new(&fix.context, &fix.cfg(), false).unwrap();
-        assert!(engine.secrets.contains(&"http-only-secret".to_string()));
-        assert!(engine.secrets.contains(&"ws-only-secret".to_string()));
+        let _engine = TurnEngine::new(&fix.context, &fix.cfg(), false).unwrap();
+        let secrets = crate::pipeline::outbound_secrets(&fix.context, &fix.cfg());
+        assert!(secrets.contains(&"http-only-secret".to_string()));
+        assert!(secrets.contains(&"ws-only-secret".to_string()));
 
         let same = json!({
             "consoleToken": "fixture-console-token",
@@ -5479,10 +5493,9 @@ mod tests {
                 "wsAccessToken": "shared-secret"
             }
         });
-        let same_engine = TurnEngine::new(&fix.context, &same, false).unwrap();
+        let _same_engine = TurnEngine::new(&fix.context, &same, false).unwrap();
         assert_eq!(
-            same_engine
-                .secrets
+            crate::pipeline::outbound_secrets(&fix.context, &same)
                 .iter()
                 .filter(|s| s.as_str() == "shared-secret")
                 .count(),
@@ -5874,6 +5887,193 @@ mod tests {
             ticks.load(std::sync::atomic::Ordering::SeqCst) >= 5,
             "run_harness blocked current_thread tokio reactor while waiting in routes::selected (ticks={})",
             ticks.load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deliver_chat_reply_blocks_dynamic_secrets_added_after_engine_start() {
+        let initial_cfg = json!({
+            "consoleToken": "fixture-initial-console-token",
+            "ownerQQ": 8808,
+            "allow": {"groups": [42]}
+        });
+        let fix = EngineFixture::new("deliver-dynamic-secrets", "chat", initial_cfg.clone());
+        let engine = TurnEngine::new(&fix.context, &initial_cfg, true).unwrap();
+        let payload = TurnPayload::Chat {
+            prompt: crate::chat::Prompt::from("hi"),
+            mode: Mode::Chat,
+            media: vec![],
+            ack: None,
+            before_turn: None,
+        };
+        let mut active = ActiveTurn::new(
+            "group:42",
+            "chat",
+            &initial_cfg,
+            &payload,
+            TurnControl::default_harness(),
+        );
+
+        let db_harness_key = "dyn-db-harness-secret-alpha";
+        crate::settings::apply(
+            &fix.context,
+            crate::settings::HARNESS_API_KEY.key,
+            &json!(db_harness_key),
+            "fixture-admin",
+            "console",
+        )
+        .unwrap();
+        let web_search_key = "dyn-web-search-secret-beta";
+        crate::settings::apply(
+            &fix.context,
+            crate::settings::WEB_SEARCH_API_KEY.key,
+            &json!(web_search_key),
+            "fixture-admin",
+            "console",
+        )
+        .unwrap();
+        let disk_harness_key = "dyn-disk-harness-secret-gamma";
+        std::fs::write(fix.root.join("config/harness-api-key"), disk_harness_key).unwrap();
+        let rotated_console_token = "dyn-rotated-console-secret-delta";
+        std::fs::write(
+            fix.root.join("config/config.json"),
+            json!({
+                "consoleToken": rotated_console_token,
+                "ownerQQ": 8808,
+                "allow": {"groups": [42]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let conv_session_token =
+            crate::social_state::ensure_or_rotate(&fix.context, "group:42", false).unwrap();
+        let other_session_token =
+            crate::social_state::ensure_or_rotate(&fix.context, "group:43", false).unwrap();
+
+        for secret in [
+            db_harness_key,
+            web_search_key,
+            disk_harness_key,
+            rotated_console_token,
+            conv_session_token.as_str(),
+            other_session_token.as_str(),
+        ] {
+            let activity_before = std::fs::read_to_string(fix.root.join("data/qq-activity.log"))
+                .unwrap_or_default()
+                .len();
+            let outcome = engine
+                .deliver_chat_reply(
+                    &mut active,
+                    &initial_cfg,
+                    "completed",
+                    &format!("leaking {secret}"),
+                    false,
+                )
+                .await;
+            assert!(
+                matches!(outcome, DeliveryOutcome::Ok),
+                "blocked reply must return Ok without calling OneBot: {outcome:?}"
+            );
+            let activity_after =
+                std::fs::read_to_string(fix.root.join("data/qq-activity.log")).unwrap_or_default();
+            assert!(
+                activity_after[activity_before..].contains("对外发送已被安全规则拦下"),
+                "expected outbound block in qq-activity.log for secret {secret}: {activity_after}"
+            );
+            assert!(
+                !activity_after.contains(secret),
+                "qq-activity.log must not record blocked secret {secret}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_persona_failure_line_probe_blocks_dynamic_harness_keys() {
+        let initial_cfg = json!({
+            "consoleToken": "fixture-initial-console-token",
+            "ownerQQ": 8808,
+            "allow": {"groups": [42]}
+        });
+        let fix = EngineFixture::new("persona-dynamic-secrets", "reserved2", initial_cfg.clone());
+        let engine = TurnEngine::new(&fix.context, &initial_cfg, true).unwrap();
+        let token = crate::social_state::ensure_or_rotate(&fix.context, "group:42", false).unwrap();
+        let epoch = crate::send_outbox::token_epoch(&token);
+        let payload = TurnPayload::Reserved2 {
+            harness_prompt: "hi".into(),
+            self_identity: None,
+            dispatch_token: None,
+            dispatch_deadline: None,
+            dispatch_wake: None,
+            retries_remaining: Some(false),
+        };
+        let mut active = ActiveTurn::new(
+            "group:42",
+            "atMention",
+            &initial_cfg,
+            &payload,
+            TurnControl::default_harness(),
+        );
+        active.turn_token = token;
+        active.turn_epoch = epoch.clone();
+        active.turn_epochs = vec![epoch.clone()];
+        let recorder = crate::turn_ledger::Recorder::begin_reserved2(
+            &fix.context,
+            "group:42",
+            "harness",
+            "atMention",
+            &epoch,
+            &[],
+        )
+        .unwrap();
+        active.recorder = Some(recorder);
+
+        let write_failure_line = |line: &str| {
+            std::fs::write(
+                fix.root.join("data/personas.json"),
+                json!({
+                    "format": 1, "nextId": 2, "default": "p1", "overrides": {},
+                    "personas": {"p1": {"id": "p1", "activeVersion": 1, "versions": [
+                        {"version": 1, "approved": true, "name": "Fixture", "core": "Speak.", "failureLine": line}
+                    ]}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+
+        let db_harness_key = "dyn-persona-db-harness-key";
+        crate::settings::apply(
+            &fix.context,
+            crate::settings::HARNESS_API_KEY.key,
+            &json!(db_harness_key),
+            "fixture-admin",
+            "console",
+        )
+        .unwrap();
+        write_failure_line(&format!("sorry {db_harness_key}"));
+        let probe = active.probe();
+        let eng = engine.clone();
+        let report_db = tokio::task::spawn_blocking(move || eng.send_persona_failure_line_probe(&probe))
+            .await
+            .unwrap();
+        assert_eq!(
+            report_db.error.as_deref(),
+            Some("persona failure line blocked by outbound policy"),
+            "expected DB harness.apiKey leak to be blocked: {report_db:?}"
+        );
+
+        let disk_harness_key = "dyn-persona-disk-harness-key";
+        std::fs::write(fix.root.join("config/harness-api-key"), disk_harness_key).unwrap();
+        write_failure_line(&format!("sorry {disk_harness_key}"));
+        let probe = active.probe();
+        let eng = engine.clone();
+        let report_disk = tokio::task::spawn_blocking(move || eng.send_persona_failure_line_probe(&probe))
+            .await
+            .unwrap();
+        assert_eq!(
+            report_disk.error.as_deref(),
+            Some("persona failure line blocked by outbound policy"),
+            "expected config/harness-api-key leak to be blocked: {report_disk:?}"
         );
     }
 }

@@ -415,11 +415,8 @@ impl HoldState {
                 }
             }
             if self.has_overflow() {
-                let next_cursor = held_max_seq.unwrap_or(0);
-                self.overflow_cursor_seq = Some(
-                    self.overflow_cursor_seq
-                        .map_or(next_cursor, |c| c.max(next_cursor)),
-                );
+                self.overflow_cursor_seq
+                    .get_or_insert_with(|| held_max_seq.unwrap_or(0));
             }
             return split_seq_batch(mode, cfg, matched);
         }
@@ -3233,6 +3230,81 @@ mod tests {
         assert!(!hold_state.has_pending());
         drop(journal);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn t198_hold_state_flap_holding_later_group_does_not_skip_earlier_overflow() {
+        let mut hold_state = HoldState::with_limit(1);
+        assert_eq!(
+            hold_state.record_hold("group:420042", "group:420042|message:1".into(), Some(1)),
+            HoldOutcome::Held
+        );
+        assert_eq!(
+            hold_state.record_hold("group:420042", "group:420042|message:2".into(), Some(2)),
+            HoldOutcome::Overflowed
+        );
+
+        let cfg = json!({"allow": {"groups": [420042, 420043]}});
+        let live_groups = vec!["group:420042".to_string(), "group:420043".to_string()];
+        let item = |conv: &str, seq: i64| {
+            (
+                seq,
+                inbound::Replayable {
+                    event_key: format!("{conv}|message:{seq}"),
+                    conversation: conv.to_string(),
+                    raw: "{}".to_string(),
+                },
+            )
+        };
+        let saved = vec![
+            item("group:420042", 1),
+            item("group:420042", 2),
+            item("group:420043", 3),
+        ];
+
+        // Drain held seq=1; overflow cursor starts at 1 for overflowed group:420042 seq=2.
+        let (b1, _) = hold_state.drain_next_batch(
+            crate::config::Mode::Reserved2,
+            &cfg,
+            &live_groups,
+            saved.clone(),
+        );
+        assert_eq!(
+            b1.iter().map(|q| q.seq).collect::<Vec<_>>(),
+            vec![Some(1)]
+        );
+        assert_eq!(hold_state.overflow_cursor_seq, Some(1));
+
+        // Config flaps unreadable again and group:420043 seq=3 enters `held`.
+        assert_eq!(
+            hold_state.record_hold("group:420043", "group:420043|message:3".into(), Some(3)),
+            HoldOutcome::Held
+        );
+
+        // Next drain delivers held group:420043 seq=3 first, preserving overflow cursor at 1.
+        let (b2, _) = hold_state.drain_next_batch(
+            crate::config::Mode::Reserved2,
+            &cfg,
+            &live_groups,
+            saved.clone(),
+        );
+        assert_eq!(
+            b2.iter().map(|q| q.item.event_key.as_str()).collect::<Vec<_>>(),
+            ["group:420043|message:3"]
+        );
+        assert_eq!(hold_state.overflow_cursor_seq, Some(1));
+
+        // Subsequent drain must still deliver overflowed group:420042 seq=2 rather than skipping it.
+        let (b3, _) = hold_state.drain_next_batch(
+            crate::config::Mode::Reserved2,
+            &cfg,
+            &live_groups,
+            saved,
+        );
+        assert_eq!(
+            b3.iter().map(|q| q.item.event_key.as_str()).collect::<Vec<_>>(),
+            ["group:420042|message:2"]
+        );
     }
 
     #[test]

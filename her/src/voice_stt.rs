@@ -633,11 +633,19 @@ impl VoiceCore {
                     }
                     if admitted {
                         if state.down {
-                            state.told = true;
+                            if state.episode == episode {
+                                state.told = true;
+                            }
+                            // Even if a stale Episode 1 notice returned after recovery + Episode 2
+                            // started, `state.down` is currently true so we must not mark Episode 2
+                            // told or emit a recovery notice while Episode 2 is down.
                             false
                         } else {
                             // An `Ok`/`Empty` settlement cleared `down` before `told` became true,
                             // so that settlement saw `was_told == false` and skipped the recovery notice.
+                            // Even if a newer episode also started and recovered before this notify
+                            // returned (e.g. its `DOWN_KEY` was rate-limited), emitting `UP_KEY` while
+                            // `!state.down` ensures recovery is not dropped.
                             true
                         }
                     } else {
