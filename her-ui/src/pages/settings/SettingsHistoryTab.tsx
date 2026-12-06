@@ -10,9 +10,9 @@ import { Badge, Button, Callout, Card, CardHeader, Select, TextInput } from '../
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 
-function formatHistoryValue(val: unknown): string {
+function formatHistoryValue(val: unknown, storedNone?: boolean): string {
   if (val === undefined) return '（未定义）';
-  if (val === null) return 'null（默认）';
+  if (val === null) return storedNone ? 'null（已设为空）' : 'null（无存储值）';
   if (typeof val === 'string') return val;
   return JSON.stringify(val);
 }
@@ -149,7 +149,7 @@ export const SettingsHistoryTab: React.FC = () => {
       title: needsConfirm
         ? `确认撤销安全设置 #${entry.entry}（${entry.setting}）？`
         : `确认撤销变更 #${entry.entry}（${entry.setting}）？`,
-      description: `将尝试把 ${entry.setting} 回滚至变更前的旧值：${formatHistoryValue(entry.old)}。\n仅在仍为该设置最新一条变更时允许撤销。`,
+      description: `将尝试把 ${entry.setting} 回滚至变更前的旧值：${formatHistoryValue(entry.old, entry.oldStoredNone)}。\n仅在仍为该设置最新一条变更时允许撤销。`,
       confirmLabel: '确认撤销',
       danger: true,
       onConfirm: async () => {
@@ -356,13 +356,13 @@ export const SettingsHistoryTab: React.FC = () => {
                     <div className="rounded-md bg-subtle/50 px-2.5 py-1.5">
                       <div className="text-micro text-fg-muted">变更前 (old)</div>
                       <pre className="mt-0.5 overflow-x-auto whitespace-pre-wrap break-all font-mono text-micro text-fg-secondary">
-                        {formatHistoryValue(entry.old)}
+                        {formatHistoryValue(entry.old, entry.oldStoredNone)}
                       </pre>
                     </div>
                     <div className="rounded-md bg-subtle/50 px-2.5 py-1.5">
                       <div className="text-micro text-fg-muted">变更后 (new)</div>
                       <pre className="mt-0.5 overflow-x-auto whitespace-pre-wrap break-all font-mono text-micro text-fg">
-                        {formatHistoryValue(entry.new)}
+                        {formatHistoryValue(entry.new, entry.newStoredNone)}
                       </pre>
                     </div>
                   </div>

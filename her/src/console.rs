@@ -296,11 +296,15 @@ pub(crate) struct Request {
 
 const ROLE_POST_MAX_BODY_BYTES: usize = 1_000_000;
 const BOUNDED_POST_MAX_BODY_BYTES: usize = ROLE_POST_MAX_BODY_BYTES;
+const GLOBAL_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const BODY_TOO_LARGE_ERROR: &str = "请求体过大（超过 1MB）";
+const GLOBAL_BODY_TOO_LARGE_ERROR: &str = "请求体过大";
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestReadError {
     Invalid,
+    PayloadTooLarge,
 }
 
 fn parse_query(q: &str) -> HashMap<String, String> {
@@ -346,13 +350,43 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn read_request(stream: &mut TcpStream) -> Result<Request, RequestReadError> {
+    read_request_with_timeouts(
+        stream,
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(30),
+    )
+}
+
+fn apply_read_deadline(
+    stream: &TcpStream,
+    per_read: std::time::Duration,
+    deadline: std::time::Instant,
+) -> Result<(), RequestReadError> {
+    let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+        return Err(RequestReadError::Invalid);
+    };
+    if remaining.is_zero() {
+        return Err(RequestReadError::Invalid);
+    }
+    let slice = per_read
+        .min(remaining)
+        .max(std::time::Duration::from_millis(1));
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-        .map_err(|_| RequestReadError::Invalid)?;
+        .set_read_timeout(Some(slice))
+        .map_err(|_| RequestReadError::Invalid)
+}
+
+fn read_request_with_timeouts(
+    stream: &mut TcpStream,
+    per_read: std::time::Duration,
+    total_deadline: std::time::Duration,
+) -> Result<Request, RequestReadError> {
+    let deadline = std::time::Instant::now() + total_deadline;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     // 先读到头部结束
     loop {
+        apply_read_deadline(stream, per_read, deadline)?;
         let n = stream
             .read(&mut chunk)
             .map_err(|_| RequestReadError::Invalid)?;
@@ -364,6 +398,9 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestReadError> {
             break;
         }
         if buf.len() > 1 << 20 {
+            return Err(RequestReadError::Invalid);
+        }
+        if std::time::Instant::now() >= deadline {
             return Err(RequestReadError::Invalid);
         }
     }
@@ -391,13 +428,17 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestReadError> {
     };
 
     let bounded_json_post = front::is_bounded_json_request(&method, &path);
+    let max_body_bytes = if bounded_json_post {
+        BOUNDED_POST_MAX_BODY_BYTES
+    } else {
+        GLOBAL_MAX_BODY_BYTES
+    };
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut duplicate_framing_header = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
-            if bounded_json_post
-                && matches!(key.as_str(), "content-length" | "transfer-encoding")
+            if matches!(key.as_str(), "content-length" | "transfer-encoding")
                 && headers.contains_key(&key)
             {
                 duplicate_framing_header = true;
@@ -416,88 +457,101 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestReadError> {
         }
     }
 
-    if bounded_json_post && duplicate_framing_header {
+    if duplicate_framing_header {
         return Err(RequestReadError::Invalid);
     }
 
     let declared_length = headers.get("content-length");
     let transfer_encoding = headers.get("transfer-encoding");
-    if bounded_json_post && declared_length.is_some() && transfer_encoding.is_some() {
+    if declared_length.is_some() && transfer_encoding.is_some() {
         return Err(RequestReadError::Invalid);
     }
 
-    if bounded_json_post {
-        if let Some(encoding) = transfer_encoding {
-            // The local console supports exactly one bounded HTTP/1.1 chunked coding on these
-            // JSON POSTs. Other transfer codings are rejected rather than being misread as an
-            // empty body or passed through to a handler.
-            if !encoding.eq_ignore_ascii_case("chunked") {
-                return Err(RequestReadError::Invalid);
-            }
-            let initial_body = &buf[head_end + 4..];
-            return match read_chunked_request_body(
-                stream,
-                initial_body,
-                BOUNDED_POST_MAX_BODY_BYTES,
-            )? {
-                ChunkedRequestBody::Complete(body_bytes) => {
-                    let body = decode_request_body(&path, &body_bytes)?;
-                    Ok(Request {
-                        method, path, query: parse_query(&raw_query), headers, body,
-                        body_too_large: false,
-                    })
-                },
-                ChunkedRequestBody::TooLarge => Ok(Request {
+    if let Some(encoding) = transfer_encoding {
+        // The local console supports exactly one bounded HTTP/1.1 chunked coding.
+        // Other transfer codings are rejected rather than being misread as an
+        // empty body or passed through to a handler.
+        if !encoding.eq_ignore_ascii_case("chunked") {
+            return Err(RequestReadError::Invalid);
+        }
+        let initial_body = &buf[head_end + 4..];
+        return match read_chunked_request_body_with_deadline(
+            stream,
+            initial_body,
+            max_body_bytes,
+            per_read,
+            deadline,
+        )? {
+            ChunkedRequestBody::Complete(body_bytes) => {
+                let body = decode_request_body(&path, &body_bytes)?;
+                Ok(Request {
                     method,
                     path,
                     query: parse_query(&raw_query),
                     headers,
-                    body: String::new(),
-                    body_too_large: true,
-                }),
-            };
-        }
+                    body,
+                    body_too_large: false,
+                })
+            }
+            ChunkedRequestBody::TooLarge => {
+                if bounded_json_post {
+                    Ok(Request {
+                        method,
+                        path,
+                        query: parse_query(&raw_query),
+                        headers,
+                        body: String::new(),
+                        body_too_large: true,
+                    })
+                } else {
+                    Err(RequestReadError::PayloadTooLarge)
+                }
+            }
+        };
     }
 
-    let want = if bounded_json_post {
-        if let Some(value) = declared_length {
-            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(RequestReadError::Invalid);
-            }
-            if decimal_exceeds_limit(value, BOUNDED_POST_MAX_BODY_BYTES) {
-                return Ok(Request {
+    let want = if let Some(value) = declared_length {
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(RequestReadError::Invalid);
+        }
+        if decimal_exceeds_limit(value, max_body_bytes) {
+            return if bounded_json_post {
+                Ok(Request {
                     method,
                     path,
                     query: parse_query(&raw_query),
                     headers,
                     body: String::new(),
                     body_too_large: true,
-                });
-            }
-            value.parse::<usize>().map_err(|_| RequestReadError::Invalid)?
-        } else {
-            0
+                })
+            } else {
+                Err(RequestReadError::PayloadTooLarge)
+            };
         }
+        value.parse::<usize>().map_err(|_| RequestReadError::Invalid)?
     } else {
-        declared_length
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0)
+        0
     };
-    if bounded_json_post && want > BOUNDED_POST_MAX_BODY_BYTES {
-        return Ok(Request {
-            method,
-            path,
-            query: parse_query(&raw_query),
-            headers,
-            body: String::new(),
-            body_too_large: true,
-        });
+    if want > max_body_bytes {
+        return if bounded_json_post {
+            Ok(Request {
+                method,
+                path,
+                query: parse_query(&raw_query),
+                headers,
+                body: String::new(),
+                body_too_large: true,
+            })
+        } else {
+            Err(RequestReadError::PayloadTooLarge)
+        };
     }
 
     let initial_body = &buf[head_end + 4..];
     let initial_len = initial_body.len().min(want);
     let mut body_bytes = initial_body[..initial_len].to_vec();
     while body_bytes.len() < want {
+        apply_read_deadline(stream, per_read, deadline)?;
         let n = stream
             .read(&mut chunk)
             .map_err(|_| RequestReadError::Invalid)?;
@@ -506,6 +560,9 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestReadError> {
         }
         let remaining = want - body_bytes.len();
         body_bytes.extend_from_slice(&chunk[..n.min(remaining)]);
+        if body_bytes.len() < want && std::time::Instant::now() >= deadline {
+            return Err(RequestReadError::Invalid);
+        }
     }
     if path == "/api/memory/acl" && body_bytes.len() != want {
         return Err(RequestReadError::Invalid);
@@ -533,14 +590,23 @@ struct RequestBodyReader<'a> {
     stream: &'a mut TcpStream,
     buffered: Vec<u8>,
     position: usize,
+    per_read: std::time::Duration,
+    deadline: std::time::Instant,
 }
 
 impl<'a> RequestBodyReader<'a> {
-    fn new(stream: &'a mut TcpStream, initial: &[u8]) -> Self {
+    fn new(
+        stream: &'a mut TcpStream,
+        initial: &[u8],
+        per_read: std::time::Duration,
+        deadline: std::time::Instant,
+    ) -> Self {
         Self {
             stream,
             buffered: initial.to_vec(),
             position: 0,
+            per_read,
+            deadline,
         }
     }
 
@@ -549,6 +615,7 @@ impl<'a> RequestBodyReader<'a> {
             self.buffered.drain(..self.position);
             self.position = 0;
         }
+        apply_read_deadline(self.stream, self.per_read, self.deadline)?;
         let mut chunk = [0u8; 4096];
         let count = self
             .stream
@@ -573,6 +640,22 @@ impl<'a> RequestBodyReader<'a> {
                 .copy_from_slice(&self.buffered[self.position..self.position + count]);
             self.position += count;
             written += count;
+        }
+        Ok(())
+    }
+
+    fn read_exact_into(&mut self, dest: &mut Vec<u8>, len: usize) -> Result<(), RequestReadError> {
+        const STEP: usize = 64 * 1024;
+        let mut remaining = len;
+        while remaining > 0 {
+            if self.position == self.buffered.len() {
+                self.fill()?;
+            }
+            let available = self.buffered.len() - self.position;
+            let take = available.min(remaining).min(STEP);
+            dest.extend_from_slice(&self.buffered[self.position..self.position + take]);
+            self.position += take;
+            remaining -= take;
         }
         Ok(())
     }
@@ -607,17 +690,34 @@ impl<'a> RequestBodyReader<'a> {
     }
 }
 
+#[cfg(test)]
 fn read_chunked_request_body(
     stream: &mut TcpStream,
     initial: &[u8],
     max_body_bytes: usize,
+) -> Result<ChunkedRequestBody, RequestReadError> {
+    read_chunked_request_body_with_deadline(
+        stream,
+        initial,
+        max_body_bytes,
+        std::time::Duration::from_secs(10),
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    )
+}
+
+fn read_chunked_request_body_with_deadline(
+    stream: &mut TcpStream,
+    initial: &[u8],
+    max_body_bytes: usize,
+    per_read: std::time::Duration,
+    deadline: std::time::Instant,
 ) -> Result<ChunkedRequestBody, RequestReadError> {
     const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
     const MAX_TRAILER_BYTES: usize = 16 * 1024;
     const MAX_CHUNK_COUNT: usize = 65_536;
     const MAX_CHUNK_FRAMING_BYTES: usize = 512 * 1024;
 
-    let mut reader = RequestBodyReader::new(stream, initial);
+    let mut reader = RequestBodyReader::new(stream, initial, per_read, deadline);
     let mut body = Vec::new();
     let mut chunk_count = 0usize;
     let mut framing_bytes = 0usize;
@@ -684,9 +784,7 @@ fn read_chunked_request_body(
         if chunk_count > MAX_CHUNK_COUNT {
             return Err(RequestReadError::Invalid);
         }
-        let start = body.len();
-        body.resize(start + chunk_size, 0);
-        reader.read_exact(&mut body[start..])?;
+        reader.read_exact_into(&mut body, chunk_size)?;
         let mut delimiter = [0u8; 2];
         reader.read_exact(&mut delimiter)?;
         if delimiter != *b"\r\n" {
@@ -5769,8 +5867,6 @@ pub(crate) fn send_approved_group(
         return Err((403, "approved group send refused".into()));
     }
     let (_, id_s, _) = social_state::parse_key(key).ok_or((400, "invalid group".into()))?;
-    let token = social_state::ensure_or_rotate(context, key, false)
-        .map_err(|e| (503, e.to_string()))?;
     agent::execute_send(
         context,
         &cfg,
@@ -5778,7 +5874,7 @@ pub(crate) fn send_approved_group(
             key,
             kind: "group",
             id_s,
-            token: &token,
+            token: "",
             messages: vec![message.into()],
             reply_ref: String::new(),
             at_user: None,
@@ -6080,14 +6176,43 @@ fn reserve_send_quota(
     now: i64,
     epoch: &str,
 ) -> Result<(), (u16, String)> {
+    reserve_send_quota_with_init(context, cfg, key, count, now, epoch, false).map(|_| ())
+}
+
+/// Atomically reserve quota and ensure the group conversation entry + token for an approved group
+/// send only once the quota check admits it.
+fn reserve_approved_group_send_quota(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    count: usize,
+    now: i64,
+) -> Result<String, (u16, String)> {
+    reserve_send_quota_with_init(context, cfg, key, count, now, "", true)
+}
+
+fn reserve_send_quota_with_init(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    count: usize,
+    now: i64,
+    epoch: &str,
+    init_and_ensure_token: bool,
+) -> Result<String, (u16, String)> {
     let max_min = crate::settings::send::RATE_MIN.integer(cfg);
     let max_hour = crate::settings::send::RATE_HOUR.integer(cfg);
     let n = count as i64;
     ConversationState::for_runtime(context).update_document(|doc| {
-        let conv_typed = doc.conversation(key).ok_or((404, format!("会话不存在：{key}")))?;
-        if !conversation_matches_epoch(&conv_typed, epoch) {
-            return Err((403, "agent token 无效".to_string()));
-        }
+        let conv_typed = if init_and_ensure_token {
+            doc.conversation_or_new_default(context, key)?
+        } else {
+            let conv = doc.conversation(key).ok_or((404, format!("会话不存在：{key}")))?;
+            if !conversation_matches_epoch(&conv, epoch) {
+                return Err((403, "agent token 无效".to_string()));
+            }
+            conv
+        };
         let mut conv_val = conv_typed.to_value();
         let fields = conv_val
             .as_object_mut()
@@ -6120,8 +6245,14 @@ fn reserve_send_quota(
             let keep = times.len() - 500;
             times.drain(0..keep);
         }
-        doc.set_conversation(key, Conversation::from_value(&conv_val).unwrap_or(conv_typed));
-        Ok(())
+        let mut updated = Conversation::from_value(&conv_val).unwrap_or(conv_typed);
+        let token = if init_and_ensure_token {
+            updated.ensure_token()
+        } else {
+            updated.token().unwrap_or("").to_string()
+        };
+        doc.set_conversation(key, updated);
+        Ok(token)
     })
 }
 
@@ -6587,8 +6718,9 @@ fn resume_send_batch(
     send_guard(context, cfg, key, &epoch)?;
     let candidates: Vec<String> = resend.iter().map(|idx| batch.messages[*idx].clone()).collect();
     if candidates.iter().any(|m| m.is_empty()) { return Err((400, "归一化后恢复批次包含空消息".into())); }
+    let secrets = crate::pipeline::outbound_secrets(context, cfg);
     for message in &candidates {
-        if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, message, &[]) {
+        if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, message, &secrets) {
             crate::safe_println!("[console] send-resume 被哨兵拦下：{why}");
             return Err((403, "内容触及敏感词限制，已拦截该次发送".into()));
         }
@@ -6753,7 +6885,7 @@ fn send_message_inner(
             ));
         }
     }
-    let messages = agent::prepare_text_batch(cfg, messages, "send-message")?;
+    let messages = agent::prepare_text_batch(context, cfg, messages, "send-message")?;
     let storage_key = canonical_v2_key(&key).ok_or((400, format!("无效的会话 key：{key}")))?;
     let call = agent::SendCall {
         key: &storage_key,
@@ -6989,6 +7121,7 @@ pub(crate) fn say_voice_fallback_text(
     req: &crate::voice_delivery::TextFallbackRequest<'_>,
 ) -> (u16, Value) {
     let messages = match agent::prepare_text_batch(
+        context,
         cfg,
         vec![req.canonical_text.to_string()],
         "say-voice-fallback",
@@ -7764,10 +7897,16 @@ fn json_tx_result(
         }
         Err(error) => {
             caller.record_config_diff(error.config_diff);
+            let mut body = json!({ "ok": false, "error": error.message });
+            if let Some(committed) = error.committed {
+                if !committed.is_empty() {
+                    body["committed"] = Value::Object(*committed);
+                }
+            }
             (
                 error.status,
                 "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": error.message }).to_string(),
+                body.to_string(),
             )
         }
     }
@@ -9046,6 +9185,17 @@ fn handle_conn_with_migration(
 ) {
     let req = match read_request(&mut stream) {
         Ok(req) => req,
+        Err(RequestReadError::PayloadTooLarge) => {
+            respond(
+                &mut stream,
+                front::ConsoleResponse::from((
+                    413,
+                    "application/json; charset=utf-8".to_string(),
+                    json!({ "ok": false, "error": GLOBAL_BODY_TOO_LARGE_ERROR }).to_string(),
+                )),
+            );
+            return;
+        }
         Err(RequestReadError::Invalid) => return,
     };
     let port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -9162,7 +9312,21 @@ fn audit_snapshot(context: &RuntimeContext) -> Result<Vec<(String, String)>, Str
 /// None when the text is not JSON.
 pub(crate) fn config_registry_free_sha(text: &str) -> Option<String> {
     let document: Value = serde_json::from_str(text).ok()?;
-    Some(sha256_hex(&crate::settings::registry_free(&document).to_string()))
+    Some(sha256_hex(
+        &crate::settings::registry_free(&document).to_string(),
+    ))
+}
+
+/// The digest of a configuration with the specified ordinary registry pointers removed;
+/// None when the text is not JSON.
+pub(crate) fn config_registry_free_sha_for<'a>(
+    text: &str,
+    pointers: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let document: Value = serde_json::from_str(text).ok()?;
+    Some(sha256_hex(
+        &crate::settings::registry_free_for(&document, pointers).to_string(),
+    ))
 }
 
 pub(crate) fn sha256_hex(s: &str) -> String {
@@ -9290,6 +9454,8 @@ fn audit_write(
         if path == "config/config.json" {
             if let Some(sha) = config_registry_free_sha(now) {
                 record["afterRegistryFreeSha"] = json!(sha);
+                record["afterRegistryPointers"] =
+                    json!(crate::settings::ordinary_registry_pointers());
             }
         }
         changed.push(record);
@@ -9375,21 +9541,92 @@ pub fn serve(
         initialized = true;
     }
     let startup = std::sync::Arc::new(std::sync::Mutex::new(initialized));
+    let _revocation_maintenance = spawn_pending_revocation_maintenance(
+        context.clone(),
+        PENDING_REVOCATION_MAINTENANCE_EVERY,
+    );
+    let active_conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
-                let cfg = cfg.clone();
-                let context = context.clone();
-                let startup = startup.clone();
-                let migration = migration.clone();
-                std::thread::spawn(move || {
-                    handle_conn_with_migration(s, cfg, context, startup, Some(migration))
-                });
+                dispatch_accepted_stream(
+                    s,
+                    cfg.clone(),
+                    context.clone(),
+                    startup.clone(),
+                    migration.clone(),
+                    &active_conns,
+                    MAX_CONCURRENT_CONNECTIONS,
+                );
             }
             Err(e) => crate::safe_println!("[console] 接受连接失败：{e}"),
         }
     }
     Ok(())
+}
+
+struct ActiveConnGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl ActiveConnGuard {
+    fn try_acquire(
+        counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        limit: usize,
+    ) -> Option<Self> {
+        let mut current = counter.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter.clone())),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn reject_saturated_connection(mut stream: TcpStream) {
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+    respond(
+        &mut stream,
+        front::ConsoleResponse::from((
+            503,
+            "application/json; charset=utf-8".to_string(),
+            json!({ "ok": false, "error": "服务器连接数已达上限，请稍后再试" }).to_string(),
+        )),
+    );
+}
+
+fn dispatch_accepted_stream(
+    s: TcpStream,
+    cfg: Value,
+    context: RuntimeContext,
+    startup: std::sync::Arc<std::sync::Mutex<bool>>,
+    migration: std::sync::Arc<std::sync::Mutex<Option<crate::memory::MigrationHandle>>>,
+    active_conns: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    max_conns: usize,
+) {
+    let Some(guard) = ActiveConnGuard::try_acquire(active_conns, max_conns) else {
+        reject_saturated_connection(s);
+        return;
+    };
+    if let Err(err) = std::thread::Builder::new().spawn(move || {
+        let _guard = guard;
+        handle_conn_with_migration(s, cfg, context, startup, Some(migration));
+    }) {
+        crate::safe_println!("[console] 无法创建连接处理线程：{err}");
+    }
 }
 
 fn selected_startup_config(context: &RuntimeContext) -> Result<Option<Value>, String> {
@@ -9406,27 +9643,107 @@ fn selected_startup_config(context: &RuntimeContext) -> Result<Option<Value>, St
     }
 }
 
+const PENDING_REVOCATION_MAINTENANCE_EVERY: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Background handle that wakes and joins the periodic revocation-repair thread on drop.
+struct PendingRevocationMaintenanceHandle {
+    /// Leaf stop signal (never held across any other lock or I/O).
+    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for PendingRevocationMaintenanceHandle {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.stop;
+        let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *stopped = true;
+        cv.notify_all();
+        drop(stopped);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn log_pending_revocations_once(context: &RuntimeContext, last_warning: &mut Option<String>) {
+    match social_state::finish_pending_revocations(context) {
+        Ok((revoked, failures)) => {
+            if !revoked.is_empty() {
+                crate::safe_println!(
+                    "[console] finished the revocation an earlier access change left pending: {}",
+                    revoked.join(",")
+                );
+            }
+            if !failures.is_empty() {
+                let warning = format!(
+                    "[console] ⚠️ a pending access revocation did not finish (background maintenance and the next access change retry it): {}",
+                    failures.join("; ")
+                );
+                if last_warning.as_ref() != Some(&warning) {
+                    crate::safe_println!("{warning}");
+                    *last_warning = Some(warning);
+                }
+            } else {
+                *last_warning = None;
+            }
+        }
+        Err(error) => {
+            let warning = format!(
+                "[console] ⚠️ pending access revocations were not checked (background maintenance and the next access change retry them): {error}"
+            );
+            if last_warning.as_ref() != Some(&warning) {
+                crate::safe_println!("{warning}");
+                *last_warning = Some(warning);
+            }
+        }
+    }
+}
+
+/// Periodically finish pending access revocations while the console runs without waiting for
+/// restart or another access change. No-op when nothing is pending or restore recovery is active.
+fn spawn_pending_revocation_maintenance(
+    context: RuntimeContext,
+    interval: std::time::Duration,
+) -> PendingRevocationMaintenanceHandle {
+    let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let thread_stop = std::sync::Arc::clone(&stop);
+    let thread = std::thread::Builder::new()
+        .name("pending-revocations".into())
+        .spawn(move || {
+            let mut last_warning = None;
+            loop {
+                let (lock, cv) = &*thread_stop;
+                let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+                if !*stopped {
+                    let (guard, _) = cv
+                        .wait_timeout(stopped, interval)
+                        .unwrap_or_else(|p| p.into_inner());
+                    stopped = guard;
+                }
+                if *stopped {
+                    break;
+                }
+                drop(stopped);
+                if !crate::restore::recovery_pending(&context) {
+                    log_pending_revocations_once(&context, &mut last_warning);
+                }
+            }
+        })
+        .ok();
+    PendingRevocationMaintenanceHandle { stop, thread }
+}
+
 fn initialize_console(context: &RuntimeContext, cfg: &Value) {
+    crate::backup::sweep_stale_scratch(context, cfg);
     access::harden_selected_state_dir(context);
     // Before the start stamp of config.json is noted: the write-back may change the file.
     finish_settings_write_back(context);
     access::note_config_start(context);
     // #192: an access change cut off between its configuration write and its revocation is finished before the
     // console answers any request.
-    match social_state::finish_pending_revocations(context) {
-        Ok((revoked, failures)) => {
-            if !revoked.is_empty() {
-                crate::safe_println!("[console] finished the revocation an earlier access change left pending: {}", revoked.join(","));
-            }
-            if !failures.is_empty() {
-                crate::safe_println!(
-                    "[console] ⚠️ a pending access revocation did not finish (the next access change retries it first): {}",
-                    failures.join("; ")
-                );
-            }
-        }
-        Err(error) => crate::safe_println!("[console] ⚠️ pending access revocations were not checked (the next access change retries them first): {error}"),
-    }
+    let mut warning = None;
+    log_pending_revocations_once(context, &mut warning);
     // Warm the local sticker cache once at startup without blocking on transient errors.
     if crate::sticker::enabled(cfg) {
         let (cfg, context) = (cfg.clone(), context.clone());
@@ -11923,17 +12240,166 @@ pub(super) mod tests {
 
     #[test]
     fn ticket219_core_console_guards_credential_paths() {
-        let action = include_str!("config_tx.rs")
-            .split_once("pub(crate) fn settings_action(")
-            .unwrap()
-            .1
-            .split_once("/// Chat settings transaction")
-            .unwrap()
-            .0;
-        assert!(
-            action.contains("if setting_is_secret(&path) {")
-                && action.contains("!setting_is_secret(&path)"),
-            "console credential path guard is missing"
+        use crate::config_tx::{
+            commit_chat_settings, is_setting_writable, redact_setting, setting_is_secret,
+            settings_action, SETTINGS_READ_REFUSED, SETTINGS_WRITABLE,
+        };
+
+        let (root, context) = fixture_runtime("credential path guard", "fixture-console-token-219");
+        let mut cfg = context.load_config().unwrap();
+        cfg["gateway"] = json!({
+            "kind": "onebot11",
+            "accessToken": "fixture-gw-http-secret",
+            "wsAccessToken": "fixture-gw-ws-secret",
+        });
+        cfg["snowluma"] = json!({"httpUrl": "http://127.0.0.1:3000", "accessToken": "fixture-sl-secret"});
+        cfg["webSearch"] = json!({"provider": "bing", "apiKey": "fixture-search-cfg-secret"});
+        cfg["relay"] = json!({
+            "credentials": {"0": "fixture-relay-cred"},
+            "auth": {"bearer_token": "fixture-bearer-cred"},
+            "api-keys": {"1": "fixture-apikeys-cred"},
+        });
+        cfg["security"] = json!({"outboundGuard": true, "requirePasswordLocally": false});
+        context
+            .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+            .unwrap();
+        crate::settings::apply(
+            &context,
+            crate::settings::HARNESS_API_KEY.key,
+            &json!("fixture-harness-db-secret"),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        crate::settings::apply(
+            &context,
+            crate::settings::WEB_SEARCH_API_KEY.key,
+            &json!("fixture-search-db-secret"),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+
+        let secret_paths = [
+            "security",
+            "security.outboundGuard",
+            "Security.requirePasswordLocally",
+            "webSearch.apiKey",
+            " webSearch.apiKey ",
+            "harness.apiKey",
+            "console.administratorPassword",
+            "consoleToken",
+            "gateway.accessToken",
+            "gateway.wsAccessToken",
+            "snowluma.accessToken",
+            "relay.credentials",
+            "relay.credentials.0",
+            "relay.auth.bearer_token",
+            "relay.api-keys.1",
+            "upstreams.private_key",
+            "custom.admin_passwd",
+            "custom.client-secret",
+            "custom.secrets",
+            "custom.tokens",
+            "custom.keys",
+            "custom.apikeys",
+            "custom.credential",
+        ];
+        let config_before = std::fs::read(root.0.join("config/config.json")).unwrap();
+        let cfg = context.load_config_document().unwrap();
+        let sentinel_secrets = [
+            "fixture-console-token-219",
+            "fixture-gw-http-secret",
+            "fixture-gw-ws-secret",
+            "fixture-sl-secret",
+            "fixture-search-cfg-secret",
+            "fixture-relay-cred",
+            "fixture-bearer-cred",
+            "fixture-apikeys-cred",
+            "fixture-harness-db-secret",
+            "fixture-search-db-secret",
+        ];
+
+        for path in secret_paths {
+            let trimmed = path.trim();
+            assert!(setting_is_secret(trimmed), "{trimmed} must be classified as secret");
+            assert!(!is_setting_writable(trimmed), "{trimmed} must not be writable");
+
+            let get_err = settings_action("settings-get", &json!({"settingKey": path}), &cfg, &context)
+                .unwrap_err();
+            assert_eq!(get_err.0, 403, "settings-get must refuse {path}");
+            assert_eq!(get_err.1, SETTINGS_READ_REFUSED, "settings-get error for {path}");
+            for secret in sentinel_secrets {
+                assert!(!get_err.1.contains(secret), "settings-get leaked secret for {path}");
+            }
+
+            let set_err = settings_action(
+                "settings-set",
+                &json!({"settingKey": path, "value": "fixture-replacement-secret"}),
+                &cfg,
+                &context,
+            )
+            .unwrap_err();
+            assert_eq!(set_err.0, 403, "settings-set must refuse {path}");
+            for secret in sentinel_secrets {
+                assert!(!set_err.1.contains(secret), "settings-set leaked secret for {path}");
+            }
+
+            let tx_err = commit_chat_settings(
+                "settings-set",
+                &json!({"settingKey": path, "value": "fixture-replacement-secret"}),
+                &cfg,
+                &context,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(tx_err.status, 403, "commit_chat_settings must refuse {path}");
+            for secret in sentinel_secrets {
+                assert!(
+                    !tx_err.message.contains(secret),
+                    "commit_chat_settings leaked secret for {path}"
+                );
+            }
+        }
+
+        assert_eq!(
+            std::fs::read(root.0.join("config/config.json")).unwrap(),
+            config_before,
+            "refused secret writes must leave config.json unchanged"
+        );
+
+        let all = settings_action("settings-get", &json!({}), &cfg, &context).unwrap();
+        let all_json = all.to_string();
+        for secret in sentinel_secrets {
+            assert!(!all_json.contains(secret), "settings-get listing exposed secret");
+        }
+        for key in ["webSearch.apiKey", "harness.apiKey", "console.administratorPassword", "security.outboundGuard", "consoleToken"] {
+            assert!(all["settings"].get(key).is_none(), "settings-get listing included {key}");
+            assert!(
+                !all["writable"].as_array().unwrap().iter().any(|w| w.as_str() == Some(key)),
+                "settings-get writable list included {key}"
+            );
+        }
+        for writable in SETTINGS_WRITABLE {
+            assert!(!setting_is_secret(writable), "{writable} must not match secret rule");
+            assert!(all["settings"].get(writable).is_some(), "missing writable {writable}");
+        }
+
+        let redacted = redact_setting(
+            "socialV2.send",
+            json!({
+                "burstEnabled": true,
+                "apiKey": "fixture-send-key",
+                "nested": {"auth_token": "fixture-nested-token", "keep": 1}
+            }),
+        );
+        assert_eq!(
+            redacted,
+            json!({
+                "burstEnabled": true,
+                "apiKey": "(已隐藏)",
+                "nested": {"auth_token": "(已隐藏)", "keep": 1}
+            })
         );
     }
 
@@ -22257,6 +22723,489 @@ pub(super) mod tests {
         let (st, log) = admin_request(&context, "GET", &format!("/api/schedule/runs/{run_id}/log"), None);
         assert_eq!(st, 200, "GET /api/schedule/runs/{run_id}/log failed: {log}");
         assert_eq!(log["runId"], json!(run_id));
+    }
+
+    fn ticket288_fixture(
+        group_id: u64,
+        onebot: &str,
+        send_cfg: Value,
+        initial_conv: Option<Value>,
+    ) -> (FixtureRoot, RuntimeContext, String) {
+        let key = format!("group:{group_id}");
+        let (root, _) = fixture_runtime(&format!("t288-{group_id}"), "t288-console-token");
+        let cfg = json!({
+            "consoleToken": "t288-console-token",
+            "ownerQQ": 8808,
+            "allow": { "groups": [group_id], "private": ["8808"] },
+            "socialV2": { "enabled": true, "send": send_cfg }
+        });
+        std::fs::write(root.0.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.0.join("data/mode.json"), br#"{"mode":"closed-agent"}"#).unwrap();
+        std::fs::write(
+            root.0.join("dependencies.json"),
+            json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":onebot})
+                .to_string(),
+        )
+        .unwrap();
+        let conversations = match initial_conv {
+            Some(conv) => json!({ (key.clone()): conv }),
+            None => json!({}),
+        };
+        std::fs::write(
+            root.0.join("data/social-v2.json"),
+            json!({ "conversations": conversations }).to_string(),
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        (root, context, key)
+    }
+
+    #[test]
+    fn ticket288_refused_muted_approved_group_send_creates_no_entry_or_token() {
+        let (endpoint, done, gateway) = start_scenario_fake_onebot();
+        let (root_a, ctx_a, key_a) = ticket288_fixture(28801, &endpoint, json!({}), None);
+        let until = crate::parity_clock::now_ms() + 600_000;
+        std::fs::write(
+            root_a.0.join("data/group-mutes.json"),
+            json!({"v":1,"groups":{(key_a.clone()):{"personalUntil":until,"wholeGroup":false,"rev":1,"noticedRev":1,"seq":1}}})
+                .to_string(),
+        )
+        .unwrap();
+        let err_a = send_approved_group(&ctx_a, &key_a, "muted send", "turn-288-mute-a", &|| true)
+            .unwrap_err();
+        assert_eq!(err_a.0, 403, "muted approved send must refuse: {err_a:?}");
+        let state_a = load_social_state_for(&ctx_a).unwrap();
+        assert!(
+            state_a["conversations"].get(&key_a).is_none(),
+            "refused muted send must not create a group entry: {state_a}"
+        );
+
+        let (root_b, ctx_b, key_b) =
+            ticket288_fixture(28802, &endpoint, json!({}), Some(json!({"recentMessages":[]})));
+        std::fs::write(
+            root_b.0.join("data/group-mutes.json"),
+            json!({"v":1,"groups":{(key_b.clone()):{"personalUntil":until,"wholeGroup":false,"rev":1,"noticedRev":1,"seq":1}}})
+                .to_string(),
+        )
+        .unwrap();
+        let err_b = send_approved_group(&ctx_b, &key_b, "muted send", "turn-288-mute-b", &|| true)
+            .unwrap_err();
+        assert_eq!(err_b.0, 403, "muted approved send must refuse: {err_b:?}");
+        let state_b = load_social_state_for(&ctx_b).unwrap();
+        assert!(
+            state_b["conversations"][&key_b]["agentToken"].is_null(),
+            "refused muted send must not mint an agentToken: {state_b}"
+        );
+
+        done.send(()).unwrap();
+        assert!(
+            !gateway
+                .join()
+                .unwrap()
+                .iter()
+                .any(|r| r.path == "/send_group_msg"),
+            "refused muted send must not send a group message"
+        );
+    }
+
+    #[test]
+    fn ticket288_refused_repeat_approved_group_send_creates_no_entry_or_token() {
+        let (endpoint, done, gateway) = start_scenario_fake_onebot();
+        let now = now_ms();
+
+        let (root_a, ctx_a, key_a) = ticket288_fixture(
+            28803,
+            &endpoint,
+            json!({"repeatLimit": 1, "repeatWindowSends": 5}),
+            None,
+        );
+        std::fs::write(
+            root_a.0.join("data/send-outbox.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"k":"intent","batch":"b-288-r1","key":key_a,"epoch":"ep1","kind":"text","messages":["repeated text"],"turnScope":"ep1:prior-turn","t":now}),
+                json!({"k":"confirmed","batch":"b-288-r1","idx":0,"messageId":1,"t":now})
+            ),
+        )
+        .unwrap();
+        let err_a =
+            send_approved_group(&ctx_a, &key_a, "repeated text", "turn-288-rep-a", &|| true)
+                .unwrap_err();
+        assert_eq!(err_a.0, 429, "repeat approved send must refuse: {err_a:?}");
+        let state_a = load_social_state_for(&ctx_a).unwrap();
+        assert!(
+            state_a["conversations"].get(&key_a).is_none(),
+            "refused repeat send must not create a group entry: {state_a}"
+        );
+
+        let (root_b, ctx_b, key_b) = ticket288_fixture(
+            28804,
+            &endpoint,
+            json!({"maxPerTurn": 1}),
+            Some(json!({"recentMessages":[]})),
+        );
+        std::fs::write(
+            root_b.0.join("data/send-outbox.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"k":"intent","batch":"b-288-r2","key":key_b,"epoch":"ep2","kind":"text","messages":["first"],"turnScope":"ep2:turn-288-cap","t":now}),
+                json!({"k":"confirmed","batch":"b-288-r2","idx":0,"messageId":2,"t":now})
+            ),
+        )
+        .unwrap();
+        let err_b =
+            send_approved_group(&ctx_b, &key_b, "second", "turn-288-cap", &|| true)
+                .unwrap_err();
+        assert_eq!(err_b.0, 429, "turn-cap approved send must refuse: {err_b:?}");
+        let state_b = load_social_state_for(&ctx_b).unwrap();
+        assert!(
+            state_b["conversations"][&key_b]["agentToken"].is_null(),
+            "refused turn-cap send must not mint an agentToken: {state_b}"
+        );
+
+        done.send(()).unwrap();
+        assert!(
+            !gateway
+                .join()
+                .unwrap()
+                .iter()
+                .any(|r| r.path == "/send_group_msg"),
+            "refused repeat send must not send a group message"
+        );
+    }
+
+    #[test]
+    fn ticket288_refused_quota_approved_group_send_creates_no_token() {
+        let (endpoint, done, gateway) = start_scenario_fake_onebot();
+        let now = now_ms();
+        let (_root, ctx, key) = ticket288_fixture(
+            28805,
+            &endpoint,
+            json!({"maxSendPerMinute": 1}),
+            Some(json!({"sendTimes": [now]})),
+        );
+        let err = send_approved_group(&ctx, &key, "quota blocked", "turn-288-quota", &|| true)
+            .unwrap_err();
+        assert_eq!(err.0, 429, "quota-exhausted approved send must refuse: {err:?}");
+        let state = load_social_state_for(&ctx).unwrap();
+        assert!(
+            state["conversations"][&key]["agentToken"].is_null(),
+            "refused quota send must not mint an agentToken: {state}"
+        );
+        assert_eq!(state["conversations"][&key]["sendTimes"], json!([now]));
+
+        done.send(()).unwrap();
+        assert!(
+            !gateway
+                .join()
+                .unwrap()
+                .iter()
+                .any(|r| r.path == "/send_group_msg"),
+            "refused quota send must not send a group message"
+        );
+    }
+
+    #[test]
+    fn ticket288_admitted_approved_group_send_creates_entry_and_delivers() {
+        let (endpoint, done, gateway) = start_scenario_fake_onebot();
+        let (_root, ctx, key) = ticket288_fixture(28806, &endpoint, json!({}), None);
+
+        let (status, out) =
+            send_approved_group(&ctx, &key, "approved hello", "turn-288-ok1", &|| true).unwrap();
+        assert_eq!(status, 200, "{out}");
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["sent"], 1, "{out}");
+
+        let state = load_social_state_for(&ctx).unwrap();
+        let token = state["conversations"][&key]["agentToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .expect("admitted send must create group entry with agentToken")
+            .to_string();
+        assert_eq!(
+            state["conversations"][&key]["sendTimes"].as_array().unwrap().len(),
+            1
+        );
+        assert!(
+            state["conversations"][&key]["recentMessages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["text"] == "approved hello")
+        );
+
+        let records = crate::send_outbox::read_records(&ctx).unwrap();
+        let expected_epoch = crate::send_outbox::token_epoch(&token);
+        let expected_scope = format!("{expected_epoch}:turn-288-ok1");
+        assert!(
+            records.iter().any(|r| {
+                r["k"] == "intent"
+                    && r["key"] == key
+                    && r["purpose"] == "approved-group"
+                    && r["epoch"] == expected_epoch
+                    && r["turnScope"] == expected_scope
+            }),
+            "intent must use ensured group epoch and turnScope: {records:?}"
+        );
+
+        let (status2, out2) =
+            send_approved_group(&ctx, &key, "approved follow-up", "turn-288-ok2", &|| true)
+                .unwrap();
+        assert_eq!(status2, 200, "{out2}");
+        let state2 = load_social_state_for(&ctx).unwrap();
+        assert_eq!(
+            state2["conversations"][&key]["agentToken"],
+            json!(token),
+            "subsequent admitted send preserves the existing token"
+        );
+
+        done.send(()).unwrap();
+        let sent_msgs: Vec<_> = gateway
+            .join()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.path == "/send_group_msg")
+            .collect();
+        assert_eq!(sent_msgs.len(), 2);
+    }
+
+    #[test]
+    fn s4_m1_resume_send_batch_blocks_raw_secrets() {
+        let secret = "synthetic-resume-console-secret-888";
+        let (root, _initial_context) = fixture_runtime("s4-m1-resume-secret", secret);
+        let key = "private:7001";
+        let token = "fixture-resume-secret-agent";
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let onebot_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        drop(listener);
+        let mut cfg: Value =
+            serde_json::from_slice(&std::fs::read(root.0.join("config/config.json")).unwrap())
+                .unwrap();
+        cfg["allow"] = json!({"groups": [], "private": ["7001"]});
+        cfg["socialV2"] = json!({"tools": {"sendMessage": true}});
+        cfg["snowluma"] = json!({"httpUrl": onebot_url, "accessToken": "fixture-onebot-tok"});
+        std::fs::write(
+            root.0.join("config/config.json"),
+            serde_json::to_vec_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("data/social-v2.json"),
+            json!({"conversations": { (key): {"agentToken": token} }}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("dependencies.json"),
+            json!({"dsh": "http://127.0.0.1:1", "model": "http://127.0.0.1:1", "onebot": onebot_url})
+                .to_string(),
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let epoch = crate::send_outbox::token_epoch(token);
+        let recorded = crate::recorded_send::Recorded::begin(
+            &context,
+            now_ms,
+            now_ms(),
+            json!({
+                "key": key,
+                "epoch": epoch,
+                "messages": [format!("leak {secret}")],
+                "delays": [0],
+                "replyTo": Value::Null,
+                "atUser": Value::Null,
+                "turnScope": Value::Null
+            }),
+        )
+        .unwrap();
+        let batch_id = recorded.batch_id().to_string();
+        drop(recorded);
+        let cfg = context.load_config().unwrap();
+        let ob = onebot_for_runtime(&context, &cfg).unwrap();
+        let err = resume_send_batch(&context, &cfg, &ob, key, "private", "7001", token, &batch_id)
+            .expect_err("resume_send_batch must block raw secret literal");
+        assert_eq!(err.0, 403, "expected 403 blocking raw secret: {err:?}");
+    }
+
+    #[test]
+    fn s3_m1_unbounded_routes_reject_conflicting_framing_and_oversized_body() {
+        fn send_raw_and_read(raw: &[u8]) -> Result<Request, RequestReadError> {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload = raw.to_vec();
+            let writer = std::thread::spawn(move || {
+                let mut client = TcpStream::connect(addr).unwrap();
+                client.write_all(&payload).unwrap();
+                let _ = client.shutdown(std::net::Shutdown::Write);
+            });
+            let (mut stream, _) = listener.accept().unwrap();
+            let res = read_request(&mut stream);
+            writer.join().unwrap();
+            res
+        }
+
+        for bad in [
+            b"POST /api/socialV2/config HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(),
+            b"POST /api/socialV2/config HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+            b"POST /api/socialV2/config HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n".as_slice(),
+            b"POST /api/socialV2/config HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n".as_slice(),
+        ] {
+            assert!(
+                matches!(send_raw_and_read(bad), Err(RequestReadError::Invalid)),
+                "unbounded route must reject invalid framing: {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        let oversized_cl = format!(
+            "POST /api/socialV2/forward-media HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            GLOBAL_MAX_BODY_BYTES + 1
+        );
+        assert!(
+            matches!(
+                send_raw_and_read(oversized_cl.as_bytes()),
+                Err(RequestReadError::PayloadTooLarge)
+            ),
+            "oversized Content-Length on BodyLimit::None route must be rejected before routing"
+        );
+
+        let oversized_chunk = format!(
+            "POST /api/socialV2/config HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            GLOBAL_MAX_BODY_BYTES + 1
+        );
+        assert!(
+            matches!(
+                send_raw_and_read(oversized_chunk.as_bytes()),
+                Err(RequestReadError::PayloadTooLarge)
+            ),
+            "oversized chunked body on BodyLimit::None route must be rejected"
+        );
+    }
+
+    #[test]
+    fn s3_l1_read_request_enforces_cumulative_slowloris_deadline() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let header = b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            for byte in header.chunks(1) {
+                if client.write_all(byte).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        });
+        let (mut stream, _) = listener.accept().unwrap();
+        let result = read_request_with_timeouts(
+            &mut stream,
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(120),
+        );
+        let _ = writer.join();
+        assert!(
+            matches!(result, Err(RequestReadError::Invalid)),
+            "slowloris byte-trickle exceeding total deadline must fail even when per-read timeout is higher"
+        );
+    }
+
+    #[test]
+    fn s3_l1_serve_caps_concurrent_connections_with_503() {
+        let (_root, context) = fixture_runtime("s3-l1-conn-cap", "fixture-conn-cap-token");
+        let cfg = context.load_config().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let active_srv = active.clone();
+        let startup = std::sync::Arc::new(std::sync::Mutex::new(true));
+        let migration = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = stop.clone();
+
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        dispatch_accepted_stream(
+                            s,
+                            cfg.clone(),
+                            context.clone(),
+                            startup.clone(),
+                            migration.clone(),
+                            &active_srv,
+                            2,
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let held1 = TcpStream::connect(addr).unwrap();
+        let held2 = TcpStream::connect(addr).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while active.load(std::sync::atomic::Ordering::Acquire) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let mut third = TcpStream::connect(addr).unwrap();
+        third.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        third.write_all(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        let _ = std::io::Read::read_to_string(&mut third, &mut resp);
+        drop(held1);
+        drop(held2);
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = server.join();
+        assert!(
+            resp.starts_with("HTTP/1.1 503 "),
+            "saturated server must return 503 instead of spawning unbounded threads: {resp:?}"
+        );
+    }
+
+    #[test]
+    fn s2_l1_auth_change_password_throttles_repeated_wrong_current_passwords() {
+        let (_root, context) = fixture_runtime("s2-l1-change-pw-throttle", BROWSER_FIXTURE_TOKEN);
+        let pw = "初始正确密码-123";
+        crate::console_auth::first_run(&context, BROWSER_FIXTURE_TOKEN, pw, "administrator").unwrap();
+        let cookie = cookie_pair(&browser_reply(
+            &context,
+            &post_browser_auth("/api/auth/login", None, json!({"password": pw})),
+        ));
+
+        for attempt in 1..=5 {
+            let reply = browser_reply(
+                &context,
+                &post_browser_auth(
+                    "/api/auth/change-password",
+                    Some(&cookie),
+                    json!({"currentPassword": "wrong-current-password", "newPassword": "新密码-987654"}),
+                ),
+            );
+            assert_eq!(
+                reply.status, 401,
+                "attempt {attempt} wrong currentPassword should return 401: {}",
+                reply.body
+            );
+        }
+
+        let throttled = browser_reply(
+            &context,
+            &post_browser_auth(
+                "/api/auth/change-password",
+                Some(&cookie),
+                json!({"currentPassword": pw, "newPassword": "新密码-987654"}),
+            ),
+        );
+        assert_eq!(
+            throttled.status, 429,
+            "6th change-password attempt after 5 failures must be throttled with 429: {}",
+            throttled.body
+        );
     }
 
     mod memory_ticket17_tests { include!("memory_ticket17_tests.rs"); }

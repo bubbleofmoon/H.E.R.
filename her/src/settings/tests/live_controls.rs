@@ -119,6 +119,49 @@ fn settings_batch_sticker_chat_spelling_writes_the_live_sticker_switch() {
 }
 
 #[test]
+fn settings_batch_legacy_sticker_enabled_in_config_warns_once_at_load() {
+    const WORKER: &str = "HER_LEGACY_STICKER_WARNING_TEST_WORKER";
+    if std::env::var_os(WORKER).is_some() {
+        let (root, context) = settings_fixture("legacy sticker warning");
+        assert!(crate::sticker::enabled(&context.load_config().unwrap()));
+        assert!(context.load_config_document().is_ok());
+
+        for value in [json!(false), json!(true), Value::Null] {
+            write_config(&root, |cfg| {
+                cfg["socialV2"]["sticker"]["stickerEnabled"] = value;
+            });
+            assert!(crate::sticker::enabled(&context.load_config().unwrap()));
+            assert!(context.load_config_document().is_ok());
+        }
+        return;
+    }
+
+    let output = crate::subprocess::command_without_console(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "console::tests::settings_tests::live_controls::settings_batch_legacy_sticker_enabled_in_config_warns_once_at_load",
+            "--nocapture",
+        ])
+        .env(WORKER, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{stderr}\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let warnings: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("socialV2.sticker.stickerEnabled"))
+        .collect();
+    assert_eq!(
+        warnings,
+        ["[settings] socialV2.sticker.stickerEnabled in config.json has no effect; use socialV2.sticker.enabled"]
+    );
+}
+
+#[test]
 fn settings_batch_alert_uses_live_limits_without_clearing_spent_budget() {
     use crate::admin_alert::{AlertLimiter, AlertVerdict};
     let (_root, context) = settings_fixture("settings live alert limits");

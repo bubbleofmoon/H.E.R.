@@ -628,6 +628,33 @@ pub(crate) fn send_owner_approval_notice(
 }
 
 #[cfg(test)]
+pub(crate) fn reset_limiters_for_test() {
+    *shared_limiter().lock().unwrap_or_else(|p| p.into_inner()) = AlertLimiter::new();
+    *notice_limiter().lock().unwrap_or_else(|p| p.into_inner()) = AlertLimiter::new();
+    *memory_limiter().lock().unwrap_or_else(|p| p.into_inner()) = AlertLimiter::new();
+}
+
+/// Resets process-global alert limiters for the duration of a test so shared-binary
+/// unit runs under `--features parity-clock` cannot exhaust sibling tests' caps.
+#[cfg(test)]
+pub(crate) struct LimiterResetGuard;
+
+#[cfg(test)]
+impl LimiterResetGuard {
+    pub(crate) fn new() -> Self {
+        reset_limiters_for_test();
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for LimiterResetGuard {
+    fn drop(&mut self) {
+        reset_limiters_for_test();
+    }
+}
+
+#[cfg(test)]
 #[path = "release_notice_tests.rs"]
 mod release_notice_tests;
 

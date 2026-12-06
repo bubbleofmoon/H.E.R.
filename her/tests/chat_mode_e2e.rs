@@ -3264,3 +3264,98 @@ fn t541_e2e_replay_reuses_journal_transcript_after_cache_eviction() {
         "replay must make 0 extra HTTP STT requests"
     );
 }
+
+#[test]
+fn t198_chat_and_closed_agent_hold_and_replay_across_unreadable_config() {
+    let mut rig = Rig::new(
+        "t198-hold-chat-ca",
+        Seed {
+            config: json!({
+                "allow": {"groups": [], "private": []},
+                "allowAllWhenEmpty": true,
+            }),
+            ..Seed::default()
+        },
+    );
+    rig.start();
+
+    // 1. Chat mode with allowAllWhenEmpty: break config.json, send a group message, restore config.json.
+    let cfg_path = rig.root.join("config/config.json");
+    let saved_cfg = fs::read(&cfg_path).expect("read config.json");
+    fs::write(&cfg_path, "{ unreadable for t198 chat").expect("break config.json");
+
+    rig.push(group_event(
+        19801,
+        1001,
+        "tester",
+        "",
+        vec![text_seg("chat while unreadable")],
+    ));
+    assert!(
+        wait_for(LONG, || {
+            let Ok(db) = rusqlite::Connection::open_with_flags(
+                rig.root.join("data/inbound.db"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ) else {
+                return false;
+            };
+            db.query_row(
+                "SELECT stage FROM inbound_events WHERE event_key = ?1",
+                [format!("{GROUP_KEY}|message:19801")],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .as_deref()
+                == Some("received")
+        }),
+        "chat mode must journal and hold inbound message while config.json is unreadable"
+    );
+
+    fs::write(&cfg_path, &saved_cfg).expect("restore config.json");
+    assert_eq!(
+        rig.wait_texts(GROUP_KEY, 2),
+        vec![ACK.to_string(), "synthetic reply".to_string()],
+        "held chat message must replay and reply once config.json is readable again"
+    );
+
+    // 2. Switch to closed-agent mode (where allow.private is empty, only ownerQQ is admitted):
+    // break config.json, send owner private message, restore config.json, verify replay.
+    let (status, body) = rig.console("POST", "/api/mode", Some(&json!({"mode": "closed-agent"})));
+    assert_eq!(status, 200, "{body}");
+
+    let saved_ca_cfg = fs::read(&cfg_path).expect("read closed-agent config.json");
+    fs::write(&cfg_path, "{ unreadable for t198 closed-agent").expect("break config.json");
+
+    rig.push(private_event(
+        19802,
+        OWNER,
+        "owner",
+        vec![text_seg("closed-agent while unreadable")],
+    ));
+    assert!(
+        wait_for(LONG, || {
+            let Ok(db) = rusqlite::Connection::open_with_flags(
+                rig.root.join("data/inbound.db"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ) else {
+                return false;
+            };
+            db.query_row(
+                "SELECT stage FROM inbound_events WHERE event_key = ?1",
+                [format!("{OWNER_KEY}|message:19802")],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .as_deref()
+                == Some("received")
+        }),
+        "closed-agent mode must journal and hold owner message while config.json is unreadable"
+    );
+
+    fs::write(&cfg_path, &saved_ca_cfg).expect("restore closed-agent config.json");
+    assert_eq!(
+        rig.wait_texts(OWNER_KEY, 2),
+        vec![ACK.to_string(), "synthetic reply".to_string()],
+        "held closed-agent message must replay and reply once config.json is readable again"
+    );
+}

@@ -295,8 +295,10 @@ fn store(
 /// scope is canonical, its source is eligible (`access`, `migration` and `switch-rollback` are excluded), and the store
 /// is version 2. A later audit row for the same conversation and setting, a changed stored value, or a prior value
 /// the registry cannot store also gives 409. An old value of JSON null is restored where the global setting has no
-/// default. An absent old row removes the stored value and needs no admission. Restoring a row requires admission.
-/// A successful undo writes one scoped audit row with source `undo`.
+/// default. An absent old row removes the stored value and needs no admission. Restoring a row requires admission
+/// under the loaded runtime configuration (`conversation_admitted` on `load_config`, returning 503 when it is
+/// unavailable or cannot be normalized, matching conversation set and reset). A successful undo writes one scoped
+/// audit row with source `undo`.
 pub(super) fn undo_entry(
     conn: &Connection,
     context: &RuntimeContext,
@@ -332,11 +334,12 @@ pub(super) fn undo_entry(
         })
         .transpose()?;
     if restored.is_some() {
-        // Only an admitted conversation gets a value: an undo that would store one checks admission on the configuration
-        // as it stands (the caller holds the configuration gate), as a set does; one that removes a value stays allowed.
-        let admitted = held_configuration(conn, context)?
-            .is_some_and(|(effective, configured)| admitted_held(&effective, &configured, &conversation));
-        if !admitted {
+        // Only an admitted conversation gets a value: an undo that would store one checks admission with
+        // `conversation_admitted` on `load_config` (the caller holds the configuration gate), returning 503 when the
+        // runtime configuration cannot be loaded or normalized, as a set or reset does; one that removes a value stays
+        // allowed.
+        let cfg = context.load_config().map_err(|_| (503, CONFIG_ERROR.to_string()))?;
+        if !conversation_admitted(&cfg, &conversation) {
             return Err((409, NOT_ADMITTED_ERROR.to_string()));
         }
     }
@@ -408,8 +411,9 @@ pub(super) fn clear_unadmitted(conn: &Connection, context: &RuntimeContext) -> R
 /// when it applies (its global setting's), type and options (`SettingKind::view`), default and global setting; and
 /// each conversation that is admitted (`admitted`, which the caller works out from the configuration) or holds a
 /// stored value, sorted by key. Per conversation: whether it is admitted, and per setting the stored value (`null` when
-/// none) and `value`, the stored value or else the global setting's value on the loader's document. `storeError` says
-/// why stored values cannot be read.
+/// none), `storedNone` (`true` when `null` is explicitly stored to override the global default rather than unset), and
+/// `value`, the stored value or else the global setting's value on the loader's document. `storeError` says why stored
+/// values cannot be read.
 pub(super) fn build_view(
     document: &Value,
     values: &[Stored],
@@ -444,8 +448,12 @@ pub(super) fn build_view(
                     .iter()
                     .find(|stored| stored.setting.key == setting.key && stored.conversation == *conversation)
                     .map(|stored| stored.value.clone());
+                let stored_none = stored.as_ref().is_some_and(Value::is_null);
                 let value = stored.clone().unwrap_or_else(|| setting.global.read(document));
-                entries.insert(setting.key.to_string(), json!({"stored": stored, "value": value}));
+                entries.insert(
+                    setting.key.to_string(),
+                    json!({"stored": stored, "storedNone": stored_none, "value": value}),
+                );
             }
             json!({"conversation": conversation, "admitted": admitted.contains(conversation), "settings": entries})
         })

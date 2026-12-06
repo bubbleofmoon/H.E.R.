@@ -87,7 +87,7 @@ pub(crate) use registry::{
     VOICE_TTS_TIMEOUT_MS,
     COLLECT_BYTES, COLLECT_ENABLED,
     COLLECT_HOUR, COLLECT_MINUTE, COLLECT_REMARK, MEDIA_BYTES, MEDIA_COUNT, MEDIA_PIXELS, STICKERS_ENABLED,
-    STICKERS_IN_PROMPT, STICKERS_LIST, STICKERS_PROMPT_COUNT, STICKERS_TTL, ALERT_HOURLY_CAP, ALERT_KEY_WINDOW,
+    STICKERS_IN_PROMPT, STICKERS_LIST, STICKERS_PROMPT_COUNT, STICKERS_TTL, warn_legacy_sticker_enabled, ALERT_HOURLY_CAP, ALERT_KEY_WINDOW,
     GATEWAY_KIND, GATEWAY_SILENCE_WARN,
 };
 #[cfg(test)]
@@ -96,7 +96,7 @@ pub(crate) use store::{
     FAIL_UNDO_LOOK, FAIL_WRITE_BACK, NEWER_SCHEMA_ERROR, PANIC_BEFORE_COMMIT, WAL_SWITCH_BUSY,
 };
 pub(crate) use store::{
-    apply, apply_changes, apply_checked_endpoint, apply_conversation,
+    apply, apply_changes, apply_checked_endpoint, apply_conversation, apply_schedule,
     archive_effective_model_endpoint, archive_known_secrets, archive_model_endpoint_override,
     backup_source,
     canonical_conversation, check_store_schema, classify_archive_model_endpoint_override,
@@ -105,11 +105,11 @@ pub(crate) use store::{
     harness_credential, has_endpoint_credentials,
     has_stored_setting, has_stored_values, history, holds_any,
     inspect_store, keep_file_members, keep_registry_values, last_good_text, migrate_store_v2,
-    mirror_into, models_snapshot, open_store_for_write, overlay, overlay_checked, overlay_values,
-    place_changes, preview, read_archive_scrubbed_hashes, read_archive_secrets,
-    read_archive_values, read_store,
-    record_setting_change, redact_route_array, registry_free, reset, reset_conversation,
-    resolve_config, resolve_live_batch, resolve_model_endpoint_and_key, restore_gate,
+    mirror_into, models_snapshot, open_store_for_write, ordinary_registry_pointers, overlay,
+    overlay_checked, overlay_values, place_changes, preview, read_archive_scrubbed_hashes,
+    read_archive_secrets, read_archive_values, read_store, record_setting_change,
+    redact_route_array_with_hashes, registry_free, registry_free_for, reset, reset_conversation, resolve_config, resolve_live_batch, resolve_model_endpoint_and_key,
+    restore_gate, route_redaction_material,
     schema_version_checked, scrub_archived_config_endpoint,
     scrub_restored_settings_db,
     secret_revision, secret_value, security_restore, store_mark, store_path, store_schema_version,

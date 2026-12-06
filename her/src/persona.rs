@@ -32,6 +32,106 @@ const PARTS: [&str; 5] = ["core", "notes", "compact", "names", "traits"];
 /// Never acquire `social-v2.lock` while holding `personas.lock`, and never hold across `.await`.
 static GATE: Mutex<()> = Mutex::new(());
 
+/// Leaf lock guarding the per-runtime `personas.json` wake-names cache.
+/// Lock order: `social-v2.lock -> personas.lock -> WAKE_NAMES_CACHE` (pure leaf: never acquires
+/// any other lock, performs I/O, or awaits while held).
+static WAKE_NAMES_CACHE: Mutex<Option<std::collections::HashMap<std::path::PathBuf, WakeNamesSlot>>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LibraryStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[derive(Clone, Default)]
+struct WakeNamesIndex {
+    default: Option<String>,
+    overrides: std::collections::HashMap<String, String>,
+    by_persona: std::collections::HashMap<String, Vec<String>>,
+}
+
+#[derive(Default)]
+struct WakeNamesSlot {
+    generation: u64,
+    cached: Option<(LibraryStamp, WakeNamesIndex)>,
+}
+
+impl WakeNamesIndex {
+    fn from_doc(raw: &Value) -> Self {
+        if !has_valid_library_shape(raw) {
+            return Self::default();
+        }
+        let default = raw["default"].as_str().map(str::to_string);
+        let overrides = raw["overrides"]
+            .as_object()
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(key, value)| value.as_str().map(|id| (key.clone(), id.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let by_persona = raw["personas"]
+            .as_object()
+            .map(|all| {
+                all.iter()
+                    .filter(|(_, entry)| entry.is_object())
+                    .filter_map(|(id, entry)| active(entry).map(|found| (id.clone(), active_wake_names(found))))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { default, overrides, by_persona }
+    }
+
+    fn for_key(&self, key: &str) -> Vec<String> {
+        let Some(id) = self.overrides.get(key).or(self.default.as_ref()) else {
+            return Vec::new();
+        };
+        self.by_persona.get(id).cloned().unwrap_or_default()
+    }
+}
+
+fn has_valid_library_shape(doc: &Value) -> bool {
+    doc["format"] == 1
+        && doc["personas"].is_object()
+        && doc["overrides"].is_object()
+        && doc["nextId"].is_u64()
+}
+
+fn active_wake_names(found: &Value) -> Vec<String> {
+    let listed: Vec<&str> = match found["names"].as_array() {
+        Some(names) => names.iter().filter_map(Value::as_str).collect(),
+        None => found["name"].as_str().into_iter().collect(),
+    };
+    listed
+        .into_iter()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn library_stamp(context: &RuntimeContext) -> Result<Option<LibraryStamp>, ()> {
+    let path = context
+        .resolve_path(RuntimeArea::Data, FILE, crate::runtime::PathIntent::ReadOptionalFile)
+        .map_err(|_| ())?;
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(meta) if !crate::guarded_file::is_link(&meta) && meta.is_file() => Ok(Some(LibraryStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })),
+        Ok(_) | Err(_) => Err(()),
+    }
+}
+
+fn invalidate_wake_names_cache(context: &RuntimeContext) {
+    let mut guard = WAKE_NAMES_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    let cache = guard.get_or_insert_with(std::collections::HashMap::new);
+    let slot = cache.entry(context.runtime_root().to_path_buf()).or_default();
+    slot.generation = slot.generation.wrapping_add(1);
+    slot.cached = None;
+}
+
 type Failure = (u16, String);
 
 /// Checked by every write before the library lock is taken; the returned guard is held until the
@@ -83,7 +183,7 @@ pub fn load(context: &RuntimeContext) -> Result<Value, Failure> {
     let Some(text) = text else { return Ok(empty()) };
     let doc: Value = serde_json::from_str(text.strip_prefix('\u{FEFF}').unwrap_or(&text))
         .map_err(|_| fail(503, "persona library is damaged"))?;
-    if doc["format"] != 1 || !doc["personas"].is_object() || !doc["overrides"].is_object() || !doc["nextId"].is_u64() {
+    if !has_valid_library_shape(&doc) {
         return Err(fail(503, "persona library is damaged"));
     }
     Ok(doc)
@@ -114,6 +214,7 @@ fn mutate<T>(context: &RuntimeContext, authority: Authority<'_>, change: impl Fn
     context
         .write_atomic(RuntimeArea::Data, FILE, &bytes)
         .map_err(|_| fail(500, "persona library could not be written"))?;
+    invalidate_wake_names_cache(context);
     Ok(out)
 }
 
@@ -436,7 +537,11 @@ pub fn duplicate(context: &RuntimeContext, body: &Value, authority: Authority<'_
     mutate(context, authority, |doc| {
         let source = persona(doc, &id)?;
         let from = active(source).or_else(|| latest(source)).cloned().ok_or_else(|| fail(409, "persona has no versions"))?;
-        let mut next = build(&from, &json!({"name": body["name"]}), 1, "duplicate")?;
+        let mut patch = json!({"name": body["name"], "names": Value::Null});
+        if let Some(names) = body.get("names") {
+            patch["names"] = names.clone();
+        }
+        let mut next = build(&from, &patch, 1, "duplicate")?;
         if name_taken(doc, next["name"].as_str().unwrap_or(""), None) {
             return Err(fail(409, "persona name already exists"));
         }
@@ -483,7 +588,8 @@ pub fn assign(context: &RuntimeContext, body: &Value, authority: Authority<'_>) 
     // Every conversation whose persona changed, plus any whose earlier re-brief failed, is due:
     // `rebriefDue` {key: stamp} survives a failed or interrupted re-brief, so any later assignment
     // (repeating the same one included) re-runs it.
-    let (result, due, stamp) = mutate(context, authority, |doc| {
+    let (result, due, stamp, before_assignments, after_assignments) = mutate(context, authority, |doc| {
+        let before_assignments = AssignmentSnapshot::from_doc(doc);
         let old_default = doc["default"].as_str().map(str::to_string);
         let old_target = target.as_deref().and_then(|key| effective_id(doc, key));
         let before: Vec<Option<String>> = keys.iter().map(|key| effective_id(doc, key)).collect();
@@ -519,6 +625,7 @@ pub fn assign(context: &RuntimeContext, body: &Value, authority: Authority<'_>) 
             }
         }
         let view: &Value = doc;
+        let after_assignments = AssignmentSnapshot::from_doc(view);
         let mut due: Vec<String> = keys
             .iter()
             .zip(before)
@@ -540,9 +647,10 @@ pub fn assign(context: &RuntimeContext, body: &Value, authority: Authority<'_>) 
         for key in &due {
             doc["rebriefDue"][key.as_str()] = json!(stamp);
         }
-        Ok((result, due, stamp))
+        Ok((result, due, stamp, before_assignments, after_assignments))
     })?;
     // The library lock and the authority guard are released before the social gate is taken.
+    clear_switched_drop_names(context, &before_assignments, &after_assignments)?;
     let mut rebriefed = Vec::new();
     let mut failed = Vec::new();
     let mut settled = Vec::new();
@@ -637,6 +745,74 @@ fn effective_id(doc: &Value, key: &str) -> Option<String> {
     doc["overrides"].get(key).and_then(Value::as_str).or_else(|| doc["default"].as_str()).map(str::to_string)
 }
 
+struct AssignmentSnapshot {
+    default: Option<String>,
+    overrides: std::collections::HashMap<String, String>,
+}
+
+impl AssignmentSnapshot {
+    fn from_doc(doc: &Value) -> Self {
+        let default = doc["default"].as_str().map(str::to_string);
+        let overrides = doc["overrides"]
+            .as_object()
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|id| (k.clone(), id.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { default, overrides }
+    }
+
+    fn effective(&self, key: &str) -> Option<&str> {
+        self.overrides
+            .get(key)
+            .map(String::as_str)
+            .or(self.default.as_deref())
+    }
+}
+
+fn has_non_empty_drop_names(conv: &crate::conversation_state::Conversation) -> bool {
+    conv.wake_config().is_some_and(|wc| {
+        wc.triggers()
+            .drop_names_raw()
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    })
+}
+
+fn clear_switched_drop_names(
+    context: &RuntimeContext,
+    before: &AssignmentSnapshot,
+    after: &AssignmentSnapshot,
+) -> Result<(), Failure> {
+    let state = crate::conversation_state::ConversationState::for_runtime(context);
+    let preview = state.read_optional_document()?;
+    let needs_clear = preview.conversations().any(|(key, conv)| {
+        before.effective(key) != after.effective(key) && has_non_empty_drop_names(&conv)
+    });
+    if !needs_clear {
+        return Ok(());
+    }
+    state.update_document(|doc| {
+        for key in doc.conversation_keys() {
+            if before.effective(&key) == after.effective(&key) {
+                continue;
+            }
+            let Some(mut conv) = doc.conversation(&key) else {
+                continue;
+            };
+            if !has_non_empty_drop_names(&conv) {
+                continue;
+            }
+            conv.wake_config_mut()
+                .mutate_triggers(|tr| tr.set_drop_names_raw(json!([])));
+            doc.set_conversation(key, conv);
+        }
+        Ok(())
+    })
+}
+
 /// The active assignment and approved identity used to detect a new briefing generation.
 pub(crate) fn briefing_identity(context: &RuntimeContext, key: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
@@ -688,6 +864,20 @@ pub(crate) fn format_block(name: &str, body: &str, limit: usize) -> String {
     format!("【人设】{name}\n{body}\n\n")
 }
 
+#[cfg(test)]
+static WAKE_NAMES_PARSES: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn wake_names_parse_count(context: &RuntimeContext) -> usize {
+    let root = context.runtime_root();
+    WAKE_NAMES_PARSES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|path| path.as_path() == root)
+        .count()
+}
+
 /// Resolves the active approved persona (or unavailability) for `key`.
 pub(crate) fn lookup(context: &RuntimeContext, key: &str) -> PersonaLookup {
     if !applies(context) {
@@ -712,11 +902,7 @@ pub(crate) fn lookup(context: &RuntimeContext, key: &str) -> PersonaLookup {
             }
         }
     };
-    if raw["format"] != 1
-        || !raw["personas"].is_object()
-        || !raw["overrides"].is_object()
-        || !raw["nextId"].is_u64()
-    {
+    if !has_valid_library_shape(&raw) {
         return match effective_id(&raw, key) {
             Some(id) => PersonaLookup::Unavailable {
                 id: Some(id),
@@ -747,16 +933,7 @@ pub(crate) fn lookup(context: &RuntimeContext, key: &str) -> PersonaLookup {
         .map(str::trim)
         .filter(|c| !c.is_empty())
         .map(str::to_string);
-    let listed: Vec<&str> = match found["names"].as_array() {
-        Some(names) => names.iter().filter_map(Value::as_str).collect(),
-        None => found["name"].as_str().into_iter().collect(),
-    };
-    let names = listed
-        .into_iter()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(str::to_string)
-        .collect();
+    let names = active_wake_names(found);
     PersonaLookup::Active(ActivePersona {
         id,
         name,
@@ -814,12 +991,49 @@ pub(crate) fn active_neediness(context: &RuntimeContext, _cfg: &Value, key: &str
 
 /// The wake words the conversation's persona declares (`wake_words.rs`): the active version's `names`,
 /// or its name when a version has no list; empty outside companion modes, without an assigned persona
-/// or with a damaged library.
+/// or with a damaged library. Cached per runtime keyed by `personas.json` stamp (`len`, `modified`)
+/// and invalidated on library writes.
 pub(crate) fn wake_names(context: &RuntimeContext, key: &str) -> Vec<String> {
-    match lookup(context, key) {
-        PersonaLookup::Active(persona) => persona.names,
-        PersonaLookup::Unassigned | PersonaLookup::Unavailable { .. } => Vec::new(),
+    if !applies(context) {
+        return Vec::new();
     }
+    let Ok(Some(stamp)) = library_stamp(context) else {
+        invalidate_wake_names_cache(context);
+        return Vec::new();
+    };
+    let root = context.runtime_root().to_path_buf();
+    let gen_before = {
+        let mut guard = WAKE_NAMES_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        let cache = guard.get_or_insert_with(std::collections::HashMap::new);
+        let slot = cache.entry(root.clone()).or_default();
+        if let Some((cached_stamp, index)) = &slot.cached {
+            if *cached_stamp == stamp {
+                return index.for_key(key);
+            }
+        }
+        slot.generation
+    };
+    let Ok(Some(text)) = context.read_optional_text(RuntimeArea::Data, FILE) else {
+        invalidate_wake_names_cache(context);
+        return Vec::new();
+    };
+    #[cfg(test)]
+    WAKE_NAMES_PARSES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(root.clone());
+    let index = serde_json::from_str::<Value>(text.strip_prefix('\u{FEFF}').unwrap_or(&text))
+        .map(|raw| WakeNamesIndex::from_doc(&raw))
+        .unwrap_or_default();
+    if library_stamp(context) == Ok(Some(stamp)) {
+        let mut guard = WAKE_NAMES_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        let cache = guard.get_or_insert_with(std::collections::HashMap::new);
+        let slot = cache.entry(root).or_default();
+        if slot.generation == gen_before {
+            slot.cached = Some((stamp, index.clone()));
+        }
+    }
+    index.for_key(key)
 }
 
 pub(crate) fn effective_id_in_doc(doc: &Value, key: &str) -> Option<String> {
@@ -1231,6 +1445,254 @@ mod tests {
         assert_eq!(names(&none), json!([]), "an explicit empty list stays empty");
         super::update(&context, &json!({"id": none, "core": "新核心。"}), open()).unwrap();
         assert_eq!(super::load(&context).unwrap()["personas"][none.as_str()]["versions"][1]["names"], json!([]), "an update without names keeps the list");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn duplicate_does_not_copy_source_names_unless_supplied() {
+        let (root, context) = fixture("duplicate-names");
+        let src_id = new_id(
+            super::create(
+                &context,
+                &json!({"name": "小鲸鱼", "core": "核心。", "names": ["小鲸鱼", "鲸鱼"]}),
+                open(),
+            )
+            .unwrap(),
+        );
+        super::approve(&context, &json!({"id": src_id, "version": 1}), open()).unwrap();
+
+        let dup_default = new_id(
+            super::duplicate(&context, &json!({"id": src_id, "name": "小鲸鱼二号"}), open()).unwrap(),
+        );
+        let dup_custom = new_id(
+            super::duplicate(
+                &context,
+                &json!({"id": src_id, "name": "小鲸鱼三号", "names": ["三号", "阿鲸"]}),
+                open(),
+            )
+            .unwrap(),
+        );
+        let dup_empty = new_id(
+            super::duplicate(
+                &context,
+                &json!({"id": src_id, "name": "小鲸鱼四号", "names": []}),
+                open(),
+            )
+            .unwrap(),
+        );
+
+        let doc = super::load(&context).unwrap();
+        assert_eq!(
+            doc["personas"][dup_default.as_str()]["versions"][0]["names"],
+            json!(["小鲸鱼二号"]),
+            "omitting names on duplicate must not copy source persona names"
+        );
+        assert_eq!(
+            doc["personas"][dup_custom.as_str()]["versions"][0]["names"],
+            json!(["三号", "阿鲸"]),
+            "explicit names on duplicate are kept"
+        );
+        assert_eq!(
+            doc["personas"][dup_empty.as_str()]["versions"][0]["names"],
+            json!([]),
+            "explicit empty names on duplicate stay empty"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn wake_names_caches_by_mtime_and_invalidates_on_writes() {
+        let (root, context) = fixture("wake-names-cache");
+        let p1 = new_id(
+            super::create(
+                &context,
+                &json!({"name": "小鲸鱼", "core": "核心。", "names": ["小鲸鱼", "鲸鱼"]}),
+                open(),
+            )
+            .unwrap(),
+        );
+        super::approve(&context, &json!({"id": p1, "version": 1}), open()).unwrap();
+        let p2 = new_id(
+            super::create(
+                &context,
+                &json!({"name": "会计", "core": "核心。", "names": ["会计"]}),
+                open(),
+            )
+            .unwrap(),
+        );
+        super::approve(&context, &json!({"id": p2, "version": 1}), open()).unwrap();
+        super::assign(&context, &json!({"default": p1}), open()).unwrap();
+
+        assert_eq!(super::wake_names_parse_count(&context), 0);
+        for _ in 0..3 {
+            assert_eq!(
+                super::wake_names(&context, "group:1"),
+                vec!["小鲸鱼".to_string(), "鲸鱼".to_string()]
+            );
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                super::wake_names(&context, "group:2"),
+                vec!["小鲸鱼".to_string(), "鲸鱼".to_string()]
+            );
+        }
+        assert_eq!(
+            super::wake_names_parse_count(&context),
+            1,
+            "unchanged personas.json must hit cache across repeated calls and conversations"
+        );
+
+        // In-process assignment invalidates cache even within the same filesystem timestamp tick.
+        super::assign(
+            &context,
+            &json!({"conversation": "group:2", "persona": p2}),
+            open(),
+        )
+        .unwrap();
+        assert_eq!(super::wake_names(&context, "group:2"), vec!["会计".to_string()]);
+        assert_eq!(super::wake_names(&context, "group:2"), vec!["会计".to_string()]);
+        assert_eq!(super::wake_names_parse_count(&context), 2);
+
+        // In-process immediate names edit invalidates cache too.
+        super::update(
+            &context,
+            &json!({"id": p2, "names": ["会计师", "算盘"]}),
+            open(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::wake_names(&context, "group:2"),
+            vec!["会计师".to_string(), "算盘".to_string()]
+        );
+        assert_eq!(
+            super::wake_names(&context, "group:2"),
+            vec!["会计师".to_string(), "算盘".to_string()]
+        );
+        assert_eq!(super::wake_names_parse_count(&context), 3);
+
+        // External write with updated mtime invalidates cache.
+        let mut raw = super::load(&context).unwrap();
+        raw["personas"][p1.as_str()]["versions"][0]["names"] = json!(["小鲸"]);
+        let path = root.join("data/personas.json");
+        let prev_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(prev_mtime + std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(super::wake_names(&context, "group:1"), vec!["小鲸".to_string()]);
+        assert_eq!(super::wake_names(&context, "group:1"), vec!["小鲸".to_string()]);
+        assert_eq!(super::wake_names_parse_count(&context), 4);
+
+        // Switching mode to closed-agent suppresses wake names even with unchanged personas.json.
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
+        assert!(super::wake_names(&context, "group:1").is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn assign_clears_drop_names_only_for_switched_conversations() {
+        let (root, context) = fixture("assign-clears-drop-names");
+        let p1 = new_id(
+            super::create(
+                &context,
+                &json!({"name": "甲", "core": "甲核心。", "names": ["共享名", "甲"]}),
+                open(),
+            )
+            .unwrap(),
+        );
+        super::approve(&context, &json!({"id": p1, "version": 1}), open()).unwrap();
+        let p2 = new_id(
+            super::create(
+                &context,
+                &json!({"name": "乙", "core": "乙核心。", "names": ["共享名", "乙"]}),
+                open(),
+            )
+            .unwrap(),
+        );
+        super::approve(&context, &json!({"id": p2, "version": 1}), open()).unwrap();
+
+        super::assign(&context, &json!({"default": p1}), open()).unwrap();
+        super::assign(
+            &context,
+            &json!({"conversation": "group:2", "persona": p1}),
+            open(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "group:1": {
+                        "agentToken": "t1",
+                        "wakeConfig": {
+                            "mode": "diving",
+                            "infinite": true,
+                            "triggers": {"atMention": true, "keywords": ["海"], "dropNames": ["共享名"]}
+                        }
+                    },
+                    "group:2": {
+                        "agentToken": "t2",
+                        "wakeConfig": {
+                            "mode": "diving",
+                            "infinite": true,
+                            "triggers": {"atMention": true, "keywords": ["潮"], "dropNames": ["共享名"]}
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Switching default p1 -> p2 switches group:1 (no override) while group:2 keeps override p1.
+        super::assign(&context, &json!({"default": p2}), open()).unwrap();
+        let view1 = crate::wake_words::view(&context, "group:1").unwrap();
+        assert_eq!(
+            view1["dropNames"],
+            json!([]),
+            "switching effective persona must clear triggers.dropNames"
+        );
+        assert_eq!(view1["keywords"], json!(["海"]));
+        assert_eq!(view1["effective"], json!(["共享名", "乙", "海"]));
+
+        let view2 = crate::wake_words::view(&context, "group:2").unwrap();
+        assert_eq!(
+            view2["dropNames"],
+            json!(["共享名"]),
+            "conversations whose effective persona stayed p1 must keep dropNames"
+        );
+
+        // Re-applying the same assignment does not clear newly dropped names.
+        crate::conversation_state::ConversationState::for_runtime(&context)
+            .update("group:1", |conv| {
+                conv.wake_config_mut()
+                    .mutate_triggers(|tr| tr.set_drop_names_raw(json!(["乙"])));
+                Ok(())
+            })
+            .unwrap();
+        super::assign(&context, &json!({"default": p2}), open()).unwrap();
+        assert_eq!(
+            crate::wake_words::view(&context, "group:1").unwrap()["dropNames"],
+            json!(["乙"]),
+            "unchanged effective persona must preserve dropNames"
+        );
+
+        // Removing group:2's override switches it from p1 -> p2 and clears its dropNames.
+        super::assign(
+            &context,
+            &json!({"conversation": "group:2", "persona": null}),
+            open(),
+        )
+        .unwrap();
+        let view2_after = crate::wake_words::view(&context, "group:2").unwrap();
+        assert_eq!(view2_after["dropNames"], json!([]));
+        assert_eq!(view2_after["keywords"], json!(["潮"]));
+        assert_eq!(view2_after["effective"], json!(["共享名", "乙", "潮"]));
+
         let _ = std::fs::remove_dir_all(root);
     }
 

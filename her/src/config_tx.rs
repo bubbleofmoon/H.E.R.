@@ -63,12 +63,14 @@ pub(crate) struct CommitOutcome<T> {
     pub(crate) config_diff: Option<ConfigDiff>,
 }
 
-/// Transactional commit error, retaining any already-published `config.json` diff for audit.
+/// Transactional commit error, retaining any already-published `config.json` diff for audit
+/// and any settings already committed to `settings.db` before a subsequent write failed.
 #[derive(Clone, Debug)]
 pub(crate) struct CommitError {
     pub(crate) status: u16,
     pub(crate) message: String,
     pub(crate) config_diff: Option<ConfigDiff>,
+    pub(crate) committed: Option<Box<serde_json::Map<String, Value>>>,
 }
 
 impl CommitError {
@@ -77,6 +79,7 @@ impl CommitError {
             status,
             message: message.into(),
             config_diff: None,
+            committed: None,
         }
     }
 
@@ -89,7 +92,32 @@ impl CommitError {
             status,
             message: message.into(),
             config_diff,
+            committed: None,
         }
+    }
+
+    pub(crate) fn with_committed(
+        mut self,
+        committed: serde_json::Map<String, Value>,
+        mirror_error: Option<&str>,
+    ) -> Self {
+        if !committed.is_empty() {
+            let summary = committed
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if let Some(mirror) = mirror_error.filter(|m| !m.is_empty() && *m != self.message) {
+                self.message = format!(
+                    "{}; mirror: {mirror}; committed in settings store: {summary}",
+                    self.message
+                );
+            } else {
+                self.message = format!("{}; committed in settings store: {summary}", self.message);
+            }
+            self.committed = Some(Box::new(committed));
+        }
+        self
     }
 
     pub(crate) fn from_social(error: SocialError) -> Self {
@@ -256,18 +284,30 @@ pub(crate) fn commit_page_config<T>(
     if has_changes && plan.check_canonical_before_store {
         raw_config_for_write(context)?;
     }
-    crate::settings::apply_changes(context, changes, "administrator", "console")?;
+    let committed_settings: serde_json::Map<String, Value> = changes
+        .iter()
+        .filter(|(s, _)| !s.secret)
+        .map(|(s, v)| (s.key.to_string(), v.clone()))
+        .collect();
+    let mirror_error =
+        crate::settings::apply_changes(context, changes, "administrator", "console")?;
+    let mirror_ref = mirror_error.as_deref();
     if has_changes || plan.keep_stored_always {
-        let latest = raw_config_object(context)?;
-        crate::settings::keep_registry_values(&latest, &mut plan.file)
-            .map_err(|key| CommitError::from((plan.keep_error_fmt)(key)))?;
+        let latest = raw_config_object(context).map_err(|err| {
+            CommitError::from(err).with_committed(committed_settings.clone(), mirror_ref)
+        })?;
+        crate::settings::keep_registry_values(&latest, &mut plan.file).map_err(|key| {
+            CommitError::from((plan.keep_error_fmt)(key))
+                .with_committed(committed_settings.clone(), mirror_ref)
+        })?;
     }
     let mut config_diff = write_config_json(context, &plan.file).map_err(|error| {
-        if plan.isolated_write_error_503 {
+        let base = if plan.isolated_write_error_503 {
             CommitError::from(config_write_error())
         } else {
             CommitError::plain(500, error)
-        }
+        };
+        base.with_committed(committed_settings.clone(), mirror_ref)
     })?;
     if let Some(diff) = &mut config_diff {
         diff.before = pre_store_before;
@@ -280,10 +320,13 @@ pub(crate) fn commit_page_config<T>(
                 format!("{}{message}", plan.wake_error_prefix),
                 config_diff.clone(),
             )
+            .with_committed(committed_settings.clone(), mirror_ref)
         })?;
     }
-    let value = (plan.finish)(context, &plan.file)
-        .map_err(|(status, message)| CommitError::with_diff(status, message, config_diff.clone()))?;
+    let value = (plan.finish)(context, &plan.file).map_err(|(status, message)| {
+        CommitError::with_diff(status, message, config_diff.clone())
+            .with_committed(committed_settings, mirror_ref)
+    })?;
     Ok(CommitOutcome { value, config_diff })
 }
 
@@ -1151,6 +1194,120 @@ fn validate_isolated_audit_backups(
     Ok(pending)
 }
 
+fn matches_legacy_registry_free(current: &str, expected: &str) -> bool {
+    const ADDED_BATCHES: &[&[&str]] = &[
+        // #237 route-list addition (targeted pre-upgrade case)
+        &["/harness/routes"],
+        // #560 / #193 / #527 recent ordinary registry additions
+        &[
+            "/harness/contextTokens",
+            "/harness/historyShare",
+            "/harness/maxTokens",
+            "/harness/summaries",
+            "/voice/autoReadback",
+            "/voice/stt/enabled",
+            "/voice/stt/helper",
+            "/voice/stt/maxBytes",
+            "/voice/stt/maxSeconds",
+            "/voice/stt/timeoutMs",
+            "/voice/tts/enabled",
+            "/voice/tts/endpoint",
+            "/voice/tts/maxChars",
+            "/voice/tts/promptLang",
+            "/voice/tts/promptText",
+            "/voice/tts/refAudio",
+            "/voice/tts/textLang",
+            "/voice/tts/timeoutMs",
+        ],
+        // #23 / #26 / #22 / #458 / #443 additions
+        &[
+            "/gateway/kind",
+            "/harness/apiBaseUrl",
+            "/memory/autoFlush/contextPct",
+            "/memory/autoFlush/enabled",
+            "/memory/autoFlush/maxSessionsPerDay",
+            "/memory/autoFlush/minIntervalMinutes",
+            "/memory/cards/maxTokens",
+            "/memory/cards/privateApproval",
+            "/memory/digest/dailyTokenCap",
+            "/memory/digest/maxInputChars",
+            "/memory/inject/relatedTopK",
+            "/memory/layers/conversationTokens",
+            "/memory/layers/identityTokens",
+            "/memory/layers/materialItems",
+            "/memory/layers/materialTokens",
+            "/memory/layers/relationshipTokens",
+            "/rules/boundary/encourageOtherRelationships",
+            "/rules/boundary/pushBack",
+            "/rules/triggered/admitAi",
+            "/rules/triggered/crisis",
+            "/rules/triggered/crisisAlert",
+        ],
+        // #162 / #34 additions
+        &[
+            "/harness/firstRoute",
+            "/reminders/maxAheadDays",
+            "/reminders/maxPerConversation",
+            "/reminders/maxTotal",
+            "/reminders/minRepeatMinutes",
+        ],
+    ];
+    let current_pointers = crate::settings::ordinary_registry_pointers();
+    // Check excluding `/harness/routes` alone first, then cumulative historical batches.
+    let mut excluded: Vec<&str> = Vec::new();
+    for (idx, batch) in ADDED_BATCHES.iter().enumerate() {
+        excluded.extend_from_slice(batch);
+        let pointers = current_pointers
+            .iter()
+            .copied()
+            .filter(|ptr| !excluded.contains(ptr));
+        if crate::console::config_registry_free_sha_for(current, pointers).as_deref()
+            == Some(expected)
+        {
+            return true;
+        }
+        // Pre-#527 registries also stripped `/engineDefault`.
+        if idx >= 1 {
+            let pointers_with_legacy_engine = current_pointers
+                .iter()
+                .copied()
+                .filter(|ptr| !excluded.contains(ptr))
+                .chain(std::iter::once("/engineDefault"));
+            if crate::console::config_registry_free_sha_for(current, pointers_with_legacy_engine)
+                .as_deref()
+                == Some(expected)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn config_matches_audit_digest(f: &Value, current: &str) -> bool {
+    let after_sha_matches = || {
+        f.get("afterSha").and_then(Value::as_str)
+            == Some(crate::console::sha256_hex(current).as_str())
+    };
+    let Some(expected) = f.get("afterRegistryFreeSha").and_then(Value::as_str) else {
+        return after_sha_matches();
+    };
+    if let Some(recorded_pointers) = f
+        .get("afterRegistryPointers")
+        .and_then(Value::as_array)
+        .filter(|arr| arr.iter().all(Value::is_string))
+    {
+        let pointers = recorded_pointers.iter().filter_map(Value::as_str);
+        return crate::console::config_registry_free_sha_for(current, pointers).as_deref()
+            == Some(expected)
+            || crate::console::config_registry_free_sha(current).as_deref() == Some(expected)
+            || after_sha_matches();
+    }
+    crate::console::config_registry_free_sha(current).as_deref() == Some(expected)
+        || after_sha_matches()
+        || matches_legacy_registry_free(current, expected)
+}
+
 fn snapshot_isolated_undo_targets(
     context: &RuntimeContext,
     files: &[Value],
@@ -1165,14 +1322,11 @@ fn snapshot_isolated_undo_targets(
         })?;
         let snapshot = current_opt.as_ref().map(|text| text.as_bytes().to_vec());
         let current = current_opt.unwrap_or_default();
-        let unchanged = match f.get("afterRegistryFreeSha").and_then(Value::as_str) {
-            Some(expected) if file == "config/config.json" => {
-                crate::console::config_registry_free_sha(&current).as_deref() == Some(expected)
-            }
-            _ => {
-                f.get("afterSha").and_then(Value::as_str)
-                    == Some(crate::console::sha256_hex(&current).as_str())
-            }
+        let unchanged = if file == "config/config.json" {
+            config_matches_audit_digest(f, &current)
+        } else {
+            f.get("afterSha").and_then(Value::as_str)
+                == Some(crate::console::sha256_hex(&current).as_str())
         };
         if !unchanged {
             return Err(CommitError::plain(
@@ -1560,7 +1714,21 @@ fn read_setting_path(cfg: &Value, path: &str) -> Option<Value> {
     }
 }
 
+fn validate_writable_setting(path: &str, value: &Value) -> Result<i64, String> {
+    let (min, max) = match path {
+        "socialV2.context.wakeMaxChars" => (500_i64, 20_000_i64),
+        "socialV2.context.wakeRecentLimit" => (0_i64, 20_i64),
+        "role.maxInjectChars" => (1_000_i64, 20_000_i64),
+        _ => return Err(format!("{path} 不支持修改")),
+    };
+    value
+        .as_i64()
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| format!("{path} 必须是 {min} 到 {max} 的整数"))
+}
+
 fn write_setting_path(context: &RuntimeContext, path: &str, value: &Value) -> Result<(), String> {
+    let validated = json!(validate_writable_setting(path, value)?);
     let mut file = read_raw_for_edit(context, ConfigBase::RawObject)
         .map_err(|_| "selected runtime config is unavailable".to_string())?;
     if !file.is_object() {
@@ -1571,7 +1739,7 @@ fn write_setting_path(context: &RuntimeContext, path: &str, value: &Value) -> Re
     for (i, k) in parts.iter().enumerate() {
         if i == parts.len() - 1 {
             if let Some(obj) = node.as_object_mut() {
-                obj.insert(k.to_string(), value.clone());
+                obj.insert(k.to_string(), validated.clone());
             }
             break;
         }

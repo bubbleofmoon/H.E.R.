@@ -879,10 +879,6 @@ impl Failure {
     }
 }
 
-fn known_tokens(context: &RuntimeContext) -> Vec<String> {
-    crate::conversation_state::read_active_tokens(context).unwrap_or_default()
-}
-
 fn should_audit_key(context: &RuntimeContext, cfg: &Value, key: &str) -> bool {
     if mode_checked(context).ok() == Some(crate::config::Mode::ClosedAgent) {
         return !crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key));
@@ -939,7 +935,8 @@ fn send_voice_core(
     }
     if should_audit_key(context, cfg, args.key) {
         let subject = format!("[语音:{file_name}]");
-        if crate::pipeline::configured_outbound_violation(cfg, &subject, &known_tokens(context))
+        let secrets = crate::pipeline::outbound_secrets(context, cfg);
+        if crate::pipeline::configured_outbound_violation(cfg, &subject, &secrets)
             .is_some()
         {
             crate::safe_println!("[voice] 拦截语音发送 ({})：文件名触发安全审计", args.key);
@@ -1603,8 +1600,9 @@ pub(crate) fn say_voice(
         return SayVoiceOutcome::err(400, "发送内容不能为空");
     }
     if should_audit_key(context, cfg, &admitted.storage_key) {
+        let secrets = crate::pipeline::outbound_secrets(context, cfg);
         if let Some(why) =
-            crate::pipeline::configured_outbound_violation(cfg, &canonical_text, &known_tokens(context))
+            crate::pipeline::configured_outbound_violation(cfg, &canonical_text, &secrets)
         {
             crate::safe_println!(
                 "[voice-tts] 拦截语音合成发送 ({})：{why}",
@@ -2438,5 +2436,60 @@ mod tests {
         assert_eq!(status, 200, "{op_body}");
         assert_eq!(bot.count("send_private_msg"), 1);
         assert_eq!(bot.count("send_group_msg"), 1);
+    }
+
+    #[test]
+    fn s4_m1_say_voice_and_send_voice_core_block_raw_secrets() {
+        let bot = MemoryOneBot::new();
+        let delivery = MemoryVoiceDelivery::new(bot);
+        let token = "fixture-say-voice-s4m1-agent";
+        let (root, context, _cfg) =
+            setup_say_voice_fixture("vd-s4-m1-secrets", token, Some(true), false);
+        let model_val = "fixture-voice-val-999";
+        let cfg = set_setting(&context, crate::settings::HARNESS_API_KEY.key, json!(model_val));
+        let console_secret = "fixture-console-token";
+        let onebot_secret = "fixture-onebot-token";
+        let synth_ok = FakeSynth::ok(pcm_wav(1));
+
+        for secret in [console_secret, onebot_secret, model_val, token] {
+            let out = say_voice(
+                &context,
+                &cfg,
+                &say_req("private:7001", token, &format!("不要说出 {secret}")),
+                Some(&synth_ok),
+                &delivery,
+            );
+            assert_eq!(
+                out.status, 403,
+                "say_voice must block raw secret literal ({secret}): {}",
+                out.body
+            );
+        }
+
+        let secret_wav = root.0.join(format!("resources/voices/{console_secret}.wav"));
+        std::fs::write(&secret_wav, pcm_wav(1)).unwrap();
+        let (status, body) = ai_send_voice(
+            &context,
+            &cfg,
+            &AiSendVoiceRequest {
+                key: "private:7001",
+                token,
+                voice: console_secret,
+                label: "greeting",
+                volume: None,
+                has_audio_overrides: false,
+                normalize: false,
+                loudness: None,
+                dry_run: false,
+                verify: Some(false),
+                readback: false,
+            },
+            &delivery,
+        );
+        assert_ne!(status, 200, "send_voice_core must block secret filename: {body}");
+        assert!(
+            body["error"].as_str().unwrap_or("").contains("敏感"),
+            "send_voice_core must fail on outbound secret audit: {body}"
+        );
     }
 }

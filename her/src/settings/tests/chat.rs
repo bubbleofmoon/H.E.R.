@@ -217,10 +217,78 @@ fn chat_settings_and_the_console_write_one_setting_at_once() {
 fn chat_settings_legacy_set_replies_without_the_value() {
     let (_root, context) = chat_fixture("chat settings legacy reply");
     // A config.json setting the owner writes: the model's reply names the key, never the value the owner sent.
-    let text = chat_text(&context, "settings_set", json!({"settingKey": "role.maxInjectChars", "value": "owner raw marker"}));
+    let text = chat_text(&context, "settings_set", json!({"settingKey": "role.maxInjectChars", "value": 5000}));
     assert_eq!(text, "已改 role.maxInjectChars。已立即生效", "{text}");
-    assert!(!text.contains("owner raw marker"), "{text}");
+    assert!(!text.contains("5000"), "{text}");
     assert!(crate::model_text_policy::denied_terms(&text).is_empty(), "{text}");
+
+    let refused = chat_text(&context, "settings_set", json!({"settingKey": "role.maxInjectChars", "value": "owner raw marker"}));
+    assert_eq!(refused, "改配置失败：role.maxInjectChars 必须是 1000 到 20000 的整数", "{refused}");
+    assert!(!refused.contains("owner raw marker"), "{refused}");
+    assert!(crate::model_text_policy::denied_terms(&refused).is_empty(), "{refused}");
+}
+
+#[test]
+fn chat_settings_writable_validates_bounds_and_rejects_invalid_values() {
+    let mut now = 1_790_000_000_000_i64;
+    let _clock = TestClockGuard::install(now);
+    let (root, context) = chat_fixture("chat settings writable validation");
+
+    for (key, min, max, valid_sample) in [
+        ("socialV2.context.wakeMaxChars", 500_i64, 20_000_i64, 8000_i64),
+        ("socialV2.context.wakeRecentLimit", 0_i64, 20_i64, 6_i64),
+        ("role.maxInjectChars", 1000_i64, 20_000_i64, 7000_i64),
+    ] {
+        let requirement = format!("{key} 必须是 {min} 到 {max} 的整数");
+        let before = std::fs::read(root.0.join("config/config.json")).unwrap();
+        let mut invalid_values = vec![
+            json!(min - 1),
+            json!(max + 1),
+            json!(-1),
+            json!(format!("{valid_sample}")),
+            json!("abc"),
+            json!("owner raw marker"),
+            json!(true),
+            Value::Null,
+            json!(6000.5),
+            json!(6000.0),
+            json!([valid_sample]),
+            json!({"value": valid_sample}),
+        ];
+        if min > 0 {
+            invalid_values.push(json!(0));
+        }
+        for invalid in invalid_values {
+            now += 15_000;
+            crate::console::test_clock::set(now);
+            let refused = chat(&context, "settings-set", json!({"settingKey": key, "value": invalid.clone()}));
+            assert_eq!(refused, Err(requirement.clone()), "{key} should reject {invalid}");
+            assert_eq!(
+                std::fs::read(root.0.join("config/config.json")).unwrap(),
+                before,
+                "{key} invalid value {invalid} must not mutate config.json"
+            );
+        }
+        now += 15_000;
+        crate::console::test_clock::set(now);
+        let refusal_text = chat_text(&context, "settings_set", json!({"settingKey": key, "value": "owner raw marker"}));
+        assert_eq!(refusal_text, format!("改配置失败：{requirement}"), "{key}");
+        assert!(!refusal_text.contains("owner raw marker"), "{refusal_text}");
+
+        for ok_value in [min, valid_sample, max] {
+            now += 15_000;
+            crate::console::test_clock::set(now);
+            let reply = chat(&context, "settings-set", json!({"settingKey": key, "value": ok_value}))
+                .unwrap_or_else(|e| panic!("{key}={ok_value} failed: {e}"));
+            assert_eq!(reply["key"], key);
+            assert_eq!(reply["value"], ok_value);
+        }
+    }
+
+    let cfg = stored_config(&root);
+    assert_eq!(cfg["socialV2"]["context"]["wakeMaxChars"], 20_000);
+    assert_eq!(cfg["socialV2"]["context"]["wakeRecentLimit"], 20);
+    assert_eq!(cfg["role"]["maxInjectChars"], 20_000);
 }
 
 #[test]

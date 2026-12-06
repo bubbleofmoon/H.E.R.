@@ -36,6 +36,7 @@ pub fn route(
         ("GET", "/api/settings/models") => models::list(context),
         ("GET", "/api/settings/history") => history(context, query),
         ("POST", "/api/settings/set") => set(caller, body),
+        ("POST", "/api/settings/schedule") => schedule(caller, body),
         ("POST", "/api/settings/reset") => reset(caller, body),
         ("POST", "/api/settings/undo") => undo(caller, body),
         ("POST", "/api/settings/conversation/set") => conversation::set(caller, body),
@@ -169,6 +170,43 @@ fn set(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     }
     caller.with_authority(|authority| {
         crate::config_tx::commit_setting_write(context, authority, commit)
+    })
+}
+
+/// `{"settings": {"memory.digest.time": ..., "backup.time": ..., "memory.digest.checkMinute": ...}}`:
+/// validates and commits multiple schedule timing settings in one store transaction so a 3-way collision
+/// can be repaired atomically without intermediate 409 failures.
+fn schedule(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
+    let context = caller.context();
+    let fields = body_fields(body, &["settings"])?;
+    let settings = fields
+        .get("settings")
+        .and_then(Value::as_object)
+        .filter(|map| !map.is_empty())
+        .ok_or((400, "settings must be a non-empty JSON object".to_string()))?;
+    let updates: Vec<(&str, &Value)> =
+        settings.iter().map(|(key, value)| (key.as_str(), value)).collect();
+    caller.with_authority(|authority| {
+        crate::config_tx::commit_setting_write(context, authority, || {
+            let (applied, mirror_error) =
+                crate::settings::apply_schedule(context, &updates, "administrator", "console")?;
+            let entries: Vec<Value> = applied
+                .into_iter()
+                .map(|(setting, item)| {
+                    json!({
+                        "setting": setting,
+                        "value": item.value,
+                        "revision": item.revision,
+                        "changed": item.changed,
+                    })
+                })
+                .collect();
+            let mut reply = json!({ "ok": true, "applied": entries });
+            if let Some(error) = mirror_error {
+                reply["mirrorError"] = json!(error);
+            }
+            Ok(reply)
+        })
     })
 }
 

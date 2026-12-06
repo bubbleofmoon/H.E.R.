@@ -285,6 +285,166 @@ fn audit_undo_is_still_refused_after_a_later_non_registry_change() {
 }
 
 #[test]
+fn audit_undo_tolerates_pre_upgrade_and_versioned_registry_free_digests_across_registry_additions() {
+    // Part A: A pre-existing unversioned audit record written before `/harness/routes` joined `registry()`
+    // holds an `afterRegistryFreeSha` that still contains `/harness/routes`. Even after a later ordinary
+    // settings write-back changes `config.json`, undo must still succeed without spurious 409.
+    let (root, context) = settings_fixture("audit undo legacy registry free");
+    let routes = json!([{"id": "primary", "model": "fixture-model"}]);
+    write_config(&root, |cfg| {
+        cfg["socialV2"] = json!({"initialPromptMaxChars": 3000});
+        cfg["harness"] = json!({"routes": routes.clone()});
+    });
+    let before_text = std::fs::read_to_string(root.0.join("config/config.json")).unwrap();
+    let (status, reply) = admin_request(
+        &context,
+        "POST",
+        "/api/socialV2/config",
+        Some(&json!({"initialPromptMaxChars": 4000})),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let after_text = std::fs::read_to_string(root.0.join("config/config.json")).unwrap();
+    let after_doc: Value = serde_json::from_str(&after_text).unwrap();
+
+    // Build an unversioned pre-#237 `afterRegistryFreeSha` (all current ordinary registry pointers except `/harness/routes`).
+    let mut legacy_stripped = crate::settings::registry_free(&after_doc);
+    legacy_stripped["harness"] = json!({"routes": routes.clone()});
+    let legacy_sha = crate::console::sha256_hex(&serde_json::to_string(&legacy_stripped).unwrap());
+    // Re-sort keys canonically via roundtrip through registry_free on a doc without routes? Easier: build from sorted Value.
+    let legacy_sorted_sha = {
+        let mut doc_without_routes = after_doc.clone();
+        doc_without_routes["harness"].as_object_mut().unwrap().remove("routes");
+        let mut stripped = crate::settings::registry_free(&doc_without_routes);
+        if let Some(obj) = stripped.as_object_mut() {
+            let mut harness_obj = obj.remove("harness").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+            harness_obj.insert("routes".to_string(), routes.clone());
+            // Re-insert in sorted order by serializing through a BTreeMap-backed serde_json::Value.
+            let mut sorted_harness = serde_json::Map::new();
+            let mut keys: Vec<_> = harness_obj.keys().cloned().collect();
+            keys.sort();
+            for k in keys {
+                sorted_harness.insert(k.clone(), harness_obj.remove(&k).unwrap());
+            }
+            obj.insert("harness".to_string(), Value::Object(sorted_harness));
+            let mut root_keys: Vec<_> = obj.keys().cloned().collect();
+            root_keys.sort();
+            let mut sorted_root = serde_json::Map::new();
+            for k in root_keys {
+                sorted_root.insert(k.clone(), obj.remove(&k).unwrap());
+            }
+            stripped = Value::Object(sorted_root);
+        }
+        let _ = legacy_sha;
+        crate::console::sha256_hex(&stripped.to_string())
+    };
+
+    std::fs::create_dir_all(root.0.join("data/audit/blobs/legacy-1")).unwrap();
+    std::fs::write(root.0.join("data/audit/blobs/legacy-1/config.json"), &before_text).unwrap();
+    let legacy_entry = json!({
+        "id": "legacy-1",
+        "ts": 1000,
+        "method": "POST",
+        "path": "/api/socialV2/config",
+        "status": 200,
+        "files": [{
+            "file": "config/config.json",
+            "backup": "audit/blobs/legacy-1/config.json",
+            "beforeSha": crate::console::sha256_hex(&before_text),
+            "afterSha": crate::console::sha256_hex(&after_text),
+            "afterRegistryFreeSha": legacy_sorted_sha,
+        }]
+    });
+    std::fs::write(
+        root.0.join("data/audit/audit.jsonl"),
+        format!("{legacy_entry}\n"),
+    )
+    .unwrap();
+
+    // A later ordinary settings write-back changes `config.json` (`afterSha` no longer matches either).
+    assert_eq!(set_quiet(&context, json!(4500)).0, 200);
+    let (status, reply) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": "legacy-1"})));
+    assert_eq!(status, 200, "pre-upgrade unversioned audit undo must succeed: {reply}");
+    assert_eq!(stored_config(&root)["socialV2"]["initialPromptMaxChars"], 3000);
+    assert_eq!(file_quiet(&root), Some(4500));
+    assert_eq!(stored_config(&root)["harness"]["routes"][0]["id"], "primary");
+
+    // Part B: A new console config edit records versioned pointer metadata (`afterRegistryPointers`),
+    // and tolerates future ordinary registry additions while still rejecting real non-registry edits with 409.
+    let (status, reply) = admin_request(
+        &context,
+        "POST",
+        "/api/socialV2/config",
+        Some(&json!({"initialPromptMaxChars": 4200})),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let (status, recent) = admin_request(&context, "GET", "/api/audit/recent?limit=10", None);
+    assert_eq!(status, 200, "{recent}");
+    let latest = recent["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == "/api/socialV2/config")
+        .unwrap();
+    let cfg_diff = latest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["file"] == "config/config.json")
+        .unwrap();
+    assert!(
+        cfg_diff["afterRegistryPointers"].as_array().is_some_and(|arr| arr.iter().any(|p| p == "/harness/routes")),
+        "new config audit records must carry versioned pointer scope: {cfg_diff}"
+    );
+
+    // Simulate a versioned audit record whose `afterRegistryPointers` omitted a newly-added pointer (`/harness/routes`)
+    // plus a later ordinary settings write-back (`reply.wakeQuietMs`): undo must still succeed (200),
+    // while editing a non-registry field or the omitted `/harness/routes` directly must refuse (409).
+    let versioned_before = std::fs::read_to_string(root.0.join("config/config.json")).unwrap();
+    let (status, reply) = admin_request(
+        &context,
+        "POST",
+        "/api/socialV2/config",
+        Some(&json!({"initialPromptMaxChars": 4300})),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let versioned_after = std::fs::read_to_string(root.0.join("config/config.json")).unwrap();
+    let subset_pointers: Vec<&str> = crate::settings::ordinary_registry_pointers()
+        .into_iter()
+        .filter(|ptr| *ptr != "/harness/routes")
+        .collect();
+    let subset_sha = crate::console::config_registry_free_sha_for(&versioned_after, subset_pointers.iter().copied()).unwrap();
+    std::fs::create_dir_all(root.0.join("data/audit/blobs/ver-1")).unwrap();
+    std::fs::write(root.0.join("data/audit/blobs/ver-1/config.json"), &versioned_before).unwrap();
+    let ver_entry = json!({
+        "id": "ver-1",
+        "ts": 2000,
+        "method": "POST",
+        "path": "/api/socialV2/config",
+        "status": 200,
+        "files": [{
+            "file": "config/config.json",
+            "backup": "audit/blobs/ver-1/config.json",
+            "beforeSha": crate::console::sha256_hex(&versioned_before),
+            "afterSha": crate::console::sha256_hex(&versioned_after),
+            "afterRegistryFreeSha": subset_sha,
+            "afterRegistryPointers": subset_pointers,
+        }]
+    });
+    std::fs::write(root.0.join("data/audit/audit.jsonl"), format!("{ver_entry}\n")).unwrap();
+    // Changing a real non-registry field refuses with 409.
+    write_config(&root, |cfg| cfg["notes"] = json!("tampered"));
+    let (status, _) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": "ver-1"})));
+    assert_eq!(status, 409, "non-registry change must still refuse with 409");
+    // Restoring `notes` and changing an ordinary setting via Settings still allows undo (200).
+    std::fs::write(root.0.join("config/config.json"), &versioned_after).unwrap();
+    assert_eq!(set_quiet(&context, json!(4600)).0, 200);
+    let (status, reply) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": "ver-1"})));
+    assert_eq!(status, 200, "versioned audit undo must tolerate ordinary settings write-back: {reply}");
+    assert_eq!(stored_config(&root)["socialV2"]["initialPromptMaxChars"], 4200);
+    assert_eq!(file_quiet(&root), Some(4600));
+}
+
+#[test]
 fn settings_console_config_page_changes_a_registry_setting_through_the_store() {
     let (root, context) = settings_fixture("settings console config write");
     let config_post = |body: Value| admin_request(&context, "POST", "/api/socialV2/config", Some(&body));

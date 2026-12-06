@@ -534,3 +534,53 @@ fn t192_a_noncanonical_target_refuses_access_changes() {
         "nothing is revoked"
     );
 }
+
+#[test]
+fn t198_console_background_maintenance_finishes_pending_revocation() {
+    let (root, context) = admitted("t198 maintenance");
+    let handle = spawn_pending_revocation_maintenance(
+        context.clone(),
+        std::time::Duration::from_millis(20),
+    );
+    // Simulate a crashed CLI access change while the console is already running.
+    let mut cfg = file(&root);
+    cfg["allow"]["groups"] = json!([]);
+    std::fs::write(
+        root.0.join("config/config.json"),
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    let record = root
+        .0
+        .join("data")
+        .join(crate::social_state::PENDING_REVOCATIONS);
+    std::fs::write(
+        &record,
+        json!({
+            "pending": [{
+                "id": "revoke-t198-bg",
+                "why": "access-revoked",
+                "mode": "reserved2",
+                "before": {"allow": {"groups": [420042]}},
+                "after": {"allow": {"groups": []}}
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !pending(&root).is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(handle);
+    assert!(
+        pending(&root).is_empty(),
+        "background maintenance must clear pending revocations without restarting console"
+    );
+    assert_ne!(
+        conversation_token(&context, GROUP).unwrap().as_deref(),
+        Some(OLD_TOKEN),
+        "background maintenance must rotate the revoked conversation token"
+    );
+}

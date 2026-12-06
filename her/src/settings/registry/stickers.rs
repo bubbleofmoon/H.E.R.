@@ -71,3 +71,19 @@ setting!(
 pub(super) const SETTINGS: &[Setting] = &[
     STICKERS_ENABLED, STICKERS_TTL, STICKERS_LIST, STICKERS_IN_PROMPT, STICKERS_PROMPT_COUNT, COLLECT_ENABLED, COLLECT_MINUTE, COLLECT_HOUR, COLLECT_REMARK, COLLECT_BYTES,
 ];
+
+/// Warn once per process when `config.json` still carries the legacy `socialV2.sticker.stickerEnabled` key.
+pub(crate) fn warn_legacy_sticker_enabled(document: &serde_json::Value) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let Some(legacy_pointer) = STICKERS_ENABLED.kind.chat_pointer() else {
+        return;
+    };
+    if document.pointer(legacy_pointer).is_some() && !WARNED.swap(true, Ordering::Relaxed) {
+        let legacy_key = legacy_pointer.trim_start_matches('/').replace('/', ".");
+        crate::safe_eprintln!(
+            "[settings] {legacy_key} in config.json has no effect; use {}",
+            STICKERS_ENABLED.key
+        );
+    }
+}

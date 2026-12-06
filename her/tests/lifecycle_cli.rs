@@ -797,3 +797,120 @@ fn t186_conversation_admit_and_remove_through_her_cli() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn supervisor_startup_sweeps_stale_backup_scratch_dirs_without_creating_missing_dirs() {
+    use std::process::{Child, Stdio};
+    use std::time::{Duration, Instant};
+    struct KillOnDrop(Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let wait_supervisor_held = |dir: &Path| -> KillOnDrop {
+        let child = hidden_command(env!("CARGO_BIN_EXE_her"))
+            .args(["supervise", "--runtime-root"])
+            .arg(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut supervisor = KillOnDrop(child);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            assert!(
+                supervisor.0.try_wait().unwrap().is_none(),
+                "supervisor exited before taking ownership"
+            );
+            let (_, status, _) = run(&["lifecycle", "status"], dir);
+            if status["owners"]["supervisor"]["state"] == "held" {
+                return supervisor;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "supervisor did not take ownership: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+
+    let dir = root("supervisor-backup-sweep");
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::create_dir_all(dir.join("resources")).unwrap();
+    std::fs::write(
+        dir.join("config/config.json"),
+        r#"{"consoleToken":"fixture-token","backends":{"mcpRustBridge":true},"rollout":{"rustGroups":[]},"consolePort":31998,"backup":{"dir":"custom-backups"}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("data/social-v2.json"), "{}").unwrap();
+    std::fs::write(
+        dir.join("dependencies.json"),
+        r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run(&["lifecycle", "set", "stopped", "--confirm"], &dir).0,
+        0
+    );
+
+    let full_dest = dir.join("custom-backups");
+    let mem_dest = dir.join("backups/memory");
+    let stale_full = full_dest.join(".her-backup-deadbeefdeadbeefdeadbeefdeadbeef");
+    let stale_mem = mem_dest.join(".her-backup-cafebabecafebabecafebabecafebabe");
+    for stale in [&stale_full, &stale_mem] {
+        std::fs::create_dir_all(stale).unwrap();
+        std::fs::write(stale.join("memory.db"), b"abandoned").unwrap();
+    }
+    std::fs::write(full_dest.join("keep.txt"), b"keep-full").unwrap();
+    std::fs::write(mem_dest.join("keep-mem.txt"), b"keep-mem").unwrap();
+
+    let supervisor = wait_supervisor_held(&dir);
+    assert!(
+        !stale_full.exists(),
+        "supervisor startup must sweep full-backup scratch dir"
+    );
+    assert!(
+        !stale_mem.exists(),
+        "supervisor startup must sweep memory-backup scratch dir"
+    );
+    assert_eq!(
+        std::fs::read(full_dest.join("keep.txt")).unwrap(),
+        b"keep-full"
+    );
+    assert_eq!(
+        std::fs::read(mem_dest.join("keep-mem.txt")).unwrap(),
+        b"keep-mem"
+    );
+    drop(supervisor);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let empty = root("supervisor-backup-empty");
+    std::fs::create_dir_all(empty.join("config")).unwrap();
+    std::fs::create_dir_all(empty.join("resources")).unwrap();
+    std::fs::write(
+        empty.join("config/config.json"),
+        r#"{"consoleToken":"fixture-token","backends":{"mcpRustBridge":true},"rollout":{"rustGroups":[]},"consolePort":31997}"#,
+    )
+    .unwrap();
+    std::fs::write(empty.join("data/social-v2.json"), "{}").unwrap();
+    std::fs::write(
+        empty.join("dependencies.json"),
+        r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run(&["lifecycle", "set", "stopped", "--confirm"], &empty).0,
+        0
+    );
+
+    let supervisor = wait_supervisor_held(&empty);
+    assert!(
+        !empty.join("backups").exists(),
+        "startup sweep must not create missing backup directories"
+    );
+    drop(supervisor);
+    let _ = std::fs::remove_dir_all(&empty);
+}

@@ -307,7 +307,15 @@ mod tests {
         assert_eq!(super::effective(&context, "group:1", &words(&["海", "小鲸鱼"]), &words(&["鲸鱼"])), words(&["小鲸鱼", "海"]), "dropped names go, her keywords follow, no duplicates");
         let mut switched = library();
         switched["overrides"] = json!({"group:2": "p1"});
-        std::fs::write(root.join("data/personas.json"), switched.to_string()).unwrap();
+        let path = root.join("data/personas.json");
+        let prev_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, switched.to_string()).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(prev_mtime + std::time::Duration::from_secs(2))
+            .unwrap();
         assert_eq!(super::effective(&context, "group:2", &words(&["海"]), &[]), words(&["小鲸鱼", "鲸鱼", "海"]), "a switch switches the names");
         std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
         assert_eq!(super::effective(&context, "group:1", &words(&["海"]), &[]), words(&["海"]), "closed-agent adds no names");
@@ -527,5 +535,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
         assert!(!line.contains("小鲸鱼"), "briefing_line must filter names and dropNames: {line}");
         assert!(line.contains("【已隐藏】"), "{line}");
+    }
+
+    #[test]
+    fn console_wake_config_change_logs_by_console_and_is_undoable() {
+        let mut lib = library();
+        lib["default"] = json!("p1");
+        let (root, context) = fixture("console-log", &lib);
+        std::fs::write(
+            root.join("config/config.json"),
+            r#"{"consoleToken":"fixture-token","ownerQQ":1,"allow":{"groups":[1]},"socialV2":{"wake":{"preSleepWaitEnabled":false}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "group:1": {
+                        "agentToken": "t1",
+                        "wakeConfig": {
+                            "mode": "diving",
+                            "infinite": true,
+                            "triggers": {"atMention": true}
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (status, set) = crate::console::admin_request(
+            &context,
+            "POST",
+            "/api/socialV2/wake-config",
+            Some(&json!({
+                "key": "group:1",
+                "config": {"triggers": {"dropNames": ["小鲸鱼"], "keywords": ["海"]}}
+            })),
+        );
+        assert_eq!(status, 200, "{set}");
+
+        let (status, view) = crate::console::admin_request(
+            &context,
+            "GET",
+            "/api/personas/wake-words?conversation=group:1",
+            None,
+        );
+        assert_eq!(status, 200, "{view}");
+        assert_eq!(view["dropNames"], json!(["小鲸鱼"]));
+        assert_eq!(view["keywords"], json!(["海"]));
+        assert_eq!(view["effective"], json!(["鲸鱼", "海"]));
+        let log = view["log"].as_array().cloned().unwrap_or_default();
+        assert_eq!(log.len(), 1, "{view}");
+        assert_eq!(log[0]["id"], json!(1));
+        assert_eq!(log[0]["by"], json!("console"));
+        assert_eq!(
+            log[0]["added"],
+            json!({"keywords": ["海"], "dropNames": ["小鲸鱼"]})
+        );
+        assert_eq!(
+            log[0]["removed"],
+            json!({"keywords": [], "dropNames": []})
+        );
+
+        let (status, undone) = crate::console::admin_request(
+            &context,
+            "POST",
+            "/api/personas/wake-words/undo",
+            Some(&json!({"conversation": "group:1", "id": 1})),
+        );
+        assert_eq!(status, 200, "{undone}");
+        let (status, after) = crate::console::admin_request(
+            &context,
+            "GET",
+            "/api/personas/wake-words?conversation=group:1",
+            None,
+        );
+        assert_eq!(status, 200, "{after}");
+        assert_eq!(after["dropNames"], json!([]));
+        assert_eq!(after["keywords"], json!([]));
+        assert_eq!(after["effective"], json!(["小鲸鱼", "鲸鱼"]));
+        assert_eq!(after["log"][1]["by"], json!("undo"));
+        assert_eq!(after["log"][1]["undoes"], json!(1));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

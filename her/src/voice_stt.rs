@@ -468,6 +468,10 @@ struct Health {
     /// The owner heard of this outage: its notice was admitted (`OutageNotifier::notify`). A refused notice is tried
     /// again on the next helper failure.
     told: bool,
+    /// Monotonic outage episode id, incremented each time `down` transitions from `false` to `true`.
+    episode: u64,
+    /// Episode for which an outage notice (`DOWN_KEY`) is currently in flight in `OutageNotifier::notify`.
+    notifying_episode: Option<u64>,
     /// No transcription starts before this.
     cool_until: Option<Instant>,
 }
@@ -573,24 +577,39 @@ impl VoiceCore {
     /// The outage notice goes out on a helper failure until one is admitted (`Health::told`), so a refused one is tried
     /// again on the next failure; the recovery notice goes out only for an outage the owner heard of.
     fn settle(&self, cfg: &Value, outcome: Result<(), Failure>) {
-        let (was_down, was_told, down, told) = {
+        let (was_down, was_told, episode, notify_down) = {
             let mut state = self.health.lock().unwrap_or_else(|p| p.into_inner());
             let (was_down, was_told) = (state.down, state.told);
+            let mut notify_down = false;
             match outcome {
-                Ok(()) | Err(Failure::Empty) => *state = Health::default(),
+                Ok(()) | Err(Failure::Empty) => {
+                    state.down = false;
+                    state.told = false;
+                    state.cool_until = None;
+                    // Keep `episode` monotonic and `notifying_episode` intact so an in-flight outage notice
+                    // for this episode detects the recovery when it completes and emits the recovery notice.
+                }
                 Err(failure) if failure.helper_down() => {
-                    state.down = true;
+                    if !state.down {
+                        state.down = true;
+                        state.told = false;
+                        state.episode = state.episode.wrapping_add(1);
+                    }
                     state.cool_until = Some(Instant::now() + COOL);
+                    if !state.told && state.notifying_episode != Some(state.episode) {
+                        state.notifying_episode = Some(state.episode);
+                        notify_down = true;
+                    }
                 }
                 Err(Failure::Deadline) => state.cool_until = Some(Instant::now() + COOL),
                 Err(_) => {}
             }
-            (was_down, was_told, state.down, state.told)
+            (was_down, was_told, state.episode, notify_down)
         };
         if let Err(failure) = outcome {
             let kind = if failure.skipped() { Outcome::Skipped } else { Outcome::Failed };
             crate::recovery_log::record(&self.context, Trigger::Turn, Component::Stt, "voice-transcription", kind, failure.reason());
-            if down && !was_down {
+            if failure.helper_down() && !was_down {
                 crate::recovery_log::record(
                     &self.context,
                     Trigger::Turn,
@@ -600,23 +619,45 @@ impl VoiceCore {
                     failure.reason(),
                 );
             }
-            if failure.helper_down() && !told {
+            if notify_down {
                 let admitted = self.notifier.notify(
                     &self.context,
                     cfg,
                     &format!("语音转文字暂不可用：{}。语音消息先以「[语音]」交给对话，恢复后自动继续。", failure.owner_reason()),
                     DOWN_KEY,
                 );
-                if admitted {
-                    // Only while the outage lasts: an answer that cleared it meanwhile leaves nothing to remember.
+                let send_recovery = {
                     let mut state = self.health.lock().unwrap_or_else(|p| p.into_inner());
-                    if state.down {
-                        state.told = true;
+                    if state.notifying_episode == Some(episode) {
+                        state.notifying_episode = None;
                     }
+                    if admitted {
+                        if state.down {
+                            if state.episode == episode {
+                                state.told = true;
+                            }
+                            // Even if a stale Episode 1 notice returned after recovery + Episode 2
+                            // started, `state.down` is currently true so we must not mark Episode 2
+                            // told or emit a recovery notice while Episode 2 is down.
+                            false
+                        } else {
+                            // An `Ok`/`Empty` settlement cleared `down` before `told` became true,
+                            // so that settlement saw `was_told == false` and skipped the recovery notice.
+                            // Even if a newer episode also started and recovered before this notify
+                            // returned (e.g. its `DOWN_KEY` was rate-limited), emitting `UP_KEY` while
+                            // `!state.down` ensures recovery is not dropped.
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if send_recovery {
+                    self.notifier.notify(&self.context, cfg, "语音转文字已恢复。", UP_KEY);
                 }
             }
         }
-        if was_down && !down {
+        if matches!(outcome, Ok(()) | Err(Failure::Empty)) && was_down {
             crate::recovery_log::record(
                 &self.context,
                 Trigger::Turn,
@@ -646,10 +687,6 @@ impl VoiceCore {
         if let Some(cached) = self.cached_label(inbound_key).await {
             return Some(cached);
         }
-        let Some(engine) = self.backend.resolve(&self.context, cfg) else {
-            self.settle(cfg, Err(Failure::NotConfigured));
-            return None;
-        };
         let cool_until = self.health.lock().unwrap_or_else(|p| p.into_inner()).cool_until;
         if cooling(cool_until, Instant::now()) {
             self.settle(cfg, Err(Failure::Cooling));
@@ -659,24 +696,28 @@ impl VoiceCore {
             self.settle(cfg, Err(Failure::Busy));
             return None;
         };
+        let Some(engine) = self.backend.resolve(&self.context, cfg) else {
+            self.settle(cfg, Err(Failure::NotConfigured));
+            return None;
+        };
         let deadline = Instant::now() + settings.timeout;
         let overall_deadline = deadline + GRACE;
         let task_context = self.context.clone();
         let fetcher = Arc::clone(&self.fetcher);
         let limits = settings.limits;
-        let task = tokio::task::spawn_blocking(move || -> Result<String, Failure> {
-            let _permit = permit;
-            transcribe_record(&task_context, &*fetcher, &url, limits, &*engine, deadline)
+        let task = tokio::task::spawn_blocking(move || -> (Result<String, Failure>, RunningGuard) {
+            let result = transcribe_record(&task_context, &*fetcher, &url, limits, &*engine, deadline);
+            (result, permit)
         });
-        let outcome = match tokio::time::timeout_at(
+        let (outcome, _permit) = match tokio::time::timeout_at(
             tokio::time::Instant::from_std(overall_deadline),
             task,
         )
         .await
         {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(Failure::Internal),
-            Err(_) => Err(Failure::Deadline),
+            Ok(Ok((result, permit))) => (result, Some(permit)),
+            Ok(Err(_)) => (Err(Failure::Internal), None),
+            Err(_) => (Err(Failure::Deadline), None),
         };
         if let Ok(ref text) = outcome {
             let cache_budget = overall_deadline.saturating_duration_since(Instant::now());

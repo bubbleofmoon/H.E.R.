@@ -1362,3 +1362,58 @@ fn social_state_key_and_integral_float_boundaries_match_frozen_contract() {
     console_a.stop().expect("stop isolated console A");
     console_b.stop().expect("stop isolated console B");
 }
+
+#[test]
+fn t198_console_serve_repairs_pending_revocation_in_background() {
+    let workspace = SyntheticWorkspace::new();
+    let root = workspace.root("t198-console-bg");
+    let console_token = "synthetic-t198-console-token-abcdefghij";
+    let old_agent_token = "synthetic-t198-old-agent-token-abcdefghij";
+    let profile_root = prepare_root(&root, "T198", console_token, old_agent_token, false);
+    let (port, _) = reserve_ports();
+    let mut console = ConsoleProcess::start(&root, port, &profile_root);
+
+    // While the console keeps running, simulate a crashed CLI access removal:
+    // config.json already dropped KEY from allow.groups, and data/access-revocations-pending.json
+    // records the unfinished revocation.
+    let mut cfg = read_json_file(&root.join("config/config.json"));
+    cfg["allow"]["groups"] = json!([]);
+    write_json_file(&root.join("config/config.json"), &cfg);
+    write_json_file(
+        &root.join("data/access-revocations-pending.json"),
+        &json!({
+            "pending": [{
+                "id": "revoke-t198-e2e",
+                "why": "access-revoked",
+                "mode": "reserved2",
+                "before": {"allow": {"groups": [7002], "private": [7001]}},
+                "after": {"allow": {"groups": [], "private": [7001]}}
+            }]
+        }),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut repaired = false;
+    while Instant::now() < deadline {
+        let pending_empty = read_json_file(&root.join("data/access-revocations-pending.json"))
+            ["pending"]
+            .as_array()
+            .is_some_and(|items| items.is_empty());
+        let state = read_json_file(&root.join("data/social-v2.json"));
+        let current_token = state["conversations"][KEY]["agentToken"]
+            .as_str()
+            .unwrap_or("");
+        if pending_empty && !current_token.is_empty() && current_token != old_agent_token {
+            repaired = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    console.stop().expect("stop isolated console");
+    assert!(
+        repaired,
+        "running console did not repair pending revocation in background; pending={} state={}",
+        read_json_file(&root.join("data/access-revocations-pending.json")),
+        read_json_file(&root.join("data/social-v2.json")),
+    );
+}

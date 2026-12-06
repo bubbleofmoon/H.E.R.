@@ -22,7 +22,7 @@ pub(crate) use schedule::{REMINDER_CONVERSATION_CAP, REMINDER_HORIZON, REMINDER_
 pub(crate) use secrets::{ADMINISTRATOR_PASSWORD, HARNESS_API_KEY, WEB_SEARCH_API_KEY};
 
 pub(crate) use media::{MEDIA_BYTES, MEDIA_COUNT, MEDIA_PIXELS};
-pub(crate) use stickers::{COLLECT_BYTES, COLLECT_ENABLED, COLLECT_HOUR, COLLECT_MINUTE, COLLECT_REMARK,
+pub(crate) use stickers::{warn_legacy_sticker_enabled, COLLECT_BYTES, COLLECT_ENABLED, COLLECT_HOUR, COLLECT_MINUTE, COLLECT_REMARK,
     STICKERS_ENABLED, STICKERS_IN_PROMPT, STICKERS_LIST, STICKERS_PROMPT_COUNT, STICKERS_TTL};
 pub(crate) use tools::{tool_enabled, tool_switches};
 pub(crate) use voice::{

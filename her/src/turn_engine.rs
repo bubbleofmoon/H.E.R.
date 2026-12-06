@@ -510,7 +510,6 @@ pub(crate) struct TurnEngine {
     context: RuntimeContext,
     ob: OneBot,
     live: bool,
-    secrets: Vec<String>,
     owner_interactions: Option<Arc<crate::harness::interactions::Mailbox>>,
     use_preview_wake_snapshot: bool,
     #[cfg(test)]
@@ -539,16 +538,6 @@ impl TurnEngine {
             .to_string();
         let token = crate::onebot::access_token_from_config(cfg);
 
-        let mut secrets = vec![token.clone()];
-        let ws_token = crate::onebot::ws_token_from_config(cfg);
-        if !ws_token.is_empty() && ws_token != token {
-            secrets.push(ws_token);
-        }
-        let console_token = context.effective_console_token(cfg);
-        if !console_token.is_empty() {
-            secrets.push(console_token);
-        }
-
         let _workspace_dir = context
             .resolve_path(RuntimeArea::Data, "agents", PathIntent::CreateDirectory)
             .map_err(str::to_string)?;
@@ -559,7 +548,6 @@ impl TurnEngine {
             context: context.clone(),
             ob,
             live,
-            secrets,
             owner_interactions: None,
             use_preview_wake_snapshot: false,
             #[cfg(test)]
@@ -1775,8 +1763,10 @@ impl TurnEngine {
             ) {
                 return Err("conversation already replied or has an unresolved send".into());
             }
-            let mut secrets = self.secrets.clone();
-            secrets.push(probe.turn_token.clone());
+            let mut secrets = crate::pipeline::outbound_secrets(&self.context, &cfg);
+            if !probe.turn_token.is_empty() && !secrets.contains(&probe.turn_token) {
+                secrets.push(probe.turn_token.clone());
+            }
             if crate::pipeline::configured_outbound_violation(&cfg, &line, &secrets).is_some() {
                 return Err("persona failure line blocked by outbound policy".into());
             }
@@ -1897,13 +1887,13 @@ impl TurnEngine {
     fn alert_blocked_reply(&self, cfg: &Value, key: &str) {
         let guard_cfg = self.context.load_config().unwrap_or_else(|_| cfg.clone());
         if !crate::pipeline::outbound_guard_enabled(&guard_cfg)
-            || !crate::settings::INTERCEPT_NOTIFY.switch(cfg)
+            || !crate::settings::INTERCEPT_NOTIFY.switch(&guard_cfg)
         {
             return;
         }
         crate::admin_alert::notify_admin(
             &self.context,
-            cfg,
+            &guard_cfg,
             "blocked-reply",
             &format!("⚠️ 外发内容触发安全校验（疑似含路径、凭据或会话令牌），已拦截未发。（{key}）"),
         );
@@ -1929,13 +1919,35 @@ impl TurnEngine {
         if active.silent {
             return DeliveryOutcome::Ok;
         }
-        let reply_cfg = self.context.load_config().unwrap_or_else(|_| cfg.clone());
+        let ctx = self.context.clone();
+        let fallback_cfg = cfg.clone();
+        let conv_key = key.clone();
+        let (reply_cfg, secrets, silent_for_members) =
+            match tokio::task::spawn_blocking(move || {
+                let reply_cfg = ctx.load_config().unwrap_or(fallback_cfg);
+                let mut secrets = crate::pipeline::outbound_secrets(&ctx, &reply_cfg);
+                if let Ok(Some(token)) = crate::social_state::token(&ctx, &conv_key) {
+                    if !token.is_empty() && !secrets.contains(&token) {
+                        secrets.push(token);
+                    }
+                }
+                let silent_for_members = crate::social_state::role_state(&ctx)
+                    .ok()
+                    .is_some_and(|state| {
+                        state.get("mode").and_then(|m| m.as_str()) == Some("silent")
+                    })
+                    && !crate::chat::is_owner_key(&reply_cfg, &conv_key);
+                (reply_cfg, secrets, silent_for_members)
+            })
+            .await
+            {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    return DeliveryOutcome::Failed(format!("reply check task failed: {err}"));
+                }
+            };
         let audit = crate::pipeline::outbound_guard_enabled(&reply_cfg)
-            && (active.mode != Mode::ClosedAgent || !crate::chat::is_owner_key(cfg, key));
-        let mut secrets = self.secrets.clone();
-        if let Ok(Some(token)) = crate::social_state::token(&self.context, key) {
-            secrets.push(token);
-        }
+            && (active.mode != Mode::ClosedAgent || !crate::chat::is_owner_key(&reply_cfg, key));
         match crate::chat::reply_plan_with_audit(end_kind, text, send_tool_ok, &secrets, audit) {
             crate::chat::Reply::Silent(why) => println!("[chat] {key} 不发送（{why}）"),
             crate::chat::Reply::Blocked(why) => {
@@ -1950,7 +1962,13 @@ impl TurnEngine {
                         if has_token { "或会话令牌" } else { "" }
                     ),
                 );
-                self.alert_blocked_reply(cfg, key);
+                let engine = self.clone();
+                let alert_cfg = reply_cfg.clone();
+                let alert_key = key.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    engine.alert_blocked_reply(&alert_cfg, &alert_key);
+                })
+                .await;
                 println!("[chat] {key} 外发回复未通过安全检查（{why}），已阻断")
             }
             crate::chat::Reply::Stopped => {
@@ -1965,12 +1983,6 @@ impl TurnEngine {
                 }
             }
             crate::chat::Reply::Send(plain) => {
-                let silent_for_members = crate::social_state::role_state(&self.context)
-                    .ok()
-                    .is_some_and(|state| {
-                        state.get("mode").and_then(|m| m.as_str()) == Some("silent")
-                    })
-                    && !crate::chat::is_owner_key(cfg, key);
                 if silent_for_members {
                     crate::activity::append(
                         &self.context,
@@ -2043,10 +2055,22 @@ impl TurnEngine {
     ) -> TurnOutcome {
         match adapter {
             Adapter::Harness => {
-                let fresh = match self.context.load_config() {
-                    Ok(c) => c,
-                    Err(e) => {
+                let ctx = self.context.clone();
+                let fresh = match tokio::task::spawn_blocking(move || ctx.load_config()).await {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => {
                         let msg = e.to_string();
+                        self.finish_turn(active, "failed", &msg);
+                        return TurnOutcome::bridge_failure(
+                            adapter.id(),
+                            active.turn_id(),
+                            Some(active.turn_token.clone()),
+                            active.unsubmitted,
+                            msg,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("harness config worker stopped: {e}");
                         self.finish_turn(active, "failed", &msg);
                         return TurnOutcome::bridge_failure(
                             adapter.id(),
@@ -2125,30 +2149,39 @@ impl TurnEngine {
             Ok(false) => {}
         }
 
-        let route = match ModelRoute::for_conversation(&self.context, cfg, &key) {
-            Ok(r) => r,
-            Err(e) => {
-                self.finish_turn(active, "failed", &e);
-                return TurnOutcome::bridge_failure(
-                    "harness",
-                    active.turn_id(),
-                    Some(active.turn_token.clone()),
-                    active.unsubmitted,
-                    e,
-                );
-            }
-        };
-        let harness = match Harness::open(&self.context) {
-            Ok(h) => h,
-            Err(e) => {
-                self.finish_turn(active, "failed", &e);
-                return TurnOutcome::bridge_failure(
-                    "harness",
-                    active.turn_id(),
-                    Some(active.turn_token.clone()),
-                    active.unsubmitted,
-                    e,
-                );
+        let (route, harness) = {
+            let context = self.context.clone();
+            let config = cfg.clone();
+            let conv_key = key.clone();
+            match tokio::task::spawn_blocking(move || {
+                let route = ModelRoute::for_conversation(&context, &config, &conv_key)?;
+                let harness = Harness::open(&context)?;
+                Ok::<_, String>((route, harness))
+            })
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => {
+                    self.finish_turn(active, "failed", &e);
+                    return TurnOutcome::bridge_failure(
+                        "harness",
+                        active.turn_id(),
+                        Some(active.turn_token.clone()),
+                        active.unsubmitted,
+                        e,
+                    );
+                }
+                Err(e) => {
+                    let msg = format!("harness preparation worker stopped: {e}");
+                    self.finish_turn(active, "failed", &msg);
+                    return TurnOutcome::bridge_failure(
+                        "harness",
+                        active.turn_id(),
+                        Some(active.turn_token.clone()),
+                        active.unsubmitted,
+                        msg,
+                    );
+                }
             }
         };
         let Some(recorder) = active.recorder.clone() else {
@@ -3313,6 +3346,7 @@ impl AuthorityCheckError {
     }
 }
 
+#[derive(Debug)]
 enum DeliveryOutcome {
     Ok,
     PausedUnknown(String),
@@ -5446,9 +5480,10 @@ mod tests {
                 }
             }),
         );
-        let engine = TurnEngine::new(&fix.context, &fix.cfg(), false).unwrap();
-        assert!(engine.secrets.contains(&"http-only-secret".to_string()));
-        assert!(engine.secrets.contains(&"ws-only-secret".to_string()));
+        let _engine = TurnEngine::new(&fix.context, &fix.cfg(), false).unwrap();
+        let secrets = crate::pipeline::outbound_secrets(&fix.context, &fix.cfg());
+        assert!(secrets.contains(&"http-only-secret".to_string()));
+        assert!(secrets.contains(&"ws-only-secret".to_string()));
 
         let same = json!({
             "consoleToken": "fixture-console-token",
@@ -5458,10 +5493,9 @@ mod tests {
                 "wsAccessToken": "shared-secret"
             }
         });
-        let same_engine = TurnEngine::new(&fix.context, &same, false).unwrap();
+        let _same_engine = TurnEngine::new(&fix.context, &same, false).unwrap();
         assert_eq!(
-            same_engine
-                .secrets
+            crate::pipeline::outbound_secrets(&fix.context, &same)
                 .iter()
                 .filter(|s| s.as_str() == "shared-secret")
                 .count(),
@@ -5576,5 +5610,470 @@ mod tests {
                 "{label}: failed-closed CLI pin must not contact Harness model endpoint"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t327_historical_intent_without_batch_does_not_block_persona_failure_line_and_refusal_timeout_stay_silent() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent_messages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_ref = sent_messages.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let srv = std::thread::spawn(move || {
+            while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        while let Ok(n) = stream.read(&mut tmp) {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr_end = hdr_end + 4;
+                                let headers = String::from_utf8_lossy(&buf[..hdr_end]).to_ascii_lowercase();
+                                let content_len = headers
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                                    .unwrap_or(0);
+                                if buf.len() >= hdr_end + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf).into_owned();
+                        if req.contains("send_group_msg") {
+                            if let Some(idx) = req.find("\r\n\r\n") {
+                                let body_str = &req[idx + 4..];
+                                if let Ok(val) = serde_json::from_str::<Value>(body_str) {
+                                    if let Some(msg) = val.get("message").and_then(Value::as_str) {
+                                        sent_ref.lock().unwrap().push(msg.to_string());
+                                    } else if let Some(segs) = val.get("message").and_then(Value::as_array) {
+                                        let text: String = segs
+                                            .iter()
+                                            .filter_map(|s| s.pointer("/data/text").and_then(Value::as_str))
+                                            .collect();
+                                        if !text.is_empty() {
+                                            sent_ref.lock().unwrap().push(text);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let body = r#"{"status":"ok","retcode":0,"data":{"message_id":777}}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let fix = EngineFixture::new(
+            "327-outbox-scope",
+            "chat",
+            json!({"consoleToken": "synthetic-console-token-327", "ownerQQ": 8808, "allow": {"groups": [42]}, "socialV2": {"turnTimeoutSecs": 1}}),
+        );
+        std::fs::write(
+            fix.root.join("dependencies.json"),
+            json!({"model": "http://127.0.0.1:1", "onebot": format!("http://127.0.0.1:{port}")}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            fix.root.join("data/personas.json"),
+            json!({
+                "format": 1, "nextId": 2, "default": "p1", "overrides": {},
+                "personas": {"p1": {"id": "p1", "activeVersion": 1, "versions": [
+                    {"version": 1, "approved": true, "name": "Fixture", "core": "Speak.", "failureLine": "offline fallback"}
+                ]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ctx = RuntimeContext::from_root(&fix.root).unwrap();
+        // Pre-mint the conversation token so we can seed a same-epoch historical intent before turn_began
+        // as well as a prior-epoch historical intent, both lacking `batch`.
+        let token = crate::social_state::ensure_or_rotate(&ctx, "group:42", false).unwrap();
+        let cur_epoch = crate::send_outbox::token_epoch(&token);
+        crate::send_outbox::append_record(
+            &ctx,
+            &json!({"k": "intent", "key": "group:42", "epoch": "prior-epoch", "messages": ["legacy1"], "t": 100}),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &ctx,
+            &json!({"k": "intent", "key": "group:42", "epoch": cur_epoch, "messages": ["legacy2"], "t": 200}),
+        )
+        .unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let timeout_release = Arc::new(tokio::sync::Notify::new());
+        let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true)
+            .unwrap()
+            .with_scripted(Script::sequence(vec![
+                // 1) Terminal route exhaustion -> must send persona failureLine despite historical missing-batch intents.
+                ScriptTurn::failing("model/backend boom", true),
+                // 2) Upstream policy refusal -> must stay silent (no persona failureLine).
+                ScriptTurn {
+                    route_failures: vec![ScriptRouteFailure {
+                        route: "primary".into(),
+                        model: "model-a".into(),
+                        provider: "openai".into(),
+                        summary: "model/backend refusal (SAFETY)".into(),
+                        model_call: 1,
+                        message_refs: vec![],
+                        rpc_id: None,
+                    }],
+                    result: ScriptResult::Fail {
+                        message: "model/backend refusal (SAFETY)".into(),
+                        route_chain_exhausted: true,
+                    },
+                    ..Default::default()
+                },
+                // 3) Dispatched timeout (cancelled by turnTimeout while in flight) -> must stay silent.
+                ScriptTurn {
+                    started_tx: Some(Arc::new(Mutex::new(Some(started_tx)))),
+                    release_rx: Some(timeout_release.clone()),
+                    result: ScriptResult::Fail {
+                        message: "model/backend timeout (TIMEOUT)".into(),
+                        route_chain_exhausted: false,
+                    },
+                    ..Default::default()
+                },
+                // 4) Non-exhausted dispatched timeout -> must stay silent.
+                ScriptTurn {
+                    result: ScriptResult::Fail {
+                        message: "model/backend timeout (TIMEOUT)".into(),
+                        route_chain_exhausted: false,
+                    },
+                    ..Default::default()
+                },
+            ]));
+
+        let make_req = |control: TurnControl| TurnRequest {
+            key: "group:42".into(),
+            reason: "chat".into(),
+            inbound: vec![],
+            prompt_refs: vec![],
+            cfg: fix.cfg(),
+            control,
+            payload: TurnPayload::Chat {
+                prompt: crate::chat::Prompt::from("hi"),
+                mode: Mode::Chat,
+                media: vec![],
+                ack: None,
+                before_turn: None,
+            },
+        };
+
+        let failed = engine.run(make_req(TurnControl::default_harness())).await;
+        assert!(matches!(failed.disposition, TurnDisposition::Failed { .. }), "{failed:?}");
+        assert_eq!(
+            sent_messages.lock().unwrap().as_slice(),
+            ["offline fallback"],
+            "historical intents lacking batch must not block persona failureLine on later turns"
+        );
+
+        let refused = engine.run(make_req(TurnControl::default_harness())).await;
+        assert!(matches!(
+            refused.disposition,
+            TurnDisposition::Failed {
+                attribution: FailureAttribution::PolicyRefusal { .. },
+                ..
+            }
+        ));
+
+        let timeout_ctl = TurnControl::default_harness();
+        let ctl_clone = timeout_ctl.clone();
+        let canceler = tokio::spawn(async move {
+            started_rx.await.unwrap();
+            ctl_clone.cancel("turnTimeout");
+        });
+        let timed_out = engine.run(make_req(timeout_ctl)).await;
+        canceler.await.unwrap();
+        assert!(
+            matches!(timed_out.disposition, TurnDisposition::Cancelled { .. }),
+            "dispatched timeout must cancel without persona failureLine: {timed_out:?}"
+        );
+
+        let unexhausted_timeout = engine.run(make_req(TurnControl::default_harness())).await;
+        assert!(matches!(
+            unexhausted_timeout.disposition,
+            TurnDisposition::Failed { .. }
+        ));
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+
+        assert_eq!(
+            sent_messages.lock().unwrap().as_slice(),
+            ["offline fallback"],
+            "policy refusal and dispatched timeout must stay silent"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_harness_offloads_route_and_store_preparation_on_current_thread_runtime() {
+        let fix = EngineFixture::new(
+            "run-harness-offload",
+            "chat",
+            json!({
+                "consoleToken": "synthetic-console-token-269",
+                "ownerQQ": 8808,
+                "allow": {"groups": [42]}
+            }),
+        );
+        crate::settings::apply(
+            &fix.context,
+            "harness.model",
+            &json!("fake-chat"),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        let cfg = fix.cfg();
+        let engine = TurnEngine::new(&fix.context, &cfg, true).unwrap();
+        crate::harness::routes::set_selected_hook_for_test(|| {
+            std::thread::sleep(Duration::from_millis(250));
+        });
+
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_ref = ticks.clone();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let ticker = tokio::spawn(async move {
+            while done_rx.try_recv().is_err() {
+                ticks_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let outcome = engine
+            .run(TurnRequest {
+                key: "group:42".into(),
+                reason: "chat".into(),
+                inbound: vec![],
+                prompt_refs: vec![],
+                cfg,
+                control: TurnControl::default_harness(),
+                payload: TurnPayload::Chat {
+                    prompt: crate::chat::Prompt::from("hi"),
+                    mode: Mode::Chat,
+                    media: vec![],
+                    ack: None,
+                    before_turn: None,
+                },
+            })
+            .await;
+
+        let _ = done_tx.send(());
+        ticker.await.unwrap();
+
+        assert!(
+            matches!(outcome.disposition, TurnDisposition::Failed { .. }),
+            "expected fast config/key failure after store read: {outcome:?}"
+        );
+        assert!(
+            ticks.load(std::sync::atomic::Ordering::SeqCst) >= 5,
+            "run_harness blocked current_thread tokio reactor while waiting in routes::selected (ticks={})",
+            ticks.load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deliver_chat_reply_blocks_dynamic_secrets_added_after_engine_start() {
+        let initial_cfg = json!({
+            "consoleToken": "fixture-initial-console-token",
+            "ownerQQ": 8808,
+            "allow": {"groups": [42]}
+        });
+        let fix = EngineFixture::new("deliver-dynamic-secrets", "chat", initial_cfg.clone());
+        let engine = TurnEngine::new(&fix.context, &initial_cfg, true).unwrap();
+        let payload = TurnPayload::Chat {
+            prompt: crate::chat::Prompt::from("hi"),
+            mode: Mode::Chat,
+            media: vec![],
+            ack: None,
+            before_turn: None,
+        };
+        let mut active = ActiveTurn::new(
+            "group:42",
+            "chat",
+            &initial_cfg,
+            &payload,
+            TurnControl::default_harness(),
+        );
+
+        let db_harness_key = "dyn-db-harness-secret-alpha";
+        crate::settings::apply(
+            &fix.context,
+            crate::settings::HARNESS_API_KEY.key,
+            &json!(db_harness_key),
+            "fixture-admin",
+            "console",
+        )
+        .unwrap();
+        let web_search_key = "dyn-web-search-secret-beta";
+        crate::settings::apply(
+            &fix.context,
+            crate::settings::WEB_SEARCH_API_KEY.key,
+            &json!(web_search_key),
+            "fixture-admin",
+            "console",
+        )
+        .unwrap();
+        let disk_harness_key = "dyn-disk-harness-secret-gamma";
+        std::fs::write(fix.root.join("config/harness-api-key"), disk_harness_key).unwrap();
+        let rotated_console_token = "dyn-rotated-console-secret-delta";
+        std::fs::write(
+            fix.root.join("config/config.json"),
+            json!({
+                "consoleToken": rotated_console_token,
+                "ownerQQ": 8808,
+                "allow": {"groups": [42]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let conv_session_token =
+            crate::social_state::ensure_or_rotate(&fix.context, "group:42", false).unwrap();
+        let other_session_token =
+            crate::social_state::ensure_or_rotate(&fix.context, "group:43", false).unwrap();
+
+        for secret in [
+            db_harness_key,
+            web_search_key,
+            disk_harness_key,
+            rotated_console_token,
+            conv_session_token.as_str(),
+            other_session_token.as_str(),
+        ] {
+            let activity_before = std::fs::read_to_string(fix.root.join("data/qq-activity.log"))
+                .unwrap_or_default()
+                .len();
+            let outcome = engine
+                .deliver_chat_reply(
+                    &mut active,
+                    &initial_cfg,
+                    "completed",
+                    &format!("leaking {secret}"),
+                    false,
+                )
+                .await;
+            assert!(
+                matches!(outcome, DeliveryOutcome::Ok),
+                "blocked reply must return Ok without calling OneBot: {outcome:?}"
+            );
+            let activity_after =
+                std::fs::read_to_string(fix.root.join("data/qq-activity.log")).unwrap_or_default();
+            assert!(
+                activity_after[activity_before..].contains("对外发送已被安全规则拦下"),
+                "expected outbound block in qq-activity.log for secret {secret}: {activity_after}"
+            );
+            assert!(
+                !activity_after.contains(secret),
+                "qq-activity.log must not record blocked secret {secret}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_persona_failure_line_probe_blocks_dynamic_harness_keys() {
+        let initial_cfg = json!({
+            "consoleToken": "fixture-initial-console-token",
+            "ownerQQ": 8808,
+            "allow": {"groups": [42]}
+        });
+        let fix = EngineFixture::new("persona-dynamic-secrets", "reserved2", initial_cfg.clone());
+        let engine = TurnEngine::new(&fix.context, &initial_cfg, true).unwrap();
+        let token = crate::social_state::ensure_or_rotate(&fix.context, "group:42", false).unwrap();
+        let epoch = crate::send_outbox::token_epoch(&token);
+        let payload = TurnPayload::Reserved2 {
+            harness_prompt: "hi".into(),
+            self_identity: None,
+            dispatch_token: None,
+            dispatch_deadline: None,
+            dispatch_wake: None,
+            retries_remaining: Some(false),
+        };
+        let mut active = ActiveTurn::new(
+            "group:42",
+            "atMention",
+            &initial_cfg,
+            &payload,
+            TurnControl::default_harness(),
+        );
+        active.turn_token = token;
+        active.turn_epoch = epoch.clone();
+        active.turn_epochs = vec![epoch.clone()];
+        let recorder = crate::turn_ledger::Recorder::begin_reserved2(
+            &fix.context,
+            "group:42",
+            "harness",
+            "atMention",
+            &epoch,
+            &[],
+        )
+        .unwrap();
+        active.recorder = Some(recorder);
+
+        let write_failure_line = |line: &str| {
+            std::fs::write(
+                fix.root.join("data/personas.json"),
+                json!({
+                    "format": 1, "nextId": 2, "default": "p1", "overrides": {},
+                    "personas": {"p1": {"id": "p1", "activeVersion": 1, "versions": [
+                        {"version": 1, "approved": true, "name": "Fixture", "core": "Speak.", "failureLine": line}
+                    ]}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+
+        let db_harness_key = "dyn-persona-db-harness-key";
+        crate::settings::apply(
+            &fix.context,
+            crate::settings::HARNESS_API_KEY.key,
+            &json!(db_harness_key),
+            "fixture-admin",
+            "console",
+        )
+        .unwrap();
+        write_failure_line(&format!("sorry {db_harness_key}"));
+        let probe = active.probe();
+        let eng = engine.clone();
+        let report_db = tokio::task::spawn_blocking(move || eng.send_persona_failure_line_probe(&probe))
+            .await
+            .unwrap();
+        assert_eq!(
+            report_db.error.as_deref(),
+            Some("persona failure line blocked by outbound policy"),
+            "expected DB harness.apiKey leak to be blocked: {report_db:?}"
+        );
+
+        let disk_harness_key = "dyn-persona-disk-harness-key";
+        std::fs::write(fix.root.join("config/harness-api-key"), disk_harness_key).unwrap();
+        write_failure_line(&format!("sorry {disk_harness_key}"));
+        let probe = active.probe();
+        let eng = engine.clone();
+        let report_disk = tokio::task::spawn_blocking(move || eng.send_persona_failure_line_probe(&probe))
+            .await
+            .unwrap();
+        assert_eq!(
+            report_disk.error.as_deref(),
+            Some("persona failure line blocked by outbound policy"),
+            "expected config/harness-api-key leak to be blocked: {report_disk:?}"
+        );
     }
 }

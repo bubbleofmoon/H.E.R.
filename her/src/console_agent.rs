@@ -314,6 +314,7 @@ fn send_poke_inner(
     })();
     match outcome {
         Ok(()) => {
+            crate::group_mute::note_send_confirmed(context, &storage_key);
             let poke_text = if kind == "group" { format!("[拍一拍] 轻拍了 {target}") } else { "[拍一拍] 轻拍了你".to_string() };
             let recent_limit = crate::config::social_v2(cfg).context.recent_limit;
             let target_id = if target.is_empty() { id_s.to_string() } else { target.clone() };
@@ -537,6 +538,34 @@ pub(super) const UNRESOLVED_QUOTE: &str = "查不到待引用的原消息，请�
 /// The process-wide send order (JS `sendChain`), owned by the recorded send.
 pub(super) use crate::recorded_send::send_chain;
 
+fn approved_group_pre_send_guard(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    message: &str,
+    authorized: &dyn Fn() -> bool,
+) -> Result<(), (u16, String)> {
+    if !authorized()
+        || !approved_group_allowed(cfg, key, message)
+        || crate::pipeline::configured_outbound_violation(
+            cfg,
+            message,
+            &crate::pipeline::outbound_secrets(context, cfg),
+        )
+        .is_some()
+        || silent_blocks_send(context, cfg, key)?
+    {
+        return Err((403, "approved group send refused".into()));
+    }
+    mute_send_denial(context, cfg, key, "")?;
+    let paused = ConversationState::for_runtime(context).read_document()?.paused();
+    let mode_ok = current_mode_for(context).is_ok_and(|m| m == crate::config::Mode::ClosedAgent);
+    if paused || !crate::config::social_v2_enabled(cfg) || !mode_ok {
+        return Err((409, SEND_CANCELLED_MESSAGE.to_string()));
+    }
+    Ok(())
+}
+
 /// Everything after the request-specific validation: quota reservation (persisted before any request),
 /// quote resolution, the durable intent record, item-by-item sending with the validity check before each
 /// item, and settlement of the conversation state.
@@ -559,8 +588,11 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
         .load_config()
         .map_err(|_| (503, "send settings are unavailable".to_string()))?;
     let cfg = &fresh;
-    let turn_scope = match policy {
-        GuardPolicy::ApprovedGroup { turn, .. } => repeat_guard::admit_in_scope(context, key, messages, Some(turn))?,
+    let mut turn_scope = match policy {
+        GuardPolicy::ApprovedGroup { turn, authorized } => {
+            approved_group_pre_send_guard(context, cfg, key, &messages[0], authorized)?;
+            repeat_guard::admit_in_scope(context, key, messages, Some(turn))?
+        }
         _ if token.is_empty() => String::new(),
         _ => repeat_guard::admit(context, key, messages)?,
     };
@@ -612,7 +644,7 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
         }
     }
     let now = now_ms();
-    let epoch = if token.is_empty() { String::new() } else { token_epoch(token) };
+    let mut epoch = if token.is_empty() { String::new() } else { token_epoch(token) };
     if flavor == SendFlavor::Message {
         // All checks passed and the send is about to start: the duplicate window opens now (JS markToolSend).
         if let Some(blocked) = claim_tool_send(context, cfg, key, now) {
@@ -620,12 +652,21 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
         }
     }
     // 1. Persist the quota reservation before anything else can fail or send.
-    if let Err(error) = reserve_send_quota(context, cfg, key, count, now, &epoch) {
-        if flavor == SendFlavor::Message {
-            release_unsent_tool_claim(context, key, now);
+    let approved_token = if let GuardPolicy::ApprovedGroup { turn, .. } = policy {
+        let ensured = reserve_approved_group_send_quota(context, cfg, key, count, now)?;
+        epoch = token_epoch(&ensured);
+        turn_scope = format!("{epoch}:{turn}");
+        Some(ensured)
+    } else {
+        if let Err(error) = reserve_send_quota(context, cfg, key, count, now, &epoch) {
+            if flavor == SendFlavor::Message {
+                release_unsent_tool_claim(context, key, now);
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+        None
+    };
+    let token = approved_token.as_deref().unwrap_or(token);
     // 2. Resolve the quote target. A refusal gives the reservation back; nothing was sent.
     let mut quoted = Value::Null;
     let mut actual_reply: Option<i64> = None;
@@ -730,10 +771,21 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
         if flavor == SendFlavor::Message {
             out["delays"] = json!(delays);
         }
-        if crate::group_mute::active(context, key).is_some() {
+        if crate::group_mute::active(context, key).is_some()
+            || report.first_error.as_deref().is_some_and(crate::onebot::is_mute_refusal)
+        {
             if let Err((_, text)) = mute_send_denial(context, cfg, key, token) {
+                out["muted"] = json!(true);
                 let earlier = out["error"].as_str().unwrap_or("").to_string();
-                out["error"] = json!(if sent == 0 { text } else { format!("{earlier}；{text}") });
+                out["error"] = json!(if sent == 0 {
+                    text
+                } else if report.stop.as_ref().is_some_and(|(s, _)| *s == 403)
+                    && (earlier.contains("muted until") || earlier.contains("muted end unknown"))
+                {
+                    earlier
+                } else {
+                    format!("{earlier}；{text}")
+                });
             }
         }
         return Ok((500, out));
@@ -765,6 +817,7 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
 
 /// Validate the text parts and the final bubbles before running any send.
 pub(super) fn prepare_text_batch(
+    context: &RuntimeContext,
     cfg: &Value,
     messages: Vec<String>,
     what: &str,
@@ -789,8 +842,9 @@ pub(super) fn prepare_text_batch(
     if messages.len() > max_msgs {
         return Err((400, format!("最多发送 {max_msgs} 条")));
     }
+    let secrets = crate::pipeline::outbound_secrets(context, cfg);
     for message in &messages {
-        if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, message, &[]) {
+        if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, message, &secrets) {
             crate::safe_println!("[console] {what} 被哨兵拦下：{why}");
             return Err((403, "内容触及敏感词限制，已拦截该次发送".to_string()));
         }
@@ -839,7 +893,7 @@ fn burst_inner(context: &RuntimeContext, cfg: &Value, headers: &HashMap<String, 
     if silent_blocks_send(context, cfg, &key)? {
         return Err((403, "当前处于静默状态，暂停对外发送".to_string()));
     }
-    let messages = prepare_text_batch(cfg, messages, "send-burst")?;
+    let messages = prepare_text_batch(context, cfg, messages, "send-burst")?;
     let storage_key = canonical_v2_key(&key).ok_or((400, format!("无效的会话 key：{key}")))?;
     let call = SendCall {
         key: &storage_key,
@@ -956,7 +1010,8 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
     if message.encode_utf16().count() as i64 > max_chars {
         return Err((400, format!("单条文本长度上限为 {max_chars} 字")));
     }
-    if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, &message, &[]) {
+    let secrets = crate::pipeline::outbound_secrets(context, cfg);
+    if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, &message, &secrets) {
         crate::safe_println!("[console] send 被哨兵拦下：{why}");
         return Err((403, "内容触及敏感词限制，已拦截该次发送".to_string()));
     }
@@ -1458,5 +1513,59 @@ mod tests {
         assert_eq!(parse_key("group:-1"), None);
         assert_eq!(parse_key("friend:1"), None);
         assert_eq!(parse_key("group:"), None);
+    }
+
+    #[test]
+    fn s4_m1_prepare_text_batch_and_direct_send_block_raw_secrets() {
+        let console_secret = "synthetic-console-secret-xyz987";
+        let onebot_secret = "synthetic-onebot-secret-abc654";
+        let model_val = "fixture-model-val-321";
+        let agent_secret = "synthetic-agent-secret-token-777";
+        let fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("rbridge-s4-m1-")),
+            &json!({
+                "consoleToken": console_secret,
+                "allow": { "groups": [], "private": [7001] },
+                "snowluma": { "httpUrl": "http://127.0.0.1:1", "accessToken": onebot_secret },
+                "socialV2": { "tools": { "sendMessage": true, "sendPrivate": true } }
+            }),
+            &json!({"dsh": "http://127.0.0.1:1", "model": "http://127.0.0.1:1", "onebot": "http://127.0.0.1:1"}),
+        );
+        std::fs::write(fixture.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(
+            fixture.0.join("data/social-v2.json"),
+            json!({"conversations":{"private:7001":{"agentToken": agent_secret}}}).to_string(),
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        crate::settings::apply(
+            &context,
+            crate::settings::HARNESS_API_KEY.key,
+            &json!(model_val),
+            "test",
+            "test",
+        )
+        .unwrap();
+        let cfg = context.load_config().unwrap();
+
+        for secret in [console_secret, onebot_secret, model_val, agent_secret] {
+            let err = prepare_text_batch(
+                &context,
+                &cfg,
+                vec![format!("raw {secret} here")],
+                "send-message",
+            )
+            .expect_err("prepare_text_batch must block raw secret literal");
+            assert_eq!(err.0, 403, "expected 403 for {secret}: {err:?}");
+
+            let direct = direct_inner(
+                &context,
+                &cfg,
+                "/api/send/private",
+                &json!({"userId": "7001", "token": agent_secret, "message": format!("leak {secret}")}).to_string(),
+            )
+            .expect_err("direct_inner must block raw secret literal");
+            assert_eq!(direct.0, 403, "expected 403 for direct_inner {secret}: {direct:?}");
+        }
     }
 }

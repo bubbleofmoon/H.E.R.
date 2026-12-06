@@ -32,7 +32,9 @@ pub(crate) const STORE_SIDECARS: [&str; 3] = SIDECARS;
 const SCHEMA_VERSION: i64 = 3;
 const SECRET_MARKER: &str = "(hidden)";
 const SCRUBBED_ENDPOINT_HASHES_KEY: &str = "__scrubbed.harness.apiBaseUrl";
+const KNOWN_SECRET_HASHES_KEY: &str = "__scrubbed.knownSecretHashes";
 const SCRUB_CLEANUP_PENDING_KEY: &str = "__scrubbed.pendingCleanup";
+const UNSEEDED_ROUTES_MARKER_KEY: &str = "__unseeded.harness.routes";
 const MANAGED_PASSWORD_ERROR: &str = "setting is managed by console authentication";
 pub(crate) const STORAGE_ERROR: &str = "settings storage is unavailable";
 pub(crate) const NEWER_SCHEMA_ERROR: &str = "settings database is newer than this release";
@@ -1155,11 +1157,20 @@ fn redact_unknown_route_value(value: &mut Value) -> bool {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn redact_route_array(value: &mut Value, credentials: Option<&[String]>) -> bool {
+    redact_route_array_with_hashes(value, credentials, &[])
+}
+
+pub(crate) fn redact_route_array_with_hashes(
+    value: &mut Value,
+    credentials: Option<&[String]>,
+    hashes: &[(usize, String)],
+) -> bool {
     match credentials {
         Some(keys) => {
             let before = value.clone();
-            crate::harness::routes::redact(value, keys);
+            crate::harness::routes::redact_with_hashes(value, keys, hashes);
             *value != before
         }
         None => {
@@ -1504,6 +1515,25 @@ pub(crate) fn stored_secrets(context: &RuntimeContext) -> Result<Vec<String>, St
     let mut secrets: Vec<_> = read_secrets(context)?.into_iter().map(|(_, _, credential)| credential).collect();
     secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
     Ok(secrets)
+}
+
+pub(crate) fn route_redaction_material(
+    context: &RuntimeContext,
+) -> Result<(Vec<String>, Vec<(usize, String)>), String> {
+    let disk_key = harness_credential(context);
+    read_store(context, |conn| match conn {
+        None => {
+            let mut keys = Vec::new();
+            keys.extend(disk_key.clone());
+            Ok((keys, Vec::new()))
+        }
+        Some(conn) => read_snapshot_tx(conn, |tx| {
+            let secrets = secrets_in_checked(tx)?;
+            let keys = collect_known_secrets(&secrets, disk_key.as_deref());
+            let hashes = read_known_secret_hashes(tx)?;
+            Ok((keys, hashes))
+        }),
+    })
 }
 
 pub(crate) fn harness_credential(context: &RuntimeContext) -> Option<String> {
@@ -2400,6 +2430,9 @@ fn write_store_scrubbable<T>(
             migrate(&tx).map_err(unavailable)?;
         }
         seed(&tx, &document, now_ms(), written, harness_key.as_deref())?;
+        if let Some(disk_key) = harness_key.as_deref() {
+            record_known_secret_hashes(&tx, &[disk_key], SEED_ACTOR)?;
+        }
         let access_before = access_rows(&tx)?;
         let pending_before = stored_row(&tx, SCRUB_CLEANUP_PENDING_KEY)?;
         let (result, scrubbed) = write(&tx, &document)?;
@@ -2684,6 +2717,32 @@ fn generic_setting(key: &str) -> Result<&'static Setting, (u16, String)> {
     find(key).ok_or((400, "unknown setting".to_string()))
 }
 
+fn sync_unseeded_routes_marker(
+    conn: &Connection,
+    setting: &Setting,
+    old: Option<&(String, i64)>,
+    new: Option<&str>,
+    document: &Value,
+    actor: &str,
+) -> Result<(), (u16, String)> {
+    if setting.key != HARNESS_ROUTES.key {
+        return Ok(());
+    }
+    let failed = |_: rusqlite::Error| (503, STORAGE_ERROR.to_string());
+    if new == Some("null") {
+        conn.execute("DELETE FROM settings WHERE key=?1", [UNSEEDED_ROUTES_MARKER_KEY])
+            .map_err(failed)?;
+    } else if old.is_none() && HARNESS_ROUTES.found_in(document).is_some_and(|v| !v.is_null()) {
+        conn.execute(
+            "INSERT INTO settings(key, value, revision, updated_ms, updated_by) VALUES(?1, ?2, 1, ?3, ?4)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_ms=excluded.updated_ms, updated_by=excluded.updated_by",
+            params![UNSEEDED_ROUTES_MARKER_KEY, "true", now_ms(), actor],
+        )
+        .map_err(failed)?;
+    }
+    Ok(())
+}
+
 /// Sets one global setting: validated against the registry, then written with one audit row (`store`). The same value
 /// again writes no value and no audit row. A refused value leaves the stored value as it was.
 pub(crate) fn apply(
@@ -2922,6 +2981,150 @@ fn scrub_old_endpoint_before_write(
     Ok(true)
 }
 
+fn read_known_secret_hashes(conn: &Connection) -> Result<Vec<(usize, String)>, InspectError> {
+    let Some((text, _)) = stored_row_sqlite(conn, KNOWN_SECRET_HASHES_KEY)
+        .map_err(InspectError::from_sqlite)?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut parsed = serde_json::from_str::<Vec<(usize, String)>>(&text)
+        .map_err(|_| InspectError::Fatal(STORAGE_ERROR.to_string()))?;
+    parsed.sort_unstable_by_key(|(len, _)| std::cmp::Reverse(*len));
+    Ok(parsed)
+}
+
+fn record_known_secret_hashes(
+    conn: &Connection,
+    secrets: &[&str],
+    actor: &str,
+) -> Result<(), (u16, String)> {
+    let new_entries: Vec<(usize, String)> = secrets
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| (s.len(), endpoint_text_hash(s)))
+        .collect();
+    if new_entries.is_empty() {
+        return Ok(());
+    }
+    let failed = |_: rusqlite::Error| (503, STORAGE_ERROR.to_string());
+    let (mut hashes, revision) = match stored_row(conn, KNOWN_SECRET_HASHES_KEY)? {
+        Some((text, rev)) => {
+            let parsed = serde_json::from_str::<Vec<(usize, String)>>(&text)
+                .map_err(|_| (503, STORAGE_ERROR.to_string()))?;
+            (parsed, rev + 1)
+        }
+        None => (Vec::new(), 1),
+    };
+    let mut added = false;
+    for entry in new_entries {
+        if !hashes.contains(&entry) {
+            hashes.push(entry);
+            added = true;
+        }
+    }
+    if !added {
+        return Ok(());
+    }
+    hashes.sort_unstable_by_key(|(len, _)| std::cmp::Reverse(*len));
+    let payload = json!(hashes).to_string();
+    conn.execute(
+        "INSERT INTO settings(key, value, revision, updated_ms, updated_by) VALUES(?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value, revision=excluded.revision,
+         updated_ms=excluded.updated_ms, updated_by=excluded.updated_by",
+        params![KNOWN_SECRET_HASHES_KEY, payload, revision, now_ms(), actor],
+    )
+    .map_err(failed)?;
+    Ok(())
+}
+
+fn scrub_route_json_text(text: &str, secret: &str) -> Option<String> {
+    if !text.contains(secret) {
+        return None;
+    }
+    if let Ok(mut val) = serde_json::from_str::<Value>(text) {
+        let before = val.clone();
+        crate::harness::routes::redact(&mut val, &[secret.to_string()]);
+        if val != before {
+            return Some(val.to_string());
+        }
+    }
+    let redacted = crate::harness::routes::redact_credential(text, secret);
+    (redacted != text).then_some(redacted)
+}
+
+fn scrub_routes_for_secret(
+    conn: &Connection,
+    secret: &str,
+    actor: &str,
+) -> Result<bool, (u16, String)> {
+    if secret.is_empty() {
+        return Ok(false);
+    }
+    let failed = |_: rusqlite::Error| (503, STORAGE_ERROR.to_string());
+    let mut scrubbed = false;
+    if let Some((row_text, revision)) = stored_row(conn, HARNESS_ROUTES.key)? {
+        if let Some(next) = scrub_route_json_text(&row_text, secret) {
+            conn.execute(
+                "UPDATE settings SET value=?1, revision=?2, updated_ms=?3, updated_by=?4 WHERE key=?5",
+                params![next, revision + 1, now_ms(), actor, HARNESS_ROUTES.key],
+            )
+            .map_err(failed)?;
+            scrubbed = true;
+        }
+    }
+    let mut statement = conn
+        .prepare("SELECT id, old_value, new_value FROM settings_audit WHERE scope='global' AND key=?1")
+        .map_err(failed)?;
+    let rows = statement
+        .query_map([HARNESS_ROUTES.key], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(failed)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(failed)?;
+    drop(statement);
+    let mut audit_updates = Vec::new();
+    for (id, old_val, new_val) in rows {
+        let mut row_changed = false;
+        let next_old = old_val.map(|text| match scrub_route_json_text(&text, secret) {
+            Some(next) => {
+                row_changed = true;
+                next
+            }
+            None => text,
+        });
+        let next_new = new_val.map(|text| match scrub_route_json_text(&text, secret) {
+            Some(next) => {
+                row_changed = true;
+                next
+            }
+            None => text,
+        });
+        if row_changed {
+            audit_updates.push((id, next_old, next_new));
+        }
+    }
+    if !audit_updates.is_empty() {
+        scrubbed = true;
+        conn.execute("DROP TRIGGER IF EXISTS settings_audit_no_update", [])
+            .map_err(failed)?;
+        for (id, next_old, next_new) in audit_updates {
+            conn.execute(
+                "UPDATE settings_audit SET old_value=?1, new_value=?2 WHERE id=?3",
+                params![next_old, next_new, id],
+            )
+            .map_err(failed)?;
+        }
+        conn.execute(SETTINGS_AUDIT_NO_UPDATE_SQL, [])
+            .map_err(failed)?;
+    }
+    Ok(scrubbed)
+}
+
 /// Permanently tombstones stored `harness.apiBaseUrl` and records scrubbed audit-text hashes when they contain `secret`.
 fn scrub_leaked_endpoint_for_secret(
     conn: &Connection,
@@ -3046,8 +3249,13 @@ fn store(
             }
         }
         let mut scrubbed_before = false;
+        let secret_refs: Vec<&str> = secrets_to_scrub.iter().map(String::as_str).collect();
+        record_known_secret_hashes(conn, &secret_refs, actor)?;
         for secret in &secrets_to_scrub {
             if scrub_leaked_endpoint_for_secret(conn, secret, actor)? {
+                scrubbed_before = true;
+            }
+            if scrub_routes_for_secret(conn, secret, actor)? {
                 scrubbed_before = true;
             }
             if let Some(cfg_endpoint) = document.pointer(HARNESS_API_BASE_URL.pointer) {
@@ -3143,6 +3351,7 @@ fn store(
         {
             scrubbed_before = true;
         }
+        sync_unseeded_routes_marker(conn, setting, old.as_ref(), Some(&text), document, actor)?;
         let revision = record_change(conn, setting, old, Some(&text), actor, source)?;
         let scrubbed_after = if let Some(secret) = raw_secret.as_deref() {
             scrub_leaked_endpoint_for_secret(conn, secret, actor)?
@@ -3190,7 +3399,8 @@ pub(crate) struct Undone {
 /// `config.json` (source `migration`: undoing it would only drop the store's copy of the file's own value), no later
 /// audit row names that setting, the stored value is still the entry's new value and the registry still accepts the
 /// entry's old value. An undo that removes the stored value also removes the setting's member from `config.json`
-/// before the commit (`remove_from_config`); rollout refuses that undo with 409 to keep an explicit launch list.
+/// before the commit (`remove_from_config`); rollout refuses that undo with 409 to keep an explicit launch list,
+/// and `harness.routes` refuses it with 409 when that first set overwrote an unseeded non-null file value.
 /// When the file write fails the undo is 503 and writes nothing. An entry that
 /// does not exist, and any entry while there is no store yet, is 404 (and creates no store). `permit` is asked, inside the
 /// transaction, about the setting the entry names; its error refuses the undo with nothing written (#154: the console's
@@ -3279,6 +3489,15 @@ pub(crate) fn undo(
                 "This entry has no previous rollout list to restore. Set or reset rollout.rustGroups explicitly.".to_string(),
             ));
         }
+        if setting.key == HARNESS_ROUTES.key
+            && restored.is_none()
+            && stored_row(conn, UNSEEDED_ROUTES_MARKER_KEY)?.is_some()
+        {
+            return Err((
+                409,
+                "This entry overwrote an unseeded harness.routes value in config.json. Set or reset harness.routes explicitly.".to_string(),
+            ));
+        }
         if let Some(restored) = &restored {
             reject_credential_text(
                 conn,
@@ -3335,9 +3554,10 @@ pub(crate) const HISTORY_PAGE: usize = 100;
 /// the newest when `None`), only `setting`'s when given (a key of either scope; an unknown setting is 400), and only
 /// `conversation`'s when given (#218: a canonical conversation key, the audit `scope` of its values; anything else is
 /// 400). Each entry has its id (`entry`, what undo takes), `atMs`, `actor`, `source`, `scope` (`global`, or the
-/// conversation), `setting` and `old` and `new` (`null`: no stored value; text that is not JSON is shown as a string).
-/// `next` is the `before` of the next page, `null` on the last. Read through the inspection's read-only connection: no
-/// store yet is an empty history, a store this release cannot read is 503.
+/// conversation), `setting`, `old` and `new` (`null`: no stored value or stored JSON `null`; text that is not JSON is
+/// shown as a string), and `oldStoredNone` / `newStoredNone` (`true` when the recorded value is an explicit stored JSON
+/// `null`, `false` when absent or non-null). `next` is the `before` of the next page, `null` on the last. Read through
+/// the inspection's read-only connection: no store yet is an empty history, a store this release cannot read is 503.
 pub(crate) fn history(
     context: &RuntimeContext,
     setting: Option<&str>,
@@ -3364,8 +3584,9 @@ pub(crate) fn history(
             let secrets = secrets_in_checked(tx)?;
             let known_secrets = collect_known_secrets(&secrets, harness_disk_key.as_deref());
             let scrubbed_hashes = read_scrubbed_endpoint_hashes(tx)?;
-            let shown = |entry_key: &str, text: Option<String>| {
-                text.map_or(Value::Null, |raw_text| {
+            let known_secret_hashes = read_known_secret_hashes(tx)?;
+            let shown = |entry_key: &str, text: Option<String>| -> (Value, bool) {
+                text.map_or((Value::Null, false), |raw_text| {
                     let parsed = serde_json::from_str::<Value>(&raw_text)
                         .unwrap_or_else(|_| Value::String(raw_text.clone()));
                     if entry_key == HARNESS_API_BASE_URL.key
@@ -3379,9 +3600,10 @@ pub(crate) fn history(
                             Some(&scrubbed_hashes),
                         ))
                     {
-                        json!(SECRET_MARKER)
+                        (json!(SECRET_MARKER), false)
                     } else {
-                        parsed
+                        let stored_none = parsed.is_null();
+                        (parsed, stored_none)
                     }
                 })
             };
@@ -3405,19 +3627,30 @@ pub(crate) fn history(
                         let key: String = row.get(5)?;
                         let old: Option<String> = row.get(6)?;
                         let new: Option<String> = row.get(7)?;
-                        let (old, new) = if find(&key).is_some_and(|setting| setting.secret) {
-                            (json!(SECRET_MARKER), json!(SECRET_MARKER))
-                        } else {
-                            let (mut old, mut new) = (shown(&key, old), shown(&key, new));
-                            if key == HARNESS_ROUTES.key {
-                                redact_route_array(&mut old, Some(&known_secrets));
-                                redact_route_array(&mut new, Some(&known_secrets));
-                            }
-                            (old, new)
-                        };
+                        let (old, old_stored_none, new, new_stored_none) =
+                            if find(&key).is_some_and(|setting| setting.secret) {
+                                (json!(SECRET_MARKER), false, json!(SECRET_MARKER), false)
+                            } else {
+                                let ((mut old, old_stored_none), (mut new, new_stored_none)) =
+                                    (shown(&key, old), shown(&key, new));
+                                if key == HARNESS_ROUTES.key {
+                                    redact_route_array_with_hashes(
+                                        &mut old,
+                                        Some(&known_secrets),
+                                        &known_secret_hashes,
+                                    );
+                                    redact_route_array_with_hashes(
+                                        &mut new,
+                                        Some(&known_secrets),
+                                        &known_secret_hashes,
+                                    );
+                                }
+                                (old, old_stored_none, new, new_stored_none)
+                            };
                         Ok(json!({
                             "entry": id, "atMs": at, "actor": actor, "source": source, "scope": scope,
-                            "setting": key, "old": old, "new": new,
+                            "setting": key, "old": old, "oldStoredNone": old_stored_none,
+                            "new": new, "newStoredNone": new_stored_none,
                         }))
                     },
                 )
@@ -3523,6 +3756,49 @@ pub(crate) fn apply_changes(
     actor: &str,
     source: &str,
 ) -> Result<Option<String>, (u16, String)> {
+    store_batch(context, &changes, actor, source).map(|(_, mirror_error)| mirror_error)
+}
+
+/// Validates and applies multiple schedule timing settings (`memory.digest.time`, `backup.time`,
+/// `memory.digest.checkMinute`) in one store transaction so a 3-way collision can be repaired atomically.
+pub(crate) fn apply_schedule(
+    context: &RuntimeContext,
+    updates: &[(&str, &Value)],
+    actor: &str,
+    source: &str,
+) -> Result<(Vec<(&'static str, Applied)>, Option<String>), (u16, String)> {
+    if updates.is_empty() {
+        return Err((400, "at least one schedule setting is required".to_string()));
+    }
+    let mut seen = HashSet::new();
+    let mut changes = Vec::with_capacity(updates.len());
+    for (key, raw_value) in updates {
+        let setting = generic_setting(key)?;
+        if !super::registry::checks_schedule(setting.key) {
+            return Err((400, format!("{} is not a schedule timing setting", setting.key)));
+        }
+        if !seen.insert(setting.key) {
+            return Err((400, format!("duplicate setting {}", setting.key)));
+        }
+        let value = setting
+            .normalize(raw_value)
+            .ok_or_else(|| (400, setting.refusal(raw_value)))?;
+        changes.push((setting, value));
+    }
+    let (applied, mirror_error) = store_batch(context, &changes, actor, source)?;
+    let results = applied
+        .into_iter()
+        .map(|(setting, item)| (setting.key, item))
+        .collect();
+    Ok((results, mirror_error))
+}
+
+fn store_batch(
+    context: &RuntimeContext,
+    changes: &[(&'static Setting, Value)],
+    actor: &str,
+    source: &str,
+) -> Result<(Vec<(&'static Setting, Applied)>, Option<String>), (u16, String)> {
     if changes.iter().any(|(setting, _)| setting.key == ADMINISTRATOR_PASSWORD.key) {
         return Err((409, MANAGED_PASSWORD_ERROR.to_string()));
     }
@@ -3530,7 +3806,7 @@ pub(crate) fn apply_changes(
         return Err((400, "credentials require the settings route".to_string()));
     }
     if changes.is_empty() {
-        return Ok(None);
+        return Ok((Vec::new(), None));
     }
     if changes.iter().any(|(setting, _)| super::registry::checks_schedule(setting.key)) {
         let unavailable = |error| (503, error);
@@ -3542,27 +3818,49 @@ pub(crate) fn apply_changes(
     }
     let written: Vec<&'static str> = changes.iter().map(|(setting, _)| setting.key).collect();
     let harness_key = harness_credential(context);
-    let ((), mirror_error) = write_store_scrubbable(context, false, &written, false, None, |conn, document| {
+    let (applied, mirror_error) = write_store_scrubbable(context, false, &written, false, None, |conn, document| {
         validate_rollout_change(conn, document, changes.iter().map(|(setting, value)| (*setting, Some(value))))?;
         let mut scrubbed = false;
-        for (setting, value) in &changes {
+        let mut applied = Vec::with_capacity(changes.len());
+        for (setting, value) in changes {
             reject_credential_text(conn, setting, Some(value), value, harness_key.as_deref())?;
             let text = value.to_string();
             let mut old = stored_row(conn, setting.key)?;
-            if old.as_ref().is_some_and(|(old_text, _)| *old_text == text) {
-                continue;
+            if let Some((old_text, revision)) = old.as_ref() {
+                if *old_text == text {
+                    applied.push((
+                        *setting,
+                        Applied {
+                            value: value.clone(),
+                            revision: *revision,
+                            changed: false,
+                            mirror_error: None,
+                        },
+                    ));
+                    continue;
+                }
             }
             if setting.key == HARNESS_API_BASE_URL.key
                 && scrub_old_endpoint_before_write(conn, &mut old, harness_key.as_deref(), actor)?
             {
                 scrubbed = true;
             }
-            record_change(conn, setting, old, Some(&text), actor, source)?;
+            sync_unseeded_routes_marker(conn, setting, old.as_ref(), Some(&text), document, actor)?;
+            let revision = record_change(conn, setting, old, Some(&text), actor, source)?;
+            applied.push((
+                *setting,
+                Applied {
+                    value: value.clone(),
+                    revision,
+                    changed: true,
+                    mirror_error: None,
+                },
+            ));
         }
         validate_timing(conn, document, &written, None)?;
-        Ok(((), scrubbed))
+        Ok((applied, scrubbed))
     })?;
-    Ok(mirror_error)
+    Ok((applied, mirror_error))
 }
 
 /// The refusal of a console write that would change a registry setting's member in `config.json` itself
@@ -3609,18 +3907,25 @@ fn remove_at(document: &mut Value, pointer: &str) {
     }
 }
 
-/// `document` as the console audit compares a configuration: ordinary registry pointers are removed, along with every
-/// member on their paths that is missing, null or an empty object (null and empty read as
-/// absent, `set_at` fills them), from the deepest to the shallowest, up to the first member that holds something; the
-/// members of every object in sorted order, so its serialization is canonical. An ordinary settings write-back does not
-/// change the audited file. Legacy credential literals remain in the digest. The security settings
-/// (#154) stay: an audit undo restores them through the store (`security_restore`), so any later change of one, on the
-/// settings page included, makes an older record stale.
-pub(crate) fn registry_free(document: &Value) -> Value {
+pub(crate) fn ordinary_registry_pointers() -> Vec<&'static str> {
+    let mut pointers: Vec<&'static str> = registry()
+        .filter(|setting| !setting.confirmed() && !setting.secret)
+        .map(|setting| setting.pointer)
+        .collect();
+    pointers.sort_unstable();
+    pointers
+}
+
+/// `document` as the console audit compares a configuration, removing the specified ordinary registry pointers along
+/// with every member on their paths that is missing, null or an empty object (`null` and `{}` read as absent).
+pub(crate) fn registry_free_for<'a>(
+    document: &Value,
+    pointers: impl IntoIterator<Item = &'a str>,
+) -> Value {
     let mut stripped = document.clone();
-    for setting in registry().filter(|setting| !setting.confirmed() && !setting.secret) {
-        remove_at(&mut stripped, setting.pointer);
-        let mut below = setting.pointer;
+    for pointer in pointers {
+        remove_at(&mut stripped, pointer);
+        let mut below = pointer;
         while let Some((above, _)) = below.rsplit_once('/') {
             if above.is_empty() {
                 break;
@@ -3636,6 +3941,17 @@ pub(crate) fn registry_free(document: &Value) -> Value {
         }
     }
     sorted(stripped)
+}
+
+/// `document` as the console audit compares a configuration: ordinary registry pointers are removed, along with every
+/// member on their paths that is missing, null or an empty object (null and empty read as
+/// absent, `set_at` fills them), from the deepest to the shallowest, up to the first member that holds something; the
+/// members of every object in sorted order, so its serialization is canonical. An ordinary settings write-back does not
+/// change the audited file. Legacy credential literals remain in the digest. The security settings
+/// (#154) stay: an audit undo restores them through the store (`security_restore`), so any later change of one, on the
+/// settings page included, makes an older record stale.
+pub(crate) fn registry_free(document: &Value) -> Value {
+    registry_free_for(document, ordinary_registry_pointers())
 }
 
 fn sorted(value: Value) -> Value {
@@ -3669,7 +3985,7 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
                 Vec::new(),
                 None,
             )?;
-            Ok((Vec::new(), Vec::new(), Some(snapshot), false))
+            Ok((Vec::new(), Vec::new(), Some(snapshot), false, Vec::new()))
         }
         Some(conn) => read_snapshot_tx(conn, |tx| {
             let stored = read_stored_values_checked(tx)?;
@@ -3683,14 +3999,15 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
                 None,
             )?;
             let password_is_set = crate::console_auth::administrator_password_is_set_in(tx)?;
-            Ok((stored, secrets, Some(snapshot), password_is_set))
+            let known_secret_hashes = read_known_secret_hashes(tx)?;
+            Ok((stored, secrets, Some(snapshot), password_is_set, known_secret_hashes))
         }),
     });
-    let (stored, secrets, endpoint_snapshot, password_is_set, store_error) = match snapshot_read {
-        Ok((stored, secrets, snapshot, password_is_set)) => {
-            (stored, secrets, snapshot, password_is_set, None)
+    let (stored, secrets, endpoint_snapshot, password_is_set, known_secret_hashes, store_error) = match snapshot_read {
+        Ok((stored, secrets, snapshot, password_is_set, known_secret_hashes)) => {
+            (stored, secrets, snapshot, password_is_set, known_secret_hashes, None)
         }
-        Err(error) => (Vec::new(), Vec::new(), None, false, Some(error)),
+        Err(error) => (Vec::new(), Vec::new(), None, false, Vec::new(), Some(error)),
     };
     let mut document = raw_doc;
     overlay_values(&mut document, &stored);
@@ -3780,9 +4097,17 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
             };
             if setting.key == HARNESS_ROUTES.key {
                 if let Some(stored_routes) = stored_value.as_mut() {
-                    redact_route_array(stored_routes, route_credentials);
+                    redact_route_array_with_hashes(
+                        stored_routes,
+                        route_credentials,
+                        &known_secret_hashes,
+                    );
                 }
-                if redact_route_array(&mut value, route_credentials) {
+                if redact_route_array_with_hashes(
+                    &mut value,
+                    route_credentials,
+                    &known_secret_hashes,
+                ) {
                     entry["redacted"] = json!(true);
                 }
             }
@@ -3812,6 +4137,7 @@ pub(crate) struct ModelsSnapshot {
     pub cfg: Value,
     pub endpoint_snapshot: Option<ModelEndpointSnapshot>,
     pub conversations: Value,
+    pub known_secret_hashes: Vec<(usize, String)>,
     pub store_error: Option<String>,
 }
 
@@ -3833,7 +4159,7 @@ pub(crate) fn models_snapshot(
                 Vec::new(),
                 None,
             )?;
-            Ok((Vec::new(), Some(endpoint_snapshot), Vec::new()))
+            Ok((Vec::new(), Some(endpoint_snapshot), Vec::new(), Vec::new()))
         }
         Some(conn) => read_snapshot_tx(conn, |tx| {
             let stored = read_stored_values_checked(tx)?;
@@ -3847,12 +4173,15 @@ pub(crate) fn models_snapshot(
                 None,
             )?;
             let conv_values = conversation::read_values_checked(tx)?;
-            Ok((stored, Some(endpoint_snapshot), conv_values))
+            let known_secret_hashes = read_known_secret_hashes(tx)?;
+            Ok((stored, Some(endpoint_snapshot), conv_values, known_secret_hashes))
         }),
     });
-    let (stored, endpoint_snapshot, conv_values, store_error) = match snapshot_read {
-        Ok((stored, endpoint_snapshot, conv_values)) => (stored, endpoint_snapshot, conv_values, None),
-        Err(error) => (Vec::new(), None, Vec::new(), Some(error)),
+    let (stored, endpoint_snapshot, conv_values, known_secret_hashes, store_error) = match snapshot_read {
+        Ok((stored, endpoint_snapshot, conv_values, known_secret_hashes)) => {
+            (stored, endpoint_snapshot, conv_values, known_secret_hashes, None)
+        }
+        Err(error) => (Vec::new(), None, Vec::new(), Vec::new(), Some(error)),
     };
     let mut effective_doc = raw_doc;
     overlay_values(&mut effective_doc, &stored);
@@ -3867,6 +4196,7 @@ pub(crate) fn models_snapshot(
         cfg,
         endpoint_snapshot,
         conversations,
+        known_secret_hashes,
         store_error,
     })
 }

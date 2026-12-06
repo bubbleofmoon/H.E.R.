@@ -171,11 +171,24 @@ fn route_spec(entry: &Value) -> Result<RouteSpec, &'static str> {
     })
 }
 
+#[cfg(test)]
+static SELECTED_TEST_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_selected_hook_for_test(hook: impl FnOnce() + Send + 'static) {
+    *SELECTED_TEST_HOOK.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(hook));
+}
+
 /// The route conversation `conversation`'s turns ask first (#162), read when each turn starts: the conversation's own
 /// model route in the settings store (`settings::CONVERSATION_ROUTE`, through `settings::conversation_value`; a reset
 /// stored none), else the global setting `harness.firstRoute` on `cfg`, the loader's document. `None` for none. Whether
 /// it names a route of the chain is `conversation_order`'s to decide.
 pub(crate) fn selected(context: &RuntimeContext, cfg: &Value, conversation: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(hook) = SELECTED_TEST_HOOK.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        hook();
+    }
     let stored = crate::settings::conversation_value(context, conversation, crate::settings::CONVERSATION_ROUTE.key);
     let value = stored.unwrap_or_else(|| crate::settings::HARNESS_FIRST_ROUTE.read(cfg));
     value.as_str().map(str::to_string)
@@ -556,17 +569,64 @@ pub(crate) fn redact_credentials(text: &str, credentials: &[String]) -> String {
         .fold(text.to_string(), |text, key| redact_credential(&text, key))
 }
 
+/// Redacts active `credentials` and historical secret `(byte_len, sha256_hex)` entries from `text`.
+pub(crate) fn redact_credentials_and_hashes(
+    text: &str,
+    credentials: &[String],
+    hashes: &[(usize, String)],
+) -> String {
+    let mut out = redact_credentials(text, credentials);
+    if hashes.is_empty() {
+        return out;
+    }
+    for &(len, ref expected_sha) in hashes {
+        if len == 0 || len > out.len() {
+            continue;
+        }
+        let mut pos = 0;
+        while pos + len <= out.len() {
+            if out.is_char_boundary(pos) && out.is_char_boundary(pos + len) {
+                let mut h = <sha2::Sha256 as sha2::Digest>::new();
+                sha2::Digest::update(&mut h, &out.as_bytes()[pos..pos + len]);
+                let digest: String = sha2::Digest::finalize(h)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                if digest == *expected_sha {
+                    out.replace_range(pos..pos + len, "[REDACTED]");
+                    pos += "[REDACTED]".len();
+                    continue;
+                }
+            }
+            let step = out[pos..].chars().next().map_or(1, char::len_utf8);
+            pos += step;
+        }
+    }
+    out
+}
+
 /// Recursively redacts `credentials` across all string keys and values of a JSON `Value`.
 pub(crate) fn redact(value: &mut Value, credentials: &[String]) {
+    redact_with_hashes(value, credentials, &[]);
+}
+
+/// Recursively redacts `credentials` and historical `(byte_len, sha256_hex)` entries across a JSON `Value`.
+pub(crate) fn redact_with_hashes(
+    value: &mut Value,
+    credentials: &[String],
+    hashes: &[(usize, String)],
+) {
     match value {
-        Value::String(text) => *text = redact_credentials(text, credentials),
-        Value::Array(values) => values.iter_mut().for_each(|v| redact(v, credentials)),
+        Value::String(text) => *text = redact_credentials_and_hashes(text, credentials, hashes),
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|v| redact_with_hashes(v, credentials, hashes)),
         Value::Object(fields) => {
             *fields = std::mem::take(fields)
                 .into_iter()
                 .map(|(name, mut value)| {
-                    redact(&mut value, credentials);
-                    (redact_credentials(&name, credentials), value)
+                    redact_with_hashes(&mut value, credentials, hashes);
+                    (redact_credentials_and_hashes(&name, credentials, hashes), value)
                 })
                 .collect();
         }

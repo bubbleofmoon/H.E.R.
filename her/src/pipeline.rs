@@ -140,6 +140,23 @@ pub fn outbound_guard_enabled(cfg: &serde_json::Value) -> bool {
     crate::settings::OUTBOUND_GUARD.switch(cfg) && crate::rules::no_leaks_enabled(cfg)
 }
 
+/// Collects all runtime credentials and active session tokens that outbound messages must never leak.
+pub(crate) fn outbound_secrets(
+    context: &crate::runtime::RuntimeContext,
+    cfg: &serde_json::Value,
+) -> Vec<String> {
+    let mut secrets = crate::model_view::collect_secrets(context, cfg);
+    let console_token = context.effective_console_token(cfg);
+    if !console_token.is_empty() {
+        secrets.push(console_token);
+    }
+    secrets.extend(crate::activity::known_session_tokens(context));
+    secrets.retain(|s| !s.is_empty());
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    secrets
+}
+
 pub fn configured_outbound_violation(
     cfg: &serde_json::Value,
     text: &str,
