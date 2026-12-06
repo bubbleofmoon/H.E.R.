@@ -102,6 +102,95 @@ pub struct DigestCardWrite<'a> {
     pub clear_active: bool,
 }
 
+/// Neutral affinity baseline (`50` on `0..=100`).
+pub const DEFAULT_AFFINITY_SCORE: i32 = 50;
+pub const AFFINITY_MIN_SCORE: i32 = 0;
+pub const AFFINITY_MAX_SCORE: i32 = 100;
+pub const AFFINITY_DELTA_CLAMP: i32 = 5;
+pub const AFFINITY_24H_WINDOW_MS: i64 = 86_400_000;
+pub const AFFINITY_24H_MAX_ABS_DELTA: i32 = 15;
+pub const AFFINITY_DECAY_PERIOD_MS: i64 = 7 * 86_400_000;
+
+/// Map a `0..=100` affinity score to one of the five canonical Chinese relationship bands.
+pub fn affinity_band(score: i32) -> &'static str {
+    match score.clamp(AFFINITY_MIN_SCORE, AFFINITY_MAX_SCORE) {
+        0..=19 => "疏离",
+        20..=39 => "冷淡",
+        40..=59 => "普通",
+        60..=79 => "亲近",
+        _ => "非常亲近",
+    }
+}
+
+/// Conversation-scoped per-person affinity row (`person_affinity` table).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonAffinity {
+    pub person_id: String,
+    pub canonical_scope: String,
+    pub score: i32,
+    pub band: String,
+    pub pinned: bool,
+    pub version: i64,
+    pub updated_at: i64,
+    pub last_interaction_at: i64,
+    pub last_decay_at: i64,
+}
+
+/// Console projection of a person's affinity in one scope.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AffinityView {
+    pub score: i32,
+    pub band: String,
+    pub pinned: bool,
+    pub version: i64,
+    pub updated_at: i64,
+}
+
+impl AffinityView {
+    pub fn default_neutral() -> Self {
+        Self {
+            score: DEFAULT_AFFINITY_SCORE,
+            band: affinity_band(DEFAULT_AFFINITY_SCORE).to_string(),
+            pinned: false,
+            version: 0,
+            updated_at: 0,
+        }
+    }
+}
+
+/// Reason an automated affinity delta was discarded without mutating `person_affinity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AffinityRejectReason {
+    ScopeRevokingOrGenerationMismatch,
+    Pinned,
+    VersionMismatch,
+    DuplicateInteraction,
+    DailyCapReached,
+}
+
+/// Outcome of `MemoryStore::apply_automated_affinity_update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AffinityUpdateOutcome {
+    Applied(PersonAffinity),
+    Rejected(AffinityRejectReason),
+}
+
+/// Administrator console mutation for one `(person_id, canonical_scope)` affinity row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AffinityAdminAction {
+    Set(i32),
+    Pin(bool),
+    Reset,
+}
+
+/// Optimistic concurrency conflict returned when `expected_version` does not match the current row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AffinityAdminConflict {
+    pub current_version: i64,
+}
+
 /// Console summary row for `GET /api/memory/people`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +205,7 @@ pub struct PersonCardSummary {
     pub summary: Option<String>,
     pub provenance: Option<String>,
     pub updated_at: i64,
+    pub affinity: AffinityView,
 }
 
 /// A single version paired with all of its evidence rows for console history inspection.
@@ -134,6 +224,7 @@ pub struct PersonCardDetail {
     pub active: Option<CardVersionWithEvidence>,
     pub pending: Option<CardVersionWithEvidence>,
     pub versions: Vec<CardVersionWithEvidence>,
+    pub affinity: AffinityView,
 }
 
 /// Source link attached to a dated event (conversation + optional message sequence/id/quote).
@@ -524,11 +615,392 @@ impl MemoryStore {
         }
         Ok(out)
     }
+
+    /// Read (and register if absent) the active admission generation for `canonical_scope`
+    /// (`None` when `'revoking'`). Registering an implicitly admitted scope guarantees later
+    /// access/mode revocations enumerate and fence it even before its first score exists.
+    pub fn current_admission_generation(
+        &self,
+        canonical_scope: &str,
+    ) -> rusqlite::Result<Option<i64>> {
+        let scope = canonical_scope.trim();
+        if scope.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "canonical_scope cannot be empty".into(),
+            ));
+        }
+        let existing: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT generation, state FROM affinity_scope_generations WHERE canonical_scope = ?1",
+                [scope],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((generation, state)) = existing {
+            return Ok((state == "active").then_some(generation));
+        }
+        let now = super::now_ms();
+        super::atomic(&self.conn, |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO affinity_scope_generations(canonical_scope, generation, state, updated_at)
+                 VALUES(?1, 1, 'active', ?2)",
+                params![scope, now],
+            )?;
+            let (generation, state): (i64, String) = conn.query_row(
+                "SELECT generation, state FROM affinity_scope_generations WHERE canonical_scope = ?1",
+                [scope],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((state == "active").then_some(generation))
+        })
+    }
+
+    /// Atomically transition `canonical_scope` to `'revoking'` and bump its generation (`BEGIN IMMEDIATE`).
+    pub fn mark_scope_revoking(&self, canonical_scope: &str) -> rusqlite::Result<i64> {
+        let updated = self.mark_scopes_state(&[canonical_scope], "revoking")?;
+        Ok(updated[0])
+    }
+
+    /// Atomically transition `canonical_scope` to `'active'` and bump its generation (`BEGIN IMMEDIATE`).
+    pub fn mark_scope_active(&self, canonical_scope: &str) -> rusqlite::Result<i64> {
+        let updated = self.mark_scopes_state(&[canonical_scope], "active")?;
+        Ok(updated[0])
+    }
+
+    /// Atomically transition every scope in `canonical_scopes` to `'revoking'` in one transaction.
+    pub fn mark_scopes_revoking(&self, canonical_scopes: &[&str]) -> rusqlite::Result<Vec<i64>> {
+        self.mark_scopes_state(canonical_scopes, "revoking")
+    }
+
+    /// Atomically transition every scope in `canonical_scopes` to `'active'` in one transaction.
+    pub fn mark_scopes_active(&self, canonical_scopes: &[&str]) -> rusqlite::Result<Vec<i64>> {
+        self.mark_scopes_state(canonical_scopes, "active")
+    }
+
+    fn mark_scopes_state(
+        &self,
+        canonical_scopes: &[&str],
+        state: &str,
+    ) -> rusqlite::Result<Vec<i64>> {
+        let mut scopes = Vec::with_capacity(canonical_scopes.len());
+        for raw in canonical_scopes {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "canonical_scope cannot be empty".into(),
+                ));
+            }
+            scopes.push(trimmed);
+        }
+        if scopes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = super::now_ms();
+        super::atomic(&self.conn, |conn| {
+            let mut generations = Vec::with_capacity(scopes.len());
+            for scope in &scopes {
+                conn.execute(
+                    "INSERT INTO affinity_scope_generations(canonical_scope, generation, state, updated_at)
+                     VALUES(?1, 2, ?2, ?3)
+                     ON CONFLICT(canonical_scope) DO UPDATE SET
+                       generation = affinity_scope_generations.generation + 1,
+                       state = excluded.state,
+                       updated_at = excluded.updated_at",
+                    params![scope, state, now],
+                )?;
+                let gen: i64 = conn.query_row(
+                    "SELECT generation FROM affinity_scope_generations WHERE canonical_scope = ?1",
+                    [scope],
+                    |r| r.get(0),
+                )?;
+                generations.push(gen);
+            }
+            Ok(generations)
+        })
+    }
+
+    /// All `(canonical_scope, state)` entries recorded in `affinity_scope_generations`.
+    pub fn affinity_generation_states(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT canonical_scope, state FROM affinity_scope_generations ORDER BY canonical_scope ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Number of `person_affinity_updates` audit rows recorded for `canonical_scope`.
+    pub fn scope_update_count(&self, canonical_scope: &str) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM person_affinity_updates WHERE canonical_scope = ?1",
+            [canonical_scope],
+            |r| r.get(0),
+        )
+    }
+
+    /// Distinct `canonical_scope` values recorded in `affinity_scope_generations` or `person_affinity`.
+    pub fn known_affinity_scopes(&self) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT canonical_scope FROM affinity_scope_generations
+             UNION
+             SELECT canonical_scope FROM person_affinity
+             ORDER BY canonical_scope ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Apply passive decay (`1` point per `7` inactive days toward `50` unless `pinned`) at current time.
+    pub fn apply_passive_decay(&self) -> rusqlite::Result<usize> {
+        self.apply_passive_decay_at(super::now_ms())
+    }
+
+    /// Apply passive decay (`1` point per `7` inactive days toward `50` unless `pinned`) at `now_ms`.
+    pub fn apply_passive_decay_at(&self, now_ms: i64) -> rusqlite::Result<usize> {
+        super::atomic(&self.conn, |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT person_id, canonical_scope, score, pinned, version, updated_at, last_interaction_at, last_decay_at
+                 FROM person_affinity
+                 WHERE pinned = 0 AND score <> ?1",
+            )?;
+            let rows = stmt
+                .query_map([DEFAULT_AFFINITY_SCORE], read_affinity_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut decayed = 0usize;
+            for row in rows {
+                if apply_decay_to_row_tx(conn, &row, now_ms)?.is_some() {
+                    decayed += 1;
+                }
+            }
+            Ok(decayed)
+        })
+    }
+
+    /// Atomically apply an automated interaction delta (`[-5, +5]`, rolling 24h `±15` cap,
+    /// `pinned == 0`, `expected_generation`, required `expected_version` (`0` when absent),
+    /// and `(person_id, canonical_scope, interaction_id)` dedupe) inside a single `BEGIN IMMEDIATE`
+    /// SQLite transaction. Neutral (`0`) deltas still record the eligible interaction and refresh
+    /// `last_interaction_at` without changing the score.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_automated_affinity_update(
+        &self,
+        person_id: &str,
+        canonical_scope: &str,
+        interaction_id: &str,
+        delta: i32,
+        expected_generation: i64,
+        expected_version: i64,
+    ) -> rusqlite::Result<AffinityUpdateOutcome> {
+        self.apply_automated_affinity_update_at(
+            person_id,
+            canonical_scope,
+            interaction_id,
+            delta,
+            expected_generation,
+            expected_version,
+            super::now_ms(),
+        )
+    }
+
+    /// Deterministic-clock variant of `apply_automated_affinity_update`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_automated_affinity_update_at(
+        &self,
+        person_id: &str,
+        canonical_scope: &str,
+        interaction_id: &str,
+        delta: i32,
+        expected_generation: i64,
+        expected_version: i64,
+        now_ms: i64,
+    ) -> rusqlite::Result<AffinityUpdateOutcome> {
+        let person_id = person_id.trim();
+        let canonical_scope = canonical_scope.trim();
+        let interaction_id = interaction_id.trim();
+        if person_id.is_empty() || canonical_scope.is_empty() || interaction_id.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "person_id, canonical_scope, and interaction_id must be non-empty".into(),
+            ));
+        }
+        super::atomic(&self.conn, |conn| {
+            let gen_row: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT generation, state FROM affinity_scope_generations WHERE canonical_scope = ?1",
+                    [canonical_scope],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((cur_gen, cur_state)) = gen_row else {
+                return Ok(AffinityUpdateOutcome::Rejected(
+                    AffinityRejectReason::ScopeRevokingOrGenerationMismatch,
+                ));
+            };
+            if cur_state != "active" || cur_gen != expected_generation {
+                return Ok(AffinityUpdateOutcome::Rejected(
+                    AffinityRejectReason::ScopeRevokingOrGenerationMismatch,
+                ));
+            }
+
+            let existing = load_affinity_row(conn, person_id, canonical_scope)?;
+            if let Some(row) = &existing {
+                if row.pinned {
+                    return Ok(AffinityUpdateOutcome::Rejected(
+                        AffinityRejectReason::Pinned,
+                    ));
+                }
+                if expected_version != row.version {
+                    return Ok(AffinityUpdateOutcome::Rejected(
+                        AffinityRejectReason::VersionMismatch,
+                    ));
+                }
+            } else if expected_version != 0 {
+                return Ok(AffinityUpdateOutcome::Rejected(
+                    AffinityRejectReason::VersionMismatch,
+                ));
+            }
+
+            let already_applied: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM person_affinity_updates WHERE person_id = ?1 AND canonical_scope = ?2 AND interaction_id = ?3)",
+                params![person_id, canonical_scope, interaction_id],
+                |r| r.get(0),
+            )?;
+            if already_applied {
+                return Ok(AffinityUpdateOutcome::Rejected(
+                    AffinityRejectReason::DuplicateInteraction,
+                ));
+            }
+
+            let clamped = delta.clamp(-AFFINITY_DELTA_CLAMP, AFFINITY_DELTA_CLAMP);
+            let bounded_delta = if clamped == 0 {
+                0
+            } else {
+                let window_start = now_ms.saturating_sub(AFFINITY_24H_WINDOW_MS);
+                let used_24h: i64 = conn.query_row(
+                    "SELECT COALESCE(SUM(ABS(delta)), 0) FROM person_affinity_updates
+                     WHERE person_id = ?1 AND canonical_scope = ?2 AND source = 'decision' AND created_at >= ?3",
+                    params![person_id, canonical_scope, window_start],
+                    |r| r.get(0),
+                )?;
+                let remaining = (AFFINITY_24H_MAX_ABS_DELTA as i64 - used_24h).max(0) as i32;
+                if remaining <= 0 {
+                    return Ok(AffinityUpdateOutcome::Rejected(
+                        AffinityRejectReason::DailyCapReached,
+                    ));
+                }
+                if clamped > 0 {
+                    clamped.min(remaining)
+                } else {
+                    clamped.max(-remaining)
+                }
+            };
+
+            let base_row = match existing {
+                Some(row) => apply_decay_to_row_tx(conn, &row, now_ms)?.unwrap_or(row),
+                None => PersonAffinity {
+                    person_id: person_id.to_string(),
+                    canonical_scope: canonical_scope.to_string(),
+                    score: DEFAULT_AFFINITY_SCORE,
+                    band: affinity_band(DEFAULT_AFFINITY_SCORE).to_string(),
+                    pinned: false,
+                    version: 0,
+                    updated_at: now_ms,
+                    last_interaction_at: now_ms,
+                    last_decay_at: now_ms,
+                },
+            };
+
+            let old_score = base_row.score;
+            let new_score =
+                (old_score + bounded_delta).clamp(AFFINITY_MIN_SCORE, AFFINITY_MAX_SCORE);
+            let actual_delta = new_score - old_score;
+            let new_version = base_row.version + 1;
+
+            conn.execute(
+                "INSERT INTO person_affinity(person_id, canonical_scope, score, pinned, version, updated_at, last_interaction_at, last_decay_at)
+                 VALUES(?1, ?2, ?3, 0, ?4, ?5, ?5, ?5)
+                 ON CONFLICT(person_id, canonical_scope) DO UPDATE SET
+                   score = excluded.score,
+                   version = excluded.version,
+                   updated_at = excluded.updated_at,
+                   last_interaction_at = excluded.last_interaction_at,
+                   last_decay_at = excluded.last_decay_at",
+                params![person_id, canonical_scope, new_score, new_version, now_ms],
+            )?;
+            conn.execute(
+                "INSERT INTO person_affinity_updates(person_id, canonical_scope, interaction_id, delta, old_score, new_score, source, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'decision', ?7)",
+                params![
+                    person_id,
+                    canonical_scope,
+                    interaction_id,
+                    actual_delta,
+                    old_score,
+                    new_score,
+                    now_ms
+                ],
+            )?;
+
+            Ok(AffinityUpdateOutcome::Applied(PersonAffinity {
+                person_id: person_id.to_string(),
+                canonical_scope: canonical_scope.to_string(),
+                score: new_score,
+                band: affinity_band(new_score).to_string(),
+                pinned: false,
+                version: new_version,
+                updated_at: now_ms,
+                last_interaction_at: now_ms,
+                last_decay_at: now_ms,
+            }))
+        })
+    }
 }
 
 impl Reader<'_> {
     pub fn is_owner(&self) -> bool {
         self.is_owner
+    }
+
+    /// Exact-scope affinity (`canonical_scope == self.key`) for `person_id`, never inheriting
+    /// cross-group ACL visibility. Defaults to neutral `50` / `"普通"` when absent, and persists
+    /// any overdue `1 pt / 7d` passive decay idempotently.
+    pub fn affinity_for_person(&self, person_id: &str) -> rusqlite::Result<PersonAffinity> {
+        self.affinity_for_person_at(person_id, super::now_ms())
+    }
+
+    /// Deterministic-clock variant of `Reader::affinity_for_person`.
+    pub fn affinity_for_person_at(
+        &self,
+        person_id: &str,
+        now_ms: i64,
+    ) -> rusqlite::Result<PersonAffinity> {
+        let Some(row) = load_affinity_row(self.conn, person_id, &self.key)? else {
+            return Ok(PersonAffinity {
+                person_id: person_id.to_string(),
+                canonical_scope: self.key.clone(),
+                score: DEFAULT_AFFINITY_SCORE,
+                band: affinity_band(DEFAULT_AFFINITY_SCORE).to_string(),
+                pinned: false,
+                version: 0,
+                updated_at: 0,
+                last_interaction_at: 0,
+                last_decay_at: 0,
+            });
+        };
+        if !row.pinned && row.score != DEFAULT_AFFINITY_SCORE && decay_periods(&row, now_ms) >= 1 {
+            let updated = super::atomic(self.conn, |conn| {
+                let current = load_affinity_row(conn, person_id, &self.key)?;
+                match current {
+                    Some(cur) => Ok(apply_decay_to_row_tx(conn, &cur, now_ms)?.unwrap_or(cur)),
+                    None => Ok(row.clone()),
+                }
+            })?;
+            return Ok(updated);
+        }
+        Ok(row)
     }
 
     /// Explicit search; counts a hit on every returned memory.
@@ -1186,21 +1658,45 @@ impl Admin<'_> {
         &self,
         scope_filter: Option<&str>,
     ) -> rusqlite::Result<Vec<PersonCardSummary>> {
+        let now = super::now_ms();
         let mut stmt = self.conn.prepare(
             "SELECT c.id, c.person_id, c.scope, c.active_version, c.pending_version, c.updated_at,
                     (SELECT COUNT(*) FROM impression_card_versions v WHERE v.card_id = c.id),
                     (SELECT COUNT(*) FROM impression_card_versions v WHERE v.card_id = c.id AND v.status = 'active'),
                     (SELECT COUNT(*) FROM impression_card_versions v WHERE v.card_id = c.id AND v.status = 'pending'),
-                    av.summary, av.provenance
+                    av.summary, av.provenance,
+                    a.score, a.pinned, a.version, a.updated_at, a.last_interaction_at, a.last_decay_at
              FROM impression_cards c
              LEFT JOIN impression_card_versions av
                ON av.card_id = c.id AND av.version = c.active_version AND av.status = 'active'
+             LEFT JOIN person_affinity a
+               ON a.person_id = c.person_id AND a.canonical_scope = c.scope
              ORDER BY c.updated_at DESC, c.person_id ASC, c.scope ASC",
         )?;
         let rows = stmt.query_map([], |r| {
+            let person_id: String = r.get(1)?;
+            let scope: String = r.get(2)?;
+            let aff_score: Option<i32> = r.get(11)?;
+            let affinity = match aff_score {
+                Some(score) => {
+                    let row = PersonAffinity {
+                        person_id: person_id.clone(),
+                        canonical_scope: scope.clone(),
+                        score,
+                        band: affinity_band(score).to_string(),
+                        pinned: r.get::<_, i64>(12)? != 0,
+                        version: r.get(13)?,
+                        updated_at: r.get(14)?,
+                        last_interaction_at: r.get(15)?,
+                        last_decay_at: r.get(16)?,
+                    };
+                    projected_affinity_view(&row, now)
+                }
+                None => AffinityView::default_neutral(),
+            };
             Ok(PersonCardSummary {
-                person_id: r.get(1)?,
-                scope: r.get(2)?,
+                person_id,
+                scope,
                 active_version: r.get(3)?,
                 pending_version: r.get(4)?,
                 version_count: r.get(6)?,
@@ -1209,6 +1705,7 @@ impl Admin<'_> {
                 summary: r.get(9)?,
                 provenance: r.get(10)?,
                 updated_at: r.get(5)?,
+                affinity,
             })
         })?;
         let mut out = Vec::new();
@@ -1219,6 +1716,136 @@ impl Admin<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// Read-only affinity projection for one `(person_id, canonical_scope)` pair.
+    pub fn affinity_for_person(
+        &self,
+        person_id: &str,
+        canonical_scope: &str,
+    ) -> rusqlite::Result<AffinityView> {
+        let now = super::now_ms();
+        Ok(load_affinity_row(self.conn, person_id, canonical_scope)?
+            .map(|row| projected_affinity_view(&row, now))
+            .unwrap_or_else(AffinityView::default_neutral))
+    }
+
+    /// Admin-only affinity mutation (`set`, `pin`, `reset`) with optimistic `expected_version`.
+    pub fn mutate_affinity(
+        &self,
+        person_id: &str,
+        canonical_scope: &str,
+        action: AffinityAdminAction,
+        expected_version: Option<i64>,
+    ) -> rusqlite::Result<Result<AffinityView, AffinityAdminConflict>> {
+        self.mutate_affinity_at(
+            person_id,
+            canonical_scope,
+            action,
+            expected_version,
+            super::now_ms(),
+        )
+    }
+
+    /// Deterministic-clock variant of `Admin::mutate_affinity`.
+    pub fn mutate_affinity_at(
+        &self,
+        person_id: &str,
+        canonical_scope: &str,
+        action: AffinityAdminAction,
+        expected_version: Option<i64>,
+        now_ms: i64,
+    ) -> rusqlite::Result<Result<AffinityView, AffinityAdminConflict>> {
+        let person_id = person_id.trim();
+        let canonical_scope = canonical_scope.trim();
+        if person_id.is_empty() || canonical_scope.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "person_id and canonical_scope must be non-empty".into(),
+            ));
+        }
+        if let AffinityAdminAction::Set(score) = action {
+            if !(AFFINITY_MIN_SCORE..=AFFINITY_MAX_SCORE).contains(&score) {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "affinity score must be in 0..=100".into(),
+                ));
+            }
+        }
+        super::atomic(self.conn, |conn| {
+            let existing = load_affinity_row(conn, person_id, canonical_scope)?;
+            let current_version = existing.as_ref().map(|r| r.version).unwrap_or(0);
+            if expected_version.is_some_and(|exp| exp != current_version) {
+                return Ok(Err(AffinityAdminConflict { current_version }));
+            }
+            let effective = match existing {
+                Some(row) if matches!(action, AffinityAdminAction::Pin(_)) => {
+                    Some(apply_decay_to_row_tx(conn, &row, now_ms)?.unwrap_or(row))
+                }
+                other => other,
+            };
+            let effective_version = effective.as_ref().map(|r| r.version).unwrap_or(0);
+            let old_score = effective
+                .as_ref()
+                .map(|r| r.score)
+                .unwrap_or(DEFAULT_AFFINITY_SCORE);
+            let old_pinned = effective.as_ref().is_some_and(|r| r.pinned);
+            let last_interaction_at = effective
+                .as_ref()
+                .map(|r| r.last_interaction_at)
+                .unwrap_or(now_ms);
+            let (new_score, new_pinned, source) = match action {
+                AffinityAdminAction::Set(score) => (score, old_pinned, "admin_set"),
+                AffinityAdminAction::Pin(pinned) => (old_score, pinned, "admin_pin"),
+                AffinityAdminAction::Reset => (DEFAULT_AFFINITY_SCORE, old_pinned, "admin_reset"),
+            };
+            let delta = new_score - old_score;
+            let new_version = effective_version + 1;
+            conn.execute(
+                "INSERT INTO person_affinity(person_id, canonical_scope, score, pinned, version, updated_at, last_interaction_at, last_decay_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6)
+                 ON CONFLICT(person_id, canonical_scope) DO UPDATE SET
+                   score = excluded.score,
+                   pinned = excluded.pinned,
+                   version = excluded.version,
+                   updated_at = excluded.updated_at,
+                   last_decay_at = excluded.last_decay_at",
+                params![
+                    person_id,
+                    canonical_scope,
+                    new_score,
+                    i64::from(new_pinned),
+                    new_version,
+                    now_ms,
+                    last_interaction_at,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO person_affinity_updates(person_id, canonical_scope, interaction_id, delta, old_score, new_score, source, created_at)
+                 VALUES(?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    person_id,
+                    canonical_scope,
+                    delta,
+                    old_score,
+                    new_score,
+                    source,
+                    now_ms
+                ],
+            )?;
+            super::audit(
+                conn,
+                "console",
+                source,
+                None,
+                Some(&format!("{person_id}@{canonical_scope}")),
+            )?;
+            Ok(Ok(AffinityView {
+                score: new_score,
+                band: affinity_band(new_score).to_string(),
+                pinned: new_pinned,
+                version: new_version,
+                updated_at: now_ms,
+            }))
+        })
     }
 
     /// Full read-only detail of one `(person_id, scope)` card: header, active/pending versions,
@@ -1622,11 +2249,146 @@ fn load_card_detail(
         }
         versions.push(item);
     }
+    let now = super::now_ms();
+    let affinity = load_affinity_row(conn, &card.person_id, &card.scope)?
+        .map(|row| projected_affinity_view(&row, now))
+        .unwrap_or_else(AffinityView::default_neutral);
     Ok(Some(PersonCardDetail {
         card,
         active,
         pending,
         versions,
+        affinity,
+    }))
+}
+
+fn read_affinity_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PersonAffinity> {
+    let score: i32 = r.get(2)?;
+    Ok(PersonAffinity {
+        person_id: r.get(0)?,
+        canonical_scope: r.get(1)?,
+        score,
+        band: affinity_band(score).to_string(),
+        pinned: r.get::<_, i64>(3)? != 0,
+        version: r.get(4)?,
+        updated_at: r.get(5)?,
+        last_interaction_at: r.get(6)?,
+        last_decay_at: r.get(7)?,
+    })
+}
+
+fn load_affinity_row(
+    conn: &Connection,
+    person_id: &str,
+    canonical_scope: &str,
+) -> rusqlite::Result<Option<PersonAffinity>> {
+    conn.query_row(
+        "SELECT person_id, canonical_scope, score, pinned, version, updated_at, last_interaction_at, last_decay_at
+         FROM person_affinity
+         WHERE person_id = ?1 AND canonical_scope = ?2",
+        params![person_id, canonical_scope],
+        read_affinity_row,
+    )
+    .optional()
+}
+
+fn decay_periods(row: &PersonAffinity, now_ms: i64) -> i64 {
+    let anchor = row.last_interaction_at.max(row.last_decay_at);
+    let elapsed = now_ms.saturating_sub(anchor);
+    if elapsed <= 0 {
+        0
+    } else {
+        elapsed / AFFINITY_DECAY_PERIOD_MS
+    }
+}
+
+fn projected_affinity_view(row: &PersonAffinity, now_ms: i64) -> AffinityView {
+    let mut score = row.score;
+    if !row.pinned && score != DEFAULT_AFFINITY_SCORE {
+        let periods = decay_periods(row, now_ms);
+        if periods >= 1 {
+            let steps = (periods.min(AFFINITY_MAX_SCORE as i64) as i32)
+                .min((score - DEFAULT_AFFINITY_SCORE).abs());
+            if score > DEFAULT_AFFINITY_SCORE {
+                score -= steps;
+            } else {
+                score += steps;
+            }
+        }
+    }
+    AffinityView {
+        score,
+        band: affinity_band(score).to_string(),
+        pinned: row.pinned,
+        version: row.version,
+        updated_at: row.updated_at,
+    }
+}
+
+fn apply_decay_to_row_tx(
+    conn: &Connection,
+    row: &PersonAffinity,
+    now_ms: i64,
+) -> rusqlite::Result<Option<PersonAffinity>> {
+    if row.pinned || row.score == DEFAULT_AFFINITY_SCORE {
+        return Ok(None);
+    }
+    let periods = decay_periods(row, now_ms);
+    if periods < 1 {
+        return Ok(None);
+    }
+    let steps = (periods.min(AFFINITY_MAX_SCORE as i64) as i32)
+        .min((row.score - DEFAULT_AFFINITY_SCORE).abs());
+    if steps <= 0 {
+        return Ok(None);
+    }
+    let old_score = row.score;
+    let new_score = if old_score > DEFAULT_AFFINITY_SCORE {
+        old_score - steps
+    } else {
+        old_score + steps
+    };
+    let delta = new_score - old_score;
+    let new_version = row.version + 1;
+    let anchor = row.last_interaction_at.max(row.last_decay_at);
+    let new_last_decay_at = anchor.saturating_add(periods.saturating_mul(AFFINITY_DECAY_PERIOD_MS));
+
+    conn.execute(
+        "UPDATE person_affinity
+         SET score = ?1, version = ?2, updated_at = ?3, last_decay_at = ?4
+         WHERE person_id = ?5 AND canonical_scope = ?6",
+        params![
+            new_score,
+            new_version,
+            now_ms,
+            new_last_decay_at,
+            row.person_id,
+            row.canonical_scope,
+        ],
+    )?;
+    conn.execute(
+        "INSERT INTO person_affinity_updates(person_id, canonical_scope, interaction_id, delta, old_score, new_score, source, created_at)
+         VALUES(?1, ?2, NULL, ?3, ?4, ?5, 'decay', ?6)",
+        params![
+            row.person_id,
+            row.canonical_scope,
+            delta,
+            old_score,
+            new_score,
+            now_ms,
+        ],
+    )?;
+
+    Ok(Some(PersonAffinity {
+        person_id: row.person_id.clone(),
+        canonical_scope: row.canonical_scope.clone(),
+        score: new_score,
+        band: affinity_band(new_score).to_string(),
+        pinned: row.pinned,
+        version: new_version,
+        updated_at: now_ms,
+        last_interaction_at: row.last_interaction_at,
+        last_decay_at: new_last_decay_at,
     }))
 }
 
@@ -2836,5 +3598,478 @@ mod tests {
             .evidence
             .iter()
             .any(|e| e.owner_fact && e.quote == "对花生过敏"));
+    }
+
+    #[test]
+    fn affinity_bands_cover_exact_ranges() {
+        assert_eq!(affinity_band(0), "疏离");
+        assert_eq!(affinity_band(19), "疏离");
+        assert_eq!(affinity_band(20), "冷淡");
+        assert_eq!(affinity_band(39), "冷淡");
+        assert_eq!(affinity_band(40), "普通");
+        assert_eq!(affinity_band(50), "普通");
+        assert_eq!(affinity_band(59), "普通");
+        assert_eq!(affinity_band(60), "亲近");
+        assert_eq!(affinity_band(79), "亲近");
+        assert_eq!(affinity_band(80), "非常亲近");
+        assert_eq!(affinity_band(100), "非常亲近");
+    }
+
+    #[test]
+    fn affinity_enforces_exact_scope_isolation_and_ignores_acl_grants() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), Some(OWNER.into()))
+                .unwrap();
+        store
+            .admin()
+            .grant("session", "group:7", "*", "*", "read", "test")
+            .unwrap();
+        let res = store
+            .admin()
+            .mutate_affinity("1001", "group:1", AffinityAdminAction::Set(88), Some(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.score, 88);
+        assert_eq!(res.band, "非常亲近");
+
+        let g1 = store
+            .for_reader("group:1")
+            .affinity_for_person("1001")
+            .unwrap();
+        assert_eq!(g1.score, 88);
+        assert_eq!(g1.band, "非常亲近");
+
+        // Wildcard ACL group:7 and owner private:9 must NEVER inherit group:1 affinity.
+        let g7 = store
+            .for_reader("group:7")
+            .affinity_for_person("1001")
+            .unwrap();
+        assert_eq!(g7.score, 50);
+        assert_eq!(g7.band, "普通");
+        assert_eq!(g7.version, 0);
+
+        let owner = store.for_reader(OWNER).affinity_for_person("1001").unwrap();
+        assert_eq!(owner.score, 50);
+        assert_eq!(owner.band, "普通");
+    }
+
+    #[test]
+    fn automated_affinity_update_enforces_dedupe_clamp_24h_cap_pin_version_and_generation() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), Some(OWNER.into()))
+                .unwrap();
+        let t0 = 1_760_000_000_000i64;
+        let gen1 = store
+            .current_admission_generation("group:1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(gen1, 1);
+
+        // Delta +12 clamps to +5; neutral 50 -> 55.
+        let out1 = store
+            .apply_automated_affinity_update_at("1001", "group:1", "turn-1", 12, gen1, 0, t0)
+            .unwrap();
+        let AffinityUpdateOutcome::Applied(aff1) = out1 else {
+            panic!("expected Applied: {out1:?}");
+        };
+        assert_eq!(aff1.score, 55);
+        assert_eq!(aff1.version, 1);
+
+        // Capturing an absent row (version 0) is rejected if an owner `set` created the row in the interim.
+        store
+            .admin()
+            .mutate_affinity_at("2002", "group:1", AffinityAdminAction::Set(70), Some(0), t0)
+            .unwrap()
+            .unwrap();
+        let owner_raced = store
+            .apply_automated_affinity_update_at("2002", "group:1", "turn-race", 3, gen1, 0, t0)
+            .unwrap();
+        assert_eq!(
+            owner_raced,
+            AffinityUpdateOutcome::Rejected(AffinityRejectReason::VersionMismatch)
+        );
+
+        // Duplicate interaction_id is rejected atomically.
+        let dup = store
+            .apply_automated_affinity_update_at("1001", "group:1", "turn-1", 5, gen1, 1, t0 + 1_000)
+            .unwrap();
+        assert_eq!(
+            dup,
+            AffinityUpdateOutcome::Rejected(AffinityRejectReason::DuplicateInteraction)
+        );
+
+        // Version mismatch is rejected.
+        let stale_ver = store
+            .apply_automated_affinity_update_at("1001", "group:1", "turn-2", 5, gen1, 0, t0 + 2_000)
+            .unwrap();
+        assert_eq!(
+            stale_ver,
+            AffinityUpdateOutcome::Rejected(AffinityRejectReason::VersionMismatch)
+        );
+
+        // Rolling 24h cap (±15): +5 (turn-1) + +5 (turn-2) + -5 (turn-3) = 15 cumulative movement.
+        let out2 = store
+            .apply_automated_affinity_update_at("1001", "group:1", "turn-2", 5, gen1, 1, t0 + 3_000)
+            .unwrap();
+        assert!(matches!(out2, AffinityUpdateOutcome::Applied(ref a) if a.score == 60));
+
+        let out3 = store
+            .apply_automated_affinity_update_at(
+                "1001",
+                "group:1",
+                "turn-3",
+                -9,
+                gen1,
+                2,
+                t0 + 4_000,
+            )
+            .unwrap();
+        assert!(matches!(out3, AffinityUpdateOutcome::Applied(ref a) if a.score == 55));
+
+        let capped = store
+            .apply_automated_affinity_update_at("1001", "group:1", "turn-4", 5, gen1, 3, t0 + 5_000)
+            .unwrap();
+        assert_eq!(
+            capped,
+            AffinityUpdateOutcome::Rejected(AffinityRejectReason::DailyCapReached)
+        );
+
+        // Neutral delta (0) consumes interaction_id and refreshes last_interaction_at even at the 15-point daily cap.
+        let neutral = store
+            .apply_automated_affinity_update_at(
+                "1001",
+                "group:1",
+                "turn-neutral",
+                0,
+                gen1,
+                3,
+                t0 + 5_500,
+            )
+            .unwrap();
+        assert!(
+            matches!(neutral, AffinityUpdateOutcome::Applied(ref a) if a.score == 55 && a.version == 4)
+        );
+        let neutral_dup = store
+            .apply_automated_affinity_update_at(
+                "1001",
+                "group:1",
+                "turn-neutral",
+                2,
+                gen1,
+                4,
+                t0 + 6_000,
+            )
+            .unwrap();
+        assert_eq!(
+            neutral_dup,
+            AffinityUpdateOutcome::Rejected(AffinityRejectReason::DuplicateInteraction)
+        );
+
+        // After 24h passes from turn-1, movement headroom opens again.
+        let after_24h = store
+            .apply_automated_affinity_update_at(
+                "1001",
+                "group:1",
+                "turn-5",
+                4,
+                gen1,
+                4,
+                t0 + AFFINITY_24H_WINDOW_MS + 10_000,
+            )
+            .unwrap();
+        assert!(
+            matches!(after_24h, AffinityUpdateOutcome::Applied(ref a) if a.score == 59 && a.version == 5)
+        );
+
+        // Pinning blocks automated updates.
+        let pinned = store
+            .admin()
+            .mutate_affinity_at(
+                "1001",
+                "group:1",
+                AffinityAdminAction::Pin(true),
+                Some(5),
+                t0 + AFFINITY_24H_WINDOW_MS + 18_000,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(pinned.pinned);
+        assert_eq!(pinned.version, 6);
+        let blocked_pin = store
+            .apply_automated_affinity_update_at(
+                "1001",
+                "group:1",
+                "turn-6",
+                3,
+                gen1,
+                6,
+                t0 + AFFINITY_24H_WINDOW_MS + 20_000,
+            )
+            .unwrap();
+        assert_eq!(
+            blocked_pin,
+            AffinityUpdateOutcome::Rejected(AffinityRejectReason::Pinned)
+        );
+
+        // Unpin + generation revocation/readmission invalidates captured gen1.
+        store
+            .admin()
+            .mutate_affinity_at(
+                "1001",
+                "group:1",
+                AffinityAdminAction::Pin(false),
+                Some(6),
+                t0 + AFFINITY_24H_WINDOW_MS + 25_000,
+            )
+            .unwrap()
+            .unwrap();
+        store.mark_scope_revoking("group:1").unwrap();
+        assert_eq!(store.current_admission_generation("group:1").unwrap(), None);
+        let blocked_revoking = store
+            .apply_automated_affinity_update_at(
+                "1001",
+                "group:1",
+                "turn-7",
+                3,
+                gen1,
+                7,
+                t0 + AFFINITY_24H_WINDOW_MS + 30_000,
+            )
+            .unwrap();
+        assert_eq!(
+            blocked_revoking,
+            AffinityUpdateOutcome::Rejected(
+                AffinityRejectReason::ScopeRevokingOrGenerationMismatch
+            )
+        );
+        let gen3 = store.mark_scope_active("group:1").unwrap();
+        assert!(gen3 > gen1);
+        let blocked_stale_gen = store
+            .apply_automated_affinity_update_at(
+                "1001",
+                "group:1",
+                "turn-7",
+                3,
+                gen1,
+                7,
+                t0 + AFFINITY_24H_WINDOW_MS + 31_000,
+            )
+            .unwrap();
+        assert_eq!(
+            blocked_stale_gen,
+            AffinityUpdateOutcome::Rejected(
+                AffinityRejectReason::ScopeRevokingOrGenerationMismatch
+            )
+        );
+    }
+
+    #[test]
+    fn passive_decay_moves_toward_50_once_per_7_days_and_respects_pinned_and_neutral_interactions()
+    {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), None).unwrap();
+        let t0 = 1_760_000_000_000i64;
+        // High score (52), low score (49), pinned score (90), active-neutral (80), and due-pin (80).
+        store
+            .admin()
+            .mutate_affinity_at("high", "group:1", AffinityAdminAction::Set(52), Some(0), t0)
+            .unwrap()
+            .unwrap();
+        store
+            .admin()
+            .mutate_affinity_at("low", "group:1", AffinityAdminAction::Set(49), Some(0), t0)
+            .unwrap()
+            .unwrap();
+        store
+            .admin()
+            .mutate_affinity_at(
+                "pinned",
+                "group:1",
+                AffinityAdminAction::Set(90),
+                Some(0),
+                t0,
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .admin()
+            .mutate_affinity_at(
+                "pinned",
+                "group:1",
+                AffinityAdminAction::Pin(true),
+                Some(1),
+                t0,
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .admin()
+            .mutate_affinity_at(
+                "active_neutral",
+                "group:1",
+                AffinityAdminAction::Set(80),
+                Some(0),
+                t0,
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .admin()
+            .mutate_affinity_at(
+                "due_pin",
+                "group:1",
+                AffinityAdminAction::Set(80),
+                Some(0),
+                t0,
+            )
+            .unwrap()
+            .unwrap();
+
+        let gen1 = store
+            .current_admission_generation("group:1")
+            .unwrap()
+            .unwrap();
+        // Neutral delta=0 at day 4 resets active_neutral's 7-day inactivity window.
+        store
+            .apply_automated_affinity_update_at(
+                "active_neutral",
+                "group:1",
+                "turn-midweek",
+                0,
+                gen1,
+                1,
+                t0 + 4 * 86_400_000,
+            )
+            .unwrap();
+
+        // Day 6: no decay.
+        assert_eq!(
+            store.apply_passive_decay_at(t0 + 6 * 86_400_000).unwrap(),
+            0
+        );
+
+        // Day 7: pinning `due_pin` (shown as 79) materializes overdue decay first so it pins at 79, not 80.
+        let due_pinned = store
+            .admin()
+            .mutate_affinity_at(
+                "due_pin",
+                "group:1",
+                AffinityAdminAction::Pin(true),
+                Some(1),
+                t0 + AFFINITY_DECAY_PERIOD_MS,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(due_pinned.score, 79);
+        assert!(due_pinned.pinned);
+        assert_eq!(due_pinned.version, 3);
+
+        // Day 7: high 52 -> 51, low 49 -> 50, pinned stays 90, active_neutral stays 80 (last interaction was day 4).
+        assert_eq!(
+            store
+                .apply_passive_decay_at(t0 + AFFINITY_DECAY_PERIOD_MS)
+                .unwrap(),
+            2
+        );
+        // Calling again in the same 7-day window is idempotent (0 changes).
+        assert_eq!(
+            store
+                .apply_passive_decay_at(t0 + AFFINITY_DECAY_PERIOD_MS + 3_600_000)
+                .unwrap(),
+            0
+        );
+        // Day 14: high 51 -> 50, active_neutral 80 -> 79 (10 days after day-4 interaction), low stays 50.
+        assert_eq!(
+            store
+                .apply_passive_decay_at(t0 + 2 * AFFINITY_DECAY_PERIOD_MS)
+                .unwrap(),
+            2
+        );
+        // Day 21: active_neutral 79 -> 78; high/low stay at 50; pinned/due_pin stay pinned.
+        assert_eq!(
+            store
+                .apply_passive_decay_at(t0 + 3 * AFFINITY_DECAY_PERIOD_MS)
+                .unwrap(),
+            1
+        );
+
+        let reader = store.for_reader("group:1");
+        assert_eq!(
+            reader
+                .affinity_for_person_at("high", t0 + 3 * AFFINITY_DECAY_PERIOD_MS)
+                .unwrap()
+                .score,
+            50
+        );
+        assert_eq!(
+            reader
+                .affinity_for_person_at("low", t0 + 3 * AFFINITY_DECAY_PERIOD_MS)
+                .unwrap()
+                .score,
+            50
+        );
+        assert_eq!(
+            reader
+                .affinity_for_person_at("pinned", t0 + 3 * AFFINITY_DECAY_PERIOD_MS)
+                .unwrap()
+                .score,
+            90
+        );
+        assert_eq!(
+            reader
+                .affinity_for_person_at("due_pin", t0 + 3 * AFFINITY_DECAY_PERIOD_MS)
+                .unwrap()
+                .score,
+            79
+        );
+        assert_eq!(
+            reader
+                .affinity_for_person_at("active_neutral", t0 + 3 * AFFINITY_DECAY_PERIOD_MS)
+                .unwrap()
+                .score,
+            78
+        );
+    }
+
+    #[test]
+    fn admin_mutate_affinity_handles_set_pin_reset_and_version_conflict() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), None).unwrap();
+        let conflict = store
+            .admin()
+            .mutate_affinity("1001", "group:1", AffinityAdminAction::Set(75), Some(1))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(conflict.current_version, 0);
+
+        let set_res = store
+            .admin()
+            .mutate_affinity("1001", "group:1", AffinityAdminAction::Set(75), Some(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (set_res.score, set_res.band.as_str(), set_res.version),
+            (75, "亲近", 1)
+        );
+
+        let pin_res = store
+            .admin()
+            .mutate_affinity("1001", "group:1", AffinityAdminAction::Pin(true), Some(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (pin_res.score, pin_res.pinned, pin_res.version),
+            (75, true, 2)
+        );
+
+        let reset_res = store
+            .admin()
+            .mutate_affinity("1001", "group:1", AffinityAdminAction::Reset, Some(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (reset_res.score, reset_res.band.as_str(), reset_res.version),
+            (50, "普通", 3)
+        );
     }
 }

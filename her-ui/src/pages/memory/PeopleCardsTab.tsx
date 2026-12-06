@@ -1,15 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Eye, RefreshCw, ShieldCheck, UserRound, X } from 'lucide-react';
+import { Check, Eye, HeartHandshake, Lock, LockOpen, RefreshCw, RotateCcw, ShieldCheck, UserRound, X } from 'lucide-react';
 import {
+  AffinityView,
   PersonCardDetailResponse,
   PersonCardSummary,
   approvePersonCard,
   correctPersonCard,
   fetchMemoryPeople,
   fetchMemoryPerson,
+  mutatePersonAffinity,
 } from '../../api/memoryCards';
 import { EmptyState, SkeletonLines } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, CardHeader, Select, TextInput } from '../../components/Primitives';
+import { Badge, BadgeTone, Button, Card, CardHeader, Select, TextInput } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 
@@ -29,6 +31,21 @@ function statusLabel(status: string): { text: string; tone: 'success' | 'warn' |
   return { text: '已替代', tone: 'neutral' };
 }
 
+const DEFAULT_AFFINITY: AffinityView = {
+  score: 50,
+  band: '普通',
+  pinned: false,
+  version: 0,
+  updatedAt: 0,
+};
+
+function affinityTone(score: number): BadgeTone {
+  if (score >= 60) return 'success';
+  if (score >= 40) return 'neutral';
+  if (score >= 20) return 'warn';
+  return 'danger';
+}
+
 export const PeopleCardsTab: React.FC = () => {
   const { pushToast } = useConsole();
 
@@ -45,10 +62,13 @@ export const PeopleCardsTab: React.FC = () => {
   const [actionBusy, setActionBusy] = useState(false);
   const [oldLine, setOldLine] = useState('');
   const [newLine, setNewLine] = useState('');
+  const [affinityInput, setAffinityInput] = useState('50');
 
   const mountedRef = useRef(true);
   const listGenRef = useRef(0);
   const detailGenRef = useRef(0);
+  const affinityGenRef = useRef(0);
+  const selectedRef = useRef(selected);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -56,6 +76,11 @@ export const PeopleCardsTab: React.FC = () => {
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    selectedRef.current = selected;
+    affinityGenRef.current += 1;
+  }, [selected]);
 
   const loadPeople = useCallback(async () => {
     const gen = ++listGenRef.current;
@@ -90,6 +115,7 @@ export const PeopleCardsTab: React.FC = () => {
       const res = await fetchMemoryPerson(personId, scope);
       if (!mountedRef.current || gen !== detailGenRef.current) return;
       setDetail(res);
+      setAffinityInput(String((res.affinity ?? DEFAULT_AFFINITY).score));
     } catch (err) {
       if (!mountedRef.current || gen !== detailGenRef.current) return;
       setDetail(null);
@@ -142,7 +168,10 @@ export const PeopleCardsTab: React.FC = () => {
   const handleSelectPerson = (personId: string, scope: string) => {
     setOldLine('');
     setNewLine('');
-    setSelected({ personId, scope });
+    affinityGenRef.current += 1;
+    const next = { personId, scope };
+    selectedRef.current = next;
+    setSelected(next);
   };
 
   const handleApprove = async (approve: boolean) => {
@@ -193,6 +222,69 @@ export const PeopleCardsTab: React.FC = () => {
     } finally {
       if (mountedRef.current) setActionBusy(false);
     }
+  };
+
+  const currentAffinity = detail?.affinity ?? DEFAULT_AFFINITY;
+
+  const submitAffinityAction = async (
+    payload: { action: 'set' | 'pin' | 'reset'; score?: number; pinned?: boolean },
+    successMessage: string,
+  ) => {
+    if (!selected || actionBusy) return;
+    const target = { personId: selected.personId, scope: selected.scope };
+    const reqGen = affinityGenRef.current;
+    setActionBusy(true);
+    try {
+      const updated = await mutatePersonAffinity({
+        person: target.personId,
+        scope: target.scope,
+        ...payload,
+        expectedVersion: currentAffinity.version,
+      });
+      if (
+        !mountedRef.current ||
+        affinityGenRef.current !== reqGen ||
+        selectedRef.current?.personId !== target.personId ||
+        selectedRef.current?.scope !== target.scope
+      ) {
+        return;
+      }
+      setDetail((prev) => (prev ? { ...prev, affinity: updated.affinity } : prev));
+      setAffinityInput(String(updated.affinity.score));
+      pushToast(successMessage, 'success');
+      await loadPeople();
+    } catch (err) {
+      if (
+        !mountedRef.current ||
+        affinityGenRef.current !== reqGen ||
+        selectedRef.current?.personId !== target.personId ||
+        selectedRef.current?.scope !== target.scope
+      ) {
+        return;
+      }
+      pushToast(`更新亲密度失败：${formatErrorMessage(err)}`, 'danger');
+      await loadDetail(target.personId, target.scope);
+    } finally {
+      if (mountedRef.current) setActionBusy(false);
+    }
+  };
+
+  const handleSetAffinity = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = affinityInput.trim();
+    if (!trimmed) {
+      pushToast('亲密度必须为 0 到 100 的整数', 'warn');
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
+      pushToast('亲密度必须为 0 到 100 的整数', 'warn');
+      return;
+    }
+    await submitAffinityAction(
+      { action: 'set', score: parsed },
+      `已设置亲密度为 ${parsed}/100`,
+    );
   };
 
   const activeLines = useMemo(
@@ -256,6 +348,7 @@ export const PeopleCardsTab: React.FC = () => {
                 const isSelected =
                   selected?.personId === item.personId && selected?.scope === item.scope;
                 const prov = provenanceLabel(item.provenance);
+                const aff = item.affinity ?? DEFAULT_AFFINITY;
                 return (
                   <button
                     key={`${item.personId}::${item.scope}`}
@@ -275,6 +368,10 @@ export const PeopleCardsTab: React.FC = () => {
                         </span>
                         <Badge tone="neutral">{item.scope}</Badge>
                         {item.provenance && <Badge tone={prov.tone}>{prov.text}</Badge>}
+                        <Badge tone={affinityTone(aff.score)}>
+                          {aff.score}/100 · {aff.band}
+                        </Badge>
+                        {aff.pinned && <Badge tone="accent">已锁定</Badge>}
                       </div>
                       <div className="flex items-center gap-1">
                         {item.activeCount > 0 && (
@@ -332,6 +429,87 @@ export const PeopleCardsTab: React.FC = () => {
             <EmptyState icon={<Eye className="h-5 w-5" aria-hidden={true} />} title="未找到印象卡" />
           ) : (
             <>
+              <div className="space-y-3 rounded-md border border-hairline bg-subtle/40 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <HeartHandshake className="h-3.5 w-3.5 text-accent-fg" aria-hidden={true} />
+                    <span className="text-compact font-semibold text-fg">当前作用域亲密度</span>
+                    <Badge tone={affinityTone(currentAffinity.score)}>
+                      {currentAffinity.score}/100 · {currentAffinity.band}
+                    </Badge>
+                    {currentAffinity.pinned && <Badge tone="accent">已锁定</Badge>}
+                    <Badge tone="neutral">v{currentAffinity.version}</Badge>
+                  </div>
+                  {currentAffinity.updatedAt > 0 && (
+                    <span className="text-micro tabular-nums text-fg-muted">
+                      {formatDateTimeMs(currentAffinity.updatedAt)}
+                    </span>
+                  )}
+                </div>
+                <form
+                  onSubmit={(e) => void handleSetAffinity(e)}
+                  className="flex flex-wrap items-end gap-2"
+                >
+                  <div className="w-32">
+                    <label htmlFor="card-affinity-score" className="mb-1 block text-micro text-fg-muted">
+                      亲密度分值 (0–100)
+                    </label>
+                    <TextInput
+                      id="card-affinity-score"
+                      type="number"
+                      min={0}
+                      max={100}
+                      step={1}
+                      required
+                      value={affinityInput}
+                      onChange={(e) => setAffinityInput(e.target.value)}
+                    />
+                  </div>
+                  <Button type="submit" size="sm" variant="primary" disabled={actionBusy}>
+                    设置亲密度
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={actionBusy}
+                    onClick={() =>
+                      void submitAffinityAction(
+                        { action: 'pin', pinned: !currentAffinity.pinned },
+                        !currentAffinity.pinned ? '已锁定亲密度' : '已取消亲密度锁定',
+                      )
+                    }
+                  >
+                    {currentAffinity.pinned ? (
+                      <>
+                        <LockOpen className="h-3.5 w-3.5" aria-hidden={true} />
+                        取消锁定
+                      </>
+                    ) : (
+                      <>
+                        <Lock className="h-3.5 w-3.5" aria-hidden={true} />
+                        锁定亲密度
+                      </>
+                    )}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={actionBusy}
+                    onClick={() =>
+                      void submitAffinityAction(
+                        { action: 'reset' },
+                        '已重置亲密度为 50（普通）',
+                      )
+                    }
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden={true} />
+                    重置为 50
+                  </Button>
+                </form>
+              </div>
+
               {detail.active ? (
                 <div className="space-y-2 rounded-md border border-hairline bg-subtle/40 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">

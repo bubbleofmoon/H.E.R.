@@ -3,7 +3,7 @@
     "overview": 4,
     "conversations": 17,
     "persona": 20,
-    "memory": 34,
+    "memory": 35,
     "rules": 3,
     "behavior": 11,
     "models": 11,
@@ -389,6 +389,14 @@
       "section": "people",
       "sources": [
         "memory.people-cards-correct"
+      ]
+    },
+    "people-cards-affinity": {
+      "label": "设置/锁定/重置人物亲密度",
+      "area": "memory",
+      "section": "people",
+      "sources": [
+        "memory.people-cards-affinity"
       ]
     },
     "slang-tabs": {
