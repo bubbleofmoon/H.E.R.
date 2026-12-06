@@ -4845,3 +4845,245 @@ fn t169_forward_long_replies_reserved2_routing_correlation_and_fallbacks() {
         );
     }
 }
+
+#[test]
+fn t169_forward_long_replies_restart_recovery_http() {
+    let reply_text = format!("{}[表情028]{}", "甲".repeat(200), "乙".repeat(120));
+    let mut forward_messages = std::collections::HashMap::new();
+    forward_messages.insert(
+        "fwd-wrong-digest".to_string(),
+        json!({
+            "messages": [
+                { "content": [{ "type": "text", "data": { "text": "错误转发内容" } }] }
+            ]
+        }),
+    );
+    forward_messages.insert(
+        "fwd-recovered-ok".to_string(),
+        json!({
+            "messages": [
+                { "content": [{ "type": "text", "data": { "text": format!("{}[表情28]", "甲".repeat(200)) } }] },
+                { "content": [{ "type": "text", "data": { "text": "乙".repeat(120) } }] }
+            ]
+        }),
+    );
+
+    let now_s = now_seconds();
+    let onebot = FakeOneBot::start_with(
+        70001,
+        Behavior {
+            steps: [Step::Drop].into_iter().collect(),
+            // Hide history on the initial inline verification so it stays Unknown; then reveal
+            // unrelated/mismatched messages on the first resume, and the real match on the second.
+            history_hidden_calls: 1,
+            history: vec![
+                json!({
+                    "message_id": 99101,
+                    "user_id": 8888,
+                    "time": now_s + 30,
+                    "message": [{ "type": "forward", "data": { "id": "fwd-recovered-ok" } }]
+                }),
+                json!({
+                    "message_id": 99102,
+                    "user_id": 9001,
+                    "time": now_s - 600,
+                    "message": [{ "type": "forward", "data": { "id": "fwd-recovered-ok" } }]
+                }),
+                json!({
+                    "message_id": 99103,
+                    "user_id": 9001,
+                    "time": now_s + 30,
+                    "message": [{ "type": "forward", "data": {} }]
+                }),
+                json!({
+                    "message_id": 99104,
+                    "user_id": 9001,
+                    "time": now_s + 30,
+                    "message": [{ "type": "forward", "data": { "id": "fwd-wrong-digest" } }]
+                }),
+            ],
+            forward_messages,
+            ..Behavior::default()
+        },
+    );
+    let root = fixture_root(
+        "t169-fwd-restart",
+        CONSOLE_A,
+        AGENT_A,
+        ONEBOT_A,
+        &onebot.url,
+        "private:9001",
+        &[70001],
+        &["9001"],
+        20,
+        json!([]),
+    );
+    hf123_config(&root, |cfg| {
+        cfg["socialV2"]["send"]["maxMessageChars"] = json!(250);
+        cfg["socialV2"]["send"]["maxSendPerMinute"] = json!(20);
+        cfg["socialV2"]["send"]["maxSendPerHour"] = json!(100);
+        cfg["socialV2"]["send"]["duplicateWindowMs"] = json!(0);
+        cfg["socialV2"]["send"]["firstGapEnabled"] = json!(false);
+        cfg["socialV2"]["send"]["forwardLongReplies"] = json!({
+            "minChars": 200,
+            "maxNodeChars": 206
+        });
+    });
+
+    let console = ConsoleProcess::start(&root);
+    let first = post_send(
+        &console,
+        AGENT_A,
+        json!({ "key": "private:9001", "messages": [reply_text] }),
+    );
+    assert_eq!(first.status, 500, "{}", first.body);
+    let batch_id = first.body["batchId"].as_str().unwrap().to_string();
+    drop(console);
+
+    // Simulate crash right after send_private_forward_msg before outcome persistence: drop "unknown".
+    let outbox_path = root.join("data/send-outbox.jsonl");
+    let kept: Vec<String> = fs::read_to_string(&outbox_path)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.contains("\"k\":\"unknown\""))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(kept.len(), 2, "intent + attempt remain: {kept:?}");
+    fs::write(&outbox_path, kept.join("\n") + "\n").unwrap();
+
+    // Restart: send-outbox view must preserve forwardDigest + kind=forward + unknown state.
+    let console = ConsoleProcess::start(&root);
+    let view = http_request(
+        console.port,
+        "GET",
+        "/api/socialV2/send-outbox?key=private:9001",
+        Some(CONSOLE_A),
+        None,
+        &Value::Null,
+    )
+    .unwrap();
+    assert_eq!(view.status, 200, "{}", view.body);
+    assert_eq!(view.body["batches"][0]["kind"], "forward");
+    assert!(
+        view.body["batches"][0]["forwardDigest"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{}",
+        view.body
+    );
+    assert_eq!(view.body["batches"][0]["items"][0]["state"], "unknown");
+
+    // Resume #1: only unrelated / mismatched / generic forward messages exist -> stays 409 Unknown,
+    // zero retries and zero plain-text fallback.
+    let miss = post_send(
+        &console,
+        AGENT_A,
+        json!({ "key": "private:9001", "resumeBatchId": batch_id }),
+    );
+    assert_eq!(miss.status, 409, "{}", miss.body);
+    assert_eq!(miss.body["ok"], false, "{}", miss.body);
+    assert_eq!(miss.body["unknown"], json!([0]), "{}", miss.body);
+    drop(console);
+    let _ = onebot.finish();
+
+    // Restart with a FakeOneBot whose history contains our own verifiable forward message.
+    let mut forward_messages2 = std::collections::HashMap::new();
+    forward_messages2.insert(
+        "fwd-recovered-ok".to_string(),
+        json!({
+            "messages": [
+                { "content": [{ "type": "text", "data": { "text": format!("{}[表情28]", "甲".repeat(200)) } }] },
+                { "content": [{ "type": "text", "data": { "text": "乙".repeat(120) } }] }
+            ]
+        }),
+    );
+    let onebot2 = FakeOneBot::start_with(
+        70001,
+        Behavior {
+            history: vec![json!({
+                "message_id": 99105,
+                "user_id": 9001,
+                "time": now_s + 60,
+                "message": [{ "type": "forward", "data": { "id": "fwd-recovered-ok" } }]
+            })],
+            forward_messages: forward_messages2,
+            ..Behavior::default()
+        },
+    );
+    let mut deps: Value =
+        serde_json::from_slice(&fs::read(root.join("dependencies.json")).unwrap()).unwrap();
+    deps["onebot"] = json!(onebot2.url);
+    fs::write(root.join("dependencies.json"), deps.to_string()).unwrap();
+    let mut cfg: Value =
+        serde_json::from_slice(&fs::read(root.join("config/config.json")).unwrap()).unwrap();
+    cfg["snowluma"]["httpUrl"] = json!(onebot2.url);
+    fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+
+    // Also append a legacy forward row lacking forwardDigest to verify it stays Unknown.
+    let mut lines = fs::read_to_string(&outbox_path).unwrap();
+    let epoch = read_outbox(&root)[0]["epoch"].as_str().unwrap().to_string();
+    lines.push_str(&format!(
+        "{}\n{}\n",
+        json!({
+            "batch": "b-legacy-fwd-http",
+            "k": "intent",
+            "kind": "forward",
+            "key": "private:9001",
+            "epoch": epoch,
+            "messages": ["legacy text"],
+            "delays": [],
+            "t": 100
+        }),
+        json!({
+            "batch": "b-legacy-fwd-http",
+            "k": "attempt",
+            "idx": 0,
+            "t": 101
+        })
+    ));
+    fs::write(&outbox_path, lines).unwrap();
+
+    let console2 = ConsoleProcess::start(&root);
+    // Legacy row must stay Unknown even when our own verifiable forward is in history!
+    let legacy_res = post_send(
+        &console2,
+        AGENT_A,
+        json!({ "key": "private:9001", "resumeBatchId": "b-legacy-fwd-http" }),
+    );
+    assert_eq!(legacy_res.status, 409, "{}", legacy_res.body);
+    assert_eq!(
+        legacy_res.body["unknown"],
+        json!([0]),
+        "{}",
+        legacy_res.body
+    );
+
+    // Real batch recovers via verifiable forwardDigest!
+    let ok_res = post_send(
+        &console2,
+        AGENT_A,
+        json!({ "key": "private:9001", "resumeBatchId": batch_id }),
+    );
+    assert_eq!(ok_res.status, 200, "{}", ok_res.body);
+    assert_eq!(ok_res.body["ok"], true, "{}", ok_res.body);
+    assert_eq!(ok_res.body["sent"], 1, "{}", ok_res.body);
+
+    let confirmed = read_outbox(&root)
+        .into_iter()
+        .rev()
+        .find(|r| r["batch"] == batch_id && r["k"] == "confirmed")
+        .expect("recovered forward batch must write confirmed record");
+    assert_eq!(confirmed["messageId"], 99105);
+    assert_eq!(confirmed["verified"], true);
+
+    drop(console2);
+    let requests2 = onebot2.finish();
+    assert_eq!(
+        requests2
+            .iter()
+            .filter(|r| r.path.starts_with("/send_"))
+            .count(),
+        0,
+        "recovery must perform zero retries or plain-text fallback: {requests2:?}"
+    );
+}

@@ -284,6 +284,7 @@ const CASES = {
     }));
     const cfg = JSON.parse(fs.readFileSync(side.configPath, 'utf8'));
     assert.equal(cfg.snowluma.accessToken, 'new-http-token-25', 'the healed HTTP token was written to the selected config');
+    assert.equal(cfg.snowluma.wsAccessToken, 'new-ws-token-25', 'the healed WebSocket token was written to the selected config');
     assert.ok(side.world.log.some((e) => e.side === 'onebot' && e.kind === 'ws-open' && e.auth === 'Bearer new-ws-token-25'), 'the bridge connected with the account\'s WebSocket token');
     assert.ok(!side.stdout().includes('new-http-token-25') && !side.stdout().includes('new-ws-token-25') && !side.stderr().includes('new-ws-token-25'), 'a token reached the process output');
     assert.ok(scanSideForSecrets(side, { files: [recordFile(side)], extra: ['new-http-token-25', 'new-ws-token-25', 'stale-token-25'] }).files.clean, 'a token reached the run record');
@@ -308,6 +309,7 @@ const CASES = {
     }));
     const cfg = JSON.parse(fs.readFileSync(side.configPath, 'utf8'));
     assert.equal(cfg.snowluma.accessToken, 'new-http-token-25', 'the token is healed');
+    assert.equal(cfg.snowluma.wsAccessToken, 'new-ws-token-25', 'the WebSocket token is healed');
     assert.ok(!('httpUrl' in cfg.snowluma && cfg.snowluma.httpUrl.endsWith(`:${Number(new URL(side.world.onebot).port) + 1}`)), 'the discovered endpoint was not written');
     assert.ok(!JSON.stringify(cfg.snowluma).includes(`${Number(new URL(side.world.onebot).port) + 1}`), 'no discovered port was persisted');
   },

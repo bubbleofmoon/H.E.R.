@@ -6685,7 +6685,7 @@ fn resume_send_batch(
     if batch.key != key {
         return Err((403, "发送批次不属于该会话".to_string()));
     }
-    if batch.kind != "text" {
+    if !matches!(batch.kind.as_str(), "text" | "forward") {
         return Err((409, "该批次不能作为文本恢复发送".to_string()));
     }
     if matches!(batch.purpose.as_str(), "approved-group" | "owner-interaction" | "owner-interaction-timeout") {
@@ -6694,6 +6694,7 @@ fn resume_send_batch(
     if batch.epoch != epoch {
         return Err((409, "旧回合结果拒绝：批次属于已失效的会话令牌".to_string()));
     }
+    let is_forward = batch.kind == "forward";
     let persona_failure = batch.purpose == crate::send_outbox::PERSONA_FAILURE_SEND;
     // Legacy intents remain append-only; use their canonical text for this execution and history.
     if !persona_failure {
@@ -6710,12 +6711,33 @@ fn resume_send_batch(
     let now = now_ms();
     let history = crate::recorded_send::History { ob, kind, id_s };
     for idx in batch.indices_where(|s| s.needs_verification()) {
-        let proof = if persona_failure {
-            crate::recorded_send::Proof::LiteralText(&batch.messages[idx])
+        let verified = if is_forward {
+            let digest = batch.forward_digest.as_deref().unwrap_or("");
+            let expected_ids = batch.forward_ids_for(idx);
+            // Legacy or unidentifiable forward batches lack any verifiable digest/ID and must
+            // stay Unknown rather than falling back to generic forward segment matching.
+            if digest.is_empty() && expected_ids.is_empty() {
+                None
+            } else {
+                let id_refs: Vec<&str> = expected_ids.iter().map(String::as_str).collect();
+                let proof = crate::recorded_send::Proof::Forward {
+                    digest,
+                    forward_ids: &id_refs,
+                };
+                recorded.confirm_from_history(idx, batch.verify_since(idx), &history, proof, &confirmed_ids)
+            }
         } else {
-            crate::recorded_send::Proof::Text(&batch.messages[idx])
+            let proof = if persona_failure {
+                crate::recorded_send::Proof::LiteralText(&batch.messages[idx])
+            } else {
+                crate::recorded_send::Proof::Text(&batch.messages[idx])
+            };
+            recorded.confirm_from_history(idx, batch.verify_since(idx), &history, proof, &confirmed_ids)
         };
-        if let Some((message_id, _)) = recorded.confirm_from_history(idx, batch.verify_since(idx), &history, proof, &confirmed_ids) {
+        if let Some((message_id, append_res)) = verified {
+            if let Err(err) = append_res {
+                return Err((503, format!("发送结果未能持久记录：{err}")));
+            }
             // One history message can confirm only one item.
             confirmed_ids.push(message_id);
             states[idx] = ItemState::Confirmed { message_id: Some(message_id), verified: true };
@@ -6731,14 +6753,14 @@ fn resume_send_batch(
         let mut out = progress_json(batch_id, &states);
         out["key"] = json!(key);
         let blocked = states.iter().any(|s| s.needs_verification());
-        out["ok"] = json!(!blocked && states.iter().all(|s| matches!(s, ItemState::Confirmed { .. })));
+        out["ok"] = json!(!blocked && !states.is_empty() && states.iter().all(|s| matches!(s, ItemState::Confirmed { .. })));
         if blocked {
             out["error"] = json!("没有可重发条目；未知结果需人工核查");
             return Ok((409, out));
         }
         return Ok((200, out));
     }
-    if persona_failure {
+    if persona_failure || is_forward {
         return Err((409, "该批次不能恢复发送".to_string()));
     }
     send_guard(context, cfg, key, &epoch)?;
@@ -12295,7 +12317,7 @@ pub(super) mod tests {
             "accessToken": "fixture-gw-http-secret",
             "wsAccessToken": "fixture-gw-ws-secret",
         });
-        cfg["snowluma"] = json!({"httpUrl": "http://127.0.0.1:3000", "accessToken": "fixture-sl-secret"});
+        cfg["snowluma"] = json!({"httpUrl": "http://127.0.0.1:3000", "accessToken": "fixture-sl-secret", "wsAccessToken": "fixture-sl-ws-secret"});
         cfg["webSearch"] = json!({"provider": "bing", "apiKey": "fixture-search-cfg-secret"});
         cfg["relay"] = json!({
             "credentials": {"0": "fixture-relay-cred"},
@@ -12335,6 +12357,7 @@ pub(super) mod tests {
             "gateway.accessToken",
             "gateway.wsAccessToken",
             "snowluma.accessToken",
+            "snowluma.wsAccessToken",
             "relay.credentials",
             "relay.credentials.0",
             "relay.auth.bearer_token",
@@ -12355,6 +12378,7 @@ pub(super) mod tests {
             "fixture-gw-http-secret",
             "fixture-gw-ws-secret",
             "fixture-sl-secret",
+            "fixture-sl-ws-secret",
             "fixture-search-cfg-secret",
             "fixture-relay-cred",
             "fixture-bearer-cred",
@@ -23551,6 +23575,284 @@ pub(super) mod tests {
         let status: Value = serde_json::from_str(&s_body).unwrap();
         assert_eq!(status["gateway"]["ready"], true, "{status}");
         assert_eq!(status["snowluma"]["ready"], true, "{status}");
+    }
+
+    #[test]
+    fn t169_resume_send_batch_forward_recovery_and_isolation() {
+        use crate::onebot::{MemoryOneBot, MemoryReply, OneBot};
+
+        let (root, initial_context) = fixture_runtime("t169-console-fwd-resume", "fixture-console-tok");
+        let key = "group:7001";
+        let token = "fixture-fwd-resume-agent";
+        let mut cfg: Value =
+            serde_json::from_slice(&std::fs::read(root.0.join("config/config.json")).unwrap())
+                .unwrap();
+        cfg["allow"] = json!({"groups": ["7001"], "private": []});
+        cfg["socialV2"] = json!({"tools": {"sendMessage": true}});
+        std::fs::write(
+            root.0.join("config/config.json"),
+            serde_json::to_vec_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("data/social-v2.json"),
+            json!({"conversations": { (key): {"agentToken": token, "sendTimes": [], "recentMessages": []} }}).to_string(),
+        )
+        .unwrap();
+
+        let epoch = crate::send_outbox::token_epoch(token);
+        let parts = vec!["node alpha".to_string(), "node beta [表情28]".to_string()];
+        let digest = crate::forward_fmt::forward_node_digest(&parts);
+        let nodes = crate::forward_fmt::build_forward_nodes(&parts, "10001", "HER");
+        let wrong_nodes =
+            crate::forward_fmt::build_forward_nodes(&["mismatched node".to_string()], "10001", "HER");
+        let t0 = now_ms();
+        let t0_s = t0 / 1000;
+
+        // Prior confirmed forward batch so its identifiers remain excluded across restart.
+        crate::send_outbox::append_record(
+            &initial_context,
+            &json!({
+                "batch": "b-prior-confirmed",
+                "k": "intent",
+                "kind": "forward",
+                "key": key,
+                "epoch": epoch,
+                "messages": ["node alpha\nnode beta [表情28]"],
+                "delays": [],
+                "forwardDigest": digest,
+                "t": t0 - 10_000
+            }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &initial_context,
+            &json!({ "batch": "b-prior-confirmed", "k": "attempt", "idx": 0, "t": t0 - 9_000 }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &initial_context,
+            &json!({
+                "batch": "b-prior-confirmed",
+                "k": "confirmed",
+                "idx": 0,
+                "messageId": 95001,
+                "resId": "res-95001",
+                "forwardId": "fwd-95001",
+                "t": t0 - 8_000
+            }),
+        )
+        .unwrap();
+
+        // Batch A: crashed after attempt before confirmation (has forwardDigest).
+        crate::send_outbox::append_record(
+            &initial_context,
+            &json!({
+                "batch": "b-crash-fwd",
+                "k": "intent",
+                "kind": "forward",
+                "key": key,
+                "epoch": epoch,
+                "messages": ["node alpha\nnode beta [表情28]"],
+                "delays": [],
+                "forwardDigest": digest,
+                "t": t0
+            }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &initial_context,
+            &json!({ "batch": "b-crash-fwd", "k": "attempt", "idx": 0, "t": t0 + 1_000 }),
+        )
+        .unwrap();
+
+        let restarted = RuntimeContext::from_root(&root.0).unwrap();
+        let cfg = restarted.load_config().unwrap();
+        let mem = MemoryOneBot::new();
+        let ob = OneBot::in_memory(mem.clone());
+
+        // 1. Unrelated/mismatched messages (older claimed, other sender, generic forward segment,
+        //    plain-text copy, mismatched digest) must remain Unknown (409) with zero sends.
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    { "message_id": 95001, "user_id": 10001, "time": t0_s - 5, "message": [{"type": "forward", "data": {"id": "fwd-95001"}}] },
+                    { "message_id": 95002, "user_id": 20002, "time": t0_s + 2, "message": [{"type": "forward", "data": {"id": "fwd-other"}}] },
+                    { "message_id": 95003, "user_id": 10001, "time": t0_s + 2, "message": [{"type": "forward", "data": {}}] },
+                    { "message_id": 95004, "user_id": 10001, "time": t0_s + 2, "message": [{"type": "text", "data": {"text": "node alpha\nnode beta [表情28]"}}] },
+                    { "message_id": 95005, "user_id": 10001, "time": t0_s + 2, "message": [{"type": "forward", "data": {"id": "fwd-wrong"}}] }
+                ]
+            })),
+        );
+        mem.push_reply("get_forward_msg", MemoryReply::Ok(json!({ "messages": wrong_nodes })));
+        let (st_unk, out_unk) =
+            resume_send_batch(&restarted, &cfg, &ob, key, "group", "7001", token, "b-crash-fwd")
+                .unwrap();
+        assert_eq!(st_unk, 409, "{out_unk}");
+        assert_eq!(out_unk["ok"], false);
+        assert_eq!(out_unk["unknown"], json!([0]));
+        assert_eq!(mem.count("send_group_msg"), 0);
+        assert_eq!(mem.count("send_group_forward_msg"), 0);
+
+        // 2. Positive digest match confirms crashed batch -> 200, verified=true, zero sends.
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    { "message_id": 95006, "user_id": 10001, "time": t0_s + 3, "message": [{"type": "forward", "data": {"id": "fwd-95006"}}] }
+                ]
+            })),
+        );
+        mem.push_reply("get_forward_msg", MemoryReply::Ok(json!({ "messages": nodes })));
+        let (st_ok, out_ok) =
+            resume_send_batch(&restarted, &cfg, &ob, key, "group", "7001", token, "b-crash-fwd")
+                .unwrap();
+        assert_eq!(st_ok, 200, "{out_ok}");
+        assert_eq!(out_ok["ok"], true);
+        assert_eq!(out_ok["sent"], 1);
+        assert_eq!(mem.count("send_group_msg"), 0);
+        assert_eq!(mem.count("send_group_forward_msg"), 0);
+        let folded = crate::send_outbox::fold_batch(
+            &crate::send_outbox::read_records(&restarted).unwrap(),
+            "b-crash-fwd",
+        )
+        .unwrap();
+        assert_eq!(
+            folded.items[0],
+            crate::send_outbox::ItemState::Confirmed {
+                message_id: Some(95006),
+                verified: true
+            }
+        );
+
+        // 3. Batch B: Unknown with persisted forwardId across restart (mismatched vs positive ID).
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({
+                "batch": "b-id-fwd",
+                "k": "intent",
+                "kind": "forward",
+                "key": key,
+                "epoch": epoch,
+                "messages": ["id based forward"],
+                "delays": [],
+                "t": t0 + 10_000
+            }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({ "batch": "b-id-fwd", "k": "attempt", "idx": 0, "t": t0 + 11_000 }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({ "batch": "b-id-fwd", "k": "unknown", "idx": 0, "forwardId": "fwd-95007", "t": t0 + 12_000 }),
+        )
+        .unwrap();
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    { "message_id": 95007, "user_id": 10001, "time": t0_s + 13, "message": [{"type": "forward", "data": {"id": "fwd-mismatch"}}] }
+                ]
+            })),
+        );
+        let (st_id_miss, out_id_miss) =
+            resume_send_batch(&restarted, &cfg, &ob, key, "group", "7001", token, "b-id-fwd")
+                .unwrap();
+        assert_eq!(st_id_miss, 409, "{out_id_miss}");
+        assert_eq!(out_id_miss["unknown"], json!([0]));
+
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    { "message_id": 95007, "user_id": 10001, "time": t0_s + 13, "message": [{"type": "forward", "data": {"id": "fwd-95007"}}] }
+                ]
+            })),
+        );
+        let (st_id_ok, out_id_ok) =
+            resume_send_batch(&restarted, &cfg, &ob, key, "group", "7001", token, "b-id-fwd")
+                .unwrap();
+        assert_eq!(st_id_ok, 200, "{out_id_ok}");
+        assert_eq!(out_id_ok["sent"], 1);
+
+        // 4. Batch C: Legacy forward row without forwardDigest or response IDs stays Unknown (409).
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({
+                "batch": "b-legacy-fwd",
+                "k": "intent",
+                "kind": "forward",
+                "key": key,
+                "epoch": epoch,
+                "messages": ["legacy forward"],
+                "delays": [],
+                "t": t0 + 20_000
+            }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({ "batch": "b-legacy-fwd", "k": "attempt", "idx": 0, "t": t0 + 21_000 }),
+        )
+        .unwrap();
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    { "message_id": 95008, "user_id": 10001, "time": t0_s + 22, "message": [{"type": "forward", "data": {"id": "fwd-95008"}}] }
+                ]
+            })),
+        );
+        let (st_leg, out_leg) =
+            resume_send_batch(&restarted, &cfg, &ob, key, "group", "7001", token, "b-legacy-fwd")
+                .unwrap();
+        assert_eq!(st_leg, 409, "{out_leg}");
+        assert_eq!(out_leg["unknown"], json!([0]));
+
+        // 5. Batch D: Resendable (not_committed/pending) forward batch is never retried as plain text.
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({
+                "batch": "b-not-committed-fwd",
+                "k": "intent",
+                "kind": "forward",
+                "key": key,
+                "epoch": epoch,
+                "messages": ["refused forward"],
+                "delays": [],
+                "forwardDigest": digest,
+                "t": t0 + 30_000
+            }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({ "batch": "b-not-committed-fwd", "k": "attempt", "idx": 0, "t": t0 + 31_000 }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({ "batch": "b-not-committed-fwd", "k": "not_committed", "idx": 0, "error": "refused", "t": t0 + 32_000 }),
+        )
+        .unwrap();
+        let err_nc = resume_send_batch(
+            &restarted,
+            &cfg,
+            &ob,
+            key,
+            "group",
+            "7001",
+            token,
+            "b-not-committed-fwd",
+        )
+        .unwrap_err();
+        assert_eq!(err_nc.0, 409);
+        assert_eq!(mem.count("send_group_msg"), 0);
+        assert_eq!(mem.count("send_group_forward_msg"), 0);
     }
 
     mod memory_ticket17_tests { include!("memory_ticket17_tests.rs"); }

@@ -1857,3 +1857,496 @@ async fn m6_voice_emotion_metadata_formats_live_across_cache_hits_and_replays() 
         .expect("Journal background task must drop its handle before directory removal");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn voice_stt_cache_miss_retries_outside_lock_allowing_ingress_and_persists_cache_and_event() {
+    let (root, context, journal) = runtime(
+        "stt-miss-retry-ingress",
+        json!({
+            "enabled": true,
+            "emotionEnabled": true,
+            "helper": "http://127.0.0.1:9000",
+            "timeoutMs": 3000
+        }),
+    );
+    let event_key = "group:777050|message:miss-1";
+    journal
+        .record_received(
+            event_key.to_string(),
+            "group:777050".to_string(),
+            r#"{"post_type":"message","message_type":"group","group_id":777050,"message_id":"miss-1"}"#.to_string(),
+            100,
+        )
+        .await
+        .unwrap();
+
+    let url = "https://voice.fixture.test/miss-retry";
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(3));
+    let transport = Arc::new(MemoryTransport::new(vec![Step::Stream(
+        ScriptedStreamConfig::reply_bytes(ok_reply(
+            r#"{"text":"重试后落盘","emotion":"HAPPY","events":["Laughter"]}"#,
+        )),
+    )]));
+    let vt = Arc::new(
+        VoiceTranscriber::new(context.clone(), journal.clone())
+            .with_fetcher(fetcher)
+            .with_transport(Arc::clone(&transport) as Arc<dyn crate::loopback_http::Transport>),
+    );
+    let cfg = context.load_config().unwrap();
+
+    // Hold an external SQLite write transaction so the miss store hits SQLITE_BUSY.
+    let ext_conn = rusqlite::Connection::open(root.join("data/inbound.db")).unwrap();
+    ext_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let vt_task = {
+        let vt = Arc::clone(&vt);
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            vt.for_message(&cfg, "group:777050", event_key, &record_message(url))
+                .await
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(3), journal.wait_busy_retries(1))
+        .await
+        .expect("miss store must observe first SQLITE_BUSY retry");
+
+    // Ingress read must acquire SharedJournal between retry attempts while external writer holds SQLite lock.
+    let mid_replay = tokio::time::timeout(Duration::from_millis(600), journal.replayable_with_seq())
+        .await
+        .expect("replayable_with_seq must acquire SharedJournal lock between voice cache retries")
+        .expect("replayable_with_seq succeeds under WAL while external writer is active");
+    assert_eq!(mid_replay.len(), 1);
+
+    ext_conn.execute_batch("COMMIT;").unwrap();
+    drop(ext_conn);
+
+    let got = tokio::time::timeout(Duration::from_secs(4), vt_task)
+        .await
+        .expect("for_message completes within deadline")
+        .unwrap();
+    assert_eq!(got.as_deref(), Some("[语音转文字（语气：开心，含笑声）] 重试后落盘"));
+    assert!(records(&context, "voice-transcript-store").is_empty());
+
+    let cached = journal
+        .cached_voice_transcript_record_with_budget(
+            event_key.to_string(),
+            crate::parity_clock::now_ms(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .expect("cache row must persist after SQLITE_BUSY clears");
+    assert_eq!(cached.transcript, "重试后落盘");
+    assert_eq!(cached.emotion.as_deref(), Some("HAPPY"));
+    assert_eq!(cached.events, vec!["Laughter"]);
+
+    let event_rec = journal
+        .voice_transcript_record_with_budget(event_key.to_string(), Duration::from_secs(1))
+        .await
+        .unwrap()
+        .expect("inbound_events row must persist after SQLITE_BUSY clears");
+    assert_eq!(event_rec.transcript, "重试后落盘");
+    assert_eq!(event_rec.emotion.as_deref(), Some("HAPPY"));
+    assert_eq!(event_rec.events, vec!["Laughter"]);
+
+    drop(vt);
+    let closed = journal.run(|j| Ok(j.drop_notify())).await.unwrap();
+    journal.drain().await;
+    drop(journal);
+    tokio::time::timeout(Duration::from_secs(5), closed.notified())
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn voice_stt_cache_miss_persistent_busy_uses_one_total_deadline_and_allows_ingress() {
+    let (root, context, journal) = runtime(
+        "stt-miss-one-deadline",
+        json!({
+            "enabled": true,
+            "helper": "http://127.0.0.1:9000",
+            "timeoutMs": 1000
+        }),
+    );
+    let event_key = "group:777051|message:miss-budget";
+    journal
+        .record_received(
+            event_key.to_string(),
+            "group:777051".to_string(),
+            r#"{"post_type":"message","message_type":"group","group_id":777051,"message_id":"miss-budget"}"#.to_string(),
+            100,
+        )
+        .await
+        .unwrap();
+
+    let url = "https://voice.fixture.test/miss-one-deadline";
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(3));
+    let transport = Arc::new(MemoryTransport::new(vec![Step::Stream(
+        ScriptedStreamConfig::reply_bytes(ok_reply(r#"{"text":"超时仍返回"}"#)),
+    )]));
+    let vt = Arc::new(
+        VoiceTranscriber::new(context.clone(), journal.clone())
+            .with_fetcher(fetcher)
+            .with_transport(Arc::clone(&transport) as Arc<dyn crate::loopback_http::Transport>),
+    );
+    let cfg = context.load_config().unwrap();
+
+    let ext_conn = rusqlite::Connection::open(root.join("data/inbound.db")).unwrap();
+    ext_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let started = Instant::now();
+    let vt_task = {
+        let vt = Arc::clone(&vt);
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            vt.for_message(&cfg, "group:777051", event_key, &record_message(url))
+                .await
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(3), journal.wait_busy_retries(1))
+        .await
+        .expect("miss store must observe first SQLITE_BUSY retry");
+
+    let mid_replay = tokio::time::timeout(Duration::from_millis(600), journal.replayable_with_seq())
+        .await
+        .expect("replayable_with_seq must run between retries during persistent SQLITE_BUSY")
+        .unwrap();
+    assert_eq!(mid_replay.len(), 1);
+
+    let got = tokio::time::timeout(Duration::from_secs(4), vt_task)
+        .await
+        .expect("one total deadline must bound both cache and event writes within timeoutMs + GRACE")
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    ext_conn.execute_batch("COMMIT;").unwrap();
+    drop(ext_conn);
+
+    assert_eq!(got.as_deref(), Some("[语音转文字] 超时仍返回"));
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "cache + event writes must share timeoutMs + GRACE (~1.5s) instead of two 5s budgets, elapsed={elapsed:?}"
+    );
+    let store_logs = records(&context, "voice-transcript-store");
+    assert_eq!(store_logs.len(), 1, "must record one voice-transcript-store failure");
+
+    drop(vt);
+    let closed = journal.run(|j| Ok(j.drop_notify())).await.unwrap();
+    journal.drain().await;
+    drop(journal);
+    tokio::time::timeout(Duration::from_secs(5), closed.notified())
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn voice_stt_cache_hit_preflight_retries_event_mirror_allowing_ingress() {
+    let (root, context, journal) = runtime(
+        "stt-hit-retry-ingress",
+        json!({
+            "enabled": true,
+            "emotionEnabled": true,
+            "helper": "http://127.0.0.1:9000",
+            "timeoutMs": 3000
+        }),
+    );
+    let event_key = "group:777052|message:hit-1";
+    journal
+        .record_received(
+            event_key.to_string(),
+            "group:777052".to_string(),
+            r#"{"post_type":"message","message_type":"group","group_id":777052,"message_id":"hit-1"}"#.to_string(),
+            100,
+        )
+        .await
+        .unwrap();
+    journal
+        .cache_voice_transcript_record_with_budget(
+            event_key.to_string(),
+            crate::inbound::StoredVoiceTranscript {
+                transcript: "缓存命中回写".to_string(),
+                emotion: Some("SAD".to_string()),
+                events: vec!["Cry".to_string()],
+            },
+            crate::parity_clock::now_ms(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+    let vt = Arc::new(VoiceTranscriber::new(context.clone(), journal.clone()));
+    let cfg = context.load_config().unwrap();
+    let msg = record_message("https://voice.fixture.test/hit-retry");
+
+    let ext_conn = rusqlite::Connection::open(root.join("data/inbound.db")).unwrap();
+    ext_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let preflight_task = {
+        let vt = Arc::clone(&vt);
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            vt.preflight_detailed(&cfg, "group:777052", event_key, &msg)
+                .await
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(3), journal.wait_busy_retries(1))
+        .await
+        .expect("cache-hit mirror write must observe first SQLITE_BUSY retry");
+
+    let mid_replay = tokio::time::timeout(Duration::from_millis(600), journal.replayable_with_seq())
+        .await
+        .expect("replayable_with_seq must acquire SharedJournal between cache-hit mirror retries")
+        .unwrap();
+    assert_eq!(mid_replay.len(), 1);
+
+    ext_conn.execute_batch("COMMIT;").unwrap();
+    drop(ext_conn);
+
+    let preflight = tokio::time::timeout(Duration::from_secs(5), preflight_task)
+        .await
+        .expect("preflight_detailed completes within retry budget")
+        .unwrap();
+    assert_eq!(
+        preflight,
+        PreflightDetailed::Cached(TranscriptRecord {
+            text: "缓存命中回写".to_string(),
+            cues: TranscriptCues {
+                emotion: Some("SAD".to_string()),
+                events: vec!["Cry".to_string()],
+            },
+        })
+    );
+    assert!(records(&context, "voice-transcript-store").is_empty());
+
+    let mirrored = journal
+        .voice_transcript_record_with_budget(event_key.to_string(), Duration::from_secs(1))
+        .await
+        .unwrap()
+        .expect("cache-hit mirror must populate inbound_events after SQLITE_BUSY clears");
+    assert_eq!(mirrored.transcript, "缓存命中回写");
+    assert_eq!(mirrored.emotion.as_deref(), Some("SAD"));
+    assert_eq!(mirrored.events, vec!["Cry"]);
+
+    drop(vt);
+    let closed = journal.run(|j| Ok(j.drop_notify())).await.unwrap();
+    journal.drain().await;
+    drop(journal);
+    tokio::time::timeout(Duration::from_secs(5), closed.notified())
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn voice_stt_partial_store_errors_are_reported_and_preserve_usable_transcript() {
+    let (root, context, journal) = runtime(
+        "stt-partial-errors",
+        json!({
+            "enabled": true,
+            "emotionEnabled": true,
+            "helper": "http://127.0.0.1:9000",
+            "timeoutMs": 2000
+        }),
+    );
+
+    // 1. Cache-hit where mirroring to inbound_events fails: returns Cached AND logs voice-transcript-store (not swallowed).
+    let hit_key = "group:777053|message:hit-err";
+    journal
+        .record_received(
+            hit_key.to_string(),
+            "group:777053".to_string(),
+            r#"{"post_type":"message","message_type":"group","group_id":777053,"message_id":"hit-err"}"#.to_string(),
+            100,
+        )
+        .await
+        .unwrap();
+    journal
+        .cache_voice_transcript_record_with_budget(
+            hit_key.to_string(),
+            crate::inbound::StoredVoiceTranscript {
+                transcript: "命中但事件写入失败".to_string(),
+                emotion: Some("HAPPY".to_string()),
+                events: vec!["Laughter".to_string()],
+            },
+            crate::parity_clock::now_ms(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+    let db_path = root.join("data/inbound.db");
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER block_event_transcript_update
+             BEFORE UPDATE OF transcript ON inbound_events
+             BEGIN
+               SELECT RAISE(ABORT, 'simulated inbound_events update failure');
+             END;",
+        )
+        .unwrap();
+    }
+
+    let url = "https://voice.fixture.test/partial-err";
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(3));
+    let transport = Arc::new(MemoryTransport::new(vec![
+        Step::Stream(ScriptedStreamConfig::reply_bytes(ok_reply(
+            r#"{"text":"缺失触发仍缓存","emotion":"NEUTRAL","events":["Breath"]}"#,
+        ))),
+        Step::Stream(ScriptedStreamConfig::reply_bytes(ok_reply(
+            r#"{"text":"缓存缺表仍写事件","emotion":"SURPRISED","events":["Applause"]}"#,
+        ))),
+    ]));
+    let vt = VoiceTranscriber::new(context.clone(), journal.clone())
+        .with_fetcher(fetcher)
+        .with_transport(Arc::clone(&transport) as Arc<dyn crate::loopback_http::Transport>);
+    let cfg = context.load_config().unwrap();
+
+    let hit_res = vt
+        .preflight_detailed(&cfg, "group:777053", hit_key, &record_message(url))
+        .await;
+    assert_eq!(
+        hit_res,
+        PreflightDetailed::Cached(TranscriptRecord {
+            text: "命中但事件写入失败".to_string(),
+            cues: TranscriptCues {
+                emotion: Some("HAPPY".to_string()),
+                events: vec!["Laughter".to_string()],
+            },
+        })
+    );
+    assert_eq!(
+        records(&context, "voice-transcript-store").len(),
+        1,
+        "cache-hit mirror error must not be swallowed"
+    );
+
+    // 2. Cache-miss where cache write succeeds and inbound_events mirror fails: keeps cache copy AND logs error.
+    let miss_key = "group:777053|message:miss-err";
+    journal
+        .record_received(
+            miss_key.to_string(),
+            "group:777053".to_string(),
+            r#"{"post_type":"message","message_type":"group","group_id":777053,"message_id":"miss-err"}"#.to_string(),
+            200,
+        )
+        .await
+        .unwrap();
+    let miss_res = vt
+        .for_message(&cfg, "group:777053", miss_key, &record_message(url))
+        .await;
+    assert_eq!(
+        miss_res.as_deref(),
+        Some("[语音转文字（含喘息）] 缺失触发仍缓存")
+    );
+    assert_eq!(
+        records(&context, "voice-transcript-store").len(),
+        2,
+        "cache-miss set_voice_transcript_record error must not be swallowed"
+    );
+    let cached_partial = journal
+        .cached_voice_transcript_record_with_budget(
+            miss_key.to_string(),
+            crate::parity_clock::now_ms(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .expect("partial cache write must remain readable after event mirror error");
+    assert_eq!(cached_partial.transcript, "缺失触发仍缓存");
+
+    // 3. Cache-hit fallback to inbound_events when voice_transcript_cache table errors (DROP TABLE).
+    let event_only_key = "group:777053|message:event-only";
+    journal
+        .record_received(
+            event_only_key.to_string(),
+            "group:777053".to_string(),
+            r#"{"post_type":"message","message_type":"group","group_id":777053,"message_id":"event-only"}"#.to_string(),
+            300,
+        )
+        .await
+        .unwrap();
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("DROP TRIGGER block_event_transcript_update;")
+            .unwrap();
+    }
+    journal
+        .set_voice_transcript_record(
+            event_only_key.to_string(),
+            "事件表兜底".to_string(),
+            Some("ANGRY".to_string()),
+            vec!["Cough".to_string()],
+        )
+        .await
+        .unwrap();
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute("DROP TABLE voice_transcript_cache", []).unwrap();
+    }
+    let fallback_res = vt
+        .preflight_detailed(&cfg, "group:777053", event_only_key, &record_message(url))
+        .await;
+    assert_eq!(
+        fallback_res,
+        PreflightDetailed::Cached(TranscriptRecord {
+            text: "事件表兜底".to_string(),
+            cues: TranscriptCues {
+                emotion: Some("ANGRY".to_string()),
+                events: vec!["Cough".to_string()],
+            },
+        })
+    );
+
+    // 4. Cache-miss when voice_transcript_cache is missing: returns transcript, mirrors to inbound_events, and logs error once.
+    let miss_cache_err_key = "group:777053|message:miss-cache-err";
+    journal
+        .record_received(
+            miss_cache_err_key.to_string(),
+            "group:777053".to_string(),
+            r#"{"post_type":"message","message_type":"group","group_id":777053,"message_id":"miss-cache-err"}"#.to_string(),
+            400,
+        )
+        .await
+        .unwrap();
+    let miss_cache_err_res = vt
+        .for_message(&cfg, "group:777053", miss_cache_err_key, &record_message(url))
+        .await;
+    assert_eq!(
+        miss_cache_err_res.as_deref(),
+        Some("[语音转文字（语气：惊讶，含掌声）] 缓存缺表仍写事件")
+    );
+    assert_eq!(
+        records(&context, "voice-transcript-store").len(),
+        3,
+        "cache-miss cache error must record voice-transcript-store once"
+    );
+    let event_partial = journal
+        .voice_transcript_record_with_budget(
+            miss_cache_err_key.to_string(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .expect("partial inbound_events mirror must persist when cache table fails");
+    assert_eq!(event_partial.transcript, "缓存缺表仍写事件");
+    assert_eq!(event_partial.emotion.as_deref(), Some("SURPRISED"));
+    assert_eq!(event_partial.events, vec!["Applause"]);
+
+    drop(vt);
+    let closed = journal.run(|j| Ok(j.drop_notify())).await.unwrap();
+    journal.drain().await;
+    drop(journal);
+    tokio::time::timeout(Duration::from_secs(5), closed.notified())
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

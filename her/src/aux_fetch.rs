@@ -1,18 +1,19 @@
 //! Auxiliary MCP HTTP operations (`web_fetch`, `web_search` providers) over `guarded_fetch`.
 
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use url::Url;
 
 pub(crate) use crate::guarded_fetch::{
-    Flow, Head, TransferError, TransferRequest as Transfer,
+    Clock, Flow, Head, SystemClock, TransferError, TransferRequest as Transfer,
 };
 use crate::guarded_fetch::{
     BudgetMode, FnResolver, FnTransfer, TextFetchOptions,
-    fetch_text_with as guarded_fetch_text_with, post_json_with as guarded_post_json_with,
-    resolve_public_addresses_with,
+    fetch_text_with as guarded_fetch_text_with,
+    fetch_text_with_clock as guarded_fetch_text_with_clock,
+    post_json_with_deadline as guarded_post_json_with_deadline, resolve_public_addresses_with,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -74,11 +75,12 @@ fn text_options(max_chars: usize, budget: BudgetMode, min_remaining: Duration) -
     }
 }
 
-fn fetch_text_with_options(
+fn fetch_text_with_inner(
     raw_url: &str,
     options: &TextFetchOptions,
     resolver: &Resolver,
     transfer_fn: &TransferFn,
+    clock: Option<&dyn Clock>,
 ) -> Result<Value, String> {
     let dns = FnResolver(|host: &str, _port: u16| resolver(host));
     let xfer = FnTransfer(
@@ -86,7 +88,10 @@ fn fetch_text_with_options(
          on_head: &mut dyn FnMut(&Head) -> Flow,
          on_body: &mut dyn FnMut(&[u8]) -> Flow| transfer_fn(req, on_head, on_body),
     );
-    let outcome = guarded_fetch_text_with(raw_url, options, &dns, &xfer)?;
+    let outcome = match clock {
+        Some(clock) => guarded_fetch_text_with_clock(raw_url, options, &dns, &xfer, clock)?,
+        None => guarded_fetch_text_with(raw_url, options, &dns, &xfer)?,
+    };
     Ok(json!({
         "url": outcome.url,
         "statusCode": outcome.status,
@@ -103,7 +108,7 @@ pub(crate) fn fetch_text_with(
     resolver: &Resolver,
     transfer_fn: &TransferFn,
 ) -> Result<Value, String> {
-    fetch_text_with_options(
+    fetch_text_with_inner(
         raw_url,
         &text_options(
             max_chars,
@@ -115,29 +120,32 @@ pub(crate) fn fetch_text_with(
         ),
         resolver,
         transfer_fn,
+        None,
     )
 }
 
-/// Guarded text fetch enforcing a single shared `total_budget` across DNS, redirect hops, and address attempts.
-pub(crate) fn fetch_text_with_budget(
+/// Guarded text fetch enforcing a single shared absolute `deadline` across DNS, redirect hops, and address attempts.
+pub(crate) fn fetch_text_with_deadline(
     raw_url: &str,
     max_chars: usize,
-    total_budget: Duration,
+    deadline: Instant,
     resolver: &Resolver,
     transfer_fn: &TransferFn,
+    clock: &dyn Clock,
 ) -> Result<Value, String> {
-    fetch_text_with_options(
+    fetch_text_with_inner(
         raw_url,
         &text_options(
             max_chars,
-            BudgetMode::Total {
-                total_timeout: total_budget,
+            BudgetMode::Deadline {
+                deadline,
                 attempt_cap: Some(ATTEMPT_TIMEOUT),
             },
             Duration::ZERO,
         ),
         resolver,
         transfer_fn,
+        Some(clock),
     )
 }
 
@@ -145,23 +153,26 @@ pub(crate) fn fetch_text(raw_url: &str, max_chars: usize) -> Result<Value, Strin
     fetch_text_with(raw_url, max_chars, &system_resolver, &curl_transfer)
 }
 
-/// One JSON POST to an endpoint whose addresses already passed the policy. Redirects are refused;
-/// an HTTP status is a result (returned), network failures move on to the next address (at most two).
-pub(crate) fn post_json_with(
+/// One JSON POST to an endpoint whose addresses already passed the policy, bounded by `deadline`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_json_with_deadline(
     url: &Url,
     addresses: &[IpAddr],
     headers: Vec<(String, String)>,
     body: &str,
-    timeout: Duration,
+    deadline: Instant,
     max_bytes: usize,
     transfer_fn: &TransferFn,
+    clock: &dyn Clock,
 ) -> Result<(u16, String), String> {
     let xfer = FnTransfer(
         |req: &Transfer,
          on_head: &mut dyn FnMut(&Head) -> Flow,
          on_body: &mut dyn FnMut(&[u8]) -> Flow| transfer_fn(req, on_head, on_body),
     );
-    guarded_post_json_with(url, addresses, headers, body, timeout, max_bytes, &xfer)
+    guarded_post_json_with_deadline(
+        url, addresses, headers, body, deadline, max_bytes, &xfer, clock,
+    )
 }
 
 #[cfg(test)]
@@ -435,5 +446,72 @@ mod tests {
                 "{name} must be cleared"
             );
         }
+    }
+
+    #[test]
+    fn deadline_helpers_bound_transfers_and_preserve_fetch_text_with() {
+        struct LocalFakeClock {
+            anchor: Instant,
+            elapsed: std::cell::Cell<Duration>,
+        }
+        impl Clock for LocalFakeClock {
+            fn now(&self) -> Instant {
+                self.anchor + self.elapsed.get()
+            }
+        }
+        let clock = LocalFakeClock {
+            anchor: Instant::now(),
+            elapsed: std::cell::Cell::new(Duration::ZERO),
+        };
+        let resolver = |host: &str| {
+            clock.elapsed.set(clock.elapsed.get() + Duration::from_millis(100));
+            table(host)
+        };
+        let seen = RefCell::new(Vec::new());
+        let transfer = |t: &Transfer,
+                        on_head: &mut dyn FnMut(&Head) -> Flow,
+                        on_body: &mut dyn FnMut(&[u8]) -> Flow| {
+            seen.borrow_mut().push(t.budget);
+            let head = Head {
+                status: 200,
+                location: None,
+            };
+            let _ = on_head(&head);
+            let _ = on_body(b"ok");
+            Ok((head, true))
+        };
+        let deadline = clock.now() + Duration::from_millis(1000);
+        let out = fetch_text_with_deadline(
+            "https://93.184.216.34/",
+            100,
+            deadline,
+            &resolver,
+            &transfer,
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(out["body"], "ok");
+        assert_eq!(seen.borrow().as_slice(), [Duration::from_millis(1000)]);
+
+        let url = Url::parse("https://public.test/api").unwrap();
+        let addr: Vec<IpAddr> = vec!["93.184.216.34".parse().unwrap()];
+        let post_deadline = clock.now() + Duration::from_millis(700);
+        clock.elapsed.set(clock.elapsed.get() + Duration::from_millis(200));
+        let (status, _) = post_json_with_deadline(
+            &url,
+            &addr,
+            Vec::new(),
+            "{}",
+            post_deadline,
+            1024,
+            &transfer,
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            seen.borrow().as_slice(),
+            [Duration::from_millis(1000), Duration::from_millis(500)]
+        );
     }
 }

@@ -1514,11 +1514,12 @@ pub(crate) async fn run(
                 set_gateway_connected(&gateway_tx, false);
                 let secrets = {
                     let mut list = crate::model_view::collect_secrets(runtime_context, &cfg_raw);
-                    if let Some(tok) = token.as_ref() {
+                    for tok in [token.as_ref(), heal_http_token.as_ref()].into_iter().flatten() {
                         if !list.contains(tok) {
                             list.push(tok.clone());
                         }
                     }
+                    list.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
                     list
                 };
                 let safe_err = crate::model_view::scrub_secrets(&format!("gateway connection failed: {e}"), &secrets);

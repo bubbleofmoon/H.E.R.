@@ -248,6 +248,28 @@ pub(crate) fn reconcile_startup(context: &RuntimeContext) -> Result<usize, Strin
 }
 
 const MAX_DAILY_CACHE_RUNTIMES: usize = 16;
+const DAILY_CACHE_PREFIX_BYTES: usize = 512;
+
+#[derive(Clone, Default)]
+struct EvictDayState {
+    dropped: i64,
+    max_seq: i64,
+    tokens_for_day: u64,
+}
+
+#[derive(Clone, Default)]
+struct BaseDayState {
+    seq: i64,
+    tokens_for_day: u64,
+}
+
+#[derive(Clone, Default)]
+struct DailyUsageAccumulator {
+    seen: HashMap<(String, i64, i64, i64), (i64, u64)>,
+    evicts: HashMap<String, EvictDayState>,
+    bases: HashMap<String, BaseDayState>,
+    total_tokens: u64,
+}
 
 struct DailyUsageCacheEntry {
     zone: String,
@@ -255,8 +277,8 @@ struct DailyUsageCacheEntry {
     offset: u64,
     file_len: u64,
     modified: Option<SystemTime>,
-    seen: HashMap<(String, i64, i64, i64), (i64, u64)>,
-    total_tokens: u64,
+    prefix: Vec<u8>,
+    acc: DailyUsageAccumulator,
 }
 
 #[derive(Default)]
@@ -282,72 +304,214 @@ fn daily_usage_cache() -> &'static Mutex<DailyUsageCache> {
     CACHE.get_or_init(|| Mutex::new(DailyUsageCache::default()))
 }
 
-fn ingest_daily_line(
-    line: &str,
-    zone: &jiff::tz::TimeZone,
-    day: jiff::civil::Date,
-    seen: &mut HashMap<(String, i64, i64, i64), (i64, u64)>,
-    total_tokens: &mut u64,
-) {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return;
+/// Drop cached daily usage tail state for the selected runtime after ledger compaction or reset.
+pub(crate) fn invalidate_daily_cache(context: &RuntimeContext) {
+    let rust_path = context
+        .resolve_path(
+            crate::runtime::RuntimeArea::Data,
+            "token-usage-rust.jsonl",
+            crate::runtime::PathIntent::ReadFile,
+        )
+        .ok();
+    let sidecar_path = context
+        .resolve_path(
+            crate::runtime::RuntimeArea::Data,
+            "token-usage-rust.jsonl.compact",
+            crate::runtime::PathIntent::ReadFile,
+        )
+        .ok();
+    let mut cache = daily_usage_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    for p in [rust_path, sidecar_path].into_iter().flatten() {
+        cache.entries.remove(&p);
+        cache.order.retain(|item| item != &p);
     }
-    let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
-        return;
-    };
-    if record.get("k").and_then(Value::as_str) != Some("turn") {
-        return;
+}
+
+fn read_prefix_bytes(file: &mut std::fs::File, limit: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return None;
     }
-    let Some(t) = record.get("t").and_then(Value::as_i64) else {
-        return;
-    };
-    if crate::local_time::at(t, zone).date() != day {
-        return;
+    let mut buf = vec![0u8; limit];
+    let mut read_total = 0;
+    while read_total < limit {
+        match file.read(&mut buf[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
     }
-    let Some(sid) = record
-        .get("sid")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return;
-    };
-    let Some(turn) = record.get("turn").and_then(Value::as_i64) else {
-        return;
-    };
-    let Some(step) = record.get("step").and_then(Value::as_i64) else {
-        return;
-    };
-    if record.get("b").is_none_or(Value::is_null) {
-        return;
-    }
-    let retry = record.get("retry").and_then(Value::as_i64).unwrap_or(0);
-    let seq = record.get("seq").and_then(Value::as_i64).unwrap_or(-1);
-    let tokens = crate::pricing::normalize_usage(record.get("b"))
+    buf.truncate(read_total);
+    Some(buf)
+}
+
+fn bucket_tokens(b: Option<&Value>) -> u64 {
+    crate::pricing::normalize_usage(b)
         .total()
         .round()
-        .max(0.0) as u64;
-    let key = (sid.to_string(), turn, step, retry);
-    match seen.get_mut(&key) {
-        Some((prev_seq, prev_tokens)) => {
-            if seq > *prev_seq {
-                *total_tokens = total_tokens
-                    .saturating_sub(*prev_tokens)
-                    .saturating_add(tokens);
-                *prev_seq = seq;
-                *prev_tokens = tokens;
+        .max(0.0) as u64
+}
+
+impl DailyUsageAccumulator {
+    fn sid_contribution(&self, sid: &str) -> u64 {
+        let base = self.bases.get(sid);
+        let base_seq = base.map(|b| b.seq);
+        let mut sum = base.map_or(0, |b| b.tokens_for_day);
+        if let Some(ev) = self.evicts.get(sid) {
+            let covered = base_seq.is_some_and(|b| ev.max_seq >= 0 && b >= ev.max_seq);
+            if !covered {
+                sum = sum.saturating_add(ev.tokens_for_day);
             }
         }
-        None => {
-            *total_tokens = total_tokens.saturating_add(tokens);
-            seen.insert(key, (seq, tokens));
+        for ((k_sid, _, _, _), &(t_seq, t_tokens)) in &self.seen {
+            if k_sid == sid && base_seq.is_none_or(|b| t_seq > b) {
+                sum = sum.saturating_add(t_tokens);
+            }
+        }
+        sum
+    }
+
+    fn ingest_line(&mut self, line: &str, zone: &jiff::tz::TimeZone, day: jiff::civil::Date) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
+            return;
+        };
+        let Some(sid) = record
+            .get("sid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let kind = record.get("k").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "turn" => {
+                let Some(t) = record.get("t").and_then(Value::as_i64) else {
+                    return;
+                };
+                if crate::local_time::at(t, zone).date() != day {
+                    return;
+                }
+                let Some(turn) = record.get("turn").and_then(Value::as_i64) else {
+                    return;
+                };
+                let Some(step) = record.get("step").and_then(Value::as_i64) else {
+                    return;
+                };
+                if record.get("b").is_none_or(Value::is_null) {
+                    return;
+                }
+                let retry = record.get("retry").and_then(Value::as_i64).unwrap_or(0);
+                let seq = record.get("seq").and_then(Value::as_i64).unwrap_or(-1);
+                let tokens = bucket_tokens(record.get("b"));
+                let base_seq = self.bases.get(sid).map(|b| b.seq);
+                let key = (sid.to_string(), turn, step, retry);
+                match self.seen.get_mut(&key) {
+                    Some((prev_seq, prev_tokens)) => {
+                        if seq > *prev_seq {
+                            let was_live = base_seq.is_none_or(|b| *prev_seq > b);
+                            let is_live = base_seq.is_none_or(|b| seq > b);
+                            if was_live {
+                                self.total_tokens = self.total_tokens.saturating_sub(*prev_tokens);
+                            }
+                            if is_live {
+                                self.total_tokens = self.total_tokens.saturating_add(tokens);
+                            }
+                            *prev_seq = seq;
+                            *prev_tokens = tokens;
+                        }
+                    }
+                    None => {
+                        if base_seq.is_none_or(|b| seq > b) {
+                            self.total_tokens = self.total_tokens.saturating_add(tokens);
+                        }
+                        self.seen.insert(key, (seq, tokens));
+                    }
+                }
+            }
+            "evict" => {
+                let dropped = record.get("dropped").and_then(Value::as_i64).unwrap_or(0);
+                if self
+                    .evicts
+                    .get(sid)
+                    .is_some_and(|prev| prev.dropped >= dropped)
+                {
+                    return;
+                }
+                let max_seq = record.get("maxSeq").and_then(Value::as_i64).unwrap_or(-1);
+                let tokens_for_day =
+                    if let Some(slots) = crate::ledger::parse_evict_slots(record.get("slots")) {
+                        slots
+                            .into_iter()
+                            .filter(|(slot, _)| {
+                                let slot_ms = slot.saturating_mul(crate::ledger::DAILY_SLOT_MS);
+                                crate::local_time::at(slot_ms, zone).date() == day
+                            })
+                            .fold(0u64, |acc, (_, tokens)| acc.saturating_add(tokens))
+                    } else if let Some(t) = record.get("t").and_then(Value::as_i64) {
+                        if t > 0 && crate::local_time::at(t, zone).date() == day {
+                            bucket_tokens(record.get("b"))
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                let base_seq = self.bases.get(sid).map(|b| b.seq);
+                if let Some(prev) = self.evicts.get(sid) {
+                    let prev_covered =
+                        base_seq.is_some_and(|b| prev.max_seq >= 0 && b >= prev.max_seq);
+                    if !prev_covered {
+                        self.total_tokens = self.total_tokens.saturating_sub(prev.tokens_for_day);
+                    }
+                }
+                let new_covered = base_seq.is_some_and(|b| max_seq >= 0 && b >= max_seq);
+                if !new_covered {
+                    self.total_tokens = self.total_tokens.saturating_add(tokens_for_day);
+                }
+                self.evicts.insert(
+                    sid.to_string(),
+                    EvictDayState {
+                        dropped,
+                        max_seq,
+                        tokens_for_day,
+                    },
+                );
+            }
+            "base" => {
+                let seq = record.get("seq").and_then(Value::as_i64).unwrap_or(-1);
+                if self.bases.get(sid).is_some_and(|prev| prev.seq > seq) {
+                    return;
+                }
+                let tokens_for_day = record
+                    .get("t")
+                    .and_then(Value::as_i64)
+                    .filter(|&t| t > 0 && crate::local_time::at(t, zone).date() == day)
+                    .map_or(0, |_| bucket_tokens(record.get("b")));
+                let old_contrib = self.sid_contribution(sid);
+                self.bases
+                    .insert(sid.to_string(), BaseDayState { seq, tokens_for_day });
+                let new_contrib = self.sid_contribution(sid);
+                self.total_tokens = self
+                    .total_tokens
+                    .saturating_sub(old_contrib)
+                    .saturating_add(new_contrib);
+            }
+            _ => {}
         }
     }
 }
 
 /// Aggregates total tokens (`cacheMiss + cacheHit + cacheWrite + output`) from
 /// `data/token-usage-rust.jsonl` for the active `time.zone` calendar day containing `now_ms`,
-/// including `job: "decision"` and deduplicating repeated `(sid, turn, step, retry)` places.
+/// including `job: "decision"`, compacted `"evict"` rollups (and preexisting `"evict"`/`"base"`
+/// formats as far as evidence permits), and deduplicating repeated places without double counting.
 pub(crate) fn daily_tokens_for_day(context: &RuntimeContext, cfg: &Value, now_ms: i64) -> u64 {
     let zone = crate::local_time::configured_zone(cfg);
     let zone_name = crate::local_time::stable_zone_name(&zone);
@@ -360,19 +524,19 @@ pub(crate) fn daily_tokens_for_day(context: &RuntimeContext, cfg: &Value, now_ms
     ) else {
         return 0;
     };
-    let path = match std::fs::metadata(&rust_path) {
-        Ok(meta) if meta.len() > 0 => rust_path,
-        _ => match context.resolve_path(
+    let sidecar_path = context
+        .resolve_path(
             crate::runtime::RuntimeArea::Data,
             "token-usage-rust.jsonl.compact",
             crate::runtime::PathIntent::ReadFile,
-        ) {
-            Ok(sidecar) if std::fs::metadata(&sidecar).is_ok_and(|m| m.len() > 0) => sidecar,
+        )
+        .ok();
+    let path = match std::fs::metadata(&rust_path) {
+        Ok(meta) if meta.len() > 0 => rust_path,
+        _ => match sidecar_path {
+            Some(sidecar) if std::fs::metadata(&sidecar).is_ok_and(|m| m.len() > 0) => sidecar,
             _ => {
-                let mut cache = daily_usage_cache()
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                cache.entries.remove(&rust_path);
+                invalidate_daily_cache(context);
                 return 0;
             }
         },
@@ -383,36 +547,59 @@ pub(crate) fn daily_tokens_for_day(context: &RuntimeContext, cfg: &Value, now_ms
     let file_len = meta.len();
     let modified = meta.modified().ok();
 
-    let (start_offset, mut seen, mut total_tokens) = {
+    let candidate = {
         let mut cache = daily_usage_cache()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = cache.entries.get(&path) {
             if entry.zone == zone_name && entry.day == day {
                 if entry.file_len == file_len && entry.modified == modified {
-                    let out = entry.total_tokens;
+                    let out = entry.acc.total_tokens;
                     cache.touch(&path);
                     return out;
                 }
-                if file_len > entry.file_len && entry.offset <= file_len {
-                    (entry.offset, entry.seen.clone(), entry.total_tokens)
+                if file_len > entry.file_len
+                    && entry.offset <= file_len
+                    && !entry.prefix.is_empty()
+                {
+                    Some((
+                        entry.offset,
+                        entry.prefix.clone(),
+                        entry.acc.clone(),
+                    ))
                 } else {
-                    (0, HashMap::new(), 0)
+                    None
                 }
             } else {
-                (0, HashMap::new(), 0)
+                None
             }
         } else {
-            (0, HashMap::new(), 0)
+            None
         }
     };
 
     let Ok(mut file) = std::fs::File::open(&path) else {
         return 0;
     };
-    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+    let Some(prefix_bytes) = read_prefix_bytes(&mut file, DAILY_CACHE_PREFIX_BYTES) else {
         return 0;
-    }
+    };
+    let (start_offset, mut acc) = match candidate {
+        Some((cand_offset, previous_prefix, cand_acc))
+            if cand_offset > 0
+                && prefix_bytes.starts_with(&previous_prefix)
+                && file.seek(SeekFrom::Start(cand_offset)).is_ok() =>
+        {
+            (cand_offset, cand_acc)
+        }
+        _ => {
+            if file.seek(SeekFrom::Start(0)).is_err() {
+                return 0;
+            }
+            (0, DailyUsageAccumulator::default())
+        }
+    };
+
     let mut reader = BufReader::new(file);
     let mut current_offset = start_offset;
     let mut buf = Vec::new();
@@ -426,7 +613,7 @@ pub(crate) fn daily_tokens_for_day(context: &RuntimeContext, cfg: &Value, now_ms
         }
         let has_newline = buf.ends_with(b"\n");
         if let Ok(line) = std::str::from_utf8(&buf) {
-            ingest_daily_line(line, &zone, day, &mut seen, &mut total_tokens);
+            acc.ingest_line(line, &zone, day);
         }
         if has_newline {
             current_offset = current_offset.saturating_add(read_bytes as u64);
@@ -435,6 +622,7 @@ pub(crate) fn daily_tokens_for_day(context: &RuntimeContext, cfg: &Value, now_ms
         }
     }
 
+    let total_tokens = acc.total_tokens;
     let mut cache = daily_usage_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -446,8 +634,8 @@ pub(crate) fn daily_tokens_for_day(context: &RuntimeContext, cfg: &Value, now_ms
             offset: current_offset,
             file_len,
             modified,
-            seen,
-            total_tokens,
+            prefix: prefix_bytes,
+            acc,
         },
     );
     cache.touch(&path);
@@ -1016,5 +1204,289 @@ mod tests {
         // Ledger reset truncates file -> resets cache to 0.
         crate::ledger::LedgerStorage::reset(&fixture.context).unwrap();
         assert_eq!(daily_tokens_for_day(&fixture.context, &fixture.cfg, today_ms + 40), 0);
+    }
+
+    #[test]
+    fn harness_usage_daily_tokens_survive_20k_to_10k_compaction_recompaction_and_restart() {
+        let mut fixture = Fixture::new("daily-compact-20k", json!({"model": "m1"}), 1);
+        fixture.cfg["time"] = json!({"zone": "Asia/Shanghai"});
+        fixture.cfg["socialV2"] = json!({"quotaBackoff": {"dailyTokensCap": 195_000}});
+
+        // Yesterday in Asia/Shanghai: 2026-12-05 23:55:00+08:00 = 2026-12-05T15:55:00Z
+        let yest_late_ms = "2026-12-05T15:55:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        // Today in Asia/Shanghai (yesterday in UTC!): 2026-12-06 00:05:00+08:00 = 2026-12-05T16:05:00Z
+        let today_early_ms = "2026-12-05T16:05:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        // Today in Asia/Shanghai (00:30+08:00, and 22:15 on 2026-12-05 vs 22:20 on 2026-12-05 in Kathmandu +05:45!)
+        // Wait: 2026-12-05T18:20:00Z = 2026-12-06 00:05:00+05:45 (Kathmandu Dec 6) and 2026-12-06 02:20+08:00 (Shanghai Dec 6).
+        let today_ktm_ms = "2026-12-05T18:20:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let today_mid_ms = "2026-12-06T02:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+
+        let make_line = |sid: &str, turn: i64, job: &str, t: i64, miss: i64, out: i64, aid: Option<&str>| {
+            let mut v = json!({
+                "k": "turn",
+                "t": t,
+                "sid": sid,
+                "seq": 0,
+                "turn": turn,
+                "step": 0,
+                "retry": 0,
+                "key": "group:1",
+                "model": "m1",
+                "provider": ENGINE,
+                "engine": ENGINE,
+                "route": "r1",
+                "job": job,
+                "b": {"cacheMiss": miss, "cacheHit": 0, "cacheWrite": 0, "output": out, "reasoning": 0}
+            });
+            if let (Some(id), Some(obj)) = (aid, v.as_object_mut()) {
+                obj.insert("attemptId".into(), json!(id));
+            }
+            format!("{v}\n")
+        };
+
+        let mut buf = String::with_capacity(4 * 1024 * 1024);
+        let mut expected_yest_sh: u64 = 0;
+        let mut expected_today_sh: u64 = 0;
+
+        // 4,000 yesterday rows (each 10 tokens).
+        for i in 0..4_000i64 {
+            let sid = if i % 2 == 0 { "harness-p1/group:1" } else { "harness-p1/group:2" };
+            buf.push_str(&make_line(sid, i + 1, TURN, yest_late_ms + (i % 60), 8, 2, None));
+            expected_yest_sh += 10;
+        }
+        // 16,000 today rows across multiple timestamps and jobs (each 12 tokens), plus 1 duplicate & 1 null row.
+        for i in 0..16_000i64 {
+            let sid = if i % 3 == 0 { "harness-p1/group:1" } else { "harness-p1/group:2" };
+            let t = if i < 2_000 {
+                today_early_ms + (i % 100)
+            } else if i < 4_000 {
+                today_ktm_ms + (i % 100)
+            } else {
+                today_mid_ms + i
+            };
+            let job = if i % 5 == 0 { DECISION } else { TURN };
+            buf.push_str(&make_line(sid, 10_000 + i, job, t, 9, 3, None));
+            expected_today_sh += 12;
+        }
+        // Duplicate of turn 10_000 on harness-p1/group:1 (must not double count) and a b:null placeholder.
+        buf.push_str(&make_line("harness-p1/group:1", 10_000, TURN, today_early_ms, 9, 3, None));
+        let null_row = row(&place("group:1", 99_999, 0, 0), "r1", "m1", TURN, None, today_mid_ms);
+        buf.push_str(&format!("{null_row}\n"));
+
+        assert_eq!(expected_yest_sh, 40_000);
+        assert_eq!(expected_today_sh, 192_000);
+
+        let ledger_path = fixture.root.join("data/token-usage-rust.jsonl");
+        std::fs::write(&ledger_path, &buf).unwrap();
+        let initial_bytes = std::fs::metadata(&ledger_path).unwrap().len();
+
+        // Before compaction: warm cache on today + check yesterday + check non-exceeded daily cap.
+        assert_eq!(
+            daily_tokens_for_day(&fixture.context, &fixture.cfg, today_mid_ms),
+            expected_today_sh
+        );
+        assert_eq!(
+            daily_tokens_for_day(&fixture.context, &fixture.cfg, yest_late_ms),
+            expected_yest_sh
+        );
+        assert!(!crate::quota_backoff::is_daily_cap_exceeded(&fixture.context, &fixture.cfg, today_mid_ms).exceeded);
+
+        let mut cfg_ktm = fixture.cfg.clone();
+        cfg_ktm["time"] = json!({"zone": "Asia/Kathmandu"});
+        let before_today_ktm = daily_tokens_for_day(&fixture.context, &cfg_ktm, today_mid_ms);
+        // In Kathmandu (+05:45): yest_late (15:55Z = 21:40+05:45 Dec 5) and today_early (16:05Z = 21:50+05:45 Dec 5)
+        // are both Dec 5; today_ktm (18:20Z = 00:05+05:45 Dec 6) + today_mid are Dec 6 (14,000 * 12 = 168,000).
+        assert_eq!(before_today_ktm, 14_000 * 12);
+
+        let mut cfg_ny = fixture.cfg.clone();
+        cfg_ny["time"] = json!({"zone": "America/New_York"});
+        let before_today_ny = daily_tokens_for_day(&fixture.context, &cfg_ny, today_mid_ms);
+
+        // Compact 20k -> 10k (drops all 4k yesterday + 6k oldest same-day turns!).
+        let table = crate::pricing::PriceTable::default();
+        assert!(crate::ledger::LedgerStorage::compact_if_needed(&fixture.context, &table).unwrap());
+        let compacted_raw = std::fs::read_to_string(&ledger_path).unwrap();
+        let compacted_lines: Vec<&str> = compacted_raw.lines().collect();
+        assert_eq!(compacted_lines.len(), 10_002, "2 evict rows + 10,000 kept turns");
+
+        // After compaction (same process): today, yesterday, Kathmandu (+05:45), and New York stay exact.
+        assert_eq!(
+            daily_tokens_for_day(&fixture.context, &fixture.cfg, today_mid_ms),
+            expected_today_sh
+        );
+        assert_eq!(
+            daily_tokens_for_day(&fixture.context, &fixture.cfg, yest_late_ms),
+            expected_yest_sh
+        );
+        assert_eq!(
+            daily_tokens_for_day(&fixture.context, &cfg_ktm, today_mid_ms),
+            before_today_ktm
+        );
+        assert_eq!(
+            daily_tokens_for_day(&fixture.context, &cfg_ny, today_mid_ms),
+            before_today_ny
+        );
+
+        // Simulate process restart: clear cache, reopen RuntimeContext, run reconcile_startup.
+        invalidate_daily_cache(&fixture.context);
+        let reopened = RuntimeContext::from_root(&fixture.root).unwrap();
+        assert_eq!(reconcile_startup(&reopened).unwrap(), 0);
+        assert_eq!(
+            daily_tokens_for_day(&reopened, &fixture.cfg, today_mid_ms),
+            expected_today_sh
+        );
+        assert_eq!(
+            daily_tokens_for_day(&reopened, &fixture.cfg, yest_late_ms),
+            expected_yest_sh
+        );
+
+        // Append 12,000 more same-day turns under a new process sid so file exceeds initial_bytes
+        // and triggers a second 20k -> 10k compaction; daily sum must exceed cap and stay exact.
+        let mut append_buf = String::with_capacity(2 * 1024 * 1024);
+        for i in 0..12_000i64 {
+            append_buf.push_str(&make_line(
+                "harness-p2/group:1",
+                50_000 + i,
+                TURN,
+                today_mid_ms + 20_000 + i,
+                8,
+                2,
+                None,
+            ));
+        }
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&ledger_path).unwrap();
+            f.write_all(append_buf.as_bytes()).unwrap();
+        }
+        assert!(std::fs::metadata(&ledger_path).unwrap().len() > initial_bytes);
+
+        let expected_after_append = expected_today_sh + 120_000;
+        assert_eq!(
+            daily_tokens_for_day(&reopened, &fixture.cfg, today_mid_ms + 40_000),
+            expected_after_append
+        );
+        assert!(
+            crate::quota_backoff::is_daily_cap_exceeded(&reopened, &fixture.cfg, today_mid_ms + 40_000)
+                .exceeded
+        );
+
+        // Second compaction + simulated restart.
+        assert!(crate::ledger::LedgerStorage::compact_if_needed(&reopened, &table).unwrap());
+        let compacted_raw_2 = std::fs::read_to_string(&ledger_path).unwrap();
+        assert!(compacted_raw_2.lines().count() <= 10_003);
+        assert_eq!(
+            daily_tokens_for_day(&reopened, &fixture.cfg, today_mid_ms + 40_000),
+            expected_after_append
+        );
+        invalidate_daily_cache(&reopened);
+        let reopened_2 = RuntimeContext::from_root(&fixture.root).unwrap();
+        assert_eq!(
+            daily_tokens_for_day(&reopened_2, &fixture.cfg, today_mid_ms + 40_000),
+            expected_after_append
+        );
+        assert_eq!(
+            daily_tokens_for_day(&reopened_2, &fixture.cfg, yest_late_ms),
+            expected_yest_sh
+        );
+    }
+
+    #[test]
+    fn harness_usage_daily_tokens_handles_preexisting_evict_and_base_without_double_counting() {
+        let mut fixture = Fixture::new("daily-preexisting-formats", json!({"model": "m1"}), 1);
+        fixture.cfg["time"] = json!({"zone": "Asia/Shanghai"});
+        let today_ms = "2026-12-06T02:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let yesterday_ms = "2026-12-05T15:30:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+
+        // 1. Preexisting evict (no "slots") today: 150 tokens (included).
+        // 2. Preexisting evict yesterday: 900 tokens (excluded).
+        // 3. Slot-aware evict with empty "slots": [] and b: 777 (0 tokens; must NOT fall back to b).
+        // 4. Duplicate evict for s-legacy with higher dropped=2 (200 tokens replaces 150).
+        // 5. Base-covered evict (maxSeq 5 <= base.seq 10) + covered turn (seq 8 <= 10) + live turn (seq 11 > 10),
+        //    with "base" appearing AFTER "evict" and covered "turn" just like compact_plan output!
+        let rows = [
+            json!({
+                "k": "evict", "t": today_ms, "sid": "s-legacy",
+                "b": {"cacheMiss": 100, "output": 50},
+                "dropped": 1, "maxSeq": 1
+            }),
+            json!({
+                "k": "evict", "t": yesterday_ms, "sid": "s-yest",
+                "b": {"cacheMiss": 800, "output": 100},
+                "dropped": 1, "maxSeq": 1
+            }),
+            json!({
+                "k": "evict", "t": today_ms, "sid": "s-pruned",
+                "b": {"cacheMiss": 700, "output": 77},
+                "dropped": 1, "maxSeq": 1, "slots": []
+            }),
+            json!({
+                "k": "evict", "t": today_ms + 1, "sid": "s-legacy",
+                "b": {"cacheMiss": 140, "output": 60},
+                "dropped": 2, "maxSeq": 2
+            }),
+            // Lower dropped replay must be ignored.
+            json!({
+                "k": "evict", "t": today_ms + 2, "sid": "s-legacy",
+                "b": {"cacheMiss": 999, "output": 999},
+                "dropped": 2, "maxSeq": 2
+            }),
+            json!({
+                "k": "evict", "t": today_ms, "sid": "s-base",
+                "b": {"cacheMiss": 300, "output": 20},
+                "dropped": 1, "maxSeq": 5
+            }),
+            json!({
+                "k": "turn", "t": today_ms + 10, "sid": "s-base",
+                "seq": 8, "turn": 1, "step": 0, "retry": 0,
+                "b": {"cacheMiss": 40, "output": 5}
+            }),
+            json!({
+                "k": "base", "t": today_ms + 20, "sid": "s-base",
+                "seq": 10, "b": {"cacheMiss": 500, "output": 100}
+            }),
+            json!({
+                "k": "turn", "t": today_ms + 30, "sid": "s-base",
+                "seq": 11, "turn": 2, "step": 0, "retry": 0,
+                "b": {"cacheMiss": 25, "output": 5}
+            }),
+        ];
+        let text: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        std::fs::write(fixture.root.join("data/token-usage-rust.jsonl"), text).unwrap();
+
+        // Expected today: s-legacy (200) + s-base base (600) + s-base live turn seq 11 (30) = 830.
+        assert_eq!(daily_tokens_for_day(&fixture.context, &fixture.cfg, today_ms + 50), 830);
+        // Expected yesterday: s-yest (900).
+        assert_eq!(daily_tokens_for_day(&fixture.context, &fixture.cfg, yesterday_ms), 900);
+
+        // Compacting preserves preexisting evict + base + live turn without double counting.
+        let table = crate::pricing::PriceTable::default();
+        assert!(crate::ledger::LedgerStorage::compact_for_runtime(&fixture.context, &table, 5, 1).unwrap());
+        assert_eq!(daily_tokens_for_day(&fixture.context, &fixture.cfg, today_ms + 50), 830);
+        assert_eq!(daily_tokens_for_day(&fixture.context, &fixture.cfg, yesterday_ms), 900);
+
+        // Simulated restart reads migrated file cleanly.
+        invalidate_daily_cache(&fixture.context);
+        let reopened = RuntimeContext::from_root(&fixture.root).unwrap();
+        assert_eq!(daily_tokens_for_day(&reopened, &fixture.cfg, today_ms + 50), 830);
+        assert_eq!(daily_tokens_for_day(&reopened, &fixture.cfg, yesterday_ms), 900);
     }
 }

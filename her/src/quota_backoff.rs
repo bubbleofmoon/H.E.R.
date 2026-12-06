@@ -5,16 +5,61 @@
 //! authoritative backoff view across restarts without leaking credentials.
 
 use crate::harness::routes::{self, ModelRoute, RouteSpec};
+use crate::run_record::{Component, Outcome, Trigger};
 use crate::runtime::{RuntimeArea, RuntimeContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(crate) const FILE: &str = "quota-backoff.json";
+/// Leaf file gate serializing reads and writes of `data/quota-backoff.json`. Never held across
+/// `.await`, `recovery_log` writes, or any other store lock.
 const GATE: &str = "locks/quota-backoff.lock";
 const GATE_WAIT: Duration = Duration::from_secs(2);
 const MAX_STATE_BYTES: u64 = 64 * 1024;
+const STATE_VERSION: u8 = 1;
+
+/// Tracks the last surfaced persistence error per runtime root so 500 ms ticks do not spam
+/// `run-record.jsonl`. Lock order: leaf mutex, never acquired while `locks/quota-backoff.lock` is
+/// held and always dropped before `recovery_log::record`.
+static LAST_STATE_ERROR: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+
+fn note_state_error(context: &RuntimeContext, err: &str) {
+    let root = context.runtime_root().to_path_buf();
+    let should_record = {
+        let mut map = LAST_STATE_ERROR
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if map.get(&root).is_some_and(|prev| prev == err) {
+            false
+        } else {
+            map.insert(root, err.to_string());
+            true
+        }
+    };
+    if should_record {
+        crate::recovery_log::record(
+            context,
+            Trigger::Timer,
+            Component::ModelChain,
+            "quota-backoff-state",
+            Outcome::Failed,
+            err,
+        );
+    }
+}
+
+fn clear_state_error(context: &RuntimeContext) {
+    let Some(lock) = LAST_STATE_ERROR.get() else {
+        return;
+    };
+    let mut map = lock.lock().unwrap_or_else(|p| p.into_inner());
+    map.remove(context.runtime_root());
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +118,7 @@ pub(crate) struct QuotaBackoffStatus {
     pub daily_tokens_today: u64,
     pub daily_tokens_cap: u64,
     pub sleep_multiplier: f64,
+    pub error: Option<String>,
 }
 
 fn canonical_pool_endpoint(endpoint: &str) -> String {
@@ -123,18 +169,35 @@ pub(crate) fn route_pool_key(endpoint: &str, spec: &RouteSpec) -> String {
     resolve_pool_key(endpoint, token)
 }
 
-fn read_state(context: &RuntimeContext) -> PersistedState {
-    if context
+fn read_state(context: &RuntimeContext) -> Result<Option<PersistedState>, String> {
+    let len = context
         .optional_file_len(RuntimeArea::Data, FILE)
-        .ok()
-        .is_none_or(|len| len > MAX_STATE_BYTES)
-    {
-        return PersistedState::default();
+        .map_err(|err| format!("quota backoff state is unreadable: {err}"))?;
+    if len > MAX_STATE_BYTES {
+        return Err(format!(
+            "quota backoff state exceeds {MAX_STATE_BYTES} bytes"
+        ));
     }
-    let Some(text) = context.read_optional_text(RuntimeArea::Data, FILE).ok().flatten() else {
-        return PersistedState::default();
+    let Some(text) = context
+        .read_optional_text(RuntimeArea::Data, FILE)
+        .map_err(|err| format!("quota backoff state is unreadable: {err}"))?
+    else {
+        return Ok(None);
     };
-    serde_json::from_str::<PersistedState>(&text).unwrap_or_default()
+    if text.len() as u64 > MAX_STATE_BYTES {
+        return Err(format!(
+            "quota backoff state exceeds {MAX_STATE_BYTES} bytes"
+        ));
+    }
+    let state = serde_json::from_str::<PersistedState>(&text)
+        .map_err(|_| "quota backoff state is malformed".to_string())?;
+    if state.v != STATE_VERSION {
+        return Err(format!(
+            "quota backoff state has unsupported version {}",
+            state.v
+        ));
+    }
+    Ok(Some(state))
 }
 
 fn gate(context: &RuntimeContext) -> Result<std::fs::File, String> {
@@ -152,27 +215,57 @@ fn gate(context: &RuntimeContext) -> Result<std::fs::File, String> {
     }
 }
 
-fn with_state<T>(
+fn with_state_inner<T>(
     context: &RuntimeContext,
     change: impl FnOnce(&mut PersistedState) -> T,
 ) -> Result<T, String> {
     let _gate = gate(context)?;
-    let before = read_state(context);
-    let mut state = before.clone();
-    state.v = 1;
+    let before = read_state(context)?;
+    let mut state = before.clone().unwrap_or_else(|| PersistedState {
+        v: STATE_VERSION,
+        pools: BTreeMap::new(),
+    });
     let out = change(&mut state);
-    if state != before {
+    let changed = match &before {
+        Some(existing) => *existing != state,
+        None => !state.pools.is_empty(),
+    };
+    if changed {
         let mut bytes = serde_json::to_vec(&state)
             .map_err(|_| "quota backoff state could not be serialized".to_string())?;
         bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(format!(
+                "quota backoff state exceeds {MAX_STATE_BYTES} bytes"
+            ));
+        }
         context.write_atomic(RuntimeArea::Data, FILE, &bytes)?;
     }
     Ok(out)
 }
 
-fn read_state_locked(context: &RuntimeContext) -> PersistedState {
-    let _gate = gate(context);
-    read_state(context)
+fn with_state<T>(
+    context: &RuntimeContext,
+    change: impl FnOnce(&mut PersistedState) -> T,
+) -> Result<T, String> {
+    let result = with_state_inner(context, change);
+    match &result {
+        Ok(_) => clear_state_error(context),
+        Err(err) => note_state_error(context, err),
+    }
+    result
+}
+
+fn read_state_locked(context: &RuntimeContext) -> Result<Option<PersistedState>, String> {
+    let result = {
+        let _gate = gate(context)?;
+        read_state(context)
+    };
+    match &result {
+        Ok(_) => clear_state_error(context),
+        Err(err) => note_state_error(context, err),
+    }
+    result
 }
 
 pub(crate) fn record_quota_signal(
@@ -219,35 +312,68 @@ pub(crate) fn record_quota_signal(
     })
 }
 
-// Shared M2 admission seam for Wave 2 `harness::decision` (#574).
+/// Checked M2 admission seam distinguishing absence (`Ok(None)`) from persistence errors (`Err`).
 #[allow(dead_code)]
-pub(crate) fn is_backed_off(
+pub(crate) fn check_backed_off(
     context: &RuntimeContext,
     _cfg: &Value,
     pool_key: &str,
     now_ms: i64,
-) -> Option<BackoffWindow> {
-    let state = read_state_locked(context);
-    let entry = state.pools.get(pool_key)?;
+) -> Result<Option<BackoffWindow>, String> {
+    let Some(state) = read_state_locked(context)? else {
+        return Ok(None);
+    };
+    let Some(entry) = state.pools.get(pool_key) else {
+        return Ok(None);
+    };
     if entry.until_ms <= now_ms {
-        return None;
+        return Ok(None);
     }
-    Some(BackoffWindow {
+    Ok(Some(BackoffWindow {
         pool_key: pool_key.to_string(),
         until_ms: entry.until_ms,
         remaining_ms: entry.until_ms.saturating_sub(now_ms),
         hits: entry.hits,
         reason: entry.reason.clone(),
+    }))
+}
+
+// Shared M2 admission seam for Wave 2 `harness::decision` (#574).
+// Fails closed with a synthetic `state-error` window when persisted state cannot be read.
+#[allow(dead_code)]
+pub(crate) fn is_backed_off(
+    context: &RuntimeContext,
+    cfg: &Value,
+    pool_key: &str,
+    now_ms: i64,
+) -> Option<BackoffWindow> {
+    match check_backed_off(context, cfg, pool_key, now_ms) {
+        Ok(window) => window,
+        Err(_) => Some(BackoffWindow {
+            pool_key: pool_key.to_string(),
+            until_ms: now_ms.saturating_add(1),
+            remaining_ms: 1,
+            hits: 0,
+            reason: "state-error".to_string(),
+        }),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn try_record_healthy_completion(
+    context: &RuntimeContext,
+    pool_key: &str,
+) -> Result<(), String> {
+    if pool_key.trim().is_empty() {
+        return Ok(());
+    }
+    with_state(context, |state| {
+        state.pools.remove(pool_key);
     })
 }
 
 pub(crate) fn record_healthy_completion(context: &RuntimeContext, pool_key: &str) {
-    if pool_key.trim().is_empty() {
-        return;
-    }
-    let _ = with_state(context, |state| {
-        state.pools.remove(pool_key);
-    });
+    let _ = try_record_healthy_completion(context, pool_key);
 }
 
 pub(crate) fn is_daily_cap_exceeded(
@@ -295,7 +421,7 @@ fn conversation_pool_keys(
 }
 
 pub(crate) struct ThrottleChecker {
-    state: PersistedState,
+    state: Result<Option<PersistedState>, String>,
     daily_cap_exceeded: bool,
 }
 
@@ -307,6 +433,58 @@ impl ThrottleChecker {
         }
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn try_load(
+        context: &RuntimeContext,
+        cfg: &Value,
+        now_ms: i64,
+    ) -> Result<Self, String> {
+        let state = read_state_locked(context)?;
+        Ok(Self {
+            state: Ok(state),
+            daily_cap_exceeded: is_daily_cap_exceeded(context, cfg, now_ms).exceeded,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn state_error(&self) -> Option<&str> {
+        self.state.as_ref().err().map(String::as_str)
+    }
+
+    pub(crate) fn check_throttled(
+        &self,
+        context: &RuntimeContext,
+        cfg: &Value,
+        conversation: &str,
+        now_ms: i64,
+    ) -> Result<bool, String> {
+        if crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(conversation)) {
+            return Ok(false);
+        }
+        if self.daily_cap_exceeded {
+            return Ok(true);
+        }
+        let Some(state) = (match &self.state {
+            Ok(opt) => opt.as_ref(),
+            Err(err) => return Err(err.clone()),
+        }) else {
+            return Ok(false);
+        };
+        if !state.pools.values().any(|entry| entry.until_ms > now_ms) {
+            return Ok(false);
+        }
+        let pools = conversation_pool_keys(context, cfg, conversation);
+        if pools.is_empty() {
+            return Ok(false);
+        }
+        Ok(pools.iter().all(|pk| {
+            state
+                .pools
+                .get(pk)
+                .is_some_and(|entry| entry.until_ms > now_ms)
+        }))
+    }
+
     pub(crate) fn is_throttled(
         &self,
         context: &RuntimeContext,
@@ -314,26 +492,21 @@ impl ThrottleChecker {
         conversation: &str,
         now_ms: i64,
     ) -> bool {
-        if crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(conversation)) {
-            return false;
-        }
-        if self.daily_cap_exceeded {
-            return true;
-        }
-        if !self.state.pools.values().any(|entry| entry.until_ms > now_ms) {
-            return false;
-        }
-        let pools = conversation_pool_keys(context, cfg, conversation);
-        if pools.is_empty() {
-            return false;
-        }
-        pools.iter().all(|pk| {
-            self.state
-                .pools
-                .get(pk)
-                .is_some_and(|entry| entry.until_ms > now_ms)
-        })
+        // Fail closed for non-owner opportunistic traffic when state cannot be read; owner
+        // private chat already short-circuits to `Ok(false)` inside `check_throttled`.
+        self.check_throttled(context, cfg, conversation, now_ms)
+            .unwrap_or(true)
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn check_conversation_throttled(
+    context: &RuntimeContext,
+    cfg: &Value,
+    conversation: &str,
+    now_ms: i64,
+) -> Result<bool, String> {
+    ThrottleChecker::load(context, cfg, now_ms).check_throttled(context, cfg, conversation, now_ms)
 }
 
 pub(crate) fn is_conversation_throttled(
@@ -350,24 +523,31 @@ pub(crate) fn status_snapshot(
     cfg: &Value,
     now_ms: i64,
 ) -> QuotaBackoffStatus {
-    let state = read_state_locked(context);
+    let state_res = read_state_locked(context);
     let cap_status = is_daily_cap_exceeded(context, cfg, now_ms);
     let sleep_multiplier = crate::settings::QUOTA_BACKOFF_SLEEP_MULTIPLIER.probability(cfg);
-    let pools: Vec<PoolBackoffView> = state
-        .pools
-        .into_iter()
-        .filter(|(_, entry)| entry.until_ms > now_ms)
-        .map(|(pool_key, entry)| {
-            let rem_ms = entry.until_ms.saturating_sub(now_ms).max(0) as u64;
-            PoolBackoffView {
-                pool_key,
-                until_ms: entry.until_ms,
-                remaining_secs: rem_ms.div_ceil(1_000),
-                hits: entry.hits,
-                reason: entry.reason,
-            }
-        })
-        .collect();
+    let (pools, error) = match state_res {
+        Ok(Some(state)) => {
+            let pools = state
+                .pools
+                .into_iter()
+                .filter(|(_, entry)| entry.until_ms > now_ms)
+                .map(|(pool_key, entry)| {
+                    let rem_ms = entry.until_ms.saturating_sub(now_ms).max(0) as u64;
+                    PoolBackoffView {
+                        pool_key,
+                        until_ms: entry.until_ms,
+                        remaining_secs: rem_ms.div_ceil(1_000),
+                        hits: entry.hits,
+                        reason: entry.reason,
+                    }
+                })
+                .collect();
+            (pools, None)
+        }
+        Ok(None) => (Vec::new(), None),
+        Err(err) => (Vec::new(), Some(err)),
+    };
     let until_ms = pools.iter().map(|p| p.until_ms).max();
     let remaining_secs = pools.iter().map(|p| p.remaining_secs).max().unwrap_or(0);
     let active = !pools.is_empty() || cap_status.exceeded;
@@ -380,12 +560,13 @@ pub(crate) fn status_snapshot(
         daily_tokens_today: cap_status.tokens_today,
         daily_tokens_cap: cap_status.cap,
         sleep_multiplier,
+        error,
     }
 }
 
 pub(crate) fn status_json(context: &RuntimeContext, cfg: &Value, now_ms: i64) -> Value {
     let status = status_snapshot(context, cfg, now_ms);
-    json!({
+    let mut out = json!({
         "active": status.active,
         "dailyCapExceeded": status.daily_cap_exceeded,
         "untilMs": status.until_ms,
@@ -394,7 +575,11 @@ pub(crate) fn status_json(context: &RuntimeContext, cfg: &Value, now_ms: i64) ->
         "dailyTokensToday": status.daily_tokens_today,
         "dailyTokensCap": status.daily_tokens_cap,
         "sleepMultiplier": status.sleep_multiplier,
-    })
+    });
+    if let Some(error) = status.error {
+        out["error"] = json!(error);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -417,7 +602,8 @@ mod tests {
     impl Fixture {
         fn new(name: &str, mut cfg: Value) -> Self {
             let root = crate::install_root::development_root(
-                std::env::temp_dir().join(format!("her-15-{name}-{}", crate::turn_ledger::mint_id(""))),
+                std::env::temp_dir()
+                    .join(format!("her-15-{name}-{}", crate::turn_ledger::mint_id(""))),
             );
             for dir in ["config", "data", "resources", "logs"] {
                 std::fs::create_dir_all(root.join(dir)).unwrap();
@@ -442,11 +628,17 @@ mod tests {
     fn resolve_pool_key_isolates_distinct_pools_and_shares_matching_provider_or_explicit_pool() {
         let ep_a = resolve_pool_key("https://API.Example.COM/v1/", "openai/gpt-4o");
         let ep_a_reasoning = resolve_pool_key("https://api.example.com/v1", "openai/o3-mini");
-        assert_eq!(ep_a, ep_a_reasoning, "same endpoint + provider prefix share pool_key");
+        assert_eq!(
+            ep_a, ep_a_reasoning,
+            "same endpoint + provider prefix share pool_key"
+        );
         assert_eq!(ep_a, "https://api.example.com/v1#openai");
 
         let ep_b = resolve_pool_key("https://api.example.com/v1/", "anthropic/claude-sonnet");
-        assert_ne!(ep_a, ep_b, "different provider prefixes get distinct pool_keys");
+        assert_ne!(
+            ep_a, ep_b,
+            "different provider prefixes get distinct pool_keys"
+        );
 
         let bare_one = resolve_pool_key("http://127.0.0.1:8317/v1/", "DeepSeek-V4");
         let bare_two = resolve_pool_key("http://127.0.0.1:8317/v1", "deepseek-v4");
@@ -497,7 +689,10 @@ mod tests {
             &fixture.context,
             &cfg,
             &pool_a,
-            QuotaSignal { reason: "429", retry_after_ms: None },
+            QuotaSignal {
+                reason: "429",
+                retry_after_ms: None,
+            },
             t0,
         )
         .unwrap();
@@ -515,7 +710,10 @@ mod tests {
             &fixture.context,
             &cfg,
             &pool_a,
-            QuotaSignal { reason: "429", retry_after_ms: None },
+            QuotaSignal {
+                reason: "429",
+                retry_after_ms: None,
+            },
             t0 + 1_000,
         )
         .unwrap();
@@ -527,7 +725,10 @@ mod tests {
             &fixture.context,
             &cfg,
             &pool_a,
-            QuotaSignal { reason: "retry-after", retry_after_ms: Some(90_000) },
+            QuotaSignal {
+                reason: "retry-after",
+                retry_after_ms: Some(90_000),
+            },
             t0 + 2_000,
         )
         .unwrap();
@@ -539,7 +740,10 @@ mod tests {
             &fixture.context,
             &cfg,
             &pool_a,
-            QuotaSignal { reason: "429", retry_after_ms: Some(5_000) },
+            QuotaSignal {
+                reason: "429",
+                retry_after_ms: Some(5_000),
+            },
             t0 + 2_000,
         )
         .unwrap();
@@ -558,7 +762,10 @@ mod tests {
             &reopened,
             &cfg,
             &pool_a,
-            QuotaSignal { reason: "429", retry_after_ms: None },
+            QuotaSignal {
+                reason: "429",
+                retry_after_ms: None,
+            },
             t0 + 11_000,
         )
         .unwrap();
@@ -615,21 +822,44 @@ mod tests {
             &fixture.context,
             &cfg,
             &k1,
-            QuotaSignal { reason: "429", retry_after_ms: None },
+            QuotaSignal {
+                reason: "429",
+                retry_after_ms: None,
+            },
             now_ms,
         )
         .unwrap();
         assert!(is_backed_off(&fixture.context, &cfg, &k2, now_ms + 1_000).is_some());
-        assert!(is_conversation_throttled(&fixture.context, &cfg, "group:100", now_ms + 1_000));
-        assert!(!is_conversation_throttled(&fixture.context, &cfg, "private:999999", now_ms + 1_000));
+        assert!(is_conversation_throttled(
+            &fixture.context,
+            &cfg,
+            "group:100",
+            now_ms + 1_000
+        ));
+        assert!(!is_conversation_throttled(
+            &fixture.context,
+            &cfg,
+            "private:999999",
+            now_ms + 1_000
+        ));
 
         // r2 completes after cooldown -> clears shared pool.
         record_healthy_completion(&fixture.context, &k2);
-        assert!(!is_conversation_throttled(&fixture.context, &cfg, "group:100", now_ms + 70_000));
+        assert!(!is_conversation_throttled(
+            &fixture.context,
+            &cfg,
+            "group:100",
+            now_ms + 70_000
+        ));
 
         // Exceed dailyTokensCap without touching per-pool 429 streak.
         let rec = usage::row(
-            &usage::Place { key: "group:100".into(), turn: 1, step: 0, retry: 0 },
+            &usage::Place {
+                key: "group:100".into(),
+                turn: 1,
+                step: 0,
+                retry: 0,
+            },
             "r1",
             "openai/gpt-4o-mini",
             usage::DECISION,
@@ -646,8 +876,18 @@ mod tests {
         assert!(cap_status.exceeded);
         assert_eq!(cap_status.tokens_today, 110);
         assert_eq!(cap_status.cap, 100);
-        assert!(is_conversation_throttled(&fixture.context, &cfg, "group:100", now_ms + 72_000));
-        assert!(!is_conversation_throttled(&fixture.context, &cfg, "private:999999", now_ms + 72_000));
+        assert!(is_conversation_throttled(
+            &fixture.context,
+            &cfg,
+            "group:100",
+            now_ms + 72_000
+        ));
+        assert!(!is_conversation_throttled(
+            &fixture.context,
+            &cfg,
+            "private:999999",
+            now_ms + 72_000
+        ));
         assert!(is_backed_off(&fixture.context, &cfg, &k1, now_ms + 72_000).is_none());
 
         let json_view = status_json(&fixture.context, &cfg, now_ms + 72_000);
@@ -684,22 +924,417 @@ mod tests {
             &fixture.context,
             &cfg,
             &k1,
-            QuotaSignal { reason: "429", retry_after_ms: None },
+            QuotaSignal {
+                reason: "429",
+                retry_after_ms: None,
+            },
             now_ms,
         )
         .unwrap();
         // r2 (anthropic) is still healthy -> conversation is NOT throttled.
-        assert!(!is_conversation_throttled(&fixture.context, &cfg, "group:200", now_ms + 1_000));
+        assert!(!is_conversation_throttled(
+            &fixture.context,
+            &cfg,
+            "group:200",
+            now_ms + 1_000
+        ));
 
         // Now r2 is also backed off -> no non-backed-off route remains -> conversation IS throttled.
         record_quota_signal(
             &fixture.context,
             &cfg,
             &k2,
-            QuotaSignal { reason: "quota", retry_after_ms: None },
+            QuotaSignal {
+                reason: "quota",
+                retry_after_ms: None,
+            },
             now_ms + 500,
         )
         .unwrap();
-        assert!(is_conversation_throttled(&fixture.context, &cfg, "group:200", now_ms + 1_000));
+        assert!(is_conversation_throttled(
+            &fixture.context,
+            &cfg,
+            "group:200",
+            now_ms + 1_000
+        ));
+    }
+
+    #[test]
+    fn absent_state_is_distinct_from_errors_and_creates_no_empty_file() {
+        let cfg = json!({
+            "ownerQQ": 999999,
+            "harness": {
+                "routes": [{ "id": "r1", "model": "openai/gpt-4o-mini" }]
+            },
+            "socialV2": { "quotaBackoff": { "baseMs": 10_000, "maxMs": 60_000 } }
+        });
+        let fixture = Fixture::new("qb-absent", cfg.clone());
+        let state_path = fixture.root.join("data").join(FILE);
+        let pool_a = resolve_pool_key("http://127.0.0.1:18080/v1/", "openai/gpt-4o-mini");
+        let now_ms = 1_790_000_000_000i64;
+
+        assert_eq!(read_state(&fixture.context), Ok(None));
+        assert_eq!(
+            check_backed_off(&fixture.context, &cfg, &pool_a, now_ms),
+            Ok(None)
+        );
+        assert_eq!(is_backed_off(&fixture.context, &cfg, &pool_a, now_ms), None);
+        assert_eq!(
+            check_conversation_throttled(&fixture.context, &cfg, "group:100", now_ms),
+            Ok(false)
+        );
+        assert!(!is_conversation_throttled(
+            &fixture.context,
+            &cfg,
+            "group:100",
+            now_ms
+        ));
+
+        let absent_status = status_json(&fixture.context, &cfg, now_ms);
+        assert!(absent_status.get("error").is_none());
+        assert_eq!(absent_status["active"], json!(false));
+
+        try_record_healthy_completion(&fixture.context, &pool_a).unwrap();
+        assert!(
+            !state_path.exists(),
+            "healthy completion on absent state must not create file"
+        );
+    }
+
+    #[test]
+    fn unreadable_malformed_and_unsupported_version_preserve_contents_and_surface_errors() {
+        let cfg = json!({
+            "ownerQQ": 999999,
+            "harness": {
+                "routes": [{ "id": "r1", "model": "openai/gpt-4o-mini" }]
+            },
+            "socialV2": { "quotaBackoff": { "baseMs": 10_000, "maxMs": 60_000 } }
+        });
+        let fixture = Fixture::new("qb-preserve-corrupt", cfg.clone());
+        let state_path = fixture.root.join("data").join(FILE);
+        let pool_a = resolve_pool_key("http://127.0.0.1:18080/v1/", "openai/gpt-4o-mini");
+        let now_ms = 1_790_000_000_000i64;
+
+        let cases: &[(&str, &[u8])] = &[
+            ("truncated-json", br#"{"v":1,"pools":{"broken":"#),
+            ("empty-file", b""),
+            ("unsupported-version", br#"{"v":2,"pools":{}}"#),
+            ("non-utf8", &[0xff, 0xfe, 0xfd]),
+        ];
+
+        for (label, bytes) in cases {
+            std::fs::write(&state_path, bytes).unwrap();
+            let err = record_quota_signal(
+                &fixture.context,
+                &cfg,
+                &pool_a,
+                QuotaSignal {
+                    reason: "429",
+                    retry_after_ms: None,
+                },
+                now_ms,
+            )
+            .expect_err(label);
+            assert!(!err.is_empty(), "{label}");
+            assert_eq!(
+                std::fs::read(&state_path).unwrap(),
+                *bytes,
+                "{label} bytes must be preserved"
+            );
+
+            assert!(
+                try_record_healthy_completion(&fixture.context, &pool_a).is_err(),
+                "{label} healthy completion must fail and preserve"
+            );
+            assert_eq!(
+                std::fs::read(&state_path).unwrap(),
+                *bytes,
+                "{label} preserved on completion"
+            );
+
+            assert!(
+                check_backed_off(&fixture.context, &cfg, &pool_a, now_ms).is_err(),
+                "{label}"
+            );
+            let fail_closed = is_backed_off(&fixture.context, &cfg, &pool_a, now_ms)
+                .expect("is_backed_off must fail closed on unreadable/malformed state");
+            assert_eq!(fail_closed.reason, "state-error", "{label}");
+
+            let checker = ThrottleChecker::load(&fixture.context, &cfg, now_ms);
+            assert!(checker.state_error().is_some(), "{label}");
+            assert!(
+                ThrottleChecker::try_load(&fixture.context, &cfg, now_ms).is_err(),
+                "{label}"
+            );
+            assert!(
+                checker
+                    .check_throttled(&fixture.context, &cfg, "group:100", now_ms)
+                    .is_err(),
+                "{label} non-owner admission must surface error"
+            );
+            assert_eq!(
+                checker.check_throttled(&fixture.context, &cfg, "private:999999", now_ms),
+                Ok(false),
+                "{label} owner private chat stays untouched"
+            );
+            assert!(
+                is_conversation_throttled(&fixture.context, &cfg, "group:100", now_ms),
+                "{label} opportunistic traffic fails closed"
+            );
+            assert!(
+                !is_conversation_throttled(&fixture.context, &cfg, "private:999999", now_ms),
+                "{label} owner private chat remains unthrottled"
+            );
+
+            let st = status_json(&fixture.context, &cfg, now_ms);
+            assert!(
+                st["error"].as_str().is_some_and(|s| !s.is_empty()),
+                "{label} console status must surface error: {st}"
+            );
+        }
+
+        // Unreadable directory at `data/quota-backoff.json` must fail and remain untouched.
+        std::fs::remove_file(&state_path).unwrap();
+        std::fs::create_dir_all(&state_path).unwrap();
+        assert!(record_quota_signal(
+            &fixture.context,
+            &cfg,
+            &pool_a,
+            QuotaSignal {
+                reason: "429",
+                retry_after_ms: None
+            },
+            now_ms,
+        )
+        .is_err());
+        assert!(
+            state_path.is_dir(),
+            "directory at state path must be preserved"
+        );
+        assert!(check_backed_off(&fixture.context, &cfg, &pool_a, now_ms).is_err());
+        assert!(check_conversation_throttled(&fixture.context, &cfg, "group:100", now_ms).is_err());
+        let dir_status = status_json(&fixture.context, &cfg, now_ms);
+        assert!(dir_status["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // Run record logs once per error change instead of spamming repeated reads.
+        let run_record =
+            std::fs::read_to_string(fixture.root.join("data/run-record.jsonl")).unwrap();
+        let error_lines: Vec<_> = run_record
+            .lines()
+            .filter(|line| line.contains("quota-backoff-state"))
+            .collect();
+        assert!(!error_lines.is_empty());
+        let count_before = error_lines.len();
+        let _ = status_json(&fixture.context, &cfg, now_ms);
+        let _ = is_conversation_throttled(&fixture.context, &cfg, "group:100", now_ms);
+        let run_record_after =
+            std::fs::read_to_string(fixture.root.join("data/run-record.jsonl")).unwrap();
+        let count_after = run_record_after
+            .lines()
+            .filter(|line| line.contains("quota-backoff-state"))
+            .count();
+        assert_eq!(
+            count_before, count_after,
+            "repeated identical read errors must deduplicate"
+        );
+    }
+
+    #[test]
+    fn oversized_state_preserved_and_surfaced_without_erasing_other_pools() {
+        let cfg = json!({
+            "ownerQQ": 999999,
+            "socialV2": { "quotaBackoff": { "baseMs": 10_000, "maxMs": 60_000 } }
+        });
+        let fixture = Fixture::new("qb-preserve-oversized", cfg.clone());
+        let state_path = fixture.root.join("data").join(FILE);
+        let pool_a = resolve_pool_key("http://127.0.0.1:18080/v1/", "openai/gpt-4o");
+        let now_ms = 1_790_000_000_000i64;
+
+        let huge_pool =
+            "https://other.example.com/v1#".to_string() + &"x".repeat(MAX_STATE_BYTES as usize);
+        let oversized = serde_json::to_vec(&json!({
+            "v": 1,
+            "pools": {
+                huge_pool: {
+                    "untilMs": now_ms + 30_000,
+                    "hits": 1,
+                    "reason": "429",
+                    "updatedAt": now_ms
+                }
+            }
+        }))
+        .unwrap();
+        assert!(oversized.len() as u64 > MAX_STATE_BYTES);
+        std::fs::write(&state_path, &oversized).unwrap();
+
+        let err = record_quota_signal(
+            &fixture.context,
+            &cfg,
+            &pool_a,
+            QuotaSignal {
+                reason: "429",
+                retry_after_ms: None,
+            },
+            now_ms,
+        )
+        .expect_err("oversized state must refuse write instead of erasing existing pools");
+        assert!(!err.is_empty());
+        assert_eq!(std::fs::read(&state_path).unwrap(), oversized);
+        assert!(try_record_healthy_completion(&fixture.context, &pool_a).is_err());
+        assert_eq!(std::fs::read(&state_path).unwrap(), oversized);
+        assert!(check_backed_off(&fixture.context, &cfg, &pool_a, now_ms).is_err());
+        assert!(check_conversation_throttled(&fixture.context, &cfg, "group:100", now_ms).is_err());
+        assert_eq!(
+            check_conversation_throttled(&fixture.context, &cfg, "private:999999", now_ms),
+            Ok(false)
+        );
+        let st = status_json(&fixture.context, &cfg, now_ms);
+        assert!(
+            st["error"].as_str().is_some_and(|s| !s.is_empty()),
+            "status must surface oversized error: {st}"
+        );
+    }
+
+    #[test]
+    fn consistent_size_policy_exact_boundary_and_writer_refusal_preserve_prior_pools() {
+        let cfg = json!({
+            "socialV2": { "quotaBackoff": { "baseMs": 10_000, "maxMs": 60_000 } }
+        });
+        let fixture = Fixture::new("qb-writer-cap", cfg.clone());
+        let state_path = fixture.root.join("data").join(FILE);
+        let now_ms = 1_790_000_000_000i64;
+
+        let first_pool = "http://127.0.0.1:18080/v1#pool-first".to_string();
+        record_quota_signal(
+            &fixture.context,
+            &cfg,
+            &first_pool,
+            QuotaSignal {
+                reason: "429",
+                retry_after_ms: None,
+            },
+            now_ms,
+        )
+        .unwrap();
+
+        // Pad valid state to exact MAX_STATE_BYTES and confirm reader accepts the exact limit.
+        let mut exact = std::fs::read_to_string(&state_path).unwrap();
+        let pad_len = (MAX_STATE_BYTES as usize).checked_sub(exact.len()).unwrap();
+        exact.push_str(&" ".repeat(pad_len));
+        assert_eq!(exact.len() as u64, MAX_STATE_BYTES);
+        std::fs::write(&state_path, &exact).unwrap();
+        assert!(
+            check_backed_off(&fixture.context, &cfg, &first_pool, now_ms + 1_000)
+                .unwrap()
+                .is_some(),
+            "exact MAX_STATE_BYTES state must remain readable"
+        );
+        assert!(status_json(&fixture.context, &cfg, now_ms + 1_000)
+            .get("error")
+            .is_none());
+
+        // Single oversized addition must refuse without writing past MAX_STATE_BYTES.
+        let huge_pool = format!(
+            "http://127.0.0.1:18080/v1#{}",
+            "p".repeat(MAX_STATE_BYTES as usize)
+        );
+        let err = record_quota_signal(
+            &fixture.context,
+            &cfg,
+            &huge_pool,
+            QuotaSignal {
+                reason: "429",
+                retry_after_ms: None,
+            },
+            now_ms,
+        )
+        .expect_err("writer must refuse creating a file above MAX_STATE_BYTES");
+        assert!(!err.is_empty());
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), exact);
+
+        // Multi-pool accumulation near MAX_STATE_BYTES also refuses cleanly without erasing earlier pools.
+        let mut recorded_pools = vec![first_pool.clone()];
+        let mut idx = 0usize;
+        let overflow_err = loop {
+            let pk = format!(
+                "http://127.0.0.1:18080/v1#pool-{idx:04}-{}",
+                "k".repeat(120)
+            );
+            match record_quota_signal(
+                &fixture.context,
+                &cfg,
+                &pk,
+                QuotaSignal {
+                    reason: "429",
+                    retry_after_ms: None,
+                },
+                now_ms,
+            ) {
+                Ok(_) => {
+                    recorded_pools.push(pk);
+                    idx += 1;
+                    assert!(idx < 1_000, "loop must hit MAX_STATE_BYTES");
+                }
+                Err(err) => break err,
+            }
+        };
+        assert!(!overflow_err.is_empty());
+        let final_len = std::fs::metadata(&state_path).unwrap().len();
+        assert!(
+            final_len <= MAX_STATE_BYTES,
+            "persisted file must never exceed MAX_STATE_BYTES, got {final_len}"
+        );
+        for pk in &recorded_pools {
+            assert!(
+                check_backed_off(&fixture.context, &cfg, pk, now_ms + 1_000)
+                    .unwrap()
+                    .is_some(),
+                "previously recorded pool {pk} must be preserved after size refusal"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_contention_timeout_surfaces_error_and_preserves_state() {
+        let cfg = json!({
+            "socialV2": { "quotaBackoff": { "baseMs": 10_000, "maxMs": 60_000 } }
+        });
+        let fixture = Fixture::new("qb-gate-locked", cfg.clone());
+        let state_path = fixture.root.join("data").join(FILE);
+        let pool_a = resolve_pool_key("http://127.0.0.1:18080/v1/", "openai/gpt-4o");
+        let now_ms = 1_790_000_000_000i64;
+
+        record_quota_signal(
+            &fixture.context,
+            &cfg,
+            &pool_a,
+            QuotaSignal {
+                reason: "429",
+                retry_after_ms: None,
+            },
+            now_ms,
+        )
+        .unwrap();
+        let before_bytes = std::fs::read(&state_path).unwrap();
+
+        let _held_gate = fixture
+            .context
+            .open_locked_file(RuntimeArea::Data, GATE)
+            .unwrap();
+        assert!(check_backed_off(&fixture.context, &cfg, &pool_a, now_ms).is_err());
+        assert!(record_quota_signal(
+            &fixture.context,
+            &cfg,
+            "http://127.0.0.1:18080/v1#other",
+            QuotaSignal {
+                reason: "429",
+                retry_after_ms: None
+            },
+            now_ms,
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&state_path).unwrap(), before_bytes);
+        let st = status_json(&fixture.context, &cfg, now_ms);
+        assert!(st["error"].as_str().is_some_and(|s| !s.is_empty()));
     }
 }

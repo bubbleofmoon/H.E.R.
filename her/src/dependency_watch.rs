@@ -172,14 +172,22 @@ pub async fn adopt_heal(
         *cfg_raw = fresh;
     }
     // Field names only: a token (even a prefix) is a credential and must not reach logs or the record.
-    println!("[her] 🔄 已自动修好网关配置凭证（{reason}）：刷新了 {}", if healed.persisted.is_empty() { "无需改写 config.json".to_string() } else { healed.persisted.join(" / ") });
+    let mut secrets = crate::model_view::collect_secrets(context, cfg_raw);
+    for tok in [&healed.ws_token, &healed.http_token] {
+        if !tok.is_empty() && !secrets.contains(tok) {
+            secrets.push(tok.clone());
+        }
+    }
+    secrets.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+    let safe_reason = crate::model_view::scrub_secrets(reason, &secrets);
+    println!("[her] 🔄 已自动修好网关配置凭证（{safe_reason}）：刷新了 {}", if healed.persisted.is_empty() { "无需改写 config.json".to_string() } else { healed.persisted.join(" / ") });
     recovery_log::record(
         context,
         Trigger::Recovery,
         Component::Snowluma,
         "token-heal",
         Outcome::Ok,
-        &format!("{reason}: connection settings refreshed; config.json fields written: {}", if healed.persisted.is_empty() { "none".to_string() } else { healed.persisted.join(", ") }),
+        &format!("{safe_reason}: connection settings refreshed; config.json fields written: {}", if healed.persisted.is_empty() { "none".to_string() } else { healed.persisted.join(", ") }),
     );
     ws_changed
 }

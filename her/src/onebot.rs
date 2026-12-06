@@ -90,12 +90,14 @@ pub(crate) fn status_reply_ok(body: &serde_json::Value) -> bool {
 }
 
 /// Canonical OneBot WebSocket access token from runtime config, preferring `gateway.wsAccessToken`
-/// in `onebot11` mode before falling back to [`access_token_from_config`].
+/// in `onebot11` mode and `snowluma.wsAccessToken` in `snowluma` mode before falling back to
+/// [`access_token_from_config`].
 pub(crate) fn ws_token_from_config(cfg: &serde_json::Value) -> String {
     match GatewayKind::from_config(cfg) {
         GatewayKind::OneBot11 => non_empty_config_str(cfg, "/gateway/wsAccessToken")
             .unwrap_or_else(|| access_token_from_config(cfg)),
-        GatewayKind::Snowluma => access_token_from_config(cfg),
+        GatewayKind::Snowluma => non_empty_config_str(cfg, "/snowluma/wsAccessToken")
+            .unwrap_or_else(|| access_token_from_config(cfg)),
     }
 }
 
@@ -2230,6 +2232,19 @@ mod tests {
         });
         assert_eq!(access_token_from_config(&sl_both), "sl-tok");
         assert_eq!(ws_token_from_config(&sl_both), "sl-tok");
+
+        let sl_split = serde_json::json!({
+            "gateway": {"kind": "snowluma", "accessToken": "ob11-http", "wsAccessToken": "ob11-ws"},
+            "snowluma": {"accessToken": "sl-http", "wsAccessToken": "sl-ws"}
+        });
+        assert_eq!(access_token_from_config(&sl_split), "sl-http");
+        assert_eq!(ws_token_from_config(&sl_split), "sl-ws");
+
+        let sl_empty_ws = serde_json::json!({
+            "snowluma": {"accessToken": "sl-http", "wsAccessToken": ""}
+        });
+        assert_eq!(access_token_from_config(&sl_empty_ws), "sl-http");
+        assert_eq!(ws_token_from_config(&sl_empty_ws), "sl-http");
 
         let sl_ignores_gw = serde_json::json!({
             "gateway": {"accessToken": "ob11-http", "wsAccessToken": "ob11-ws"},

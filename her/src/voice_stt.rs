@@ -837,40 +837,76 @@ struct VoiceCore {
     running: Arc<AtomicBool>,
 }
 
+fn stored_to_transcript(stored: crate::inbound::StoredVoiceTranscript) -> TranscriptRecord {
+    TranscriptRecord {
+        text: stored.transcript,
+        cues: TranscriptCues {
+            emotion: stored.emotion,
+            events: stored.events,
+        },
+    }
+}
+
+fn transcript_to_stored(record: &TranscriptRecord) -> crate::inbound::StoredVoiceTranscript {
+    crate::inbound::StoredVoiceTranscript {
+        transcript: record.text.clone(),
+        emotion: record.cues.emotion.clone(),
+        events: record.cues.events.clone(),
+    }
+}
+
 impl VoiceCore {
+    fn record_store_failure(&self, reason: &str) {
+        crate::recovery_log::record(
+            &self.context,
+            Trigger::Turn,
+            Component::Stt,
+            "voice-transcript-store",
+            Outcome::Failed,
+            reason,
+        );
+    }
+
     async fn cached_record(&self, inbound_key: &str) -> Option<TranscriptRecord> {
         let key = inbound_key.to_string();
         let now = crate::parity_clock::now_ms();
-        self.journal
-            .run(move |j| {
-                if let Some(stored) = j.cached_voice_transcript_record(&key, now)? {
-                    if !stored.transcript.starts_with(LABEL) {
-                        let _ = j.set_voice_transcript_record(
-                            &key,
-                            &stored.transcript,
-                            stored.emotion.as_deref(),
-                            &stored.events,
+        let deadline = Instant::now() + crate::inbound::TOTAL_RETRY_BUDGET;
+        let cache_lookup = self
+            .journal
+            .cached_voice_transcript_record_with_budget(
+                key.clone(),
+                now,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .await;
+
+        match cache_lookup {
+            Ok(Some(stored)) => {
+                if !stored.transcript.starts_with(LABEL) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if self
+                        .journal
+                        .set_voice_transcript_record_with_budget(key, stored.clone(), remaining)
+                        .await
+                        .is_err()
+                    {
+                        self.record_store_failure(
+                            "the cached transcript could not be mirrored to the inbound event; a cache eviction before replay transcribes it again",
                         );
                     }
-                    return Ok(Some(TranscriptRecord {
-                        text: stored.transcript,
-                        cues: TranscriptCues {
-                            emotion: stored.emotion,
-                            events: stored.events,
-                        },
-                    }));
                 }
-                Ok(j.voice_transcript_record(&key)?.map(|stored| TranscriptRecord {
-                    text: stored.transcript,
-                    cues: TranscriptCues {
-                        emotion: stored.emotion,
-                        events: stored.events,
-                    },
-                }))
-            })
-            .await
-            .ok()
-            .flatten()
+                Some(stored_to_transcript(stored))
+            }
+            Ok(None) | Err(_) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                self.journal
+                    .voice_transcript_record_with_budget(key, remaining)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(stored_to_transcript)
+            }
+        }
     }
 
     /// Record a transcription's outcome: a run-record line for each failure; the helper's state; and the owner notices.
@@ -1047,41 +1083,26 @@ impl VoiceCore {
                 false
             } else {
                 let key = inbound_key.to_string();
-                let text = record.text.clone();
-                let emotion = record.cues.emotion.clone();
-                let events = record.cues.events.clone();
+                let stored = transcript_to_stored(record);
                 let now = crate::parity_clock::now_ms();
-                matches!(
-                    tokio::time::timeout(
+                let cache_res = self
+                    .journal
+                    .cache_voice_transcript_record_with_budget(
+                        key.clone(),
+                        stored.clone(),
+                        now,
                         cache_budget,
-                        self.journal.run(move |j| {
-                            j.cache_voice_transcript_record(
-                                &key,
-                                &text,
-                                emotion.as_deref(),
-                                &events,
-                                now,
-                            )?;
-                            let _ = j.set_voice_transcript_record(
-                                &key,
-                                &text,
-                                emotion.as_deref(),
-                                &events,
-                            );
-                            Ok(())
-                        }),
                     )
-                    .await,
-                    Ok(Ok(()))
-                )
+                    .await;
+                let remaining = overall_deadline.saturating_duration_since(Instant::now());
+                let event_res = self
+                    .journal
+                    .set_voice_transcript_record_with_budget(key, stored, remaining)
+                    .await;
+                cache_res.is_ok() && event_res.is_ok()
             };
             if !cache_stored {
-                crate::recovery_log::record(
-                    &self.context,
-                    Trigger::Turn,
-                    Component::Stt,
-                    "voice-transcript-store",
-                    Outcome::Failed,
+                self.record_store_failure(
                     "the transcript could not be kept; a replay of this message transcribes it again",
                 );
             }

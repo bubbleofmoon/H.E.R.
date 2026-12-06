@@ -227,7 +227,7 @@ impl JournalError {
 }
 
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
-const TOTAL_RETRY_BUDGET: Duration = Duration::from_millis(5_000);
+pub(crate) const TOTAL_RETRY_BUDGET: Duration = Duration::from_millis(5_000);
 const ATTEMPT_BUSY_CAP: Duration = Duration::from_millis(100);
 const RETRY_BASE_DELAY_MS: u64 = 20;
 const RETRY_MAX_DELAY_MS: u64 = 250;
@@ -249,6 +249,10 @@ struct SharedInner {
     journal: Mutex<Journal>,
     in_flight: AtomicUsize,
     drained: tokio::sync::Notify,
+    #[cfg(test)]
+    busy_retries: AtomicUsize,
+    #[cfg(test)]
+    busy_notified: tokio::sync::Notify,
 }
 
 struct InFlightGuard(Arc<SharedInner>);
@@ -312,6 +316,10 @@ impl SharedJournal {
             journal: Mutex::new(journal),
             in_flight: AtomicUsize::new(0),
             drained: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            busy_retries: AtomicUsize::new(0),
+            #[cfg(test)]
+            busy_notified: tokio::sync::Notify::new(),
         }))
     }
 
@@ -355,7 +363,7 @@ impl SharedJournal {
             let inner = Arc::clone(&self.0);
             let op_attempt = Arc::clone(&op);
             let in_flight = InFlightGuard::enter(&self.0);
-            let outcome = tokio::task::spawn_blocking(move || {
+            let blocking = tokio::task::spawn_blocking(move || {
                 let _in_flight = in_flight;
                 let guard = inner
                     .journal
@@ -370,9 +378,16 @@ impl SharedJournal {
                 let attempt_cap = remaining.min(ATTEMPT_BUSY_CAP);
                 let _reset = BusyTimeoutReset::new(&guard, attempt_cap)?;
                 op_attempt(&guard)
-            })
+            });
+            let outcome = match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                blocking,
+            )
             .await
-            .map_err(|e| format!("入站数据库任务失败：{e}"))?;
+            {
+                Ok(joined) => joined.map_err(|e| format!("入站数据库任务失败：{e}"))?,
+                Err(_) => return Err("入站数据库错误：database is locked".to_string()),
+            };
 
             match outcome {
                 Ok(value) => return Ok(value),
@@ -381,6 +396,11 @@ impl SharedJournal {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         return Err(msg);
+                    }
+                    #[cfg(test)]
+                    {
+                        self.0.busy_retries.fetch_add(1, Ordering::Release);
+                        self.0.busy_notified.notify_waiters();
                     }
                     let delay = retry_delay_for_attempt(attempt, remaining);
                     tokio::time::sleep(delay).await;
@@ -407,6 +427,18 @@ impl SharedJournal {
         loop {
             let notified = self.0.drained.notified();
             if self.0.in_flight.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Test-only wakeup after at least `target` `SQLITE_BUSY` retry attempts have released the journal lock.
+    #[cfg(test)]
+    pub(crate) async fn wait_busy_retries(&self, target: usize) {
+        loop {
+            let notified = self.0.busy_notified.notified();
+            if self.0.busy_retries.load(Ordering::Acquire) >= target {
                 return;
             }
             notified.await;
@@ -467,6 +499,65 @@ impl SharedJournal {
     ) -> Result<(), String> {
         self.run_retryable(move |j| {
             j.set_voice_transcript_record_inner(&event_key, &transcript, emotion.as_deref(), &events)
+        })
+        .await
+    }
+
+    pub(crate) async fn set_voice_transcript_record_with_budget(
+        &self,
+        event_key: String,
+        record: StoredVoiceTranscript,
+        total_budget: Duration,
+    ) -> Result<(), String> {
+        self.run_retryable_with_budget(total_budget, move |j| {
+            j.set_voice_transcript_record_inner(
+                &event_key,
+                &record.transcript,
+                record.emotion.as_deref(),
+                &record.events,
+            )
+        })
+        .await
+    }
+
+    pub(crate) async fn voice_transcript_record_with_budget(
+        &self,
+        event_key: String,
+        total_budget: Duration,
+    ) -> Result<Option<StoredVoiceTranscript>, String> {
+        self.run_retryable_with_budget(total_budget, move |j| {
+            j.voice_transcript_record_inner(&event_key)
+        })
+        .await
+    }
+
+    pub(crate) async fn cached_voice_transcript_record_with_budget(
+        &self,
+        cache_key: String,
+        now: i64,
+        total_budget: Duration,
+    ) -> Result<Option<StoredVoiceTranscript>, String> {
+        self.run_retryable_with_budget(total_budget, move |j| {
+            j.cached_voice_transcript_record_inner(&cache_key, now)
+        })
+        .await
+    }
+
+    pub(crate) async fn cache_voice_transcript_record_with_budget(
+        &self,
+        cache_key: String,
+        record: StoredVoiceTranscript,
+        now: i64,
+        total_budget: Duration,
+    ) -> Result<(), String> {
+        self.run_retryable_with_budget(total_budget, move |j| {
+            j.cache_voice_transcript_record_inner(
+                &cache_key,
+                &record.transcript,
+                record.emotion.as_deref(),
+                &record.events,
+                now,
+            )
         })
         .await
     }
@@ -1076,7 +1167,13 @@ impl Journal {
             .map_err(db_err)
     }
 
+    #[cfg(test)]
     pub fn voice_transcript_record(&self, event_key: &str) -> Result<Option<StoredVoiceTranscript>, String> {
+        self.voice_transcript_record_inner(event_key)
+            .map_err(JournalError::into_string)
+    }
+
+    fn voice_transcript_record_inner(&self, event_key: &str) -> Result<Option<StoredVoiceTranscript>, JournalError> {
         let row: Option<(Option<String>, Option<String>, Option<String>)> = self
             .conn
             .query_row(
@@ -1085,7 +1182,7 @@ impl Journal {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
-            .map_err(db_err)?;
+            .map_err(JournalError::from_sqlite)?;
         Ok(row.and_then(|(transcript, emotion, events)| {
             transcript.map(|transcript| StoredVoiceTranscript {
                 transcript,
@@ -1095,10 +1192,12 @@ impl Journal {
         }))
     }
 
+    #[cfg(test)]
     pub fn set_voice_transcript(&self, event_key: &str, transcript: &str) -> Result<(), String> {
         self.set_voice_transcript_record(event_key, transcript, None, &[])
     }
 
+    #[cfg(test)]
     pub fn set_voice_transcript_record(
         &self,
         event_key: &str,
@@ -1136,6 +1235,7 @@ impl Journal {
             .map(|r| r.transcript))
     }
 
+    #[cfg(test)]
     pub fn cached_voice_transcript_record(
         &self,
         cache_key: &str,
@@ -1173,6 +1273,7 @@ impl Journal {
         self.cache_voice_transcript_record(cache_key, transcript, None, &[], now)
     }
 
+    #[cfg(test)]
     pub fn cache_voice_transcript_record(
         &self,
         cache_key: &str,
@@ -3067,9 +3168,10 @@ mod tests {
             mutator_journal.mark_handled(vec![mutator_key], 30).await
         });
 
-        // Give attempt 1 enough time to enter SharedJournal::run and hit the per-attempt busy cap,
-        // then drop inner.lock() before sleeping outside the lock.
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        // Wait for attempt 1 to observe SQLITE_BUSY and drop inner.lock() before sleeping outside the lock.
+        tokio::time::timeout(Duration::from_secs(2), shared.wait_busy_retries(1))
+            .await
+            .expect("mutator must hit first SQLITE_BUSY attempt before backoff sleep");
 
         // Prove a separate SharedJournal read (`replayable_with_seq`) acquires `inner.lock()`
         // and completes *between* retry attempts while the external writer still holds the SQLite lock!
@@ -3188,7 +3290,9 @@ mod tests {
             .await
         });
 
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::timeout(Duration::from_secs(2), shared.wait_busy_retries(1))
+            .await
+            .expect("open_reconnect_gaps must observe first SQLITE_BUSY retry");
         ext_conn.execute_batch("COMMIT;").unwrap();
         drop(ext_conn);
 
@@ -3213,12 +3317,18 @@ mod tests {
         let journal = Journal::open_at(&dir.db()).unwrap();
         let shared = SharedJournal::new(journal);
 
+        let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let inner_arc = Arc::clone(&shared.0);
         let held = std::thread::spawn(move || {
             let _guard = inner_arc.journal.lock().unwrap();
-            std::thread::sleep(Duration::from_millis(350));
+            let _ = acquired_tx.send(());
+            let _ = release_rx.recv();
         });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::timeout(Duration::from_secs(2), acquired_rx)
+            .await
+            .expect("holder thread must acquire journal mutex")
+            .unwrap();
 
         let executed = Arc::new(AtomicBool::new(false));
         let executed_flag = Arc::clone(&executed);
@@ -3230,7 +3340,9 @@ mod tests {
             .await
             .expect_err("waiting on journal mutex past deadline must fail");
         assert!(err.contains("database is locked"), "{err}");
+        let _ = release_tx.send(());
         held.join().unwrap();
+        shared.drain().await;
         assert!(
             !executed.load(Ordering::Acquire),
             "op must not run after budget deadline expired while waiting for mutex"

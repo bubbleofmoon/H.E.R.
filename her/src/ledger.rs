@@ -82,6 +82,11 @@ pub struct Ledger {
     pub resolved: HashMap<String, String>,
     /// Attempt ids already present in ingested `"turn"` records (`attemptId`).
     pub recorded_attempts: HashSet<String>,
+    /// Timestamp `"t"` recorded on each `"evict"` row, kept separate from `session_seen`.
+    pub(crate) evicted_ts: HashMap<String, i64>,
+    /// Per-session 15-minute UTC token slot map (`slot -> tokens`) from `"evict"` `"slots"` fields.
+    /// `None` means a preexisting `"evict"` row without `"slots"`.
+    pub(crate) evicted_slots: HashMap<String, Option<BTreeMap<i64, u64>>>,
 }
 
 impl Ledger {
@@ -199,6 +204,9 @@ impl Ledger {
                         "maxSeq": record.get("maxSeq").and_then(|v| v.as_i64()).unwrap_or(-1),
                     }),
                 );
+                self.evicted_ts.insert(sid.clone(), t);
+                self.evicted_slots
+                    .insert(sid.clone(), parse_evict_slots(record.get("slots")));
                 self.touch_seen(&sid, t);
                 true
             }
@@ -1897,6 +1905,77 @@ mod tests {
         // att-known skipped by attemptId; att-legacy-1 matched 1-to-1; att-legacy-dup missing.
         assert_eq!(plan_harness_reconciliation(&l, &candidates), vec![2]);
     }
+
+    #[test]
+    fn pure_compaction_retains_bounded_slots_and_migrates_preexisting_evict() {
+        let table = PriceTable::default();
+        let day_ms: i64 = 86_400_000;
+        let t0 = 1_796_000_000_000i64;
+        // Preexisting evict without "slots" (s1), covered evict under base (s2), and old + new turns.
+        let mut rows = vec![
+            json!({
+                "k": "evict", "t": t0, "sid": "s-legacy", "key": "group:1",
+                "b": {"cacheMiss": 100, "cacheHit": 0, "cacheWrite": 0, "output": 20},
+                "cost": 0.01, "peak": 0.01, "off": 0.0, "estimated": false, "dropped": 1, "maxSeq": 1
+            })
+            .to_string(),
+            json!({
+                "k": "base", "t": t0, "sid": "s-base", "seq": 10, "key": "group:2",
+                "model": "deepseek-flash", "provider": "official",
+                "b": {"cacheMiss": 500, "cacheHit": 0, "cacheWrite": 0, "output": 50}
+            })
+            .to_string(),
+            json!({
+                "k": "evict", "t": t0, "sid": "s-base", "key": "group:2",
+                "b": {"cacheMiss": 200, "cacheHit": 0, "cacheWrite": 0, "output": 10},
+                "cost": 0.01, "peak": 0.01, "off": 0.0, "estimated": false, "dropped": 1, "maxSeq": 5
+            })
+            .to_string(),
+        ];
+        // Add turns spanning 45 days on s-span so >32d slots are pruned while recent days stay exact.
+        for day in 0..45i64 {
+            rows.push(
+                json!({
+                    "k": "turn", "t": t0 + day * day_ms, "sid": "s-span", "seq": 0,
+                    "turn": day + 1, "step": 0, "retry": 0, "key": "group:3",
+                    "model": "deepseek-flash", "provider": "harness", "engine": "harness",
+                    "b": {"cacheMiss": 10, "cacheHit": 0, "cacheWrite": 0, "output": 5}
+                })
+                .to_string(),
+            );
+        }
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let ledger = ledger_from(&refs);
+        let plan = ledger.compact_plan(&table, 1, t0 + 44 * day_ms);
+
+        let evict_legacy = plan
+            .records
+            .iter()
+            .find(|r| r["k"] == "evict" && r["sid"] == "s-legacy")
+            .unwrap();
+        let legacy_slots = parse_evict_slots(evict_legacy.get("slots")).unwrap();
+        // s-legacy was at t0, which is 44 days before max_slot (t0 + 44d), so pruned to empty [].
+        assert!(legacy_slots.is_empty(), "old >32d slots must be pruned: {legacy_slots:?}");
+
+        let evict_base = plan
+            .records
+            .iter()
+            .find(|r| r["k"] == "evict" && r["sid"] == "s-base")
+            .unwrap();
+        assert_eq!(evict_base["slots"], json!([]), "base-covered evict emits empty slots");
+
+        let evict_span = plan
+            .records
+            .iter()
+            .find(|r| r["k"] == "evict" && r["sid"] == "s-span")
+            .unwrap();
+        let span_slots = parse_evict_slots(evict_span.get("slots")).unwrap();
+        let max_slot = (t0 + 44 * day_ms).div_euclid(DAILY_SLOT_MS);
+        let min_kept_slot = max_slot - MAX_DAILY_SLOT_AGE_SLOTS;
+        assert!(span_slots.len() <= MAX_SLOTS_PER_EVICT);
+        assert!(span_slots.keys().all(|&s| s >= min_kept_slot && s <= max_slot));
+        assert_eq!(span_slots.values().copied().sum::<u64>(), 32 * 15, "days 12..43 kept (day 44 kept as turn)");
+    }
 }
 
 /// 写入规则：只留下账本里还没有、或序号更新的采样与基线（重放、重连、恢复不会重复记账）。
@@ -2086,6 +2165,40 @@ pub struct CompactionPlan {
     pub compacted: bool,
 }
 
+/// Slot duration (15 minutes in milliseconds) for timezone-independent daily token rollups
+/// across compaction; aligns with all modern IANA timezone boundaries.
+pub(crate) const DAILY_SLOT_MS: i64 = 900_000;
+/// Retain up to 32 days of 15-minute slots per evicted session to keep compaction size bounded.
+const MAX_DAILY_SLOT_AGE_SLOTS: i64 = 32 * 96;
+/// Hard cap on retained slot entries per `"evict"` row.
+const MAX_SLOTS_PER_EVICT: usize = (MAX_DAILY_SLOT_AGE_SLOTS as usize) + 1;
+
+/// Parse an `"evict"` record's `"slots"` array (`[[slot, tokens], ...]`). Returns `None` when
+/// `"slots"` is absent or non-array (preexisting compaction format), or `Some(map)` when present.
+pub(crate) fn parse_evict_slots(value: Option<&Value>) -> Option<BTreeMap<i64, u64>> {
+    let arr = value?.as_array()?;
+    let mut slots: BTreeMap<i64, u64> = BTreeMap::new();
+    for pair in arr {
+        let Some(items) = pair.as_array() else {
+            continue;
+        };
+        if items.len() != 2 {
+            continue;
+        }
+        let Some(slot) = items[0].as_i64() else {
+            continue;
+        };
+        let Some(tokens) = items[1].as_u64() else {
+            continue;
+        };
+        if tokens > 0 {
+            let entry = slots.entry(slot).or_insert(0);
+            *entry = entry.saturating_add(tokens);
+        }
+    }
+    Some(slots)
+}
+
 #[derive(Default)]
 struct EvictAccum {
     key: Option<String>,
@@ -2097,6 +2210,7 @@ struct EvictAccum {
     estimated: bool,
     dropped: i64,
     max_seq: i64,
+    slots: BTreeMap<i64, u64>,
 }
 
 /// Pure candidate metadata for reconciling `conversations.db` completed attempts into the ledger.
@@ -2213,13 +2327,35 @@ impl Ledger {
                 continue;
             };
             let covered = self.eviction_covered(sid, gone);
+            let evict_t = self.evicted_ts.get(sid).copied().unwrap_or(0);
+            let slots = if covered {
+                BTreeMap::new()
+            } else {
+                match self.evicted_slots.get(sid) {
+                    Some(Some(existing)) => existing.clone(),
+                    _ => {
+                        let mut migrated = BTreeMap::new();
+                        let tokens = gone
+                            .get("buckets")
+                            .map(value_to_buckets)
+                            .unwrap_or_default()
+                            .total()
+                            .round()
+                            .max(0.0) as u64;
+                        if tokens > 0 && evict_t > 0 {
+                            migrated.insert(evict_t.div_euclid(DAILY_SLOT_MS), tokens);
+                        }
+                        migrated
+                    }
+                }
+            };
             let acc = EvictAccum {
                 key: gone
                     .get("key")
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .or_else(|| self.key_of(sid)),
-                t: self.session_seen.get(sid).copied().unwrap_or(0),
+                t: evict_t.max(self.session_seen.get(sid).copied().unwrap_or(0)),
                 buckets: if covered {
                     Buckets::default()
                 } else {
@@ -2251,6 +2387,7 @@ impl Ledger {
                         .unwrap_or(false),
                 dropped: gone.get("dropped").and_then(Value::as_i64).unwrap_or(0),
                 max_seq: gone.get("maxSeq").and_then(Value::as_i64).unwrap_or(-1),
+                slots,
             };
             evicts.insert(sid.clone(), acc);
             evict_sids.push(sid.clone());
@@ -2290,6 +2427,46 @@ impl Ledger {
                     acc.off += cost.total;
                 }
                 acc.estimated |= rates.estimated;
+                let tokens = s.buckets.total().round().max(0.0) as u64;
+                if tokens > 0 && s.t > 0 {
+                    let entry = acc
+                        .slots
+                        .entry(s.t.div_euclid(DAILY_SLOT_MS))
+                        .or_insert(0);
+                    *entry = entry.saturating_add(tokens);
+                }
+            }
+        }
+
+        let mut max_slot = ordered
+            .iter()
+            .filter(|(_, s)| s.t > 0)
+            .map(|(_, s)| s.t.div_euclid(DAILY_SLOT_MS))
+            .chain(
+                evicts
+                    .values()
+                    .filter(|acc| acc.t > 0)
+                    .map(|acc| acc.t.div_euclid(DAILY_SLOT_MS)),
+            )
+            .max();
+        if max_slot.is_none() {
+            max_slot = evicts
+                .values()
+                .flat_map(|acc| acc.slots.keys().copied())
+                .max();
+        }
+        if let Some(ms) = max_slot {
+            let min_slot = ms.saturating_sub(MAX_DAILY_SLOT_AGE_SLOTS);
+            for acc in evicts.values_mut() {
+                acc.slots
+                    .retain(|&slot, &mut tokens| slot >= min_slot && slot <= ms && tokens > 0);
+                while acc.slots.len() > MAX_SLOTS_PER_EVICT {
+                    if let Some(oldest) = acc.slots.keys().next().copied() {
+                        acc.slots.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
             }
         }
 
@@ -2300,6 +2477,11 @@ impl Ledger {
             let Some(acc) = evicts.get(&sid) else {
                 continue;
             };
+            let slots: Vec<Value> = acc
+                .slots
+                .iter()
+                .map(|(&slot, &tokens)| json!([slot, tokens]))
+                .collect();
             let mut row = json!({
                 "k": "evict",
                 "t": acc.t,
@@ -2311,6 +2493,7 @@ impl Ledger {
                 "estimated": acc.estimated,
                 "dropped": acc.dropped,
                 "maxSeq": acc.max_seq,
+                "slots": slots,
             });
             if let (Some(key), Some(obj)) = (&acc.key, row.as_object_mut()) {
                 obj.insert("key".into(), json!(key));
