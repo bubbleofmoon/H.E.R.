@@ -383,6 +383,8 @@ pub(super) struct SendCall<'a> {
     pub policy: GuardPolicy<'a>,
     /// Quote already resolved by the caller (JS resolves it before the quota for `/api/send/*`).
     pub resolved_quote: Option<(Value, Option<i64>)>,
+    /// Whether this call is eligible to package a long reply as a forward message.
+    pub can_forward: bool,
 }
 
 fn last_tool_send() -> &'static Mutex<StdHashMap<(String, String), i64>> {
@@ -566,6 +568,412 @@ fn approved_group_pre_send_guard(
     Ok(())
 }
 
+enum ForwardAttempt {
+    Done(Result<(u16, Value), (u16, String)>),
+    Fallback {
+        messages: Vec<String>,
+        claimed_tool_send_at: Option<i64>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_forward_send(
+    context: &RuntimeContext,
+    cfg: &Value,
+    ob: &crate::onebot::OneBot,
+    key: &str,
+    kind: &str,
+    id_s: &str,
+    token: &str,
+    flavor: SendFlavor,
+    policy: GuardPolicy<'_>,
+    tool_flag: &str,
+    initial: &Value,
+    joined: &str,
+    chain: std::sync::MutexGuard<'static, ()>,
+) -> ForwardAttempt {
+    use crate::send_outbox::{token_epoch, ItemState};
+
+    let secrets = crate::pipeline::outbound_secrets(context, cfg);
+    let max_node = crate::forward_fmt::max_node_chars(cfg);
+    let (canonical_full, node_parts) =
+        match crate::forward_fmt::prepare_forward_parts(cfg, &secrets, joined, max_node) {
+            Ok(prepared) => prepared,
+            Err(why) => {
+                crate::safe_println!("[console] forward 被哨兵拦下：{why}");
+                return ForwardAttempt::Done(Err((
+                    403,
+                    "内容触及敏感词限制，已拦截该次发送".to_string(),
+                )));
+            }
+        };
+    let forward_msgs = vec![canonical_full.clone()];
+    let turn_scope = if token.is_empty() {
+        String::new()
+    } else {
+        match repeat_guard::admit(context, key, &forward_msgs) {
+            Ok(scope) => scope,
+            Err(err) => return ForwardAttempt::Done(Err(err)),
+        }
+    };
+    let now = now_ms();
+    let epoch = if token.is_empty() {
+        String::new()
+    } else {
+        token_epoch(token)
+    };
+    let mut claimed_tool_send_at: Option<i64> = None;
+    if flavor == SendFlavor::Message {
+        if let Some(blocked) = claim_tool_send(context, cfg, key, now) {
+            return ForwardAttempt::Done(Err((429, blocked)));
+        }
+        claimed_tool_send_at = Some(now);
+    }
+    if let Err(error) = reserve_send_quota(context, cfg, key, 1, now, &epoch) {
+        if let Some(at) = claimed_tool_send_at {
+            release_unsent_tool_claim(context, key, at);
+        }
+        return ForwardAttempt::Done(Err(error));
+    }
+    let (self_id, nickname) = match crate::forward_fmt::resolve_forward_author(context, ob, key) {
+        Ok(author) => author,
+        Err(why) => {
+            release_send_quota(context, key, now, 1);
+            if let Some(at) = claimed_tool_send_at {
+                release_unsent_tool_claim(context, key, at);
+            }
+            return ForwardAttempt::Done(Err((503, why)));
+        }
+    };
+    let nodes = crate::forward_fmt::build_forward_nodes(&node_parts, &self_id, &nickname);
+    let digest = crate::forward_fmt::forward_node_digest(&node_parts);
+    let fields = json!({
+        "kind": "forward",
+        "key": key,
+        "epoch": epoch,
+        "messages": [canonical_full],
+        "delays": [],
+        "replyTo": Value::Null,
+        "atUser": Value::Null,
+        "turnScope": turn_scope,
+        "forwardDigest": digest,
+        "nodeCount": nodes.len()
+    });
+    let recorded = match crate::recorded_send::Recorded::begin(context, now_ms, now, fields) {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            release_send_quota(context, key, now, 1);
+            if let Some(at) = claimed_tool_send_at {
+                release_unsent_tool_claim(context, key, at);
+            }
+            return ForwardAttempt::Done(Err(match error {
+                crate::recorded_send::BeginError::Busy => {
+                    (409, crate::recorded_send::BATCH_BUSY.to_string())
+                }
+                crate::recorded_send::BeginError::Intent(error) => {
+                    (503, format!("发送意图未能持久记录，未发送：{error}"))
+                }
+                crate::recorded_send::BeginError::Muted(text) => {
+                    mute_send_denial(context, cfg, key, token)
+                        .err()
+                        .unwrap_or((403, text))
+                }
+            }));
+        }
+    };
+    let batch_id = recorded.batch_id().to_string();
+    let mut stop: Option<(u16, String)> = None;
+    let mut revision: Option<Value> = None;
+    let mut discard_error: Option<String> = None;
+    if let Err(err) = send_guard_for(context, cfg, key, &epoch, policy, tool_flag) {
+        stop = Some(err);
+    }
+    if stop.is_none() {
+        match console_reply::hold(
+            context,
+            cfg,
+            ob,
+            key,
+            kind,
+            id_s,
+            &epoch,
+            policy,
+            tool_flag,
+            &canonical_full,
+            initial,
+            None,
+        ) {
+            Ok(Some(packet)) => {
+                revision = Some(packet);
+                stop = Some((409, "对方又说了… 待发内容已取消，请修改或重新发送".into()));
+            }
+            Ok(None) => {}
+            Err(err) => stop = Some(err),
+        }
+    }
+    if stop.is_none() {
+        if let Err(err) = send_guard_for(context, cfg, key, &epoch, policy, tool_flag) {
+            stop = Some(err);
+        }
+    }
+    let mut attempt_ms = 0;
+    if stop.is_none() {
+        match recorded.attempt(0, Some(&turn_scope)) {
+            Ok(at) => attempt_ms = at,
+            Err(error) => stop = Some((503, format!("发送意图未能持久记录，未发送：{error}"))),
+        }
+    }
+    if let Some(stop_err) = stop {
+        drop(chain);
+        if let Some(mut rev) = revision {
+            let state = match recorded.superseded(&[0], &stop_err.1) {
+                Ok(()) => ItemState::Superseded,
+                Err(error) => {
+                    discard_error = Some(format!("待发内容取消决定未能持久记录：{error}"));
+                    ItemState::Cancelled
+                }
+            };
+            let states = vec![state];
+            if let Err((s, e)) = finish_send_batch(context, cfg, key, now, 1, &[], false, None) {
+                return ForwardAttempt::Done(Err((
+                    s,
+                    format!("已发送 0 条消息，但运行时状态更新未能确认：{e}"),
+                )));
+            }
+            if let Some(error) = discard_error {
+                return ForwardAttempt::Done(Err((
+                    503,
+                    format!("批次已停止（已发 0 条），{error}"),
+                )));
+            }
+            if let Some(at) = claimed_tool_send_at {
+                release_unsent_tool_claim(context, key, at);
+            }
+            rev["key"] = json!(key);
+            rev["batchId"] = json!(batch_id);
+            rev["sent"] = json!(0);
+            rev["progress"] = crate::send_outbox::progress_json(&batch_id, &states);
+            if let Err(err) = console_reply::publish_revision(context, key, &epoch, &mut rev) {
+                return ForwardAttempt::Done(Err(err));
+            }
+            return ForwardAttempt::Done(Ok((200, rev)));
+        }
+        let record_err = recorded.cancelled(0, Some(&stop_err.1)).err();
+        let states = vec![ItemState::Cancelled];
+        if let Err((s, e)) = finish_send_batch(context, cfg, key, now, 1, &[], false, None) {
+            return ForwardAttempt::Done(Err((
+                s,
+                format!("已发送 0 条消息，但运行时状态更新未能确认：{e}"),
+            )));
+        }
+        if let Some(at) = claimed_tool_send_at {
+            release_unsent_tool_claim(context, key, at);
+        }
+        let mut out = crate::send_outbox::progress_json(&batch_id, &states);
+        out["ok"] = json!(false);
+        let err_msg = match record_err {
+            Some(re) => format!("{}；发送结果未能持久记录：{re}", stop_err.1),
+            None => format!("{}（已发 0 条）", stop_err.1),
+        };
+        out["error"] = json!(err_msg);
+        out["key"] = json!(key);
+        if flavor != SendFlavor::Burst {
+            out["quoted"] = Value::Null;
+        }
+        if flavor == SendFlavor::Message {
+            out["delays"] = json!([]);
+        }
+        if crate::group_mute::active(context, key).is_some() || stop_err.0 == 403 {
+            if let Err((_, text)) = mute_send_denial(context, cfg, key, token) {
+                out["muted"] = json!(true);
+                out["error"] = json!(text);
+            }
+        }
+        return ForwardAttempt::Done(Ok((500, out)));
+    }
+
+    let target = if kind == "private" {
+        crate::onebot::Target::Private(id_s.parse().unwrap_or(0))
+    } else {
+        crate::onebot::Target::Group(id_s.parse().unwrap_or(0))
+    };
+    let history = crate::recorded_send::History { ob, kind, id_s };
+    let (outcome, format_rejection) = ob.send_forward_outcome(&target, &nodes);
+    let settled = recorded.settle(
+        0,
+        attempt_ms,
+        outcome,
+        &history,
+        crate::recorded_send::Proof::Forward {
+            digest: &digest,
+            forward_ids: &[],
+        },
+        &[],
+    );
+    match settled.state {
+        ItemState::Confirmed { .. } => {
+            drop(chain);
+            if let Some(error) = settled.record_error {
+                let _ = finish_send_batch(context, cfg, key, now, 0, &[canonical_full], true, None);
+                return ForwardAttempt::Done(Err((
+                    503,
+                    format!("已发送 1 条消息，但确认结果未能持久记录：{error}"),
+                )));
+            }
+            if let Err((status, error)) =
+                finish_send_batch(context, cfg, key, now, 0, &[canonical_full], true, None)
+            {
+                return ForwardAttempt::Done(Err((
+                    status,
+                    format!("已发送 1 条消息，但运行时状态更新未能确认：{error}"),
+                )));
+            }
+            let mut out = match flavor {
+                SendFlavor::Message => json!({
+                    "ok": true, "key": key, "batchId": batch_id, "sent": 1, "failed": 0,
+                    "delays": [], "quoted": Value::Null, "forward": true, "nodeCount": nodes.len()
+                }),
+                SendFlavor::Burst => json!({
+                    "ok": true, "key": key, "batchId": batch_id, "sent": 1, "failed": 0,
+                    "forward": true, "nodeCount": nodes.len()
+                }),
+                SendFlavor::Direct => json!({
+                    "ok": true, "key": key, "batchId": batch_id, "sent": 1, "failed": 0,
+                    "quoted": Value::Null, "forward": true, "nodeCount": nodes.len()
+                }),
+            };
+            if flavor != SendFlavor::Direct {
+                if let Some(w) = find_cjk_space_warning(&forward_msgs) {
+                    out["warn"] = json!(w);
+                }
+            }
+            crate::safe_println!(
+                "[console] send {key}: 成功转发 1 条（{} 节点）",
+                nodes.len()
+            );
+            crate::activity::append(
+                context,
+                &format!(
+                    "{key} [reserved2] 已以合并转发发出长回复（{} 节点）",
+                    nodes.len()
+                ),
+            );
+            ForwardAttempt::Done(Ok((200, out)))
+        }
+        ItemState::NotCommitted
+            if format_rejection
+                && crate::group_mute::active(context, key).is_none()
+                && settled.record_error.is_none() =>
+        {
+            // Definite non-mute format rejection: release the forward reservation and fall
+            // back to split-text delivery through normal send admission and outbox accounting.
+            if let Err((status, error)) =
+                finish_send_batch(context, cfg, key, now, 1, &[], false, None)
+            {
+                return ForwardAttempt::Done(Err((status, format!("发送状态清理失败：{error}"))));
+            }
+            drop(recorded);
+            drop(chain);
+            let max_chars = crate::settings::send::MAX_CHARS.integer(cfg) as usize;
+            let max_msgs = crate::settings::send::BURST_MAX.integer(cfg) as usize;
+            let parts: Vec<String> = crate::onebot::split_message(&canonical_full, max_chars)
+                .into_iter()
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .collect();
+            if parts.is_empty() {
+                if let Some(at) = claimed_tool_send_at {
+                    release_unsent_tool_claim(context, key, at);
+                }
+                return ForwardAttempt::Done(Err((400, "归一化后没有可发送的消息".into())));
+            }
+            if parts.len() > 1
+                && crate::settings::send::TextBatch::configured(cfg)
+                    == crate::settings::send::TextBatch::Single
+            {
+                if let Some(at) = claimed_tool_send_at {
+                    release_unsent_tool_claim(context, key, at);
+                }
+                return ForwardAttempt::Done(Err((
+                    403,
+                    "未开启分段发送，请把内容并作一条发出".to_string(),
+                )));
+            }
+            if parts.len() > max_msgs {
+                if let Some(at) = claimed_tool_send_at {
+                    release_unsent_tool_claim(context, key, at);
+                }
+                return ForwardAttempt::Done(Err((400, format!("最多发送 {max_msgs} 条"))));
+            }
+            for part in &parts {
+                if let Some(why) =
+                    crate::pipeline::configured_outbound_violation(cfg, part, &secrets)
+                {
+                    if let Some(at) = claimed_tool_send_at {
+                        release_unsent_tool_claim(context, key, at);
+                    }
+                    crate::safe_println!("[console] forward-fallback 被哨兵拦下：{why}");
+                    return ForwardAttempt::Done(Err((
+                        403,
+                        "内容触及敏感词限制，已拦截该次发送".to_string(),
+                    )));
+                }
+            }
+            ForwardAttempt::Fallback {
+                messages: parts,
+                claimed_tool_send_at,
+            }
+        }
+        other_state => {
+            drop(chain);
+            let release = if matches!(other_state, ItemState::NotCommitted) {
+                1
+            } else {
+                0
+            };
+            if let Err((status, error)) =
+                finish_send_batch(context, cfg, key, now, release, &[], false, None)
+            {
+                return ForwardAttempt::Done(Err((
+                    status,
+                    format!("已发送 0 条消息，但运行时状态更新未能确认：{error}"),
+                )));
+            }
+            let states = vec![other_state];
+            let mut out = crate::send_outbox::progress_json(&batch_id, &states);
+            out["ok"] = json!(false);
+            let error_text = match (&settled.error, &settled.record_error) {
+                (Some(e), Some(re)) => {
+                    format!("发送失败（已发 0 条）：{e}；发送结果未能持久记录：{re}")
+                }
+                (Some(e), None) => format!("发送失败（已发 0 条）：{e}"),
+                (None, Some(re)) => format!("发送结果未能持久记录：{re}"),
+                (None, None) => "发送失败（已发 0 条）".to_string(),
+            };
+            out["error"] = json!(error_text);
+            out["key"] = json!(key);
+            if flavor != SendFlavor::Burst {
+                out["quoted"] = Value::Null;
+            }
+            if flavor == SendFlavor::Message {
+                out["delays"] = json!([]);
+            }
+            if crate::group_mute::active(context, key).is_some()
+                || settled
+                    .error
+                    .as_deref()
+                    .is_some_and(crate::onebot::is_mute_refusal)
+            {
+                if let Err((_, text)) = mute_send_denial(context, cfg, key, token) {
+                    out["muted"] = json!(true);
+                    out["error"] = json!(text);
+                }
+            }
+            ForwardAttempt::Done(Ok((500, out)))
+        }
+    }
+}
+
 /// Everything after the request-specific validation: quota reservation (persisted before any request),
 /// quote resolution, the durable intent record, item-by-item sending with the validity check before each
 /// item, and settlement of the conversation state.
@@ -576,7 +984,7 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
         .filter(|m| !m.is_empty()).collect();
     if normalized.is_empty() { return Err((400, "归一化后没有可发送的消息".into())); }
     use crate::settings::send::{BURST_MIN_MS, GAP_BASE, GAP_MAX, GAP_PER_CHAR};
-    let (messages, at_user, flavor, policy) = (&normalized, call.at_user, call.flavor, call.policy);
+    let (at_user, flavor, policy) = (call.at_user, call.flavor, call.policy);
     mute_send_denial(context, cfg, key, token)?;
     let ob = onebot_for_runtime(context, cfg).map_err(|error| (503, error))?;
     let initial = ConversationState::for_runtime(context)
@@ -588,6 +996,52 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
         .load_config()
         .map_err(|_| (503, "send settings are unavailable".to_string()))?;
     let cfg = &fresh;
+    let tool_flag = match flavor {
+        SendFlavor::Message => "sendMessage",
+        SendFlavor::Burst => "sendBurst",
+        SendFlavor::Direct if kind == "private" => "sendPrivate",
+        SendFlavor::Direct if !call.reply_ref.is_empty() => "reply",
+        SendFlavor::Direct => "sendGroup",
+    };
+
+    let joined_for_forward = if call.can_forward
+        && call.reply_ref.is_empty()
+        && at_user.is_none()
+        && !matches!(policy, GuardPolicy::ApprovedGroup { .. })
+    {
+        let joined = crate::outbound_message::normalize(&normalized.join("\n"));
+        crate::forward_fmt::should_forward_long_reply(context, cfg, key, &joined).then_some(joined)
+    } else {
+        None
+    };
+
+    let (chain, fallback_messages, claimed_tool_send_at) = if let Some(joined) = joined_for_forward
+    {
+        match try_forward_send(
+            context, cfg, &ob, key, kind, id_s, token, flavor, policy, tool_flag, &initial,
+            &joined, chain,
+        ) {
+            ForwardAttempt::Done(result) => return result,
+            ForwardAttempt::Fallback {
+                messages: parts,
+                claimed_tool_send_at: claimed,
+            } => (send_chain(), Some(parts), claimed),
+        }
+    } else {
+        (chain, None, None)
+    };
+
+    let text_messages = match fallback_messages {
+        Some(parts) => parts,
+        None => {
+            if call.can_forward {
+                prepare_text_batch(context, cfg, normalized, "send")?
+            } else {
+                normalized
+            }
+        }
+    };
+    let messages = &text_messages;
     let mut turn_scope = match policy {
         GuardPolicy::ApprovedGroup { turn, authorized } => {
             approved_group_pre_send_guard(context, cfg, key, &messages[0], authorized)?;
@@ -643,9 +1097,9 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
             }
         }
     }
-    let now = now_ms();
+    let now = claimed_tool_send_at.unwrap_or_else(now_ms);
     let mut epoch = if token.is_empty() { String::new() } else { token_epoch(token) };
-    if flavor == SendFlavor::Message {
+    if flavor == SendFlavor::Message && claimed_tool_send_at.is_none() {
         // All checks passed and the send is about to start: the duplicate window opens now (JS markToolSend).
         if let Some(blocked) = claim_tool_send(context, cfg, key, now) {
             return Err((429, blocked));
@@ -815,6 +1269,58 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
     Ok((200, out))
 }
 
+/// Validate inbound send messages when forward packaging is allowed, permitting long joined
+/// replies to pass through into forward packaging when enabled for `storage_key`.
+pub(super) fn prepare_send_messages(
+    context: &RuntimeContext,
+    cfg: &Value,
+    storage_key: &str,
+    messages: Vec<String>,
+    allow_forward: bool,
+    what: &str,
+) -> Result<(Vec<String>, bool), (u16, String)> {
+    use crate::settings::send::{TextBatch, BURST_MAX};
+
+    let policy = TextBatch::configured(cfg);
+    if messages.len() > 1 && policy == TextBatch::Single {
+        return Err((403, "未开启分段发送，请把内容并作一条发出".to_string()));
+    }
+    let max_msgs = BURST_MAX.integer(cfg) as usize;
+    if messages.len() > max_msgs {
+        return Err((400, format!("最多发送 {max_msgs} 条")));
+    }
+    let secrets = crate::pipeline::outbound_secrets(context, cfg);
+    for message in &messages {
+        if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, message, &secrets) {
+            crate::safe_println!("[console] {what} 被哨兵拦下：{why}");
+            return Err((403, "内容触及敏感词限制，已拦截该次发送".to_string()));
+        }
+    }
+    if allow_forward
+        && crate::settings::send::forward_long_replies_enabled(context, cfg, storage_key)
+    {
+        let normalized: Vec<String> = messages
+            .iter()
+            .map(|m| crate::outbound_message::normalize(m))
+            .filter(|m| !m.is_empty())
+            .collect();
+        if normalized.is_empty() {
+            return Err((400, "归一化后没有可发送的消息".into()));
+        }
+        let joined = crate::outbound_message::normalize(&normalized.join("\n"));
+        if crate::forward_fmt::should_forward_long_reply(context, cfg, storage_key, &joined) {
+            if let Some(why) =
+                crate::pipeline::configured_outbound_violation(cfg, &joined, &secrets)
+            {
+                crate::safe_println!("[console] {what} 被哨兵拦下：{why}");
+                return Err((403, "内容触及敏感词限制，已拦截该次发送".to_string()));
+            }
+            return Ok((vec![joined], true));
+        }
+    }
+    prepare_text_batch(context, cfg, messages, what).map(|m| (m, false))
+}
+
 /// Validate the text parts and the final bubbles before running any send.
 pub(super) fn prepare_text_batch(
     context: &RuntimeContext,
@@ -893,8 +1399,9 @@ fn burst_inner(context: &RuntimeContext, cfg: &Value, headers: &HashMap<String, 
     if silent_blocks_send(context, cfg, &key)? {
         return Err((403, "当前处于静默状态，暂停对外发送".to_string()));
     }
-    let messages = prepare_text_batch(context, cfg, messages, "send-burst")?;
     let storage_key = canonical_v2_key(&key).ok_or((400, format!("无效的会话 key：{key}")))?;
+    let (messages, can_forward) =
+        prepare_send_messages(context, cfg, &storage_key, messages, true, "send-burst")?;
     let call = SendCall {
         key: &storage_key,
         kind,
@@ -908,6 +1415,7 @@ fn burst_inner(context: &RuntimeContext, cfg: &Value, headers: &HashMap<String, 
         flavor: SendFlavor::Burst,
         policy: GuardPolicy::Reserved2,
         resolved_quote: None,
+        can_forward,
     };
     let (status, mut out) = execute_send(context, cfg, &call)?;
     out["key"] = json!(key);
@@ -1006,15 +1514,14 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
         };
         resolved_quote = Some((info, real.trim().parse::<i64>().ok()));
     }
-    let max_chars = crate::settings::send::MAX_CHARS.integer(cfg);
-    if message.encode_utf16().count() as i64 > max_chars {
-        return Err((400, format!("单条文本长度上限为 {max_chars} 字")));
-    }
-    let secrets = crate::pipeline::outbound_secrets(context, cfg);
-    if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, &message, &secrets) {
-        crate::safe_println!("[console] send 被哨兵拦下：{why}");
-        return Err((403, "内容触及敏感词限制，已拦截该次发送".to_string()));
-    }
+    let (messages, can_forward) = prepare_send_messages(
+        context,
+        cfg,
+        &storage_key,
+        vec![message],
+        !reply_present && at_user.is_none(),
+        "send",
+    )?;
     if token.is_empty() {
         // Closed-agent (administrator chat) sends carry no session token; JS creates the conversation lazily.
         ConversationState::for_runtime(context).update_document(|doc| {
@@ -1029,7 +1536,7 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
         kind,
         id_s,
         token: &token,
-        messages: vec![message],
+        messages,
         reply_ref: String::new(),
         at_user,
         gap_mode: "auto",
@@ -1037,6 +1544,7 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
         flavor: SendFlavor::Direct,
         policy: GuardPolicy::Reserved2OrClosedAgent,
         resolved_quote,
+        can_forward,
     };
     let (status, mut out) = execute_send(context, cfg, &call)?;
     out["key"] = json!(key);

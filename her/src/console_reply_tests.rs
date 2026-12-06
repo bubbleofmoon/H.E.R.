@@ -61,6 +61,7 @@ mod hf119 {
                 flavor: agent::SendFlavor::Message,
                 policy: GuardPolicy::Reserved2,
                 resolved_quote: None,
+                can_forward: false,
             },
         )
         .unwrap()
@@ -674,6 +675,7 @@ mod hf119 {
                         flavor: agent::SendFlavor::Message,
                         policy: GuardPolicy::Reserved2,
                         resolved_quote: None,
+                        can_forward: false,
                     },
                 )
             }

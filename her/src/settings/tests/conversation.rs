@@ -592,7 +592,12 @@ fn conversation_settings_registry_agrees_with_the_engine_reader() {
         assert!(globals.iter().all(|global| global.key != setting.key), "{} is not a global key", setting.key);
         assert!(crate::settings::find(setting.key).is_none(), "{} is not a global setting", setting.key);
         assert_eq!(crate::settings::find_conversation(setting.key).map(|found| found.key), Some(setting.key));
-        assert!(globals.iter().any(|global| global.key == setting.global.key), "{}: its global setting is registered", setting.key);
+        assert!(
+            setting.key == "conversation.forwardLongReplies"
+                || globals.iter().any(|global| global.key == setting.global.key),
+            "{}: its global setting is registered",
+            setting.key
+        );
         assert!(!setting.global.chat, "{}: never chat-writable", setting.key);
         assert!(!setting.label.is_empty() && !setting.hint.is_empty(), "{}", setting.key);
     }
@@ -648,6 +653,17 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
                 "kind": {"type": "switch"},
                 "default": false,
                 "global": crate::settings::VOICE_TTS_ENABLED.key,
+            },
+            {
+                "key": crate::settings::CONVERSATION_FORWARD_LONG_REPLIES.key,
+                "scope": "conversation",
+                "group": "send limits",
+                "label": crate::settings::CONVERSATION_FORWARD_LONG_REPLIES.label,
+                "hint": crate::settings::CONVERSATION_FORWARD_LONG_REPLIES.hint,
+                "applies": "live",
+                "kind": {"type": "choice", "options": ["inherit", "on", "off"]},
+                "default": "inherit",
+                "global": "conversation.forwardLongReplies",
             }
         ]),
         "the list names the conversation scope"
@@ -658,6 +674,7 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
             ROUTE: {"stored": null, "storedNone": false, "value": null},
             "conversation.voiceTranscription": {"stored": null, "storedNone": false, "value": false},
             "conversation.voiceTts": {"stored": null, "storedNone": false, "value": false},
+            "conversation.forwardLongReplies": {"stored": null, "storedNone": false, "value": "inherit"},
         }}])
     );
     assert!(body["note"].as_str().unwrap().contains("harness"), "the page explains the setting: {body}");
@@ -668,6 +685,56 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
     assert_eq!(entry["settings"][ROUTE], json!({"stored": "primary", "storedNone": false, "value": "primary"}), "the next list shows the new value");
     let routes = include_str!("../../console_settings/conversation.rs");
     assert!(!routes.contains("write_atomic(RuntimeArea::Config"), "console_settings/conversation.rs writes config.json itself");
+}
+
+#[test]
+fn forward_long_replies_conversation_setting_resolves_inherit_only_for_owner_private() {
+    let (_root, context) = access_fixture("forward long replies conversation setting");
+    let cfg = context.load_config().unwrap();
+
+    // Default / inherit resolves on ONLY for private:<ownerQQ>.
+    assert!(crate::settings::send::forward_long_replies_enabled(&context, &cfg, OWNER_CHAT));
+    assert!(!crate::settings::send::forward_long_replies_enabled(&context, &cfg, KEPT_GROUP));
+    assert!(!crate::settings::send::forward_long_replies_enabled(&context, &cfg, "private:99999"));
+
+    // Without ownerQQ configured, inherit stays off.
+    let mut no_owner = cfg.clone();
+    no_owner.as_object_mut().unwrap().remove("ownerQQ");
+    assert!(!crate::settings::send::resolve_forward_long_replies(&no_owner, Some("inherit"), OWNER_CHAT));
+
+    // Set group -> on and owner private -> off via console routes.
+    let (status, body) = post(
+        &context,
+        "/api/settings/conversation/set",
+        json!({"conversation": KEPT_GROUP, "setting": "conversation.forwardLongReplies", "value": "on"}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(crate::settings::send::forward_long_replies_enabled(&context, &cfg, KEPT_GROUP));
+
+    let (status, body) = post(
+        &context,
+        "/api/settings/conversation/set",
+        json!({"conversation": OWNER_CHAT, "setting": "conversation.forwardLongReplies", "value": "off"}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(!crate::settings::send::forward_long_replies_enabled(&context, &cfg, OWNER_CHAT));
+
+    // Reject invalid choice values.
+    let (status, body) = post(
+        &context,
+        "/api/settings/conversation/set",
+        json!({"conversation": KEPT_GROUP, "setting": "conversation.forwardLongReplies", "value": "yes"}),
+    );
+    assert_eq!(status, 400, "{body}");
+
+    // Reset restores inherit behavior.
+    let (status, body) = post(
+        &context,
+        "/api/settings/conversation/reset",
+        json!({"conversation": KEPT_GROUP, "setting": "conversation.forwardLongReplies"}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(!crate::settings::send::forward_long_replies_enabled(&context, &cfg, KEPT_GROUP));
 }
 
 #[test]

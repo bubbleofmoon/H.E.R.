@@ -199,3 +199,39 @@ fn gateway_kind_setting_sets_resets_overlays_and_refuses_invalid() {
         "{set_res}"
     );
 }
+
+#[test]
+fn forward_long_replies_settings_have_exact_keys_defaults_and_bounds() {
+    let min_chars = crate::settings::find("send.forwardLongReplies.minChars")
+        .expect("send.forwardLongReplies.minChars is registered");
+    assert_eq!(min_chars.pointer, "/socialV2/send/forwardLongReplies/minChars");
+    assert_eq!(min_chars.applies, "live");
+    assert!(!min_chars.chat);
+    assert_eq!(min_chars.default_value(), json!(800));
+    assert_eq!(min_chars.read(&json!({})), json!(800));
+    assert!(min_chars.normalize(&json!(200)).is_some());
+    assert!(min_chars.normalize(&json!(10_000)).is_some());
+    assert!(min_chars.normalize(&json!(199)).is_none());
+    assert!(min_chars.normalize(&json!(10_001)).is_none());
+
+    let max_node = crate::settings::find("send.forwardLongReplies.maxNodeChars")
+        .expect("send.forwardLongReplies.maxNodeChars is registered");
+    assert_eq!(max_node.pointer, "/socialV2/send/forwardLongReplies/maxNodeChars");
+    assert_eq!(max_node.applies, "live");
+    assert!(!max_node.chat);
+    assert_eq!(max_node.default_value(), json!(1500));
+    assert_eq!(max_node.read(&json!({})), json!(1500));
+    assert!(max_node.normalize(&json!(200)).is_some());
+    assert!(max_node.normalize(&json!(10_000)).is_some());
+    assert!(max_node.normalize(&json!(199)).is_none());
+    assert!(max_node.normalize(&json!(10_001)).is_none());
+
+    for forbidden in [
+        "send.forwardLongReplies.enabled",
+        "send.forwardLongReplies.thresholdChars",
+        "send.forwardLongReplies.maxSegmentChars",
+        "send.forwardLongReplies.previewChars",
+    ] {
+        assert!(crate::settings::find(forbidden).is_none(), "must not invent {forbidden}");
+    }
+}

@@ -641,7 +641,8 @@ export async function fetchModelRoutes(): Promise<ModelRoutesResponse> {
 export type ConversationSettingKey =
   | 'conversation.route'
   | 'conversation.voiceTranscription'
-  | 'conversation.voiceTts';
+  | 'conversation.voiceTts'
+  | 'conversation.forwardLongReplies';
 
 export async function setConversationSetting(
   conversation: string,

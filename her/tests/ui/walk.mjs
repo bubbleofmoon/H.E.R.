@@ -317,6 +317,9 @@ export const walks = {
       const ttsSelect = drawer.getByLabel('单会话语音合成');
       await usable(ttsSelect);
       assert.equal(await ttsSelect.inputValue(), '');
+      const fwdSelect = drawer.getByLabel('单会话长回复合并转发');
+      await usable(fwdSelect);
+      assert.equal(await fwdSelect.inputValue(), '');
     },
     'settings-set': async ({ page }) => {
       const drawer = inspectorDrawer(page);
@@ -341,6 +344,16 @@ export const walks = {
           assert.equal(body.conversation, GROUP_KEY);
           assert.equal(body.setting, 'conversation.voiceTts');
           assert.equal(body.value, true);
+        });
+      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
+      await drawer.getByLabel('单会话长回复合并转发').selectOption('on');
+      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
+        'POST', '/api/settings/conversation/set', 200, true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.conversation, GROUP_KEY);
+          assert.equal(body.setting, 'conversation.forwardLongReplies');
+          assert.equal(body.value, 'on');
         });
       await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
     },
@@ -379,6 +392,16 @@ export const walks = {
           assert.equal(body.setting, 'conversation.voiceTts');
         });
       await page.waitForFunction(el => el.value === '', await ttsSelect.elementHandle());
+      const fwdSelect = drawer.getByLabel('单会话长回复合并转发');
+      await fwdSelect.selectOption('');
+      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
+        'POST', '/api/settings/conversation/reset', 200, true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.conversation, GROUP_KEY);
+          assert.equal(body.setting, 'conversation.forwardLongReplies');
+        });
+      await page.waitForFunction(el => el.value === '', await fwdSelect.elementHandle());
     },
   },
 
