@@ -15,6 +15,7 @@ const SECRET: &str = "synthetic-model-key-238";
 #[derive(Clone)]
 enum Kind {
     Answer(&'static str),
+    AnswerWithHeaders(&'static str, &'static str),
     Refusal,
     Status(u16, &'static str),
 }
@@ -116,6 +117,7 @@ fn answer(mut stream: std::net::TcpStream, queues: &Queues, log: &Mutex<Vec<Stri
     };
     let (status, headers, text) = match reply.kind {
         Kind::Answer(content) => (200, "", completion(content, "stop")),
+        Kind::AnswerWithHeaders(content, headers) => (200, headers, completion(content, "stop")),
         Kind::Refusal => (200, "", completion("", "content_filter")),
         Kind::Status(code, headers) => {
             (code, headers, json!({"error": {"message": "fixture failure", "type": "fixture"}}).to_string())
@@ -494,4 +496,105 @@ fn digest_walk_concurrent_walks_both_answer_and_mark_their_routes() {
     }
     assert_eq!(fixture.health(), ["a=failed", "b=ok"], "both walks' routes are marked in route health");
     assert!(fixture.records("route-failed").is_empty());
+}
+
+#[test]
+fn one_shot_success_headers_preserve_extend_and_reset_only_own_pool_without_leaking_headers() {
+    let relay = Relay::start(vec![
+        (
+            "openai/gpt-4o",
+            at_once(Kind::AnswerWithHeaders(
+                "one-shot-exhausted-ok",
+                "x-ratelimit-remaining: 0\r\nRetry-After: 900\r\nX-Raw-OneShot-Header: secret-oneshot-15\r\n",
+            )),
+        ),
+        (
+            "openai/gpt-4o",
+            at_once(Kind::AnswerWithHeaders(
+                "one-shot-extend-ok",
+                "Retry-After: 1800\r\n",
+            )),
+        ),
+        (
+            "openai/gpt-4o",
+            at_once(Kind::AnswerWithHeaders(
+                "one-shot-healthy-ok",
+                "x-ratelimit-remaining: 9\r\n",
+            )),
+        ),
+    ]);
+    let cfg_routes = json!({
+        "harness": {
+            "routes": [
+                { "id": "a", "model": "openai/gpt-4o" },
+                { "id": "b", "model": "anthropic/claude-3-5-sonnet" }
+            ]
+        }
+    });
+    let fixture = Fixture::new("oneshot-qb-headers", &relay, cfg_routes);
+    let route = routes::ModelRoute::from_runtime(&fixture.context, &fixture.cfg).unwrap();
+    let pool_a = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[0].spec);
+    let pool_b = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[1].spec);
+    assert_ne!(pool_a, pool_b);
+
+    let seed_ms = crate::parity_clock::now_ms() as i64;
+    crate::quota_backoff::record_quota_signal(
+        &fixture.context,
+        &fixture.cfg,
+        &pool_b,
+        crate::quota_backoff::QuotaSignal {
+            reason: "429",
+            retry_after_ms: None,
+        },
+        seed_ms,
+    )
+    .unwrap();
+
+    // 1. Exhausted success returns its answer and sets backoff on pool_a only.
+    assert_eq!(
+        fixture.walk(Duration::from_secs(10)).complete("system", "input-1"),
+        Ok("one-shot-exhausted-ok".to_string())
+    );
+    let now_ms = crate::parity_clock::now_ms() as i64;
+    let backed_a1 = crate::quota_backoff::is_backed_off(&fixture.context, &fixture.cfg, &pool_a, now_ms)
+        .expect("x-ratelimit-remaining: 0 on HTTP 200 one-shot must back off pool_a");
+    assert_eq!(backed_a1.hits, 1);
+    assert_eq!(backed_a1.reason, "x-ratelimit-remaining:0");
+    assert!(backed_a1.remaining_ms >= 800_000, "{backed_a1:?}");
+    let backed_b1 = crate::quota_backoff::is_backed_off(&fixture.context, &fixture.cfg, &pool_b, now_ms)
+        .expect("separate pool_b must remain backed off");
+    assert_eq!(backed_b1.hits, 1);
+
+    // 2. Subsequent successful one-shot with Retry-After preserves and extends pool_a backoff.
+    assert_eq!(
+        fixture.walk(Duration::from_secs(10)).complete("system", "input-2"),
+        Ok("one-shot-extend-ok".to_string())
+    );
+    let now_ms2 = crate::parity_clock::now_ms() as i64;
+    let backed_a2 = crate::quota_backoff::is_backed_off(&fixture.context, &fixture.cfg, &pool_a, now_ms2)
+        .expect("Retry-After on HTTP 200 one-shot must extend pool_a backoff");
+    assert_eq!(backed_a2.hits, 2);
+    assert_eq!(backed_a2.reason, "retry-after");
+    assert!(backed_a2.until_ms > backed_a1.until_ms && backed_a2.remaining_ms >= 1_700_000, "{backed_a2:?}");
+
+    // 3. Healthy one-shot completion clears only pool_a, leaving pool_b intact.
+    assert_eq!(
+        fixture.walk(Duration::from_secs(10)).complete("system", "input-3"),
+        Ok("one-shot-healthy-ok".to_string())
+    );
+    let now_ms3 = crate::parity_clock::now_ms() as i64;
+    assert!(
+        crate::quota_backoff::is_backed_off(&fixture.context, &fixture.cfg, &pool_a, now_ms3).is_none(),
+        "healthy completion on pool_a must clear pool_a backoff"
+    );
+    let backed_b3 = crate::quota_backoff::is_backed_off(&fixture.context, &fixture.cfg, &pool_b, now_ms3)
+        .expect("healthy completion on pool_a must leave separate pool_b backed off");
+    assert_eq!(backed_b3.hits, 1);
+    assert_eq!(relay.asked(), ["openai/gpt-4o", "openai/gpt-4o", "openai/gpt-4o"]);
+
+    for path in ["data/quota-backoff.json", "data/run-record.jsonl", "data/token-usage-rust.jsonl"] {
+        let content = std::fs::read_to_string(fixture.root.join(path)).unwrap_or_default();
+        assert!(!content.contains("X-Raw-OneShot-Header"), "raw header leaked to {path}");
+        assert!(!content.contains("secret-oneshot-15"), "raw header value leaked to {path}");
+    }
 }

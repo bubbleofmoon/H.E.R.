@@ -320,6 +320,7 @@ enum ModelFailure {
     Stopped {
         reason: String,
         end: Box<StreamEnd>,
+        quota_signal: Option<crate::quota_backoff::QuotaSignal>,
     },
     Terminal {
         reason: String,
@@ -1036,6 +1037,7 @@ fn missed_step(
     response_usage: Option<Option<Usage>>,
     tokens_charged: u32,
     request_bytes: usize,
+    quota_signal: Option<crate::quota_backoff::QuotaSignal>,
 ) -> routes::StepResult<TurnStepOutput> {
     let miss = if class == "empty-response" {
         routes::Miss::Empty
@@ -1055,7 +1057,7 @@ fn missed_step(
         request_bytes,
         message_refs,
         observe_health: true,
-        quota_signal: None,
+        quota_signal,
     }
 }
 
@@ -1510,8 +1512,8 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 self.cancelled,
             )
             .await;
-            let end = match outcome {
-                Ok(end) => end,
+            let (end, quota_signal) = match outcome {
+                Ok(result) => result,
                 Err(ModelFailure::Cancelled(end)) => {
                     return routes::StepResult::Abort {
                         abort: routes::StepAbort::Cancelled,
@@ -1519,7 +1521,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         tokens_charged: 0,
                     };
                 }
-                Err(ModelFailure::Stopped { reason, end }) => {
+                Err(ModelFailure::Stopped { reason, end, quota_signal }) => {
                     let response_usage = Some(end.captured_usage.clone());
                     let tokens_charged = match charge_of(&end) {
                         Ok(charged) => charged,
@@ -1532,7 +1534,15 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         }
                     };
                     let class = crate::model_failure::Failure::classify("", &reason).class;
-                    return missed_step(class, reason, &kept, response_usage, tokens_charged, request_bytes);
+                    return missed_step(
+                        class,
+                        reason,
+                        &kept,
+                        response_usage,
+                        tokens_charged,
+                        request_bytes,
+                        quota_signal,
+                    );
                 }
                 Err(ModelFailure::Dropped(reason)) => {
                     return routes::StepResult::Missed {
@@ -1560,11 +1570,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 }
                 Err(ModelFailure::Terminal { reason, quota_signal }) => {
                     let class = crate::model_failure::Failure::classify("", &reason).class;
-                    let mut step = missed_step(class, reason, &kept, None, 0, request_bytes);
-                    if let routes::StepResult::Missed { quota_signal: ref mut slot, .. } = step {
-                        *slot = quota_signal;
-                    }
-                    return step;
+                    return missed_step(class, reason, &kept, None, 0, request_bytes, quota_signal);
                 }
             };
             let response_usage = Some(end.captured_usage.clone());
@@ -1618,6 +1624,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         response_usage,
                         tokens_charged,
                         request_bytes,
+                        quota_signal,
                     );
                 }
             }
@@ -1632,6 +1639,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 value: TurnStepOutput { event, calls },
                 response_usage,
                 tokens_charged,
+                quota_signal,
             }
         })
     }
@@ -1695,6 +1703,13 @@ fn charge_of(end: &StreamEnd) -> Result<u32, &'static str> {
     }
 }
 
+fn take_stream_quota(end: &mut StreamEnd) -> Option<crate::quota_backoff::QuotaSignal> {
+    end.captured_response_headers
+        .take()
+        .as_ref()
+        .and_then(routes::quota_signal_from_headers)
+}
+
 /// One model request on `route`; `max_tokens` is already capped by the route's limit.
 async fn model_step(
     client: &Client,
@@ -1705,17 +1720,15 @@ async fn model_step(
     max_tokens: u32,
     image_input: bool,
     cancelled: &watch::Receiver<bool>,
-) -> Result<StreamEnd, ModelFailure> {
+) -> Result<(StreamEnd, Option<crate::quota_backoff::QuotaSignal>), ModelFailure> {
     // The pinned adapter drops delta.refusal. Preserve only its presence at the wire
     // boundary; never retain the provider's refusal text in diagnostics or history.
     let refused = Arc::new(AtomicBool::new(false));
     let refusal_flag = refused.clone();
     let mut options = ChatOptions::default()
         .with_max_tokens(max_tokens)
-        .with_capture_content(true)
-        .with_capture_tool_calls(true)
-        .with_capture_reasoning_content(true)
-        .with_capture_usage(true)
+        .with_stream_accumulation(true)
+        .with_include_usage(true)
         .with_raw_frame_fn(move |_, frame| {
             if frame
                 .json()
@@ -1756,6 +1769,7 @@ async fn model_step(
         .map_err(|error| model_error(error, credentials))?;
     let mut cancel = routes::Cancellation::from_watch(cancelled.clone());
     let mut end = None;
+    let mut end_quota_signal = None;
     loop {
         let next = tokio::select! { biased;
             event = response.stream.next() => event,
@@ -1767,7 +1781,10 @@ async fn model_step(
             break;
         };
         match event {
-            Ok(ChatStreamEvent::End(value)) => end = Some(value),
+            Ok(ChatStreamEvent::End(mut value)) => {
+                end_quota_signal = take_stream_quota(&mut value);
+                end = Some(value);
+            }
             Ok(_) => {}
             // A refusal already seen is the answer's failure, whatever the stream does after it.
             Err(_) if refused.load(Ordering::SeqCst) => break,
@@ -1782,6 +1799,7 @@ async fn model_step(
             Some(end) => ModelFailure::Stopped {
                 reason,
                 end: Box::new(end),
+                quota_signal: end_quota_signal,
             },
             None => reason.into(),
         });
@@ -1795,6 +1813,7 @@ async fn model_step(
         return Err(ModelFailure::Stopped {
             reason: crate::model_failure::Failure::new("refusal", "MODEL_REFUSAL").summary(),
             end: Box::new(end),
+            quota_signal: end_quota_signal,
         });
     }
     if !matches!(
@@ -1804,9 +1823,10 @@ async fn model_step(
         return Err(ModelFailure::Stopped {
             reason: crate::model_failure::Failure::new("backend", "UNSAFE_FINISH_REASON").summary(),
             end: Box::new(end),
+            quota_signal: end_quota_signal,
         });
     }
-    Ok(end)
+    Ok((end, end_quota_signal))
 }
 
 fn model_error(error: genai::Error, credentials: &[String]) -> ModelFailure {

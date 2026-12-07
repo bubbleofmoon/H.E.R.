@@ -835,6 +835,54 @@ pub(crate) fn select_start(
     route.start = with_memory(&scope_of(context), |memory| memory.start(&key, len, Instant::now()));
 }
 
+fn parse_quota_header_values(
+    milliseconds: Option<&str>,
+    seconds: Option<&str>,
+    ratelimit_remaining: Option<&str>,
+) -> (Option<Duration>, bool) {
+    let wait = retry_after(milliseconds, seconds);
+    let ratelimit_zero = ratelimit_remaining.is_some_and(|raw| raw.trim() == "0");
+    (wait, ratelimit_zero)
+}
+
+fn quota_signal_from_parsed(
+    wait: Option<Duration>,
+    ratelimit_zero: bool,
+) -> Option<crate::quota_backoff::QuotaSignal> {
+    let retry_after_ms = wait.map(|d| d.as_millis().min(i64::MAX as u128) as i64);
+    if ratelimit_zero {
+        Some(crate::quota_backoff::QuotaSignal {
+            reason: "x-ratelimit-remaining:0",
+            retry_after_ms,
+        })
+    } else if wait.is_some_and(|d| !d.is_zero()) {
+        Some(crate::quota_backoff::QuotaSignal {
+            reason: "retry-after",
+            retry_after_ms,
+        })
+    } else {
+        None
+    }
+}
+
+fn is_actionable_retry_quota_signal(sig: &crate::quota_backoff::QuotaSignal) -> bool {
+    sig.reason == "x-ratelimit-remaining:0"
+        || (sig.reason == "retry-after" && sig.retry_after_ms.is_some_and(|ms| ms > 0))
+}
+
+/// Extracts any quota-backoff signal (`x-ratelimit-remaining: 0` or `retry-after[-ms]`) from
+/// `genai::Headers` on an HTTP response without exposing raw headers.
+pub(crate) fn quota_signal_from_headers(
+    headers: &genai::Headers,
+) -> Option<crate::quota_backoff::QuotaSignal> {
+    let (wait, ratelimit_zero) = parse_quota_header_values(
+        headers.get("retry-after-ms"),
+        headers.get("retry-after"),
+        headers.get("x-ratelimit-remaining"),
+    );
+    quota_signal_from_parsed(wait, ratelimit_zero)
+}
+
 /// The wait a failed response asks for (`retry_after`) and whether `x-ratelimit-remaining: 0` is present,
 /// through the streaming wrapper.
 pub(crate) fn quota_headers(error: &genai::Error) -> (Option<Duration>, bool) {
@@ -846,14 +894,11 @@ pub(crate) fn quota_headers(error: &genai::Error) -> (Option<Duration>, bool) {
     let Some(headers) = error.headers() else {
         return (None, false);
     };
-    let milliseconds = headers.get("retry-after-ms").and_then(|value| value.to_str().ok());
-    let seconds = headers.get("retry-after").and_then(|value| value.to_str().ok());
-    let wait = retry_after(milliseconds, seconds);
-    let ratelimit_zero = headers
-        .get("x-ratelimit-remaining")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|raw| raw.trim() == "0");
-    (wait, ratelimit_zero)
+    parse_quota_header_values(
+        headers.get("retry-after-ms").and_then(|value| value.to_str().ok()),
+        headers.get("retry-after").and_then(|value| value.to_str().ok()),
+        headers.get("x-ratelimit-remaining").and_then(|value| value.to_str().ok()),
+    )
 }
 
 /// Fixed-vocabulary failure of a provider error; never carries the provider's text.
@@ -865,12 +910,21 @@ pub(crate) fn model_failure(error: &genai::Error) -> crate::model_failure::Failu
             return model_failure(error);
         }
     }
-    if error.status().is_some_and(|s| s.as_u16() == 429) {
+    let not_sse_status = match &error {
+        genai::Error::StreamResponseNotSse { status, .. } => Some(*status),
+        _ => None,
+    };
+    if error
+        .status()
+        .or(not_sse_status)
+        .is_some_and(|s| s.as_u16() == 429)
+    {
         return Failure::new("quota", "429");
     }
     let body = match &error {
         genai::Error::ChatResponse { body, .. } => Some(serde_json::json!({"error": body})),
-        genai::Error::HttpError { body, .. } => serde_json::from_str(body).ok(),
+        genai::Error::HttpError { body, .. }
+        | genai::Error::StreamResponseNotSse { body, .. } => serde_json::from_str(body).ok(),
         genai::Error::WebModelCall { webc_error, .. }
         | genai::Error::WebAdapterCall { webc_error, .. } => match webc_error {
             genai::webc::Error::ResponseFailedStatus { body, .. } => serde_json::from_str(body).ok(),
@@ -885,6 +939,16 @@ pub(crate) fn model_failure(error: &genai::Error) -> crate::model_failure::Failu
         if let Some(failure) = crate::model_failure::json_output_failure(body) {
             return failure;
         }
+    }
+    if let genai::Error::StreamResponseNotSse { status, body, .. } = error {
+        if let Some(failure) = crate::model_failure::plain_output_failure(body) {
+            return failure;
+        }
+        return if !status.is_success() {
+            Failure::new("backend", &status.as_u16().to_string())
+        } else {
+            Failure::new("backend", "NON_SSE_RESPONSE")
+        };
     }
     if let Some(status) = error.status() {
         return Failure::new("backend", &status.as_u16().to_string());
@@ -902,34 +966,23 @@ pub(crate) fn classify_genai_error_with_quota(
     let (wait, ratelimit_zero) = quota_headers(error);
     let retry_after_ms = wait.map(|d| d.as_millis().min(i64::MAX as u128) as i64);
     if (failure.class == "quota" && failure.code == "429") || ratelimit_zero {
-        let reason = if ratelimit_zero {
-            "x-ratelimit-remaining:0"
-        } else if wait.is_some() {
-            "retry-after"
-        } else {
-            "429"
-        };
-        return (
-            Miss::RateLimited { wait },
-            summary,
-            Some(crate::quota_backoff::QuotaSignal {
-                reason,
+        let signal = quota_signal_from_parsed(wait, ratelimit_zero).unwrap_or(
+            crate::quota_backoff::QuotaSignal {
+                reason: "429",
                 retry_after_ms,
-            }),
+            },
         );
+        return (Miss::RateLimited { wait }, summary, Some(signal));
     }
     let quota_signal = if failure.class == "quota" {
-        Some(crate::quota_backoff::QuotaSignal {
-            reason: if wait.is_some() { "retry-after" } else { "quota" },
-            retry_after_ms,
-        })
-    } else if wait.is_some() {
-        Some(crate::quota_backoff::QuotaSignal {
-            reason: "retry-after",
-            retry_after_ms,
-        })
+        Some(quota_signal_from_parsed(wait, false).unwrap_or(
+            crate::quota_backoff::QuotaSignal {
+                reason: "quota",
+                retry_after_ms,
+            },
+        ))
     } else {
-        None
+        quota_signal_from_parsed(wait, false)
     };
     let miss = match error {
         genai::Error::WebStream { error: inner, .. }
@@ -1062,6 +1115,7 @@ pub(crate) enum StepResult<T> {
         value: T,
         response_usage: Option<Option<Usage>>,
         tokens_charged: u32,
+        quota_signal: Option<crate::quota_backoff::QuotaSignal>,
     },
     /// A miss (`RateLimited`, `Empty`, `Dropped`, or `Failed`); `response_usage` is `Some(...)` when a response end
     /// arrived (e.g. refusal, empty answer, length stop) so usage is recorded before deciding retry/failover.
@@ -1238,6 +1292,11 @@ impl RouteStep for OneShotStep {
                 Ok(Ok(response)) => response,
             };
             let mut response = response;
+            let quota_signal = response
+                .response_headers
+                .take()
+                .as_ref()
+                .and_then(quota_signal_from_headers);
             let usage = std::mem::take(&mut response.usage);
             let charged = usage
                 .prompt_tokens
@@ -1253,7 +1312,7 @@ impl RouteStep for OneShotStep {
                     request_bytes,
                     message_refs: Vec::new(),
                     observe_health: true,
-                    quota_signal: None,
+                    quota_signal,
                 };
             }
             if !matches!(
@@ -1268,7 +1327,7 @@ impl RouteStep for OneShotStep {
                     request_bytes,
                     message_refs: Vec::new(),
                     observe_health: true,
-                    quota_signal: None,
+                    quota_signal,
                 };
             }
             let text = redact_credentials(
@@ -1293,7 +1352,7 @@ impl RouteStep for OneShotStep {
                         request_bytes,
                         message_refs: Vec::new(),
                         observe_health: true,
-                        quota_signal: None,
+                        quota_signal,
                     };
                 }
             };
@@ -1302,6 +1361,7 @@ impl RouteStep for OneShotStep {
                 value: text,
                 response_usage: Some(Some(usage)),
                 tokens_charged: charged,
+                quota_signal,
             }
         })
     }
@@ -1376,6 +1436,7 @@ pub(crate) struct ChainExecutor {
     sent: bool,
     route_chain_exhausted: bool,
     quota_recorded_for_route: bool,
+    deferred_quota_signal: Option<crate::quota_backoff::QuotaSignal>,
     spent_tokens: u32,
     usage_turn: i64,
 }
@@ -1404,6 +1465,7 @@ impl ChainExecutor {
             sent: false,
             route_chain_exhausted: false,
             quota_recorded_for_route: false,
+            deferred_quota_signal: None,
             spent_tokens: 0,
             usage_turn: usage::next_number(),
         }
@@ -1520,6 +1582,19 @@ impl ChainExecutor {
         .await;
     }
 
+    async fn record_unpersisted_quota(
+        &mut self,
+        effective_quota_signal: Option<crate::quota_backoff::QuotaSignal>,
+    ) {
+        if !self.quota_recorded_for_route {
+            if let Some(sig) = effective_quota_signal.or(self.deferred_quota_signal.take()) {
+                self.observe_quota_signal(self.route_idx, sig).await;
+                self.quota_recorded_for_route = true;
+            }
+        }
+        self.deferred_quota_signal = None;
+    }
+
     async fn record_route_miss<S: RouteStep>(
         &self,
         adapter: &mut S,
@@ -1543,6 +1618,7 @@ impl ChainExecutor {
         self.repeats = 0;
         self.rate_limited = false;
         self.empty_answers = 0;
+        self.deferred_quota_signal = None;
 
         loop {
             if cancel.is_cancelled() {
@@ -1576,7 +1652,7 @@ impl ChainExecutor {
                 _ = cancel.cancelled() => return Err(ChainError::Cancelled),
             };
             let attempt_id = adapter.attempt_id().map(str::to_string);
-            let route = &self.cfg.route.routes[self.route_idx];
+            let route = self.cfg.route.routes[self.route_idx].clone();
             match step_result {
                 StepResult::Abort {
                     abort,
@@ -1584,7 +1660,7 @@ impl ChainExecutor {
                     tokens_charged,
                 } => {
                     if let Some(usage) = response_usage {
-                        self.record_usage(route, usage.as_ref(), attempt_id.as_deref());
+                        self.record_usage(&route, usage.as_ref(), attempt_id.as_deref());
                         self.spent_tokens = self.spent_tokens.saturating_add(tokens_charged);
                     }
                         return Err(abort.into());
@@ -1593,10 +1669,10 @@ impl ChainExecutor {
                     value,
                     response_usage,
                     tokens_charged,
-                    ..
+                    quota_signal,
                 } => {
                     if let Some(usage) = response_usage {
-                        self.record_usage(route, usage.as_ref(), attempt_id.as_deref());
+                        self.record_usage(&route, usage.as_ref(), attempt_id.as_deref());
                         self.spent_tokens = self.spent_tokens.saturating_add(tokens_charged);
                     }
                     if cancel.is_cancelled() {
@@ -1604,8 +1680,13 @@ impl ChainExecutor {
                     }
                     self.step += 1;
                     self.quota_recorded_for_route = false;
+                    self.deferred_quota_signal = None;
                     self.observe_health(self.route_idx, Seen::Answered).await;
-                    self.observe_quota_answered(self.route_idx).await;
+                    if let Some(sig) = quota_signal {
+                        self.observe_quota_signal(self.route_idx, sig).await;
+                    } else {
+                        self.observe_quota_answered(self.route_idx).await;
+                    }
                     if self.cfg.complete_on_answer {
                         self.mark_completed();
                     }
@@ -1625,7 +1706,7 @@ impl ChainExecutor {
                     quota_signal,
                 } => {
                     if let Some(usage) = response_usage {
-                        self.record_usage(route, usage.as_ref(), attempt_id.as_deref());
+                        self.record_usage(&route, usage.as_ref(), attempt_id.as_deref());
                         self.spent_tokens = self.spent_tokens.saturating_add(tokens_charged);
                     }
                     let now = Instant::now();
@@ -1662,11 +1743,15 @@ impl ChainExecutor {
                     let class = miss.class();
                     let event_tag = if self.cfg.track_steps { summary.as_str() } else { class };
                     let effective_quota_signal = quota_signal.or_else(|| match &miss {
-                        Miss::RateLimited { wait } => Some(crate::quota_backoff::QuotaSignal {
-                            reason: if wait.is_some() { "retry-after" } else { "429" },
-                            retry_after_ms: wait
-                                .map(|d| d.as_millis().min(i64::MAX as u128) as i64),
-                        }),
+                        Miss::RateLimited { wait } => Some(
+                            quota_signal_from_parsed(*wait, false).unwrap_or(
+                                crate::quota_backoff::QuotaSignal {
+                                    reason: "429",
+                                    retry_after_ms: wait
+                                        .map(|d| d.as_millis().min(i64::MAX as u128) as i64),
+                                },
+                            ),
+                        ),
                         Miss::Failed { class: "quota" } => Some(crate::quota_backoff::QuotaSignal {
                             reason: "quota",
                             retry_after_ms: None,
@@ -1678,12 +1763,7 @@ impl ChainExecutor {
                             if cancel.is_cancelled() {
                                 return Err(ChainError::Cancelled);
                             }
-                            if !self.quota_recorded_for_route {
-                                if let Some(sig) = effective_quota_signal {
-                                    self.observe_quota_signal(self.route_idx, sig).await;
-                                    self.quota_recorded_for_route = true;
-                                }
-                            }
+                            self.record_unpersisted_quota(effective_quota_signal).await;
                             let unsafe_miss = self.dispatched
                                 && (matches!(miss, Miss::Dropped) || matches!(class, "timeout" | "network"));
                             if !next_route
@@ -1708,7 +1788,7 @@ impl ChainExecutor {
                             )
                             .await;
                             self.record_event(
-                                route,
+                                &route,
                                 event_tag,
                                 request_bytes,
                                 "route-failed",
@@ -1722,14 +1802,11 @@ impl ChainExecutor {
                                 return Err(ChainError::Cancelled);
                             }
                             if tokio::time::Instant::now() >= self.cfg.deadline {
+                                self.record_unpersisted_quota(effective_quota_signal).await;
                                 return Err(ChainError::Aborted(self.cfg.deadline_error.to_string()));
                             }
                             adapter.on_miss_transition(next)?;
-                            if !self.quota_recorded_for_route {
-                                if let Some(sig) = effective_quota_signal {
-                                    self.observe_quota_signal(self.route_idx, sig).await;
-                                }
-                            }
+                            self.record_unpersisted_quota(effective_quota_signal).await;
                             self.quota_recorded_for_route = false;
                             let next_idx = self.route_idx + 1;
                             let action = format!("next route {}", self.cfg.route.routes[next_idx].id);
@@ -1747,7 +1824,7 @@ impl ChainExecutor {
                             )
                             .await;
                             self.record_event(
-                                route,
+                                &route,
                                 event_tag,
                                 request_bytes,
                                 "failover-step",
@@ -1770,17 +1847,23 @@ impl ChainExecutor {
                                 return Err(ChainError::Cancelled);
                             }
                             if tokio::time::Instant::now() >= self.cfg.deadline {
+                                self.record_unpersisted_quota(effective_quota_signal).await;
                                 return Err(ChainError::Aborted(self.cfg.deadline_error.to_string()));
                             }
                             adapter.on_miss_transition(next)?;
                             if !self.quota_recorded_for_route {
-                                if let Some(sig) = effective_quota_signal.filter(|s| s.reason == "x-ratelimit-remaining:0") {
-                                    self.observe_quota_signal(self.route_idx, sig).await;
-                                    self.quota_recorded_for_route = true;
+                                if let Some(sig) = effective_quota_signal {
+                                    if is_actionable_retry_quota_signal(&sig) {
+                                        self.observe_quota_signal(self.route_idx, sig).await;
+                                        self.quota_recorded_for_route = true;
+                                        self.deferred_quota_signal = None;
+                                    } else if self.deferred_quota_signal.is_none() {
+                                        self.deferred_quota_signal = Some(sig);
+                                    }
                                 }
                             }
                             let action = format!("retrying the same route after {} ms", wait.as_millis());
-                            self.record_event(route, event_tag, request_bytes, "route-retry", Outcome::Ok, &action);
+                            self.record_event(&route, event_tag, request_bytes, "route-retry", Outcome::Ok, &action);
                             match miss {
                                 Miss::RateLimited { .. } => self.rate_limited = true,
                                 Miss::Empty => self.empty_answers += 1,
@@ -2144,6 +2227,161 @@ mod tests {
     }
 
     #[test]
+    fn quota_signal_from_headers_parses_retry_after_and_zero_remaining_case_insensitively() {
+        let zero_and_retry = genai::Headers::from([
+            ("X-RateLimit-Remaining", " 0 "),
+            ("Retry-After", "45"),
+            ("X-Other", "ignored"),
+        ]);
+        assert_eq!(
+            quota_signal_from_headers(&zero_and_retry),
+            Some(crate::quota_backoff::QuotaSignal {
+                reason: "x-ratelimit-remaining:0",
+                retry_after_ms: Some(45_000),
+            })
+        );
+
+        let ms_over_s = genai::Headers::from([
+            ("RETRY-AFTER-MS", "1500"),
+            ("Retry-After", "60"),
+            ("X-RateLimit-Remaining", "5"),
+        ]);
+        assert_eq!(
+            quota_signal_from_headers(&ms_over_s),
+            Some(crate::quota_backoff::QuotaSignal {
+                reason: "retry-after",
+                retry_after_ms: Some(1_500),
+            })
+        );
+
+        let healthy = genai::Headers::from([
+            ("X-RateLimit-Remaining", "5"),
+            ("Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ]);
+        assert_eq!(quota_signal_from_headers(&healthy), None);
+    }
+
+    #[test]
+    fn quota_signal_zero_retry_after_treats_remaining_quota_as_healthy_and_preserves_429_and_zero_remaining(
+    ) {
+        assert_eq!(quota_signal_from_parsed(Some(Duration::ZERO), false), None);
+        assert_eq!(
+            quota_signal_from_parsed(Some(Duration::from_millis(0)), false),
+            None
+        );
+        assert_eq!(
+            quota_signal_from_parsed(Some(Duration::ZERO), true),
+            Some(crate::quota_backoff::QuotaSignal {
+                reason: "x-ratelimit-remaining:0",
+                retry_after_ms: Some(0),
+            })
+        );
+
+        let zero_s_with_remaining =
+            genai::Headers::from([("Retry-After", "0"), ("X-RateLimit-Remaining", "5")]);
+        assert_eq!(quota_signal_from_headers(&zero_s_with_remaining), None);
+
+        let zero_ms_absent_remaining = genai::Headers::from([("Retry-After-Ms", "0")]);
+        assert_eq!(quota_signal_from_headers(&zero_ms_absent_remaining), None);
+
+        let zero_ms_with_zero_remaining =
+            genai::Headers::from([("Retry-After-Ms", "0"), ("X-RateLimit-Remaining", "0")]);
+        assert_eq!(
+            quota_signal_from_headers(&zero_ms_with_zero_remaining),
+            Some(crate::quota_backoff::QuotaSignal {
+                reason: "x-ratelimit-remaining:0",
+                retry_after_ms: Some(0),
+            })
+        );
+
+        let make_http_err = |status: u16, body: &str, headers: &[(&str, &str)]| {
+            let mut map = reqwest::header::HeaderMap::new();
+            for (k, v) in headers {
+                let name = reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap();
+                let val = reqwest::header::HeaderValue::from_str(v).unwrap();
+                map.insert(name, val);
+            }
+            genai::Error::WebModelCall {
+                model_iden: ModelIden::new(AdapterKind::OpenAI, "gpt-test"),
+                webc_error: genai::webc::Error::ResponseFailedStatus {
+                    status: reqwest::StatusCode::from_u16(status).unwrap(),
+                    body: body.to_string(),
+                    headers: Box::new(map),
+                },
+            }
+        };
+
+        let err_429_zero = make_http_err(
+            429,
+            r#"{"error":{"message":"rate limited"}}"#,
+            &[("retry-after", "0"), ("x-ratelimit-remaining", "5")],
+        );
+        assert_eq!(
+            classify_genai_error_with_quota(&err_429_zero, &[]),
+            (
+                Miss::RateLimited {
+                    wait: Some(Duration::ZERO),
+                },
+                "model/backend quota (429)".to_string(),
+                Some(crate::quota_backoff::QuotaSignal {
+                    reason: "429",
+                    retry_after_ms: Some(0),
+                }),
+            )
+        );
+
+        let err_503_zero_rem = make_http_err(
+            503,
+            r#"{"error":{"message":"unavailable"}}"#,
+            &[("retry-after-ms", "0"), ("x-ratelimit-remaining", "0")],
+        );
+        assert_eq!(
+            classify_genai_error_with_quota(&err_503_zero_rem, &[]),
+            (
+                Miss::RateLimited {
+                    wait: Some(Duration::ZERO),
+                },
+                "model/backend backend (BACKEND_ERROR)".to_string(),
+                Some(crate::quota_backoff::QuotaSignal {
+                    reason: "x-ratelimit-remaining:0",
+                    retry_after_ms: Some(0),
+                }),
+            )
+        );
+
+        let err_500_zero = make_http_err(
+            500,
+            r#"{"error":{"message":"server error"}}"#,
+            &[("retry-after", "0"), ("x-ratelimit-remaining", "5")],
+        );
+        assert_eq!(
+            classify_genai_error_with_quota(&err_500_zero, &[]),
+            (
+                Miss::Failed { class: "backend" },
+                "model/backend backend (BACKEND_ERROR)".to_string(),
+                None,
+            )
+        );
+
+        let err_402_quota_zero = make_http_err(
+            402,
+            r#"{"error":{"message":"quota exceeded","code":"insufficient_quota"}}"#,
+            &[("retry-after-ms", "0"), ("x-ratelimit-remaining", "5")],
+        );
+        assert_eq!(
+            classify_genai_error_with_quota(&err_402_quota_zero, &[]),
+            (
+                Miss::Failed { class: "quota" },
+                "model/backend quota (insufficient_quota)".to_string(),
+                Some(crate::quota_backoff::QuotaSignal {
+                    reason: "quota",
+                    retry_after_ms: Some(0),
+                }),
+            )
+        );
+    }
+
+    #[test]
     fn harness_routes_each_runtime_has_its_own_memory() {
         let k = key("chain-1");
         let at = Instant::now();
@@ -2292,6 +2530,7 @@ mod tests {
                         value: text,
                         response_usage,
                         tokens_charged,
+                        quota_signal: None,
                     },
                     ScriptAction::Missed { miss, summary, response_usage, tokens_charged, observe_health } => StepResult::Missed {
                         miss,
@@ -2889,6 +3128,7 @@ mod tests {
                         value: "late-answer".into(),
                         response_usage: Some(Some(sample_usage())),
                         tokens_charged: 15,
+                        quota_signal: None,
                     }
                 })
             }
@@ -2996,5 +3236,761 @@ mod tests {
             ),
             "OneShotStep must refuse literal public IP endpoint before sending"
         );
+    }
+
+    enum LoopbackReply {
+        Json {
+            status: u16,
+            headers: &'static str,
+            body: String,
+        },
+    }
+
+    fn loopback_completion_body(content: &str, finish_reason: &str) -> String {
+        json!({
+            "id": "fixture-routes-qb",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "fixture",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": finish_reason
+            }],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
+        })
+        .to_string()
+    }
+
+    async fn read_loopback_http_request(socket: &mut tokio::net::TcpStream) -> Value {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = socket.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return Value::Null;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + length {
+                    return serde_json::from_slice::<Value>(&buf[end + 4..end + 4 + length])
+                        .unwrap_or(Value::Null);
+                }
+            }
+        }
+    }
+
+    async fn start_loopback_model_server(
+        replies: Vec<LoopbackReply>,
+    ) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let mut models = Vec::new();
+            for reply in replies {
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                        .await
+                        .expect("loopback model server timed out waiting for request")
+                        .unwrap();
+                let req = read_loopback_http_request(&mut socket).await;
+                models.push(req["model"].as_str().unwrap_or("").to_string());
+                match reply {
+                    LoopbackReply::Json {
+                        status,
+                        headers,
+                        body,
+                    } => {
+                        let raw = format!(
+                            "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        socket.write_all(raw.as_bytes()).await.unwrap();
+                        let _ = socket.shutdown().await;
+                    }
+                }
+            }
+            models
+        });
+        (port, handle)
+    }
+
+    fn fixture_with_model_port(
+        tag: &str,
+        routes_cfg: Value,
+        secret: &str,
+        model_port: u16,
+        social_v2: Value,
+    ) -> TestFixture {
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-383-{tag}-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "synthetic-console-token-383",
+            "harness": routes_cfg,
+            "socialV2": social_v2,
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("config/harness-api-key"), secret).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        let deps = json!({
+            "dsh": "http://127.0.0.1:1",
+            "model": format!("http://127.0.0.1:{model_port}"),
+            "onebot": "http://127.0.0.1:1",
+        });
+        std::fs::write(root.join("dependencies.json"), deps.to_string()).unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        TestFixture { root, context, cfg }
+    }
+
+    fn make_oneshot_step(context: &RuntimeContext, input: &str) -> OneShotStep {
+        OneShotStep {
+            context: context.clone(),
+            system: "system".to_string(),
+            input: input.to_string(),
+            shortened_by_bound: false,
+            loopback_only: false,
+            last_model: None,
+            answered_route: None,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn oneshot_zero_retry_after_clears_healthy_pool_and_preserves_failure_and_zero_remaining_backoff(
+    ) {
+        let (port, server) = start_loopback_model_server(vec![
+            LoopbackReply::Json {
+                status: 200,
+                headers: "Retry-After: 0\r\nX-RateLimit-Remaining: 5\r\n",
+                body: loopback_completion_body("ok-zero-s", "stop"),
+            },
+            LoopbackReply::Json {
+                status: 200,
+                headers: "Retry-After-Ms: 0\r\n",
+                body: loopback_completion_body("ok-zero-ms", "stop"),
+            },
+            LoopbackReply::Json {
+                status: 200,
+                headers: "Retry-After: 0\r\nX-RateLimit-Remaining: 0\r\n",
+                body: loopback_completion_body("ok-zero-remaining", "stop"),
+            },
+            LoopbackReply::Json {
+                status: 500,
+                headers: "Retry-After: 0\r\nX-RateLimit-Remaining: 5\r\n",
+                body: json!({"error": {"message": "server error", "type": "fixture"}}).to_string(),
+            },
+            LoopbackReply::Json {
+                status: 200,
+                headers: "X-RateLimit-Remaining: 9\r\n",
+                body: loopback_completion_body("ok-from-b-after-500", "stop"),
+            },
+            LoopbackReply::Json {
+                status: 429,
+                headers: "Retry-After: 0\r\nX-RateLimit-Remaining: 5\r\n",
+                body: json!({"error": {"message": "rate limited", "type": "fixture"}}).to_string(),
+            },
+            LoopbackReply::Json {
+                status: 200,
+                headers: "",
+                body: loopback_completion_body("ok-from-b-after-429", "stop"),
+            },
+        ])
+        .await;
+
+        let routes_cfg = json!({
+            "routes": [
+                {"id": "a", "model": "openai/gpt-4o", "retry429": false},
+                {"id": "b", "model": "anthropic/claude-3-5-sonnet", "retry429": true}
+            ]
+        });
+        let social_v2 = json!({"quotaBackoff": {"baseMs": 10_000, "maxMs": 60_000}});
+        let fixture =
+            fixture_with_model_port("qb-zero-ra", routes_cfg, "secret-zero-ra", port, social_v2);
+        let route = ModelRoute::from_runtime(&fixture.context, &fixture.cfg).unwrap();
+        let pool_a = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[0].spec);
+        let pool_b = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[1].spec);
+        assert_ne!(pool_a, pool_b);
+
+        let now_ms = crate::parity_clock::now_ms() as i64;
+        for pool in [&pool_a, &pool_b] {
+            crate::quota_backoff::record_quota_signal(
+                &fixture.context,
+                &fixture.cfg,
+                pool,
+                crate::quota_backoff::QuotaSignal {
+                    reason: "429",
+                    retry_after_ms: None,
+                },
+                now_ms,
+            )
+            .unwrap();
+        }
+
+        let mut cancel = Cancellation::none();
+
+        // 1. Retry-After: 0 with remaining quota on 200 clears only pool_a.
+        let mut cfg1 = turn_chain_cfg(&fixture.context, route.clone(), "group:zero-1");
+        cfg1.use_failover_memory = false;
+        let mut exec1 = ChainExecutor::new(cfg1);
+        let mut step1 = make_oneshot_step(&fixture.context, "req-1");
+        assert_eq!(
+            exec1
+                .next_answer(&mut step1, &mut cancel)
+                .await
+                .unwrap()
+                .value,
+            "ok-zero-s"
+        );
+        assert!(crate::quota_backoff::is_backed_off(
+            &fixture.context,
+            &fixture.cfg,
+            &pool_a,
+            now_ms
+        )
+        .is_none());
+        assert!(crate::quota_backoff::is_backed_off(
+            &fixture.context,
+            &fixture.cfg,
+            &pool_b,
+            now_ms
+        )
+        .is_some());
+
+        // 2. Retry-After-Ms: 0 with absent remaining header on 200 also clears pool_a.
+        crate::quota_backoff::record_quota_signal(
+            &fixture.context,
+            &fixture.cfg,
+            &pool_a,
+            crate::quota_backoff::QuotaSignal {
+                reason: "429",
+                retry_after_ms: None,
+            },
+            now_ms,
+        )
+        .unwrap();
+        let mut cfg2 = turn_chain_cfg(&fixture.context, route.clone(), "group:zero-2");
+        cfg2.use_failover_memory = false;
+        let mut exec2 = ChainExecutor::new(cfg2);
+        let mut step2 = make_oneshot_step(&fixture.context, "req-2");
+        assert_eq!(
+            exec2
+                .next_answer(&mut step2, &mut cancel)
+                .await
+                .unwrap()
+                .value,
+            "ok-zero-ms"
+        );
+        assert!(crate::quota_backoff::is_backed_off(
+            &fixture.context,
+            &fixture.cfg,
+            &pool_a,
+            now_ms
+        )
+        .is_none());
+        assert!(crate::quota_backoff::is_backed_off(
+            &fixture.context,
+            &fixture.cfg,
+            &pool_b,
+            now_ms
+        )
+        .is_some());
+
+        // 3. Retry-After: 0 with x-ratelimit-remaining: 0 preserves explicit zero-remaining backoff.
+        let mut cfg3 = turn_chain_cfg(&fixture.context, route.clone(), "group:zero-3");
+        cfg3.use_failover_memory = false;
+        let mut exec3 = ChainExecutor::new(cfg3);
+        let mut step3 = make_oneshot_step(&fixture.context, "req-3");
+        assert_eq!(
+            exec3
+                .next_answer(&mut step3, &mut cancel)
+                .await
+                .unwrap()
+                .value,
+            "ok-zero-remaining"
+        );
+        let rem_zero_window =
+            crate::quota_backoff::is_backed_off(&fixture.context, &fixture.cfg, &pool_a, now_ms)
+                .expect("x-ratelimit-remaining: 0 must back off even with Retry-After: 0");
+        assert_eq!(rem_zero_window.reason, "x-ratelimit-remaining:0");
+
+        // 4. 500 with Retry-After: 0 fails over to b, marks a=failed in route_health, and does NOT back off pool_a.
+        crate::quota_backoff::record_healthy_completion(&fixture.context, &pool_a);
+        crate::quota_backoff::record_healthy_completion(&fixture.context, &pool_b);
+        let mut cfg4 = turn_chain_cfg(&fixture.context, route.clone(), "group:zero-4");
+        cfg4.use_failover_memory = false;
+        let mut exec4 = ChainExecutor::new(cfg4);
+        let mut step4 = make_oneshot_step(&fixture.context, "req-4");
+        assert_eq!(
+            exec4
+                .next_answer(&mut step4, &mut cancel)
+                .await
+                .unwrap()
+                .value,
+            "ok-from-b-after-500"
+        );
+        assert!(crate::quota_backoff::is_backed_off(
+            &fixture.context,
+            &fixture.cfg,
+            &pool_a,
+            now_ms
+        )
+        .is_none());
+        assert_eq!(
+            fixture.health(),
+            (vec!["a=failed".into(), "b=ok".into()], false)
+        );
+
+        // 5. 429 with Retry-After: 0 preserves 429 backoff on pool_a and fails over to b.
+        let mut cfg5 = turn_chain_cfg(&fixture.context, route, "group:zero-5");
+        cfg5.use_failover_memory = false;
+        let mut exec5 = ChainExecutor::new(cfg5);
+        let mut step5 = make_oneshot_step(&fixture.context, "req-5");
+        assert_eq!(
+            exec5
+                .next_answer(&mut step5, &mut cancel)
+                .await
+                .unwrap()
+                .value,
+            "ok-from-b-after-429"
+        );
+        let backed_429 =
+            crate::quota_backoff::is_backed_off(&fixture.context, &fixture.cfg, &pool_a, now_ms)
+                .expect("429 with Retry-After: 0 must still back off pool_a");
+        assert_eq!(backed_429.reason, "429");
+        assert_eq!(backed_429.hits, 1);
+
+        let models = server.await.unwrap();
+        assert_eq!(
+            models,
+            [
+                "openai/gpt-4o",
+                "openai/gpt-4o",
+                "openai/gpt-4o",
+                "openai/gpt-4o",
+                "anthropic/claude-3-5-sonnet",
+                "openai/gpt-4o",
+                "anthropic/claude-3-5-sonnet",
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn oneshot_empty_200_with_positive_retry_after_persists_promptly_across_network_failure_without_double_count(
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (second_req_tx, second_req_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_drop_tx, release_drop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let mut models = Vec::new();
+            let mut second_req_tx = Some(second_req_tx);
+            let mut release_drop_rx = Some(release_drop_rx);
+            // Run 1: empty 200 (Retry-After: 120) -> network drop -> b answers.
+            // Run 2: two empty 200s (Retry-After-Ms: 90000) -> network drop -> b answers.
+            // Run 3: empty 200 (Retry-After: 120) -> healthy 200 on a clears pool_a.
+            let script = [
+                ("empty-120", Some("Retry-After: 120\r\n")),
+                ("drop", None),
+                ("answer-b-1", None),
+                ("empty-90ms-1", Some("Retry-After-Ms: 90000\r\n")),
+                ("empty-90ms-2", Some("Retry-After-Ms: 90000\r\n")),
+                ("drop-2", None),
+                ("answer-b-2", None),
+                ("empty-before-ok", Some("Retry-After: 120\r\n")),
+                ("answer-a-healthy", Some("X-RateLimit-Remaining: 5\r\n")),
+            ];
+            for (kind, headers) in script {
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                        .await
+                        .expect("loopback server timed out")
+                        .unwrap();
+                let req = read_loopback_http_request(&mut socket).await;
+                models.push(req["model"].as_str().unwrap_or("").to_string());
+                match kind {
+                    "empty-120" | "empty-90ms-1" | "empty-90ms-2" | "empty-before-ok" => {
+                        let body = loopback_completion_body("", "stop");
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            headers.unwrap_or(""),
+                            body.len()
+                        );
+                        socket.write_all(raw.as_bytes()).await.unwrap();
+                        let _ = socket.shutdown().await;
+                    }
+                    "drop" => {
+                        if let Some(tx) = second_req_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release_drop_rx.take() {
+                            let _ = rx.await;
+                        }
+                        drop(socket);
+                    }
+                    "drop-2" => {
+                        drop(socket);
+                    }
+                    "answer-b-1" | "answer-b-2" | "answer-a-healthy" => {
+                        let text = if kind == "answer-a-healthy" {
+                            "healthy-on-a"
+                        } else {
+                            "fallback-on-b"
+                        };
+                        let body = loopback_completion_body(text, "stop");
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            headers.unwrap_or(""),
+                            body.len()
+                        );
+                        socket.write_all(raw.as_bytes()).await.unwrap();
+                        let _ = socket.shutdown().await;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            models
+        });
+
+        let routes_cfg = json!({
+            "routes": [
+                {"id": "a", "model": "openai/gpt-4o"},
+                {"id": "b", "model": "anthropic/claude-3-5-sonnet"}
+            ]
+        });
+        let social_v2 = json!({"quotaBackoff": {"baseMs": 10_000, "maxMs": 300_000}});
+        let fixture = fixture_with_model_port(
+            "qb-empty-pos-ra",
+            routes_cfg,
+            "secret-empty-pos",
+            port,
+            social_v2,
+        );
+        let route = ModelRoute::from_runtime(&fixture.context, &fixture.cfg).unwrap();
+        let pool_a = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[0].spec);
+        let pool_b = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[1].spec);
+        assert_ne!(pool_a, pool_b);
+
+        // 1. Empty 200 with Retry-After: 120 persists pool_a backoff promptly BEFORE retry completes,
+        // and keeps it across a subsequent network drop and failover to pool_b.
+        let mut cfg1 = turn_chain_cfg(&fixture.context, route.clone(), "group:empty-pos-1");
+        cfg1.use_failover_memory = false;
+        let mut exec1 = ChainExecutor::new(cfg1);
+        let mut step1 = make_oneshot_step(&fixture.context, "empty-then-drop");
+        let mut cancel1 = Cancellation::none();
+        let (res1, ()) = tokio::join!(exec1.next_answer(&mut step1, &mut cancel1), async {
+            second_req_rx.await.unwrap();
+            let mid_ms = crate::parity_clock::now_ms() as i64;
+            let backed_mid = crate::quota_backoff::is_backed_off(
+                &fixture.context,
+                &fixture.cfg,
+                &pool_a,
+                mid_ms,
+            )
+            .expect("positive Retry-After on empty 200 must persist promptly before retry fails");
+            assert_eq!(backed_mid.hits, 1);
+            assert_eq!(backed_mid.reason, "retry-after");
+            assert!(backed_mid.remaining_ms >= 100_000, "{backed_mid:?}");
+            assert!(crate::quota_backoff::is_backed_off(
+                &fixture.context,
+                &fixture.cfg,
+                &pool_b,
+                mid_ms
+            )
+            .is_none());
+            let _ = release_drop_tx.send(());
+        });
+        assert_eq!(res1.unwrap().value, "fallback-on-b");
+
+        let now_ms = crate::parity_clock::now_ms() as i64;
+        let backed_after_1 =
+            crate::quota_backoff::is_backed_off(&fixture.context, &fixture.cfg, &pool_a, now_ms)
+                .expect("pool_a backoff from empty 200 must survive later network failure");
+        assert_eq!(backed_after_1.hits, 1);
+        assert_eq!(backed_after_1.reason, "retry-after");
+        assert!(backed_after_1.remaining_ms >= 100_000, "{backed_after_1:?}");
+        assert!(crate::quota_backoff::is_backed_off(
+            &fixture.context,
+            &fixture.cfg,
+            &pool_b,
+            now_ms
+        )
+        .is_none());
+        assert_eq!(
+            fixture.health(),
+            (vec!["a=failed".into(), "b=ok".into()], false)
+        );
+
+        // 2. Repeated empty 200s with positive Retry-After-Ms on the same route do not double count.
+        crate::quota_backoff::record_healthy_completion(&fixture.context, &pool_a);
+        let mut cfg2 = turn_chain_cfg(&fixture.context, route.clone(), "group:empty-pos-2");
+        cfg2.use_failover_memory = false;
+        let mut exec2 = ChainExecutor::new(cfg2);
+        let mut step2 = make_oneshot_step(&fixture.context, "double-empty-then-drop");
+        let mut cancel2 = Cancellation::none();
+        assert_eq!(
+            exec2
+                .next_answer(&mut step2, &mut cancel2)
+                .await
+                .unwrap()
+                .value,
+            "fallback-on-b"
+        );
+        let backed_after_2 =
+            crate::quota_backoff::is_backed_off(&fixture.context, &fixture.cfg, &pool_a, now_ms)
+                .expect("pool_a backoff must remain recorded across multiple retries");
+        assert_eq!(
+            backed_after_2.hits, 1,
+            "must not double-count one retry sequence on pool_a"
+        );
+        assert_eq!(backed_after_2.reason, "retry-after");
+        assert!(backed_after_2.remaining_ms >= 75_000, "{backed_after_2:?}");
+
+        // 3. Empty 200 with Retry-After: 120 followed by healthy 200 on the same serving route clears pool_a.
+        crate::quota_backoff::record_healthy_completion(&fixture.context, &pool_a);
+        crate::quota_backoff::record_quota_signal(
+            &fixture.context,
+            &fixture.cfg,
+            &pool_b,
+            crate::quota_backoff::QuotaSignal {
+                reason: "429",
+                retry_after_ms: None,
+            },
+            now_ms,
+        )
+        .unwrap();
+        let mut cfg3 = turn_chain_cfg(&fixture.context, route.clone(), "group:empty-pos-3");
+        cfg3.use_failover_memory = false;
+        let mut exec3 = ChainExecutor::new(cfg3);
+        let mut step3 = make_oneshot_step(&fixture.context, "empty-then-healthy");
+        let mut cancel3 = Cancellation::none();
+        assert_eq!(
+            exec3
+                .next_answer(&mut step3, &mut cancel3)
+                .await
+                .unwrap()
+                .value,
+            "healthy-on-a"
+        );
+        assert!(
+            crate::quota_backoff::is_backed_off(&fixture.context, &fixture.cfg, &pool_a, now_ms)
+                .is_none(),
+            "subsequent healthy completion on pool_a must clear pool_a backoff"
+        );
+        assert!(
+            crate::quota_backoff::is_backed_off(&fixture.context, &fixture.cfg, &pool_b, now_ms)
+                .is_some(),
+            "clearing pool_a must leave separate pool_b intact"
+        );
+
+        let models = server.await.unwrap();
+        assert_eq!(
+            models,
+            [
+                "openai/gpt-4o",
+                "openai/gpt-4o",
+                "anthropic/claude-3-5-sonnet",
+                "openai/gpt-4o",
+                "openai/gpt-4o",
+                "openai/gpt-4o",
+                "anthropic/claude-3-5-sonnet",
+                "openai/gpt-4o",
+                "openai/gpt-4o",
+            ]
+        );
+
+        // 4. Plain 429 without headers followed by a network failure still records pool_a once.
+        let mut cfg4 = turn_chain_cfg(&fixture.context, route, "group:empty-pos-4");
+        cfg4.use_failover_memory = false;
+        let mut exec4 = ChainExecutor::new(cfg4);
+        let mut step4 = ScriptedStep::new(vec![
+            ScriptAction::Missed {
+                miss: Miss::RateLimited { wait: None },
+                summary: "model/backend quota (429)".into(),
+                response_usage: None,
+                tokens_charged: 0,
+                observe_health: true,
+            },
+            ScriptAction::Missed {
+                miss: Miss::Failed { class: "network" },
+                summary: "model/backend network (MODEL_CONNECTION_ERROR)".into(),
+                response_usage: None,
+                tokens_charged: 0,
+                observe_health: true,
+            },
+            ScriptAction::Answer {
+                text: "from-b-after-429-net".into(),
+                response_usage: None,
+                tokens_charged: 0,
+            },
+        ]);
+        let mut cancel4 = Cancellation::none();
+        assert_eq!(
+            exec4
+                .next_answer(&mut step4, &mut cancel4)
+                .await
+                .unwrap()
+                .value,
+            "from-b-after-429-net"
+        );
+        let backed_after_4 =
+            crate::quota_backoff::is_backed_off(&fixture.context, &fixture.cfg, &pool_a, now_ms)
+                .expect("plain 429 followed by network failure must still back off pool_a");
+        assert_eq!(backed_after_4.hits, 1);
+        assert_eq!(backed_after_4.reason, "429");
+    }
+
+    #[test]
+    fn stream_response_not_sse_classifies_quota_refusal_and_backend_errors() {
+        let wrap_not_sse = |status: u16, content_type: &str, body: &str| genai::Error::WebStream {
+            model_iden: ModelIden::new(AdapterKind::OpenAI, "gpt-test"),
+            cause: "stream response is not SSE".to_string(),
+            error: Box::new(genai::Error::StreamResponseNotSse {
+                status: reqwest::StatusCode::from_u16(status).unwrap(),
+                content_type: content_type.to_string(),
+                body: body.to_string(),
+            }),
+        };
+
+        let json_429 = wrap_not_sse(
+            200,
+            "application/json",
+            r#"{"error":{"code":"429","message":"too many requests"}}"#,
+        );
+        assert_eq!(
+            classify_genai_error_with_quota(&json_429, &[]),
+            (
+                Miss::RateLimited { wait: None },
+                "model/backend quota (429)".to_string(),
+                Some(crate::quota_backoff::QuotaSignal {
+                    reason: "429",
+                    retry_after_ms: None,
+                }),
+            )
+        );
+
+        let json_quota = wrap_not_sse(
+            200,
+            "application/json",
+            r#"{"error":{"code":"insufficient_quota","message":"quota exhausted"}}"#,
+        );
+        assert_eq!(
+            classify_genai_error_with_quota(&json_quota, &[]),
+            (
+                Miss::Failed { class: "quota" },
+                "model/backend quota (insufficient_quota)".to_string(),
+                Some(crate::quota_backoff::QuotaSignal {
+                    reason: "quota",
+                    retry_after_ms: None,
+                }),
+            )
+        );
+
+        let json_refusal = wrap_not_sse(
+            200,
+            "application/json",
+            r#"{"choices":[{"finish_reason":"content_filter"}]}"#,
+        );
+        assert_eq!(
+            classify_genai_error_with_quota(&json_refusal, &[]),
+            (
+                Miss::Failed { class: "refusal" },
+                "model/backend refusal (MODEL_REFUSAL)".to_string(),
+                None,
+            )
+        );
+
+        let html_err = wrap_not_sse(
+            200,
+            "text/html",
+            "<!doctype html><html><body>Bad Gateway</body></html>",
+        );
+        assert_eq!(
+            classify_genai_error_with_quota(&html_err, &[]),
+            (
+                Miss::Failed { class: "backend" },
+                "model/backend backend (BACKEND_ERROR)".to_string(),
+                None,
+            )
+        );
+
+        let plain_non_sse = wrap_not_sse(200, "text/plain", "unexpected plain payload");
+        assert_eq!(
+            classify_genai_error_with_quota(&plain_non_sse, &[]),
+            (
+                Miss::Failed { class: "backend" },
+                "model/backend backend (NON_SSE_RESPONSE)".to_string(),
+                None,
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn expired_deadline_after_failover_miss_still_persists_quota_signal() {
+        struct SlowQuotaMissStep;
+        impl RouteStep for SlowQuotaMissStep {
+            type Output = String;
+            fn step<'a>(
+                &'a mut self,
+                _ctx: StepContext<'a>,
+            ) -> Pin<Box<dyn Future<Output = StepResult<String>> + Send + 'a>> {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    StepResult::Missed {
+                        miss: Miss::RateLimited { wait: None },
+                        summary: "model/backend quota (429)".into(),
+                        response_usage: None,
+                        tokens_charged: 0,
+                        request_bytes: 0,
+                        message_refs: Vec::new(),
+                        observe_health: true,
+                        quota_signal: None,
+                    }
+                })
+            }
+        }
+
+        let routes_cfg = json!({
+            "routes": [
+                {"id": "a", "model": "openai/gpt-4o"},
+                {"id": "b", "model": "anthropic/claude-3-5-sonnet"}
+            ]
+        });
+        let fixture = TestFixture::new("expired-deadline-quota", routes_cfg, "secret-expired");
+        let route = ModelRoute::from_runtime(&fixture.context, &fixture.cfg).unwrap();
+        let pool_a = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[0].spec);
+        let mut cfg = turn_chain_cfg(&fixture.context, route, "group:expired-deadline");
+        cfg.use_failover_memory = false;
+        cfg.deadline = tokio::time::Instant::now() + Duration::from_millis(15);
+        let mut exec = ChainExecutor::new(cfg);
+        let mut step = SlowQuotaMissStep;
+        let mut cancel = Cancellation::none();
+        let err = exec.next_answer(&mut step, &mut cancel).await.unwrap_err();
+        assert!(
+            matches!(err, ChainError::Missed { class: "quota", .. } | ChainError::Aborted(_)),
+            "unexpected error: {err:?}"
+        );
+        let now_ms = crate::parity_clock::now_ms() as i64;
+        let backed = crate::quota_backoff::is_backed_off(&fixture.context, &fixture.cfg, &pool_a, now_ms)
+            .expect("quota signal from completed miss must persist even when deadline hits");
+        assert_eq!(backed.hits, 1);
+        assert_eq!(backed.reason, "429");
     }
 }

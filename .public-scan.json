@@ -8495,6 +8495,12 @@
       "value": "1-0-8-7-4-9-6",
       "line_sha256": "aab6-ea47-264a-6c14-1e78-c246-9266-ce3c-e5ea-3d71-cea0-4399-48e7-127b-d849-d96c",
       "reason": "Pinned Silero VAD ONNX release asset SHA-256 checksum"
+    },
+    {
+      "path": "her/Cargo.lock",
+      "value": "4-4-3-3-2-9-0-7",
+      "line_sha256": "7090-4862-371a-f8ff-b065-0a91-a281-c251-8b7d-44e8-f6a2-984f-fbdf-57fc-f789-b7a5",
+      "reason": "Cargo.lock package checksum"
     }
   ],
   "path_exceptions": [
