@@ -29,6 +29,14 @@ const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
     label: '首选起始路由（harness.firstRoute）',
     hint: '全局首选尝试的模型路由 ID，置顶于默认回退链首；对话级覆盖仍优先。',
   },
+  'harness.decision.route': {
+    label: '轻量决策路由（harness.decision.route）',
+    hint: '用于群聊模糊消息唤醒判定与回合后好感度微调的单次低成本模型路由 ID；留空/重置则保持基线规则，不产生额外模型流量。',
+  },
+  'harness.decision.timeoutMs': {
+    label: '决策路由单次超时（毫秒）',
+    hint: '每次 Decision call 单次尝试的端到端超时上限（1000–15000 毫秒，默认 5000）。',
+  },
   'harness.maxSteps': {
     label: '单回合最大模型请求步数',
     hint: '单个 harness 回合内最多允许调用模型的次数（每次工具调用额外计 1 步）；每回合开始时读取。',
@@ -670,10 +678,53 @@ export function useSettingsDrafts(
         };
       });
       const confirmKeys = snapshots.filter((s) => s.confirm).map((s) => s.key);
-      if (confirmKeys.length > 0) {
+      const decisionRouteItem = itemsRef.current.find((s) => s.key === 'harness.decision.route');
+      const decisionRouteDraft = snapshots.find((s) => s.key === 'harness.decision.route')?.value;
+      const activeDecisionRoute =
+        typeof decisionRouteDraft === 'string' && decisionRouteDraft.trim()
+          ? decisionRouteDraft.trim()
+          : typeof decisionRouteItem?.value === 'string' && decisionRouteItem.value.trim()
+            ? decisionRouteItem.value.trim()
+            : null;
+      const routesSnapshot = snapshots.find((s) => s.key === 'harness.routes');
+      let removedDecisionRoute: string | null = null;
+      if (activeDecisionRoute && routesSnapshot) {
+        let nextRoutes: unknown = routesSnapshot.value;
+        if (typeof nextRoutes === 'string') {
+          try {
+            nextRoutes = JSON.parse(nextRoutes);
+          } catch {
+            nextRoutes = null;
+          }
+        }
+        if (Array.isArray(nextRoutes)) {
+          const keepsDecision = nextRoutes.some(
+            (r) => r && typeof r === 'object' && (r as Record<string, unknown>).id === activeDecisionRoute,
+          );
+          if (!keepsDecision) {
+            removedDecisionRoute = activeDecisionRoute;
+          }
+        }
+      }
+      if (confirmKeys.length > 0 || removedDecisionRoute) {
+        const title =
+          confirmKeys.length > 0
+            ? `确认修改 ${confirmKeys.length} 项安全设置？`
+            : `确认从路由链中移除决策路由 ${removedDecisionRoute}？`;
+        const descParts: string[] = [];
+        if (confirmKeys.length > 0) {
+          descParts.push(
+            `待保存的受保护设置：${confirmKeys.join('、')}。\n确认后将立即生效，并在必要时重新评估访问权限。`,
+          );
+        }
+        if (removedDecisionRoute) {
+          descParts.push(
+            `当前决策路由 harness.decision.route 引用了 "${removedDecisionRoute}"。移除后 Decision call 将处于失效状态，直到恢复该路由或更新决策路由设置。`,
+          );
+        }
         openConfirm({
-          title: `确认修改 ${confirmKeys.length} 项安全设置？`,
-          description: `待保存的受保护设置：${confirmKeys.join('、')}。\n确认后将立即生效，并在必要时重新评估访问权限。`,
+          title,
+          description: descParts.join('\n\n'),
           confirmLabel: '确认保存',
           danger: true,
           onConfirm: async () => {
@@ -772,13 +823,26 @@ export function useSettingsDrafts(
     (key: string) => {
       const item = itemsRef.current.find((s) => s.key === key);
       const needsConfirm = Boolean(item?.confirm);
+      const decisionRouteVal = itemsRef.current.find(
+        (s) => s.key === 'harness.decision.route',
+      )?.value;
+      const warnsDecisionRoute =
+        key === 'harness.routes' &&
+        typeof decisionRouteVal === 'string' &&
+        decisionRouteVal.trim().length > 0;
       openConfirm({
-        title: needsConfirm ? `确认恢复安全设置 ${key} 为默认值？` : `确认恢复 ${key} 为默认值？`,
+        title: needsConfirm
+          ? `确认恢复安全设置 ${key} 为默认值？`
+          : warnsDecisionRoute
+            ? `确认重置路由链（当前决策路由为 ${decisionRouteVal}）？`
+            : `确认恢复 ${key} 为默认值？`,
         description: needsConfirm
           ? '此操作会重置受保护的安全设置并移除未保存草稿，在必要时重新评估访问权限。'
-          : '恢复后将清除该设置项的自定义值，并同步移除未保存草稿。',
+          : warnsDecisionRoute
+            ? `当前决策路由 harness.decision.route 引用了 "${decisionRouteVal}"。重置路由链后 Decision call 将失效，直到重新配置路由。`
+            : '恢复后将清除该设置项的自定义值，并同步移除未保存草稿。',
         confirmLabel: '确认恢复',
-        danger: needsConfirm,
+        danger: needsConfirm || warnsDecisionRoute,
         onConfirm: async () => {
           if (isSettingWriteLocked(key)) {
             pushToast(`${key} 正在写入中，请稍后再恢复默认`, 'warn');

@@ -8,7 +8,9 @@
 //! gate.
 
 use crate::runtime::RuntimeContext;
-use crate::settings::{CONVERSATION_ROUTE, HARNESS_FIRST_ROUTE, HARNESS_ROUTES};
+use crate::settings::{
+    CONVERSATION_ROUTE, HARNESS_DECISION_ROUTE, HARNESS_FIRST_ROUTE, HARNESS_ROUTES,
+};
 use serde_json::{json, Value};
 
 /// The global settings API applies the same credential masking as the model route list. This changes only response
@@ -69,12 +71,28 @@ pub(super) fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     };
     let mut reply = json!({"ok": true, "setting": CONVERSATION_ROUTE.key});
     reply["firstRoute"] = json!(HARNESS_FIRST_ROUTE.read(cfg).as_str().map(shown));
+    let raw_decision_route = HARNESS_DECISION_ROUTE
+        .read(cfg)
+        .as_str()
+        .map(str::to_string);
     let chain = match crate::harness::routes::chain(cfg) {
         Ok(chain) => chain,
         Err(error) => {
             reply["error"] = json!(error);
             Vec::new()
         }
+    };
+    let decision_route_in_chain = raw_decision_route
+        .as_deref()
+        .is_some_and(|id| chain.iter().any(|known| known.id == id));
+    let shown_decision_route = raw_decision_route.as_deref().map(shown);
+    reply["decisionRoute"] = json!(shown_decision_route);
+    reply["decisionRouteInChain"] = json!(decision_route_in_chain);
+    reply["decisionRouteWarning"] = match shown_decision_route.as_deref() {
+        Some(id) if !decision_route_in_chain => json!(format!(
+            "Decision route '{id}' is not in harness.routes; decision calls are inactive until restored or updated"
+        )),
+        _ => Value::Null,
     };
     let health = crate::harness::route_health::report(context, cfg);
     let table = crate::pricing::resolve(cfg.get("pricing"));

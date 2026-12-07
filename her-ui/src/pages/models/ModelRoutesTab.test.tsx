@@ -318,4 +318,77 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
     const row104 = screen.getByText('group:104').closest('tr')!;
     expect(row104).toHaveTextContent('链外已回落（会话指定）');
   });
+
+  it('shows decision route badge and out-of-chain warning in ModelRoutesTab', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        let payload: Record<string, unknown> = { ok: true };
+        if (url === '/api/auth/status') {
+          payload = { ok: true, passwordSet: true, authenticated: true, authKind: 'browser' };
+        } else if (url === '/api/settings') {
+          payload = {
+            ok: true,
+            settings: [
+              {
+                key: 'harness.decision.route',
+                label: 'Decision call route',
+                hint: 'decision route',
+                group: 'model and cost',
+                applies: 'live',
+                value: 'retired-fast',
+                kind: { type: 'route id', maxChars: 64 },
+              },
+              {
+                key: 'harness.decision.timeoutMs',
+                label: 'Decision call timeout',
+                hint: 'decision timeout',
+                group: 'model and cost',
+                applies: 'live',
+                value: 5000,
+                kind: { type: 'integer', min: 1000, max: 15000 },
+              },
+            ],
+          };
+        } else if (url === '/api/settings/models') {
+          payload = {
+            ok: true,
+            setting: 'conversation.route',
+            firstRoute: 'primary',
+            decisionRoute: 'retired-fast',
+            decisionRouteInChain: false,
+            decisionRouteWarning:
+              "Decision route 'retired-fast' is not in harness.routes; decision calls are inactive until restored or updated",
+            routes: [
+              { id: 'primary', model: 'gpt-5', reasoningEffort: null, maxOutputTokens: null, retry429: false },
+            ],
+            conversations: [],
+          };
+        } else if (url === '/api/socialV2/states') {
+          payload = { ok: true, conversations: [] };
+        } else if (url === '/api/pending') {
+          payload = { ok: true, pending: [] };
+        } else if (url === '/api/qq/login') {
+          payload = { ok: true, state: 'ready' };
+        }
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ModelRoutesTab />
+        </ConsoleProvider>,
+      );
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('retired-fast');
+    expect(screen.getByText('轻量决策路由（harness.decision.route）')).toBeInTheDocument();
+  });
 });

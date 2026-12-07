@@ -188,6 +188,37 @@ pub(crate) const HARNESS_SUMMARIES: Setting = Setting {
     secret: false,
 };
 
+/// Read by `harness::decision` (#574): optional route id in `harness.routes` for cheap single-attempt decision calls.
+pub(crate) const HARNESS_DECISION_ROUTE: Setting = Setting {
+    key: "harness.decision.route",
+    pointer: "/harness/decision/route",
+    kind: &RouteId,
+    applies: "live",
+    group: "model and cost",
+    label: "Decision call route",
+    hint: "Optional route id of harness.routes used for single-attempt chatter gating and async affinity scoring; leave unset to preserve baseline heuristics with zero extra traffic.",
+    chat: false,
+    secret: false,
+};
+
+/// Read by `harness::decision` (#574): per-call timeout in milliseconds (`1000..=15000`, default `5000`).
+pub(crate) const HARNESS_DECISION_TIMEOUT_MS: Setting = Setting {
+    key: "harness.decision.timeoutMs",
+    pointer: "/harness/decision/timeoutMs",
+    kind: &Integer {
+        min: 1_000,
+        max: 15_000,
+        default: Some(5_000),
+        file: FileRule::Clamp,
+    },
+    applies: "live",
+    group: "model and cost",
+    label: "Decision call timeout",
+    hint: "End-to-end timeout in milliseconds for each single-attempt Decision call (1000 to 15000 ms; default 5000).",
+    chat: false,
+    secret: false,
+};
+
 /// The group's settings, in registry order.
 pub(super) const SETTINGS: &[Setting] = &[
     HARNESS_API_BASE_URL,
@@ -203,6 +234,8 @@ pub(super) const SETTINGS: &[Setting] = &[
     WEB_SEARCH_MODEL,
     WEB_SEARCH_PROVIDER_ORDER,
     HARNESS_FIRST_ROUTE,
+    HARNESS_DECISION_ROUTE,
+    HARNESS_DECISION_TIMEOUT_MS,
 ];
 
 /// The route one conversation's harness turns ask first; a conversation without one uses `HARNESS_FIRST_ROUTE`. Read

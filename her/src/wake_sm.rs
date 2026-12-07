@@ -38,6 +38,38 @@ pub(crate) fn select_reach_out_target_with_cards(
     key: &str,
     visible_cards: &[her_memory::VisibleCard],
 ) -> Option<ReachOutTarget> {
+    select_reach_out_target_with_cards_and_affinity(
+        conv,
+        key,
+        visible_cards,
+        &std::collections::HashMap::new(),
+    )
+}
+
+fn affinity_for_candidate(
+    affinities: &std::collections::HashMap<String, i32>,
+    user_id: &str,
+    sender: &str,
+) -> i32 {
+    if !user_id.is_empty() {
+        if let Some(&score) = affinities.get(user_id) {
+            return score;
+        }
+    }
+    if !sender.is_empty() {
+        if let Some(&score) = affinities.get(sender) {
+            return score;
+        }
+    }
+    her_memory::DEFAULT_AFFINITY_SCORE
+}
+
+pub(crate) fn select_reach_out_target_with_cards_and_affinity(
+    conv: &Conversation,
+    key: &str,
+    visible_cards: &[her_memory::VisibleCard],
+    affinities: &std::collections::HashMap<String, i32>,
+) -> Option<ReachOutTarget> {
     if !key.starts_with("group:") {
         return key
             .strip_prefix("private:")
@@ -71,7 +103,7 @@ pub(crate) fn select_reach_out_target_with_cards(
     }
 
     if !visible_cards.is_empty() {
-        let mut best_card_speaker: Option<(i64, usize, String, String)> = None;
+        let mut best_card_speaker: Option<(i32, i64, usize, String, String)> = None;
         for (time, idx, user_id, sender) in &speakers {
             let has_card = visible_cards.iter().any(|vc| {
                 (!user_id.is_empty() && vc.card.person_id == *user_id)
@@ -80,15 +112,18 @@ pub(crate) fn select_reach_out_target_with_cards(
             if !has_card {
                 continue;
             }
+            let aff = affinity_for_candidate(affinities, user_id, sender);
             let replace = match &best_card_speaker {
                 None => true,
-                Some((best_t, best_idx, _, _)) => (*time, *idx) > (*best_t, *best_idx),
+                Some((best_aff, best_t, best_idx, _, _)) => {
+                    (aff, *time, *idx) > (*best_aff, *best_t, *best_idx)
+                }
             };
             if replace {
-                best_card_speaker = Some((*time, *idx, user_id.clone(), sender.clone()));
+                best_card_speaker = Some((aff, *time, *idx, user_id.clone(), sender.clone()));
             }
         }
-        if let Some((_, _, user_id, sender)) = best_card_speaker {
+        if let Some((_, _, _, user_id, sender)) = best_card_speaker {
             let match_id = if !user_id.is_empty() {
                 user_id.clone()
             } else {
@@ -102,39 +137,54 @@ pub(crate) fn select_reach_out_target_with_cards(
             };
             return Some(ReachOutTarget { match_id, display });
         }
-        if let Some(top_card) = visible_cards.first() {
-            let pid = top_card.card.person_id.trim();
-            if !pid.is_empty() {
-                let matched_name = speakers
-                    .iter()
-                    .rev()
-                    .find(|(_, _, uid, sender)| uid == pid || sender == pid)
-                    .and_then(|(_, _, _, sender)| (!sender.is_empty()).then(|| sender.clone()));
-                let display = match matched_name {
-                    Some(name) if name != pid => format!("{name}（QQ {pid}）"),
-                    Some(name) => name,
-                    None if pid.bytes().all(|b| b.is_ascii_digit()) => format!("QQ {pid}"),
-                    None => pid.to_string(),
-                };
-                return Some(ReachOutTarget {
-                    match_id: pid.to_string(),
-                    display,
-                });
-            }
+        let best_top_card = visible_cards
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, vc)| {
+                let pid = vc.card.person_id.trim();
+                if pid.is_empty() {
+                    return None;
+                }
+                let aff = affinities
+                    .get(pid)
+                    .copied()
+                    .unwrap_or(her_memory::DEFAULT_AFFINITY_SCORE);
+                Some((aff, std::cmp::Reverse(idx), pid))
+            })
+            .max_by_key(|(aff, rev_idx, _)| (*aff, *rev_idx));
+        if let Some((_, _, pid)) = best_top_card {
+            let matched_name = speakers
+                .iter()
+                .rev()
+                .find(|(_, _, uid, sender)| uid == pid || sender == pid)
+                .and_then(|(_, _, _, sender)| (!sender.is_empty()).then(|| sender.clone()));
+            let display = match matched_name {
+                Some(name) if name != pid => format!("{name}（QQ {pid}）"),
+                Some(name) => name,
+                None if pid.bytes().all(|b| b.is_ascii_digit()) => format!("QQ {pid}"),
+                None => pid.to_string(),
+            };
+            return Some(ReachOutTarget {
+                match_id: pid.to_string(),
+                display,
+            });
         }
     }
 
-    let mut best_msg: Option<(i64, usize, String, String)> = None;
+    let mut best_msg: Option<(i32, i64, usize, String, String)> = None;
     for (time, idx, user_id, sender) in speakers {
+        let aff = affinity_for_candidate(affinities, &user_id, &sender);
         let replace = match &best_msg {
             None => true,
-            Some((best_t, best_idx, _, _)) => (time, idx) > (*best_t, *best_idx),
+            Some((best_aff, best_t, best_idx, _, _)) => {
+                (aff, time, idx) > (*best_aff, *best_t, *best_idx)
+            }
         };
         if replace {
-            best_msg = Some((time, idx, user_id, sender));
+            best_msg = Some((aff, time, idx, user_id, sender));
         }
     }
-    if let Some((_, _, user_id, sender)) = best_msg {
+    if let Some((_, _, _, user_id, sender)) = best_msg {
         let match_id = if !user_id.is_empty() {
             user_id.clone()
         } else {
@@ -152,15 +202,94 @@ pub(crate) fn select_reach_out_target_with_cards(
         .iter()
         .filter(|(name, _)| !name.trim().is_empty())
         .max_by(|a, b| {
+            let aff_a = affinities
+                .get(a.0.as_str())
+                .copied()
+                .unwrap_or(her_memory::DEFAULT_AFFINITY_SCORE);
+            let aff_b = affinities
+                .get(b.0.as_str())
+                .copied()
+                .unwrap_or(her_memory::DEFAULT_AFFINITY_SCORE);
             let ta = a.1.last_seen_at.unwrap_or(0);
             let tb = b.1.last_seen_at.unwrap_or(0);
-            ta.cmp(&tb)
+            aff_a
+                .cmp(&aff_b)
+                .then_with(|| ta.cmp(&tb))
                 .then_with(|| a.1.interaction_count.cmp(&b.1.interaction_count))
         })
         .map(|(name, _)| ReachOutTarget {
             match_id: name.clone(),
             display: name.clone(),
         })
+}
+
+/// Linearly scale an opportunistic group wake probability by exact-scope affinity (`0..=100`).
+pub(crate) fn group_opportunity_affinity_scale(score: i32) -> f64 {
+    let clamped = score.clamp(
+        her_memory::AFFINITY_MIN_SCORE,
+        her_memory::AFFINITY_MAX_SCORE,
+    );
+    if clamped == her_memory::DEFAULT_AFFINITY_SCORE {
+        1.0
+    } else if clamped < her_memory::DEFAULT_AFFINITY_SCORE {
+        0.5 + (clamped as f64 / 50.0) * 0.5
+    } else {
+        1.0 + ((clamped - 50) as f64 / 50.0) * 0.5
+    }
+}
+
+/// Apply `group_opportunity_affinity_scale` to a base probability and clamp to `[0.0, 1.0]`.
+pub(crate) fn scaled_group_opportunity_probability(base: f64, score: i32) -> f64 {
+    if !base.is_finite() || base <= 0.0 {
+        0.0
+    } else {
+        (base.clamp(0.0, 1.0) * group_opportunity_affinity_scale(score)).clamp(0.0, 1.0)
+    }
+}
+
+pub(crate) fn collect_reach_out_candidate_ids(
+    conv: Option<&Conversation>,
+    visible_cards: &[her_memory::VisibleCard],
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for vc in visible_cards {
+        let pid = vc.card.person_id.trim();
+        if !pid.is_empty() && !ids.iter().any(|x| x == pid) {
+            ids.push(pid.to_string());
+        }
+    }
+    if let Some(conv) = conv {
+        let recent = conv
+            .field("recentMessages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(crate::conversation_state::UnreadMessage::from_value);
+        for msg in recent.chain(conv.unread().iter().cloned()) {
+            if msg.is_self() {
+                continue;
+            }
+            if let Some(uid) = msg.user_id_scalar() {
+                let uid = uid.trim();
+                if !uid.is_empty() && !ids.iter().any(|x| x == uid) {
+                    ids.push(uid.to_string());
+                }
+            }
+            if let Some(sender) = msg.sender() {
+                let sender = sender.trim();
+                if !sender.is_empty() && sender != "私聊" && !ids.iter().any(|x| x == sender) {
+                    ids.push(sender.to_string());
+                }
+            }
+        }
+        for name in conv.impressions().keys() {
+            let name = name.trim();
+            if !name.is_empty() && !ids.iter().any(|x| x == name) {
+                ids.push(name.to_string());
+            }
+        }
+    }
+    ids
 }
 
 /// Group proactive tail target display label, or `None` outside groups / when no target exists.
@@ -175,7 +304,17 @@ pub(crate) fn proactive_target_label_with_store(
     let visible_cards = store
         .and_then(|s| s.for_reader(key).visible_cards().ok())
         .unwrap_or_default();
-    select_reach_out_target_with_cards(conv, key, &visible_cards)
+    let candidate_ids = collect_reach_out_candidate_ids(Some(conv), &visible_cards);
+    let mut affinities = std::collections::HashMap::new();
+    if let Some(s) = store {
+        let reader = s.for_reader(key);
+        for pid in &candidate_ids {
+            if let Ok(aff) = reader.affinity_for_person(pid) {
+                affinities.insert(pid.clone(), aff.score);
+            }
+        }
+    }
+    select_reach_out_target_with_cards_and_affinity(conv, key, &visible_cards, &affinities)
         .map(|target| target.display)
         .or_else(|| conv.last_reach_out_target().map(str::to_string))
 }
@@ -232,6 +371,25 @@ pub(crate) trait WakeStateStore {
 
     fn reach_out_visible_cards(&self, _key: &str) -> Vec<her_memory::VisibleCard> {
         Vec::new()
+    }
+
+    fn reach_out_affinities(
+        &self,
+        _key: &str,
+        _person_ids: &[String],
+    ) -> std::collections::HashMap<String, i32> {
+        std::collections::HashMap::new()
+    }
+
+    fn reach_out_memory_context(
+        &self,
+        key: &str,
+        conv: Option<&Conversation>,
+    ) -> (Vec<her_memory::VisibleCard>, std::collections::HashMap<String, i32>) {
+        let visible_cards = self.reach_out_visible_cards(key);
+        let candidate_ids = collect_reach_out_candidate_ids(conv, &visible_cards);
+        let affinities = self.reach_out_affinities(key, &candidate_ids);
+        (visible_cards, affinities)
     }
 }
 
@@ -321,6 +479,61 @@ impl WakeStateStore for RuntimeWakeStore<'_> {
             .ok()
             .and_then(|store| store.for_reader(key).visible_cards().ok())
             .unwrap_or_default()
+    }
+
+    fn reach_out_affinities(
+        &self,
+        key: &str,
+        person_ids: &[String],
+    ) -> std::collections::HashMap<String, i32> {
+        let mut out = std::collections::HashMap::new();
+        if !key.starts_with("group:")
+            || person_ids.is_empty()
+            || !crate::memory::db_exists_for_runtime(self.context).unwrap_or(false)
+        {
+            return out;
+        }
+        let Ok(cfg) = self.context.load_config() else {
+            return out;
+        };
+        let Ok(store) = crate::memory::open_store(self.context, &cfg) else {
+            return out;
+        };
+        let reader = store.for_reader(key);
+        for pid in person_ids {
+            if let Ok(aff) = reader.affinity_for_person(pid) {
+                out.insert(pid.clone(), aff.score);
+            }
+        }
+        out
+    }
+
+    fn reach_out_memory_context(
+        &self,
+        key: &str,
+        conv: Option<&Conversation>,
+    ) -> (Vec<her_memory::VisibleCard>, std::collections::HashMap<String, i32>) {
+        let mut affinities = std::collections::HashMap::new();
+        if !key.starts_with("group:")
+            || !crate::memory::db_exists_for_runtime(self.context).unwrap_or(false)
+        {
+            return (Vec::new(), affinities);
+        }
+        let Ok(cfg) = self.context.load_config() else {
+            return (Vec::new(), affinities);
+        };
+        let Ok(store) = crate::memory::open_store(self.context, &cfg) else {
+            return (Vec::new(), affinities);
+        };
+        let reader = store.for_reader(key);
+        let visible_cards = reader.visible_cards().unwrap_or_default();
+        let candidate_ids = collect_reach_out_candidate_ids(conv, &visible_cards);
+        for pid in &candidate_ids {
+            if let Ok(aff) = reader.affinity_for_person(pid) {
+                affinities.insert(pid.clone(), aff.score);
+            }
+        }
+        (visible_cards, affinities)
     }
 }
 
@@ -532,10 +745,11 @@ fn claim_wake_inner(
     expected_sleep: Option<&str>,
     require_active_deadline: bool,
 ) -> Result<(Value, String), SocialError> {
-    let visible_cards = if reason == "proactiveCheck" && key.starts_with("group:") {
-        store.reach_out_visible_cards(key)
+    let (visible_cards, affinities) = if reason == "proactiveCheck" && key.starts_with("group:") {
+        let conv_snapshot = store.read_conversation(key).ok().flatten();
+        store.reach_out_memory_context(key, conv_snapshot.as_ref())
     } else {
-        Vec::new()
+        (Vec::new(), std::collections::HashMap::new())
     };
     store.update_for_claim(key, |env, conv| {
         if !env.admitted {
@@ -568,11 +782,11 @@ fn claim_wake_inner(
         let reach_out_target = if reason == "proactiveCheck" {
             if key.starts_with("group:") {
                 Some(
-                    select_reach_out_target_with_cards(conv, key, &visible_cards)
+                    select_reach_out_target_with_cards_and_affinity(conv, key, &visible_cards, &affinities)
                         .ok_or_else(|| SocialError::Conflict(WAKE_PROACTIVE_SKIPPED.to_string()))?,
                 )
             } else {
-                select_reach_out_target_with_cards(conv, key, &visible_cards)
+                select_reach_out_target_with_cards_and_affinity(conv, key, &visible_cards, &affinities)
             }
         } else {
             None
@@ -1912,5 +2126,83 @@ mod tests {
         let after_silent = store.read_conversation("group:1").unwrap().unwrap();
         assert!(!after_silent.wake_lifecycle().reach_out_pending());
         assert_eq!(after_silent.unanswered_reach_outs(), 1);
+    }
+
+    #[test]
+    fn group_affinity_scale_and_target_ranking_prefer_higher_exact_scope_affinity() {
+        assert!((group_opportunity_affinity_scale(50) - 1.0).abs() < f64::EPSILON);
+        assert!(group_opportunity_affinity_scale(0) < 1.0);
+        assert!(group_opportunity_affinity_scale(100) > 1.0);
+        assert!(group_opportunity_affinity_scale(20) < group_opportunity_affinity_scale(50));
+        assert!(group_opportunity_affinity_scale(50) < group_opportunity_affinity_scale(80));
+        assert!(scaled_group_opportunity_probability(0.4, 0) < 0.4);
+        assert!(scaled_group_opportunity_probability(0.4, 100) > 0.4);
+        assert_eq!(scaled_group_opportunity_probability(f64::NAN, 80), 0.0);
+
+        let conv = Conversation::from_value(&json!({
+            "recentMessages": [
+                {"sender": "阿明", "userId": "1001", "text": "在聊啥", "isSelf": false, "time": 1_000},
+                {"sender": "小红", "userId": "1002", "text": "刚刚好", "isSelf": false, "time": 2_000}
+            ]
+        }))
+        .unwrap();
+        // Neutral tie preserves recency (1002 newer than 1001).
+        assert_eq!(
+            select_reach_out_target_with_cards_and_affinity(&conv, "group:1", &[], &std::collections::HashMap::new()),
+            Some(ReachOutTarget {
+                match_id: "1002".into(),
+                display: "小红（QQ 1002）".into(),
+            })
+        );
+        // Higher exact-scope affinity (1001 = 85 vs 1002 = 25) wins over raw recency.
+        let mut affinities = std::collections::HashMap::new();
+        affinities.insert("1001".to_string(), 85);
+        affinities.insert("1002".to_string(), 25);
+        assert_eq!(
+            select_reach_out_target_with_cards_and_affinity(&conv, "group:1", &[], &affinities),
+            Some(ReachOutTarget {
+                match_id: "1001".into(),
+                display: "阿明（QQ 1001）".into(),
+            })
+        );
+
+        // RuntimeWakeStore reads exact scope only, with zero cross-scope bleed.
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-574-sm-scope-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "ownerQQ": 8808,
+            "consoleToken": "synthetic-sm-scope",
+            "allow": { "groups": [1, 2], "private": [8808] }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        let ctx = RuntimeContext::from_root(&root).unwrap();
+        let mem = crate::memory::open_store(&ctx, &cfg).unwrap();
+        mem.admin()
+            .mutate_affinity("1001", "group:1", her_memory::AffinityAdminAction::Set(88), None)
+            .unwrap()
+            .unwrap();
+        mem.admin()
+            .mutate_affinity("1001", "group:2", her_memory::AffinityAdminAction::Set(12), None)
+            .unwrap()
+            .unwrap();
+        drop(mem);
+
+        let store = RuntimeWakeStore::new(&ctx);
+        let g1 = store.reach_out_affinities("group:1", &["1001".into()]);
+        let g2 = store.reach_out_affinities("group:2", &["1001".into()]);
+        assert_eq!(g1.get("1001").copied(), Some(88));
+        assert_eq!(g2.get("1001").copied(), Some(12));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

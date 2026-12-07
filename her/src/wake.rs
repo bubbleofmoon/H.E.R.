@@ -34,6 +34,7 @@ pub fn wake_priority(reason: &str) -> i32 {
         "replyCheck" => 40,
         "timeout" => 30,
         "proactiveCheck" => 20,
+        "decision" => 15,
         _ => 0,
     }
 }
@@ -61,7 +62,7 @@ pub fn is_directed_reason(reason: &str) -> bool {
 pub fn is_opportunistic_reason(reason: &str) -> bool {
     matches!(
         reason.split(':').next().unwrap_or(""),
-        "probability" | "proactiveCheck" | "anyMessage" | "timeout" | "replyCheck"
+        "probability" | "proactiveCheck" | "anyMessage" | "timeout" | "replyCheck" | "decision"
     )
 }
 
@@ -168,6 +169,8 @@ pub struct WakeCfg {
     pub quota_backoff_throttled: bool,
     /// Stretch multiplier applied to `schedule_proactive` intervals while `quota_backoff_throttled` is true.
     pub quota_backoff_sleep_multiplier: f64,
+    /// Exact-scope group affinity baseline (`0..=100`, default `50`) scaling proactive opportunity probability.
+    pub group_affinity_score: i32,
 }
 
 impl WakeCfg {
@@ -197,6 +200,7 @@ impl WakeCfg {
             directed_max_wake_per_hour: 60,
             quota_backoff_throttled: false,
             quota_backoff_sleep_multiplier: 3.0,
+            group_affinity_score: her_memory::DEFAULT_AFFINITY_SCORE,
         }
     }
 }
@@ -676,7 +680,10 @@ impl WakeScheduler {
         } else {
             0.4
         };
-        let prob = (base_prob * neediness_probability_scale(self.cfg.proactive_neediness)).clamp(0.0, 1.0);
+        let prob = (base_prob
+            * neediness_probability_scale(self.cfg.proactive_neediness)
+            * crate::wake_sm::group_opportunity_affinity_scale(self.cfg.group_affinity_score))
+        .clamp(0.0, 1.0);
         if prob <= 0.0 {
             return false;
         }
@@ -2440,5 +2447,50 @@ mod tests {
             let due = s.pending_wake_at.unwrap();
             assert_eq!(s.fire_due(due), vec![directed.to_string()]);
         }
+    }
+
+    #[test]
+    fn decision_wake_and_group_affinity_scaling_respect_opportunistic_budgets() {
+        assert_eq!(wake_priority("decision"), 15);
+        assert!(is_opportunistic_reason("decision"));
+        assert!(!is_directed_reason("decision"));
+
+        let mut s = WakeScheduler::new(WakeCfg::default(), WakeConfig::default());
+        s.cfg.proactive_enabled = true;
+        s.cfg.proactive_probability = 0.4;
+        s.cfg.proactive_neediness = 1;
+        s.cfg.proactive_quiet_start_hour = 0;
+        s.cfg.proactive_quiet_end_hour = 0;
+        s.cfg.max_wake_per_minute = 1;
+        s.cfg.max_wake_per_hour = 12;
+        s.wc.infinite = true;
+        let now = 1_000_000_000;
+
+        // Decision wake respects quota backoff pause and opportunistic rate limits.
+        s.cfg.quota_backoff_throttled = true;
+        assert!(matches!(s.schedule_wake("decision", now), Outcome::Skipped(_)));
+        s.cfg.quota_backoff_throttled = false;
+        assert_eq!(s.schedule_wake("decision", now), Outcome::Armed);
+        assert_eq!(s.fire_due(s.pending_wake_at.unwrap()), vec!["decision".to_string()]);
+        assert!(matches!(
+            s.schedule_wake("decision", now + 100),
+            Outcome::RateLimited { wait_ms } if wait_ms > 0
+        ));
+        assert!(s.admit_wake("decision".to_string(), now + 100).is_none());
+        s.pending_wake_at = None;
+        s.pending_wake_reason = None;
+        // Directed wake stays untouched even after opportunistic limit was used.
+        assert_eq!(s.schedule_wake("atMention", now + 200), Outcome::Armed);
+        s.pending_wake_at = None;
+        s.pending_wake_reason = None;
+
+        // Affinity scaling on proactive_should_fire: 50 neutral (0.4), 0 dampens (0.2), 100 boosts (0.6).
+        s.proactive_at = Some(now);
+        s.cfg.group_affinity_score = 50;
+        assert!(s.proactive_should_fire(now, 0.35, 0, 0));
+        s.cfg.group_affinity_score = 0;
+        assert!(!s.proactive_should_fire(now, 0.25, 0, 0));
+        s.cfg.group_affinity_score = 100;
+        assert!(s.proactive_should_fire(now, 0.50, 0, 0));
     }
 }

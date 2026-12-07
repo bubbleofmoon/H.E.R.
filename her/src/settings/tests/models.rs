@@ -865,3 +865,110 @@ fn harness_route_list_history_redacts_rotated_credentials() {
         "raw settings.db must retain zero bytes of rotated DB secret"
     );
 }
+
+#[test]
+fn decision_route_settings_and_route_deletion_warnings() {
+    let (_root, context) = model_fixture("settings decision route");
+
+    // Defaults and schema metadata
+    let route_view = setting_view(&context, "harness.decision.route");
+    assert_eq!(route_view["group"], "model and cost");
+    assert_eq!(route_view["applies"], "live");
+    assert_eq!(route_view["default"], Value::Null);
+    assert_eq!(route_view["kind"], json!({"type": "route id", "maxChars": 64}));
+
+    let timeout_view = setting_view(&context, "harness.decision.timeoutMs");
+    assert_eq!(timeout_view["group"], "model and cost");
+    assert_eq!(timeout_view["applies"], "live");
+    assert_eq!(timeout_view["default"], 5000);
+    assert_eq!(timeout_view["kind"], json!({"type": "integer", "min": 1000, "max": 15000}));
+
+    // Agent token is forbidden
+    let (st, _) = agent_request(
+        &context,
+        "POST",
+        "/api/settings/set",
+        Some(&json!({"setting": "harness.decision.route", "value": "fast"})),
+        "fixture-agent-token",
+    );
+    assert_eq!(st, 403);
+    let (st, _) = agent_request(
+        &context,
+        "POST",
+        "/api/settings/set",
+        Some(&json!({"setting": "harness.decision.timeoutMs", "value": 3000})),
+        "fixture-agent-token",
+    );
+    assert_eq!(st, 403);
+
+    // Invalid inputs refused
+    for bad in [json!(""), json!("default"), json!("bad/id"), json!("a b")] {
+        let (st, _) = set_setting(&context, "harness.decision.route", bad);
+        assert_eq!(st, 400);
+    }
+    for bad in [json!(999), json!(15_001), json!(true), json!("5000")] {
+        let (st, _) = set_setting(&context, "harness.decision.timeoutMs", bad);
+        assert_eq!(st, 400);
+    }
+
+    // Configure chain and decision route
+    let (st, reply) = set_setting(
+        &context,
+        ROUTES_KEY,
+        json!([
+            {"id": "main", "model": "openai/gpt-4o"},
+            {"id": "fast", "model": "openai/gpt-4o-mini"}
+        ]),
+    );
+    assert_eq!(st, 200, "{reply}");
+    let (st, reply) = set_setting(&context, "harness.decision.route", json!("fast"));
+    assert_eq!(st, 200, "{reply}");
+    let (st, reply) = set_setting(&context, "harness.decision.timeoutMs", json!(2500));
+    assert_eq!(st, 200, "{reply}");
+
+    let (m_st, models_reply) = admin_request(&context, "GET", "/api/settings/models", None);
+    assert_eq!(m_st, 200, "{models_reply}");
+    assert_eq!(models_reply["decisionRoute"], json!("fast"));
+    assert_eq!(models_reply["decisionRouteInChain"], json!(true));
+    assert_eq!(models_reply["decisionRouteWarning"], Value::Null);
+
+    // Removing the referenced decision route warns both in set response and /api/settings/models
+    let (st, reply) = set_setting(
+        &context,
+        ROUTES_KEY,
+        json!([{"id": "main", "model": "openai/gpt-4o"}]),
+    );
+    assert_eq!(st, 200, "{reply}");
+    let warnings = reply["warnings"].as_array().expect("warnings array expected");
+    assert!(
+        warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("harness.decision.route") && s.contains("fast"))),
+        "expected decision route deletion warning: {reply}"
+    );
+
+    let (m_st, models_reply) = admin_request(&context, "GET", "/api/settings/models", None);
+    assert_eq!(m_st, 200, "{models_reply}");
+    assert_eq!(models_reply["decisionRoute"], json!("fast"));
+    assert_eq!(models_reply["decisionRouteInChain"], json!(false));
+    assert!(
+        models_reply["decisionRouteWarning"]
+            .as_str()
+            .is_some_and(|s| s.contains("fast")),
+        "expected out-of-chain decisionRouteWarning: {models_reply}"
+    );
+
+    // Resetting harness.routes also warns if decisionRoute was in the chain
+    let (st, _) = set_setting(
+        &context,
+        ROUTES_KEY,
+        json!([{"id": "fast", "model": "openai/gpt-4o-mini"}]),
+    );
+    assert_eq!(st, 200);
+    let (st, reset_reply) = post(&context, "/api/settings/reset", json!({"setting": ROUTES_KEY}));
+    assert_eq!(st, 200, "{reset_reply}");
+    assert!(
+        reset_reply["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|v| v.as_str().is_some_and(|s| s.contains("harness.decision.route")))),
+        "expected warning on harness.routes reset: {reset_reply}"
+    );
+}
