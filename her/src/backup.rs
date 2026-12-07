@@ -4510,7 +4510,9 @@ mod tests {
                     .unwrap();
                     conn.execute_batch("COMMIT;").unwrap();
                     counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    std::thread::sleep(Duration::from_millis(2));
+                    // SQLite resets sqlite3_backup_step to page 1 on every commit, so leave
+                    // enough headroom between writes for a stepped pass to complete on fast runners.
+                    std::thread::sleep(Duration::from_millis(60));
                 }
             })
         };
