@@ -37,6 +37,14 @@ export interface CardVersionWithEvidence {
   evidence: ImpressionCardEvidence[];
 }
 
+export interface AffinityView {
+  score: number;
+  band: string;
+  pinned: boolean;
+  version: number;
+  updatedAt: number;
+}
+
 export interface PersonCardSummary {
   personId: string;
   scope: string;
@@ -48,6 +56,7 @@ export interface PersonCardSummary {
   summary: string | null;
   provenance: string | null;
   updatedAt: number;
+  affinity?: AffinityView;
 }
 
 export interface PersonCardDetailResponse {
@@ -57,6 +66,14 @@ export interface PersonCardDetailResponse {
   active: CardVersionWithEvidence | null;
   pending: CardVersionWithEvidence | null;
   versions: CardVersionWithEvidence[];
+  affinity?: AffinityView;
+}
+
+export interface MutateAffinityResponse {
+  ok: boolean;
+  person: string;
+  scope: string;
+  affinity: AffinityView;
 }
 
 export async function fetchMemoryPeople(
@@ -92,6 +109,20 @@ export async function correctPersonCard(payload: {
   newLine: string;
 }): Promise<PersonCardDetailResponse> {
   return apiRequest('/api/memory/person/correct', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export async function mutatePersonAffinity(payload: {
+  person: string;
+  scope: string;
+  action: 'set' | 'pin' | 'reset';
+  score?: number;
+  pinned?: boolean;
+  expectedVersion?: number;
+}): Promise<MutateAffinityResponse> {
+  return apiRequest('/api/memory/person/affinity', {
     method: 'POST',
     body: payload,
   });

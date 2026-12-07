@@ -678,6 +678,11 @@ fn assemble_core(
                 vec![crate::prompt::sticker_line_with_view(context, cfg, cfg)],
             ),
             Section::parts(
+                "voice",
+                None,
+                vec![crate::prompt::voice_tts_line_with_runtime(context, cfg, key)],
+            ),
+            Section::parts(
                 "sending",
                 None,
                 vec![format!(

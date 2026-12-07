@@ -1363,6 +1363,18 @@
       "type": "string",
       "description": "要合成为语音说出的文本内容"
      },
+     "emotion": {
+      "type": "string",
+      "enum": [
+       "neutral",
+       "happy",
+       "sad",
+       "angry",
+       "gentle",
+       "playful"
+      ],
+      "description": "可选的说话语气/情绪槽位（已配置对应参考音频时切换语气，未传或未配置时自动回退默认音色）"
+     },
      "verify": {
       "description": "发送后是否回读核验语音消息已生效，缺省 true",
       "type": "boolean"

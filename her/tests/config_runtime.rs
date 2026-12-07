@@ -271,3 +271,97 @@ fn simulation_alias_is_the_reserved2_gate() {
         "chat must fail the gate: {text}"
     );
 }
+
+#[test]
+fn console_settings_web_search_provider_order_and_key_pools_roundtrip() {
+    let target = unique_dir("runtime-m4-settings");
+    write_runtime(&target);
+    let console = Console::start(&target);
+
+    let (status, body) = http(
+        console.port,
+        "POST",
+        "/api/settings/set",
+        Some(CONSOLE_TOKEN),
+        Some(
+            &json!({"setting": "webSearch.providerOrder", "value": ["tavily", "deepseek", "bing"]}),
+        ),
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{body}");
+
+    let (status, invalid_body) = http(
+        console.port,
+        "POST",
+        "/api/settings/set",
+        Some(CONSOLE_TOKEN),
+        Some(&json!({"setting": "webSearch.providerOrder", "value": ["tavily", "tavily"]})),
+    )
+    .unwrap();
+    assert_eq!(status, 400, "{invalid_body}");
+
+    let ds_keys = ["sk-e2e-ds-alpha-1111", "sk-e2e-ds-beta-2222"];
+    let tv_keys = ["tvly-e2e-alpha-1111", "tvly-e2e-beta-2222"];
+    for (setting, keys) in [
+        ("webSearch.apiKeys.deepseek", ds_keys),
+        ("webSearch.apiKeys.tavily", tv_keys),
+    ] {
+        let (status, resp) = http(
+            console.port,
+            "POST",
+            "/api/settings/set",
+            Some(CONSOLE_TOKEN),
+            Some(&json!({"setting": setting, "value": keys})),
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{setting}: {resp}");
+        let parsed: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["isSet"], true);
+        assert!(parsed.get("value").is_none(), "{resp}");
+    }
+
+    let settings_view = get_json(&console, "/api/settings");
+    let view_str = settings_view.to_string();
+    for secret in ds_keys.iter().chain(tv_keys.iter()) {
+        assert!(!view_str.contains(secret), "leaked secret {secret}");
+    }
+    let items = settings_view["settings"].as_array().unwrap();
+    let order_item = items
+        .iter()
+        .find(|i| i["key"] == "webSearch.providerOrder")
+        .unwrap();
+    assert_eq!(order_item["value"], json!(["tavily", "deepseek", "bing"]));
+    assert_eq!(order_item["kind"]["type"], "ordered list");
+    for key in ["webSearch.apiKeys.deepseek", "webSearch.apiKeys.tavily"] {
+        let item = items.iter().find(|i| i["key"] == key).unwrap();
+        assert_eq!(item["isSet"], true);
+        assert_eq!(item["keyCount"], 2);
+    }
+
+    let hist = get_json(
+        &console,
+        "/api/settings/history?setting=webSearch.apiKeys.tavily",
+    );
+    let entry_id = hist["entries"][0]["entry"].as_i64().unwrap();
+    assert_eq!(hist["entries"][0]["old"], "(hidden)");
+    assert_eq!(hist["entries"][0]["new"], "(hidden)");
+    let (undo_status, _) = http(
+        console.port,
+        "POST",
+        "/api/settings/undo",
+        Some(CONSOLE_TOKEN),
+        Some(&json!({"entry": entry_id})),
+    )
+    .unwrap();
+    assert_eq!(undo_status, 409);
+
+    let (reset_status, reset_body) = http(
+        console.port,
+        "POST",
+        "/api/settings/reset",
+        Some(CONSOLE_TOKEN),
+        Some(&json!({"setting": "webSearch.providerOrder"})),
+    )
+    .unwrap();
+    assert_eq!(reset_status, 200, "{reset_body}");
+}

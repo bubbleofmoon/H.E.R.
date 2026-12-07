@@ -20,6 +20,7 @@ mod conversation_state;
 mod memory_actions;
 mod pipeline;
 mod harness;
+mod quota_backoff;
 mod turn_engine;
 mod prompt;
 mod prompt_text;

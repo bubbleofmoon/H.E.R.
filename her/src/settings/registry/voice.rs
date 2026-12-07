@@ -1,7 +1,7 @@
 //! Live settings for voice admission, processing limits, readback, inbound transcription and local TTS.
 
 use crate::settings::{
-    kinds::{Choice, FileRule, Integer, LoopbackOrigin, PlainString, SettingKind, Switch, VoiceNumber},
+    kinds::{Choice, EmotionRefsMap, FileRule, Integer, LoopbackOrigin, PlainString, SettingKind, Switch, VoiceNumber},
     ConversationSetting, Setting,
 };
 
@@ -40,6 +40,10 @@ pub(crate) const VOICE_AUTO_READBACK: Setting = voice(
 pub(crate) const VOICE_STT_ENABLED: Setting = voice(
     "voiceTranscription.enabled", "/voiceTranscription/enabled", &Switch::new(false),
     "Voice transcription", "Transcribes inbound QQ voice messages locally by default across conversations.",
+);
+pub(crate) const VOICE_STT_EMOTION_ENABLED: Setting = voice(
+    "voiceTranscription.emotionEnabled", "/voiceTranscription/emotionEnabled", &Switch::new(true),
+    "Voice transcription emotion cues", "Includes detected speaker emotion and acoustic event hints when inbound voice transcription is enabled.",
 );
 pub(crate) const VOICE_STT_HELPER: Setting = voice(
     "voiceTranscription.helper", "/voiceTranscription/helper", &LoopbackOrigin,
@@ -98,12 +102,17 @@ pub(crate) const VOICE_TTS_TEXT_LANG: Setting = voice(
     &Choice { options: &["auto", "zh", "en", "ja", "yue", "ko"], default: "auto" },
     "TTS text language", "Target language code for synthesized speech.",
 );
+pub(crate) const VOICE_TTS_EMOTION_REFS: Setting = voice(
+    "socialV2.voice.tts.emotionRefs", "/socialV2/voice/tts/emotionRefs",
+    &EmotionRefsMap,
+    "TTS emotion references", "Maps emotions (neutral, happy, sad, angry, gentle, playful) to reference audio { refAudioPath, promptText, promptLang? }.",
+);
 
 pub(super) const SETTINGS: &[Setting] = &[
     VOICE_ENABLED, VOICE_MAX_SECONDS, VOICE_MAX_BYTES, VOICE_MAX_MINUTE, VOICE_MAX_HOUR, VOICE_AUTO_READBACK,
-    VOICE_STT_ENABLED, VOICE_STT_HELPER, VOICE_STT_MAX_BYTES, VOICE_STT_MAX_SECONDS, VOICE_STT_TIMEOUT_MS,
+    VOICE_STT_ENABLED, VOICE_STT_EMOTION_ENABLED, VOICE_STT_HELPER, VOICE_STT_MAX_BYTES, VOICE_STT_MAX_SECONDS, VOICE_STT_TIMEOUT_MS,
     VOICE_TTS_ENABLED, VOICE_TTS_ENDPOINT, VOICE_TTS_MAX_CHARS, VOICE_TTS_TIMEOUT_MS,
-    VOICE_TTS_REF_AUDIO, VOICE_TTS_PROMPT_TEXT, VOICE_TTS_PROMPT_LANG, VOICE_TTS_TEXT_LANG,
+    VOICE_TTS_REF_AUDIO, VOICE_TTS_PROMPT_TEXT, VOICE_TTS_PROMPT_LANG, VOICE_TTS_TEXT_LANG, VOICE_TTS_EMOTION_REFS,
 ];
 
 /// Whether inbound QQ voice messages are transcribed locally for one conversation; without a stored override the

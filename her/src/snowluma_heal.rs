@@ -136,6 +136,11 @@ pub fn discover(cfg: &Value, base_url: &str, timeout: Duration) -> Result<Discov
     }
     let sl = cfg.get("snowluma").unwrap_or(&Value::Null);
     let explicit = sl.get("accessToken").and_then(Value::as_str).unwrap_or("").to_string();
+    let explicit_ws = sl
+        .get("wsAccessToken")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let mut candidates: Vec<(String, String, String)> = Vec::new(); // (token, source, url)
     fn add(list: &mut Vec<(String, String, String)>, token: String, source: String, url: String) {
         if !list.iter().any(|(t, _, u)| *t == token && *u == url) {
@@ -145,9 +150,13 @@ pub fn discover(cfg: &Value, base_url: &str, timeout: Duration) -> Result<Discov
     if !explicit.is_empty() {
         add(&mut candidates, explicit.clone(), "config".to_string(), base_url.to_string());
     }
+    let mut seen_uins: Vec<String> = Vec::new();
     let mut ws_info: Vec<(String, String, String)> = Vec::new(); // (uin, token, url)
     for home in home_candidates(cfg) {
         for account in read_onebot_tokens(&home) {
+            if !seen_uins.contains(&account.uin) {
+                seen_uins.push(account.uin.clone());
+            }
             if let Some(http) = &account.http {
                 add(&mut candidates, http.token.clone(), format!("onebot_{}.json", account.uin), format!("http://{}:{}", http.host, http.port));
             }
@@ -169,12 +178,19 @@ pub fn discover(cfg: &Value, base_url: &str, timeout: Duration) -> Result<Discov
                     .map(str::to_string)
                     .unwrap_or_else(|| data.get("user_id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default());
                 let ws = ws_info.iter().find(|(u, _, _)| *u == uin);
+                let ws_token = ws.map(|(_, t, _)| t.clone()).or_else(|| {
+                    if source == "config" && !seen_uins.contains(&uin) {
+                        explicit_ws.clone()
+                    } else {
+                        None
+                    }
+                });
                 return Ok(Discovered {
                     http_token: token.clone(),
                     base_url: url.clone(),
                     self_id: data.get("user_id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or(uin),
                     source: source.clone(),
-                    ws_token: ws.map(|(_, t, _)| t.clone()),
+                    ws_token,
                     ws_url: ws.map(|(_, _, u)| u.clone()),
                 });
             }
@@ -225,10 +241,17 @@ pub fn heal(context: &RuntimeContext, cfg: &Value, base_url: &str, current_ws: &
     let found = discover(cfg, base_url, timeout)?;
     let follow = cfg.pointer("/snowluma/followDiscoveredEndpoint") != Some(&Value::Bool(false));
     let plan = plan_endpoints(&found, follow, current_ws);
-    let ws_token = found.ws_token.clone().unwrap_or_else(|| found.http_token.clone());
+    let distinct_ws_token = found
+        .ws_token
+        .as_deref()
+        .filter(|t| !t.is_empty() && *t != found.http_token.as_str());
+    let ws_token = distinct_ws_token
+        .map(str::to_string)
+        .unwrap_or_else(|| found.http_token.clone());
     let persisted = crate::config_tx::persist_snowluma_endpoint(
         context,
         &found.http_token,
+        distinct_ws_token,
         plan.persist_ws.as_deref(),
         plan.persist_http.as_deref(),
     )?;
@@ -351,5 +374,207 @@ mod tests {
         assert_eq!(heal_err, "token self-heal is disabled in onebot11 gateway mode");
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn spawn_fake_http_login_server(
+        expected_token: &'static str,
+        user_id: i64,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_ref = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_ref.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let auth = req
+                            .lines()
+                            .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                            .and_then(|line| line.split_once(':'))
+                            .map(|(_, v)| v.trim().to_string())
+                            .unwrap_or_default();
+                        if auth == format!("Bearer {expected_token}") {
+                            let body = json!({
+                                "status": "ok",
+                                "retcode": 0,
+                                "data": { "user_id": user_id, "nickname": "test" }
+                            })
+                            .to_string();
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, stop, handle)
+    }
+
+    #[test]
+    fn heal_persists_distinct_http_and_ws_tokens_respects_fixed_endpoint_and_retains_single_token() {
+        use std::sync::atomic::Ordering;
+
+        let (port, stop, worker) = spawn_fake_http_login_server("http-split-new", 401);
+        let home = temp_home("split-heal");
+        std::fs::write(
+            home.join("config/onebot_401.json"),
+            serde_json::to_string_pretty(&json!({
+                "networks": {
+                    "httpServers": [{ "accessToken": "http-split-new", "host": "127.0.0.1", "port": port }],
+                    "wsServers": [{ "accessToken": "ws-split-new", "host": "127.0.0.1", "port": port + 1 }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-heal-split-rt-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("config/config.json"),
+            serde_json::to_string_pretty(&json!({
+                "consoleToken": "fixture-token-abcdefghij",
+                "snowluma": {
+                    "homeDir": home,
+                    "accessToken": "stale-http",
+                    "httpUrl": format!("http://127.0.0.1:{port}"),
+                    "wsUrl": format!("ws://127.0.0.1:{port}"),
+                    "followDiscoveredEndpoint": false
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            serde_json::to_string_pretty(&json!({
+                "dsh": "http://127.0.0.1:1",
+                "model": "http://127.0.0.1:1",
+                "onebot": format!("http://127.0.0.1:{port}"),
+                "onebot_ws": format!("ws://127.0.0.1:{port}")
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let cfg = context.load_config().unwrap();
+        let fixed_ws = format!("ws://127.0.0.1:{port}");
+        let healed = heal(
+            &context,
+            &cfg,
+            &format!("http://127.0.0.1:{port}"),
+            &fixed_ws,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(healed.http_token, "http-split-new");
+        assert_eq!(healed.ws_token, "ws-split-new");
+        assert_eq!(healed.ws_url, fixed_ws, "followDiscoveredEndpoint=false keeps fixed wsUrl");
+        assert_eq!(healed.persisted, vec!["accessToken", "wsAccessToken"]);
+
+        let reloaded = context.load_config().unwrap();
+        assert_eq!(crate::onebot::access_token_from_config(&reloaded), "http-split-new");
+        assert_eq!(crate::onebot::ws_token_from_config(&reloaded), "ws-split-new");
+        assert_eq!(reloaded.pointer("/snowluma/wsUrl").and_then(Value::as_str), Some(fixed_ws.as_str()));
+
+        // Switching back to a single-token config clears stale wsAccessToken cleanly.
+        std::fs::write(
+            home.join("config/onebot_401.json"),
+            serde_json::to_string_pretty(&json!({
+                "networks": {
+                    "httpServers": [{ "accessToken": "http-split-new", "host": "127.0.0.1", "port": port }],
+                    "wsServers": [{ "accessToken": "http-split-new", "host": "127.0.0.1", "port": port }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let healed_single = heal(
+            &context,
+            &reloaded,
+            &format!("http://127.0.0.1:{port}"),
+            &fixed_ws,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(healed_single.http_token, "http-split-new");
+        assert_eq!(healed_single.ws_token, "http-split-new");
+        let after_single = context.load_config().unwrap();
+        assert!(
+            after_single.pointer("/snowluma/wsAccessToken").is_none(),
+            "single-token heal must clear stale wsAccessToken: {after_single}"
+        );
+        assert_eq!(crate::onebot::ws_token_from_config(&after_single), "http-split-new");
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = worker.join();
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_preserves_explicit_ws_token_only_when_no_account_file_for_uin_exists() {
+        use std::sync::atomic::Ordering;
+
+        let (port, stop, worker) = spawn_fake_http_login_server("cfg-http-tok", 401);
+        let home = temp_home("explicit-ws");
+
+        let cfg_no_file = json!({
+            "snowluma": {
+                "homeDir": &home,
+                "accessToken": "cfg-http-tok",
+                "wsAccessToken": "cfg-ws-tok"
+            }
+        });
+        let found_no_file = discover(&cfg_no_file, &format!("http://127.0.0.1:{port}"), Duration::from_secs(2)).unwrap();
+        assert_eq!(found_no_file.ws_token.as_deref(), Some("cfg-ws-tok"));
+
+        // When an account file for uin 401 exists without wsServers, stale cfg wsAccessToken is not kept.
+        std::fs::write(
+            home.join("config/onebot_401.json"),
+            serde_json::to_string_pretty(&json!({
+                "networks": {
+                    "httpServers": [{ "accessToken": "cfg-http-tok", "host": "127.0.0.1", "port": port }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let found_single_account = discover(&cfg_no_file, &format!("http://127.0.0.1:{port}"), Duration::from_secs(2)).unwrap();
+        assert_eq!(found_single_account.ws_token, None);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = worker.join();
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

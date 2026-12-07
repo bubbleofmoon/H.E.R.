@@ -466,6 +466,9 @@ function validatePassword(draftValue: unknown): string | null {
   if (typeof draftValue !== 'string') {
     return '密钥必须是字符串';
   }
+  if (draftValue === '(hidden)' || draftValue === '(已隐藏)') {
+    return '不能提交脱敏占位符，请输入真实密钥';
+  }
   const bytes = utf8ByteLength(draftValue);
   if (bytes < PASSWORD_MIN_BYTES || bytes > PASSWORD_MAX_BYTES) {
     return `密钥长度需在 ${PASSWORD_MIN_BYTES} 到 ${PASSWORD_MAX_BYTES} 字节之间`;
@@ -475,6 +478,67 @@ function validatePassword(draftValue: unknown): string | null {
     if (code < 0x21 || code > 0x7e) {
       return '密钥只能包含可打印 ASCII 字符且不能包含空格或空白符';
     }
+  }
+  return null;
+}
+
+function validatePasswordList(item: SettingItemView, draftValue: unknown): string | null {
+  if (draftValue === null || draftValue === undefined) {
+    return null;
+  }
+  if (!Array.isArray(draftValue)) {
+    return '密钥池必须是密钥数组';
+  }
+  if (draftValue.length === 0) {
+    return null;
+  }
+  const maxItems = typeof item.kind.maxItems === 'number' ? item.kind.maxItems : 32;
+  if (draftValue.length > maxItems) {
+    return `密钥池最多包含 ${maxItems} 个密钥`;
+  }
+  const seen = new Set<string>();
+  for (let i = 0; i < draftValue.length; i += 1) {
+    const entry = draftValue[i];
+    if (typeof entry !== 'string' || entry === '') {
+      return `第 ${i + 1} 个密钥不能为空，且须为 ${PASSWORD_MIN_BYTES}–${PASSWORD_MAX_BYTES} 字节可打印 ASCII`;
+    }
+    const err = validatePassword(entry);
+    if (err) {
+      return `第 ${i + 1} 个密钥无效：${err}`;
+    }
+    if (seen.has(entry)) {
+      return `第 ${i + 1} 个密钥与前面重复`;
+    }
+    seen.add(entry);
+  }
+  return null;
+}
+
+function validateOrderedList(item: SettingItemView, draftValue: unknown): string | null {
+  if (!Array.isArray(draftValue)) {
+    return '有序列表必须是数组';
+  }
+  const minItems = typeof item.kind.minItems === 'number' ? item.kind.minItems : 1;
+  const options = Array.isArray(item.kind.options) ? item.kind.options : [];
+  const maxItems =
+    typeof item.kind.maxItems === 'number'
+      ? item.kind.maxItems
+      : options.length > 0
+        ? options.length
+        : 32;
+  if (draftValue.length < minItems || draftValue.length > maxItems) {
+    return `至少保留 ${minItems} 项，最多 ${maxItems} 项`;
+  }
+  const seen = new Set<string>();
+  for (let i = 0; i < draftValue.length; i += 1) {
+    const entry = draftValue[i];
+    if (typeof entry !== 'string' || (options.length > 0 && !options.includes(entry))) {
+      return `包含无效选项“${String(entry)}”`;
+    }
+    if (seen.has(entry)) {
+      return `选项“${entry}”不能重复`;
+    }
+    seen.add(entry);
   }
   return null;
 }
@@ -529,6 +593,95 @@ function validateRouteTokens(item: SettingItemView, draftValue: unknown): string
     });
     if (err || typeof v !== 'number') {
       return `路由“${k}”的窗口值无效：${err ?? '必须是整数'}`;
+    }
+  }
+  return null;
+}
+
+const DEFAULT_TTS_EMOTIONS = ['neutral', 'happy', 'sad', 'angry', 'gentle', 'playful'];
+const DEFAULT_TTS_PROMPT_LANGS = ['zh', 'en', 'ja', 'yue', 'ko'];
+
+function isConfinedRefPathSyntax(rawRef: string): boolean {
+  const raw = rawRef.trim();
+  if (!raw || hasControlChar(raw, false)) return false;
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('://') ||
+    /^[a-z][a-z0-9+.-]*:/.test(lower) ||
+    raw.startsWith('~') ||
+    raw.startsWith('/') ||
+    raw.startsWith('\\') ||
+    raw.includes('\0')
+  ) {
+    return false;
+  }
+  const parts = raw.replace(/\\/g, '/').split('/');
+  return !parts.some((p) => p === '..');
+}
+
+function validateEmotionRefs(item: SettingItemView, draftValue: unknown): string | null {
+  let resolved: unknown = draftValue;
+  if (typeof draftValue === 'string') {
+    const trimmed = draftValue.trim();
+    if (!trimmed) {
+      return '请输入合法的 JSON 对象（如 {}）';
+    }
+    try {
+      resolved = JSON.parse(trimmed);
+    } catch {
+      return '必须是合法的 JSON 对象 {...}';
+    }
+  }
+  if (!resolved || typeof resolved !== 'object' || Array.isArray(resolved)) {
+    return '必须是情绪名到参考配置对象的 JSON 对象 {...}';
+  }
+  const allowedEmotions = Array.isArray(item.kind.emotions)
+    ? item.kind.emotions
+    : DEFAULT_TTS_EMOTIONS;
+  const allowedLangs = Array.isArray(item.kind.promptLangs)
+    ? item.kind.promptLangs
+    : DEFAULT_TTS_PROMPT_LANGS;
+  const maxPathChars = typeof item.kind.maxPathChars === 'number' ? item.kind.maxPathChars : 512;
+  const maxPromptChars =
+    typeof item.kind.maxPromptChars === 'number' ? item.kind.maxPromptChars : 1000;
+
+  for (const [emotion, entry] of Object.entries(resolved as Record<string, unknown>)) {
+    if (!allowedEmotions.includes(emotion)) {
+      return `不支持的情绪键“${emotion}”（仅支持 ${allowedEmotions.join(' / ')}）`;
+    }
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return `情绪“${emotion}”的值必须是 JSON 对象`;
+    }
+    const obj = entry as Record<string, unknown>;
+    for (const key of Object.keys(obj)) {
+      if (key !== 'refAudioPath' && key !== 'promptText' && key !== 'promptLang') {
+        return `情绪“${emotion}”包含不支持的字段“${key}”`;
+      }
+    }
+    if (typeof obj.refAudioPath !== 'string' || !obj.refAudioPath.trim()) {
+      return `情绪“${emotion}”缺少非空 refAudioPath`;
+    }
+    if (unicodeScalarLength(obj.refAudioPath.trim()) > maxPathChars) {
+      return `情绪“${emotion}”的 refAudioPath 不能超过 ${maxPathChars} 个字符`;
+    }
+    if (!isConfinedRefPathSyntax(obj.refAudioPath)) {
+      return `情绪“${emotion}”的 refAudioPath 必须是语音库或 resources 内的相对路径`;
+    }
+    if (typeof obj.promptText !== 'string' || !obj.promptText.trim()) {
+      return `情绪“${emotion}”缺少非空 promptText`;
+    }
+    if (
+      hasControlChar(obj.promptText, true) ||
+      unicodeScalarLength(obj.promptText) > maxPromptChars
+    ) {
+      return `情绪“${emotion}”的 promptText 须不超过 ${maxPromptChars} 字符且不含非法控制字符`;
+    }
+    if (
+      obj.promptLang !== undefined &&
+      obj.promptLang !== null &&
+      (typeof obj.promptLang !== 'string' || !allowedLangs.includes(obj.promptLang))
+    ) {
+      return `情绪“${emotion}”的 promptLang 必须是 ${allowedLangs.join(' / ')} 之一`;
     }
   }
   return null;
@@ -649,8 +802,14 @@ export function validateSettingDraft(item: SettingItemView, draftValue: unknown)
       return null;
     case 'password':
       return validatePassword(draftValue);
+    case 'password list':
+      return validatePasswordList(item, draftValue);
+    case 'ordered list':
+      return validateOrderedList(item, draftValue);
     case 'route tokens':
       return validateRouteTokens(item, draftValue);
+    case 'emotion refs':
+      return validateEmotionRefs(item, draftValue);
     default:
       return null;
   }
@@ -681,7 +840,7 @@ function truncatePreview(text: string, maxLen = 48): string {
 }
 
 export function formatSettingDefaultPreview(item: SettingItemView): string | null {
-  if (item.kind.type === 'password' || item.redacted === true) {
+  if (item.kind.type === 'password' || item.kind.type === 'password list' || item.redacted === true) {
     return null;
   }
   if (item.default === undefined) {

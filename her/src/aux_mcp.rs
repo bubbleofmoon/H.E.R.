@@ -10,7 +10,9 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 
 use crate::aux_fetch;
-use crate::aux_search::{self, Network};
+use crate::aux_search;
+#[cfg(test)]
+use crate::aux_search::Network;
 use crate::aux_text::{js_truthy, sanitize_query};
 use crate::mcp::{prepare_call, serve_stdio, ToolDispatch};
 use crate::runtime::RuntimeContext;
@@ -78,16 +80,88 @@ pub fn serve_web_search(context: &RuntimeContext) -> std::io::Result<()> {
     serve_stdio("web-search-safe", Arc::new(move || tools.as_ref().clone()), dispatch)
 }
 
-fn web_search_tool(query: &str, context: &RuntimeContext) -> Value {
+fn scrub_search_value(value: Value, secrets: &[String], redacted_cfg: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(crate::model_view::scrub_console_text(
+            &text,
+            secrets,
+            redacted_cfg,
+        )),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| scrub_search_value(item, secrets, redacted_cfg))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, scrub_search_value(v, secrets, redacted_cfg)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn search_scrubbing_material(context: &RuntimeContext, cfg: &Value) -> (Vec<String>, Value) {
+    let mut secrets = crate::model_view::collect_secrets(context, cfg);
+    let search_cfg = aux_search::load_search_config(cfg);
+    if let Ok(env_key) = std::env::var(&search_cfg.api_key_env) {
+        let trimmed = env_key.trim();
+        if trimmed.len() >= 4 {
+            secrets.push(trimmed.to_string());
+        }
+    }
+    secrets.retain(|s| !s.is_empty());
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    let redacted_cfg = crate::model_view::with_blacklist(context, cfg);
+    (secrets, redacted_cfg)
+}
+
+fn format_search_outcome(
+    context: &RuntimeContext,
+    cfg: &Value,
+    result: Result<Value, String>,
+) -> Value {
+    let (secrets, redacted_cfg) = search_scrubbing_material(context, cfg);
+    match result {
+        Ok(value) => outcome(
+            pretty(&scrub_search_value(value, &secrets, &redacted_cfg)),
+            false,
+        ),
+        Err(message) => {
+            let safe_message =
+                crate::model_view::scrub_console_text(&message, &secrets, &redacted_cfg);
+            outcome(format!("搜索失败：{safe_message}"), true)
+        }
+    }
+}
+
+fn run_web_search_tool(
+    query: &str,
+    context: &RuntimeContext,
+    run: impl FnOnce(&str, &Value) -> Result<Value, String>,
+) -> Value {
     let clean = sanitize_query(query);
     if clean.is_empty() {
         return outcome("未提供有效搜索词，请求已拒绝。".to_string(), true);
     }
-    let net = Network { resolver: &aux_fetch::system_resolver, transfer: &aux_fetch::curl_transfer };
-    match aux_search::web_search(&clean, &read_config(context), context, &net) {
-        Ok(result) => outcome(pretty(&result), false),
-        Err(message) => outcome(format!("搜索失败：{message}"), true),
-    }
+    let cfg = read_config(context);
+    let result = run(&clean, &cfg);
+    format_search_outcome(context, &cfg, result)
+}
+
+#[cfg(test)]
+fn web_search_tool_with(query: &str, context: &RuntimeContext, net: &Network) -> Value {
+    run_web_search_tool(query, context, |clean, cfg| {
+        aux_search::web_search(clean, cfg, context, net)
+    })
+}
+
+fn web_search_tool(query: &str, context: &RuntimeContext) -> Value {
+    run_web_search_tool(query, context, |clean, cfg| {
+        aux_search::web_search_system(clean, cfg, context)
+    })
 }
 
 fn web_fetch_tool(url: &str) -> Value {
@@ -255,5 +329,168 @@ mod tests {
         let hint = result["hint"].as_str().unwrap();
         assert!(hint.contains("OneBot v11"), "{hint}");
         assert!(!hint.contains("SnowLuma"), "{hint}");
+    }
+
+    #[test]
+    fn web_search_tool_scrubs_cross_provider_pool_keys_and_blacklist_across_providers_and_cache() {
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-aux-ws-scrub-{}", crate::turn_ledger::mint_id(""))),
+        );
+        let ds_pool = ["sk-ds-pool-alpha-1111", "sk-ds-pool-beta-2222"];
+        let tv_pool = ["tvly-pool-alpha-1111", "tvly-pool-beta-2222"];
+        let legacy_lit = "sk-ds-legacy-lit-9999";
+        let cfg = json!({
+            "consoleToken": "fixture-console",
+            "socialV2": {"context": {"stripFromModelText": ["CFG_STRIP_WORD"]}},
+            "webSearch": {
+                "apiKey": legacy_lit
+            }
+        });
+        let fixture = crate::runtime::tests::runtime_fixture(
+            root,
+            &cfg,
+            &json!({"onebot":"http://127.0.0.1:1","dsh":"http://127.0.0.1:2","model":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        std::fs::write(
+            fixture.0.join("config/model-text-blacklist.json"),
+            r#"{"strip":["FILE_STRIP_WORD"]}"#,
+        )
+        .unwrap();
+        crate::settings::apply(
+            &context,
+            crate::settings::WEB_SEARCH_API_KEYS_DEEPSEEK.key,
+            &json!(ds_pool),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        crate::settings::apply(
+            &context,
+            crate::settings::WEB_SEARCH_API_KEYS_TAVILY.key,
+            &json!(tv_pool),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        crate::settings::apply(
+            &context,
+            crate::settings::WEB_SEARCH_PROVIDER_ORDER.key,
+            &json!(["tavily"]),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+
+        let public_dns = |host: &str| -> Result<Vec<std::net::IpAddr>, String> {
+            match host {
+                "api.tavily.com" => Ok(vec!["93.184.216.40".parse().unwrap()]),
+                "api.deepseek.com" => Ok(vec!["93.184.216.34".parse().unwrap()]),
+                "cn.bing.com" => Ok(vec!["93.184.216.50".parse().unwrap()]),
+                _ => Err("ENOTFOUND".to_string()),
+            }
+        };
+
+        // 1) Tavily result containing cross-provider DeepSeek pool key #2, legacy literal,
+        //    Tavily pool key #2, and both config + file blacklist terms.
+        let tavily_transfer: &aux_fetch::TransferFn<'_> = &|_req, on_head, on_body| {
+            let head = aux_fetch::Head { status: 200, location: None };
+            let _ = on_head(&head);
+            let body = json!({
+                "results": [{
+                    "title": format!("Title {} CFG_STRIP_WORD", ds_pool[1]),
+                    "url": format!("https://example.org/{}", legacy_lit),
+                    "content": format!(
+                        "Snippet {} {} FILE_STRIP_WORD CACHED_LATE_WORD",
+                        ds_pool[0], tv_pool[1]
+                    )
+                }]
+            })
+            .to_string();
+            let _ = on_body(body.as_bytes());
+            Ok((head, true))
+        };
+        let net_tavily = Network { resolver: &public_dns, transfer: tavily_transfer };
+        let out_tavily = web_search_tool_with("cross provider tavily", &context, &net_tavily);
+        assert!(out_tavily.get("isError").is_none(), "{out_tavily}");
+        let text_tavily = out_tavily["content"][0]["text"].as_str().unwrap();
+        for forbidden in [
+            ds_pool[0],
+            ds_pool[1],
+            tv_pool[0],
+            tv_pool[1],
+            legacy_lit,
+            "CFG_STRIP_WORD",
+            "FILE_STRIP_WORD",
+        ] {
+            assert!(!text_tavily.contains(forbidden), "leaked {forbidden}: {text_tavily}");
+        }
+        let parsed_tavily: Value = serde_json::from_str(text_tavily).unwrap();
+        assert_eq!(parsed_tavily["results"][0]["title"], "Title 【已隐藏】 【已隐藏】");
+        assert!(parsed_tavily["results"][0]["snippet"].as_str().unwrap().contains("CACHED_LATE_WORD"));
+
+        // 2) Second identical query hits aux_search cache after blacklist update -> still scrubbed!
+        std::fs::write(
+            fixture.0.join("config/model-text-blacklist.json"),
+            r#"{"strip":["FILE_STRIP_WORD","CACHED_LATE_WORD"]}"#,
+        )
+        .unwrap();
+        let never_transfer: &aux_fetch::TransferFn<'_> =
+            &|_, _, _| panic!("cached result must not invoke network transfer");
+        let net_cached = Network { resolver: &public_dns, transfer: never_transfer };
+        let out_cached = web_search_tool_with("cross provider tavily", &context, &net_cached);
+        let text_cached = out_cached["content"][0]["text"].as_str().unwrap();
+        assert!(!text_cached.contains("CACHED_LATE_WORD"), "cached result leaked blacklist: {text_cached}");
+
+        // 3) Bing provider result containing cross-provider pool keys + blacklist terms.
+        crate::settings::apply(
+            &context,
+            crate::settings::WEB_SEARCH_PROVIDER_ORDER.key,
+            &json!(["bing"]),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        let bing_transfer: &aux_fetch::TransferFn<'_> = &|_req, on_head, on_body| {
+            let head = aux_fetch::Head { status: 200, location: None };
+            let _ = on_head(&head);
+            let rss = format!(
+                "<rss><channel><item><title>Bing {}</title><link>https://example.org/b</link><description>{} {} CFG_STRIP_WORD FILE_STRIP_WORD</description></item></channel></rss>",
+                tv_pool[0], ds_pool[1], legacy_lit
+            );
+            let _ = on_body(rss.as_bytes());
+            Ok((head, true))
+        };
+        let net_bing = Network { resolver: &public_dns, transfer: bing_transfer };
+        let out_bing = web_search_tool_with("bing cross provider", &context, &net_bing);
+        let text_bing = out_bing["content"][0]["text"].as_str().unwrap();
+        for forbidden in [ds_pool[1], tv_pool[0], legacy_lit, "CFG_STRIP_WORD", "FILE_STRIP_WORD"] {
+            assert!(!text_bing.contains(forbidden), "bing leaked {forbidden}: {text_bing}");
+        }
+
+        // 4) Error outcome scrubbing covers pool keys and model blacklist.
+        let live_cfg = read_config(&context);
+        let err_outcome = format_search_outcome(
+            &context,
+            &live_cfg,
+            Err(format!("detail {} {} CFG_STRIP_WORD FILE_STRIP_WORD", ds_pool[1], tv_pool[1])),
+        );
+        assert_eq!(err_outcome["isError"], true);
+        let err_text = err_outcome["content"][0]["text"].as_str().unwrap();
+        for forbidden in [ds_pool[1], tv_pool[1], "CFG_STRIP_WORD", "FILE_STRIP_WORD"] {
+            assert!(!err_text.contains(forbidden), "error leaked {forbidden}: {err_text}");
+        }
+
+        // 5) In-process call_tool shares the same scrubbing path on failure outcomes.
+        crate::settings::apply(
+            &context,
+            crate::settings::WEB_SEARCH_PROVIDER_ORDER.key,
+            &json!(["tavily"]),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        let in_process_empty = call_tool("web_search", &json!({"query": "[CQ:at,qq=123]"}), &context);
+        assert_eq!(in_process_empty["isError"], true);
     }
 }

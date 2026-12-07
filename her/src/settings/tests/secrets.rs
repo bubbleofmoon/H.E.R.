@@ -34,7 +34,16 @@ fn ticket219_core_registry_and_chat() {
         .filter(|setting| setting.secret)
         .map(|setting| setting.key)
         .collect();
-    assert_eq!(registered, [SEARCH, "harness.apiKey", "console.administratorPassword"]);
+    assert_eq!(
+        registered,
+        [
+            SEARCH,
+            "webSearch.apiKeys.deepseek",
+            "webSearch.apiKeys.tavily",
+            "harness.apiKey",
+            "console.administratorPassword",
+        ]
+    );
     assert!(
         crate::settings::registry().all(|setting| !setting.secret || !setting.chat),
         "a credential cannot be chat-visible",
@@ -252,12 +261,20 @@ fn ticket219_core_search_sends_the_credential_only_to_its_endpoint() {
         resolver: &|_| Ok(vec!["93.184.216.34".parse().unwrap()]),
         transfer,
     };
-    for (i, cfg) in [&selected, &changed].into_iter().enumerate() {
-        assert_eq!(
-            crate::aux_search::web_search(&format!("fixture query {i}"), cfg, &context, &net).unwrap_err(),
-            "主检索服务状态码 401",
-        );
-    }
+    assert_eq!(
+        crate::aux_search::web_search("fixture query 0", &selected, &context, &net).unwrap_err(),
+        "主检索服务状态码 401",
+    );
+    assert_eq!(
+        crate::aux_search::web_search("fixture query 1", &changed, &context, &net).unwrap_err(),
+        "没有可用的主搜索 API key",
+    );
+    assert_eq!(seen.borrow().as_slice(), [KEY], "bound credential must not fall back to literal on another endpoint");
+    assert_eq!(crate::settings::reset(&context, SEARCH, "administrator").map(|_| 200).unwrap_or(500), 200);
+    assert_eq!(
+        crate::aux_search::web_search("fixture query 2", &changed, &context, &net).unwrap_err(),
+        "主检索服务状态码 401",
+    );
     assert_eq!(seen.into_inner(), [KEY, "fixture-search-literal"], "credential did not follow its endpoint binding");
 }
 

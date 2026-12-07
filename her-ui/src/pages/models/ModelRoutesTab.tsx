@@ -146,6 +146,7 @@ export const ModelRoutesTab: React.FC = () => {
         .filter(
           (s) =>
             s.kind.type !== 'password' &&
+            s.kind.type !== 'password list' &&
             s.key !== 'harness.routes' &&
             (s.group === 'model and cost' || MODEL_SETTING_KEYS.has(s.key)),
         )
@@ -158,7 +159,7 @@ export const ModelRoutesTab: React.FC = () => {
       settings
         .filter(
           (s) =>
-            (s.group === 'endpoint credentials' || s.kind.type === 'password') &&
+            s.kind.type === 'password' &&
             s.managedBy !== 'consoleAuth',
         )
         .map(localizeSettingItem),

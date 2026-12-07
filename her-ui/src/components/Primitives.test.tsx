@@ -928,4 +928,62 @@ describe('Semantic design tokens and overlay contracts in Primitives & ConsoleWi
     expect(qqBar?.className).toContain('border-warn-border');
     expect(qqBar?.className).not.toContain('border-amber-');
   });
+
+  it('supports reordering/adding in ordered list and masked editing in password list without inline styles', async () => {
+    const user = userEvent.setup();
+    const OrderedHarness: React.FC = () => {
+      const [draft, setDraft] = useState<unknown>(undefined);
+      return (
+        <SettingField
+          setting={makeSettingItem({
+            key: 'webSearch.providerOrder',
+            label: '检索通道顺序',
+            kind: { type: 'ordered list', options: ['deepseek', 'tavily', 'bing'], minItems: 1, maxItems: 3 },
+            value: ['deepseek', 'bing'],
+            default: ['deepseek', 'bing'],
+          })}
+          draftValue={draft}
+          onDraftChange={setDraft}
+        />
+      );
+    };
+
+    const { container } = render(
+      <div>
+        <OrderedHarness />
+        <SettingField
+          setting={makeSettingItem({
+            key: 'webSearch.apiKeys.deepseek',
+            label: 'DeepSeek 密钥池',
+            kind: { type: 'password list', minItems: 1, maxItems: 32, minBytes: 8, maxBytes: 4096 },
+            isSet: false,
+          })}
+          draftValue={undefined}
+          onDraftChange={() => {}}
+        />
+        <SettingField
+          setting={makeSettingItem({
+            key: 'webSearch.apiKeys.tavily',
+            label: 'Tavily 密钥池',
+            kind: { type: 'password list', minItems: 1, maxItems: 32, minBytes: 8, maxBytes: 4096 },
+            isSet: true,
+            keyCount: 2,
+          })}
+          draftValue={['']}
+          onDraftChange={() => {}}
+        />
+      </div>,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'tavily' }));
+    await user.click(screen.getByRole('button', { name: '上移 tavily' }));
+    const items = screen.getAllByRole('listitem');
+    expect(items[1].textContent).toContain('tavily');
+
+    expect(screen.getByRole('button', { name: '替换密钥池' })).toBeInTheDocument();
+    expect(screen.getByText('已设置（2 个密钥）')).toBeInTheDocument();
+    const keyInput = screen.getByLabelText('Tavily 密钥池 第 1 个密钥') as HTMLInputElement;
+    expect(keyInput.type).toBe('password');
+    expect(container.innerHTML).not.toContain('style=');
+  });
 });

@@ -2242,7 +2242,7 @@ fn config_view_reports_the_merged_voice_defaults_so_the_console_never_shows_voic
         b["config"]["voice"],
         json!({"enabled": true, "dir": "audio", "maxSeconds": 60, "maxBytes": 20971520, "maxPerMinute": 5, "maxPerHour": 10,
                "allowAbsolutePath": false, "defaultVolume": 1, "loudness": "normal", "ffmpegPath": "", "autoReadback": true,
-               "tts": {"enabled": false, "endpoint": null, "maxChars": 200, "timeoutMs": 30000, "refAudioPath": "", "promptText": "", "promptLang": "zh", "textLang": "auto"}})
+               "tts": {"enabled": false, "endpoint": null, "maxChars": 200, "timeoutMs": 30000, "refAudioPath": "", "promptText": "", "promptLang": "zh", "textLang": "auto", "emotionRefs": {}}})
     );
     assert_eq!(
         b["config"]["tools"]["sendVoice"], false,
@@ -2389,4 +2389,162 @@ fn say_voice_e2e_synthesizes_sends_and_falls_back_cleanly_to_text() {
             .is_some_and(|rows| !rows.is_empty()),
         "{rec_body}"
     );
+}
+
+#[test]
+fn say_voice_e2e_supports_emotion_refs_default_fallback_and_rejection() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let bot = FakeOneBot::start();
+    let wav = tts_pcm_wav(1);
+    let tts_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let tts_origin = format!("http://{}", tts_listener.local_addr().unwrap());
+    let tts_reqs = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let tts_reqs_bg = tts_reqs.clone();
+    std::thread::spawn(move || {
+        for stream in tts_listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut length = 0usize;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; length];
+            if reader.read_exact(&mut body).is_ok() {
+                if let Ok(parsed) = serde_json::from_slice::<Value>(&body) {
+                    tts_reqs_bg.lock().unwrap().push(parsed);
+                }
+            }
+            let mut stream = reader.into_inner();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                wav.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&wav);
+        }
+    });
+
+    let mut fx = fixture(
+        "say-voice-emotion-e2e",
+        &bot.url,
+        Options {
+            voice: json!({
+                "enabled": true,
+                "dir": "audio",
+                "maxPerMinute": 10,
+                "maxPerHour": 20,
+                "tts": {
+                    "enabled": true,
+                    "endpoint": tts_origin,
+                    "refAudioPath": "ref.wav",
+                    "promptText": "默认音色提示",
+                    "promptLang": "zh",
+                    "textLang": "auto",
+                    "maxChars": 100,
+                    "timeoutMs": 5000
+                }
+            }),
+            ..Options::default()
+        },
+    );
+    fx.audio("ref.wav", &tts_pcm_wav(1));
+    fx.audio("happy.wav", &tts_pcm_wav(1));
+    fx.ffprobe = fx.tools.join("missing-ffprobe");
+    let console = Console::start(&fx);
+
+    // Invalid emotionRefs setting write is rejected up front with 400.
+    let (st, bad_body) = console.operator(
+        "POST",
+        "/api/settings/set",
+        json!({
+            "setting": "socialV2.voice.tts.emotionRefs",
+            "value": {"happy": {"refAudioPath": "../escape.wav", "promptText": "bad"}}
+        }),
+    );
+    assert_eq!(st, 400, "{bad_body}");
+
+    // Valid emotionRefs setting write commits cleanly.
+    let (st, ok_body) = console.operator(
+        "POST",
+        "/api/settings/set",
+        json!({
+            "setting": "socialV2.voice.tts.emotionRefs",
+            "value": {
+                "happy": {"refAudioPath": "happy.wav", "promptText": "哈哈真开心", "promptLang": "ja"},
+                "sad": {"refAudioPath": "missing-sad.wav", "promptText": "有点低落"}
+            }
+        }),
+    );
+    assert_eq!(st, 200, "{ok_body}");
+
+    // 1. Mapped emotion routes through happy.wav + mapped promptText/promptLang.
+    let (st, body) = console.agent(
+        "POST",
+        "/api/socialV2/say-voice",
+        json!({"key": "group:111", "text": "开心播报", "emotion": "happy", "token": AGENT}),
+    );
+    assert_eq!(st, 200, "{body}");
+    assert!(body.get("fallback").is_none(), "{body}");
+
+    // 2. Unmapped valid emotion silently falls back to default refAudioPath/promptText/promptLang.
+    let (st, body) = console.agent(
+        "POST",
+        "/api/socialV2/say-voice",
+        json!({"key": "group:111", "text": "温柔播报", "emotion": "gentle", "token": AGENT}),
+    );
+    assert_eq!(st, 200, "{body}");
+    assert!(body.get("fallback").is_none(), "{body}");
+
+    // 3. Invalid emotion values (unknown, null, empty, untrimmed) are rejected with 400 without TTS or QQ send.
+    for bad_emotion in [json!("excited"), Value::Null, json!(""), json!(" happy ")] {
+        let (st, err_body) = console.agent(
+            "POST",
+            "/api/socialV2/say-voice",
+            json!({"key": "group:111", "text": "无效情绪", "emotion": bad_emotion, "token": AGENT}),
+        );
+        assert_eq!(
+            st, 400,
+            "bad emotion must be rejected: {bad_emotion} -> {err_body}"
+        );
+    }
+
+    // 4. Mapped emotion whose refAudioPath is missing falls back cleanly to text without path leaks.
+    let (st, fb_body) = console.agent(
+        "POST",
+        "/api/socialV2/say-voice",
+        json!({"key": "group:111", "text": "缺失参考改发文字", "emotion": "sad", "token": AGENT}),
+    );
+    assert_eq!(st, 200, "{fb_body}");
+    assert_eq!(fb_body["fallback"], "text");
+    assert!(
+        !fb_body.to_string().contains("missing-sad.wav"),
+        "{fb_body}"
+    );
+
+    let reqs = tts_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    assert!(reqs[0]["ref_audio_path"]
+        .as_str()
+        .unwrap()
+        .ends_with("happy.wav"));
+    assert_eq!(reqs[0]["prompt_text"], "哈哈真开心");
+    assert_eq!(reqs[0]["prompt_lang"], "ja");
+    assert!(reqs[1]["ref_audio_path"]
+        .as_str()
+        .unwrap()
+        .ends_with("ref.wav"));
+    assert_eq!(reqs[1]["prompt_text"], "默认音色提示");
+    assert_eq!(reqs[1]["prompt_lang"], "zh");
 }

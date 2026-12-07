@@ -750,3 +750,187 @@ fn interrupted_migration_resumes_from_last_id_without_duplicate_cards_or_backup(
     assert_eq!(prov_count, 120, "every row must have provenance");
     assert_eq!(card_count, 4, "zero duplicate impression cards");
 }
+
+#[test]
+fn v6_database_migrates_to_v7_preserving_tables_and_enables_affinity_http_controls() {
+    let mut rig = ConsoleRig::new("migration-v6-v7-e2e");
+    let db_path = rig.db_path();
+    {
+        // Build a v6 database by opening at v7 then rolling back only the v7 DDL to v6.
+        let conn = her_memory::prepare_connection(Connection::open(&db_path).unwrap()).unwrap();
+        let store = her_memory::MemoryStore::from_connection(conn, Some("private:7001".into()));
+        store
+            .for_reader("group:7002")
+            .save_card_version(&her_memory::DigestCardWrite {
+                person_id: "5001",
+                scope: "group:7002",
+                summary: "喜欢在群里聊咖啡",
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:1"),
+                evidence: &[her_memory::CardEvidenceInput {
+                    conversation: "group:7002".into(),
+                    scope: "group".into(),
+                    message_seq: Some(1),
+                    quote: "今天喝了耶加雪菲".into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+        store
+            .for_reader("group:7002")
+            .write_dated_event(&her_memory::NewDatedEvent {
+                occurred_at: "2026-10-15",
+                saved_at: Some(1_760_000_001_000),
+                participants: &["5001".to_string()],
+                summary: "讨论手冲咖啡豆",
+                sources: &[],
+                provenance: "inference",
+                source_kind: "digest",
+            })
+            .unwrap();
+        drop(store);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS affinity_scope_generations;
+             DROP TABLE IF EXISTS person_affinity_updates;
+             DROP TABLE IF EXISTS person_affinity;
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+    }
+
+    rig.start();
+
+    // Agent credential must receive 403 on POST /api/memory/person/affinity.
+    let (agent_status, _) = rig.http(
+        "POST",
+        "/api/memory/person/affinity",
+        Some(CONSOLE_TOKEN),
+        Some(GROUP_AGENT_TOKEN),
+        Some(json!({"person": "5001", "scope": "group:7002", "action": "set", "score": 72})),
+    );
+    assert_eq!(agent_status, 403);
+
+    // Admin reads initial neutral affinity on GET /api/memory/people and GET /api/memory/person.
+    let (status, people) = rig.http("GET", "/api/memory/people", Some(CONSOLE_TOKEN), None, None);
+    assert_eq!(status, 200, "{people}");
+    assert_eq!(people["people"][0]["affinity"]["score"], 50);
+    assert_eq!(people["people"][0]["affinity"]["band"], "普通");
+
+    // Admin sets score to 85 (非常亲近), verifies version conflict 409, pins, and resets.
+    let (status, set_res) = rig.http(
+        "POST",
+        "/api/memory/person/affinity",
+        Some(CONSOLE_TOKEN),
+        None,
+        Some(json!({
+            "person": "5001",
+            "scope": "group:7002",
+            "action": "set",
+            "score": 85,
+            "expectedVersion": 0
+        })),
+    );
+    assert_eq!(status, 200, "{set_res}");
+    assert_eq!(set_res["affinity"]["score"], 85);
+    assert_eq!(set_res["affinity"]["band"], "非常亲近");
+    assert_eq!(set_res["affinity"]["version"], 1);
+
+    let (conflict_status, _) = rig.http(
+        "POST",
+        "/api/memory/person/affinity",
+        Some(CONSOLE_TOKEN),
+        None,
+        Some(json!({
+            "person": "5001",
+            "scope": "group:7002",
+            "action": "set",
+            "score": 10,
+            "expectedVersion": 0
+        })),
+    );
+    assert_eq!(conflict_status, 409);
+
+    let (bad_status, _) = rig.http(
+        "POST",
+        "/api/memory/person/affinity",
+        Some(CONSOLE_TOKEN),
+        None,
+        Some(json!({
+            "person": "5001",
+            "scope": "group:7002",
+            "action": "set",
+            "score": 101
+        })),
+    );
+    assert_eq!(bad_status, 400);
+
+    let (status, pin_res) = rig.http(
+        "POST",
+        "/api/memory/person/affinity",
+        Some(CONSOLE_TOKEN),
+        None,
+        Some(json!({
+            "person": "5001",
+            "scope": "group:7002",
+            "action": "pin",
+            "pinned": true,
+            "expectedVersion": 1
+        })),
+    );
+    assert_eq!(status, 200, "{pin_res}");
+    assert_eq!(pin_res["affinity"]["pinned"], true);
+    assert_eq!(pin_res["affinity"]["version"], 2);
+
+    let (status, reset_res) = rig.http(
+        "POST",
+        "/api/memory/person/affinity",
+        Some(CONSOLE_TOKEN),
+        None,
+        Some(json!({
+            "person": "5001",
+            "scope": "group:7002",
+            "action": "reset",
+            "expectedVersion": 2
+        })),
+    );
+    assert_eq!(status, 200, "{reset_res}");
+    assert_eq!(reset_res["affinity"]["score"], 50);
+    assert_eq!(reset_res["affinity"]["band"], "普通");
+    assert_eq!(reset_res["affinity"]["pinned"], true);
+    assert_eq!(reset_res["affinity"]["version"], 3);
+
+    let (status, detail) = rig.http(
+        "GET",
+        "/api/memory/person?person=5001&scope=group:7002",
+        Some(CONSOLE_TOKEN),
+        None,
+        None,
+    );
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["affinity"]["score"], 50);
+    assert_eq!(detail["affinity"]["band"], "普通");
+    assert_eq!(detail["affinity"]["pinned"], true);
+    assert_eq!(detail["affinity"]["version"], 3);
+
+    rig.stop();
+    let conn = Connection::open(&db_path).unwrap();
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(user_version, her_memory::SCHEMA_VERSION);
+    let event_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM dated_events", [], |r| r.get(0))
+        .unwrap();
+    let card_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM impression_cards", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(event_count, 1, "v6 dated_events must survive v7 migration");
+    assert_eq!(
+        card_count, 1,
+        "v6 impression_cards must survive v7 migration"
+    );
+}

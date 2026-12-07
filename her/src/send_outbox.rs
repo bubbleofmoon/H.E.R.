@@ -112,6 +112,58 @@ impl ItemState {
     }
 }
 
+/// Response identifiers recorded for one batch item on disk (e.g. `resId`, `forwardId`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForwardItemIds {
+    pub res_id: Option<String>,
+    pub forward_id: Option<String>,
+    pub ids: Vec<String>,
+}
+
+impl ForwardItemIds {
+    fn merge_record(&mut self, record: &Value) {
+        if let Some(id) = sanitized_record_id(record.get("resId")) {
+            self.res_id = Some(id.clone());
+            push_unique_id(&mut self.ids, id);
+        }
+        if let Some(id) = sanitized_record_id(record.get("forwardId")) {
+            self.forward_id = Some(id.clone());
+            push_unique_id(&mut self.ids, id);
+        }
+        if let Some(arr) = record.get("forwardIds").and_then(Value::as_array) {
+            for value in arr {
+                if let Some(id) = sanitized_record_id(Some(value)) {
+                    push_unique_id(&mut self.ids, id);
+                }
+            }
+        }
+    }
+}
+
+fn sanitized_record_id(value: Option<&Value>) -> Option<String> {
+    let raw = match value? {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    let clean = crate::forward_fmt::sanitize_forward_id(&raw);
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn push_unique_id(ids: &mut Vec<String>, id: String) {
+    if !ids.iter().any(|existing| existing == &id) {
+        ids.push(id);
+    }
+}
+
+fn sanitized_digest(value: Option<&Value>) -> Option<String> {
+    let raw = value.and_then(Value::as_str)?.trim();
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
 #[derive(Debug, Clone)]
 pub struct Batch {
     pub id: String,
@@ -124,12 +176,20 @@ pub struct Batch {
     pub reply_to: Option<i64>,
     pub at_user: Option<i64>,
     pub created_at: i64,
+    pub forward_digest: Option<String>,
+    pub forward_ids: Vec<ForwardItemIds>,
     pub items: Vec<ItemState>,
     /// Time of the latest `attempt` record per item (ms); history evidence must be newer.
     pub attempt_at: Vec<Option<i64>>,
 }
 
 impl Batch {
+    pub fn forward_ids_for(&self, idx: usize) -> &[String] {
+        self.forward_ids
+            .get(idx)
+            .map(|entry| entry.ids.as_slice())
+            .unwrap_or(&[])
+    }
     pub fn indices_where(&self, predicate: impl Fn(&ItemState) -> bool) -> Vec<usize> {
         self.items
             .iter()
@@ -164,12 +224,24 @@ impl Batch {
                     item["messageId"] = json!(message_id);
                     item["verified"] = json!(verified);
                 }
+                if let Some(ids) = self.forward_ids.get(idx) {
+                    if let Some(res_id) = &ids.res_id {
+                        item["resId"] = json!(res_id);
+                    }
+                    if let Some(forward_id) = &ids.forward_id {
+                        item["forwardId"] = json!(forward_id);
+                    }
+                    if !ids.ids.is_empty() {
+                        item["forwardIds"] = json!(ids.ids);
+                    }
+                }
                 item
             })
             .collect();
-        let out = json!({
+        let mut out = json!({
             "batchId": self.id,
             "key": self.key,
+            "kind": self.kind,
             "createdAt": self.created_at,
             "total": self.items.len(),
             "sent": self.confirmed_count(),
@@ -177,6 +249,9 @@ impl Batch {
             "pending": self.indices_where(|s| s.resendable()),
             "items": items,
         });
+        if let Some(digest) = &self.forward_digest {
+            out["forwardDigest"] = json!(digest);
+        }
         out
     }
 }
@@ -241,12 +316,18 @@ fn fold_matching_batch<'a>(records: impl IntoIterator<Item = &'a Value>, batch_i
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(Value::as_i64).collect())
                     .unwrap_or_default();
+                let mut forward_ids = vec![ForwardItemIds::default(); messages.len()];
+                if messages.len() == 1 {
+                    forward_ids[0].merge_record(record);
+                }
                 batch = Some(Batch {
                     id: batch_id.to_string(),
                     key: record.get("key").and_then(Value::as_str).unwrap_or_default().to_string(),
                     epoch: record.get("epoch").and_then(Value::as_str).unwrap_or_default().to_string(),
                     kind: record.get("kind").and_then(Value::as_str).unwrap_or("text").to_string(),
                     purpose: record.get("purpose").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    forward_digest: sanitized_digest(record.get("forwardDigest")),
+                    forward_ids,
                     items: vec![ItemState::Pending; messages.len()],
                     attempt_at: vec![None; messages.len()],
                     messages,
@@ -283,14 +364,32 @@ fn fold_matching_batch<'a>(records: impl IntoIterator<Item = &'a Value>, batch_i
                     current.attempt_at[idx] = record.get("t").and_then(Value::as_i64);
                 }
                 current.items[idx] = match kind {
-                    "attempt" => ItemState::Attempted,
-                    "confirmed" => ItemState::Confirmed {
-                        message_id: record.get("messageId").and_then(Value::as_i64),
-                        verified: record.get("verified").and_then(Value::as_bool).unwrap_or(false),
-                    },
-                    "not_committed" => ItemState::NotCommitted,
-                    "unknown" => ItemState::Unknown,
-                    "cancelled" => ItemState::Cancelled,
+                    "attempt" => {
+                        if !matches!(current.items[idx], ItemState::Pending) {
+                            current.forward_ids[idx] = ForwardItemIds::default();
+                        }
+                        current.forward_ids[idx].merge_record(record);
+                        ItemState::Attempted
+                    }
+                    "confirmed" => {
+                        current.forward_ids[idx].merge_record(record);
+                        ItemState::Confirmed {
+                            message_id: record.get("messageId").and_then(Value::as_i64),
+                            verified: record.get("verified").and_then(Value::as_bool).unwrap_or(false),
+                        }
+                    }
+                    "not_committed" => {
+                        current.forward_ids[idx] = ForwardItemIds::default();
+                        ItemState::NotCommitted
+                    }
+                    "unknown" => {
+                        current.forward_ids[idx].merge_record(record);
+                        ItemState::Unknown
+                    }
+                    "cancelled" => {
+                        current.forward_ids[idx] = ForwardItemIds::default();
+                        ItemState::Cancelled
+                    }
                     _ => continue,
                 };
             }
@@ -626,5 +725,165 @@ mod tests {
             blocks_persona_failure(&with_confirmed_pf, "group:1", &epochs, 2000),
             "active-turn confirmed persona-failure must block duplicate"
         );
+    }
+
+    #[test]
+    fn t169_fold_batch_preserves_forward_digest_and_response_ids_across_restart() {
+        let (root, context) = ledger_root("her-outbox-fwd-fold-");
+        let digest = crate::forward_fmt::forward_node_digest(&[
+            "first node".to_string(),
+            "second node".to_string(),
+        ]);
+        append_record(
+            &context,
+            &json!({
+                "batch": "b-fwd-confirmed",
+                "k": "intent",
+                "kind": "forward",
+                "key": "private:9001",
+                "epoch": "e1",
+                "messages": ["first node\nsecond node"],
+                "delays": [],
+                "forwardDigest": digest,
+                "t": 1000
+            }),
+        )
+        .unwrap();
+        append_record(
+            &context,
+            &json!({ "batch": "b-fwd-confirmed", "k": "attempt", "idx": 0, "t": 1001 }),
+        )
+        .unwrap();
+        append_record(
+            &context,
+            &json!({
+                "batch": "b-fwd-confirmed",
+                "k": "confirmed",
+                "idx": 0,
+                "messageId": 92001,
+                "resId": "res-92001",
+                "forwardId": "fwd-92001",
+                "verified": true,
+                "t": 1002
+            }),
+        )
+        .unwrap();
+
+        // Crash after send before confirmation: forwardDigest survives restart on disk.
+        append_record(
+            &context,
+            &json!({
+                "batch": "b-fwd-crash",
+                "k": "intent",
+                "kind": "forward",
+                "key": "private:9001",
+                "epoch": "e1",
+                "messages": ["first node\nsecond node"],
+                "delays": [],
+                "forwardDigest": digest,
+                "t": 2000
+            }),
+        )
+        .unwrap();
+        append_record(
+            &context,
+            &json!({ "batch": "b-fwd-crash", "k": "attempt", "idx": 0, "t": 2001 }),
+        )
+        .unwrap();
+
+        // Unknown row with invalid/whitespace ID and valid ID sanitizes cleanly.
+        append_record(
+            &context,
+            &json!({
+                "batch": "b-fwd-unk-id",
+                "k": "intent",
+                "kind": "forward",
+                "key": "private:9001",
+                "epoch": "e1",
+                "messages": ["body"],
+                "delays": [],
+                "t": 3000
+            }),
+        )
+        .unwrap();
+        append_record(
+            &context,
+            &json!({ "batch": "b-fwd-unk-id", "k": "attempt", "idx": 0, "t": 3001 }),
+        )
+        .unwrap();
+        append_record(
+            &context,
+            &json!({
+                "batch": "b-fwd-unk-id",
+                "k": "unknown",
+                "idx": 0,
+                "resId": "bad id with spaces",
+                "forwardId": "fwd-93001",
+                "forwardIds": ["", "fwd-93001", "alt-93001"],
+                "t": 3002
+            }),
+        )
+        .unwrap();
+
+        // Legacy row lacking forwardDigest and response IDs.
+        append_record(
+            &context,
+            &json!({
+                "batch": "b-fwd-legacy",
+                "k": "intent",
+                "kind": "forward",
+                "key": "private:9001",
+                "epoch": "e1",
+                "messages": ["legacy body"],
+                "delays": [],
+                "t": 4000
+            }),
+        )
+        .unwrap();
+        append_record(
+            &context,
+            &json!({ "batch": "b-fwd-legacy", "k": "attempt", "idx": 0, "t": 4001 }),
+        )
+        .unwrap();
+
+        let restarted = RuntimeContext::from_root(&root).unwrap();
+        let records = read_records(&restarted).unwrap();
+
+        let confirmed = fold_batch(&records, "b-fwd-confirmed").unwrap();
+        assert_eq!(confirmed.kind, "forward");
+        assert_eq!(confirmed.forward_digest.as_deref(), Some(digest.as_str()));
+        assert_eq!(
+            confirmed.forward_ids_for(0),
+            &["res-92001".to_string(), "fwd-92001".to_string()]
+        );
+        let confirmed_json = confirmed.to_json();
+        assert_eq!(confirmed_json["kind"], "forward");
+        assert_eq!(confirmed_json["forwardDigest"], digest);
+        assert_eq!(confirmed_json["items"][0]["resId"], "res-92001");
+        assert_eq!(confirmed_json["items"][0]["forwardId"], "fwd-92001");
+        assert_eq!(
+            confirmed_json["items"][0]["forwardIds"],
+            json!(["res-92001", "fwd-92001"])
+        );
+
+        let crashed = fold_batch(&records, "b-fwd-crash").unwrap();
+        assert_eq!(crashed.kind, "forward");
+        assert_eq!(crashed.forward_digest.as_deref(), Some(digest.as_str()));
+        assert_eq!(crashed.items[0], ItemState::Attempted);
+        assert!(crashed.forward_ids_for(0).is_empty());
+
+        let unk_id = fold_batch(&records, "b-fwd-unk-id").unwrap();
+        assert_eq!(unk_id.forward_digest, None);
+        assert_eq!(
+            unk_id.forward_ids_for(0),
+            &["fwd-93001".to_string(), "alt-93001".to_string()]
+        );
+        assert_eq!(unk_id.forward_ids[0].res_id, None);
+
+        let legacy = fold_batch(&records, "b-fwd-legacy").unwrap();
+        assert_eq!(legacy.forward_digest, None);
+        assert!(legacy.forward_ids_for(0).is_empty());
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

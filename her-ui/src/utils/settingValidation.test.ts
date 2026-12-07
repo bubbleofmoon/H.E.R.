@@ -377,6 +377,82 @@ describe('validateSettingDraft', () => {
       expect(ttsErr).toContain('本地服务地址');
       expect(ttsErr).not.toContain('转写');
     });
+
+    it('validates emotion refs map keys, promptText, promptLang, and path confinement', () => {
+      const item = makeSetting({
+        key: 'socialV2.voice.tts.emotionRefs',
+        kind: {
+          type: 'emotion refs',
+          emotions: ['neutral', 'happy', 'sad', 'angry', 'gentle', 'playful'],
+          promptLangs: ['zh', 'en', 'ja', 'yue', 'ko'],
+        },
+        default: {},
+      });
+      expect(
+        validateSettingDraft(
+          item,
+          JSON.stringify({
+            happy: { refAudioPath: 'happy.wav', promptText: '太好啦', promptLang: 'zh' },
+          }),
+        ),
+      ).toBeNull();
+      expect(
+        validateSettingDraft(
+          item,
+          JSON.stringify({ excited: { refAudioPath: 'a.wav', promptText: 'hi' } }),
+        ),
+      ).toContain('不支持的情绪键');
+      expect(
+        validateSettingDraft(
+          item,
+          JSON.stringify({ happy: { refAudioPath: '../a.wav', promptText: 'hi' } }),
+        ),
+      ).toContain('相对路径');
+      expect(
+        validateSettingDraft(
+          item,
+          JSON.stringify({ happy: { refAudioPath: 'ftp://host/a.wav', promptText: 'hi' } }),
+        ),
+      ).toContain('相对路径');
+      expect(
+        validateSettingDraft(
+          item,
+          JSON.stringify({ happy: { refAudioPath: 'a.wav', promptText: '   ' } }),
+        ),
+      ).toContain('promptText');
+    });
+  });
+
+  describe('ordered list and password list', () => {
+    const orderedItem = makeSetting({
+      key: 'webSearch.providerOrder',
+      kind: { type: 'ordered list', options: ['deepseek', 'tavily', 'bing'], minItems: 1, maxItems: 3 },
+      default: ['deepseek', 'bing'],
+    });
+    const poolItem = makeSetting({
+      key: 'webSearch.apiKeys.tavily',
+      kind: { type: 'password list', minItems: 1, maxItems: 32, minBytes: 8, maxBytes: 4096 },
+      default: null,
+    });
+
+    it('validates ordered list items, uniqueness, and non-empty bounds', () => {
+      expect(validateSettingDraft(orderedItem, ['tavily', 'deepseek', 'bing'])).toBeNull();
+      expect(validateSettingDraft(orderedItem, ['bing'])).toBeNull();
+      expect(validateSettingDraft(orderedItem, [])).not.toBeNull();
+      expect(validateSettingDraft(orderedItem, ['tavily', 'tavily'])).not.toBeNull();
+      expect(validateSettingDraft(orderedItem, ['unknown'])).not.toBeNull();
+      expect(validateSettingDraft(orderedItem, 'tavily')).not.toBeNull();
+    });
+
+    it('validates password list keys, uniqueness, byte bounds, and rejects hidden placeholders', () => {
+      expect(validateSettingDraft(poolItem, [])).toBeNull();
+      expect(validateSettingDraft(poolItem, ['tvly-valid-key-1111', 'tvly-valid-key-2222'])).toBeNull();
+      expect(validateSettingDraft(poolItem, [''])).not.toBeNull();
+      expect(validateSettingDraft(poolItem, ['short'])).not.toBeNull();
+      expect(validateSettingDraft(poolItem, ['(hidden)'])).not.toBeNull();
+      expect(validateSettingDraft(poolItem, ['(已隐藏)'])).not.toBeNull();
+      expect(validateSettingDraft(poolItem, ['tvly-same-1111', 'tvly-same-1111'])).not.toBeNull();
+    });
   });
 });
 
@@ -399,6 +475,11 @@ describe('formatSettingDefaultPreview', () => {
     expect(
       formatSettingDefaultPreview(
         makeSetting({ key: 'harness.apiKey', kind: { type: 'password' }, default: 'secret-val' }),
+      ),
+    ).toBeNull();
+    expect(
+      formatSettingDefaultPreview(
+        makeSetting({ key: 'webSearch.apiKeys.tavily', kind: { type: 'password list' }, default: ['sk-secret'] }),
       ),
     ).toBeNull();
     expect(

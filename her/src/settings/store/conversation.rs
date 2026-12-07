@@ -449,7 +449,13 @@ pub(super) fn build_view(
                     .find(|stored| stored.setting.key == setting.key && stored.conversation == *conversation)
                     .map(|stored| stored.value.clone());
                 let stored_none = stored.as_ref().is_some_and(Value::is_null);
-                let value = stored.clone().unwrap_or_else(|| setting.global.read(document));
+                let value = stored.clone().unwrap_or_else(|| {
+                    if setting.key == crate::settings::CONVERSATION_FORWARD_LONG_REPLIES.key {
+                        json!("inherit")
+                    } else {
+                        setting.global.read(document)
+                    }
+                });
                 entries.insert(
                     setting.key.to_string(),
                     json!({"stored": stored, "storedNone": stored_none, "value": value}),

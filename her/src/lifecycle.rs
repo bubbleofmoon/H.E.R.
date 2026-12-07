@@ -581,9 +581,12 @@ impl OwnerGate {
     fn probe_with(&self, create: bool) -> OwnerProbe {
         let file = match open_lock_file_with(&self.lock_path, create) {
             Ok(file) => file,
+            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => {
+                return OwnerProbe::Free { last: read_marker(&self.marker_path) };
+            }
             Err(error) => return OwnerProbe::Unknown(format!("owner lock cannot be opened: {}", error.kind())),
         };
-        match file.try_lock() {
+        match file.try_lock_shared() {
             Ok(()) => {
                 drop(file);
                 OwnerProbe::Free { last: read_marker(&self.marker_path) }
@@ -1973,6 +1976,28 @@ mod tests {
         }
         drop(guard);
         assert!(matches!(gate.probe(), OwnerProbe::Free { last: Some(_) }));
+    }
+
+    #[test]
+    fn t570_concurrent_owner_probes_never_false_positive_stale_held() {
+        let _dir = temp_dir("t570-concurrent-probe");
+        let dir = _dir.path();
+        let lock = dir.join(LIVE_LOCK);
+        let gate = OwnerGate::new(&lock);
+        let Acquire::Acquired(guard) = gate.acquire("live", me(), Some(vec!["group:1".into()]), 10, Duration::ZERO) else {
+            panic!("free lock");
+        };
+        drop(guard);
+
+        // Simulate a concurrent probe/reader holding a shared probe lock while no owner holds
+        // the exclusive owner lock: another probe must still observe Free, never stale Held.
+        let shared_reader = open_lock_file(&lock).unwrap();
+        shared_reader.try_lock_shared().unwrap();
+        match gate.probe() {
+            OwnerProbe::Free { last: Some(marker) } => assert_eq!(marker.identity.pid, me().pid),
+            other => panic!("concurrent shared probe must not produce stale Held false-positive: {other:?}"),
+        }
+        drop(shared_reader);
     }
 
     #[cfg(target_os = "linux")]

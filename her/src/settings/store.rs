@@ -13,7 +13,8 @@ pub(crate) use conversation::{
 
 use super::{
     find, find_conversation, registry, Setting, ADMINISTRATOR_PASSWORD,
-    HARNESS_API_BASE_URL, HARNESS_API_KEY, HARNESS_ROUTES, OWNER, WEB_SEARCH_API_KEY,
+    HARNESS_API_BASE_URL, HARNESS_API_KEY, HARNESS_ROUTES, OWNER, VOICE_TTS_EMOTION_REFS, WEB_SEARCH_API_KEY,
+    WEB_SEARCH_API_KEYS_DEEPSEEK, WEB_SEARCH_API_KEYS_TAVILY,
 };
 use super::registry::{ALLOW_GROUPS, ALLOW_PRIVATE, ROLLOUT_GROUPS};
 use crate::guarded_fs::file_link_count;
@@ -31,6 +32,18 @@ pub(crate) const STORE_SIDECARS: [&str; 3] = SIDECARS;
 /// Global settings start at v1, conversation settings need v2, and durable console authentication needs v3.
 const SCHEMA_VERSION: i64 = 3;
 const SECRET_MARKER: &str = "(hidden)";
+const SNOWLUMA_AUDIT_SECRET_MARKER: &str = "(已隐藏)";
+const SNOWLUMA_ACTOR: &str = "snowluma-heal";
+const SNOWLUMA_ACCESS_TOKEN_KEY: &str = "snowluma.accessToken";
+const SNOWLUMA_WS_ACCESS_TOKEN_KEY: &str = "snowluma.wsAccessToken";
+const SNOWLUMA_WS_URL_KEY: &str = "snowluma.wsUrl";
+const SNOWLUMA_HTTP_URL_KEY: &str = "snowluma.httpUrl";
+const SNOWLUMA_FIELDS: [(&str, &str); 4] = [
+    (SNOWLUMA_ACCESS_TOKEN_KEY, "/snowluma/accessToken"),
+    (SNOWLUMA_WS_ACCESS_TOKEN_KEY, "/snowluma/wsAccessToken"),
+    (SNOWLUMA_WS_URL_KEY, "/snowluma/wsUrl"),
+    (SNOWLUMA_HTTP_URL_KEY, "/snowluma/httpUrl"),
+];
 const SCRUBBED_ENDPOINT_HASHES_KEY: &str = "__scrubbed.harness.apiBaseUrl";
 const KNOWN_SECRET_HASHES_KEY: &str = "__scrubbed.knownSecretHashes";
 const SCRUB_CLEANUP_PENDING_KEY: &str = "__scrubbed.pendingCleanup";
@@ -110,10 +123,86 @@ pub(crate) fn overlay_values(document: &mut Value, values: &[(&'static Setting, 
 /// Applies the overlay only after a successful read, so durable repairs can refuse to use file-only values.
 pub(crate) fn overlay_checked(context: &RuntimeContext, document: &mut Value) -> Result<(), String> {
     if document.is_object() {
-        let values = stored_values(context)?;
+        let (values, snowluma) = read_store(context, |conn| match conn {
+            None => Ok((Vec::new(), Vec::new())),
+            Some(conn) => read_snapshot_tx(conn, |tx| {
+                Ok((read_stored_values_checked(tx)?, read_snowluma_overrides_checked(tx)?))
+            }),
+        })?;
         overlay_values(document, &values);
+        apply_snowluma_overrides(document, &snowluma);
     }
     Ok(())
+}
+
+pub(crate) fn snowluma_overrides(context: &RuntimeContext) -> Result<Vec<(&'static str, Option<String>)>, String> {
+    read_store(context, |conn| match conn {
+        None => Ok(Vec::new()),
+        Some(conn) => read_snapshot_tx(conn, read_snowluma_overrides_checked),
+    })
+}
+
+fn read_snowluma_overrides_checked(conn: &Connection) -> Result<Vec<(&'static str, Option<String>)>, InspectError> {
+    let mut out = Vec::new();
+    for (key, pointer) in SNOWLUMA_FIELDS {
+        let Some((text, _)) = stored_row_sqlite(conn, key).map_err(InspectError::from_sqlite)? else {
+            continue;
+        };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(Value::String(value)) if !value.is_empty() => out.push((pointer, Some(value))),
+            Ok(Value::Null) if key == SNOWLUMA_WS_ACCESS_TOKEN_KEY => out.push((pointer, None)),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn read_snowluma_secrets(conn: &Connection) -> Result<Vec<String>, InspectError> {
+    let mut out = Vec::new();
+    for key in [SNOWLUMA_ACCESS_TOKEN_KEY, SNOWLUMA_WS_ACCESS_TOKEN_KEY] {
+        let Some((text, _)) =
+            stored_row_sqlite(conn, key).map_err(InspectError::from_sqlite)?
+        else {
+            continue;
+        };
+        if let Some(secret) = serde_json::from_str::<String>(&text)
+            .ok()
+            .filter(|s| !s.is_empty())
+        {
+            if !out.contains(&secret) {
+                out.push(secret);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn apply_snowluma_overrides(
+    document: &mut Value,
+    overrides: &[(&'static str, Option<String>)],
+) -> bool {
+    if !document.is_object() {
+        return false;
+    }
+    let mut changed = false;
+    for (pointer, value) in overrides {
+        match value {
+            Some(value) => {
+                if document.pointer(pointer).and_then(Value::as_str) != Some(value.as_str())
+                    && set_at(document, pointer, json!(value))
+                {
+                    changed = true;
+                }
+            }
+            None => {
+                if document.pointer(pointer).is_some() {
+                    remove_at(document, pointer);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
 }
 
 /// Fill the timing settings in the effective runtime snapshot. Raw documents and mirror writes keep their spelling.
@@ -311,13 +400,13 @@ pub(crate) fn restore_gate(context: &RuntimeContext) -> Result<std::fs::File, St
 /// transitions up to `WAL_SWITCH_WAIT`; genuine hard-link, containment, leftover-journal, or non-database refusals
 /// fail at once.
 pub(crate) fn backup_source(context: &RuntimeContext) -> Result<Option<Connection>, String> {
-    retry_until(std::time::Instant::now() + WAL_SWITCH_WAIT, || {
-        backup_source_attempt(context)
-    })
+    let deadline = std::time::Instant::now() + WAL_SWITCH_WAIT;
+    retry_until(deadline, || backup_source_attempt(context, deadline))
 }
 
 fn backup_source_attempt(
     context: &RuntimeContext,
+    deadline: std::time::Instant,
 ) -> Result<Option<Connection>, InspectError> {
     let path = resolve_store_db_checked(context)?;
     let [wal_len, shm_len, _journal_len] = check_sidecars(context)?;
@@ -341,8 +430,7 @@ fn backup_source_attempt(
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .map_err(InspectError::from_sqlite)?;
     if len > 0 {
-        conn.execute_batch(&format!("PRAGMA busy_timeout={READ_BUSY_TIMEOUT_MS};"))
-            .map_err(InspectError::from_sqlite)?;
+        set_bounded_read_busy_timeout(&conn, deadline)?;
         let _ = schema_version_checked(&conn)?;
     }
     Ok(Some(conn))
@@ -433,13 +521,20 @@ fn retry_until<T>(
     deadline: std::time::Instant,
     mut attempt: impl FnMut() -> Result<T, InspectError>,
 ) -> Result<T, String> {
+    if std::time::Instant::now() >= deadline {
+        return Err(STORAGE_ERROR.to_string());
+    }
     loop {
         match attempt() {
             Ok(value) => return Ok(value),
-            Err(InspectError::Retry(_)) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+            Err(InspectError::Retry(error)) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
             }
-            Err(error) => return Err(error.into_message()),
+            Err(InspectError::Fatal(error)) => return Err(error),
         }
     }
 }
@@ -631,13 +726,32 @@ fn inspect_at(
 ) -> Result<Inspection, String> {
     retry_until(deadline, || {
         let path = resolve_store_db_checked(context)?;
-        inspect_attempt(context, &path)
+        inspect_attempt(context, &path, deadline)
     })
+}
+
+fn bounded_read_busy_timeout_ms(deadline: std::time::Instant) -> Result<u64, InspectError> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(InspectError::Retry(STORAGE_ERROR.to_string()));
+    }
+    let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+    Ok(remaining_ms.min(READ_BUSY_TIMEOUT_MS))
+}
+
+fn set_bounded_read_busy_timeout(
+    conn: &Connection,
+    deadline: std::time::Instant,
+) -> Result<(), InspectError> {
+    let busy_ms = bounded_read_busy_timeout_ms(deadline)?;
+    conn.execute_batch(&format!("PRAGMA busy_timeout={busy_ms};"))
+        .map_err(InspectError::from_sqlite)
 }
 
 fn inspect_attempt(
     context: &RuntimeContext,
     path: &std::path::Path,
+    deadline: std::time::Instant,
 ) -> Result<Inspection, InspectError> {
     // SQLite opens, truncates or removes the sidecars even when it creates the database.
     let [wal_len, shm_len, journal_len] = check_sidecars(context)?;
@@ -681,10 +795,10 @@ fn inspect_attempt(
     .map_err(InspectError::from_sqlite)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .map_err(InspectError::from_sqlite)?;
-    // Keep the per-attempt SQLite busy wait short so `retry_until` can drop a stale connection,
-    // re-inspect transitioning `-wal`/`-shm` sidecars, and reopen within `WAL_SWITCH_WAIT`.
-    conn.execute_batch(&format!("PRAGMA busy_timeout={READ_BUSY_TIMEOUT_MS};"))
-        .map_err(InspectError::from_sqlite)?;
+    // Keep the per-attempt SQLite busy wait short and never past the caller's deadline so
+    // `retry_until` can drop a stale connection, re-inspect transitioning `-wal`/`-shm` sidecars,
+    // and reopen within the shared budget.
+    set_bounded_read_busy_timeout(&conn, deadline)?;
     // A journal is hot when no connection holds the store's write lock: a leftover
     // (`SQLITE_READONLY_ROLLBACK`), which this read-only connection refuses to play back. A live
     // writer's journal is retried across `WAL_SWITCH_WAIT`.
@@ -705,19 +819,40 @@ fn read_snapshot_tx<T>(
     Ok(value)
 }
 
-pub(crate) fn read_store<T>(
+pub(crate) fn read_store_until<T>(
     context: &RuntimeContext,
+    deadline: std::time::Instant,
     mut read: impl FnMut(Option<&Connection>) -> Result<T, InspectError>,
 ) -> Result<T, String> {
-    let deadline = std::time::Instant::now() + WAL_SWITCH_WAIT;
     retry_until(deadline, || {
         let path = resolve_store_db_checked(context)?;
-        let conn = match inspect_attempt(context, &path)? {
+        let conn = match inspect_attempt(context, &path, deadline)? {
             Inspection::Missing | Inspection::Fresh => None,
             Inspection::Ready(conn) => Some(conn),
         };
+        if let Some(conn) = conn.as_ref() {
+            set_bounded_read_busy_timeout(conn, deadline)?;
+        }
         read(conn.as_ref())
     })
+}
+
+pub(crate) fn read_store_snapshot_until<T>(
+    context: &RuntimeContext,
+    deadline: std::time::Instant,
+    mut read: impl FnMut(Option<&Connection>) -> Result<T, InspectError>,
+) -> Result<T, String> {
+    read_store_until(context, deadline, |conn| match conn {
+        None => read(None),
+        Some(conn) => read_snapshot_tx(conn, |tx| read(Some(tx))),
+    })
+}
+
+pub(crate) fn read_store<T>(
+    context: &RuntimeContext,
+    read: impl FnMut(Option<&Connection>) -> Result<T, InspectError>,
+) -> Result<T, String> {
+    read_store_until(context, std::time::Instant::now() + WAL_SWITCH_WAIT, read)
 }
 
 /// The schema version in a SQLite file's header (bytes 60-63); a file without the SQLite magic is refused.
@@ -803,32 +938,75 @@ fn read_secrets(context: &RuntimeContext) -> Result<Vec<(&'static str, String, S
     })
 }
 
+const ENDPOINT_SECRETS: [&Setting; 4] = [
+    &WEB_SEARCH_API_KEY,
+    &WEB_SEARCH_API_KEYS_DEEPSEEK,
+    &WEB_SEARCH_API_KEYS_TAVILY,
+    &HARNESS_API_KEY,
+];
+
+fn is_pool_secret(setting: &Setting) -> bool {
+    setting.key == WEB_SEARCH_API_KEYS_DEEPSEEK.key
+        || setting.key == WEB_SEARCH_API_KEYS_TAVILY.key
+}
+
+fn decode_secret_row(
+    setting: &Setting,
+    text: &str,
+) -> Result<Option<(String, Vec<String>)>, InspectError> {
+    if text == "null" {
+        return Ok(None);
+    }
+    if is_pool_secret(setting) {
+        let (endpoint, credentials): (String, Vec<String>) = serde_json::from_str(text)
+            .map_err(|_| InspectError::Fatal(STORAGE_ERROR.to_string()))?;
+        if endpoint.is_empty() || setting.normalize(&json!(credentials)).is_none() {
+            return Err(InspectError::Fatal(STORAGE_ERROR.to_string()));
+        }
+        Ok(Some((endpoint, credentials)))
+    } else {
+        let (endpoint, credential): (String, String) = serde_json::from_str(text)
+            .map_err(|_| InspectError::Fatal(STORAGE_ERROR.to_string()))?;
+        if endpoint.is_empty() || setting.normalize(&json!(credential)).is_none() {
+            return Err(InspectError::Fatal(STORAGE_ERROR.to_string()));
+        }
+        Ok(Some((endpoint, vec![credential])))
+    }
+}
+
 fn secret_row_checked(
     conn: &Connection,
     setting: &Setting,
-) -> Result<Option<(String, String)>, InspectError> {
+) -> Result<Option<(String, Vec<String>)>, InspectError> {
     let Some((text, _)) = stored_row_sqlite(conn, setting.key).map_err(InspectError::from_sqlite)?
     else {
         return Ok(None);
     };
-    if text == "null" {
+    decode_secret_row(setting, &text)
+}
+
+pub(crate) fn secret_row_with_revision_checked(
+    conn: &Connection,
+    setting: &Setting,
+) -> Result<Option<(i64, Result<Option<(String, Vec<String>)>, String>)>, InspectError> {
+    let Some((text, revision)) =
+        stored_row_sqlite(conn, setting.key).map_err(InspectError::from_sqlite)?
+    else {
         return Ok(None);
-    }
-    let (endpoint, credential): (String, String) =
-        serde_json::from_str(&text).map_err(|_| InspectError::Fatal(STORAGE_ERROR.to_string()))?;
-    if endpoint.is_empty() || setting.normalize(&json!(credential)).is_none() {
-        return Err(InspectError::Fatal(STORAGE_ERROR.to_string()));
-    }
-    Ok(Some((endpoint, credential)))
+    };
+    let decoded = decode_secret_row(setting, &text).map_err(InspectError::into_message);
+    Ok(Some((revision, decoded)))
 }
 
 fn secrets_in_checked(
     conn: &Connection,
 ) -> Result<Vec<(&'static str, String, String)>, InspectError> {
     let mut secrets = Vec::new();
-    for setting in [&WEB_SEARCH_API_KEY, &HARNESS_API_KEY] {
-        if let Some((endpoint, credential)) = secret_row_checked(conn, setting)? {
-            secrets.push((setting.key, endpoint, credential));
+    for setting in ENDPOINT_SECRETS {
+        if let Some((endpoint, credentials)) = secret_row_checked(conn, setting)? {
+            for credential in credentials {
+                secrets.push((setting.key, endpoint.clone(), credential));
+            }
         }
     }
     Ok(secrets)
@@ -838,22 +1016,25 @@ fn secrets_in(conn: &Connection) -> Result<Vec<(&'static str, String, String)>, 
     secrets_in_checked(conn).map_err(InspectError::into_message)
 }
 
-pub(crate) fn secret_value(
+#[cfg(test)]
+pub(crate) fn secret_values(
     context: &RuntimeContext,
     setting: &Setting,
     endpoint: &str,
-) -> Result<Option<String>, String> {
-    if setting.key != WEB_SEARCH_API_KEY.key && setting.key != HARNESS_API_KEY.key {
-        return Ok(None);
+) -> Result<Vec<String>, String> {
+    if !ENDPOINT_SECRETS.iter().any(|candidate| candidate.key == setting.key) {
+        return Ok(Vec::new());
     }
-    let is_model = setting.key != WEB_SEARCH_API_KEY.key;
+    let is_model = setting.key == HARNESS_API_KEY.key;
     let target = if is_model {
         crate::runtime::canonical_model_endpoint(endpoint)
     } else {
         endpoint.to_string()
     };
     read_store(context, |conn| {
-        let Some(conn) = conn else { return Ok(None) };
+        let Some(conn) = conn else {
+            return Ok(Vec::new());
+        };
         Ok(secret_row_checked(conn, setting)?
             .filter(|(bound, _)| {
                 if is_model {
@@ -862,14 +1043,29 @@ pub(crate) fn secret_value(
                     bound == &target
                 }
             })
-            .map(|(_, credential)| credential))
+            .map(|(_, credentials)| credentials)
+            .unwrap_or_default())
     })
+}
+
+#[cfg(test)]
+pub(crate) fn secret_value(
+    context: &RuntimeContext,
+    setting: &Setting,
+    endpoint: &str,
+) -> Result<Option<String>, String> {
+    Ok(secret_values(context, setting, endpoint)?.into_iter().next())
 }
 
 pub(crate) fn has_endpoint_credentials(conn: &Connection) -> Result<bool, String> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM settings WHERE key IN (?1, ?2) AND value <> 'null')",
-        params![WEB_SEARCH_API_KEY.key, HARNESS_API_KEY.key],
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key IN (?1, ?2, ?3, ?4) AND value <> 'null')",
+        params![
+            WEB_SEARCH_API_KEY.key,
+            WEB_SEARCH_API_KEYS_DEEPSEEK.key,
+            WEB_SEARCH_API_KEYS_TAVILY.key,
+            HARNESS_API_KEY.key,
+        ],
         |row| row.get(0),
     )
     .map_err(|_| STORAGE_ERROR.to_string())
@@ -1115,7 +1311,13 @@ fn collect_known_secrets_and_hashes(
     harness_key: Option<&str>,
 ) -> Result<(Vec<String>, Vec<String>), InspectError> {
     let secrets = secrets_in_checked(conn)?;
-    let known_secrets = collect_known_secrets(&secrets, harness_key);
+    let mut known_secrets = collect_known_secrets(&secrets, harness_key);
+    for snowluma_secret in read_snowluma_secrets(conn)? {
+        if !known_secrets.contains(&snowluma_secret) {
+            known_secrets.push(snowluma_secret);
+        }
+    }
+    known_secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
     let scrubbed_hashes = read_scrubbed_endpoint_hashes(conn)?;
     Ok((known_secrets, scrubbed_hashes))
 }
@@ -1368,11 +1570,32 @@ fn resolve_model_endpoint_from_parts(
     extra_secret: Option<&str>,
 ) -> Result<ModelEndpointSnapshot, InspectError> {
     let mut all_secrets = collect_known_secrets(&secrets, harness_disk_key.as_deref());
+    if let Some(conn) = conn {
+        for snowluma_secret in read_snowluma_secrets(conn)? {
+            if !all_secrets.contains(&snowluma_secret) {
+                all_secrets.push(snowluma_secret);
+            }
+        }
+    }
+    if let Some(doc) = document {
+        for pointer in ["/snowluma/accessToken", "/snowluma/wsAccessToken"] {
+            if let Some(tok) = doc
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.len() >= 4 && !matches!(*s, "(已隐藏)" | "(hidden)" | "[redacted]"))
+            {
+                if !all_secrets.iter().any(|s| s == tok) {
+                    all_secrets.push(tok.to_string());
+                }
+            }
+        }
+    }
     if let Some(extra) = extra_secret.filter(|s| !s.is_empty()) {
         all_secrets.push(extra.to_string());
-        all_secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
-        all_secrets.dedup();
     }
+    all_secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
+    all_secrets.dedup();
     let (raw_stored_override, scrubbed_hashes) = match conn {
         Some(conn) => (
             stored_model_endpoint_override(conn)?,
@@ -1500,20 +1723,17 @@ pub(crate) fn has_stored_setting(conn: &Connection, key: &str) -> Result<bool, (
     .map_err(|_| (503, STORAGE_ERROR.to_string()))
 }
 
-/// The settings row revision partitions the per-process search cache after a credential change.
-pub(crate) fn secret_revision(context: &RuntimeContext, setting: &Setting) -> Option<i64> {
-    read_store(context, |conn| {
-        let Some(conn) = conn else { return Ok(None) };
-        stored_row_sqlite(conn, setting.key).map_err(InspectError::from_sqlite)
-    })
-    .ok()
-    .flatten()
-    .map(|(_, revision)| revision)
-}
-
 pub(crate) fn stored_secrets(context: &RuntimeContext) -> Result<Vec<String>, String> {
-    let mut secrets: Vec<_> = read_secrets(context)?.into_iter().map(|(_, _, credential)| credential).collect();
+    let mut secrets: Vec<_> = read_secrets(context)?
+        .into_iter()
+        .map(|(_, _, credential)| credential)
+        .collect();
+    secrets.extend(read_store(context, |conn| match conn {
+        None => Ok(Vec::new()),
+        Some(conn) => read_snowluma_secrets(conn),
+    })?);
     secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets.dedup();
     Ok(secrets)
 }
 
@@ -1528,8 +1748,7 @@ pub(crate) fn route_redaction_material(
             Ok((keys, Vec::new()))
         }
         Some(conn) => read_snapshot_tx(conn, |tx| {
-            let secrets = secrets_in_checked(tx)?;
-            let keys = collect_known_secrets(&secrets, disk_key.as_deref());
+            let (keys, _) = collect_known_secrets_and_hashes(tx, disk_key.as_deref())?;
             let hashes = read_known_secret_hashes(tx)?;
             Ok((keys, hashes))
         }),
@@ -1636,7 +1855,7 @@ fn report_refused_text(key: &'static str) {
 
 /// How long a writer waits for the store gate and for other connections to let go while it switches a new store to
 /// WAL (the same as `busy_timeout`).
-const WAL_SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const WAL_SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Per-attempt busy wait for read-only inspection and backup connections inside `retry_until`, so
 /// a single busy wait cannot consume the full `WAL_SWITCH_WAIT` budget before sidecars are re-checked.
 const READ_BUSY_TIMEOUT_MS: u64 = 100;
@@ -2011,9 +2230,8 @@ fn read_endpoint_write_guard(
     harness_disk_key: Option<&str>,
     fail_on_unscrubbed_malformed: bool,
 ) -> Result<EndpointWriteGuard, InspectError> {
-    let secrets = secrets_in_checked(conn)?;
-    let known_secrets = collect_known_secrets(&secrets, harness_disk_key);
-    let scrubbed_hashes = read_scrubbed_endpoint_hashes(conn)?;
+    let (known_secrets, scrubbed_hashes) =
+        collect_known_secrets_and_hashes(conn, harness_disk_key)?;
     let endpoint_suppressed = match stored_model_endpoint_override(conn)? {
         Some(StoredEndpointOverride::Suppressed) => true,
         Some(StoredEndpointOverride::Value { raw_text, raw, canonical }) => {
@@ -2097,6 +2315,7 @@ fn should_scrub_config_endpoint(
 fn apply_stored_for_config(
     document: &mut Value,
     stored: Vec<(&'static Setting, Value)>,
+    snowluma: &[(&'static str, Option<String>)],
     guard: &EndpointWriteGuard,
 ) -> (bool, Vec<&'static str>) {
     let (filtered_stored, scrubbed) = filter_stored_for_config(stored, guard);
@@ -2105,6 +2324,9 @@ fn apply_stored_for_config(
         .any(|(setting, _)| setting.key == HARNESS_API_BASE_URL.key);
     let scrub_endpoint = should_scrub_config_endpoint(document, has_stored_endpoint, scrubbed, guard);
     let (mut changed, blocked) = place(document, filtered_stored);
+    if apply_snowluma_overrides(document, snowluma) {
+        changed = true;
+    }
     if scrub_endpoint {
         remove_at(document, HARNESS_API_BASE_URL.pointer);
         changed = true;
@@ -2114,16 +2336,21 @@ fn apply_stored_for_config(
 
 pub(crate) fn write_back(context: &RuntimeContext) -> Result<Vec<&'static str>, String> {
     let harness_key = harness_credential(context);
-    let (stored, guard) = read_store(context, |conn| match conn {
-        None => Ok((Vec::new(), EndpointWriteGuard::from_disk_key(harness_key.as_deref()))),
+    let (stored, snowluma, guard) = read_store(context, |conn| match conn {
+        None => Ok((
+            Vec::new(),
+            Vec::new(),
+            EndpointWriteGuard::from_disk_key(harness_key.as_deref()),
+        )),
         Some(conn) => read_snapshot_tx(conn, |tx| {
             Ok((
                 read_stored_values_checked(tx)?,
+                read_snowluma_overrides_checked(tx)?,
                 read_endpoint_write_guard(tx, harness_key.as_deref(), true)?,
             ))
         }),
     })?;
-    write_back_values(context, stored, &guard, None)
+    write_back_values(context, stored, &snowluma, &guard, None)
 }
 
 fn collect_value_strings<'a>(value: &'a Value, out: &mut Vec<std::borrow::Cow<'a, str>>) {
@@ -2174,17 +2401,18 @@ fn config_has_leaked_endpoint(
 fn write_back_values(
     context: &RuntimeContext,
     stored: Vec<(&'static Setting, Value)>,
+    snowluma: &[(&'static str, Option<String>)],
     guard: &EndpointWriteGuard,
     authority: Option<&crate::runtime::AuthorityGuard<'_>>,
 ) -> Result<Vec<&'static str>, String> {
-    if stored.is_empty() && !guard.endpoint_suppressed && !guard.can_scrub() {
+    if stored.is_empty() && snowluma.is_empty() && !guard.endpoint_suppressed && !guard.can_scrub() {
         return Ok(Vec::new());
     }
     let mut document = raw_config(context)?;
     if crate::config::canonical_config(&document).is_err() {
         return Err(CONFIG_ERROR.to_string());
     }
-    let (changed, blocked) = apply_stored_for_config(&mut document, stored, guard);
+    let (changed, blocked) = apply_stored_for_config(&mut document, stored, snowluma, guard);
     if changed {
         #[cfg(test)]
         if FAIL_WRITE_BACK.with(|fail| fail.replace(false)) {
@@ -2210,17 +2438,20 @@ fn write_back_values(
 fn mirror_after_commit(
     context: &RuntimeContext,
     stored: Result<Vec<(&'static Setting, Value)>, String>,
+    snowluma: Result<Vec<(&'static str, Option<String>)>, String>,
     guard: Result<&EndpointWriteGuard, &str>,
     authority: Option<&crate::runtime::AuthorityGuard<'_>>,
 ) -> Option<String> {
-    let mirror_error = match (stored, guard) {
-        (Ok(stored), Ok(guard)) => match write_back_values(context, stored, guard, authority) {
-            Ok(blocked) if blocked.is_empty() => None,
-            Ok(blocked) => Some(format!("config.json cannot hold {}", blocked.join(", "))),
-            Err(error) => Some(error),
-        },
-        (Err(error), _) => Some(error),
-        (_, Err(error)) => Some(error.to_string()),
+    let mirror_error = match (stored, snowluma, guard) {
+        (Ok(stored), Ok(snowluma), Ok(guard)) => {
+            match write_back_values(context, stored, &snowluma, guard, authority) {
+                Ok(blocked) if blocked.is_empty() => None,
+                Ok(blocked) => Some(format!("config.json cannot hold {}", blocked.join(", "))),
+                Err(error) => Some(error),
+            }
+        }
+        (Err(error), _, _) | (_, Err(error), _) => Some(error),
+        (_, _, Err(error)) => Some(error.to_string()),
     };
     if let Some(error) = &mirror_error {
         crate::safe_eprintln!("[settings] config.json does not hold the stored settings: {error}");
@@ -2238,16 +2469,21 @@ pub(crate) fn mirror_into(context: &RuntimeContext, document: &mut Value) -> Res
         return Ok(false);
     }
     let harness_key = harness_credential(context);
-    let (stored, guard) = read_store(context, |conn| match conn {
-        None => Ok((Vec::new(), EndpointWriteGuard::from_disk_key(harness_key.as_deref()))),
+    let (stored, snowluma, guard) = read_store(context, |conn| match conn {
+        None => Ok((
+            Vec::new(),
+            Vec::new(),
+            EndpointWriteGuard::from_disk_key(harness_key.as_deref()),
+        )),
         Some(conn) => read_snapshot_tx(conn, |tx| {
             Ok((
                 read_stored_values_checked(tx)?,
+                read_snowluma_overrides_checked(tx)?,
                 read_endpoint_write_guard(tx, harness_key.as_deref(), true)?,
             ))
         }),
     })?;
-    let (changed, _) = apply_stored_for_config(document, stored, &guard);
+    let (changed, _) = apply_stored_for_config(document, stored, &snowluma, &guard);
     if changed {
         keep_pre_settings_copy(context)?;
     }
@@ -2414,7 +2650,7 @@ fn write_store_scrubbable<T>(
     let unavailable = |error: String| -> (u16, String) { (503, error) };
     let harness_key = harness_credential(context);
     let mut cleanup_failed = false;
-    let (result, stored, guard) = {
+    let (result, stored, snowluma, guard) = {
         let _gate = store_gate(context, std::time::Instant::now() + WAL_SWITCH_WAIT)
             .map_err(unavailable)?;
         if existing_only && matches!(inspect(context).map_err(unavailable)?, Inspection::Missing | Inspection::Fresh) {
@@ -2451,6 +2687,7 @@ fn write_store_scrubbable<T>(
         // Read on this connection, so its read-write close below stays the store's last close and removes the WAL and
         // its index; reading before cleanup also lets us mirror scrubbed config.json if cleanup hits 503.
         let stored = read_stored_values(&conn);
+        let snowluma = read_snowluma_overrides_checked(&conn).map_err(InspectError::into_message);
         let guard = read_endpoint_write_guard(&conn, harness_key.as_deref(), false)
             .map_err(InspectError::into_message);
         if needs_cleanup {
@@ -2486,14 +2723,163 @@ fn write_store_scrubbable<T>(
                 }
             }
         }
-        (result, stored, guard)
+        (result, stored, snowluma, guard)
     };
-    let mirror_error =
-        mirror_after_commit(context, stored, guard.as_ref().map_err(String::as_str), authority);
+    let mirror_error = mirror_after_commit(
+        context,
+        stored,
+        snowluma,
+        guard.as_ref().map_err(String::as_str),
+        authority,
+    );
     if cleanup_failed {
         return Err(unavailable(STORAGE_ERROR.to_string()));
     }
     Ok((result, mirror_error))
+}
+
+/// Authoritatively commits healed SnowLuma credentials/endpoints to `settings.db` (Step 1)
+/// without writing `config.json` yet; `config_tx::persist_snowluma_endpoint` performs the
+/// `config.json` mirror write as Step 2 after this transaction commits.
+/// Caller holds `config_gate` -> `authority.lock`; this helper acquires `store_gate` (#6).
+pub(crate) fn persist_snowluma_settings(
+    context: &RuntimeContext,
+    access_token: &str,
+    ws_access_token: Option<&str>,
+    ws_url: Option<&str>,
+    http_url: Option<&str>,
+) -> Result<(), String> {
+    let distinct_ws_token = ws_access_token.filter(|s| !s.is_empty() && *s != access_token);
+    let has_any_non_ws_entry = [access_token]
+        .into_iter()
+        .chain(ws_url)
+        .chain(http_url)
+        .any(|s| !s.is_empty())
+        || distinct_ws_token.is_some();
+    let harness_key = harness_credential(context);
+    let _gate = store_gate(context, std::time::Instant::now() + WAL_SWITCH_WAIT)?;
+    let document = raw_config(context)?;
+    let had_cfg_ws = document
+        .pointer("/snowluma/wsAccessToken")
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+    if !has_any_non_ws_entry && !had_cfg_ws {
+        return Ok(());
+    }
+    let mut conn = open_for_write(context)?;
+    keep_pre_settings_copy(context)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| STORAGE_ERROR.to_string())?;
+    seed(&tx, &document, now_ms(), &[], harness_key.as_deref())
+        .map_err(|(_, error)| error)?;
+    if let Some(disk_key) = harness_key.as_deref() {
+        record_known_secret_hashes(&tx, &[disk_key], SEED_ACTOR).map_err(|(_, error)| error)?;
+    }
+
+    let mut snowluma_secrets: Vec<String> = Vec::new();
+    for tok in [Some(access_token), distinct_ws_token].into_iter().flatten() {
+        if !tok.is_empty() && !snowluma_secrets.iter().any(|s| s == tok) {
+            snowluma_secrets.push(tok.to_string());
+        }
+    }
+    for prev in read_snowluma_secrets(&tx).map_err(InspectError::into_message)? {
+        if !snowluma_secrets.contains(&prev) {
+            snowluma_secrets.push(prev);
+        }
+    }
+    for pointer in ["/snowluma/accessToken", "/snowluma/wsAccessToken"] {
+        if let Some(cfg_tok) = document
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if !snowluma_secrets.iter().any(|s| s == cfg_tok) {
+                snowluma_secrets.push(cfg_tok.to_string());
+            }
+        }
+    }
+    if !snowluma_secrets.is_empty() {
+        let refs: Vec<&str> = snowluma_secrets.iter().map(String::as_str).collect();
+        record_known_secret_hashes(&tx, &refs, SNOWLUMA_ACTOR).map_err(|(_, error)| error)?;
+        for secret in &snowluma_secrets {
+            let _ = scrub_leaked_endpoint_for_secret(&tx, secret, SNOWLUMA_ACTOR)
+                .map_err(|(_, error)| error)?;
+            let _ = scrub_routes_for_secret(&tx, secret, SNOWLUMA_ACTOR)
+                .map_err(|(_, error)| error)?;
+        }
+    }
+
+    let mut entries: Vec<(&'static str, Value)> = [
+        (SNOWLUMA_ACCESS_TOKEN_KEY, Some(access_token)),
+        (SNOWLUMA_WS_URL_KEY, ws_url),
+        (SNOWLUMA_HTTP_URL_KEY, http_url),
+    ]
+    .into_iter()
+    .filter_map(|(key, val)| val.filter(|s| !s.is_empty()).map(|s| (key, json!(s))))
+    .collect();
+    if let Some(ws_tok) = distinct_ws_token {
+        entries.push((SNOWLUMA_WS_ACCESS_TOKEN_KEY, json!(ws_tok)));
+    } else {
+        let had_db_ws = stored_row(&tx, SNOWLUMA_WS_ACCESS_TOKEN_KEY)
+            .map_err(|(_, error)| error)?
+            .is_some_and(|(prev, _)| prev != "null");
+        if had_db_ws || had_cfg_ws {
+            entries.push((SNOWLUMA_WS_ACCESS_TOKEN_KEY, Value::Null));
+        }
+    }
+    if entries.is_empty() {
+        drop(tx);
+        let _ = conn.close();
+        return Ok(());
+    }
+
+    let at = now_ms();
+    let req_id = request_id(at);
+    let marker = json!(SNOWLUMA_AUDIT_SECRET_MARKER).to_string();
+    for (key, value) in entries {
+        let old = stored_row(&tx, key).map_err(|(_, error)| error)?;
+        let text = value.to_string();
+        if old.as_ref().map(|(prev, _)| prev.as_str()) == Some(text.as_str()) {
+            continue;
+        }
+        let revision = match &old {
+            Some((_, rev)) => rev + 1,
+            None => {
+                let count: i64 = tx
+                    .query_row(
+                        "SELECT count(*) FROM settings_audit WHERE scope='global' AND key=?1",
+                        [key],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| STORAGE_ERROR.to_string())?;
+                count + 1
+            }
+        };
+        tx.execute(
+            "INSERT INTO settings(key, value, revision, updated_ms, updated_by) VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, revision=excluded.revision,
+             updated_ms=excluded.updated_ms, updated_by=excluded.updated_by",
+            params![key, text, revision, at, SNOWLUMA_ACTOR],
+        )
+        .map_err(|_| STORAGE_ERROR.to_string())?;
+        let is_secret_key =
+            key == SNOWLUMA_ACCESS_TOKEN_KEY || key == SNOWLUMA_WS_ACCESS_TOKEN_KEY;
+        let (old_audit, new_audit): (Option<&str>, Option<&str>) = if is_secret_key {
+            (old.as_ref().map(|_| marker.as_str()), Some(marker.as_str()))
+        } else {
+            (old.as_ref().map(|(prev, _)| prev.as_str()), Some(text.as_str()))
+        };
+        tx.execute(
+            "INSERT INTO settings_audit(at_ms, actor, source, scope, key, old_value, new_value, request_id)
+             VALUES(?1, ?2, ?3, 'global', ?4, ?5, ?6, ?7)",
+            params![at, SNOWLUMA_ACTOR, SNOWLUMA_ACTOR, key, old_audit, new_audit, req_id],
+        )
+        .map_err(|_| STORAGE_ERROR.to_string())?;
+    }
+
+    tx.commit().map_err(|_| STORAGE_ERROR.to_string())?;
+    let _ = conn.close();
+    Ok(())
 }
 
 pub(crate) fn migrate_store_v2(conn: &Connection) -> Result<(), String> {
@@ -2598,6 +2984,21 @@ fn rollout_can_seed(conn: &Connection, document: &Value, found: &Value) -> Resul
 
 /// Validate the proposal after the in-transaction seed, before writing or mirroring any change.
 /// A file without a usable rollout list has no launch target. A change of rollout checks both kinds.
+fn validate_voice_emotion_refs_change<'a>(
+    context: &RuntimeContext,
+    document: &Value,
+    changes: impl IntoIterator<Item = (&'static Setting, Option<&'a Value>)>,
+) -> Result<(), (u16, String)> {
+    for (setting, value) in changes {
+        if setting.key == VOICE_TTS_EMOTION_REFS.key {
+            if let Some(val) = value {
+                crate::voice_delivery::validate_emotion_refs_paths(context, document, val)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_rollout_change<'a>(
     conn: &Connection,
     document: &Value,
@@ -3220,32 +3621,45 @@ fn store(
     let harness_key = harness_credential(context);
     let (applied, mirror_error) = write_store_scrubbable(context, false, &[setting.key], false, None, |conn, document| {
         let old = stored_row(conn, setting.key)?;
-        let raw_secret = setting
-            .secret
-            .then(|| value.as_str().filter(|s| !s.is_empty()).map(str::to_string))
-            .flatten();
-        let previous_secret = if setting.secret {
-            old.as_ref().and_then(|(old_text, _)| {
-                serde_json::from_str::<Value>(old_text).ok().and_then(|parsed| match parsed {
-                    Value::Array(items) => items
-                        .get(1)
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
-                    Value::String(s) if !s.is_empty() => Some(s),
-                    _ => None,
-                })
-            })
+        let raw_secrets: Vec<String> = if setting.secret {
+            match &value {
+                Value::String(s) if !s.is_empty() => vec![s.clone()],
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            }
         } else {
-            None
+            Vec::new()
+        };
+        let previous_secrets: Vec<String> = if setting.secret {
+            old.as_ref()
+                .and_then(|(old_text, _)| serde_json::from_str::<Value>(old_text).ok())
+                .map(|parsed| match parsed {
+                    Value::Array(items) => match items.get(1) {
+                        Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+                        Some(Value::Array(pool)) => pool
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                        _ => Vec::new(),
+                    },
+                    Value::String(s) if !s.is_empty() => vec![s],
+                    _ => Vec::new(),
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
         };
         let mut secrets_to_scrub: Vec<String> = Vec::new();
-        for candidate in [raw_secret.as_deref(), previous_secret.as_deref()]
-            .into_iter()
-            .flatten()
-        {
+        for candidate in raw_secrets.iter().chain(previous_secrets.iter()) {
             if !secrets_to_scrub.iter().any(|s| s == candidate) {
-                secrets_to_scrub.push(candidate.to_string());
+                secrets_to_scrub.push(candidate.clone());
             }
         }
         let mut scrubbed_before = false;
@@ -3280,7 +3694,7 @@ fn store(
                 Some(document),
                 context.dependency_url("model"),
                 harness_key.clone(),
-                raw_secret.as_deref(),
+                raw_secrets.first().map(String::as_str),
             ) {
                 Ok(snapshot) => Some(snapshot),
                 Err(error) => {
@@ -3305,8 +3719,12 @@ fn store(
         }
         // The configuration gate keeps the endpoint stable until the store commits.
         let text = if setting.secret && !value.is_null() {
-            let Some(endpoint) = (if setting.key == WEB_SEARCH_API_KEY.key {
+            let Some(endpoint) = (if setting.key == WEB_SEARCH_API_KEY.key
+                || setting.key == WEB_SEARCH_API_KEYS_DEEPSEEK.key
+            {
                 crate::aux_search::settings_endpoint(document)
+            } else if setting.key == WEB_SEARCH_API_KEYS_TAVILY.key {
+                crate::aux_search::tavily_settings_endpoint(document)
             } else {
                 snapshot.and_then(|s| s.effective_endpoint)
             }) else {
@@ -3315,7 +3733,7 @@ fn store(
                     scrubbed_before,
                 );
             };
-            if let Some(secret) = raw_secret.as_deref() {
+            for secret in &raw_secrets {
                 if endpoint_text_matches_secret(&endpoint, secret) {
                     return fail_preserving_scrub(
                         (400, "credential endpoint contains the secret".to_string()),
@@ -3333,11 +3751,12 @@ fn store(
         let value = if setting.secret { json!(!value.is_null()) } else { value };
         if let Some((old_text, revision)) = &old {
             if *old_text == text {
-                let scrubbed_after = if let Some(secret) = raw_secret.as_deref() {
-                    scrub_leaked_endpoint_for_secret(conn, secret, actor)?
-                } else {
-                    false
-                };
+                let mut scrubbed_after = false;
+                for secret in &raw_secrets {
+                    if scrub_leaked_endpoint_for_secret(conn, secret, actor)? {
+                        scrubbed_after = true;
+                    }
+                }
                 return Ok((
                     Ok(Applied { value, revision: *revision, changed: false, mirror_error: None }),
                     scrubbed_before || scrubbed_after,
@@ -3345,6 +3764,7 @@ fn store(
             }
         }
         validate_rollout_change(conn, document, [(setting, Some(&value))])?;
+        validate_voice_emotion_refs_change(context, document, [(setting, Some(&value))])?;
         let mut old = old;
         if setting.key == HARNESS_API_BASE_URL.key
             && scrub_old_endpoint_before_write(conn, &mut old, harness_key.as_deref(), actor)?
@@ -3353,11 +3773,12 @@ fn store(
         }
         sync_unseeded_routes_marker(conn, setting, old.as_ref(), Some(&text), document, actor)?;
         let revision = record_change(conn, setting, old, Some(&text), actor, source)?;
-        let scrubbed_after = if let Some(secret) = raw_secret.as_deref() {
-            scrub_leaked_endpoint_for_secret(conn, secret, actor)?
-        } else {
-            false
-        };
+        let mut scrubbed_after = false;
+        for secret in &raw_secrets {
+            if scrub_leaked_endpoint_for_secret(conn, secret, actor)? {
+                scrubbed_after = true;
+            }
+        }
         validate_timing(conn, document, &[setting.key], None)?;
         Ok((
             Ok(Applied { value, revision, changed: true, mirror_error: None }),
@@ -3365,6 +3786,14 @@ fn store(
         ))
     })?;
     let applied = applied?;
+    if applied.changed {
+        if setting.key == WEB_SEARCH_API_KEY.key || setting.key == WEB_SEARCH_API_KEYS_DEEPSEEK.key
+        {
+            crate::aux_search::clear_provider_cooldowns(context, "deepseek");
+        } else if setting.key == WEB_SEARCH_API_KEYS_TAVILY.key {
+            crate::aux_search::clear_provider_cooldowns(context, "tavily");
+        }
+    }
     Ok(Applied { mirror_error, ..applied })
 }
 
@@ -3517,6 +3946,7 @@ pub(crate) fn undo(
         }
         let restored_text = restored.as_ref().map(Value::to_string);
         validate_rollout_change(conn, document, [(setting, restored.as_ref())])?;
+        validate_voice_emotion_refs_change(context, document, [(setting, restored.as_ref())])?;
         record_change(conn, setting, current, restored_text.as_deref(), actor, "undo")?;
         validate_timing(conn, document, &[setting.key], restored.is_none().then_some(setting))?;
         if restored.is_none() {
@@ -3581,9 +4011,8 @@ pub(crate) fn history(
     let entries = read_store(context, |conn| {
         let Some(conn) = conn else { return Ok(Vec::new()) };
         read_snapshot_tx(conn, |tx| {
-            let secrets = secrets_in_checked(tx)?;
-            let known_secrets = collect_known_secrets(&secrets, harness_disk_key.as_deref());
-            let scrubbed_hashes = read_scrubbed_endpoint_hashes(tx)?;
+            let (known_secrets, scrubbed_hashes) =
+                collect_known_secrets_and_hashes(tx, harness_disk_key.as_deref())?;
             let known_secret_hashes = read_known_secret_hashes(tx)?;
             let shown = |entry_key: &str, text: Option<String>| -> (Value, bool) {
                 text.map_or((Value::Null, false), |raw_text| {
@@ -3628,7 +4057,9 @@ pub(crate) fn history(
                         let old: Option<String> = row.get(6)?;
                         let new: Option<String> = row.get(7)?;
                         let (old, old_stored_none, new, new_stored_none) =
-                            if find(&key).is_some_and(|setting| setting.secret) {
+                            if find(&key).is_some_and(|setting| setting.secret)
+                                || crate::config_tx::setting_is_secret(&key)
+                            {
                                 (json!(SECRET_MARKER), false, json!(SECRET_MARKER), false)
                             } else {
                                 let ((mut old, old_stored_none), (mut new, new_stored_none)) =
@@ -3820,6 +4251,7 @@ fn store_batch(
     let harness_key = harness_credential(context);
     let (applied, mirror_error) = write_store_scrubbable(context, false, &written, false, None, |conn, document| {
         validate_rollout_change(conn, document, changes.iter().map(|(setting, value)| (*setting, Some(value))))?;
+        validate_voice_emotion_refs_change(context, document, changes.iter().map(|(setting, value)| (*setting, Some(value))))?;
         let mut scrubbed = false;
         let mut applied = Vec::with_capacity(changes.len());
         for (setting, value) in changes {
@@ -4014,6 +4446,7 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     complete_timing(&mut document);
     let effective_owner = context.normalized_config(&document).ok().map(|effective| OWNER.read(&effective));
     let search_endpoint = crate::aux_search::settings_endpoint(&document);
+    let tavily_endpoint = crate::aux_search::tavily_settings_endpoint(&document);
     let known_secrets = endpoint_snapshot
         .as_ref()
         .map(|snap| snap.all_secrets.clone())
@@ -4056,12 +4489,23 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
                         entry["source"] = Value::Null;
                     }
                 } else {
-                    let matching = secrets.iter().any(|(key, bound, _)| {
-                        *key == setting.key && search_endpoint.as_deref() == Some(bound.as_str())
-                    });
-                    let bound_elsewhere =
-                        !matching && secrets.iter().any(|(key, _, _)| *key == setting.key);
-                    entry["isSet"] = json!(matching);
+                    let expected_endpoint = if setting.key == WEB_SEARCH_API_KEYS_TAVILY.key {
+                        tavily_endpoint.as_deref()
+                    } else {
+                        search_endpoint.as_deref()
+                    };
+                    let matching_count = secrets
+                        .iter()
+                        .filter(|(key, bound, _)| {
+                            *key == setting.key && expected_endpoint == Some(bound.as_str())
+                        })
+                        .count();
+                    let bound_elsewhere = matching_count == 0
+                        && secrets.iter().any(|(key, _, _)| *key == setting.key);
+                    entry["isSet"] = json!(matching_count > 0);
+                    if is_pool_secret(setting) {
+                        entry["keyCount"] = json!(matching_count);
+                    }
                     if bound_elsewhere {
                         entry["boundElsewhere"] = json!(true);
                     }
@@ -4159,10 +4603,11 @@ pub(crate) fn models_snapshot(
                 Vec::new(),
                 None,
             )?;
-            Ok((Vec::new(), Some(endpoint_snapshot), Vec::new(), Vec::new()))
+            Ok((Vec::new(), Vec::new(), Some(endpoint_snapshot), Vec::new(), Vec::new()))
         }
         Some(conn) => read_snapshot_tx(conn, |tx| {
             let stored = read_stored_values_checked(tx)?;
+            let snowluma = read_snowluma_overrides_checked(tx)?;
             let secrets = secrets_in_checked(tx)?;
             let endpoint_snapshot = resolve_model_endpoint_from_parts(
                 Some(tx),
@@ -4174,17 +4619,18 @@ pub(crate) fn models_snapshot(
             )?;
             let conv_values = conversation::read_values_checked(tx)?;
             let known_secret_hashes = read_known_secret_hashes(tx)?;
-            Ok((stored, Some(endpoint_snapshot), conv_values, known_secret_hashes))
+            Ok((stored, snowluma, Some(endpoint_snapshot), conv_values, known_secret_hashes))
         }),
     });
-    let (stored, endpoint_snapshot, conv_values, known_secret_hashes, store_error) = match snapshot_read {
-        Ok((stored, endpoint_snapshot, conv_values, known_secret_hashes)) => {
-            (stored, endpoint_snapshot, conv_values, known_secret_hashes, None)
+    let (stored, snowluma, endpoint_snapshot, conv_values, known_secret_hashes, store_error) = match snapshot_read {
+        Ok((stored, snowluma, endpoint_snapshot, conv_values, known_secret_hashes)) => {
+            (stored, snowluma, endpoint_snapshot, conv_values, known_secret_hashes, None)
         }
-        Err(error) => (Vec::new(), None, Vec::new(), Vec::new(), Some(error)),
+        Err(error) => (Vec::new(), Vec::new(), None, Vec::new(), Vec::new(), Some(error)),
     };
     let mut effective_doc = raw_doc;
     overlay_values(&mut effective_doc, &stored);
+    apply_snowluma_overrides(&mut effective_doc, &snowluma);
     complete_timing(&mut effective_doc);
     resolve_live_batch(&mut effective_doc);
     let cfg = context

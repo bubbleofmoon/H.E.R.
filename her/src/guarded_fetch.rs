@@ -84,6 +84,29 @@ pub(crate) struct TransferRequest<'a> {
 /// Hostname resolution seam: production uses `SystemDnsResolver`, tests inject fixed tables.
 pub(crate) trait DnsResolver {
     fn resolve(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, String>;
+
+    fn resolve_within(
+        &self,
+        host: &str,
+        port: u16,
+        max_wait: Duration,
+    ) -> Result<Vec<IpAddr>, String> {
+        let _ = max_wait;
+        self.resolve(host, port)
+    }
+}
+
+/// Monotonic clock seam: production uses `SystemClock`, tests inject deterministic clocks.
+pub(crate) trait Clock {
+    fn now(&self) -> Instant;
+}
+
+pub(crate) struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// Single-hop HTTP transfer seam: production uses `CurlTransfer`, tests inject scripted doubles.
@@ -101,6 +124,15 @@ pub(crate) struct SystemDnsResolver;
 impl DnsResolver for SystemDnsResolver {
     fn resolve(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
         system_resolve(host, port)
+    }
+
+    fn resolve_within(
+        &self,
+        host: &str,
+        port: u16,
+        max_wait: Duration,
+    ) -> Result<Vec<IpAddr>, String> {
+        system_resolve_within(host, port, max_wait)
     }
 }
 
@@ -125,6 +157,28 @@ where
 {
     fn resolve(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
         (self.0)(host, port)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct FnBoundedResolver<F>(pub F);
+
+#[cfg(test)]
+impl<F> DnsResolver for FnBoundedResolver<F>
+where
+    F: Fn(&str, u16, Duration) -> Result<Vec<IpAddr>, String>,
+{
+    fn resolve(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
+        (self.0)(host, port, DNS_TIMEOUT)
+    }
+
+    fn resolve_within(
+        &self,
+        host: &str,
+        port: u16,
+        max_wait: Duration,
+    ) -> Result<Vec<IpAddr>, String> {
+        (self.0)(host, port, max_wait)
     }
 }
 
@@ -286,27 +340,54 @@ pub(crate) fn order_addresses(addresses: &[IpAddr]) -> Vec<IpAddr> {
     out
 }
 
+fn resolve_with_timeout(
+    host: &str,
+    max_wait: Duration,
+    lookup: impl FnOnce() -> Result<Vec<IpAddr>, String> + Send + 'static,
+) -> Result<Vec<IpAddr>, String> {
+    let wait = max_wait.min(DNS_TIMEOUT);
+    if wait.is_zero() {
+        return Err(format!("操作超时(0ms)：DNS 解析 {host}"));
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let host_owned = host.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(lookup());
+    });
+    match rx.recv_timeout(wait) {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "操作超时({}ms)：DNS 解析 {host_owned}",
+            wait.as_millis().max(1)
+        )),
+    }
+}
+
 pub(crate) fn system_resolve(host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
+    system_resolve_within(host, port, DNS_TIMEOUT)
+}
+
+pub(crate) fn system_resolve_within(
+    host: &str,
+    port: u16,
+    max_wait: Duration,
+) -> Result<Vec<IpAddr>, String> {
+    if max_wait.is_zero() {
+        return Err(format!("操作超时(0ms)：DNS 解析 {host}"));
+    }
     if block_public_hosts() && !is_loopback_host_str(&normalize_host(host)) {
         if fake_curl_program().is_some() {
             return Ok(vec![IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1))]);
         }
         return Err(format!("public host blocked in tests: {host}"));
     }
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let host_owned = host.to_string();
-    let lookup_host = host_owned.clone();
-    std::thread::spawn(move || {
-        let result = (lookup_host.as_str(), port)
+    let lookup_host = host.to_string();
+    resolve_with_timeout(host, max_wait, move || {
+        (lookup_host.as_str(), port)
             .to_socket_addrs()
             .map(|addrs| addrs.map(|a| a.ip()).collect::<Vec<_>>())
-            .map_err(|e| e.to_string());
-        let _ = tx.send(result);
-    });
-    match rx.recv_timeout(DNS_TIMEOUT) {
-        Ok(result) => result,
-        Err(_) => Err(format!("操作超时(5000ms)：DNS 解析 {host_owned}")),
-    }
+            .map_err(|e| e.to_string())
+    })
 }
 
 fn normalize_host(hostname: &str) -> String {
@@ -324,10 +405,11 @@ fn is_loopback_host_str(h: &str) -> bool {
     h == "localhost" || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-pub(crate) fn resolve_public_addresses_with(
+pub(crate) fn resolve_public_addresses_within(
     hostname: &str,
     port: u16,
     resolver: &dyn DnsResolver,
+    max_wait: Option<Duration>,
 ) -> Result<Vec<IpAddr>, String> {
     let h = normalize_host(hostname);
     if h.is_empty() {
@@ -342,9 +424,16 @@ pub(crate) fn resolve_public_addresses_with(
         }
         return Ok(vec![ip]);
     }
-    let addresses = resolver
-        .resolve(&h, port)
-        .map_err(|e| format!("域名解析失败：{e}"))?;
+    let addresses = match max_wait {
+        Some(wait) => {
+            if wait.is_zero() {
+                return Err("请求超出时限".to_string());
+            }
+            resolver.resolve_within(&h, port, wait)
+        }
+        None => resolver.resolve(&h, port),
+    }
+    .map_err(|e| format!("域名解析失败：{e}"))?;
     if addresses.is_empty() {
         return Err("DNS 未返回任何记录".to_string());
     }
@@ -361,7 +450,7 @@ pub(crate) fn resolve_public_addresses_with(
 
 #[cfg(test)]
 pub(crate) fn resolve_public_addresses(hostname: &str, port: u16) -> Result<Vec<IpAddr>, String> {
-    resolve_public_addresses_with(hostname, port, &SystemDnsResolver)
+    resolve_public_addresses_within(hostname, port, &SystemDnsResolver, None)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -472,6 +561,25 @@ pub(crate) fn validate_and_resolve_with(
     resolver: &dyn DnsResolver,
     #[cfg(test)] allow_loopback_pin_for_test: bool,
 ) -> Result<Validated, String> {
+    validate_and_resolve_within(
+        raw,
+        policy,
+        seen_non_loopback,
+        resolver,
+        None,
+        #[cfg(test)]
+        allow_loopback_pin_for_test,
+    )
+}
+
+fn validate_and_resolve_within(
+    raw: &str,
+    policy: FetchPolicy,
+    seen_non_loopback: bool,
+    resolver: &dyn DnsResolver,
+    max_wait: Option<Duration>,
+    #[cfg(test)] allow_loopback_pin_for_test: bool,
+) -> Result<Validated, String> {
     let url = validate_url_syntax(raw, policy)?;
     let host = url
         .host_str()
@@ -530,7 +638,7 @@ pub(crate) fn validate_and_resolve_with(
         });
     }
 
-    let addresses = resolve_public_addresses_with(host, port, resolver)?;
+    let addresses = resolve_public_addresses_within(host, port, resolver, max_wait)?;
     Ok(Validated {
         url,
         addresses,
@@ -538,15 +646,17 @@ pub(crate) fn validate_and_resolve_with(
     })
 }
 
-pub(crate) fn validate_fetch_url_with(
+fn validate_fetch_url_within(
     raw: &str,
     resolver: &dyn DnsResolver,
+    max_wait: Option<Duration>,
 ) -> Result<Validated, String> {
-    validate_and_resolve_with(
+    validate_and_resolve_within(
         raw,
         FetchPolicy::PublicHttpOrHttps,
         false,
         resolver,
+        max_wait,
         #[cfg(test)]
         false,
     )
@@ -908,6 +1018,10 @@ pub(crate) enum BudgetMode {
         total_timeout: Duration,
         attempt_cap: Option<Duration>,
     },
+    Deadline {
+        deadline: Instant,
+        attempt_cap: Option<Duration>,
+    },
 }
 
 pub(crate) type BodyAccept = (fn(&[u8]) -> bool, &'static str);
@@ -931,8 +1045,8 @@ pub(crate) struct FetchOptions {
 pub(crate) struct TextFetchOptions {
     pub max_chars: usize,
     pub headers: Vec<(String, String)>,
-    pub hop_timeout: Duration,
-    pub attempt_cap: Duration,
+    pub budget: BudgetMode,
+    pub min_remaining: Duration,
     pub max_addresses: usize,
     pub max_redirects: usize,
 }
@@ -954,22 +1068,22 @@ fn attempt_budget(
     hop_deadline: Instant,
     attempts_total: usize,
     min_remaining: Duration,
+    now: Instant,
 ) -> Option<Duration> {
-    let now = Instant::now();
     let remaining = hop_deadline.saturating_duration_since(now);
     if remaining <= min_remaining || remaining.is_zero() {
         return None;
     }
     let attempt_cap = match mode {
-        BudgetMode::PerHop { attempt_cap, .. } | BudgetMode::Total { attempt_cap, .. } => {
-            attempt_cap
-        }
+        BudgetMode::PerHop { attempt_cap, .. }
+        | BudgetMode::Total { attempt_cap, .. }
+        | BudgetMode::Deadline { attempt_cap, .. } => attempt_cap,
     };
     let budget = match attempt_cap {
         Some(cap) if attempts_total > 1 => remaining.min(cap),
         _ => match mode {
             BudgetMode::PerHop { hop_timeout, .. } => remaining.min(hop_timeout),
-            BudgetMode::Total { .. } => remaining,
+            BudgetMode::Total { .. } | BudgetMode::Deadline { .. } => remaining,
         },
     };
     (!budget.is_zero()).then_some(budget)
@@ -1025,6 +1139,12 @@ pub(crate) fn fetch_bytes_with(
                 }
                 overall_start + total_timeout
             }
+            BudgetMode::Deadline { deadline, .. } => {
+                if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                    return Err("请求超出时限".to_string());
+                }
+                deadline
+            }
             BudgetMode::PerHop { hop_timeout, .. } => Instant::now() + hop_timeout,
         };
         let validated = validate_and_resolve_with(
@@ -1047,6 +1167,7 @@ pub(crate) fn fetch_bytes_with(
                 hop_deadline,
                 validated.addresses.len(),
                 options.min_remaining,
+                Instant::now(),
             ) else {
                 break;
             };
@@ -1156,28 +1277,75 @@ pub(crate) fn fetch_text_with(
     resolver: &dyn DnsResolver,
     transfer: &dyn HttpTransfer,
 ) -> Result<TextOutcome, String> {
+    fetch_text_with_clock(raw_url, options, resolver, transfer, &SystemClock)
+}
+
+pub(crate) fn fetch_text_with_clock(
+    raw_url: &str,
+    options: &TextFetchOptions,
+    resolver: &dyn DnsResolver,
+    transfer: &dyn HttpTransfer,
+    clock: &dyn Clock,
+) -> Result<TextOutcome, String> {
     enum HopOutcome {
         Page(TextOutcome),
         Redirect(u16, String),
     }
 
-    let mut current = validate_fetch_url_with(raw_url, resolver)?;
+    let overall_start = clock.now();
+    let mut current_raw = raw_url.to_string();
     for hop in 0..=options.max_redirects {
+        let (hop_deadline, dns_limit) = match options.budget {
+            BudgetMode::Total { total_timeout, .. } => {
+                let elapsed = clock.now().saturating_duration_since(overall_start);
+                if total_timeout.saturating_sub(elapsed).is_zero() {
+                    return Err("请求超出时限".to_string());
+                }
+                (overall_start + total_timeout, None)
+            }
+            BudgetMode::Deadline { deadline, .. } => {
+                let remaining = deadline.saturating_duration_since(clock.now());
+                if remaining.is_zero() {
+                    return Err("请求超出时限".to_string());
+                }
+                (deadline, Some(remaining))
+            }
+            BudgetMode::PerHop { hop_timeout, .. } => (clock.now() + hop_timeout, None),
+        };
+        let current = validate_fetch_url_within(&current_raw, resolver, dns_limit)?;
         let host = bare_host(&current.url);
-        let hop_deadline = Instant::now() + options.hop_timeout;
         let attempts = current.addresses.len().min(options.max_addresses);
         let mut last_error: Option<String> = None;
+        let mut attempted = 0usize;
         let mut outcome: Option<Result<HopOutcome, String>> = None;
 
         for pin in current.addresses.iter().take(attempts) {
-            let remaining = hop_deadline.saturating_duration_since(Instant::now());
-            if remaining <= Duration::from_millis(250) {
+            let remaining = hop_deadline.saturating_duration_since(clock.now());
+            if remaining.is_zero() || remaining <= options.min_remaining {
+                if last_error.is_none()
+                    && matches!(
+                        options.budget,
+                        BudgetMode::Total { .. } | BudgetMode::Deadline { .. }
+                    )
+                {
+                    last_error = Some("请求超出时限".to_string());
+                }
                 break;
             }
-            let budget = if current.addresses.len() == 1 {
-                options.hop_timeout
-            } else {
-                options.attempt_cap.min(remaining)
+            attempted += 1;
+            let budget = match options.budget {
+                BudgetMode::PerHop {
+                    hop_timeout,
+                    attempt_cap,
+                } => match attempt_cap {
+                    Some(cap) if current.addresses.len() > 1 => remaining.min(cap),
+                    _ => hop_timeout,
+                },
+                BudgetMode::Total { attempt_cap, .. }
+                | BudgetMode::Deadline { attempt_cap, .. } => match attempt_cap {
+                    Some(cap) if current.addresses.len() > 1 => remaining.min(cap),
+                    _ => remaining,
+                },
             };
             let req = TransferRequest {
                 url: &current.url,
@@ -1241,40 +1409,66 @@ pub(crate) fn fetch_text_with(
                     .url
                     .join(&location)
                     .map_err(|_| "URL 无效".to_string())?;
-                current = validate_fetch_url_with(next.as_str(), resolver)?;
+                current_raw = next.as_str().to_string();
             }
             Some(Err(err)) => return Err(err),
-            None => return Err(format_attempts_error(last_error, &host, attempts)),
+            None => {
+                if attempted == 0 {
+                    if let Some(err) = last_error {
+                        return Err(err);
+                    }
+                }
+                return Err(format_attempts_error(last_error, &host, attempts));
+            }
         }
     }
     Err("重定向超出次数限制，已中止".to_string())
 }
 
-pub(crate) fn post_json_with(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_json_with_deadline(
     url: &Url,
     addresses: &[IpAddr],
     headers: Vec<(String, String)>,
     body: &str,
-    timeout: Duration,
+    deadline: Instant,
     max_bytes: usize,
     transfer: &dyn HttpTransfer,
+    clock: &dyn Clock,
 ) -> Result<(u16, String), String> {
-    let deadline = Instant::now() + timeout;
     let attempts = addresses.len().min(2);
     if attempts == 0 {
         return Err("缺少可用的目标地址".to_string());
     }
+    let initial_remaining = deadline.saturating_duration_since(clock.now());
+    if initial_remaining.is_zero() {
+        return Err("搜索请求超时".to_string());
+    }
     let mut last_error: Option<String> = None;
-    for pin in addresses.iter().take(attempts) {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining <= Duration::from_millis(500) {
+    for (idx, pin) in addresses.iter().take(attempts).enumerate() {
+        let remaining = deadline.saturating_duration_since(clock.now());
+        if remaining.is_zero() || (idx > 0 && remaining <= Duration::from_millis(500)) {
+            if last_error.is_none() {
+                last_error = Some("搜索请求超时".to_string());
+            }
             break;
         }
-        let budget = if attempts == 1 {
-            timeout
+        let budget = if attempts == 1 || idx + 1 == attempts {
+            remaining
         } else {
-            remaining.min(timeout.div_f64(2.0))
+            let half = initial_remaining.div_f64(2.0);
+            if half.is_zero() {
+                remaining
+            } else {
+                remaining.min(half)
+            }
         };
+        if budget.is_zero() {
+            if last_error.is_none() {
+                last_error = Some("搜索请求超时".to_string());
+            }
+            break;
+        }
         let req = TransferRequest {
             url,
             pin: *pin,
@@ -1842,5 +2036,406 @@ mod tests {
             validate_fake_curl_path(std::path::Path::new("/usr/bin/curl"), &base).is_none(),
             "unix system path outside temp root must be rejected"
         );
+    }
+
+    struct TestFakeClock {
+        anchor: Instant,
+        elapsed: std::cell::Cell<Duration>,
+    }
+
+    impl TestFakeClock {
+        fn new() -> Self {
+            Self {
+                anchor: Instant::now(),
+                elapsed: std::cell::Cell::new(Duration::ZERO),
+            }
+        }
+
+        fn advance(&self, delta: Duration) {
+            self.elapsed.set(self.elapsed.get() + delta);
+        }
+    }
+
+    impl Clock for TestFakeClock {
+        fn now(&self) -> Instant {
+            self.anchor + self.elapsed.get()
+        }
+    }
+
+    #[test]
+    fn deadline_mode_bounds_dns_redirects_and_preserves_per_hop_public_fetch() {
+        let clock = TestFakeClock::new();
+        let deadline = clock.now() + Duration::from_millis(1000);
+        let resolver = FnResolver(|host: &str, _port: u16| {
+            clock.advance(Duration::from_millis(200));
+            match host {
+                "hop0.example.test" => Ok(vec!["93.184.216.34".parse().unwrap()]),
+                "hop1.example.test" => Ok(vec!["93.184.216.35".parse().unwrap()]),
+                _ => Err("ENOTFOUND".into()),
+            }
+        });
+        let seen = std::cell::RefCell::new(Vec::new());
+        let xfer = FnTransfer(
+            |req: &TransferRequest<'_>,
+             on_head: &mut dyn FnMut(&Head) -> Flow,
+             on_body: &mut dyn FnMut(&[u8]) -> Flow| {
+                seen.borrow_mut().push((req.url.to_string(), req.budget));
+                clock.advance(Duration::from_millis(150));
+                if req.url.host_str() == Some("hop0.example.test") {
+                    let head = Head {
+                        status: 302,
+                        location: Some("https://hop1.example.test/final".to_string()),
+                    };
+                    let _ = on_head(&head);
+                    return Ok((head, false));
+                }
+                let head = Head {
+                    status: 200,
+                    location: None,
+                };
+                let _ = on_head(&head);
+                let _ = on_body(b"ok");
+                Ok((head, true))
+            },
+        );
+        let opts = TextFetchOptions {
+            max_chars: 1024,
+            headers: Vec::new(),
+            budget: BudgetMode::Deadline {
+                deadline,
+                attempt_cap: Some(Duration::from_secs(8)),
+            },
+            min_remaining: Duration::ZERO,
+            max_addresses: 4,
+            max_redirects: 5,
+        };
+        let out = fetch_text_with_clock("https://hop0.example.test/", &opts, &resolver, &xfer, &clock)
+            .unwrap();
+        assert_eq!(out.body, "ok");
+        assert_eq!(
+            seen.borrow().as_slice(),
+            [
+                ("https://hop0.example.test/".to_string(), Duration::from_millis(800)),
+                ("https://hop1.example.test/final".to_string(), Duration::from_millis(450)),
+            ]
+        );
+
+        // If redirect DNS consumes the remaining budget, the redirect transfer must not start.
+        let clock2 = TestFakeClock::new();
+        let deadline2 = clock2.now() + Duration::from_millis(500);
+        let slow_redir_dns = FnResolver(|host: &str, _port: u16| {
+            if host == "hop0.example.test" {
+                clock2.advance(Duration::from_millis(150));
+                Ok(vec!["93.184.216.34".parse().unwrap()])
+            } else {
+                clock2.advance(Duration::from_millis(400));
+                Ok(vec!["93.184.216.35".parse().unwrap()])
+            }
+        });
+        let started = std::cell::RefCell::new(Vec::new());
+        let xfer2 = FnTransfer(
+            |req: &TransferRequest<'_>,
+             on_head: &mut dyn FnMut(&Head) -> Flow,
+             _on_body: &mut dyn FnMut(&[u8]) -> Flow| {
+                started.borrow_mut().push(req.url.to_string());
+                let head = Head {
+                    status: 302,
+                    location: Some("https://hop1.example.test/final".to_string()),
+                };
+                let _ = on_head(&head);
+                Ok((head, false))
+            },
+        );
+        let opts2 = TextFetchOptions {
+            max_chars: 1024,
+            headers: Vec::new(),
+            budget: BudgetMode::Deadline {
+                deadline: deadline2,
+                attempt_cap: Some(Duration::from_secs(8)),
+            },
+            min_remaining: Duration::ZERO,
+            max_addresses: 4,
+            max_redirects: 5,
+        };
+        let err = fetch_text_with_clock(
+            "https://hop0.example.test/",
+            &opts2,
+            &slow_redir_dns,
+            &xfer2,
+            &clock2,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err, "请求超出时限");
+        assert_eq!(started.borrow().as_slice(), ["https://hop0.example.test/"]);
+
+        // Existing PerHop public-fetch contract: each hop gets a fresh hop_timeout.
+        let clock3 = TestFakeClock::new();
+        let seen_per_hop = std::cell::RefCell::new(Vec::new());
+        let xfer3 = FnTransfer(
+            |req: &TransferRequest<'_>,
+             on_head: &mut dyn FnMut(&Head) -> Flow,
+             on_body: &mut dyn FnMut(&[u8]) -> Flow| {
+                seen_per_hop.borrow_mut().push(req.budget);
+                clock3.advance(Duration::from_secs(15));
+                if req.url.host_str() == Some("hop0.example.test") {
+                    let head = Head {
+                        status: 302,
+                        location: Some("https://hop1.example.test/final".to_string()),
+                    };
+                    let _ = on_head(&head);
+                    return Ok((head, false));
+                }
+                let head = Head {
+                    status: 200,
+                    location: None,
+                };
+                let _ = on_head(&head);
+                let _ = on_body(b"per-hop-ok");
+                Ok((head, true))
+            },
+        );
+        let per_hop_opts = TextFetchOptions {
+            max_chars: 1024,
+            headers: Vec::new(),
+            budget: BudgetMode::PerHop {
+                hop_timeout: Duration::from_secs(20),
+                attempt_cap: Some(Duration::from_secs(8)),
+            },
+            min_remaining: Duration::from_millis(250),
+            max_addresses: 4,
+            max_redirects: 5,
+        };
+        let ok = fetch_text_with_clock(
+            "https://hop0.example.test/",
+            &per_hop_opts,
+            &FnResolver(|host: &str, _| match host {
+                "hop0.example.test" => Ok(vec!["93.184.216.34".parse().unwrap()]),
+                "hop1.example.test" => Ok(vec!["93.184.216.35".parse().unwrap()]),
+                _ => Err("ENOTFOUND".into()),
+            }),
+            &xfer3,
+            &clock3,
+        )
+        .unwrap();
+        assert_eq!(ok.body, "per-hop-ok");
+        assert_eq!(
+            seen_per_hop.borrow().as_slice(),
+            [Duration::from_secs(20), Duration::from_secs(20)]
+        );
+    }
+
+    #[test]
+    fn post_json_with_deadline_respects_remaining_and_blocks_expired_transfers() {
+        let url = Url::parse("https://api.example.test/search").unwrap();
+        let two_addrs: Vec<IpAddr> = vec![
+            "93.184.216.34".parse().unwrap(),
+            "93.184.216.35".parse().unwrap(),
+        ];
+
+        // Dual IP: attempt 0 gets half of remaining, attempt 1 gets remaining if > 500ms.
+        let clock = TestFakeClock::new();
+        let deadline = clock.now() + Duration::from_millis(1200);
+        clock.advance(Duration::from_millis(200)); // 1000ms remaining
+        let seen = std::cell::RefCell::new(Vec::new());
+        let xfer = FnTransfer(
+            |req: &TransferRequest<'_>,
+             on_head: &mut dyn FnMut(&Head) -> Flow,
+             on_body: &mut dyn FnMut(&[u8]) -> Flow| {
+                seen.borrow_mut().push((req.pin.to_string(), req.budget));
+                if req.pin == "93.184.216.34".parse::<IpAddr>().unwrap() {
+                    clock.advance(Duration::from_millis(300)); // 700ms left
+                    return Err(TransferError::Interrupted);
+                }
+                let head = Head {
+                    status: 200,
+                    location: None,
+                };
+                let _ = on_head(&head);
+                let _ = on_body(br#"{"ok":true}"#);
+                Ok((head, true))
+            },
+        );
+        let (status, _) = post_json_with_deadline(
+            &url,
+            &two_addrs,
+            Vec::new(),
+            "{}",
+            deadline,
+            1024,
+            &xfer,
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            seen.borrow().as_slice(),
+            [
+                ("93.184.216.34".to_string(), Duration::from_millis(500)),
+                ("93.184.216.35".to_string(), Duration::from_millis(700)),
+            ]
+        );
+
+        // Expired deadline starts zero transfers.
+        let clock_expired = TestFakeClock::new();
+        let expired_deadline = clock_expired.now() + Duration::from_millis(100);
+        clock_expired.advance(Duration::from_millis(100));
+        let never = FnTransfer(
+            |_: &TransferRequest<'_>,
+             _: &mut dyn FnMut(&Head) -> Flow,
+             _: &mut dyn FnMut(&[u8]) -> Flow| {
+                panic!("transfer must not start after deadline")
+            },
+        );
+        assert!(
+            post_json_with_deadline(
+                &url,
+                &two_addrs,
+                Vec::new(),
+                "{}",
+                expired_deadline,
+                1024,
+                &never,
+                &clock_expired,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn deadline_mode_bounds_dns_wait_incl_redirects_late_resolver_and_preserves_nonsearch() {
+        // 1) system_resolve_within(Duration::ZERO) fails immediately without waiting 5s.
+        let zero_err = system_resolve_within("localhost", 80, Duration::ZERO).unwrap_err();
+        assert!(zero_err.contains("0ms"), "unexpected zero-wait error: {zero_err}");
+
+        // 2) resolve_with_timeout aborts at max_wait instead of fixed 5000ms.
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let bounded_err = resolve_with_timeout("slow.example.test", Duration::from_millis(60), move || {
+            let _ = unblock_rx.recv();
+            Ok(vec!["93.184.216.34".parse().unwrap()])
+        })
+        .unwrap_err();
+        drop(unblock_tx);
+        assert!(
+            bounded_err.contains("操作超时(60ms)：DNS 解析 slow.example.test"),
+            "expected 60ms bounded timeout, got: {bounded_err}"
+        );
+
+        // 3) BudgetMode::Deadline passes remaining deadline to resolve_within on every hop incl. redirects,
+        //    and a late resolver advancing clock past deadline never starts transfer.
+        let clock = TestFakeClock::new();
+        let deadline = clock.now() + Duration::from_millis(1000);
+        let dns_waits = std::cell::RefCell::new(Vec::new());
+        let resolver = FnBoundedResolver(|host: &str, _port: u16, max_wait: Duration| {
+            dns_waits.borrow_mut().push((host.to_string(), max_wait));
+            match host {
+                "hop0.example.test" => {
+                    clock.advance(Duration::from_millis(200));
+                    Ok(vec!["93.184.216.34".parse().unwrap()])
+                }
+                "hop1.example.test" => {
+                    // Late resolver: returns Ok(ip) AFTER exhausting remaining 550ms deadline.
+                    clock.advance(Duration::from_millis(550));
+                    Ok(vec!["93.184.216.35".parse().unwrap()])
+                }
+                _ => Err("ENOTFOUND".to_string()),
+            }
+        });
+        let started_urls = std::cell::RefCell::new(Vec::new());
+        let xfer = FnTransfer(
+            |req: &TransferRequest<'_>,
+             on_head: &mut dyn FnMut(&Head) -> Flow,
+             _on_body: &mut dyn FnMut(&[u8]) -> Flow| {
+                started_urls.borrow_mut().push(req.url.to_string());
+                if req.url.host_str() == Some("hop0.example.test") {
+                    clock.advance(Duration::from_millis(250));
+                    let head = Head {
+                        status: 302,
+                        location: Some("https://hop1.example.test/next".to_string()),
+                    };
+                    let _ = on_head(&head);
+                    return Ok((head, false));
+                }
+                panic!("redirect transfer must not start after late resolver expires deadline");
+            },
+        );
+        let opts = TextFetchOptions {
+            max_chars: 1024,
+            headers: Vec::new(),
+            budget: BudgetMode::Deadline {
+                deadline,
+                attempt_cap: Some(Duration::from_secs(8)),
+            },
+            min_remaining: Duration::ZERO,
+            max_addresses: 4,
+            max_redirects: 5,
+        };
+        let err = fetch_text_with_clock("https://hop0.example.test/", &opts, &resolver, &xfer, &clock)
+            .err()
+            .unwrap();
+        assert_eq!(err, "请求超出时限");
+        assert_eq!(
+            dns_waits.borrow().as_slice(),
+            [
+                ("hop0.example.test".to_string(), Duration::from_millis(1000)),
+                ("hop1.example.test".to_string(), Duration::from_millis(550)),
+            ]
+        );
+        assert_eq!(started_urls.borrow().as_slice(), ["https://hop0.example.test/"]);
+
+        // 4) Non-search callers (PerHop and Total) keep calling DnsResolver::resolve (fixed 5s path),
+        //    never resolve_within.
+        struct NonSearchSpyResolver {
+            resolve_calls: std::cell::Cell<usize>,
+            bounded_calls: std::cell::Cell<usize>,
+        }
+        impl DnsResolver for NonSearchSpyResolver {
+            fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<IpAddr>, String> {
+                self.resolve_calls.set(self.resolve_calls.get() + 1);
+                Ok(vec!["93.184.216.34".parse().unwrap()])
+            }
+            fn resolve_within(
+                &self,
+                _host: &str,
+                _port: u16,
+                _max_wait: Duration,
+            ) -> Result<Vec<IpAddr>, String> {
+                self.bounded_calls.set(self.bounded_calls.get() + 1);
+                panic!("non-search caller must keep using DnsResolver::resolve");
+            }
+        }
+        let spy = NonSearchSpyResolver {
+            resolve_calls: std::cell::Cell::new(0),
+            bounded_calls: std::cell::Cell::new(0),
+        };
+        let ok_xfer = ScriptedTransfer {
+            status: 200,
+            location: None,
+            body: b"ok".to_vec(),
+            fail_timeout: false,
+        };
+        for budget in [
+            BudgetMode::PerHop {
+                hop_timeout: Duration::from_secs(20),
+                attempt_cap: Some(Duration::from_secs(8)),
+            },
+            BudgetMode::Total {
+                total_timeout: Duration::from_secs(20),
+                attempt_cap: Some(Duration::from_secs(8)),
+            },
+        ] {
+            let nonsearch_opts = TextFetchOptions {
+                max_chars: 1024,
+                headers: Vec::new(),
+                budget,
+                min_remaining: Duration::from_millis(250),
+                max_addresses: 4,
+                max_redirects: 2,
+            };
+            let out = fetch_text_with("https://public.test/", &nonsearch_opts, &spy, &ok_xfer).unwrap();
+            assert_eq!(out.body, "ok");
+        }
+        assert_eq!(spy.resolve_calls.get(), 2);
+        assert_eq!(spy.bounded_calls.get(), 0);
     }
 }

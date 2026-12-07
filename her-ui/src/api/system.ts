@@ -5,6 +5,7 @@ import {
   apiRequest,
   fetchSettingsList,
 } from './client';
+import type { QuotaBackoffStatus } from './run';
 
 export interface OptionalResult<T> {
   available: boolean;
@@ -282,6 +283,7 @@ export interface HealthResponse {
   administratorReady?: boolean;
   recoveryReason?: string;
   runtime?: unknown;
+  quotaBackoff?: QuotaBackoffStatus;
 }
 
 export function fetchHealth(): Promise<HealthResponse> {

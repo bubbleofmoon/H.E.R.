@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { AlertTriangle, Check, Info, RotateCcw, X } from 'lucide-react';
+import { AlertTriangle, ArrowDown, ArrowUp, Check, Info, Plus, RotateCcw, Trash2, X } from 'lucide-react';
 import { SettingItemView } from '../api/client';
 import { ToastItem, useConsole } from '../stores/consoleStore';
 import { isSettingDraftDirty } from '../utils/herHelpers';
@@ -217,6 +217,11 @@ function formatSettingDisplay(item: SettingItemView): string {
     if (item.boundElsewhere) return '端点已变更，需重新输入';
     return '未设置';
   }
+  if (item.kind.type === 'password list') {
+    if (item.isSet) return `已设置（${item.keyCount ?? 1} 个密钥）`;
+    if (item.boundElsewhere) return '端点已变更，需重新输入';
+    return '未设置';
+  }
   if (item.value === null || item.value === undefined) {
     if (
       item.kind.type === 'model endpoint' &&
@@ -309,6 +314,7 @@ export const SettingField: React.FC<{
         </div>
       ) : kind.type === 'text' ||
         kind.type === 'route list' ||
+        kind.type === 'emotion refs' ||
         (kind.type === 'string' && kind.singleLine === false) ? (
         <Textarea
           id={inputId}
@@ -318,7 +324,7 @@ export const SettingField: React.FC<{
           invalid={isInvalid}
           aria-describedby={validationError ? errorId : undefined}
           value={
-            kind.type === 'route list'
+            kind.type === 'route list' || kind.type === 'emotion refs'
               ? draftValue === undefined && setting.redacted
                 ? ''
                 : typeof effective === 'string'
@@ -338,9 +344,111 @@ export const SettingField: React.FC<{
               ? '当前值已脱敏，输入完整 JSON 数组以整体替换（不可包含 [REDACTED]）'
               : kind.type === 'route list'
                 ? '[{"id": "primary", "model": "..."}]'
-                : ''
+                : kind.type === 'emotion refs'
+                  ? '{"happy": {"refAudioPath": "happy.wav", "promptText": "...", "promptLang": "zh"}}'
+                  : ''
           }
         />
+      ) : kind.type === 'ordered list' ? (
+        (() => {
+          const allOptions = Array.isArray(kind.options) ? kind.options : [];
+          const currentItems = Array.isArray(effective)
+            ? effective.filter((v): v is string => typeof v === 'string')
+            : [];
+          const minItems = typeof kind.minItems === 'number' ? kind.minItems : 1;
+          const maxItems =
+            typeof kind.maxItems === 'number'
+              ? kind.maxItems
+              : allOptions.length > 0
+                ? allOptions.length
+                : 32;
+          const unselected = allOptions.filter((opt) => !currentItems.includes(opt));
+          const moveItem = (index: number, delta: -1 | 1) => {
+            const target = index + delta;
+            if (target < 0 || target >= currentItems.length) return;
+            const next = [...currentItems];
+            const [item] = next.splice(index, 1);
+            next.splice(target, 0, item);
+            onDraftChange?.(next);
+          };
+          const removeItem = (index: number) => {
+            if (currentItems.length <= minItems) return;
+            onDraftChange?.(currentItems.filter((_, i) => i !== index));
+          };
+          const addItem = (opt: string) => {
+            if (currentItems.length >= maxItems || currentItems.includes(opt)) return;
+            onDraftChange?.([...currentItems, opt]);
+          };
+          return (
+            <div
+              className="space-y-2"
+              aria-describedby={validationError ? errorId : undefined}
+            >
+              <div className="space-y-1.5" role="list" aria-label={`${setting.label} 优先级列表`}>
+                {currentItems.map((opt, idx) => (
+                  <div
+                    key={opt}
+                    role="listitem"
+                    className="flex items-center justify-between gap-2 rounded-md border border-hairline bg-surface px-2.5 py-1.5"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="font-mono text-micro text-fg-muted">{idx + 1}.</span>
+                      <span className="truncate font-mono text-compact text-fg">{opt}</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <IconButton
+                        id={idx === 0 ? inputId : undefined}
+                        size="sm"
+                        variant="ghost"
+                        label={`上移 ${opt}`}
+                        disabled={disabled || idx === 0}
+                        onClick={() => moveItem(idx, -1)}
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </IconButton>
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
+                        label={`下移 ${opt}`}
+                        disabled={disabled || idx === currentItems.length - 1}
+                        onClick={() => moveItem(idx, 1)}
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </IconButton>
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
+                        label={`移除 ${opt}`}
+                        disabled={disabled || currentItems.length <= minItems}
+                        onClick={() => removeItem(idx)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </IconButton>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {unselected.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-micro text-fg-muted">可添加：</span>
+                  {unselected.map((opt, idx) => (
+                    <Button
+                      key={opt}
+                      id={currentItems.length === 0 && idx === 0 ? inputId : undefined}
+                      size="sm"
+                      variant="secondary"
+                      disabled={disabled || currentItems.length >= maxItems}
+                      onClick={() => addItem(opt)}
+                    >
+                      <Plus className="h-3 w-3" />
+                      {opt}
+                    </Button>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()
       ) : kind.type === 'password' ? (
         <TextInput
           id={inputId}
@@ -361,6 +469,99 @@ export const SettingField: React.FC<{
                   : '输入凭据…'
           }
         />
+      ) : kind.type === 'password list' ? (
+        (() => {
+          const draftKeys = Array.isArray(draftValue)
+            ? draftValue.filter((v): v is string => typeof v === 'string')
+            : [];
+          const maxItems = typeof kind.maxItems === 'number' ? kind.maxItems : 32;
+          const updateAt = (index: number, nextVal: string) => {
+            const next = [...draftKeys];
+            next[index] = nextVal;
+            onDraftChange?.(next);
+          };
+          const moveAt = (index: number, delta: -1 | 1) => {
+            const target = index + delta;
+            if (target < 0 || target >= draftKeys.length) return;
+            const next = [...draftKeys];
+            const [item] = next.splice(index, 1);
+            next.splice(target, 0, item);
+            onDraftChange?.(next);
+          };
+          const removeAt = (index: number) => {
+            onDraftChange?.(draftKeys.filter((_, i) => i !== index));
+          };
+          const addRow = () => {
+            if (draftKeys.length >= maxItems) return;
+            onDraftChange?.([...draftKeys, '']);
+          };
+          return (
+            <div className="space-y-2" aria-describedby={validationError ? errorId : undefined}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Badge tone={setting.isSet ? 'success' : setting.boundElsewhere ? 'warn' : 'neutral'}>
+                  {formatSettingDisplay(setting)}
+                </Badge>
+                <Button
+                  id={draftKeys.length === 0 ? inputId : undefined}
+                  aria-label={draftKeys.length === 0 ? '替换密钥池' : undefined}
+                  size="sm"
+                  variant="secondary"
+                  disabled={disabled || draftKeys.length >= maxItems}
+                  onClick={addRow}
+                >
+                  <Plus className="h-3 w-3" />
+                  {draftKeys.length === 0 ? '替换密钥池' : '添加密钥'}
+                </Button>
+              </div>
+              {draftKeys.length > 0 && (
+                <div className="space-y-1.5">
+                  {draftKeys.map((keyVal, idx) => (
+                    <div key={idx} className="flex items-center gap-1.5">
+                      <TextInput
+                        id={idx === 0 ? inputId : undefined}
+                        type="password"
+                        autoComplete="new-password"
+                        disabled={disabled}
+                        invalid={isInvalid}
+                        aria-label={`${setting.label} 第 ${idx + 1} 个密钥`}
+                        value={keyVal}
+                        onChange={(e) => updateAt(idx, e.target.value)}
+                        placeholder={`第 ${idx + 1} 个密钥（保存后整体替换，已隐藏）`}
+                      />
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
+                        label={`上移第 ${idx + 1} 个密钥`}
+                        disabled={disabled || idx === 0}
+                        onClick={() => moveAt(idx, -1)}
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </IconButton>
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
+                        label={`下移第 ${idx + 1} 个密钥`}
+                        disabled={disabled || idx === draftKeys.length - 1}
+                        onClick={() => moveAt(idx, 1)}
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </IconButton>
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
+                        label={`删除第 ${idx + 1} 个密钥`}
+                        disabled={disabled}
+                        onClick={() => removeAt(idx)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </IconButton>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()
       ) : kind.type === 'model endpoint' ? (
         <div className="space-y-1">
           <TextInput

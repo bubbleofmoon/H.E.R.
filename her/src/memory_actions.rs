@@ -863,7 +863,7 @@ fn open_store_under_gate(
 
 /// Admin-only console memory view & audited owner card actions (`/api/memory/people`,
 /// `/api/memory/person`, `/api/memory/person/approve`, `/api/memory/person/correct`,
-/// `/api/memory/migration`, `/api/memory/migration/run`).
+/// `/api/memory/person/affinity`, `/api/memory/migration`, `/api/memory/migration/run`).
 pub(crate) fn handle_person_card_route(
     req: &Request,
     context: &RuntimeContext,
@@ -916,6 +916,7 @@ pub(crate) fn handle_person_card_route(
             "active": detail.active,
             "pending": detail.pending,
             "versions": detail.versions,
+            "affinity": detail.affinity,
         })
     };
     match (req.method.as_str(), req.path.as_str()) {
@@ -1014,6 +1015,71 @@ pub(crate) fn handle_person_card_route(
                 .map_err(|e| (500, format!("读取纠正后印象卡失败：{e}")))?
                 .ok_or_else(|| (404, "未找到对应的人物印象卡".to_string()))?;
             Ok(detail_json(detail))
+        }
+        ("POST", "/api/memory/person/affinity") => {
+            let body = crate::console::parse_object_body(&req.body)?;
+            let person = body
+                .get("person")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "person 不能为空".to_string()))?;
+            let raw_scope = body
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "scope 不能为空".to_string()))?;
+            let scope = crate::social_state::canonical_key(raw_scope)
+                .ok_or_else(|| (400, "scope 必须为 group:<id> 或 private:<id>".to_string()))?;
+            let expected_version = match body.get("expectedVersion") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_i64()
+                        .filter(|n| *n >= 0)
+                        .ok_or_else(|| (400, "expectedVersion 必须为非负整数".to_string()))?,
+                ),
+            };
+            let action = match body.get("action").and_then(Value::as_str) {
+                Some("set") => {
+                    let score = body
+                        .get("score")
+                        .and_then(Value::as_i64)
+                        .filter(|n| (0..=100).contains(n))
+                        .ok_or_else(|| (400, "score 必须为 0 到 100 的整数".to_string()))?;
+                    crate::memory::AffinityAdminAction::Set(score as i32)
+                }
+                Some("pin") => {
+                    let pinned = body
+                        .get("pinned")
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| (400, "pinned 必须为布尔值".to_string()))?;
+                    crate::memory::AffinityAdminAction::Pin(pinned)
+                }
+                Some("reset") => crate::memory::AffinityAdminAction::Reset,
+                _ => {
+                    return Err((400, "action 必须为 set、pin 或 reset".to_string()));
+                }
+            };
+            let updated = store
+                .admin()
+                .mutate_affinity(person, &scope, action, expected_version)
+                .map_err(|e| (500, format!("更新亲密度失败：{e}")))?;
+            match updated {
+                Ok(affinity) => Ok(json!({
+                    "ok": true,
+                    "person": person,
+                    "scope": scope,
+                    "affinity": affinity,
+                })),
+                Err(conflict) => Err((
+                    409,
+                    format!(
+                        "亲密度版本冲突（当前版本 v{}，请刷新后重试）",
+                        conflict.current_version
+                    ),
+                )),
+            }
         }
         _ => Err((404, format!("未知动作: {}", req.path))),
     }

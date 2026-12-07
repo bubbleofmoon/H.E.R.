@@ -566,3 +566,32 @@ fn startup_errors_exit_with_code_two_and_write_nothing_to_the_protocol_stream() 
         );
     }
 }
+
+#[test]
+fn web_search_rejects_plain_http_tavily_and_keeps_errors_neutral() {
+    let root = temp_root("m4-ws-e2e");
+    write_root(
+        &root.0,
+        "http://127.0.0.1:1",
+        json!({
+            "webSearch": {
+                "providerOrder": ["tavily"],
+                "tavilyBaseURL": "http://example.org"
+            }
+        }),
+    );
+    let mut mcp = Mcp::start("--mcp-web-search-serve", &root.0);
+    mcp.initialize();
+    let reply = mcp.call(2, "web_search", json!({"query": "test m4 neutral"}));
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let text = reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let lower = text.to_lowercase();
+    assert!(
+        !lower.contains("tavily") && !lower.contains("deepseek"),
+        "search error leaked vendor name: {text}"
+    );
+    assert_eq!(mcp.finish(), Some(0));
+}

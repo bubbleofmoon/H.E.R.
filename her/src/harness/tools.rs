@@ -1779,4 +1779,248 @@ mod tests {
             "unknown delivery must never double-send text: {after_unknown:?}"
         );
     }
+
+    #[test]
+    fn harness_qq_say_voice_supports_emotion_enum_refs_and_default_fallback() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn pcm_wav() -> Vec<u8> {
+            let data_bytes = 16_000usize;
+            let riff_size = 36 + data_bytes;
+            let mut out = Vec::with_capacity(8 + riff_size);
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&(riff_size as u32).to_le_bytes());
+            out.extend_from_slice(b"WAVE");
+            out.extend_from_slice(b"fmt ");
+            out.extend_from_slice(&16u32.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&16_000u32.to_le_bytes());
+            out.extend_from_slice(&32_000u32.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&16u16.to_le_bytes());
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+            out.resize(out.len() + data_bytes, 0);
+            out
+        }
+
+        let bot_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let bot_port = bot_listener.local_addr().unwrap().port();
+        let bot_calls = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let bot_calls_bg = bot_calls.clone();
+        let (bot_stop_tx, bot_stop_rx) = std::sync::mpsc::channel::<()>();
+        bot_listener.set_nonblocking(true).unwrap();
+        fn read_http_json_req(stream: &mut std::net::TcpStream) -> (String, Value) {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut content_len = 0usize;
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..split]);
+                    content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= split + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            let split = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap_or(raw.len());
+            let head = String::from_utf8_lossy(&raw[..split]);
+            let path = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            let body_end = (split + 4 + content_len).min(raw.len());
+            let body_val = raw
+                .get(split + 4..body_end)
+                .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                .unwrap_or(Value::Null);
+            (path, body_val)
+        }
+
+        let bot_thread = std::thread::spawn(move || loop {
+            if !matches!(bot_stop_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                break;
+            }
+            let Ok((mut stream, _)) = bot_listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let (path, body_val) = read_http_json_req(&mut stream);
+            bot_calls_bg.lock().unwrap().push((path, body_val));
+            let resp = json!({"status":"ok","retcode":0,"data":{"message_id":4243}}).to_string();
+            let wire = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp.len(), resp);
+            let _ = stream.write_all(wire.as_bytes());
+        });
+
+        let tts_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let tts_port = tts_listener.local_addr().unwrap().port();
+        let tts_reqs = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let tts_reqs_bg = tts_reqs.clone();
+        let (tts_stop_tx, tts_stop_rx) = std::sync::mpsc::channel::<()>();
+        tts_listener.set_nonblocking(true).unwrap();
+        let wav = pcm_wav();
+        let tts_thread = std::thread::spawn(move || loop {
+            if !matches!(tts_stop_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                break;
+            }
+            let Ok((mut stream, _)) = tts_listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let (_, body_val) = read_http_json_req(&mut stream);
+            tts_reqs_bg.lock().unwrap().push(body_val);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", wav.len());
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&wav);
+        });
+
+        let mut fixture = Fixture::new("say-voice-emotion", "reserved2");
+        std::fs::create_dir_all(fixture.root.join("resources/audio")).unwrap();
+        std::fs::write(fixture.root.join("resources/audio/ref.wav"), pcm_wav()).unwrap();
+        std::fs::write(fixture.root.join("resources/audio/happy.wav"), pcm_wav()).unwrap();
+        std::fs::write(fixture.root.join("resources/audio/gentle.wav"), pcm_wav()).unwrap();
+        std::fs::write(
+            fixture.root.join("dependencies.json"),
+            json!({
+                "dsh": "http://127.0.0.1:43161",
+                "model": "http://127.0.0.1:43162",
+                "onebot": format!("http://127.0.0.1:{bot_port}")
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fixture.context = RuntimeContext::from_root(&fixture.root).unwrap();
+        fixture.edit_config(|cfg| {
+            cfg["socialV2"] = json!({
+                "tools": { "sendMessage": true, "sendVoice": true },
+                "voice": {
+                    "enabled": true,
+                    "dir": "audio",
+                    "maxSeconds": 10,
+                    "maxBytes": 262_144,
+                    "maxPerMinute": 10,
+                    "maxPerHour": 20,
+                    "tts": {
+                        "enabled": true,
+                        "endpoint": format!("http://127.0.0.1:{tts_port}"),
+                        "refAudioPath": "ref.wav",
+                        "promptText": "默认提示",
+                        "promptLang": "en",
+                        "maxChars": 100,
+                        "timeoutMs": 5000,
+                        "emotionRefs": {
+                            "happy": {
+                                "refAudioPath": "happy.wav",
+                                "promptText": "哈哈真开心",
+                                "promptLang": "zh"
+                            },
+                            "gentle": {
+                                "refAudioPath": "gentle.wav",
+                                "promptText": "温柔地说"
+                            },
+                            "sad": {
+                                "refAudioPath": "missing-sad.wav",
+                                "promptText": "有点难过"
+                            }
+                        }
+                    }
+                }
+            });
+        });
+
+        let tools = fixture.capture(crate::config::Mode::Reserved2, GROUP_KEY).unwrap();
+        let say_def = tools
+            .definitions()
+            .iter()
+            .find(|d| d["name"] == "qq_say_voice")
+            .expect("qq_say_voice definition must exist");
+        assert_eq!(
+            say_def["inputSchema"]["properties"]["emotion"]["enum"],
+            json!(["neutral", "happy", "sad", "angry", "gentle", "playful"])
+        );
+
+        // Invalid enum value must be rejected by tool schema validation.
+        let bad_call = call(
+            "qq_say_voice",
+            json!({"key": GROUP_KEY, "text": "hi", "emotion": "excited", "token": ""}),
+        );
+        assert!(tools.prepare(&bad_call).is_err(), "unknown emotion enum must be rejected");
+
+        // 1. Mapped emotion uses emotionRefs entry.
+        let happy_call = call(
+            "qq_say_voice",
+            json!({"key": GROUP_KEY, "text": "今天真开心", "emotion": "happy", "verify": false, "token": ""}),
+        );
+        let prepared = tools.prepare(&happy_call).unwrap();
+        let out = tools.dispatch(&happy_call, &prepared);
+        assert_ne!(out["isError"], true, "{out}");
+
+        // 2. Mapped emotion omitting promptLang inherits default promptLang.
+        let gentle_call = call(
+            "qq_say_voice",
+            json!({"key": GROUP_KEY, "text": "慢慢来", "emotion": "gentle", "verify": false, "token": ""}),
+        );
+        let prepared = tools.prepare(&gentle_call).unwrap();
+        let out = tools.dispatch(&gentle_call, &prepared);
+        assert_ne!(out["isError"], true, "{out}");
+
+        // 3. Unmapped valid emotion silently falls back to default refAudioPath/promptText/promptLang.
+        let playful_call = call(
+            "qq_say_voice",
+            json!({"key": GROUP_KEY, "text": "逗你玩", "emotion": "playful", "verify": false, "token": ""}),
+        );
+        let prepared = tools.prepare(&playful_call).unwrap();
+        let out = tools.dispatch(&playful_call, &prepared);
+        assert_ne!(out["isError"], true, "{out}");
+
+        // 4. Missing mapped emotion refAudioPath falls back cleanly to text without leaking paths.
+        let sad_call = call(
+            "qq_say_voice",
+            json!({"key": GROUP_KEY, "text": "有点难过改发文字", "emotion": "sad", "verify": false, "token": ""}),
+        );
+        let prepared = tools.prepare(&sad_call).unwrap();
+        let out = tools.dispatch(&sad_call, &prepared);
+        assert_ne!(out["isError"], true, "{out}");
+        let parsed: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["fallback"], "text");
+        assert!(!out.to_string().contains("missing-sad.wav"), "fallback must not leak paths: {out}");
+
+        let _ = bot_stop_tx.send(());
+        let _ = tts_stop_tx.send(());
+        let _ = bot_thread.join();
+        let _ = tts_thread.join();
+
+        let sent_tts = tts_reqs.lock().unwrap();
+        assert_eq!(sent_tts.len(), 3, "{sent_tts:?}");
+        assert!(sent_tts[0]["ref_audio_path"].as_str().unwrap().ends_with("happy.wav"));
+        assert_eq!(sent_tts[0]["prompt_text"], "哈哈真开心");
+        assert_eq!(sent_tts[0]["prompt_lang"], "zh");
+        assert!(sent_tts[1]["ref_audio_path"].as_str().unwrap().ends_with("gentle.wav"));
+        assert_eq!(sent_tts[1]["prompt_text"], "温柔地说");
+        assert_eq!(sent_tts[1]["prompt_lang"], "en");
+        assert!(sent_tts[2]["ref_audio_path"].as_str().unwrap().ends_with("ref.wav"));
+        assert_eq!(sent_tts[2]["prompt_text"], "默认提示");
+        assert_eq!(sent_tts[2]["prompt_lang"], "en");
+    }
 }

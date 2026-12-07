@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 /// JS `lastPacket` kind: `post_type[/meta_event_type][/message_type]`.
-pub fn note_frame(post_type: &str, meta_event_type: &str, status: Option<&Value>) {
+/// Returns `true` when readiness-relevant gateway health fields changed.
+pub fn note_frame(post_type: &str, meta_event_type: &str, status: Option<&Value>) -> bool {
     let now = crate::parity_clock::now_ms();
     let mut kind = if post_type.is_empty() { "event".to_string() } else { post_type.to_string() };
     if !post_type.is_empty() && !meta_event_type.is_empty() {
@@ -21,6 +22,8 @@ pub fn note_frame(post_type: &str, meta_event_type: &str, status: Option<&Value>
         kind.push_str(meta_event_type);
     }
     gateway_health::with(|h| {
+        let prev_online = h.account_online;
+        let prev_good = h.good;
         h.note_packet(&kind, now);
         if post_type == "meta_event" && meta_event_type == "heartbeat" {
             h.note_good(status.and_then(|s| s.get("good")).and_then(Value::as_bool), "heartbeat", now);
@@ -28,7 +31,8 @@ pub fn note_frame(post_type: &str, meta_event_type: &str, status: Option<&Value>
                 h.account_online = Some(online);
             }
         }
-    });
+        h.account_online != prev_online || h.good != prev_good
+    })
 }
 
 fn edge_report(context: &RuntimeContext, cfg: &Value) {
@@ -148,8 +152,11 @@ pub async fn adopt_heal(
     let healed = match healed {
         Ok(Ok(healed)) => healed,
         Ok(Err(error)) => {
-            println!("[her] ⚠️ 自动修复网关凭证受阻（{reason}）：{error}");
-            recovery_log::record(context, Trigger::Recovery, Component::Snowluma, "token-heal", Outcome::Failed, &format!("{reason}: {error}"));
+            let secrets = crate::model_view::collect_secrets(context, cfg_raw);
+            let safe_reason = crate::model_view::scrub_secrets(reason, &secrets);
+            let safe_error = crate::model_view::scrub_secrets(&error, &secrets);
+            println!("[her] ⚠️ 自动修复网关凭证受阻（{safe_reason}）：{safe_error}");
+            recovery_log::record(context, Trigger::Recovery, Component::Snowluma, "token-heal", Outcome::Failed, &format!("{safe_reason}: {safe_error}"));
             return false;
         }
         Err(error) => {
@@ -165,14 +172,22 @@ pub async fn adopt_heal(
         *cfg_raw = fresh;
     }
     // Field names only: a token (even a prefix) is a credential and must not reach logs or the record.
-    println!("[her] 🔄 已自动修好网关配置凭证（{reason}）：刷新了 {}", if healed.persisted.is_empty() { "无需改写 config.json".to_string() } else { healed.persisted.join(" / ") });
+    let mut secrets = crate::model_view::collect_secrets(context, cfg_raw);
+    for tok in [&healed.ws_token, &healed.http_token] {
+        if !tok.is_empty() && !secrets.contains(tok) {
+            secrets.push(tok.clone());
+        }
+    }
+    secrets.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+    let safe_reason = crate::model_view::scrub_secrets(reason, &secrets);
+    println!("[her] 🔄 已自动修好网关配置凭证（{safe_reason}）：刷新了 {}", if healed.persisted.is_empty() { "无需改写 config.json".to_string() } else { healed.persisted.join(" / ") });
     recovery_log::record(
         context,
         Trigger::Recovery,
         Component::Snowluma,
         "token-heal",
         Outcome::Ok,
-        &format!("{reason}: connection settings refreshed; config.json fields written: {}", if healed.persisted.is_empty() { "none".to_string() } else { healed.persisted.join(", ") }),
+        &format!("{safe_reason}: connection settings refreshed; config.json fields written: {}", if healed.persisted.is_empty() { "none".to_string() } else { healed.persisted.join(", ") }),
     );
     ws_changed
 }

@@ -148,9 +148,7 @@ pub(crate) enum ConfigBase {
     RawObject,
 }
 
-pub(crate) fn acquire_config_gate(
-    context: &RuntimeContext,
-) -> Result<Option<Gate>, (u16, String)> {
+pub(crate) fn acquire_config_gate(context: &RuntimeContext) -> Result<Option<Gate>, (u16, String)> {
     crate::conversation_state::acquire_config_gate(context)
 }
 
@@ -192,6 +190,14 @@ pub(crate) fn write_selected_config_text(
     context: &RuntimeContext,
     text: &str,
 ) -> Result<ConfigDiff, String> {
+    write_selected_config_text_with_authority(context, text, None)
+}
+
+pub(crate) fn write_selected_config_text_with_authority(
+    context: &RuntimeContext,
+    text: &str,
+    authority: Option<&crate::runtime::AuthorityGuard<'_>>,
+) -> Result<ConfigDiff, String> {
     let mut doc: Value = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|_| "runtime config is invalid".to_string())?;
     let current = context
@@ -217,7 +223,12 @@ pub(crate) fn write_selected_config_text(
         .read_optional_text(RuntimeArea::Config, "config.json")
         .map(Option::unwrap_or_default)
         .map_err(|e| format!("cannot read config.json before the write: {e}"))?;
-    context.write_atomic(RuntimeArea::Config, "config.json", text.as_bytes())?;
+    context.write_atomic_from(
+        RuntimeArea::Config,
+        "config.json",
+        &mut text.as_bytes(),
+        authority,
+    )?;
     Ok(ConfigDiff {
         before,
         after: text.to_string(),
@@ -275,8 +286,7 @@ pub(crate) fn commit_page_config<T>(
     let _gate = acquire_config_gate(context)?;
     let pre_store_before = read_config_before(context)?;
     let mut plan = prepare(context)?;
-    let changes =
-        crate::settings::console_changes(context, &plan.base_for_changes, &plan.carried)?;
+    let changes = crate::settings::console_changes(context, &plan.base_for_changes, &plan.carried)?;
     let changed: Vec<&crate::settings::Setting> =
         changes.iter().map(|(setting, _)| *setting).collect();
     crate::settings::check_confirmation(plan.confirm, &changed)?;
@@ -367,42 +377,222 @@ pub(crate) fn finish_startup_write_back(context: &RuntimeContext) {
     }
 }
 
+fn scrub_snowluma_error(
+    context: &RuntimeContext,
+    doc: &Value,
+    extra_secrets: &[&str],
+    message: &str,
+) -> String {
+    let mut secrets = crate::model_view::collect_secrets(context, doc);
+    for secret in extra_secrets {
+        if !secret.is_empty() && !secrets.iter().any(|s| s == secret) {
+            secrets.push((*secret).to_string());
+        }
+    }
+    secrets.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    crate::model_view::scrub_secrets(message, &secrets)
+}
+
 pub(crate) fn persist_snowluma_endpoint(
     context: &RuntimeContext,
     access_token: &str,
+    ws_access_token: Option<&str>,
     ws_url: Option<&str>,
     http_url: Option<&str>,
 ) -> Result<Vec<&'static str>, String> {
     let _gate = acquire_config_gate(context).map_err(|(_, message)| message)?;
+    let authority = context.authority_gate()?;
     let mut doc = raw_config_for_write(context).map_err(|e| e.message().to_string())?;
+    let existing_overrides = crate::settings::snowluma_overrides(context)?;
     let mut changed: Vec<&'static str> = Vec::new();
-    let snowluma = doc
-        .as_object_mut()
-        .expect("raw_config_for_write returns an object")
-        .entry("snowluma".to_string())
-        .or_insert_with(|| json!({}));
-    let Some(snowluma) = snowluma.as_object_mut() else {
-        return Err("config.json snowluma is not an object".to_string());
-    };
-    for (name, value) in [
-        ("accessToken", Some(access_token)),
-        ("wsUrl", ws_url),
-        ("httpUrl", http_url),
-    ] {
-        let Some(value) = value.filter(|v| !v.is_empty()) else {
-            continue;
+    let mut db_needs_write = false;
+    let distinct_ws_token = ws_access_token.filter(|v| !v.is_empty() && *v != access_token);
+    {
+        let root = doc
+            .as_object_mut()
+            .ok_or_else(|| "runtime config is invalid".to_string())?;
+        let snowluma = root
+            .entry("snowluma".to_string())
+            .or_insert_with(|| json!({}));
+        let Some(snowluma) = snowluma.as_object_mut() else {
+            return Err("config.json snowluma is not an object".to_string());
         };
-        if snowluma.get(name).and_then(Value::as_str) != Some(value) {
-            snowluma.insert(name.to_string(), json!(value));
-            changed.push(name);
+        for (name, pointer, value) in [
+            ("accessToken", "/snowluma/accessToken", Some(access_token)),
+            ("wsUrl", "/snowluma/wsUrl", ws_url),
+            ("httpUrl", "/snowluma/httpUrl", http_url),
+        ] {
+            let Some(value) = value.filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let stored = existing_overrides
+                .iter()
+                .find(|(p, _)| *p == pointer)
+                .and_then(|(_, v)| v.as_deref());
+            if stored != Some(value) {
+                db_needs_write = true;
+            }
+            if snowluma.get(name).and_then(Value::as_str) != Some(value) {
+                snowluma.insert(name.to_string(), json!(value));
+                changed.push(name);
+            }
+        }
+        let stored_ws_tok = existing_overrides
+            .iter()
+            .find(|(p, _)| *p == "/snowluma/wsAccessToken")
+            .map(|(_, v)| v.as_deref());
+        match distinct_ws_token {
+            Some(ws_tok) => {
+                if stored_ws_tok != Some(Some(ws_tok)) {
+                    db_needs_write = true;
+                }
+                if snowluma.get("wsAccessToken").and_then(Value::as_str) != Some(ws_tok) {
+                    snowluma.insert("wsAccessToken".to_string(), json!(ws_tok));
+                    changed.push("wsAccessToken");
+                }
+            }
+            None => {
+                let had_db_ws_tok = matches!(stored_ws_tok, Some(Some(_)));
+                let had_cfg_ws_tok = snowluma
+                    .get("wsAccessToken")
+                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+                if had_db_ws_tok || (had_cfg_ws_tok && stored_ws_tok != Some(None)) {
+                    db_needs_write = true;
+                }
+                if had_cfg_ws_tok && snowluma.remove("wsAccessToken").is_some() {
+                    changed.push("wsAccessToken");
+                }
+            }
         }
     }
+    if !db_needs_write && changed.is_empty() {
+        return Ok(changed);
+    }
+
+    let extra_secrets: [&str; 2] = [access_token, distinct_ws_token.unwrap_or("")];
+
+    // Step 1 (Authoritative): commit healed SnowLuma credentials/endpoints into `settings.db`.
+    if db_needs_write {
+        if let Err(error) = crate::settings::persist_snowluma_settings(
+            context,
+            access_token,
+            distinct_ws_token,
+            ws_url,
+            http_url,
+        ) {
+            return Err(scrub_snowluma_error(context, &doc, &extra_secrets, &error));
+        }
+    }
+
+    #[cfg(any(test, feature = "parity-clock"))]
+    if std::env::var("HER_TEST_FAIL_SNOWLUMA_MIRROR").as_deref() == Ok("exit") {
+        std::process::exit(87);
+    }
+
     if changed.is_empty() {
         return Ok(changed);
     }
-    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
-    let _diff = write_selected_config_text(context, &text)?;
+
+    // Step 2 (Mirror): write updated `config.json` without rolling back Step 1 on mirror failure.
+    let text = match serde_json::to_string_pretty(&doc) {
+        Ok(pretty) => format!("{pretty}\n"),
+        Err(error) => {
+            let scrubbed = scrub_snowluma_error(context, &doc, &extra_secrets, &error.to_string());
+            crate::safe_eprintln!(
+                "[snowluma] ⚠️ settings.db committed, but config.json mirror serialize failed: {scrubbed}"
+            );
+            crate::recovery_log::record(
+                context,
+                crate::run_record::Trigger::Recovery,
+                crate::run_record::Component::Snowluma,
+                "token-heal-mirror",
+                crate::run_record::Outcome::Failed,
+                &scrubbed,
+            );
+            return Ok(Vec::new());
+        }
+    };
+    if let Err(error) = write_selected_config_text_with_authority(context, &text, Some(&authority)) {
+        let scrubbed = scrub_snowluma_error(context, &doc, &extra_secrets, &error);
+        crate::safe_eprintln!(
+            "[snowluma] ⚠️ settings.db committed, but config.json mirror write failed: {scrubbed}"
+        );
+        crate::recovery_log::record(
+            context,
+            crate::run_record::Trigger::Recovery,
+            crate::run_record::Component::Snowluma,
+            "token-heal-mirror",
+            crate::run_record::Outcome::Failed,
+            &scrubbed,
+        );
+        return Ok(Vec::new());
+    }
     Ok(changed)
+}
+
+/// Reconciles `config.json` from authoritative `settings.db` SnowLuma entries on `live` startup
+/// before the first gateway dial, repairing any diverged mirror after a crash between Step 1 and Step 2.
+pub(crate) fn reconcile_snowluma_mirror(context: &RuntimeContext) -> Result<bool, String> {
+    if crate::settings::snowluma_overrides(context)?.is_empty() {
+        return Ok(false);
+    }
+    let _gate = acquire_config_gate(context).map_err(|(_, message)| message)?;
+    let authority = context.authority_gate()?;
+    let overrides = crate::settings::snowluma_overrides(context)?;
+    if overrides.is_empty() {
+        return Ok(false);
+    }
+    let mut doc = raw_config_for_write(context).map_err(|e| e.message().to_string())?;
+    if !crate::onebot::GatewayKind::from_config(&doc).is_snowluma() {
+        return Ok(false);
+    }
+    let mut changed = false;
+    {
+        let root = doc
+            .as_object_mut()
+            .ok_or_else(|| "runtime config is invalid".to_string())?;
+        if overrides.iter().any(|(_, v)| v.is_some()) || root.get("snowluma").is_some() {
+            let snowluma = root
+                .entry("snowluma".to_string())
+                .or_insert_with(|| json!({}));
+            let Some(snowluma) = snowluma.as_object_mut() else {
+                return Err("config.json snowluma is not an object".to_string());
+            };
+            for (pointer, value) in &overrides {
+                let Some((_, field)) = pointer.rsplit_once('/') else {
+                    continue;
+                };
+                match value {
+                    Some(value) => {
+                        if snowluma.get(field).and_then(Value::as_str) != Some(value.as_str()) {
+                            snowluma.insert(field.to_string(), json!(value));
+                            changed = true;
+                        }
+                    }
+                    None => {
+                        if snowluma.remove(field).is_some() {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    let extra_secrets: Vec<&str> = overrides
+        .iter()
+        .filter(|(p, _)| *p == "/snowluma/accessToken" || *p == "/snowluma/wsAccessToken")
+        .filter_map(|(_, v)| v.as_deref())
+        .collect();
+    let text = serde_json::to_string_pretty(&doc)
+        .map(|pretty| format!("{pretty}\n"))
+        .map_err(|e| scrub_snowluma_error(context, &doc, &extra_secrets, &e.to_string()))?;
+    write_selected_config_text_with_authority(context, &text, Some(&authority))
+        .map_err(|e| scrub_snowluma_error(context, &doc, &extra_secrets, &e))?;
+    Ok(true)
 }
 
 pub(crate) fn rotate_console_token(
@@ -452,7 +642,10 @@ fn write_config_or_forget(
         Ok(diff) => Ok(diff),
         Err(error) => {
             let status = error.http_status();
-            let msg = format!("{error}{}", settle_failed_write(context, unchanged, pending));
+            let msg = format!(
+                "{error}{}",
+                settle_failed_write(context, unchanged, pending)
+            );
             Err(SocialError::from_http((status, msg)))
         }
     }
@@ -476,6 +669,125 @@ fn store_access_changes(
             ))
         },
     )
+}
+
+fn collect_scope_candidates(
+    store: &crate::memory::MemoryStore,
+    before: &Value,
+    after: &Value,
+    extra: &[&str],
+) -> Result<Vec<String>, String> {
+    let mut keys = store
+        .known_affinity_scopes()
+        .map_err(|e| format!("memory.db affinity scopes unreadable: {e}"))?;
+    for cfg in [before, after] {
+        for (root, kind, prefix) in [
+            ("allow", "group", "group"),
+            ("allow", "private", "private"),
+            ("deny", "group", "group"),
+            ("deny", "private", "private"),
+        ] {
+            for id in policy_list(cfg, root, kind).unwrap_or_default() {
+                keys.push(format!("{prefix}:{id}"));
+            }
+        }
+        if let Some(served) = cfg.pointer("/rollout/rustGroups").and_then(Value::as_array) {
+            for item in served {
+                if let Some(k) = item.as_str().and_then(canonical_key) {
+                    keys.push(k);
+                }
+            }
+        }
+        if let Some(owner) = crate::config::owner_id(cfg) {
+            keys.push(owner.conversation_key());
+        }
+    }
+    for raw in extra {
+        if let Some(k) = canonical_key(raw) {
+            keys.push(k);
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    Ok(keys)
+}
+
+pub(crate) struct AffinityScopeSync {
+    store: crate::memory::MemoryStore,
+    revoked: Vec<String>,
+    readmitted: Vec<String>,
+}
+
+impl AffinityScopeSync {
+    pub(crate) fn prepare(
+        context: &RuntimeContext,
+        cfg: &Value,
+        mode: crate::config::Mode,
+        before: &Value,
+        after: &Value,
+        extra: &[&str],
+    ) -> Result<Option<Self>, String> {
+        Self::prepare_for_modes(context, cfg, mode, mode, before, after, extra)
+    }
+
+    pub(crate) fn prepare_for_modes(
+        context: &RuntimeContext,
+        cfg: &Value,
+        old_mode: crate::config::Mode,
+        new_mode: crate::config::Mode,
+        before: &Value,
+        after: &Value,
+        extra: &[&str],
+    ) -> Result<Option<Self>, String> {
+        if !crate::memory::db_exists_for_runtime(context)? {
+            return Ok(None);
+        }
+        if !after.is_object() || after.as_object().is_none_or(serde_json::Map::is_empty) {
+            return Ok(None);
+        }
+        let store = crate::memory::open_store_under_gate(context, cfg, None)?;
+        let candidates = collect_scope_candidates(&store, before, after, extra)?;
+        let mut revoked = Vec::new();
+        let mut readmitted = Vec::new();
+        for key in candidates {
+            let was = social_state::scope_admitted(before, old_mode, &key);
+            let now = social_state::scope_admitted(after, new_mode, &key);
+            if was && !now {
+                revoked.push(key);
+            } else if !was && now {
+                readmitted.push(key);
+            }
+        }
+        Ok(Some(Self {
+            store,
+            revoked,
+            readmitted,
+        }))
+    }
+
+    pub(crate) fn mark_revoking_before_publish(&self) -> Result<(), String> {
+        let refs: Vec<&str> = self.revoked.iter().map(String::as_str).collect();
+        self.store
+            .mark_scopes_revoking(&refs)
+            .map(|_| ())
+            .map_err(|err| format!("cannot mark revoked scopes in memory.db: {err}"))
+    }
+
+    pub(crate) fn rollback_revoking(&self) -> Result<(), String> {
+        let refs: Vec<&str> = self.revoked.iter().map(String::as_str).collect();
+        self.store
+            .mark_scopes_active(&refs)
+            .map(|_| ())
+            .map_err(|err| format!("cannot restore revoked scopes in memory.db: {err}"))
+    }
+
+    pub(crate) fn mark_readmitted_after_publish(&self) -> Result<(), String> {
+        let refs: Vec<&str> = self.readmitted.iter().map(String::as_str).collect();
+        self.store
+            .mark_scopes_active(&refs)
+            .map(|_| ())
+            .map_err(|err| format!("cannot mark readmitted scopes active in memory.db: {err}"))
+    }
 }
 
 fn settle_failed_store_write(
@@ -541,30 +853,73 @@ pub(crate) fn commit_access_setting_change(
     change: &crate::settings::Change<'_>,
     commit: impl FnOnce() -> Result<Value, (u16, String)>,
 ) -> Result<Value, (u16, String)> {
+    let _restore_gate = crate::restore::writer_gate_shared(context)
+        .map_err(SocialError::Unavailable)
+        .map_err(SocialError::into_http)?;
     let interaction = crate::closed_agent::lock(context)
         .map_err(SocialError::Unavailable)
         .map_err(SocialError::into_http)?;
     finish_pending_before_change(context, &interaction).map_err(SocialError::into_http)?;
     let (before, after, mut reply, pending) = {
         let _gate = authority()?;
-        let effective_before = context
-            .load_config()
-            .map_err(|e| (503, e.to_string()))?;
+        let mode = social_state::mode_checked(context).map_err(SocialError::into_http)?;
+        let effective_before = context.load_config().map_err(|e| (503, e.to_string()))?;
         let raw = raw_config_object(context).map_err(SocialError::into_http)?;
         let previewed = crate::settings::preview(context, change)?;
         let effective_after = context
             .effective_config_with(&raw, &previewed)
             .unwrap_or_else(|_| json!({}));
-        let pending =
-            begin_access_change(context, &effective_before, &effective_after, "access-revoked")
-                .map_err(SocialError::into_http)?;
-        let reply = commit().map_err(|(status, error)| {
-            let msg = format!(
-                "{error}{}",
-                settle_failed_store_write(context, &previewed, &pending)
-            );
-            (status, msg)
+        let pending = begin_access_change(
+            context,
+            &effective_before,
+            &effective_after,
+            "access-revoked",
+        )
+        .map_err(SocialError::into_http)?;
+        let affinity_sync = AffinityScopeSync::prepare(
+            context,
+            &effective_before,
+            mode,
+            &effective_before,
+            &effective_after,
+            &[],
+        )
+        .and_then(|sync| {
+            if let Some(sync) = &sync {
+                sync.mark_revoking_before_publish()?;
+            }
+            Ok(sync)
+        })
+        .map_err(|e| {
+            let _ = forget_access_change(context, &pending);
+            (503, e)
         })?;
+        let reply = commit().map_err(|(status, error)| {
+            let mut rb_note = String::new();
+            let can_forget = if let Some(sync) = &affinity_sync {
+                if !crate::settings::holds_any(context, &previewed).unwrap_or(true) {
+                    if let Err(rb_err) = sync.rollback_revoking() {
+                        rb_note = format!(" ({rb_err})");
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            } else {
+                true
+            };
+            let settled = if can_forget {
+                settle_failed_store_write(context, &previewed, &pending)
+            } else {
+                String::new()
+            };
+            (status, format!("{error}{rb_note}{settled}"))
+        })?;
+        if let Some(sync) = &affinity_sync {
+            sync.mark_readmitted_after_publish().map_err(|e| (503, e))?;
+        }
         (effective_before, effective_after, reply, pending)
     };
     let (revoked, failures) = finish_access_change(
@@ -603,12 +958,15 @@ pub(crate) fn commit_whitelist_with(
     stopper: &Arc<dyn SessionStopper>,
 ) -> Result<CommitOutcome<Value>, CommitError> {
     let confirm = crate::settings::confirm_field(body)?;
+    let _restore_gate =
+        crate::restore::writer_gate_shared(context).map_err(SocialError::Unavailable)?;
     let interaction = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
     let mut repair = context.clone();
     repair.console_authority = None;
     finish_pending_before_change_with(&repair, &interaction, tracker, stopper)?;
     let (before, after, file, pending, config_diff) = {
         let _gate = acquire_gate(context)?;
+        let mode = social_state::mode_checked(context)?;
         let pre_store_before = read_config_before(context)?;
         let effective_before = context
             .load_config()
@@ -675,14 +1033,72 @@ pub(crate) fn commit_whitelist_with(
             &effective_after,
             "access-revoked",
         )?;
-        store_access_changes(context, changes, &previewed, &pending, "console")?;
-        keep_stored_members(context, &mut file)?;
-        let mut diff = write_config_or_forget(
+        let affinity_sync = AffinityScopeSync::prepare(
             context,
-            &file,
-            if stored { &Value::Null } else { &unchanged },
-            &pending,
-        )?;
+            &effective_before,
+            mode,
+            &effective_before,
+            &effective_after,
+            &[],
+        )
+        .and_then(|sync| {
+            if let Some(sync) = &sync {
+                sync.mark_revoking_before_publish()?;
+            }
+            Ok(sync)
+        })
+        .map_err(|e| {
+            let _ = forget_access_change(context, &pending);
+            SocialError::Unavailable(e)
+        })?;
+        #[cfg(test)]
+        fire_before_access_publish("whitelist");
+        if let Err(err) = store_access_changes(context, changes, &previewed, &pending, "console") {
+            let mut commit_err: CommitError = err.into();
+            if let Some(sync) = &affinity_sync {
+                if !crate::settings::holds_any(context, &previewed).unwrap_or(true) {
+                    if let Err(rb_err) = sync.rollback_revoking() {
+                        commit_err.message.push_str(&format!(" ({rb_err})"));
+                    }
+                }
+            }
+            return Err(commit_err);
+        }
+        if let Err(err) = keep_stored_members(context, &mut file) {
+            let mut commit_err: CommitError = err.into();
+            if !stored {
+                let mut rolled_back = true;
+                if let Some(sync) = &affinity_sync {
+                    if let Err(rb_err) = sync.rollback_revoking() {
+                        commit_err.message.push_str(&format!(" ({rb_err})"));
+                        rolled_back = false;
+                    }
+                }
+                if rolled_back {
+                    let _ = forget_access_change(context, &pending);
+                }
+            }
+            return Err(commit_err);
+        }
+        let mirror_unchanged = if stored { &Value::Null } else { &unchanged };
+        let mut diff = match write_config_or_forget(context, &file, mirror_unchanged, &pending) {
+            Ok(diff) => diff,
+            Err(err) => {
+                let mut commit_err: CommitError = err.into();
+                if !stored && raw_config_object(context).is_ok_and(|cur| cur == unchanged) {
+                    if let Some(sync) = &affinity_sync {
+                        if let Err(rb_err) = sync.rollback_revoking() {
+                            commit_err.message.push_str(&format!(" ({rb_err})"));
+                        }
+                    }
+                }
+                return Err(commit_err);
+            }
+        };
+        if let Some(sync) = &affinity_sync {
+            sync.mark_readmitted_after_publish()
+                .map_err(SocialError::Unavailable)?;
+        }
         if let Some(diff) = &mut diff {
             diff.before = pre_store_before;
         }
@@ -711,7 +1127,11 @@ pub(crate) fn commit_whitelist_with(
             config_diff,
         ));
     }
-    let ids = |kind: &str| policy_list(&file, "allow", kind).unwrap_or_default().join(",");
+    let ids = |kind: &str| {
+        policy_list(&file, "allow", kind)
+            .unwrap_or_default()
+            .join(",")
+    };
     let groups = ids("group");
     let private = ids("private");
     crate::safe_println!(
@@ -779,10 +1199,14 @@ pub(crate) fn commit_conversation_scope_with(
             .and_then(canonical_key)
             .is_some_and(|served| served == key)
     };
+    let interaction_restore =
+        crate::restore::writer_gate_shared(context).map_err(SocialError::Unavailable)?;
+    let _restore_gate = interaction_restore;
     let interaction = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
     finish_pending_before_change_with(context, &interaction, tracker, stopper)?;
     let (before, after, changed, pending, mirror_error, config_diff) = {
         let _gate = acquire_gate(context)?;
+        let mode = social_state::mode_checked(context)?;
         let pre_store_before = read_config_before(context)?;
         let effective_before = context
             .load_config()
@@ -805,11 +1229,13 @@ pub(crate) fn commit_conversation_scope_with(
             .and_then(Value::as_array)
             .cloned()
         else {
-            return Err(SocialError::Conflict(concat!(
-                "rollout.rustGroups is not configured: ",
-                "the supervisor serves only that explicit list"
+            return Err(SocialError::Conflict(
+                concat!(
+                    "rollout.rustGroups is not configured: ",
+                    "the supervisor serves only that explicit list"
+                )
+                .to_string(),
             )
-            .to_string())
             .into());
         };
         let deny_list = crate::settings::find(&format!("deny.{field}"))
@@ -838,7 +1264,9 @@ pub(crate) fn commit_conversation_scope_with(
         if admit != listed.iter().any(&listed_same) {
             listed.retain(|value| !listed_same(value));
             if admit {
-                listed.push(json!(id.parse::<i64>().expect("canonical ids are safe integers")));
+                listed.push(json!(id
+                    .parse::<i64>()
+                    .expect("canonical ids are safe integers")));
             }
             if !file["allow"].is_object() {
                 file["allow"] = json!({});
@@ -857,7 +1285,14 @@ pub(crate) fn commit_conversation_scope_with(
             changed.push("rollout.rustGroups".to_string());
         }
         if changed.is_empty() {
-            (effective_before.clone(), effective_before, changed, None, None, None)
+            (
+                effective_before.clone(),
+                effective_before,
+                changed,
+                None,
+                None,
+                None,
+            )
         } else {
             let changes = crate::settings::console_changes(context, &unchanged, &file)?;
             let settings: Vec<&crate::settings::Setting> =
@@ -880,16 +1315,76 @@ pub(crate) fn commit_conversation_scope_with(
                 &effective_after,
                 "access-revoked",
             )?;
+            let affinity_sync = AffinityScopeSync::prepare(
+                context,
+                &effective_before,
+                mode,
+                &effective_before,
+                &effective_after,
+                &[&key],
+            )
+            .and_then(|sync| {
+                if let Some(sync) = &sync {
+                    sync.mark_revoking_before_publish()?;
+                }
+                Ok(sync)
+            })
+            .map_err(|e| {
+                let _ = forget_access_change(context, &pending);
+                SocialError::Unavailable(e)
+            })?;
+            #[cfg(test)]
+            fire_before_access_publish(&key);
             let mirror_error =
-                store_access_changes(context, changes, &previewed, &pending, "console")?;
+                match store_access_changes(context, changes, &previewed, &pending, "console") {
+                    Ok(mirror_error) => mirror_error,
+                    Err(err) => {
+                        let mut commit_err: CommitError = err.into();
+                        if let Some(sync) = &affinity_sync {
+                            if !crate::settings::holds_any(context, &previewed).unwrap_or(true) {
+                                if let Err(rb_err) = sync.rollback_revoking() {
+                                    commit_err.message.push_str(&format!(" ({rb_err})"));
+                                }
+                            }
+                        }
+                        return Err(commit_err);
+                    }
+                };
             let diff = if mirror_error.is_none() {
-                keep_stored_members(context, &mut file)?;
-                let mut diff = write_config_or_forget(
-                    context,
-                    &file,
-                    if stored { &Value::Null } else { &unchanged },
-                    &pending,
-                )?;
+                if let Err(err) = keep_stored_members(context, &mut file) {
+                    let mut commit_err: CommitError = err.into();
+                    if !stored {
+                        let mut rolled_back = true;
+                        if let Some(sync) = &affinity_sync {
+                            if let Err(rb_err) = sync.rollback_revoking() {
+                                commit_err.message.push_str(&format!(" ({rb_err})"));
+                                rolled_back = false;
+                            }
+                        }
+                        if rolled_back {
+                            let _ = forget_access_change(context, &pending);
+                        }
+                    }
+                    return Err(commit_err);
+                }
+                let mirror_unchanged = if stored { &Value::Null } else { &unchanged };
+                let mut diff =
+                    match write_config_or_forget(context, &file, mirror_unchanged, &pending) {
+                        Ok(diff) => diff,
+                        Err(err) => {
+                            let mut commit_err: CommitError = err.into();
+                            if !stored
+                                && raw_config_object(context).is_ok_and(|cur| cur == unchanged)
+                            {
+                                if let Some(sync) = &affinity_sync {
+                                    if let Err(rb_err) = sync.rollback_revoking() {
+                                        commit_err.message.push_str(&format!(" ({rb_err})"));
+                                    }
+                                }
+                            }
+                            return Err(commit_err);
+                        }
+                    };
                 if let Some(diff) = &mut diff {
                     diff.before = pre_store_before;
                 }
@@ -897,6 +1392,10 @@ pub(crate) fn commit_conversation_scope_with(
             } else {
                 None
             };
+            if let Some(sync) = &affinity_sync {
+                sync.mark_readmitted_after_publish()
+                    .map_err(SocialError::Unavailable)?;
+            }
             let effective_after = context.load_config().unwrap_or(effective_after);
             (
                 effective_before,
@@ -998,11 +1497,23 @@ pub(crate) fn change_conversation_scope_waiting_with(
     let stopped = tracker.wait(limit);
     result.map(|mut reply| {
         if !stopped {
-            reply["sessionStops"] =
-                json!("unfinished: check the retired sessions' tasks");
+            reply["sessionStops"] = json!("unfinished: check the retired sessions' tasks");
         }
         reply
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_ACCESS_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce(&str)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fire_before_access_publish(scope: &str) {
+    if let Some(hook) = BEFORE_ACCESS_PUBLISH.with(|slot| slot.borrow_mut().take()) {
+        hook(scope);
+    }
 }
 
 #[cfg(test)]
@@ -1082,6 +1593,7 @@ struct PreparedConfigUndo {
     wake_changed: bool,
     unchanged_config: Value,
     planned: (Value, Option<String>, Option<String>),
+    affinity_sync: Option<AffinityScopeSync>,
 }
 
 struct PreparedIsolatedUndoBatch {
@@ -1090,6 +1602,7 @@ struct PreparedIsolatedUndoBatch {
     wake_changed: bool,
     unchanged_config: Value,
     planned: Option<(Value, Option<String>, Option<String>)>,
+    affinity_sync: Option<AffinityScopeSync>,
 }
 
 fn write_isolated_undo_target(
@@ -1317,9 +1830,9 @@ fn snapshot_isolated_undo_targets(
     for (f, (file, _)) in files.iter().zip(pending) {
         let (area, relative) =
             crate::console::isolated_audit_file(file).expect("declared file checked above");
-        let current_opt = context.read_optional_text(area, relative).map_err(|_| {
-            CommitError::plain(503, "selected runtime audit target is unavailable")
-        })?;
+        let current_opt = context
+            .read_optional_text(area, relative)
+            .map_err(|_| CommitError::plain(503, "selected runtime audit target is unavailable"))?;
         let snapshot = current_opt.as_ref().map(|text| text.as_bytes().to_vec());
         let current = current_opt.unwrap_or_default();
         let unchanged = if file == "config/config.json" {
@@ -1348,10 +1861,7 @@ fn prepare_isolated_config_undo(
     config_before: &Value,
 ) -> Result<PreparedConfigUndo, CommitError> {
     let current = raw_config_for_write(context).map_err(|err| {
-        CommitError::plain(
-            503,
-            format!("读取当前配置失败，未撤销：{}", err.message()),
-        )
+        CommitError::plain(503, format!("读取当前配置失败，未撤销：{}", err.message()))
     })?;
     let mut restored_config: Value =
         serde_json::from_str(old).map_err(|_| CommitError::plain(500, "备份内容不是合法 JSON"))?;
@@ -1374,23 +1884,43 @@ fn prepare_isolated_config_undo(
         .collect();
     let mut settings_kept = crate::settings::keep_registry_values(&current, &mut restored_config)
         .map_err(|key| {
-            CommitError::plain(
-                409,
-                format!(
-                    "the backup cannot keep the current value of {key}; nothing was undone"
-                ),
-            )
-        })?;
-    settings_kept.retain(|key| {
-        !crate::settings::find(key).is_some_and(|setting| setting.confirmed())
-    });
+        CommitError::plain(
+            409,
+            format!("the backup cannot keep the current value of {key}; nothing was undone"),
+        )
+    })?;
+    settings_kept
+        .retain(|key| !crate::settings::find(key).is_some_and(|setting| setting.confirmed()));
     let (after, load_error) = match context.effective_config_with(&restored_config, &previewed) {
         Ok(after) => (after, None),
         Err(error) => (json!({}), Some(format!("读取恢复后的配置失败：{error}"))),
     };
     let stored = !security.is_empty();
+    let mode = social_state::mode_checked(context).map_err(CommitError::from_social)?;
     let change = begin_access_change(context, config_before, &after, "audit-undo")?;
-    store_access_changes(context, security, &previewed, &change, "audit-undo")?;
+    let affinity_sync =
+        AffinityScopeSync::prepare(context, config_before, mode, config_before, &after, &[])
+            .and_then(|sync| {
+                if let Some(sync) = &sync {
+                    sync.mark_revoking_before_publish()?;
+                }
+                Ok(sync)
+            })
+            .map_err(|e| {
+                let _ = forget_access_change(context, &change);
+                CommitError::plain(503, e)
+            })?;
+    if let Err(err) = store_access_changes(context, security, &previewed, &change, "audit-undo") {
+        let mut commit_err: CommitError = err.into();
+        if let Some(sync) = &affinity_sync {
+            if !crate::settings::holds_any(context, &previewed).unwrap_or(true) {
+                if let Err(rb_err) = sync.rollback_revoking() {
+                    commit_err.message.push_str(&format!(" ({rb_err})"));
+                }
+            }
+        }
+        return Err(commit_err);
+    }
     let unchanged_config = if stored {
         Value::Null
     } else {
@@ -1398,9 +1928,19 @@ fn prepare_isolated_config_undo(
     };
     if let Err(err) = keep_stored_members(context, &mut restored_config) {
         let mut commit_err = CommitError::from_social(err);
-        commit_err
-            .message
-            .push_str(&settle_failed_write(context, &unchanged_config, &change));
+        let mut rolled_back = true;
+        if !stored && raw_config_object(context).is_ok_and(|cur| cur == unchanged_config) {
+            if let Some(sync) = &affinity_sync {
+                if let Err(rb_err) = sync.rollback_revoking() {
+                    commit_err.message.push_str(&format!(" ({rb_err})"));
+                    rolled_back = false;
+                }
+            }
+        }
+        if rolled_back {
+            let settled = settle_failed_write(context, &unchanged_config, &change);
+            commit_err.message.push_str(&settled);
+        }
         return Err(commit_err);
     }
     let wake_changed = current["socialV2"]["wake"] != restored_config["socialV2"]["wake"];
@@ -1408,7 +1948,19 @@ fn prepare_isolated_config_undo(
         Ok(text) => text,
         Err(e) => {
             let mut msg = e.to_string();
-            msg.push_str(&settle_failed_write(context, &unchanged_config, &change));
+            let mut rolled_back = true;
+            if !stored && raw_config_object(context).is_ok_and(|cur| cur == unchanged_config) {
+                if let Some(sync) = &affinity_sync {
+                    if let Err(rb_err) = sync.rollback_revoking() {
+                        msg.push_str(&format!(" ({rb_err})"));
+                        rolled_back = false;
+                    }
+                }
+            }
+            if rolled_back {
+                let settled = settle_failed_write(context, &unchanged_config, &change);
+                msg.push_str(&settled);
+            }
             return Err(CommitError::plain(500, msg));
         }
     };
@@ -1418,6 +1970,7 @@ fn prepare_isolated_config_undo(
         wake_changed,
         unchanged_config,
         planned: (after, load_error, change),
+        affinity_sync,
     })
 }
 
@@ -1433,6 +1986,7 @@ fn prepare_isolated_undo_targets(
     let mut wake_changed = false;
     let mut unchanged_config = Value::Null;
     let mut planned = None;
+    let mut affinity_sync = None;
     for ((file, old), (area, relative, snapshot)) in pending.into_iter().zip(snapshots) {
         let text = if file == "config/config.json" {
             let cfg = prepare_isolated_config_undo(context, &old, confirm, config_before)?;
@@ -1440,6 +1994,7 @@ fn prepare_isolated_undo_targets(
             wake_changed = cfg.wake_changed;
             unchanged_config = cfg.unchanged_config;
             planned = Some(cfg.planned);
+            affinity_sync = cfg.affinity_sync;
             cfg.text
         } else {
             old
@@ -1458,6 +2013,7 @@ fn prepare_isolated_undo_targets(
         wake_changed,
         unchanged_config,
         planned,
+        affinity_sync,
     })
 }
 
@@ -1467,6 +2023,7 @@ fn execute_isolated_undo_writes(
     pre_store_before: &str,
     planned: &Option<(Value, Option<String>, Option<String>)>,
     unchanged_config: &Value,
+    affinity_sync: Option<&AffinityScopeSync>,
     published_diff: &mut Option<ConfigDiff>,
 ) -> Result<Vec<String>, CommitError> {
     let write_result = write_undo_targets(
@@ -1479,7 +2036,13 @@ fn execute_isolated_undo_writes(
         },
     );
     match write_result {
-        Ok(restored) => Ok(restored),
+        Ok(restored) => {
+            if let Some(sync) = affinity_sync {
+                sync.mark_readmitted_after_publish()
+                    .map_err(|e| CommitError::with_diff(503, e, published_diff.take()))?;
+            }
+            Ok(restored)
+        }
         Err(mut failure) => {
             if failure
                 .rolled_back_files
@@ -1489,9 +2052,21 @@ fn execute_isolated_undo_writes(
                 *published_diff = None;
             }
             if let Some((_, _, change)) = planned.as_ref() {
-                failure
-                    .message
-                    .push_str(&settle_failed_write(context, unchanged_config, change));
+                let mut rolled_back = true;
+                if unchanged_config != &Value::Null
+                    && raw_config_object(context).is_ok_and(|cur| &cur == unchanged_config)
+                {
+                    if let Some(sync) = affinity_sync {
+                        if let Err(rb_err) = sync.rollback_revoking() {
+                            failure.message.push_str(&format!(" ({rb_err})"));
+                            rolled_back = false;
+                        }
+                    }
+                }
+                if rolled_back {
+                    let settled = settle_failed_write(context, unchanged_config, change);
+                    failure.message.push_str(&settled);
+                }
             }
             Err(CommitError::with_diff(
                 500,
@@ -1510,6 +2085,8 @@ fn commit_isolated_audit_undo(
     files: Vec<Value>,
 ) -> Result<CommitOutcome<Value>, CommitError> {
     let pending = validate_isolated_audit_backups(context, id, entry, &files)?;
+    let _restore_gate =
+        crate::restore::writer_gate_shared(context).map_err(|e| CommitError::plain(503, e))?;
     let interaction = crate::closed_agent::lock(context).map_err(|e| CommitError::plain(503, e))?;
     finish_pending_before_change(context, &interaction)?;
     let mut wake_error = None;
@@ -1529,6 +2106,7 @@ fn commit_isolated_audit_undo(
             &pre_store_before,
             &batch.planned,
             &batch.unchanged_config,
+            batch.affinity_sync.as_ref(),
             &mut published_diff,
         )?;
         if batch.wake_changed {
@@ -1540,7 +2118,11 @@ fn commit_isolated_audit_undo(
         Some(planned) => planned,
         None => match context.load_config() {
             Ok(after) => (after, None, None),
-            Err(error) => (json!({}), Some(format!("读取恢复后的配置失败：{error}")), None),
+            Err(error) => (
+                json!({}),
+                Some(format!("读取恢复后的配置失败：{error}")),
+                None,
+            ),
         },
     };
     let (revoked, mut failures) = finish_access_change(
@@ -1664,9 +2246,12 @@ pub(crate) fn redact_setting(path: &str, value: Value) -> Value {
                 })
                 .collect(),
         ),
-        Value::Array(items) => {
-            Value::Array(items.into_iter().map(|item| redact_setting(path, item)).collect())
-        }
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| redact_setting(path, item))
+                .collect(),
+        ),
         other => other,
     }
 }
@@ -1818,7 +2403,8 @@ pub(crate) fn settings_action(
         .unwrap_or("")
         .trim()
         .to_string();
-    if let Some(setting) = crate::settings::chat_setting(&path).filter(|_| !setting_is_secret(&path))
+    if let Some(setting) =
+        crate::settings::chat_setting(&path).filter(|_| !setting_is_secret(&path))
     {
         let value = b.get("value").cloned().unwrap_or(Value::Null);
         let applied = crate::settings::apply(context, setting.key, &value, "owner", "chat")
@@ -2080,7 +2666,10 @@ mod tests {
             worker.join().unwrap()
         });
         let outcome = outcome.unwrap();
-        assert_eq!(outcome.value["changed"], json!(["allow.groups", "rollout.rustGroups"]));
+        assert_eq!(
+            outcome.value["changed"],
+            json!(["allow.groups", "rollout.rustGroups"])
+        );
         assert!(outcome.config_diff.is_some());
 
         // Held closed_agent lock blocks access commits before touching config_gate or store_gate.
@@ -2190,7 +2779,9 @@ mod tests {
         .unwrap();
         drop(gate);
         assert_eq!(outcome.value["changed"], true);
-        let chat_diff = outcome.config_diff.expect("chat settings write returns diff");
+        let chat_diff = outcome
+            .config_diff
+            .expect("chat settings write returns diff");
         assert_ne!(chat_diff.before, chat_diff.after);
         assert!(chat_diff.after.contains("4500"));
         let state = context.read_social_state().unwrap();
@@ -2199,12 +2790,21 @@ mod tests {
             4500
         );
 
-        for secret in ["webSearch.apiKey", "harness.apiKey", "security.outboundGuard"] {
+        for secret in [
+            "webSearch.apiKey",
+            "harness.apiKey",
+            "security.outboundGuard",
+        ] {
             assert!(setting_is_secret(secret), "{secret}");
             assert_eq!(
-                settings_action("settings-get", &json!({"settingKey": secret}), &cfg, &context)
-                    .unwrap_err()
-                    .0,
+                settings_action(
+                    "settings-get",
+                    &json!({"settingKey": secret}),
+                    &cfg,
+                    &context
+                )
+                .unwrap_err()
+                .0,
                 403
             );
         }
@@ -2262,11 +2862,9 @@ mod tests {
         let original = std::fs::read_to_string(root.0.join("config/config.json")).unwrap();
         let mut updated: Value = serde_json::from_str(&original).unwrap();
         updated["notes"] = json!("after-edit");
-        let diff = write_selected_config_text(
-            &context,
-            &serde_json::to_string_pretty(&updated).unwrap(),
-        )
-        .unwrap();
+        let diff =
+            write_selected_config_text(&context, &serde_json::to_string_pretty(&updated).unwrap())
+                .unwrap();
 
         std::fs::create_dir_all(root.0.join("data/audit/blobs/tx-1")).unwrap();
         std::fs::write(
@@ -2287,29 +2885,19 @@ mod tests {
                 "afterRegistryFreeSha": crate::console::config_registry_free_sha(&diff.after),
             }]
         });
-        std::fs::write(
-            root.0.join("data/audit/audit.jsonl"),
-            format!("{entry}\n"),
-        )
-        .unwrap();
+        std::fs::write(root.0.join("data/audit/audit.jsonl"), format!("{entry}\n")).unwrap();
 
         // Concurrent modification after the recorded SHA must be refused with 409.
         updated["notes"] = json!("newer-edit");
-        write_selected_config_text(
-            &context,
-            &serde_json::to_string_pretty(&updated).unwrap(),
-        )
-        .unwrap();
+        write_selected_config_text(&context, &serde_json::to_string_pretty(&updated).unwrap())
+            .unwrap();
         let stale = commit_audit_undo(&context, &json!({ "id": "tx-1" }).to_string()).unwrap_err();
         assert_eq!(stale.status, 409);
 
         // Restoring matching `afterRegistryFreeSha` succeeds and returns the undo ConfigDiff.
         let matching: Value = serde_json::from_str(&diff.after).unwrap();
-        write_selected_config_text(
-            &context,
-            &serde_json::to_string_pretty(&matching).unwrap(),
-        )
-        .unwrap();
+        write_selected_config_text(&context, &serde_json::to_string_pretty(&matching).unwrap())
+            .unwrap();
         let undo = commit_audit_undo(&context, &json!({ "id": "tx-1" }).to_string()).unwrap();
         assert_eq!(undo.value["ok"], true);
         let undo_diff = undo.config_diff.expect("audit undo returns ConfigDiff");
@@ -2402,8 +2990,8 @@ mod tests {
             &cfg_current,
             true,
         );
-        let err = commit_audit_undo(&ctx_keep, &json!({ "id": "tx-keep-409" }).to_string())
-            .unwrap_err();
+        let err =
+            commit_audit_undo(&ctx_keep, &json!({ "id": "tx-keep-409" }).to_string()).unwrap_err();
         assert_eq!(err.status, 409);
         assert!(err.message.contains("reply.wakeQuietMs"), "{}", err.message);
         assert_eq!(
@@ -2486,10 +3074,14 @@ mod tests {
                 "injected config failure".into(),
             ))
         });
-        let err = commit_audit_undo(&ctx_a, &json!({ "id": "tx-rb-role" }).to_string())
-            .unwrap_err();
+        let err =
+            commit_audit_undo(&ctx_a, &json!({ "id": "tx-rb-role" }).to_string()).unwrap_err();
         assert_eq!(err.status, 500);
-        assert!(err.message.contains("injected config failure"), "{}", err.message);
+        assert!(
+            err.message.contains("injected config failure"),
+            "{}",
+            err.message
+        );
         assert!(err.config_diff.is_none());
         assert_eq!(
             std::fs::read_to_string(root_a.0.join("data/role-map.json")).unwrap(),
@@ -2517,8 +3109,8 @@ mod tests {
                 "injected config failure".into(),
             ))
         });
-        let err = commit_audit_undo(&ctx_a, &json!({ "id": "tx-rb-remove" }).to_string())
-            .unwrap_err();
+        let err =
+            commit_audit_undo(&ctx_a, &json!({ "id": "tx-rb-remove" }).to_string()).unwrap_err();
         assert_eq!(err.status, 500);
         assert!(
             !root_a.0.join("data/role-map.json").exists(),
@@ -2565,13 +3157,18 @@ mod tests {
             false,
         );
         ISOLATED_UNDO_WRITE_FAIL.with(|slot| {
-            *slot.borrow_mut() =
-                Some(("data/role-map.json".into(), "injected role-map failure".into()))
+            *slot.borrow_mut() = Some((
+                "data/role-map.json".into(),
+                "injected role-map failure".into(),
+            ))
         });
-        let err = commit_audit_undo(&ctx_b, &json!({ "id": "tx-rb-cfg" }).to_string())
-            .unwrap_err();
+        let err = commit_audit_undo(&ctx_b, &json!({ "id": "tx-rb-cfg" }).to_string()).unwrap_err();
         assert_eq!(err.status, 500);
-        assert!(err.message.contains("injected role-map failure"), "{}", err.message);
+        assert!(
+            err.message.contains("injected role-map failure"),
+            "{}",
+            err.message
+        );
         assert!(
             err.config_diff.is_none(),
             "rolled-back config.json must not report a published ConfigDiff"
@@ -2591,7 +3188,10 @@ mod tests {
             false,
             "wake reconciliation must not run when a later file write fails"
         );
-        let pending_file = root_b.0.join("data").join(social_state::PENDING_REVOCATIONS);
+        let pending_file = root_b
+            .0
+            .join("data")
+            .join(social_state::PENDING_REVOCATIONS);
         let pending: Value = if pending_file.exists() {
             serde_json::from_slice(&std::fs::read(&pending_file).unwrap()).unwrap()
         } else {
@@ -2649,8 +3249,8 @@ mod tests {
             true,
         );
 
-        let outcome = commit_audit_undo(&context, &json!({ "id": "tx-multi-happy" }).to_string())
-            .unwrap();
+        let outcome =
+            commit_audit_undo(&context, &json!({ "id": "tx-multi-happy" }).to_string()).unwrap();
         assert_eq!(outcome.value["ok"], true);
         assert_eq!(
             outcome.value["restored"],
@@ -2667,7 +3267,9 @@ mod tests {
         assert_eq!(restored_cfg["notes"], "before-edit");
         assert_eq!(restored_cfg["consoleToken"], live_token);
         assert_eq!(restored_cfg["socialV2"]["wake"]["recommendedPoke"], true);
-        let diff = outcome.config_diff.expect("multi-file undo returns ConfigDiff");
+        let diff = outcome
+            .config_diff
+            .expect("multi-file undo returns ConfigDiff");
         assert_eq!(diff.before, cfg_current);
         assert_eq!(
             context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"]
@@ -2675,5 +3277,554 @@ mod tests {
             true,
             "wake reconciliation runs after all files are written"
         );
+    }
+
+    #[test]
+    fn affinity_revocation_at_publication_boundary_rejects_pending_scorer() {
+        let (_root, context) = fixture(
+            "affinity-revoke-boundary",
+            json!({
+                "ownerQQ": 7001,
+                "allow": { "groups": [42], "private": [7001] },
+                "rollout": { "enabled": true, "rustGroups": ["group:42"] }
+            }),
+        );
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let expected_gen = store
+            .current_admission_generation("group:42")
+            .unwrap()
+            .unwrap();
+        drop(store);
+
+        let saw_boundary = Arc::new(AtomicBool::new(false));
+        let saw_boundary_hook = Arc::clone(&saw_boundary);
+        let scorer_ctx = context.clone();
+        let scorer_cfg = cfg.clone();
+        BEFORE_ACCESS_PUBLISH.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |scope| {
+                assert_eq!(scope, "group:42");
+                saw_boundary_hook.store(true, Ordering::SeqCst);
+                let store =
+                    crate::memory::open_store_under_gate(&scorer_ctx, &scorer_cfg, None).unwrap();
+                assert_eq!(
+                    store.current_admission_generation("group:42").unwrap(),
+                    None,
+                    "scope must already be revoking before publication"
+                );
+                let outcome = store
+                    .apply_automated_affinity_update(
+                        "1001",
+                        "group:42",
+                        "turn-boundary-1",
+                        5,
+                        expected_gen,
+                        0,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    outcome,
+                    crate::memory::AffinityUpdateOutcome::Rejected(
+                        crate::memory::AffinityRejectReason::ScopeRevokingOrGenerationMismatch
+                    )
+                );
+            }));
+        });
+
+        let outcome = commit_conversation_scope(
+            &context,
+            &json!({ "conversation": "group:42", "action": "remove", "confirm": true }),
+        )
+        .unwrap();
+        assert!(saw_boundary.load(Ordering::SeqCst));
+        assert_eq!(outcome.value["action"], "remove");
+
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let aff = store
+            .for_reader("group:42")
+            .affinity_for_person("1001")
+            .unwrap();
+        assert_eq!(aff.score, 50);
+        assert_eq!(aff.version, 0);
+        assert_eq!(
+            store.scope_update_count("group:42").unwrap(),
+            0,
+            "rejected scorer must not write person_affinity_updates"
+        );
+    }
+
+    #[test]
+    fn affinity_revoke_and_readmit_while_pending_rejects_stale_scorer() {
+        let (_root, context) = fixture(
+            "affinity-revoke-readmit",
+            json!({
+                "ownerQQ": 7001,
+                "allow": { "groups": [42], "private": [7001] },
+                "rollout": { "enabled": true, "rustGroups": ["group:42"] }
+            }),
+        );
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let expected_gen = store
+            .current_admission_generation("group:42")
+            .unwrap()
+            .unwrap();
+        drop(store);
+
+        // Revoke then re-admit group:42 while async scorer still holds `expected_gen`.
+        commit_conversation_scope(
+            &context,
+            &json!({ "conversation": "group:42", "action": "remove", "confirm": true }),
+        )
+        .unwrap();
+        commit_conversation_scope(
+            &context,
+            &json!({ "conversation": "group:42", "action": "admit", "confirm": true }),
+        )
+        .unwrap();
+
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let current_gen = store
+            .current_admission_generation("group:42")
+            .unwrap()
+            .expect("re-admitted scope must be active");
+        assert!(current_gen > expected_gen);
+        let outcome = store
+            .apply_automated_affinity_update(
+                "1001",
+                "group:42",
+                "turn-stale-after-readmit",
+                4,
+                expected_gen,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            crate::memory::AffinityUpdateOutcome::Rejected(
+                crate::memory::AffinityRejectReason::ScopeRevokingOrGenerationMismatch
+            )
+        );
+        let aff = store
+            .for_reader("group:42")
+            .affinity_for_person("1001")
+            .unwrap();
+        assert_eq!(aff.score, 50);
+        assert_eq!(aff.version, 0);
+        assert_eq!(
+            store.scope_update_count("group:42").unwrap(),
+            0,
+            "stale scorer after revoke+readmit must not write person_affinity_updates"
+        );
+    }
+
+    #[test]
+    fn affinity_revocation_rollback_advances_generation_to_active() {
+        let (_root, context) = fixture(
+            "affinity-revoke-rollback",
+            json!({
+                "ownerQQ": 7001,
+                "allow": { "groups": [42], "private": [7001] },
+                "rollout": { "enabled": true, "rustGroups": ["group:42"] }
+            }),
+        );
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let gen_before = store
+            .current_admission_generation("group:42")
+            .unwrap()
+            .unwrap();
+        assert_eq!(gen_before, 1);
+        drop(store);
+
+        let value = json!([]);
+        let change = crate::settings::Change::Set {
+            key: "allow.groups",
+            value: &value,
+        };
+        let err = commit_access_setting_change(
+            &context,
+            &|| {
+                acquire_gate(&context)
+                    .map(Some)
+                    .map_err(SocialError::into_http)
+            },
+            &change,
+            || Err((503, "simulated store write failure".into())),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 503);
+
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let gen_after_rollback = store
+            .current_admission_generation("group:42")
+            .unwrap()
+            .expect("rolled-back revocation must restore active state");
+        assert!(
+            gen_after_rollback > gen_before,
+            "rollback must advance generation beyond {gen_before}, got {gen_after_rollback}"
+        );
+        let stale = store
+            .apply_automated_affinity_update(
+                "1001",
+                "group:42",
+                "turn-stale-pre-rollback",
+                3,
+                gen_before,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            stale,
+            crate::memory::AffinityUpdateOutcome::Rejected(
+                crate::memory::AffinityRejectReason::ScopeRevokingOrGenerationMismatch
+            )
+        );
+        let fresh = store
+            .apply_automated_affinity_update(
+                "1001",
+                "group:42",
+                "turn-fresh-post-rollback",
+                3,
+                gen_after_rollback,
+                0,
+            )
+            .unwrap();
+        assert!(matches!(
+            fresh,
+            crate::memory::AffinityUpdateOutcome::Applied(_)
+        ));
+    }
+
+    #[test]
+    fn implicitly_admitted_scope_with_no_prior_affinity_is_fenced_on_whitelist_revocation() {
+        let (_root, context) = fixture(
+            "affinity-implicit-admit",
+            json!({
+                "ownerQQ": 7001,
+                "allowAllWhenEmpty": true,
+                "allow": { "groups": [], "private": [] }
+            }),
+        );
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let expected_gen = store
+            .current_admission_generation("group:99")
+            .unwrap()
+            .unwrap();
+        drop(store);
+
+        // Restrict allow.groups to [100] -> implicitly admitted group:99 loses access even with no affinity row.
+        commit_whitelist(
+            &context,
+            &json!({ "allow": { "groups": [100], "private": [7001] }, "confirm": true }),
+        )
+        .unwrap();
+
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        assert_eq!(
+            store.current_admission_generation("group:99").unwrap(),
+            None,
+            "implicitly admitted scope must be fenced upon revocation"
+        );
+        let outcome = store
+            .apply_automated_affinity_update(
+                "1001",
+                "group:99",
+                "turn-implicit-1",
+                4,
+                expected_gen,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            crate::memory::AffinityUpdateOutcome::Rejected(
+                crate::memory::AffinityRejectReason::ScopeRevokingOrGenerationMismatch
+            )
+        );
+        assert_eq!(store.scope_update_count("group:99").unwrap(), 0);
+    }
+
+    #[test]
+    fn implicit_scope_registration_serializes_with_whitelist_revocation_across_publication_interval(
+    ) {
+        let (_root, context) = fixture(
+            "affinity-implicit-serialize",
+            json!({
+                "ownerQQ": 7001,
+                "allowAllWhenEmpty": true,
+                "allow": { "groups": [], "private": [] }
+            }),
+        );
+        let cfg = context.load_config().unwrap();
+        // Ensure memory.db exists with ZERO rows for group:99.
+        drop(crate::memory::open_store(&context, &cfg).unwrap());
+
+        let (tx_pause, rx_pause) = std::sync::mpsc::sync_channel::<()>(1);
+        let (tx_resume, rx_resume) = std::sync::mpsc::sync_channel::<()>(1);
+        let (tx_contended, rx_contended) = std::sync::mpsc::sync_channel::<()>(1);
+        let ctx_bg = context.clone();
+        let cfg_bg = cfg.clone();
+
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                BEFORE_ACCESS_PUBLISH.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |scope| {
+                        assert_eq!(scope, "whitelist");
+                        tx_pause.send(()).unwrap();
+                        rx_resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }));
+                });
+                commit_whitelist(
+                    &context,
+                    &json!({ "allow": { "groups": [100], "private": [7001] }, "confirm": true }),
+                )
+            });
+
+            rx_pause.recv_timeout(Duration::from_secs(10)).unwrap();
+            let reader = s.spawn(move || {
+                let store = crate::memory::open_store(&ctx_bg, &cfg_bg).unwrap();
+                crate::conversation_state::on_gate_contention(move || {
+                    let _ = tx_contended.try_send(());
+                });
+                crate::social_state::capture_affinity_generation(&ctx_bg, &store, "group:99")
+                    .unwrap()
+            });
+
+            let contended = rx_contended.recv_timeout(Duration::from_secs(10));
+            tx_resume.send(()).unwrap();
+            contended.expect(
+                "capture_affinity_generation must contend on config_gate during whitelist publication",
+            );
+            writer.join().unwrap().unwrap();
+            let captured = reader.join().unwrap();
+            assert_eq!(
+                captured, None,
+                "after serialized revocation completes, implicit scope must not register generation 1"
+            );
+        });
+
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let rejected = store
+            .apply_automated_affinity_update("1001", "group:99", "turn-serialized-race", 4, 1, 0)
+            .unwrap();
+        assert_eq!(
+            rejected,
+            crate::memory::AffinityUpdateOutcome::Rejected(
+                crate::memory::AffinityRejectReason::ScopeRevokingOrGenerationMismatch
+            )
+        );
+        assert_eq!(store.scope_update_count("group:99").unwrap(), 0);
+    }
+
+    #[test]
+    fn t570_snowluma_endpoint_persists_authoritatively_to_settings_db_with_redacted_audit() {
+        let (_root, context) = fixture(
+            "snowluma-settings-db",
+            json!({
+                "snowluma": {
+                    "accessToken": "stale-token-570",
+                    "wsUrl": "ws://127.0.0.1:3001",
+                    "httpUrl": "http://127.0.0.1:3000"
+                }
+            }),
+        );
+        let healed_token = "healed-secret-token-570";
+        let changed = persist_snowluma_endpoint(
+            &context,
+            healed_token,
+            None,
+            Some("ws://127.0.0.1:3011"),
+            Some("http://127.0.0.1:3010"),
+        )
+        .expect("persist_snowluma_endpoint succeeds");
+        assert_eq!(changed, vec!["accessToken", "wsUrl", "httpUrl"]);
+
+        let db_path = context.data_dir().join("settings.db");
+        assert!(
+            db_path.exists(),
+            "Step 1 must commit SnowLuma credentials/endpoints into settings.db"
+        );
+        let conn = rusqlite::Connection::open(&db_path).expect("open settings.db");
+        let stored_token: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='snowluma.accessToken'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("settings row for snowluma.accessToken");
+        assert_eq!(serde_json::from_str::<Value>(&stored_token).unwrap(), json!(healed_token));
+
+        let stored_ws: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='snowluma.wsUrl'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("settings row for snowluma.wsUrl");
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored_ws).unwrap(),
+            json!("ws://127.0.0.1:3011")
+        );
+
+        let stored_http: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='snowluma.httpUrl'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("settings row for snowluma.httpUrl");
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored_http).unwrap(),
+            json!("http://127.0.0.1:3010")
+        );
+
+        let (audit_old, audit_new): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT old_value, new_value FROM settings_audit WHERE key='snowluma.accessToken' ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("audit row for snowluma.accessToken");
+        assert!(
+            audit_old.as_deref().is_none_or(|v| !v.contains(healed_token) && !v.contains("stale-token-570")),
+            "audit old_value must not leak raw token: {audit_old:?}"
+        );
+        assert_eq!(
+            audit_new.as_deref(),
+            Some("\"(已隐藏)\""),
+            "audit new_value must use (已隐藏) redaction parity"
+        );
+
+        let hashes: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='__scrubbed.knownSecretHashes'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("secret hash metadata recorded in settings.db");
+        assert!(hashes.contains(&format!("{}", healed_token.len())), "{hashes}");
+        let has_ws_row: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE key='snowluma.wsAccessToken')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query snowluma.wsAccessToken");
+        assert!(!has_ws_row, "single-token persist must not write snowluma.wsAccessToken");
+    }
+
+    #[test]
+    fn t570_snowluma_split_credentials_persist_reconcile_and_stay_secret() {
+        let (root, context) = fixture(
+            "snowluma-split-cred",
+            json!({
+                "snowluma": {
+                    "accessToken": "stale-http-570",
+                    "wsAccessToken": "stale-ws-570",
+                    "wsUrl": "ws://127.0.0.1:3001",
+                    "httpUrl": "http://127.0.0.1:3000"
+                },
+                "harness": {
+                    "routes": [
+                        { "id": "r-plain", "model": "gpt-4o" }
+                    ]
+                }
+            }),
+        );
+        let healed_http = "healed-http-secret-570-alpha";
+        let healed_ws = "healed-ws-secret-570-bravo";
+        let changed = persist_snowluma_endpoint(
+            &context,
+            healed_http,
+            Some(healed_ws),
+            Some("ws://127.0.0.1:3011"),
+            Some("http://127.0.0.1:3010"),
+        )
+        .expect("persist_snowluma_endpoint succeeds");
+        assert_eq!(
+            changed,
+            vec!["accessToken", "wsUrl", "httpUrl", "wsAccessToken"]
+        );
+
+        let db_path = context.data_dir().join("settings.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open settings.db");
+        for (key, expected) in [
+            ("snowluma.accessToken", healed_http),
+            ("snowluma.wsAccessToken", healed_ws),
+        ] {
+            let stored: String = conn
+                .query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
+                    row.get(0)
+                })
+                .expect("settings row");
+            assert_eq!(serde_json::from_str::<Value>(&stored).unwrap(), json!(expected));
+
+            let (audit_old, audit_new): (Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT old_value, new_value FROM settings_audit WHERE key=?1 ORDER BY id DESC LIMIT 1",
+                    [key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("audit row");
+            let combined = format!(
+                "{} {}",
+                audit_old.as_deref().unwrap_or(""),
+                audit_new.as_deref().unwrap_or("")
+            );
+            assert!(
+                !combined.contains(healed_http)
+                    && !combined.contains(healed_ws)
+                    && !combined.contains("stale-http-570")
+                    && !combined.contains("stale-ws-570"),
+                "settings_audit leaked token for {key}: {combined}"
+            );
+            assert_eq!(audit_new.as_deref(), Some("\"(已隐藏)\""));
+        }
+        drop(conn);
+
+        // Secret collectors and settings/history/models surfaces must hide both tokens.
+        let stored_secrets = crate::settings::stored_secrets(&context).unwrap();
+        assert!(stored_secrets.contains(&healed_http.to_string()));
+        assert!(stored_secrets.contains(&healed_ws.to_string()));
+
+        let cfg_loaded = context.load_config().unwrap();
+        let collected = crate::model_view::collect_secrets(&context, &cfg_loaded);
+        assert!(collected.contains(&healed_http.to_string()));
+        assert!(collected.contains(&healed_ws.to_string()));
+
+        let scrubbed = crate::model_view::scrub_secrets(
+            &format!("http={healed_http} ws={healed_ws}"),
+            &collected,
+        );
+        assert!(!scrubbed.contains(healed_http) && !scrubbed.contains(healed_ws), "{scrubbed}");
+
+        let settings_view = crate::settings::view(&context).unwrap().to_string();
+        assert!(!settings_view.contains(healed_http) && !settings_view.contains(healed_ws));
+
+        let history_view = crate::settings::history(&context, None, None, None)
+            .unwrap()
+            .to_string();
+        assert!(!history_view.contains(healed_http) && !history_view.contains(healed_ws));
+        assert!(!history_view.contains("stale-http-570") && !history_view.contains("stale-ws-570"));
+
+        let models_snap = crate::settings::models_snapshot(&context, |_| Vec::new()).unwrap();
+        let snap_secrets = models_snap.endpoint_snapshot.unwrap().all_secrets;
+        assert!(snap_secrets.contains(&healed_http.to_string()));
+        assert!(snap_secrets.contains(&healed_ws.to_string()));
+
+        // Simulate diverged config.json mirror and verify reconcile_snowluma_mirror restores both.
+        let cfg_path = root.0.join("config/config.json");
+        let mut stale_doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        stale_doc["snowluma"]["accessToken"] = json!("stale-http-570");
+        stale_doc["snowluma"]["wsAccessToken"] = json!("stale-ws-570");
+        std::fs::write(&cfg_path, stale_doc.to_string()).unwrap();
+
+        assert!(reconcile_snowluma_mirror(&context).expect("reconcile_snowluma_mirror"));
+        let repaired = context.load_config().unwrap();
+        assert_eq!(crate::onebot::access_token_from_config(&repaired), healed_http);
+        assert_eq!(crate::onebot::ws_token_from_config(&repaired), healed_ws);
     }
 }

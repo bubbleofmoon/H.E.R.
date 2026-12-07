@@ -1345,6 +1345,7 @@ fn handle_unread_from_state_with_auth(
     };
     let mut st = conv.to_value();
     agent::attach_receipts_conv(context, key, &conv, &mut st);
+    let messages = render_agent_voice_messages(context, None, is_agent, messages);
     Ok(json!({
         "ok": true,
         "key": key,
@@ -1567,12 +1568,32 @@ fn handle_recent_from_state_with_auth(
     };
     let mut st = conv.to_value();
     agent::attach_receipts_conv(context, key, &conv, &mut st);
+    let messages = render_agent_voice_messages(context, None, is_agent, messages);
     Ok(json!({
         "ok": true,
         "key": key,
         "messages": messages,
         "readThroughSeq": read_through_seq(&st),
     }))
+}
+
+fn render_agent_voice_messages(
+    context: &RuntimeContext,
+    fallback_cfg: Option<&Value>,
+    is_agent: bool,
+    messages: Vec<Value>,
+) -> Vec<Value> {
+    if !is_agent || !messages.iter().any(|m| m.get("voiceTranscript").is_some()) {
+        return messages;
+    }
+    let loaded = context.load_config().ok();
+    let Some(active_cfg) = loaded.as_ref().or(fallback_cfg) else {
+        return messages;
+    };
+    messages
+        .into_iter()
+        .map(|m| crate::voice_stt::render_message_with_cfg(active_cfg, &m).into_owned())
+        .collect()
 }
 
 fn recent_slice_bounds(len: usize, limit: f64, offset: f64) -> (usize, usize) {
@@ -3404,7 +3425,11 @@ pub(super) fn handle_wait_post(
     // reply 模式无论有没有「新到的」都要把基线之后的消息交出去（那是还没被回复的上下文）；
     // messages 模式只有真的等到了才算。
     let arrived = arrived && !pending.is_empty();
-    let new_messages = if reply_wait || arrived { pending } else { Vec::new() };
+    let new_messages = if reply_wait || arrived {
+        render_agent_voice_messages(context, Some(cfg), is_agent, pending)
+    } else {
+        Vec::new()
+    };
     let for_you = new_messages.iter().any(|m| m["forYou"] == true);
 
     let read_through = agent::through_of_conv(context, &key, &entry_conv);
@@ -5883,6 +5908,7 @@ pub(crate) fn send_approved_group(
             flavor: agent::SendFlavor::Direct,
             policy: GuardPolicy::ApprovedGroup { turn, authorized },
             resolved_quote: None,
+            can_forward: false,
         },
     )
 }
@@ -6659,7 +6685,7 @@ fn resume_send_batch(
     if batch.key != key {
         return Err((403, "发送批次不属于该会话".to_string()));
     }
-    if batch.kind != "text" {
+    if !matches!(batch.kind.as_str(), "text" | "forward") {
         return Err((409, "该批次不能作为文本恢复发送".to_string()));
     }
     if matches!(batch.purpose.as_str(), "approved-group" | "owner-interaction" | "owner-interaction-timeout") {
@@ -6668,6 +6694,7 @@ fn resume_send_batch(
     if batch.epoch != epoch {
         return Err((409, "旧回合结果拒绝：批次属于已失效的会话令牌".to_string()));
     }
+    let is_forward = batch.kind == "forward";
     let persona_failure = batch.purpose == crate::send_outbox::PERSONA_FAILURE_SEND;
     // Legacy intents remain append-only; use their canonical text for this execution and history.
     if !persona_failure {
@@ -6684,12 +6711,33 @@ fn resume_send_batch(
     let now = now_ms();
     let history = crate::recorded_send::History { ob, kind, id_s };
     for idx in batch.indices_where(|s| s.needs_verification()) {
-        let proof = if persona_failure {
-            crate::recorded_send::Proof::LiteralText(&batch.messages[idx])
+        let verified = if is_forward {
+            let digest = batch.forward_digest.as_deref().unwrap_or("");
+            let expected_ids = batch.forward_ids_for(idx);
+            // Legacy or unidentifiable forward batches lack any verifiable digest/ID and must
+            // stay Unknown rather than falling back to generic forward segment matching.
+            if digest.is_empty() && expected_ids.is_empty() {
+                None
+            } else {
+                let id_refs: Vec<&str> = expected_ids.iter().map(String::as_str).collect();
+                let proof = crate::recorded_send::Proof::Forward {
+                    digest,
+                    forward_ids: &id_refs,
+                };
+                recorded.confirm_from_history(idx, batch.verify_since(idx), &history, proof, &confirmed_ids)
+            }
         } else {
-            crate::recorded_send::Proof::Text(&batch.messages[idx])
+            let proof = if persona_failure {
+                crate::recorded_send::Proof::LiteralText(&batch.messages[idx])
+            } else {
+                crate::recorded_send::Proof::Text(&batch.messages[idx])
+            };
+            recorded.confirm_from_history(idx, batch.verify_since(idx), &history, proof, &confirmed_ids)
         };
-        if let Some((message_id, _)) = recorded.confirm_from_history(idx, batch.verify_since(idx), &history, proof, &confirmed_ids) {
+        if let Some((message_id, append_res)) = verified {
+            if let Err(err) = append_res {
+                return Err((503, format!("发送结果未能持久记录：{err}")));
+            }
             // One history message can confirm only one item.
             confirmed_ids.push(message_id);
             states[idx] = ItemState::Confirmed { message_id: Some(message_id), verified: true };
@@ -6705,14 +6753,14 @@ fn resume_send_batch(
         let mut out = progress_json(batch_id, &states);
         out["key"] = json!(key);
         let blocked = states.iter().any(|s| s.needs_verification());
-        out["ok"] = json!(!blocked && states.iter().all(|s| matches!(s, ItemState::Confirmed { .. })));
+        out["ok"] = json!(!blocked && !states.is_empty() && states.iter().all(|s| matches!(s, ItemState::Confirmed { .. })));
         if blocked {
             out["error"] = json!("没有可重发条目；未知结果需人工核查");
             return Ok((409, out));
         }
         return Ok((200, out));
     }
-    if persona_failure {
+    if persona_failure || is_forward {
         return Err((409, "该批次不能恢复发送".to_string()));
     }
     send_guard(context, cfg, key, &epoch)?;
@@ -6885,8 +6933,15 @@ fn send_message_inner(
             ));
         }
     }
-    let messages = agent::prepare_text_batch(context, cfg, messages, "send-message")?;
     let storage_key = canonical_v2_key(&key).ok_or((400, format!("无效的会话 key：{key}")))?;
+    let (messages, can_forward) = agent::prepare_send_messages(
+        context,
+        cfg,
+        &storage_key,
+        messages,
+        reply_ref.is_empty() && at_user.is_none(),
+        "send-message",
+    )?;
     let call = agent::SendCall {
         key: &storage_key,
         kind,
@@ -6900,6 +6955,7 @@ fn send_message_inner(
         flavor: agent::SendFlavor::Message,
         policy: GuardPolicy::Reserved2,
         resolved_quote: None,
+        can_forward,
     };
     let (status, mut out) = agent::execute_send(context, cfg, &call)?;
     out["key"] = json!(key);
@@ -7143,6 +7199,7 @@ pub(crate) fn say_voice_fallback_text(
         flavor: agent::SendFlavor::Message,
         policy: GuardPolicy::Reserved2,
         resolved_quote: None,
+        can_forward: false,
     };
     match agent::execute_send(context, cfg, &call) {
         Ok((status, out)) => (status, out),
@@ -7950,6 +8007,7 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
             "ok": true,
             "pid": std::process::id(),
             "port": context.console_port().unwrap_or(*CONSOLE_PORT.get().unwrap_or(&DEFAULT_PORT)),
+            "gateway": crate::gateway_health::published_status_for(context, cfg),
         });
         if crate::restore::recovery_pending(context) {
             payload["ok"] = json!(false);
@@ -7960,6 +8018,8 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
         if !runtime.is_null() {
             payload["runtime"] = runtime;
         }
+        payload["quotaBackoff"] =
+            crate::quota_backoff::status_json(context, cfg, crate::parity_clock::now_ms() as i64);
         return (
             200,
             "application/json; charset=utf-8".to_string(),
@@ -8235,6 +8295,11 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
                             json!({ "ok": false, "error": message }).to_string(),
                         );
                     }
+                    payload["quotaBackoff"] = crate::quota_backoff::status_json(
+                        context,
+                        cfg,
+                        crate::parity_clock::now_ms() as i64,
+                    );
                     payload
                 }
                 Err(_) => {
@@ -8245,7 +8310,7 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
                     );
                 }
             };
-            (200, "application/json; charset=utf-8".to_string(), agent::finish_status(caller, payload).to_string())
+            (200, "application/json; charset=utf-8".to_string(), agent::finish_status(caller, cfg, payload).to_string())
         }
         ("GET", "/api/socialV2/state") => {
             let key = req
@@ -12252,7 +12317,7 @@ pub(super) mod tests {
             "accessToken": "fixture-gw-http-secret",
             "wsAccessToken": "fixture-gw-ws-secret",
         });
-        cfg["snowluma"] = json!({"httpUrl": "http://127.0.0.1:3000", "accessToken": "fixture-sl-secret"});
+        cfg["snowluma"] = json!({"httpUrl": "http://127.0.0.1:3000", "accessToken": "fixture-sl-secret", "wsAccessToken": "fixture-sl-ws-secret"});
         cfg["webSearch"] = json!({"provider": "bing", "apiKey": "fixture-search-cfg-secret"});
         cfg["relay"] = json!({
             "credentials": {"0": "fixture-relay-cred"},
@@ -12292,6 +12357,7 @@ pub(super) mod tests {
             "gateway.accessToken",
             "gateway.wsAccessToken",
             "snowluma.accessToken",
+            "snowluma.wsAccessToken",
             "relay.credentials",
             "relay.credentials.0",
             "relay.auth.bearer_token",
@@ -12312,6 +12378,7 @@ pub(super) mod tests {
             "fixture-gw-http-secret",
             "fixture-gw-ws-secret",
             "fixture-sl-secret",
+            "fixture-sl-ws-secret",
             "fixture-search-cfg-secret",
             "fixture-relay-cred",
             "fixture-bearer-cred",
@@ -18760,6 +18827,149 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn seam4_memory_person_affinity_routes_enforce_admin_bounds_and_version_conflicts() {
+        let (_root, context) = fixture_runtime("seam4 person affinity", TOKEN);
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        store
+            .for_reader("group:7002")
+            .save_card_version(&crate::memory::DigestCardWrite {
+                person_id: "5001",
+                scope: "group:7002",
+                summary: "喜欢喝乌龙茶",
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:1"),
+                evidence: &[crate::memory::CardEvidenceInput {
+                    conversation: "group:7002".into(),
+                    scope: "group".into(),
+                    message_seq: Some(3),
+                    quote: "今天泡了冷泡乌龙茶".into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+        drop(store);
+
+        // Agent token and unauthenticated callers must be rejected on POST /api/memory/person/affinity.
+        let (agent_status, _) = agent_request(
+            &context,
+            "POST",
+            "/api/memory/person/affinity",
+            Some(&json!({"person": "5001", "scope": "group:7002", "action": "set", "score": 70})),
+            "agent-tok",
+        );
+        assert_eq!(agent_status, 403, "agent credential must not mutate affinity");
+        let unauth_req = Request {
+            method: "POST".into(),
+            path: "/api/memory/person/affinity".into(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: json!({"person": "5001", "scope": "group:7002", "action": "set", "score": 70})
+                .to_string(),
+            body_too_large: false,
+        };
+        assert_eq!(route_test(&unauth_req, &cfg, &context).0, 401);
+
+        // GET /api/memory/people and GET /api/memory/person include default neutral affinity.
+        let (status, list) = admin_request(&context, "GET", "/api/memory/people", None);
+        assert_eq!(status, 200, "{list}");
+        assert_eq!(list["people"][0]["affinity"]["score"], 50);
+        assert_eq!(list["people"][0]["affinity"]["band"], "普通");
+        assert_eq!(list["people"][0]["affinity"]["pinned"], false);
+        assert_eq!(list["people"][0]["affinity"]["version"], 0);
+
+        let (status, detail) = admin_request(
+            &context,
+            "GET",
+            "/api/memory/person?person=5001&scope=group:7002",
+            None,
+        );
+        assert_eq!(status, 200, "{detail}");
+        assert_eq!(detail["affinity"]["score"], 50);
+        assert_eq!(detail["affinity"]["band"], "普通");
+
+        // Invalid score bounds return 400.
+        let (bad_status, _) = admin_request(
+            &context,
+            "POST",
+            "/api/memory/person/affinity",
+            Some(&json!({"person": "5001", "scope": "group:7002", "action": "set", "score": 101})),
+        );
+        assert_eq!(bad_status, 400);
+
+        // Set score to 76 (亲近) with expectedVersion: 0 -> version 1.
+        let (status, set_res) = admin_request(
+            &context,
+            "POST",
+            "/api/memory/person/affinity",
+            Some(&json!({
+                "person": "5001",
+                "scope": "group:7002",
+                "action": "set",
+                "score": 76,
+                "expectedVersion": 0
+            })),
+        );
+        assert_eq!(status, 200, "{set_res}");
+        assert_eq!(set_res["affinity"]["score"], 76);
+        assert_eq!(set_res["affinity"]["band"], "亲近");
+        assert_eq!(set_res["affinity"]["version"], 1);
+        assert!(set_res["affinity"].get("reason").is_none());
+
+        // Stale expectedVersion returns 409 conflict.
+        let (conflict_status, _) = admin_request(
+            &context,
+            "POST",
+            "/api/memory/person/affinity",
+            Some(&json!({
+                "person": "5001",
+                "scope": "group:7002",
+                "action": "set",
+                "score": 82,
+                "expectedVersion": 0
+            })),
+        );
+        assert_eq!(conflict_status, 409);
+
+        // Pin true -> version 2, then reset to 50 -> version 3 (preserving pin).
+        let (status, pin_res) = admin_request(
+            &context,
+            "POST",
+            "/api/memory/person/affinity",
+            Some(&json!({
+                "person": "5001",
+                "scope": "group:7002",
+                "action": "pin",
+                "pinned": true,
+                "expectedVersion": 1
+            })),
+        );
+        assert_eq!(status, 200, "{pin_res}");
+        assert_eq!(pin_res["affinity"]["pinned"], true);
+        assert_eq!(pin_res["affinity"]["version"], 2);
+
+        let (status, reset_res) = admin_request(
+            &context,
+            "POST",
+            "/api/memory/person/affinity",
+            Some(&json!({
+                "person": "5001",
+                "scope": "group:7002",
+                "action": "reset",
+                "expectedVersion": 2
+            })),
+        );
+        assert_eq!(status, 200, "{reset_res}");
+        assert_eq!(reset_res["affinity"]["score"], 50);
+        assert_eq!(reset_res["affinity"]["band"], "普通");
+        assert_eq!(reset_res["affinity"]["pinned"], true);
+        assert_eq!(reset_res["affinity"]["version"], 3);
+    }
+
+    #[test]
     fn key_in_allowlist_handles_number_and_string_ids() {
         // 线上 allow.groups 是数字、allow.private 是字符串，两种都得认。
         let c = json!({
@@ -18931,6 +19141,75 @@ pub(super) mod tests {
         assert_eq!(v["ownerQQ"], 7001);
         assert_eq!(v["allowGroups"][0], "7002");
         assert_eq!(v["socialV2Paused"], false);
+    }
+
+    #[test]
+    fn quota_backoff_status_on_health_and_status_routes_with_zero_secrets() {
+        let (root, context) = fixture_runtime("status-qb", "fixture-status-qb-tok");
+        let cfg_path = root.0.join("config/config.json");
+        let mut c: Value = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+        c["time"] = json!({ "zone": "Asia/Shanghai" });
+        c["socialV2"] = json!({
+            "quotaBackoff": {
+                "baseMs": 60_000,
+                "maxMs": 300_000,
+                "dailyTokensCap": 100,
+                "sleepMultiplier": 3.0
+            }
+        });
+        std::fs::write(&cfg_path, serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(root.0.join("config/harness-api-key"), "secret-harness-key-m2").unwrap();
+        let c = context.load_config().unwrap();
+        let now_ms = crate::parity_clock::now_ms() as i64;
+        let pool_key = crate::quota_backoff::resolve_pool_key("http://127.0.0.1:18080/v1/", "openai/gpt-4o");
+        crate::quota_backoff::record_quota_signal(
+            &context,
+            &c,
+            &pool_key,
+            crate::quota_backoff::QuotaSignal { reason: "429", retry_after_ms: None },
+            now_ms,
+        )
+        .unwrap();
+        let rec = crate::harness::usage::row(
+            &crate::harness::usage::Place { key: "group:100".into(), turn: 1, step: 0, retry: 0 },
+            "r1",
+            "openai/gpt-4o",
+            crate::harness::usage::DECISION,
+            Some(&genai::chat::Usage {
+                prompt_tokens: Some(80),
+                completion_tokens: Some(40),
+                ..Default::default()
+            }),
+            now_ms,
+        );
+        crate::ledger::append_record_for_runtime(&context, &rec).unwrap();
+
+        let (h_status, _, h_body) = route_test(&req("GET", "/api/health", None), &c, &context);
+        assert_eq!(h_status, 200);
+        assert!(!h_body.contains("secret-harness-key-m2"));
+        assert!(!h_body.contains("fixture-status-qb-tok"));
+        let hv: Value = serde_json::from_str(&h_body).unwrap();
+        let h_qb = &hv["quotaBackoff"];
+        assert_eq!(h_qb["active"], json!(true), "health must expose quotaBackoff: {hv}");
+        assert_eq!(h_qb["dailyCapExceeded"], json!(true));
+        assert_eq!(h_qb["dailyTokensToday"], json!(120));
+        assert_eq!(h_qb["dailyTokensCap"], json!(100));
+        assert_eq!(h_qb["sleepMultiplier"], json!(3.0));
+        assert!(h_qb["untilMs"].as_i64().is_some());
+        assert!(h_qb["remainingSecs"].as_u64().is_some_and(|s| s >= 1));
+        assert_eq!(h_qb["pools"].as_array().map(Vec::len), Some(1));
+        assert_eq!(h_qb["pools"][0]["poolKey"], json!(pool_key));
+
+        let token = context.effective_console_token(&c);
+        let (s_status, _, s_body) = route_test(&req("GET", "/api/status", Some(&token)), &c, &context);
+        assert_eq!(s_status, 200);
+        assert!(!s_body.contains("secret-harness-key-m2"));
+        let sv: Value = serde_json::from_str(&s_body).unwrap();
+        assert_eq!(sv["quotaBackoff"]["active"], json!(true), "status must expose quotaBackoff: {sv}");
+        assert_eq!(sv["quotaBackoff"]["dailyCapExceeded"], json!(true));
+        assert_eq!(sv["quotaBackoff"]["dailyTokensToday"], json!(120));
+        assert_eq!(sv["quotaBackoff"]["dailyTokensCap"], json!(100));
+        assert_eq!(sv["quotaBackoff"]["pools"].as_array().map(Vec::len), Some(1));
     }
 
     #[test]
@@ -23206,6 +23485,374 @@ pub(super) mod tests {
             "6th change-password attempt after 5 failures must be throttled with 429: {}",
             throttled.body
         );
+    }
+
+    #[test]
+    fn t570_health_and_status_expose_onebot11_gateway_readiness_slice() {
+        let (root, context) = fixture_runtime("t570-gateway-health-slice", "fixture-gw-slice-tok");
+        let mut cfg = context.load_config().unwrap();
+        cfg["gateway"] = json!({"kind": "onebot11", "accessToken": "ob11-secret-tok"});
+        std::fs::write(root.0.join("config/config.json"), cfg.to_string()).unwrap();
+
+        // Without a live owner, /api/health and /api/status must report onebot11 disconnected/unready.
+        let (h_status, _, h_body) = route_test(&req("GET", "/api/health", None), &cfg, &context);
+        assert_eq!(h_status, 200);
+        let health: Value = serde_json::from_str(&h_body).unwrap();
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["gateway"]["gatewayKind"], "onebot11", "{health}");
+        assert_eq!(health["gateway"]["connected"], false, "{health}");
+        assert_eq!(health["gateway"]["ready"], false, "{health}");
+
+        let (s_status, _, s_body) = route_test(
+            &req("GET", "/api/status", Some("fixture-gw-slice-tok")),
+            &cfg,
+            &context,
+        );
+        assert_eq!(s_status, 200);
+        let status: Value = serde_json::from_str(&s_body).unwrap();
+        assert_eq!(status["gateway"]["gatewayKind"], "onebot11", "{status}");
+        assert_eq!(status["gateway"]["ready"], false, "{status}");
+        assert_eq!(status["snowluma"]["ready"], false, "{status}");
+
+        // With an active live owner lock and matching dependency-health.json, readiness turns true.
+        let gate = crate::lifecycle::OwnerGate::for_role(
+            context.data_dir(),
+            crate::lifecycle::OwnerRole::Live,
+        );
+        let id = crate::lifecycle::current_identity().unwrap();
+        let pid = id.pid;
+        let crate::lifecycle::Acquire::Acquired(_guard) = gate.acquire(
+            "live",
+            id,
+            Some(vec!["group:1".into()]),
+            1_000,
+            std::time::Duration::ZERO,
+        ) else {
+            panic!("acquire live owner gate");
+        };
+        let wall_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        std::fs::write(
+            context.data_dir().join(crate::gateway_health::HEALTH_FILE),
+            json!({
+                "ts": wall_ms,
+                "pid": pid,
+                "snowluma": {
+                    "gatewayKind": "onebot11",
+                    "connected": true,
+                    "loginOk": true,
+                    "ready": true,
+                    "accountOnline": true,
+                    "good": null,
+                    "goodSource": null,
+                    "goodError": null,
+                    "lastPacketAgoMs": 50,
+                    "lastPacketKind": "meta_event/heartbeat",
+                    "silent": false,
+                    "degraded": false,
+                    "hint": null
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (h_status, _, h_body) = route_test(&req("GET", "/api/health", None), &cfg, &context);
+        assert_eq!(h_status, 200);
+        let health: Value = serde_json::from_str(&h_body).unwrap();
+        assert_eq!(health["gateway"]["connected"], true, "{health}");
+        assert_eq!(health["gateway"]["ready"], true, "{health}");
+        assert!(!h_body.contains("ob11-secret-tok"), "health must never leak secrets");
+
+        let (s_status, _, s_body) = route_test(
+            &req("GET", "/api/status", Some("fixture-gw-slice-tok")),
+            &cfg,
+            &context,
+        );
+        assert_eq!(s_status, 200);
+        let status: Value = serde_json::from_str(&s_body).unwrap();
+        assert_eq!(status["gateway"]["ready"], true, "{status}");
+        assert_eq!(status["snowluma"]["ready"], true, "{status}");
+    }
+
+    #[test]
+    fn t169_resume_send_batch_forward_recovery_and_isolation() {
+        use crate::onebot::{MemoryOneBot, MemoryReply, OneBot};
+
+        let (root, initial_context) = fixture_runtime("t169-console-fwd-resume", "fixture-console-tok");
+        let key = "group:7001";
+        let token = "fixture-fwd-resume-agent";
+        let mut cfg: Value =
+            serde_json::from_slice(&std::fs::read(root.0.join("config/config.json")).unwrap())
+                .unwrap();
+        cfg["allow"] = json!({"groups": ["7001"], "private": []});
+        cfg["socialV2"] = json!({"tools": {"sendMessage": true}});
+        std::fs::write(
+            root.0.join("config/config.json"),
+            serde_json::to_vec_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("data/social-v2.json"),
+            json!({"conversations": { (key): {"agentToken": token, "sendTimes": [], "recentMessages": []} }}).to_string(),
+        )
+        .unwrap();
+
+        let epoch = crate::send_outbox::token_epoch(token);
+        let parts = vec!["node alpha".to_string(), "node beta [表情28]".to_string()];
+        let digest = crate::forward_fmt::forward_node_digest(&parts);
+        let nodes = crate::forward_fmt::build_forward_nodes(&parts, "10001", "HER");
+        let wrong_nodes =
+            crate::forward_fmt::build_forward_nodes(&["mismatched node".to_string()], "10001", "HER");
+        let t0 = now_ms();
+        let t0_s = t0 / 1000;
+
+        // Prior confirmed forward batch so its identifiers remain excluded across restart.
+        crate::send_outbox::append_record(
+            &initial_context,
+            &json!({
+                "batch": "b-prior-confirmed",
+                "k": "intent",
+                "kind": "forward",
+                "key": key,
+                "epoch": epoch,
+                "messages": ["node alpha\nnode beta [表情28]"],
+                "delays": [],
+                "forwardDigest": digest,
+                "t": t0 - 10_000
+            }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &initial_context,
+            &json!({ "batch": "b-prior-confirmed", "k": "attempt", "idx": 0, "t": t0 - 9_000 }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &initial_context,
+            &json!({
+                "batch": "b-prior-confirmed",
+                "k": "confirmed",
+                "idx": 0,
+                "messageId": 95001,
+                "resId": "res-95001",
+                "forwardId": "fwd-95001",
+                "t": t0 - 8_000
+            }),
+        )
+        .unwrap();
+
+        // Batch A: crashed after attempt before confirmation (has forwardDigest).
+        crate::send_outbox::append_record(
+            &initial_context,
+            &json!({
+                "batch": "b-crash-fwd",
+                "k": "intent",
+                "kind": "forward",
+                "key": key,
+                "epoch": epoch,
+                "messages": ["node alpha\nnode beta [表情28]"],
+                "delays": [],
+                "forwardDigest": digest,
+                "t": t0
+            }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &initial_context,
+            &json!({ "batch": "b-crash-fwd", "k": "attempt", "idx": 0, "t": t0 + 1_000 }),
+        )
+        .unwrap();
+
+        let restarted = RuntimeContext::from_root(&root.0).unwrap();
+        let cfg = restarted.load_config().unwrap();
+        let mem = MemoryOneBot::new();
+        let ob = OneBot::in_memory(mem.clone());
+
+        // 1. Unrelated/mismatched messages (older claimed, other sender, generic forward segment,
+        //    plain-text copy, mismatched digest) must remain Unknown (409) with zero sends.
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    { "message_id": 95001, "user_id": 10001, "time": t0_s - 5, "message": [{"type": "forward", "data": {"id": "fwd-95001"}}] },
+                    { "message_id": 95002, "user_id": 20002, "time": t0_s + 2, "message": [{"type": "forward", "data": {"id": "fwd-other"}}] },
+                    { "message_id": 95003, "user_id": 10001, "time": t0_s + 2, "message": [{"type": "forward", "data": {}}] },
+                    { "message_id": 95004, "user_id": 10001, "time": t0_s + 2, "message": [{"type": "text", "data": {"text": "node alpha\nnode beta [表情28]"}}] },
+                    { "message_id": 95005, "user_id": 10001, "time": t0_s + 2, "message": [{"type": "forward", "data": {"id": "fwd-wrong"}}] }
+                ]
+            })),
+        );
+        mem.push_reply("get_forward_msg", MemoryReply::Ok(json!({ "messages": wrong_nodes })));
+        let (st_unk, out_unk) =
+            resume_send_batch(&restarted, &cfg, &ob, key, "group", "7001", token, "b-crash-fwd")
+                .unwrap();
+        assert_eq!(st_unk, 409, "{out_unk}");
+        assert_eq!(out_unk["ok"], false);
+        assert_eq!(out_unk["unknown"], json!([0]));
+        assert_eq!(mem.count("send_group_msg"), 0);
+        assert_eq!(mem.count("send_group_forward_msg"), 0);
+
+        // 2. Positive digest match confirms crashed batch -> 200, verified=true, zero sends.
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    { "message_id": 95006, "user_id": 10001, "time": t0_s + 3, "message": [{"type": "forward", "data": {"id": "fwd-95006"}}] }
+                ]
+            })),
+        );
+        mem.push_reply("get_forward_msg", MemoryReply::Ok(json!({ "messages": nodes })));
+        let (st_ok, out_ok) =
+            resume_send_batch(&restarted, &cfg, &ob, key, "group", "7001", token, "b-crash-fwd")
+                .unwrap();
+        assert_eq!(st_ok, 200, "{out_ok}");
+        assert_eq!(out_ok["ok"], true);
+        assert_eq!(out_ok["sent"], 1);
+        assert_eq!(mem.count("send_group_msg"), 0);
+        assert_eq!(mem.count("send_group_forward_msg"), 0);
+        let folded = crate::send_outbox::fold_batch(
+            &crate::send_outbox::read_records(&restarted).unwrap(),
+            "b-crash-fwd",
+        )
+        .unwrap();
+        assert_eq!(
+            folded.items[0],
+            crate::send_outbox::ItemState::Confirmed {
+                message_id: Some(95006),
+                verified: true
+            }
+        );
+
+        // 3. Batch B: Unknown with persisted forwardId across restart (mismatched vs positive ID).
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({
+                "batch": "b-id-fwd",
+                "k": "intent",
+                "kind": "forward",
+                "key": key,
+                "epoch": epoch,
+                "messages": ["id based forward"],
+                "delays": [],
+                "t": t0 + 10_000
+            }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({ "batch": "b-id-fwd", "k": "attempt", "idx": 0, "t": t0 + 11_000 }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({ "batch": "b-id-fwd", "k": "unknown", "idx": 0, "forwardId": "fwd-95007", "t": t0 + 12_000 }),
+        )
+        .unwrap();
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    { "message_id": 95007, "user_id": 10001, "time": t0_s + 13, "message": [{"type": "forward", "data": {"id": "fwd-mismatch"}}] }
+                ]
+            })),
+        );
+        let (st_id_miss, out_id_miss) =
+            resume_send_batch(&restarted, &cfg, &ob, key, "group", "7001", token, "b-id-fwd")
+                .unwrap();
+        assert_eq!(st_id_miss, 409, "{out_id_miss}");
+        assert_eq!(out_id_miss["unknown"], json!([0]));
+
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    { "message_id": 95007, "user_id": 10001, "time": t0_s + 13, "message": [{"type": "forward", "data": {"id": "fwd-95007"}}] }
+                ]
+            })),
+        );
+        let (st_id_ok, out_id_ok) =
+            resume_send_batch(&restarted, &cfg, &ob, key, "group", "7001", token, "b-id-fwd")
+                .unwrap();
+        assert_eq!(st_id_ok, 200, "{out_id_ok}");
+        assert_eq!(out_id_ok["sent"], 1);
+
+        // 4. Batch C: Legacy forward row without forwardDigest or response IDs stays Unknown (409).
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({
+                "batch": "b-legacy-fwd",
+                "k": "intent",
+                "kind": "forward",
+                "key": key,
+                "epoch": epoch,
+                "messages": ["legacy forward"],
+                "delays": [],
+                "t": t0 + 20_000
+            }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({ "batch": "b-legacy-fwd", "k": "attempt", "idx": 0, "t": t0 + 21_000 }),
+        )
+        .unwrap();
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    { "message_id": 95008, "user_id": 10001, "time": t0_s + 22, "message": [{"type": "forward", "data": {"id": "fwd-95008"}}] }
+                ]
+            })),
+        );
+        let (st_leg, out_leg) =
+            resume_send_batch(&restarted, &cfg, &ob, key, "group", "7001", token, "b-legacy-fwd")
+                .unwrap();
+        assert_eq!(st_leg, 409, "{out_leg}");
+        assert_eq!(out_leg["unknown"], json!([0]));
+
+        // 5. Batch D: Resendable (not_committed/pending) forward batch is never retried as plain text.
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({
+                "batch": "b-not-committed-fwd",
+                "k": "intent",
+                "kind": "forward",
+                "key": key,
+                "epoch": epoch,
+                "messages": ["refused forward"],
+                "delays": [],
+                "forwardDigest": digest,
+                "t": t0 + 30_000
+            }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({ "batch": "b-not-committed-fwd", "k": "attempt", "idx": 0, "t": t0 + 31_000 }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({ "batch": "b-not-committed-fwd", "k": "not_committed", "idx": 0, "error": "refused", "t": t0 + 32_000 }),
+        )
+        .unwrap();
+        let err_nc = resume_send_batch(
+            &restarted,
+            &cfg,
+            &ob,
+            key,
+            "group",
+            "7001",
+            token,
+            "b-not-committed-fwd",
+        )
+        .unwrap_err();
+        assert_eq!(err_nc.0, 409);
+        assert_eq!(mem.count("send_group_msg"), 0);
+        assert_eq!(mem.count("send_group_forward_msg"), 0);
     }
 
     mod memory_ticket17_tests { include!("memory_ticket17_tests.rs"); }

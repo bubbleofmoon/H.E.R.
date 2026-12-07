@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 /// The label a transcript is shown with, in place of `VOICE_LABEL`.
 pub(crate) const LABEL: &str = "[语音转文字]";
+const LABEL_PREFIX: &str = "[语音转文字";
 /// How an inbound voice record renders without a transcript (`chat::segments_to_text`).
 const VOICE_LABEL: &str = "[语音]";
 /// The helper's transcription route.
@@ -229,6 +230,13 @@ impl AudioFetcher for SafeAudioFetcher {
 /// The engine seam: the transcript of `audio` (SILK v3 bytes) before `deadline`.
 pub(crate) trait Transcriber: Send + Sync {
     fn transcribe(&self, audio: &[u8], deadline: Instant) -> Result<String, Failure>;
+
+    fn transcribe_structured(&self, audio: &[u8], deadline: Instant) -> Result<TranscriptRecord, Failure> {
+        self.transcribe(audio, deadline).map(|text| TranscriptRecord {
+            text,
+            cues: TranscriptCues::default(),
+        })
+    }
 }
 
 /// Owner outage/recovery notice seam.
@@ -272,6 +280,10 @@ impl HttpTranscriber {
 
 impl Transcriber for HttpTranscriber {
     fn transcribe(&self, audio: &[u8], deadline: Instant) -> Result<String, Failure> {
+        self.transcribe_structured(audio, deadline).map(|record| record.text)
+    }
+
+    fn transcribe_structured(&self, audio: &[u8], deadline: Instant) -> Result<TranscriptRecord, Failure> {
         let left = crate::loopback_http::remaining_timeout(deadline).ok_or(Failure::TimedOut)?;
         let req = crate::loopback_http::HttpRequest {
             method: "POST",
@@ -304,11 +316,30 @@ impl Transcriber for HttpTranscriber {
             return Err(Failure::InvalidReply);
         }
         let value: Value = serde_json::from_slice(&resp.body).map_err(|_| Failure::InvalidReply)?;
-        value
+        let text = value
             .get("text")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or(Failure::InvalidReply)
+            .ok_or(Failure::InvalidReply)?;
+        let emotion = crate::inbound::sanitize_voice_emotion(
+            value.get("emotion").and_then(Value::as_str),
+        );
+        let raw_events: Vec<String> = value
+            .get("events")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let events = crate::inbound::sanitize_voice_events(&raw_events);
+        Ok(TranscriptRecord {
+            text,
+            cues: TranscriptCues { emotion, events },
+        })
     }
 }
 
@@ -396,6 +427,224 @@ pub(crate) fn clean(text: &str) -> Option<String> {
     Some(format!("{}…", joined.chars().take(MAX_TRANSCRIPT_CHARS).collect::<String>()))
 }
 
+fn emotion_zh(emotion: &str) -> Option<&'static str> {
+    match crate::inbound::sanitize_voice_emotion(Some(emotion)).as_deref() {
+        Some("HAPPY") => Some("开心"),
+        Some("SAD") => Some("难过"),
+        Some("ANGRY") => Some("生气"),
+        Some("FEARFUL") => Some("害怕"),
+        Some("DISGUSTED") => Some("厌恶"),
+        Some("SURPRISED") => Some("惊讶"),
+        Some("NEUTRAL") | None => None,
+        _ => None,
+    }
+}
+
+fn event_zh(event: &str) -> Option<&'static str> {
+    match crate::inbound::sanitize_voice_event(event) {
+        Some("Laughter") => Some("笑声"),
+        Some("Applause") => Some("掌声"),
+        Some("Cry") => Some("哭声"),
+        Some("BGM") => Some("背景音"),
+        Some("Cough") => Some("咳嗽"),
+        Some("Sneeze") => Some("喷嚏"),
+        Some("Breath") => Some("喘息"),
+        _ => None,
+    }
+}
+
+pub(crate) fn format_cues_hint(cues: &TranscriptCues) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(emo) = cues.emotion.as_deref().and_then(emotion_zh) {
+        parts.push(format!("语气：{emo}"));
+    }
+    let events: Vec<&'static str> = crate::inbound::sanitize_voice_events(&cues.events)
+        .iter()
+        .filter_map(|ev| event_zh(ev))
+        .collect();
+    if !events.is_empty() {
+        parts.push(format!("含{}", events.join("、")));
+    }
+    (!parts.is_empty()).then(|| format!("（{}）", parts.join("，")))
+}
+
+/// Format a stored plain transcript and optional emotion/event cues at consumption time,
+/// gated by live `voiceTranscription.emotionEnabled`.
+pub(crate) fn format_transcript(cfg: &Value, record: &TranscriptRecord) -> String {
+    if record.text.starts_with(LABEL) {
+        return record.text.clone();
+    }
+    if crate::settings::VOICE_STT_EMOTION_ENABLED.switch(cfg) {
+        if let Some(hint) = format_cues_hint(&record.cues) {
+            return format!("{LABEL_PREFIX}{hint}] {}", record.text);
+        }
+    }
+    label(&record.text)
+}
+
+pub(crate) fn format_stored_transcript(
+    cfg: &Value,
+    stored: &crate::inbound::StoredVoiceTranscript,
+) -> String {
+    format_transcript(
+        cfg,
+        &TranscriptRecord {
+            text: stored.transcript.clone(),
+            cues: TranscriptCues {
+                emotion: stored.emotion.clone(),
+                events: stored.events.clone(),
+            },
+        },
+    )
+}
+
+pub(crate) fn transcript_record_to_json(record: &TranscriptRecord) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("text".to_string(), Value::String(record.text.clone()));
+    if let Some(emo) = crate::inbound::sanitize_voice_emotion(record.cues.emotion.as_deref()) {
+        obj.insert("emotion".to_string(), Value::String(emo));
+    }
+    let events = crate::inbound::sanitize_voice_events(&record.cues.events);
+    if !events.is_empty() {
+        obj.insert("events".to_string(), Value::Array(events.into_iter().map(Value::String).collect()));
+    }
+    Value::Object(obj)
+}
+
+pub(crate) fn transcript_record_from_json(value: &Value) -> Option<TranscriptRecord> {
+    let text = value.get("text").and_then(Value::as_str)?.to_string();
+    let emotion = crate::inbound::sanitize_voice_emotion(
+        value.get("emotion").and_then(Value::as_str),
+    );
+    let raw_events: Vec<String> = value
+        .get("events")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let events = crate::inbound::sanitize_voice_events(&raw_events);
+    Some(TranscriptRecord {
+        text,
+        cues: TranscriptCues { emotion, events },
+    })
+}
+
+fn re_render_voice_label(rendered: &str, record: &TranscriptRecord, new_label: &str) -> String {
+    if rendered.contains(VOICE_LABEL) {
+        return apply(rendered, new_label);
+    }
+    if record.text.is_empty() || record.text.starts_with(LABEL) {
+        return rendered.to_string();
+    }
+    let Some(label_start) = rendered.rfind(LABEL_PREFIX) else {
+        return rendered.to_string();
+    };
+    let rebuild_truncated = || {
+        let units = (rendered.encode_utf16().count() as i64).max(1);
+        crate::social_mem::truncate_text(
+            &format!("{}{new_label}", &rendered[..label_start]),
+            units,
+        )
+    };
+    let after_open = &rendered[label_start + LABEL_PREFIX.len()..];
+    let truncated_hint = after_open.starts_with('（')
+        && !after_open.contains("）] ")
+        && !after_open
+            .strip_suffix("）]")
+            .unwrap_or(after_open)
+            .contains(['[', ']', '\n', '\r']);
+    if after_open.is_empty() || after_open == "]" || truncated_hint {
+        return rebuild_truncated();
+    }
+    let Some(prefix_rel_end) = (if after_open.starts_with("] ") {
+        Some(2)
+    } else if after_open.starts_with('（') {
+        after_open.find("）] ").and_then(|close| {
+            let inner = &after_open[..close];
+            (!inner.contains(['[', ']', '\n', '\r'])).then_some(close + "）] ".len())
+        })
+    } else {
+        None
+    }) else {
+        return rendered.to_string();
+    };
+    let body_start = label_start + LABEL_PREFIX.len() + prefix_rel_end;
+    let body = &rendered[body_start..];
+    if body.starts_with(&record.text) {
+        return format!(
+            "{}{}{}",
+            &rendered[..label_start],
+            new_label,
+            &rendered[body_start + record.text.len()..]
+        );
+    }
+    let body_prefix = body.strip_suffix('…').unwrap_or(body);
+    if !body_prefix.is_empty() && record.text.starts_with(body_prefix) {
+        return rebuild_truncated();
+    }
+    rendered.to_string()
+}
+
+/// Returns the rendered message text for `message` using live `voiceTranscription.emotionEnabled`
+/// when `voiceTranscript` structured metadata is attached, falling back to `fullText` / `text`.
+pub(crate) fn render_message_text(cfg: &Value, message: &Value) -> String {
+    let raw = message
+        .get("fullText")
+        .and_then(Value::as_str)
+        .or_else(|| message.get("text").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    let Some(record) = message.get("voiceTranscript").and_then(transcript_record_from_json) else {
+        return raw;
+    };
+    let live_label = format_transcript(cfg, &record);
+    re_render_voice_label(&raw, &record, &live_label)
+}
+
+/// Returns a copy of `message` whose `text`/`plain`/`tail`/`fullText` reflect live
+/// `voiceTranscription.emotionEnabled` when `voiceTranscript` metadata is present.
+pub(crate) fn render_message_with_cfg<'a>(cfg: &Value, message: &'a Value) -> std::borrow::Cow<'a, Value> {
+    let Some(record) = message.get("voiceTranscript").and_then(transcript_record_from_json) else {
+        return std::borrow::Cow::Borrowed(message);
+    };
+    let Some(obj) = message.as_object() else {
+        return std::borrow::Cow::Borrowed(message);
+    };
+    let live_label = format_transcript(cfg, &record);
+    let mut updated = obj.clone();
+    if let Some(full) = obj.get("fullText").and_then(Value::as_str) {
+        let live_full = re_render_voice_label(full, &record, &live_label);
+        let live_preview = crate::social_mem::truncate_text(&live_full, crate::inbound_text::PREVIEW_UNITS);
+        if obj.get("text").is_some_and(Value::is_string) {
+            updated.insert("text".to_string(), Value::String(live_preview));
+        }
+        if obj.get("textChars").is_some_and(Value::is_u64) {
+            updated.insert(
+                "textChars".to_string(),
+                Value::from(live_full.encode_utf16().count()),
+            );
+        }
+        updated.insert("fullText".to_string(), Value::String(live_full));
+        for field in ["plain", "tail"] {
+            if let Some(s) = obj.get(field).and_then(Value::as_str) {
+                updated.insert(
+                    field.to_string(),
+                    Value::String(re_render_voice_label(s, &record, &live_label)),
+                );
+            }
+        }
+    } else {
+        for field in ["text", "plain", "tail"] {
+            if let Some(s) = obj.get(field).and_then(Value::as_str) {
+                updated.insert(
+                    field.to_string(),
+                    Value::String(re_render_voice_label(s, &record, &live_label)),
+                );
+            }
+        }
+    }
+    std::borrow::Cow::Owned(Value::Object(updated))
+}
+
 /// How a transcript is shown.
 pub(crate) fn label(transcript: &str) -> String {
     format!("{LABEL} {transcript}")
@@ -436,6 +685,7 @@ fn helper_has_time(deadline: Instant, now: Instant) -> bool {
 /// the deadline, so a slow host cannot leave the helper no time; when the download still overruns and leaves the helper
 /// less than `HELPER_FLOOR`, the attempt ends as `Failure::Deadline`, which is no helper outage. The transcript is
 /// `clean`ed.
+#[cfg(test)]
 pub(crate) fn transcribe_record(
     context: &RuntimeContext,
     fetcher: &dyn AudioFetcher,
@@ -444,6 +694,18 @@ pub(crate) fn transcribe_record(
     engine: &dyn Transcriber,
     deadline: Instant,
 ) -> Result<String, Failure> {
+    transcribe_record_structured(context, fetcher, url, limits, engine, deadline)
+        .map(|record| record.text)
+}
+
+pub(crate) fn transcribe_record_structured(
+    context: &RuntimeContext,
+    fetcher: &dyn AudioFetcher,
+    url: &str,
+    limits: Limits,
+    engine: &dyn Transcriber,
+    deadline: Instant,
+) -> Result<TranscriptRecord, Failure> {
     let total = remaining(deadline).ok_or(Failure::Deadline)?;
     let download_deadline = deadline.checked_sub(helper_share(total)).unwrap_or(deadline);
     let budget = remaining(download_deadline).ok_or(Failure::Deadline)?;
@@ -456,8 +718,15 @@ pub(crate) fn transcribe_record(
     if !helper_has_time(deadline, Instant::now()) {
         return Err(Failure::Deadline);
     }
-    let text = engine.transcribe(&audio, deadline)?;
-    clean(&text).ok_or(Failure::Empty)
+    let raw = engine.transcribe_structured(&audio, deadline)?;
+    let text = clean(&raw.text).ok_or(Failure::Empty)?;
+    Ok(TranscriptRecord {
+        text,
+        cues: TranscriptCues {
+            emotion: crate::inbound::sanitize_voice_emotion(raw.cues.emotion.as_deref()),
+            events: crate::inbound::sanitize_voice_events(&raw.cues.events),
+        },
+    })
 }
 
 /// The helper's state for one runtime.
@@ -519,10 +788,18 @@ impl TranscriberBackend {
 }
 
 /// Result of synchronous/cache preflight before deciding whether to offload transcription off the hub.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Preflight {
     NotApplicable,
     Cached(String),
+    Pending,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PreflightDetailed {
+    NotApplicable,
+    Cached(TranscriptRecord),
     Pending,
 }
 
@@ -533,6 +810,11 @@ pub(crate) struct SettledJob {
     pub(crate) key: String,
     pub(crate) token: String,
     pub(crate) label: Option<String>,
+}
+
+struct SettledInternal {
+    job: SettledJob,
+    record: Option<TranscriptRecord>,
 }
 
 struct ActiveHandle {
@@ -555,22 +837,76 @@ struct VoiceCore {
     running: Arc<AtomicBool>,
 }
 
+fn stored_to_transcript(stored: crate::inbound::StoredVoiceTranscript) -> TranscriptRecord {
+    TranscriptRecord {
+        text: stored.transcript,
+        cues: TranscriptCues {
+            emotion: stored.emotion,
+            events: stored.events,
+        },
+    }
+}
+
+fn transcript_to_stored(record: &TranscriptRecord) -> crate::inbound::StoredVoiceTranscript {
+    crate::inbound::StoredVoiceTranscript {
+        transcript: record.text.clone(),
+        emotion: record.cues.emotion.clone(),
+        events: record.cues.events.clone(),
+    }
+}
+
 impl VoiceCore {
-    async fn cached_label(&self, inbound_key: &str) -> Option<String> {
+    fn record_store_failure(&self, reason: &str) {
+        crate::recovery_log::record(
+            &self.context,
+            Trigger::Turn,
+            Component::Stt,
+            "voice-transcript-store",
+            Outcome::Failed,
+            reason,
+        );
+    }
+
+    async fn cached_record(&self, inbound_key: &str) -> Option<TranscriptRecord> {
         let key = inbound_key.to_string();
         let now = crate::parity_clock::now_ms();
-        self.journal
-            .run(move |j| {
-                if let Some(text) = j.cached_voice_transcript(&key, now)? {
-                    let formatted = label(&text);
-                    let _ = j.set_voice_transcript(&key, &formatted);
-                    return Ok(Some(formatted));
+        let deadline = Instant::now() + crate::inbound::TOTAL_RETRY_BUDGET;
+        let cache_lookup = self
+            .journal
+            .cached_voice_transcript_record_with_budget(
+                key.clone(),
+                now,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .await;
+
+        match cache_lookup {
+            Ok(Some(stored)) => {
+                if !stored.transcript.starts_with(LABEL) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if self
+                        .journal
+                        .set_voice_transcript_record_with_budget(key, stored.clone(), remaining)
+                        .await
+                        .is_err()
+                    {
+                        self.record_store_failure(
+                            "the cached transcript could not be mirrored to the inbound event; a cache eviction before replay transcribes it again",
+                        );
+                    }
                 }
-                j.voice_transcript(&key)
-            })
-            .await
-            .ok()
-            .flatten()
+                Some(stored_to_transcript(stored))
+            }
+            Ok(None) | Err(_) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                self.journal
+                    .voice_transcript_record_with_budget(key, remaining)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(stored_to_transcript)
+            }
+        }
     }
 
     /// Record a transcription's outcome: a run-record line for each failure; the helper's state; and the owner notices.
@@ -672,6 +1008,7 @@ impl VoiceCore {
         }
     }
 
+    #[cfg(test)]
     async fn for_message(
         &self,
         cfg: &Value,
@@ -679,12 +1016,24 @@ impl VoiceCore {
         inbound_key: &str,
         message: &Value,
     ) -> Option<String> {
+        self.for_message_detailed(cfg, key, inbound_key, message)
+            .await
+            .map(|record| format_transcript(cfg, &record))
+    }
+
+    async fn for_message_detailed(
+        &self,
+        cfg: &Value,
+        key: &str,
+        inbound_key: &str,
+        message: &Value,
+    ) -> Option<TranscriptRecord> {
         let settings = Settings::from_config(cfg);
         if !is_opted_in(&self.context, cfg, key) {
             return None;
         }
         let url = record_url(message)?;
-        if let Some(cached) = self.cached_label(inbound_key).await {
+        if let Some(cached) = self.cached_record(inbound_key).await {
             return Some(cached);
         }
         let cool_until = self.health.lock().unwrap_or_else(|p| p.into_inner()).cool_until;
@@ -705,10 +1054,19 @@ impl VoiceCore {
         let task_context = self.context.clone();
         let fetcher = Arc::clone(&self.fetcher);
         let limits = settings.limits;
-        let task = tokio::task::spawn_blocking(move || -> (Result<String, Failure>, RunningGuard) {
-            let result = transcribe_record(&task_context, &*fetcher, &url, limits, &*engine, deadline);
-            (result, permit)
-        });
+        let task = tokio::task::spawn_blocking(
+            move || -> (Result<TranscriptRecord, Failure>, RunningGuard) {
+                let result = transcribe_record_structured(
+                    &task_context,
+                    &*fetcher,
+                    &url,
+                    limits,
+                    &*engine,
+                    deadline,
+                );
+                (result, permit)
+            },
+        );
         let (outcome, _permit) = match tokio::time::timeout_at(
             tokio::time::Instant::from_std(overall_deadline),
             task,
@@ -719,46 +1077,48 @@ impl VoiceCore {
             Ok(Err(_)) => (Err(Failure::Internal), None),
             Err(_) => (Err(Failure::Deadline), None),
         };
-        if let Ok(ref text) = outcome {
+        if let Ok(ref record) = outcome {
             let cache_budget = overall_deadline.saturating_duration_since(Instant::now());
             let cache_stored = if cache_budget.is_zero() {
                 false
             } else {
-                matches!(
-                    tokio::time::timeout(
-                        cache_budget,
-                        self.journal.cache_voice_transcript(
-                            inbound_key.to_string(),
-                            text.clone(),
-                            crate::parity_clock::now_ms(),
-                        ),
-                    )
-                    .await,
-                    Ok(Ok(()))
-                )
+                let key = inbound_key.to_string();
+                let stored = transcript_to_stored(record);
+                let now = crate::parity_clock::now_ms();
+                self.journal
+                    .store_voice_transcript_record_with_budget(key, stored, now, cache_budget)
+                    .await
+                    .is_ok()
             };
             if !cache_stored {
-                crate::recovery_log::record(
-                    &self.context,
-                    Trigger::Turn,
-                    Component::Stt,
-                    "voice-transcript-store",
-                    Outcome::Failed,
+                self.record_store_failure(
                     "the transcript could not be kept; a replay of this message transcribes it again",
                 );
             }
         }
         self.settle(cfg, outcome.as_ref().map(|_| ()).map_err(|failure| *failure));
-        outcome.ok().map(|text| label(&text))
+        outcome.ok()
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TranscriptCues {
+    pub(crate) emotion: Option<String>,
+    pub(crate) events: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TranscriptRecord {
+    pub(crate) text: String,
+    pub(crate) cues: TranscriptCues,
 }
 
 /// Per-runtime inbound voice transcription coordinator owning its `AudioFetcher`, `Transcriber`,
 /// `OutageNotifier`, cooldown/health state, single-slot concurrency guard, and settled background handles.
 pub(crate) struct VoiceTranscriber {
     core: Arc<VoiceCore>,
-    tx: tokio::sync::mpsc::UnboundedSender<SettledJob>,
-    rx: tokio::sync::mpsc::UnboundedReceiver<SettledJob>,
+    tx: tokio::sync::mpsc::UnboundedSender<SettledInternal>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<SettledInternal>,
     notify: Arc<tokio::sync::Notify>,
     seq: u64,
     handles: HashMap<u64, ActiveHandle>,
@@ -837,6 +1197,7 @@ impl VoiceTranscriber {
     /// Preflight before deciding whether to offload transcription off the hub:
     /// `NotApplicable` for non-opted-in conversations or non-voice messages, `Cached(label)` for a
     /// valid cached or journaled transcript, and `Pending` when the record needs background transcription.
+    #[cfg(test)]
     pub(crate) async fn preflight(
         &self,
         cfg: &Value,
@@ -844,16 +1205,31 @@ impl VoiceTranscriber {
         inbound_key: &str,
         message: &Value,
     ) -> Preflight {
+        match self.preflight_detailed(cfg, key, inbound_key, message).await {
+            PreflightDetailed::NotApplicable => Preflight::NotApplicable,
+            PreflightDetailed::Cached(record) => Preflight::Cached(format_transcript(cfg, &record)),
+            PreflightDetailed::Pending => Preflight::Pending,
+        }
+    }
+
+    pub(crate) async fn preflight_detailed(
+        &self,
+        cfg: &Value,
+        key: &str,
+        inbound_key: &str,
+        message: &Value,
+    ) -> PreflightDetailed {
         if !is_opted_in(&self.core.context, cfg, key) || record_url(message).is_none() {
-            return Preflight::NotApplicable;
+            return PreflightDetailed::NotApplicable;
         }
-        if let Some(cached) = self.core.cached_label(inbound_key).await {
-            return Preflight::Cached(cached);
+        if let Some(cached) = self.core.cached_record(inbound_key).await {
+            return PreflightDetailed::Cached(cached);
         }
-        Preflight::Pending
+        PreflightDetailed::Pending
     }
 
     /// `[语音转文字] <transcript>` for `message`'s voice record, or `None` to keep `[语音]`.
+    #[cfg(test)]
     pub(crate) async fn for_message(
         &self,
         cfg: &Value,
@@ -862,6 +1238,18 @@ impl VoiceTranscriber {
         message: &Value,
     ) -> Option<String> {
         self.core.for_message(cfg, key, inbound_key, message).await
+    }
+
+    pub(crate) async fn for_message_detailed(
+        &self,
+        cfg: &Value,
+        key: &str,
+        inbound_key: &str,
+        message: &Value,
+    ) -> Option<TranscriptRecord> {
+        self.core
+            .for_message_detailed(cfg, key, inbound_key, message)
+            .await
     }
 
     /// Spawn a settled background transcription job bounded by `timeoutMs + GRACE + HOLD_MARGIN`.
@@ -886,12 +1274,18 @@ impl VoiceTranscriber {
         let stt_msg = message.clone();
         let stt_token = token.to_string();
         let task = tokio::spawn(async move {
-            let label = core.for_message(&stt_cfg, &stt_key, &stt_inbound, &stt_msg).await;
-            let _ = tx.send(SettledJob {
-                id,
-                key: stt_key,
-                token: stt_token,
-                label,
+            let record = core
+                .for_message_detailed(&stt_cfg, &stt_key, &stt_inbound, &stt_msg)
+                .await;
+            let label = record.as_ref().map(|r| format_transcript(&stt_cfg, r));
+            let _ = tx.send(SettledInternal {
+                job: SettledJob {
+                    id,
+                    key: stt_key,
+                    token: stt_token,
+                    label,
+                },
+                record,
             });
             notify.notify_one();
         });
@@ -923,14 +1317,30 @@ impl VoiceTranscriber {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn drain_settled(&mut self) -> Vec<SettledJob> {
         self.drain_settled_at(Instant::now())
     }
 
+    pub(crate) fn drain_settled_detailed(&mut self) -> Vec<(SettledJob, Option<TranscriptRecord>)> {
+        self.drain_settled_internal_at(Instant::now())
+            .into_iter()
+            .map(|item| (item.job, item.record))
+            .collect()
+    }
+
+    #[cfg(test)]
     fn drain_settled_at(&mut self, now: Instant) -> Vec<SettledJob> {
+        self.drain_settled_internal_at(now)
+            .into_iter()
+            .map(|item| item.job)
+            .collect()
+    }
+
+    fn drain_settled_internal_at(&mut self, now: Instant) -> Vec<SettledInternal> {
         let mut settled = Vec::new();
         while let Ok(done) = self.rx.try_recv() {
-            if self.handles.remove(&done.id).is_some() {
+            if self.handles.remove(&done.job.id).is_some() {
                 settled.push(done);
             }
         }
@@ -943,11 +1353,14 @@ impl VoiceTranscriber {
         for id in expired {
             if let Some(handle) = self.handles.remove(&id) {
                 handle.task.abort();
-                settled.push(SettledJob {
-                    id,
-                    key: handle.key,
-                    token: handle.token,
-                    label: None,
+                settled.push(SettledInternal {
+                    job: SettledJob {
+                        id,
+                        key: handle.key,
+                        token: handle.token,
+                        label: None,
+                    },
+                    record: None,
                 });
             }
         }

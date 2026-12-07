@@ -13,6 +13,25 @@ export interface SnowlumaHealth {
   hint: string | null;
 }
 
+export interface QuotaBackoffPoolView {
+  poolKey: string;
+  untilMs: number;
+  remainingSecs: number;
+  hits: number;
+  reason: string;
+}
+
+export interface QuotaBackoffStatus {
+  active: boolean;
+  dailyCapExceeded: boolean;
+  untilMs: number | null;
+  remainingSecs: number;
+  pools: QuotaBackoffPoolView[];
+  dailyTokensToday: number;
+  dailyTokensCap: number;
+  sleepMultiplier: number;
+}
+
 export interface StatusDetail {
   mode: string;
   closedAgentPreset?: string;
@@ -24,6 +43,7 @@ export interface StatusDetail {
   socialV2Paused: boolean;
   activity: string;
   snowluma?: SnowlumaHealth;
+  quotaBackoff?: QuotaBackoffStatus;
 }
 
 export interface PendingQuestionOption {
@@ -641,7 +661,8 @@ export async function fetchModelRoutes(): Promise<ModelRoutesResponse> {
 export type ConversationSettingKey =
   | 'conversation.route'
   | 'conversation.voiceTranscription'
-  | 'conversation.voiceTts';
+  | 'conversation.voiceTts'
+  | 'conversation.forwardLongReplies';
 
 export async function setConversationSetting(
   conversation: string,

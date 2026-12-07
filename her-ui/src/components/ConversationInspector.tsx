@@ -52,7 +52,9 @@ import { useLatestCallback } from '../utils/herHelpers';
 
 type MemoryCategory = 'activeTopic' | 'pendingThought' | 'memberImpression';
 type TriStateOverride = '' | 'true' | 'false';
+type ForwardLongRepliesOverride = '' | 'on' | 'off';
 type VoiceToggleField = 'voiceTranscription' | 'voiceTts';
+type InspectorFieldKey = 'prompt' | 'persona' | 'route' | 'voiceTranscription' | 'voiceTts' | 'forwardLongReplies';
 
 const VOICE_TOGGLE_FIELDS: readonly VoiceToggleField[] = ['voiceTranscription', 'voiceTts'];
 
@@ -167,6 +169,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const promptInputId = useId();
   const personaSelectId = useId();
   const routeSelectId = useId();
+  const forwardSelectId = useId();
 
   const [tab, setTab] = useState<'interact' | 'recovery' | 'settings'>('interact');
   const [loading, setLoading] = useState(true);
@@ -217,6 +220,10 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     voiceTranscription: null,
     voiceTts: null,
   });
+  const [savedForwardLongReplies, setSavedForwardLongReplies] =
+    useState<ForwardLongRepliesOverride>('');
+  const [draftForwardLongReplies, setDraftForwardLongReplies] =
+    useState<ForwardLongRepliesOverride>('');
   const [admitted, setAdmitted] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyEntries, setHistoryEntries] = useState<SettingsHistoryEntry[]>([]);
@@ -224,13 +231,21 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
-  const editGenRef = useRef({ prompt: 0, persona: 0, route: 0, voiceTranscription: 0, voiceTts: 0 });
+  const editGenRef = useRef({
+    prompt: 0,
+    persona: 0,
+    route: 0,
+    voiceTranscription: 0,
+    voiceTts: 0,
+    forwardLongReplies: 0,
+  });
   const hasLoadedRef = useRef({
     prompt: false,
     persona: false,
     route: false,
     voiceTranscription: false,
     voiceTts: false,
+    forwardLongReplies: false,
   });
   const savedRef = useRef({
     prompt: '',
@@ -238,6 +253,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     route: '',
     voiceTranscription: '' as TriStateOverride,
     voiceTts: '' as TriStateOverride,
+    forwardLongReplies: '' as ForwardLongRepliesOverride,
   });
   const draftRef = useRef({
     prompt: '',
@@ -245,6 +261,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     route: '',
     voiceTranscription: '' as TriStateOverride,
     voiceTts: '' as TriStateOverride,
+    forwardLongReplies: '' as ForwardLongRepliesOverride,
   });
 
   useEffect(() => {
@@ -254,6 +271,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
       route: savedRoute,
       voiceTranscription: savedVoiceOverrides.voiceTranscription,
       voiceTts: savedVoiceOverrides.voiceTts,
+      forwardLongReplies: savedForwardLongReplies,
     };
     draftRef.current = {
       prompt: initialPromptDraft,
@@ -261,16 +279,19 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
       route: draftRoute,
       voiceTranscription: draftVoiceOverrides.voiceTranscription,
       voiceTts: draftVoiceOverrides.voiceTts,
+      forwardLongReplies: draftForwardLongReplies,
     };
   }, [
     initialPromptSaved,
     savedPersona,
     savedRoute,
     savedVoiceOverrides,
+    savedForwardLongReplies,
     initialPromptDraft,
     draftPersona,
     draftRoute,
     draftVoiceOverrides,
+    draftForwardLongReplies,
   ]);
 
   useEffect(() => {
@@ -300,10 +321,8 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
   const loadAll = useCallback(
     async (opts?: {
-      forceSync?: ('prompt' | 'persona' | 'route' | 'voiceTranscription' | 'voiceTts')[];
-      expectedGen?: Partial<
-        Record<'prompt' | 'persona' | 'route' | 'voiceTranscription' | 'voiceTts', number>
-      >;
+      forceSync?: InspectorFieldKey[];
+      expectedGen?: Partial<Record<InspectorFieldKey, number>>;
     }) => {
       const seq = ++loadSeqRef.current;
       const startGen = { ...editGenRef.current };
@@ -490,6 +509,23 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
             setDraftVoiceOverrides((prev) => ({ ...prev, [field]: stored }));
           }
         }
+        const fwdEntry = row?.settings?.['conversation.forwardLongReplies'];
+        const storedFwd: ForwardLongRepliesOverride =
+          fwdEntry?.stored === 'on' || fwdEntry?.stored === 'off' ? fwdEntry.stored : '';
+        const prevSavedFwd = savedRef.current.forwardLongReplies;
+        const wasLoadedFwd = hasLoadedRef.current.forwardLongReplies;
+        hasLoadedRef.current.forwardLongReplies = true;
+        setSavedForwardLongReplies(storedFwd);
+        if (
+          editGenRef.current.forwardLongReplies ===
+            (expectedGen?.forwardLongReplies ?? startGen.forwardLongReplies) &&
+          (force.has('forwardLongReplies') ||
+            (!wasLoadedFwd
+              ? editGenRef.current.forwardLongReplies === 0
+              : draftRef.current.forwardLongReplies === prevSavedFwd))
+        ) {
+          setDraftForwardLongReplies(storedFwd);
+        }
       } else {
         warnings.push('单会话设置');
       }
@@ -518,7 +554,8 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const voiceOverridesDirty = VOICE_TOGGLE_FIELDS.some(
     (field) => draftVoiceOverrides[field] !== savedVoiceOverrides[field],
   );
-  const hasAnyDirty = promptDirty || personaDirty || routeDirty || voiceOverridesDirty;
+  const forwardDirty = draftForwardLongReplies !== savedForwardLongReplies;
+  const hasAnyDirty = promptDirty || personaDirty || routeDirty || voiceOverridesDirty || forwardDirty;
   const hasMemoryDraft =
     memInput.trim().length > 0 || memTargetInput.trim().length > 0 || editingMemory !== null;
 
@@ -527,7 +564,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     const saveStartGen = { ...editGenRef.current };
     setBusy(true);
     let wroteAny = false;
-    const forceSync: ('prompt' | 'persona' | 'route' | 'voiceTranscription' | 'voiceTts')[] = [];
+    const forceSync: InspectorFieldKey[] = [];
     const errors: string[] = [];
 
     if (promptDirty) {
@@ -603,6 +640,27 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
       }
     }
 
+    if (forwardDirty) {
+      try {
+        if (draftForwardLongReplies === 'on' || draftForwardLongReplies === 'off') {
+          await setConversationSetting(
+            conversationKey,
+            'conversation.forwardLongReplies',
+            draftForwardLongReplies,
+          );
+        } else {
+          await resetConversationSetting(conversationKey, 'conversation.forwardLongReplies');
+        }
+        wroteAny = true;
+        if (editGenRef.current.forwardLongReplies === saveStartGen.forwardLongReplies) {
+          forceSync.push('forwardLongReplies');
+          if (mountedRef.current) setSavedForwardLongReplies(draftForwardLongReplies);
+        }
+      } catch (err) {
+        errors.push(`长回复合并转发：${err instanceof Error ? err.message : '保存失败'}`);
+      }
+    }
+
     if (errors.length > 0) {
       pushToast(`部分或全部更改保存失败：${errors.join('；')}`, 'danger');
     } else if (wroteAny) {
@@ -635,6 +693,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     setDraftPersona(savedPersona);
     setDraftRoute(savedRoute);
     setDraftVoiceOverrides(savedVoiceOverrides);
+    setDraftForwardLongReplies(savedForwardLongReplies);
   };
 
   const handleWakeNow = async () => {
@@ -903,14 +962,16 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
             res.mirrorError ? `已撤销（回写警告：${res.mirrorError}）` : '已撤销该配置变更',
             res.mirrorError ? 'warn' : 'success',
           );
-          const candidateSync: ('route' | 'voiceTranscription' | 'voiceTts')[] =
+          const candidateSync: InspectorFieldKey[] =
             entry.setting === 'conversation.route'
               ? ['route']
               : entry.setting === 'conversation.voiceTranscription'
                 ? ['voiceTranscription']
                 : entry.setting === 'conversation.voiceTts'
                   ? ['voiceTts']
-                  : [];
+                  : entry.setting === 'conversation.forwardLongReplies'
+                    ? ['forwardLongReplies']
+                    : [];
           const safeForceSync = candidateSync.filter(
             (f) => editGenRef.current[f] === actionStartGen[f],
           );
@@ -1585,6 +1646,46 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                   />
                 );
               })}
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor={forwardSelectId} className="block font-medium text-fg">
+                    单会话长回复合并转发
+                  </label>
+                  {admitted &&
+                    (draftForwardLongReplies !== '' || savedForwardLongReplies !== '') && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={() => {
+                          editGenRef.current.forwardLongReplies += 1;
+                          setDraftForwardLongReplies('');
+                        }}
+                      >
+                        恢复默认 (inherit)
+                      </Button>
+                    )}
+                </div>
+                <Select
+                  id={forwardSelectId}
+                  value={draftForwardLongReplies}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    editGenRef.current.forwardLongReplies += 1;
+                    setDraftForwardLongReplies(val === 'on' || val === 'off' ? val : '');
+                  }}
+                  disabled={!admitted}
+                >
+                  <option value="">inherit（默认：仅管理员私聊开启，其余会话关闭）</option>
+                  <option value="on">on（始终将超长回复合并转发）</option>
+                  <option value="off">off（始终发送普通文本气泡）</option>
+                </Select>
+                <p className="text-micro text-fg-muted">
+                  超过 send.forwardLongReplies.minChars 的回复将合并为单层转发节点发送（仅在非禁言且未触及红线时允许回落分条文本）。
+                  {!admitted ? ' 需先接入会话才可修改此项。' : ''}
+                </p>
+              </div>
             </div>
 
             <Card className="p-3 space-y-2">

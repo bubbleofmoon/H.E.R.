@@ -169,6 +169,9 @@ export const walks = {
       await usable(page.getByText('需管理员在 QQ 私聊确认/答复').first());
       await usable(page.getByText('Fixture group approval approve').first());
     },
+    'quota-backoff': async ({ page }) => {
+      await usable(page.getByText(/配额正常|配额退避中/).first());
+    },
   },
 
   conversations: {
@@ -317,6 +320,9 @@ export const walks = {
       const ttsSelect = drawer.getByLabel('单会话语音合成');
       await usable(ttsSelect);
       assert.equal(await ttsSelect.inputValue(), '');
+      const fwdSelect = drawer.getByLabel('单会话长回复合并转发');
+      await usable(fwdSelect);
+      assert.equal(await fwdSelect.inputValue(), '');
     },
     'settings-set': async ({ page }) => {
       const drawer = inspectorDrawer(page);
@@ -341,6 +347,16 @@ export const walks = {
           assert.equal(body.conversation, GROUP_KEY);
           assert.equal(body.setting, 'conversation.voiceTts');
           assert.equal(body.value, true);
+        });
+      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
+      await drawer.getByLabel('单会话长回复合并转发').selectOption('on');
+      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
+        'POST', '/api/settings/conversation/set', 200, true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.conversation, GROUP_KEY);
+          assert.equal(body.setting, 'conversation.forwardLongReplies');
+          assert.equal(body.value, 'on');
         });
       await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
     },
@@ -379,6 +395,16 @@ export const walks = {
           assert.equal(body.setting, 'conversation.voiceTts');
         });
       await page.waitForFunction(el => el.value === '', await ttsSelect.elementHandle());
+      const fwdSelect = drawer.getByLabel('单会话长回复合并转发');
+      await fwdSelect.selectOption('');
+      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
+        'POST', '/api/settings/conversation/reset', 200, true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.conversation, GROUP_KEY);
+          assert.equal(body.setting, 'conversation.forwardLongReplies');
+        });
+      await page.waitForFunction(el => el.value === '', await fwdSelect.elementHandle());
     },
   },
 
@@ -758,6 +784,52 @@ export const walks = {
       await usable(page.getByText('Fixture owner fact correction').first());
       await usable(page.getByText('管理员事实').first());
     },
+    'people-cards-affinity': async ({ page }) => {
+      await page.locator('#card-affinity-score').fill('75');
+      await click(
+        page,
+        page.getByRole('button', { name: '设置亲密度' }),
+        'POST',
+        '/api/memory/person/affinity',
+        200,
+        true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.person, '5001');
+          assert.equal(body.scope, GROUP_KEY);
+          assert.equal(body.action, 'set');
+          assert.equal(body.score, 75);
+        },
+      );
+      await usable(page.getByText('75/100 · 亲近').first());
+      await click(
+        page,
+        page.getByRole('button', { name: '锁定亲密度' }),
+        'POST',
+        '/api/memory/person/affinity',
+        200,
+        true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.action, 'pin');
+          assert.equal(body.pinned, true);
+        },
+      );
+      await usable(page.getByText('已锁定').first());
+      await click(
+        page,
+        page.getByRole('button', { name: '重置为 50' }),
+        'POST',
+        '/api/memory/person/affinity',
+        200,
+        true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.action, 'reset');
+        },
+      );
+      await usable(page.getByText('50/100 · 普通').first());
+    },
   },
 
   behavior: {
@@ -835,6 +907,58 @@ export const walks = {
       await drawer.getByRole('button', { name: '关闭抽屉' }).click();
       await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
+    'provider-order': async ({ page }) => {
+      const card = settingCard(page, 'webSearch.providerOrder');
+      await usable(card);
+      const list = card.getByRole('list', { name: /优先级列表/ });
+      await usable(list);
+      const itemsText = () => list.locator('[role="listitem"] .font-mono.text-compact').allTextContents();
+      assert.deepEqual(await itemsText(), ['deepseek', 'bing']);
+      await card.getByRole('button', { name: 'tavily' }).click();
+      assert.deepEqual(await itemsText(), ['deepseek', 'bing', 'tavily']);
+      await card.getByRole('button', { name: '上移 tavily' }).click();
+      await card.getByRole('button', { name: '上移 tavily' }).click();
+      assert.deepEqual(await itemsText(), ['tavily', 'deepseek', 'bing']);
+      await card.getByRole('button', { name: '下移 tavily' }).click();
+      assert.deepEqual(await itemsText(), ['deepseek', 'tavily', 'bing']);
+      await card.getByRole('button', { name: '上移 tavily' }).click();
+      assert.deepEqual(await itemsText(), ['tavily', 'deepseek', 'bing']);
+      await card.getByRole('button', { name: '移除 deepseek' }).click();
+      assert.deepEqual(await itemsText(), ['tavily', 'bing']);
+      await usable(card.getByRole('button', { name: 'deepseek' }));
+      await observe(page, 'GET', '/api/settings', () =>
+        click(
+          page,
+          page.getByRole('button', { name: '保存', exact: true }),
+          'POST',
+          '/api/settings/set',
+          200,
+          true,
+          req => {
+            const body = req.postDataJSON();
+            assert.equal(body.setting, 'webSearch.providerOrder');
+            assert.deepEqual(body.value, ['tavily', 'bing']);
+          },
+        ),
+      );
+      await page.locator('div.fixed.bottom-0').filter({ hasText: '放弃' }).waitFor({ state: 'hidden', timeout: 5000 });
+      await list.getByRole('listitem').first().getByText('tavily').waitFor({ state: 'visible', timeout: 5000 });
+      assert.deepEqual(await itemsText(), ['tavily', 'bing']);
+      await observe(page, 'GET', '/api/settings', () =>
+        clickConfirm(
+          page,
+          card.getByRole('button', { name: /恢复默认|重置/ }).first(),
+          'POST',
+          '/api/settings/reset',
+          200,
+          /确认恢复/,
+          req => assert.equal(req.postDataJSON().setting, 'webSearch.providerOrder'),
+        ),
+      );
+      await page.locator('[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 });
+      await list.getByRole('listitem').first().getByText('deepseek').waitFor({ state: 'visible', timeout: 5000 });
+      assert.deepEqual(await itemsText(), ['deepseek', 'bing']);
+    },
     'spend-series': async ({ page, state }) => {
       await switchTab(page, '用量与花费');
       const [series, summary, provider, attribution, recent] = await Promise.all([
@@ -907,6 +1031,63 @@ export const walks = {
       await clickConfirm(page, page.getByRole('button', { name: '保存', exact: true }),
         'POST', '/api/settings/set', 200, /确认/);
       await page.locator('[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 });
+    },
+    'key-pool': async ({ page }) => {
+      await page.getByPlaceholder('搜索设置键名、标签、说明或分组…').fill('webSearch.apiKeys');
+      const dsCard = settingCard(page, 'webSearch.apiKeys.deepseek');
+      await usable(dsCard);
+      await usable(dsCard.getByText('未设置').first());
+      const card = settingCard(page, 'webSearch.apiKeys.tavily');
+      await usable(card);
+      await usable(card.getByText('未设置').first());
+      await card.getByRole('button', { name: '替换密钥池' }).click();
+      const key1 = card.getByRole('textbox', { name: /第 1 个密钥/ });
+      assert.equal(await key1.getAttribute('type'), 'password');
+      await key1.fill('(hidden)');
+      await usable(card.getByRole('alert'));
+      assert.equal(await page.getByRole('button', { name: '保存', exact: true }).isDisabled(), true);
+      await key1.fill('tvly-ui-walk-key-1111');
+      await card.getByRole('button', { name: '添加密钥' }).click();
+      const key2 = card.getByRole('textbox', { name: /第 2 个密钥/ });
+      assert.equal(await key2.getAttribute('type'), 'password');
+      await key2.fill('tvly-ui-walk-key-2222');
+      await card.getByRole('button', { name: '上移第 2 个密钥' }).click();
+      assert.equal(await key1.inputValue(), 'tvly-ui-walk-key-2222');
+      assert.equal(await key2.inputValue(), 'tvly-ui-walk-key-1111');
+      await card.getByRole('button', { name: '添加密钥' }).click();
+      await card.getByRole('button', { name: '删除第 3 个密钥' }).click();
+      assert.equal(await card.locator('input[type="password"]').count(), 2);
+      const saved = await click(
+        page,
+        page.getByRole('button', { name: '保存', exact: true }),
+        'POST',
+        '/api/settings/set',
+        200,
+        true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.setting, 'webSearch.apiKeys.tavily');
+          assert.deepEqual(body.value, ['tvly-ui-walk-key-2222', 'tvly-ui-walk-key-1111']);
+        },
+      );
+      assert.equal(saved.isSet, true);
+      assert(!JSON.stringify(saved).includes('tvly-ui-walk-key-'), 'API response must not echo key pool secrets');
+      await page.locator('div.fixed.bottom-0').filter({ hasText: '放弃' }).waitFor({ state: 'hidden', timeout: 5000 });
+      await usable(card.getByText('已设置（2 个密钥）').first());
+      assert.equal(await card.locator('input[type="password"]').count(), 0);
+      assert(!(await card.innerText()).includes('tvly-ui-walk-key-'), 'DOM must not expose plaintext keys');
+      const resetRes = await clickConfirm(
+        page,
+        card.getByRole('button', { name: /恢复默认|重置/ }).first(),
+        'POST',
+        '/api/settings/reset',
+        200,
+        /确认恢复/,
+        req => assert.equal(req.postDataJSON().setting, 'webSearch.apiKeys.tavily'),
+      );
+      assert.equal(resetRes.isSet, false);
+      await page.locator('[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 });
+      await usable(card.getByText('未设置').first());
     },
   },
 

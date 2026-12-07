@@ -19,20 +19,29 @@ mod voice;
 
 pub(crate) use schedule::{check_schedule, checks_schedule, daily, BACKUP_CLOCK, BACKUP_TIME, DIGEST_CHECK_MINUTE, DIGEST_CHECK_PHASE, DIGEST_CLOCK, DIGEST_TIME, TIME_ZONE};
 pub(crate) use schedule::{REMINDER_CONVERSATION_CAP, REMINDER_HORIZON, REMINDER_REPEAT_FLOOR, REMINDER_TOTAL_CAP};
-pub(crate) use secrets::{ADMINISTRATOR_PASSWORD, HARNESS_API_KEY, WEB_SEARCH_API_KEY};
+pub(crate) use secrets::{
+    ADMINISTRATOR_PASSWORD, HARNESS_API_KEY, WEB_SEARCH_API_KEY, WEB_SEARCH_API_KEYS_DEEPSEEK,
+    WEB_SEARCH_API_KEYS_TAVILY,
+};
 
 pub(crate) use media::{MEDIA_BYTES, MEDIA_COUNT, MEDIA_PIXELS};
 pub(crate) use stickers::{warn_legacy_sticker_enabled, COLLECT_BYTES, COLLECT_ENABLED, COLLECT_HOUR, COLLECT_MINUTE, COLLECT_REMARK,
     STICKERS_ENABLED, STICKERS_IN_PROMPT, STICKERS_LIST, STICKERS_PROMPT_COUNT, STICKERS_TTL};
 pub(crate) use tools::{tool_enabled, tool_switches};
+pub(crate) use wake::{
+    QUOTA_BACKOFF_BASE_MS, QUOTA_BACKOFF_DAILY_TOKENS_CAP, QUOTA_BACKOFF_MAX_MS,
+    QUOTA_BACKOFF_SLEEP_MULTIPLIER,
+};
 pub(crate) use voice::{
     CONVERSATION_VOICE_TRANSCRIPTION, CONVERSATION_VOICE_TTS, VOICE_AUTO_READBACK, VOICE_ENABLED,
     VOICE_MAX_BYTES, VOICE_MAX_HOUR, VOICE_MAX_MINUTE, VOICE_MAX_SECONDS, VOICE_STT_ENABLED,
-    VOICE_STT_HELPER, VOICE_STT_MAX_BYTES, VOICE_STT_MAX_SECONDS, VOICE_STT_TIMEOUT_MS,
-    VOICE_TTS_ENABLED, VOICE_TTS_ENDPOINT, VOICE_TTS_MAX_CHARS, VOICE_TTS_PROMPT_LANG,
+    VOICE_STT_EMOTION_ENABLED, VOICE_STT_HELPER, VOICE_STT_MAX_BYTES, VOICE_STT_MAX_SECONDS,
+    VOICE_STT_TIMEOUT_MS,
+    VOICE_TTS_ENABLED, VOICE_TTS_EMOTION_REFS, VOICE_TTS_ENDPOINT, VOICE_TTS_MAX_CHARS, VOICE_TTS_PROMPT_LANG,
     VOICE_TTS_PROMPT_TEXT, VOICE_TTS_REF_AUDIO, VOICE_TTS_TEXT_LANG, VOICE_TTS_TIMEOUT_MS,
 };
 
+pub(crate) use send::CONVERSATION_FORWARD_LONG_REPLIES;
 pub(crate) use alerts::{ALERT_HOURLY_CAP, ALERT_KEY_WINDOW, GATEWAY_KIND, GATEWAY_SILENCE_WARN};
 pub(crate) use access::{INTERCEPT_NOTIFY, OUTBOUND_GUARD, OWNER, REQUIRE_PASSWORD_LOCALLY, SECURITY_GROUP};
 pub(crate) use rules::{
@@ -67,6 +76,7 @@ pub(crate) use model::{
     CONVERSATION_ROUTE, DIGEST_MODEL, DIGEST_TIMEOUT_SECS, HARNESS_API_BASE_URL,
     HARNESS_CONTEXT_TOKENS, HARNESS_FIRST_ROUTE, HARNESS_HISTORY_SHARE, HARNESS_MAX_STEPS,
     HARNESS_MAX_TOKENS, HARNESS_MODEL, HARNESS_ROUTES, HARNESS_SUMMARIES, WEB_SEARCH_MODEL,
+    WEB_SEARCH_PROVIDER_ORDER,
 };
 
 use super::{ConversationSetting, Setting};
@@ -99,7 +109,10 @@ pub(super) fn live_batch() -> impl Iterator<Item = &'static Setting> {
 /// Every setting kept per conversation, in the order the per-conversation page lists them. Each falls back to its
 /// global setting (`ConversationSetting::global`), which is in `registry()`.
 pub(crate) fn conversation_registry() -> impl Iterator<Item = &'static ConversationSetting> {
-    model::CONVERSATION.iter().chain(voice::CONVERSATION.iter())
+    model::CONVERSATION
+        .iter()
+        .chain(voice::CONVERSATION.iter())
+        .chain(send::CONVERSATION.iter())
 }
 
 /// The conversation-scoped setting with key `key`.

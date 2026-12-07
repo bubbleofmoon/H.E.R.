@@ -849,16 +849,8 @@ fn send_recorded_inline<Locks>(
         return report;
     };
     let literal = purpose == crate::send_outbox::PERSONA_FAILURE_SEND;
-    let parts = if literal {
-        vec![text.to_owned()]
-    } else {
-        let canonical = crate::outbound_message::normalize(text);
-        // The wire renderer trims bubble boundaries. Persist those exact parts.
-        crate::onebot::split_message(&canonical, QQ_PART_LIMIT).into_iter()
-            .map(|part| part.trim().to_owned()).filter(|part| !part.is_empty()).collect()
-    };
-    report.parts = parts.len();
-    if parts.is_empty() {
+    let canonical = (!literal).then(|| crate::outbound_message::normalize(text));
+    if !literal && canonical.as_deref().is_some_and(str::is_empty) {
         return report;
     }
     // Owner rule (issue #70): a chat send may wait briefly behind another send in exchange for
@@ -870,6 +862,148 @@ fn send_recorded_inline<Locks>(
             return report;
         }
     };
+    let fresh_cfg = (!literal && purpose == "reply")
+        .then(|| context.load_config().ok())
+        .flatten();
+    let try_forward = !literal
+        && purpose == "reply"
+        && fresh_cfg.as_ref().is_some_and(|cfg| {
+            crate::forward_fmt::should_forward_long_reply(
+                context,
+                cfg,
+                key,
+                canonical.as_deref().unwrap_or(""),
+            )
+        });
+    if try_forward {
+        let fresh_cfg = fresh_cfg.unwrap_or_default();
+        let secrets = crate::pipeline::outbound_secrets(context, &fresh_cfg);
+        let max_node = crate::forward_fmt::max_node_chars(&fresh_cfg);
+        let (canonical_full, node_parts) =
+            match crate::forward_fmt::prepare_forward_parts(&fresh_cfg, &secrets, text, max_node) {
+                Ok(prepared) => prepared,
+                Err(why) => {
+                    report.error = Some(format!("内容触及敏感词限制，已拦截该次发送：{why}"));
+                    return report;
+                }
+            };
+        let (self_id, nickname) = match crate::forward_fmt::resolve_forward_author(context, ob, key) {
+            Ok(author) => author,
+            Err(why) => {
+                report.error = Some(why);
+                return report;
+            }
+        };
+        let nodes = crate::forward_fmt::build_forward_nodes(&node_parts, &self_id, &nickname);
+        let digest = crate::forward_fmt::forward_node_digest(&node_parts);
+        let fields = json!({
+            "kind": "forward",
+            "key": key,
+            "epoch": epoch,
+            "purpose": purpose,
+            "messages": [canonical_full],
+            "delays": [],
+            "replyTo": Value::Null,
+            "atUser": Value::Null,
+            "forwardDigest": digest,
+            "nodeCount": nodes.len()
+        });
+        let recorded = match Recorded::begin(context, now_ms, now_ms(), fields) {
+            Ok(recorded) => recorded,
+            Err(BeginError::Busy) => {
+                report.error = Some(BATCH_BUSY.to_string());
+                return report;
+            }
+            Err(BeginError::Intent(error)) => {
+                report.error = Some(format!("发送意图未能持久记录，未发送：{error}"));
+                return report;
+            }
+            Err(BeginError::Muted(text)) => {
+                report.error = Some(text);
+                return report;
+            }
+        };
+        report.parts = 1;
+        let mut stop: Option<String> = None;
+        if let Err(why) = guard() {
+            stop = Some(format!("发送已取消：{why}"));
+        }
+        if stop.is_none() {
+            if let Some(mute) = crate::group_mute::active(context, key) {
+                let cfg = context.load_config().unwrap_or_default();
+                stop = Some(mute.refusal_text(crate::parity_clock::now_ms(), &cfg));
+            }
+        }
+        let mut attempt_ms = 0;
+        if stop.is_none() {
+            match recorded.attempt(0, None) {
+                Ok(at) => attempt_ms = at,
+                Err(error) => stop = Some(format!("发送意图未能持久记录，未发送：{error}")),
+            }
+        }
+        if let Some(why) = stop {
+            let _ = recorded.cancelled(0, Some(&why));
+            report.error = Some(why);
+            return report;
+        }
+        let history = History { ob, kind, id_s };
+        let (outcome, format_rejection) = ob.send_forward_outcome(&target, &nodes);
+        let settled = recorded.settle(
+            0,
+            attempt_ms,
+            outcome,
+            &history,
+            Proof::Forward {
+                digest: &digest,
+                forward_ids: &[],
+            },
+            &[],
+        );
+        report.delivery_unknown = settled.state.needs_verification();
+        report.unknown = report.delivery_unknown || settled.record_error.is_some();
+        match settled.state {
+            ItemState::Confirmed { .. } => {
+                report.confirmed = 1;
+                if let Some(error) = settled.record_error {
+                    report.error = Some(format!("发送已确认，但确认结果未能持久记录：{error}"));
+                }
+                return report;
+            }
+            ItemState::NotCommitted => {
+                if !format_rejection
+                    || crate::group_mute::active(context, key).is_some()
+                    || settled.record_error.is_some()
+                {
+                    report.error = settled.error.or(settled.record_error);
+                    return report;
+                }
+                // Definite non-mute format rejection: release the forward batch claim and fall
+                // back to split-text send through normal durable outbox accounting.
+                drop(recorded);
+                report = SendReport::default();
+            }
+            _ => {
+                report.error = settled.error.or(settled.record_error);
+                return report;
+            }
+        }
+    }
+
+    let parts = if literal {
+        vec![text.to_owned()]
+    } else {
+        let canonical = canonical.unwrap_or_else(|| crate::outbound_message::normalize(text));
+        // The wire renderer trims bubble boundaries. Persist those exact parts.
+        crate::onebot::split_message(&canonical, QQ_PART_LIMIT)
+            .into_iter()
+            .map(|part| part.trim().to_owned())
+            .filter(|part| !part.is_empty())
+            .collect()
+    };
+    report.parts = parts.len();
+    if parts.is_empty() {
+        return report;
+    }
     if literal {
         if let Err(why) = guard() {
             report.error = Some(why);
@@ -1194,8 +1328,17 @@ impl Hub {
         let mut plain = segments_to_text(&inb.message, &mut res, false);
         // The activity log keeps `[语音]` and never logs member transcripts or audio.
         let activity_text = text.clone();
-        if let Some(label) = self.voice_stt.for_message(cfg, &key, inbound_key, &inb.message).await {
-            let _ = self.journal.set_voice_transcript(inbound_key.to_string(), label.clone()).await;
+        if let Some(record) = self.voice_stt.for_message_detailed(cfg, &key, inbound_key, &inb.message).await {
+            let _ = self
+                .journal
+                .set_voice_transcript_record(
+                    inbound_key.to_string(),
+                    record.text.clone(),
+                    record.cues.emotion.clone(),
+                    record.cues.events.clone(),
+                )
+                .await;
+            let label = crate::voice_stt::format_transcript(cfg, &record);
             text = crate::voice_stt::apply(&text, &label);
             plain = crate::voice_stt::apply(&plain, &label);
         }
@@ -3051,5 +3194,255 @@ mod tests {
             verdict.is_some(),
             "armed/queued chat job must drop once the group is muted"
         );
+    }
+
+    #[test]
+    fn t169_forward_long_reply_packages_owner_private_reply_as_flat_nodes() {
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-169-chat-fwd-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("config/config.json"),
+            serde_json::json!({
+                "consoleToken": "fixture-token-169-chat",
+                "ownerQQ": 9001,
+                "allow": { "groups": [], "private": [9001] },
+                "socialV2": {
+                    "send": {
+                        "forwardLongReplies": { "minChars": 200, "maxNodeChars": 250 }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"chat"}"#).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/personas.json"),
+            serde_json::json!({
+                "format": 1,
+                "nextId": 2,
+                "default": "p1",
+                "overrides": {},
+                "personas": {
+                    "p1": {
+                        "id": "p1",
+                        "activeVersion": 1,
+                        "versions": [{"version": 1, "approved": true, "name": "小鲸鱼", "core": "小鲸鱼。"}]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let mem = crate::onebot::MemoryOneBot::new();
+        mem.push_reply(
+            "send_private_forward_msg",
+            crate::onebot::MemoryReply::Ok(serde_json::json!({
+                "message_id": 77101,
+                "res_id": "res-77101",
+                "forward_id": "fwd-77101"
+            })),
+        );
+        let ob = OneBot::in_memory(mem.clone());
+        let long_reply = format!("{}[表情028]{}", "甲".repeat(220), "乙".repeat(220));
+        let guard = || -> Result<(), String> { Ok(()) };
+        let report = send_recorded(&context, &ob, "private:9001", "chat", "reply", &long_reply, 0, &guard);
+        let fwd_calls = mem.calls_for("send_private_forward_msg");
+        let txt_calls = mem.count("send_private_msg");
+        let records = crate::send_outbox::read_records(&context).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(report.error, None, "{report:?}");
+        assert_eq!(report.confirmed, 1);
+        assert_eq!(txt_calls, 0, "long owner-private reply must use forward message, not plain text");
+        assert_eq!(fwd_calls.len(), 1, "expected one send_private_forward_msg call");
+        let nodes = fwd_calls[0]["messages"].as_array().expect("messages array");
+        assert!(nodes.len() >= 2, "expected multiple nodes under maxNodeChars=250: {nodes:?}");
+        assert_eq!(nodes[0]["type"], "node");
+        assert_eq!(nodes[0]["data"]["user_id"], "10001");
+        assert_eq!(nodes[0]["data"]["nickname"], "小鲸鱼");
+        assert_eq!(records[0]["k"], "intent");
+        assert_eq!(records[0]["kind"], "forward");
+    }
+
+    #[test]
+    fn t169_chat_forward_fallback_and_refusal_separation() {
+        let make_root = |tag: &str, extra_cfg: Value| -> (std::path::PathBuf, RuntimeContext) {
+            let root = crate::install_root::development_root(
+                std::env::temp_dir().join(format!("her-169-chat-{tag}-{}", crate::turn_ledger::mint_id(""))),
+            );
+            for dir in ["config", "data", "resources"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            let mut cfg = json!({
+                "consoleToken": "fixture-token-169-chat-sep",
+                "ownerQQ": 9001,
+                "allow": { "groups": [70001], "private": [9001] },
+                "socialV2": {
+                    "send": {
+                        "forwardLongReplies": { "minChars": 200, "maxNodeChars": 250 }
+                    }
+                }
+            });
+            if let Some(obj) = extra_cfg.as_object() {
+                for (k, v) in obj {
+                    cfg[k] = v.clone();
+                }
+            }
+            std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+            std::fs::write(root.join("data/mode.json"), r#"{"mode":"chat"}"#).unwrap();
+            std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+            std::fs::write(
+                root.join("dependencies.json"),
+                r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+            )
+            .unwrap();
+            let context = RuntimeContext::from_root(&root).unwrap();
+            (root, context)
+        };
+
+        let guard = || -> Result<(), String> { Ok(()) };
+        let long_reply = "甲".repeat(250);
+
+        // 1. Definite non-mute NotCommitted falls back to split-text send.
+        {
+            let (root, context) = make_root("fallback", json!({}));
+            let mem = crate::onebot::MemoryOneBot::new();
+            mem.push_reply(
+                "send_private_forward_msg",
+                crate::onebot::MemoryReply::Envelope(json!({"status": "failed", "retcode": 1404, "wording": "unsupported"})),
+            );
+            let ob = OneBot::in_memory(mem.clone());
+            let report = send_recorded(&context, &ob, "private:9001", "chat", "reply", &long_reply, 0, &guard);
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(report.error, None, "{report:?}");
+            assert_eq!(report.confirmed, 1);
+            assert_eq!(mem.count("send_private_forward_msg"), 1);
+            assert_eq!(mem.count("send_private_msg"), 1);
+        }
+
+        // 2. Unknown forward outcome NEVER falls back to split-text send.
+        {
+            let (root, context) = make_root("unknown", json!({}));
+            let mem = crate::onebot::MemoryOneBot::new();
+            mem.push_reply(
+                "send_private_forward_msg",
+                crate::onebot::MemoryReply::TimeoutUnknown("read timed out".into()),
+            );
+            let ob = OneBot::in_memory(mem.clone());
+            let report = send_recorded(&context, &ob, "private:9001", "chat", "reply", &long_reply, 0, &guard);
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(report.delivery_unknown);
+            assert_eq!(report.confirmed, 0);
+            assert_eq!(mem.count("send_private_forward_msg"), 1);
+            assert_eq!(mem.count("send_private_msg"), 0, "Unknown must NEVER fall back");
+        }
+
+        // 3. Mute refusal NEVER falls back to split-text send.
+        {
+            let (root, context) = make_root("mute", json!({}));
+            let mem = crate::onebot::MemoryOneBot::new();
+            mem.push_reply(
+                "send_group_forward_msg",
+                crate::onebot::MemoryReply::Envelope(json!({"status": "failed", "retcode": 100, "message": "sendMsg failed: result=120"})),
+            );
+            crate::settings::apply_conversation(
+                &context,
+                "group:70001",
+                "conversation.forwardLongReplies",
+                &json!("on"),
+                "administrator",
+                "console",
+            )
+            .unwrap();
+            let ob = OneBot::in_memory(mem.clone());
+            let report = send_recorded(&context, &ob, "group:70001", "chat", "reply", &long_reply, 0, &guard);
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(report.confirmed, 0);
+            assert!(report.error.is_some());
+            assert_eq!(mem.count("send_group_forward_msg"), 1);
+            assert_eq!(mem.count("send_group_msg"), 0, "Mute refusal must NEVER fall back");
+        }
+
+        // 4. Outbound secret violation NEVER sends or falls back.
+        {
+            let (root, context) = make_root("secret", json!({}));
+            let mem = crate::onebot::MemoryOneBot::new();
+            let ob = OneBot::in_memory(mem.clone());
+            let secret_reply = format!("{}fixture-token-169-chat-sep", "甲".repeat(250));
+            let report = send_recorded(&context, &ob, "private:9001", "chat", "reply", &secret_reply, 0, &guard);
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(report.error.is_some());
+            assert_eq!(report.confirmed, 0);
+            assert_eq!(mem.count("send_private_forward_msg"), 0);
+            assert_eq!(mem.count("send_private_msg"), 0);
+        }
+
+        // 5. Auth/policy refusal (retcode 1403 / HTTP 403) NEVER falls back even when wording mentions HTTP 400 / retcode 1400/1404.
+        {
+            let (root, context) = make_root("policy-refusal", json!({}));
+            let mem = crate::onebot::MemoryOneBot::new();
+            mem.push_reply(
+                "send_private_forward_msg",
+                crate::onebot::MemoryReply::Envelope(json!({
+                    "status": "failed",
+                    "retcode": 1403,
+                    "wording": "forbidden despite HTTP 400 retcode=1400 retcode=1404"
+                })),
+            );
+            let ob = OneBot::in_memory(mem.clone());
+            let report = send_recorded(&context, &ob, "private:9001", "chat", "reply", &long_reply, 0, &guard);
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(report.error.is_some());
+            assert_eq!(report.confirmed, 0);
+            assert_eq!(mem.count("send_private_forward_msg"), 1);
+            assert_eq!(mem.count("send_private_msg"), 0, "policy refusal must NEVER fall back");
+        }
+
+        // 5b. HTTP 400 carrying explicit retcode=1403 policy refusal or retcode=100 mute result=120 NEVER falls back.
+        {
+            for (tag, body) in [
+                ("http400-1403", r#"{"status":"failed","retcode":1403,"wording":"forbidden"}"#),
+                ("http400-mute", r#"{"status":"failed","retcode":100,"message":"sendMsg failed: result=120"}"#),
+            ] {
+                let (root, context) = make_root(tag, json!({}));
+                let mem = crate::onebot::MemoryOneBot::new();
+                mem.push_reply(
+                    "send_private_forward_msg",
+                    crate::onebot::MemoryReply::HttpStatus(400, body.to_string()),
+                );
+                let ob = OneBot::in_memory(mem.clone());
+                let report = send_recorded(&context, &ob, "private:9001", "chat", "reply", &long_reply, 0, &guard);
+                let _ = std::fs::remove_dir_all(&root);
+                assert!(report.error.is_some());
+                assert_eq!(report.confirmed, 0);
+                assert_eq!(mem.count("send_private_forward_msg"), 1);
+                assert_eq!(mem.count("send_private_msg"), 0, "{tag}: must NEVER fall back");
+            }
+        }
+
+        // 6. Group chat with default inherit NEVER forwards unless allowed.
+        {
+            let (root, context) = make_root("group-default", json!({}));
+            let mem = crate::onebot::MemoryOneBot::new();
+            let ob = OneBot::in_memory(mem.clone());
+            let report = send_recorded(&context, &ob, "group:70001", "chat", "reply", &long_reply, 0, &guard);
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(report.error, None, "{report:?}");
+            assert_eq!(report.confirmed, 1);
+            assert_eq!(mem.count("send_group_forward_msg"), 0);
+            assert_eq!(mem.count("send_group_msg"), 1);
+        }
     }
 }

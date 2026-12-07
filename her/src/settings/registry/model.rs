@@ -6,8 +6,8 @@ use crate::harness::budget::{
     HISTORY_SHARE_MIN,
 };
 use crate::settings::kinds::{
-    BoundedNumber, FileRule, Integer, ModelEndpoint, ModelId, RouteId, RouteList, RouteTokens,
-    Switch,
+    BoundedNumber, FileRule, Integer, ModelEndpoint, ModelId, OrderedList, RouteId, RouteList,
+    RouteTokens, Switch,
 };
 use crate::settings::{ConversationSetting, Setting};
 
@@ -116,6 +116,22 @@ pub(crate) const WEB_SEARCH_MODEL: Setting = Setting {
     secret: false,
 };
 
+/// Read by `aux_search::load_search_config`.
+pub(crate) const WEB_SEARCH_PROVIDER_ORDER: Setting = Setting {
+    key: "webSearch.providerOrder",
+    pointer: "/webSearch/providerOrder",
+    kind: &OrderedList {
+        options: &["deepseek", "tavily", "bing"],
+        default: &["deepseek", "bing"],
+    },
+    applies: "live",
+    group: "model and cost",
+    label: "Web search provider order",
+    hint: "Ordered list of search providers tried in sequence (from deepseek, tavily, bing); read at each search.",
+    chat: false,
+    secret: false,
+};
+
 /// Read by `harness::routes::selected` for every conversation without its own route (`CONVERSATION_ROUTE`).
 pub(crate) const HARNESS_FIRST_ROUTE: Setting = Setting {
     key: "harness.firstRoute",
@@ -185,6 +201,7 @@ pub(super) const SETTINGS: &[Setting] = &[
     DIGEST_MODEL,
     DIGEST_TIMEOUT_SECS,
     WEB_SEARCH_MODEL,
+    WEB_SEARCH_PROVIDER_ORDER,
     HARNESS_FIRST_ROUTE,
 ];
 

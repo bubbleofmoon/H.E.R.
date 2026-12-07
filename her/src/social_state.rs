@@ -18,7 +18,8 @@ use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-pub(crate) const KEY_FORMAT_ERROR: &str = "会话标识格式有误，群聊需写 group:<群ID>，单聊需写 private:<账号>";
+pub(crate) const KEY_FORMAT_ERROR: &str =
+    "会话标识格式有误，群聊需写 group:<群ID>，单聊需写 private:<账号>";
 pub(crate) const END_TURN: &str =
     "end this turn now: produce your final answer and make no further tool calls";
 pub(crate) const PENDING_REVOCATIONS: &str = "access-revocations-pending.json";
@@ -60,6 +61,18 @@ impl SocialError {
             | Self::Conflict(msg)
             | Self::Storage(msg)
             | Self::Unavailable(msg) => msg,
+        }
+    }
+
+    fn with_suffix(self, suffix: &str) -> Self {
+        match self {
+            Self::BadInput(m) => Self::BadInput(format!("{m}{suffix}")),
+            Self::Unauthorized(m) => Self::Unauthorized(format!("{m}{suffix}")),
+            Self::Forbidden(m) => Self::Forbidden(format!("{m}{suffix}")),
+            Self::NotFound(m) => Self::NotFound(format!("{m}{suffix}")),
+            Self::Conflict(m) => Self::Conflict(format!("{m}{suffix}")),
+            Self::Storage(m) => Self::Storage(format!("{m}{suffix}")),
+            Self::Unavailable(m) => Self::Unavailable(format!("{m}{suffix}")),
         }
     }
 
@@ -333,7 +346,11 @@ pub(crate) fn js_finite_number(value: &Value) -> Option<f64> {
         }
     }
     let unsigned = text.trim_start_matches(['+', '-']);
-    if unsigned.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+    if unsigned
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+    {
         return None;
     }
     if !text
@@ -409,8 +426,7 @@ pub(crate) fn key_parts(key: &str) -> Option<(&str, &str)> {
 }
 
 pub(crate) fn positive_id(id: &str) -> bool {
-    id.parse::<f64>()
-        .is_ok_and(|n| n.is_finite() && n > 0.0)
+    id.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0)
 }
 
 /// `bridge.js` `/^(group|private):(\d+)$/` then `Number(id)`: `(kind, id text, id)`.
@@ -444,7 +460,9 @@ pub(crate) fn normalize_owner(value: Option<&Value>) -> Result<Value, SocialErro
     } else if let Some(owner) = crate::config::OwnerId::from_json(value) {
         return Ok(json!(owner.as_i64()));
     }
-    Err(SocialError::BadInput("ownerQQ 必须是 QQ 号（正整数）".to_string()))
+    Err(SocialError::BadInput(
+        "ownerQQ 必须是 QQ 号（正整数）".to_string(),
+    ))
 }
 
 pub(crate) fn owner_of(cfg: &Value) -> Value {
@@ -533,7 +551,9 @@ pub(crate) fn key_in_allowlist(cfg: &Value, key: &str) -> bool {
     let Some(canonical) = canonical_key(key) else {
         return false;
     };
-    let (kind, id) = canonical.split_once(':').expect("canonical key carries a colon");
+    let (kind, id) = canonical
+        .split_once(':')
+        .expect("canonical key carries a colon");
     let field = if kind == "group" { "groups" } else { "private" };
     let Some(list) = cfg
         .get("allow")
@@ -556,6 +576,45 @@ pub(crate) fn access_allowed(cfg: &Value, mode: Mode, key: &str) -> bool {
         return crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key));
     }
     session_allowed(cfg, key)
+}
+
+/// Capture an admitted conversation's current affinity generation while serialized with
+/// access/mode publication under `config_gate` (`locks/social-v2.lock`). Callers holding
+/// `MemoryStore` already hold `locks/restore-writers.lock` (#2); taking `config_gate` (#4) here
+/// guarantees first-time implicit-scope registration cannot race past an in-flight revocation.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn capture_affinity_generation(
+    context: &RuntimeContext,
+    store: &crate::memory::MemoryStore,
+    key: &str,
+) -> Result<Option<i64>, String> {
+    let _gate = acquire_config_gate(context).map_err(|e| e.into_http().1)?;
+    let cfg = context.load_config().map_err(|e| e.to_string())?;
+    let mode = mode_checked(context).map_err(|e| e.into_http().1)?;
+    if !scope_admitted(&cfg, mode, key) {
+        return Ok(None);
+    }
+    store
+        .current_admission_generation(key)
+        .map_err(|e| format!("reading affinity admission generation failed: {e}"))
+}
+
+/// Whether `key` is admitted for active conversation work under `cfg` and `mode` (including
+/// explicit `rollout.rustGroups` when configured in non-`closed-agent` modes).
+pub(crate) fn scope_admitted(cfg: &Value, mode: Mode, key: &str) -> bool {
+    if !access_allowed(cfg, mode, key) {
+        return false;
+    }
+    if mode != Mode::ClosedAgent {
+        if let Some(served) = cfg.pointer("/rollout/rustGroups").and_then(Value::as_array) {
+            return served
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(canonical_key)
+                .any(|s| s == key);
+        }
+    }
+    true
 }
 
 /// #186 inbound gate: listed in allow and permitted by session policy (`allowAllWhenEmpty` admits nothing here).
@@ -597,10 +656,7 @@ pub(crate) fn reserved2_menu_tool_for_runtime(
     key: Option<&str>,
     name: &str,
 ) -> bool {
-    if name.starts_with("qq_")
-        && name != "qq_status"
-        && !crate::config::social_v2_enabled(cfg)
-    {
+    if name.starts_with("qq_") && name != "qq_status" && !crate::config::social_v2_enabled(cfg) {
         return false;
     }
     match name {
@@ -646,12 +702,10 @@ pub(crate) fn js_number_coercion(value: &Value) -> f64 {
                 text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))
             {
                 (16_u32, Some(digits))
-            } else if let Some(digits) =
-                text.strip_prefix("0b").or_else(|| text.strip_prefix("0B"))
+            } else if let Some(digits) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B"))
             {
                 (2_u32, Some(digits))
-            } else if let Some(digits) =
-                text.strip_prefix("0o").or_else(|| text.strip_prefix("0O"))
+            } else if let Some(digits) = text.strip_prefix("0o").or_else(|| text.strip_prefix("0O"))
             {
                 (8_u32, Some(digits))
             } else {
@@ -739,12 +793,7 @@ pub(crate) fn set_mode(
     raw_mode: &str,
     preset: Option<&Value>,
 ) -> Result<Value, SocialError> {
-    set_mode_with(
-        context,
-        raw_mode,
-        preset,
-        default_stopper().as_ref(),
-    )
+    set_mode_with(context, raw_mode, preset, default_stopper().as_ref())
 }
 
 pub(crate) fn set_mode_with(
@@ -765,11 +814,13 @@ pub(crate) fn set_mode_with(
                 .to_string(),
         ));
     };
+    let _restore_gate =
+        crate::restore::writer_gate_shared(context).map_err(SocialError::Unavailable)?;
     let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
     set_mode_isolated_locked(context, mode, preset, stopper)
 }
 
-pub(crate) fn set_mode_isolated_locked(
+fn set_mode_isolated_locked(
     context: &RuntimeContext,
     mode: Mode,
     preset: Option<&Value>,
@@ -813,40 +864,87 @@ pub(crate) fn set_mode_isolated_locked(
     } else {
         existing["revision"].as_str().unwrap_or("").to_string()
     };
-    if changed {
-        ConversationState::for_runtime(context)
-            .update_document(|doc| {
-                doc.rotate_all_tokens();
-                Ok(())
-            })
-            .map_err(SocialError::from_http)?;
-        let journal = crate::inbound::Journal::open(context).map_err(SocialError::Unavailable)?;
-        let keys = journal
-            .replayable()
-            .map_err(SocialError::Unavailable)?
-            .into_iter()
-            .map(|e| e.event_key)
-            .collect::<Vec<_>>();
-        journal
-            .mark_handled(&keys, now_ms())
-            .map_err(SocialError::Unavailable)?;
-    }
+    let cfg = context
+        .load_config()
+        .map_err(|e| SocialError::Unavailable(e.to_string()))?;
+    let config_gate = if changed {
+        acquire_config_gate(context)?
+    } else {
+        None
+    };
+    let affinity_sync = if changed {
+        let sync = crate::config_tx::AffinityScopeSync::prepare_for_modes(
+            context,
+            &cfg,
+            existing_mode.unwrap_or(Mode::Reserved2),
+            mode,
+            &cfg,
+            &cfg,
+            &[],
+        )
+        .map_err(SocialError::Unavailable)?;
+        if let Some(sync) = &sync {
+            sync.mark_revoking_before_publish()
+                .map_err(SocialError::Unavailable)?;
+        }
+        sync
+    } else {
+        None
+    };
     let mut retired = Vec::new();
-    if changed {
-        for (key, session) in crate::session_map::all(context).map_err(SocialError::Unavailable)? {
-            if crate::session_map::retire_if(context, &key, &session)
+    let pre_publish: Result<(), SocialError> = if changed {
+        (|| {
+            let state = ConversationState::for_runtime(context);
+            match config_gate.as_ref() {
+                Some(gate) => state.update_document_locked(gate, |doc| {
+                    doc.rotate_all_tokens();
+                    Ok(())
+                }),
+                None => state.update_document(|doc| {
+                    doc.rotate_all_tokens();
+                    Ok(())
+                }),
+            }
+            .map_err(SocialError::from_http)?;
+            let journal =
+                crate::inbound::Journal::open(context).map_err(SocialError::Unavailable)?;
+            let keys: Vec<String> = journal
+                .replayable()
                 .map_err(SocialError::Unavailable)?
+                .into_iter()
+                .map(|e| e.event_key)
+                .collect();
+            journal
+                .mark_handled(&keys, now_ms())
+                .map_err(SocialError::Unavailable)?;
+            for (key, session) in
+                crate::session_map::all(context).map_err(SocialError::Unavailable)?
             {
-                retired.push((key, session));
+                if crate::session_map::retire_if(context, &key, &session)
+                    .map_err(SocialError::Unavailable)?
+                {
+                    retired.push((key, session));
+                }
+            }
+            Ok(())
+        })()
+    } else {
+        Ok(())
+    };
+    if let Err(err) = pre_publish {
+        if let Some(sync) = &affinity_sync {
+            if let Err(rb_err) = sync.rollback_revoking() {
+                return Err(err.with_suffix(&format!(" ({rb_err})")));
             }
         }
+        return Err(err);
     }
     let next = json!({
         "mode": mode,
         "closedAgentPreset": preset_str,
         "revision": revision,
     });
-    context
+    if context
         .write_atomic(
             RuntimeArea::Data,
             "mode.json",
@@ -854,10 +952,21 @@ pub(crate) fn set_mode_isolated_locked(
                 .unwrap_or_default()
                 .as_bytes(),
         )
-        .map_err(|_| SocialError::Unavailable("runtime mode is unavailable".to_string()))?;
-    let cfg = context
-        .load_config()
-        .map_err(|e| SocialError::Unavailable(e.to_string()))?;
+        .is_err()
+    {
+        let mut msg = "runtime mode is unavailable".to_string();
+        if let Some(sync) = &affinity_sync {
+            if let Err(rb_err) = sync.rollback_revoking() {
+                msg.push_str(&format!(" ({rb_err})"));
+            }
+        }
+        return Err(SocialError::Unavailable(msg));
+    }
+    if let Some(sync) = &affinity_sync {
+        sync.mark_readmitted_after_publish()
+            .map_err(SocialError::Unavailable)?;
+    }
+    drop(config_gate);
     if changed {
         let schedule = crate::schedule::ScheduleStore::new(context);
         if !mode.supports_reminders() {
@@ -865,7 +974,10 @@ pub(crate) fn set_mode_isolated_locked(
                 crate::safe_eprintln!("[schedule] mode pause failed: {}", error.message());
             }
             if let Err(error) = schedule.retire_pending_approvals() {
-                crate::safe_eprintln!("[schedule] pending approval retire failed: {}", error.message());
+                crate::safe_eprintln!(
+                    "[schedule] pending approval retire failed: {}",
+                    error.message()
+                );
             }
         } else {
             let paused = ConversationState::for_runtime(context)
@@ -987,8 +1099,7 @@ pub(crate) fn revoke(
     key: &str,
     expected_token: &str,
 ) -> Result<Option<String>, SocialError> {
-    revoke_if_current(context, key, expected_token)
-        .map(|token| token.as_deref().map(generation))
+    revoke_if_current(context, key, expected_token).map(|token| token.as_deref().map(generation))
 }
 
 pub(crate) fn holds_token(
@@ -997,7 +1108,10 @@ pub(crate) fn holds_token(
     candidate: &str,
 ) -> Result<bool, SocialError> {
     let live = token(context, key)?;
-    Ok(!candidate.is_empty() && matches!(live, Some(current) if credential_eq(&current, candidate)))
+    Ok(
+        !candidate.is_empty()
+            && matches!(live, Some(current) if credential_eq(&current, candidate)),
+    )
 }
 
 pub(crate) fn owner_holds_token(
@@ -1051,8 +1165,7 @@ pub(crate) fn authorize_read(
     };
     if agent_token.is_empty() || !token_ok(context, &key, &agent_token)? {
         return Err(SocialError::Forbidden(if agent_token.is_empty() {
-            "缺少对话令牌；当前模式已关闭无令牌旧读接口，请改调携带令牌的 v2 只读工具"
-                .to_string()
+            "缺少对话令牌；当前模式已关闭无令牌旧读接口，请改调携带令牌的 v2 只读工具".to_string()
         } else {
             "agent token 无效".to_string()
         }));
@@ -1425,7 +1538,11 @@ pub(crate) fn record_reserved2_incoming(
             {
                 return Ok(seq);
             }
-            let seq = conv.field("lastUnreadSeq").and_then(Value::as_i64).unwrap_or(0) + 1;
+            let seq = conv
+                .field("lastUnreadSeq")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                + 1;
             message["seq"] = json!(seq);
             message["inboundKey"] = json!(event_key);
             if message["isSelf"] != true {
@@ -1458,10 +1575,13 @@ pub(crate) fn record_reserved2_incoming(
                 } else {
                     let (is_for_you, _) = crate::question::for_you(&message, key);
                     let target_replied = !is_poke_other
-                        && conv.wake_lifecycle().last_reach_out_target().is_some_and(|t| {
-                            (!sender_uid.is_empty() && sender_uid == t)
-                                || (!sender_name.is_empty() && sender_name == t)
-                        });
+                        && conv
+                            .wake_lifecycle()
+                            .last_reach_out_target()
+                            .is_some_and(|t| {
+                                (!sender_uid.is_empty() && sender_uid == t)
+                                    || (!sender_name.is_empty() && sender_name == t)
+                            });
                     is_for_you || target_replied
                 };
                 if reset_reach_out {
@@ -1509,6 +1629,7 @@ pub(crate) fn record_reserved2_incoming(
 
 /// Patch an already-recorded reserved2 voice message (`seq` + `inboundKey`) with its transcript
 /// label in `recentMessages` and `unread` under `social-v2.lock`, without touching `qq-activity.log`.
+#[cfg(test)]
 pub(crate) fn patch_reserved2_incoming_transcript(
     context: &RuntimeContext,
     cfg: &Value,
@@ -1520,24 +1641,56 @@ pub(crate) fn patch_reserved2_incoming_transcript(
     transcript_label: &str,
     set_for_you_name: bool,
 ) -> Result<bool, SocialError> {
+    patch_reserved2_incoming_transcript_with_record(
+        context,
+        cfg,
+        key,
+        seq,
+        inbound_key,
+        expected_token,
+        untruncated_plain,
+        transcript_label,
+        None,
+        set_for_you_name,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn patch_reserved2_incoming_transcript_with_record(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    seq: i64,
+    inbound_key: &str,
+    expected_token: Option<&str>,
+    untruncated_plain: Option<&str>,
+    transcript_label: &str,
+    voice_record: Option<&crate::voice_stt::TranscriptRecord>,
+    set_for_you_name: bool,
+) -> Result<bool, SocialError> {
     let cap = crate::inbound_text::full_text_cap(cfg);
+    let voice_meta = voice_record.map(crate::voice_stt::transcript_record_to_json);
     let patched = ConversationState::for_runtime(context)
         .update_existing(key, |conv| {
             if expected_token.is_some_and(|tok| conv.token().unwrap_or("") != tok) {
                 return Ok(false);
             }
             let has_voice = |text: Option<&str>, plain: Option<&str>| {
-                text.is_some_and(|s| s.contains("[语音]")) || plain.is_some_and(|s| s.contains("[语音]"))
+                text.is_some_and(|s| s.contains("[语音]"))
+                    || plain.is_some_and(|s| s.contains("[语音]"))
             };
             let mut patched = false;
             let mut updated_for_you = false;
             let mut computed: Option<(String, String, String, Option<usize>)> = None;
 
-            if let Some(mut recent) = conv.field("recentMessages").and_then(Value::as_array).cloned() {
-                if let Some(m) = recent
-                    .iter_mut()
-                    .find(|m| m["seq"].as_i64() == Some(seq) && m["inboundKey"].as_str() == Some(inbound_key))
-                {
+            if let Some(mut recent) = conv
+                .field("recentMessages")
+                .and_then(Value::as_array)
+                .cloned()
+            {
+                if let Some(m) = recent.iter_mut().find(|m| {
+                    m["seq"].as_i64() == Some(seq) && m["inboundKey"].as_str() == Some(inbound_key)
+                }) {
                     if m.get("voiceTranscribed").and_then(Value::as_bool) == Some(true) {
                         return Ok(false);
                     }
@@ -1545,11 +1698,13 @@ pub(crate) fn patch_reserved2_incoming_transcript(
                         .get("fullText")
                         .and_then(Value::as_str)
                         .or_else(|| m.get("text").and_then(Value::as_str));
-                    let base_plain = untruncated_plain
-                        .or_else(|| m.get("plain").and_then(Value::as_str));
+                    let base_plain =
+                        untruncated_plain.or_else(|| m.get("plain").and_then(Value::as_str));
                     if has_voice(base_text, base_plain) {
-                        let patched_text = crate::voice_stt::apply(base_text.unwrap_or(""), transcript_label);
-                        let patched_plain = crate::voice_stt::apply(base_plain.unwrap_or(""), transcript_label);
+                        let patched_text =
+                            crate::voice_stt::apply(base_text.unwrap_or(""), transcript_label);
+                        let patched_plain =
+                            crate::voice_stt::apply(base_plain.unwrap_or(""), transcript_label);
                         let (stored_text, stored_plain, stored_tail) =
                             crate::inbound_text::stored_texts(&patched_text, &patched_plain);
                         let full = crate::inbound_text::stored_full_text(&patched_text, cap);
@@ -1557,6 +1712,9 @@ pub(crate) fn patch_reserved2_incoming_transcript(
                         m["plain"] = json!(stored_plain);
                         m["tail"] = json!(stored_tail);
                         m["voiceTranscribed"] = json!(true);
+                        if let Some(meta) = &voice_meta {
+                            m["voiceTranscript"] = meta.clone();
+                        }
                         let full_chars = if let Some((full_text, chars)) = full {
                             m["fullText"] = json!(full_text);
                             m["textChars"] = json!(chars);
@@ -1583,30 +1741,39 @@ pub(crate) fn patch_reserved2_incoming_transcript(
             }
 
             let unread_idx = conv.unread().iter().position(|u| {
-                u.raw_i64_seq() == Some(seq) && u.field("inboundKey").and_then(Value::as_str) == Some(inbound_key)
+                u.raw_i64_seq() == Some(seq)
+                    && u.field("inboundKey").and_then(Value::as_str) == Some(inbound_key)
             });
             if let Some(idx) = unread_idx {
                 let u_ref = &conv.unread()[idx];
                 if u_ref.field("voiceTranscribed").and_then(Value::as_bool) != Some(true) {
                     let u_text = u_ref.text();
-                    let u_plain = untruncated_plain
-                        .or_else(|| u_ref.field("plain").and_then(Value::as_str));
+                    let u_plain =
+                        untruncated_plain.or_else(|| u_ref.field("plain").and_then(Value::as_str));
                     let fallback = if computed.is_none() && has_voice(u_text, u_plain) {
-                        let patched_text = crate::voice_stt::apply(u_text.unwrap_or(""), transcript_label);
-                        let patched_plain = crate::voice_stt::apply(u_plain.unwrap_or(""), transcript_label);
+                        let patched_text =
+                            crate::voice_stt::apply(u_text.unwrap_or(""), transcript_label);
+                        let patched_plain =
+                            crate::voice_stt::apply(u_plain.unwrap_or(""), transcript_label);
                         let (stored_text, stored_plain, stored_tail) =
                             crate::inbound_text::stored_texts(&patched_text, &patched_plain);
-                        let chars = crate::inbound_text::stored_full_text(&patched_text, cap).map(|(_, c)| c);
+                        let chars = crate::inbound_text::stored_full_text(&patched_text, cap)
+                            .map(|(_, c)| c);
                         Some((stored_text, stored_plain, stored_tail, chars))
                     } else {
                         None
                     };
-                    if let Some((stored_text, stored_plain, stored_tail, full_chars)) = computed.or(fallback) {
+                    if let Some((stored_text, stored_plain, stored_tail, full_chars)) =
+                        computed.or(fallback)
+                    {
                         let u = &mut conv.unread_mut()[idx];
                         u.set_field("text", json!(stored_text));
                         u.set_field("plain", json!(stored_plain));
                         u.set_field("tail", json!(stored_tail));
                         u.set_field("voiceTranscribed", json!(true));
+                        if let Some(meta) = &voice_meta {
+                            u.set_field("voiceTranscript", meta.clone());
+                        }
                         if let Some(chars) = full_chars {
                             u.set_field("textChars", json!(chars));
                             u.set_field("textTruncated", json!(true));
@@ -1614,7 +1781,9 @@ pub(crate) fn patch_reserved2_incoming_transcript(
                             u.remove_field("textChars");
                             u.remove_field("textTruncated");
                         }
-                        if set_for_you_name && u.field("forYou").and_then(Value::as_bool) != Some(true) {
+                        if set_for_you_name
+                            && u.field("forYou").and_then(Value::as_bool) != Some(true)
+                        {
                             u.set_field("forYou", json!(true));
                             u.set_field("forYouReason", json!(crate::question::FOR_YOU_NAME));
                             updated_for_you = true;
@@ -2028,9 +2197,9 @@ pub(crate) fn reset_conversation_with(
         }
         None => json!({}),
     };
-    let _ = context
-        .load_config()
-        .map_err(|_| SocialError::Unavailable("runtime configuration is unavailable".to_string()))?;
+    let _ = context.load_config().map_err(|_| {
+        SocialError::Unavailable("runtime configuration is unavailable".to_string())
+    })?;
     let mapped = match store.get("sessions") {
         None => false,
         Some(Value::Object(sessions)) => sessions.contains_key(key),
@@ -2070,8 +2239,9 @@ pub(crate) fn reset_conversation_with(
     let has_harness = if mapped || has_conv || key.is_empty() {
         false
     } else {
-        crate::harness::has_session(context, key)
-            .map_err(|_| SocialError::Unavailable("runtime session data is unavailable".to_string()))?
+        crate::harness::has_session(context, key).map_err(|_| {
+            SocialError::Unavailable("runtime session data is unavailable".to_string())
+        })?
     };
     if key.is_empty() || (!mapped && !has_conv && !has_harness) {
         return Err(SocialError::NotFound("会话不存在".to_string()));
@@ -2083,22 +2253,19 @@ pub(crate) fn reset_conversation_with(
         .resolve_path(RuntimeArea::Data, SOCIAL_V2_FILE, PathIntent::WriteFile)
         .map_err(|_| SocialError::Unavailable("runtime data is unavailable".to_string()))?;
 
-    let cfg = context
-        .load_config()
-        .map_err(|_| SocialError::Unavailable("runtime configuration is unavailable".to_string()))?;
+    let cfg = context.load_config().map_err(|_| {
+        SocialError::Unavailable("runtime configuration is unavailable".to_string())
+    })?;
     let old = crate::session_map::lookup(context, key).map_err(SocialError::Unavailable)?;
     reset_selected_session_record(context, key, old.as_deref(), None)
         .map_err(SocialError::Storage)?
-        .ok_or_else(|| {
-            SocialError::Conflict("会话已变化，重置未应用，请重试".to_string())
-        })?;
+        .ok_or_else(|| SocialError::Conflict("会话已变化，重置未应用，请重试".to_string()))?;
     let old_session = old.unwrap_or_default();
 
     let mut deferred: Option<SocialError> = None;
     if let Ok(turns) = crate::turn_ledger::read_turns(context) {
         for turn in turns.iter().filter(|t| {
-            t.key == key
-                && (t.state.is_open() || t.state == crate::turn_ledger::State::Paused)
+            t.key == key && (t.state.is_open() || t.state == crate::turn_ledger::State::Paused)
         }) {
             if turn.backend == "harness"
                 && !crate::harness::resolve_reset(context, &turn.id).map_err(|error| {
@@ -2124,7 +2291,9 @@ pub(crate) fn reset_conversation_with(
     if let Some(error) = deferred {
         return Err(error);
     }
-    crate::safe_println!("[console] 已清除选定运行环境中的会话上下文 {key}（旧会话 {old_session}）");
+    crate::safe_println!(
+        "[console] 已清除选定运行环境中的会话上下文 {key}（旧会话 {old_session}）"
+    );
     Ok(json!({ "ok": true, "key": key, "archived": old_session }))
 }
 
@@ -2152,7 +2321,10 @@ pub(crate) fn reset_all_v2_with(
         let stale: Vec<String> = journal
             .replayable()?
             .into_iter()
-            .filter(|e| keys.iter().any(|k| e.event_key.starts_with(&format!("{k}|"))))
+            .filter(|e| {
+                keys.iter()
+                    .any(|k| e.event_key.starts_with(&format!("{k}|")))
+            })
             .map(|e| e.event_key)
             .collect();
         journal.mark_handled(&stale, now_ms())
@@ -2212,7 +2384,9 @@ pub(crate) fn reset_all_v2_with(
             failures.join("；")
         )));
     }
-    crate::safe_println!("[console] 二代社交状态已清零（已重置会话记录、计时与唤醒参数，保留工具日志）");
+    crate::safe_println!(
+        "[console] 二代社交状态已清零（已重置会话记录、计时与唤醒参数，保留工具日志）"
+    );
     Ok(json!({ "ok": true }))
 }
 
@@ -2224,7 +2398,10 @@ pub(crate) fn reconcile_default_wake_configs(
         .load_config_requiring_settings()
         .map_err(SocialError::Unavailable)?;
     let mut state = read_console_document(context).map_err(SocialError::from_http)?;
-    let Some(conversations) = state.get_mut("conversations").and_then(Value::as_object_mut) else {
+    let Some(conversations) = state
+        .get_mut("conversations")
+        .and_then(Value::as_object_mut)
+    else {
         return Ok(());
     };
     let defaults = crate::wake::default_wake_plan(&cfg);
@@ -2271,7 +2448,10 @@ pub(crate) fn reconcile_default_wake_configs(
         for (field, stale) in [
             ("atMention", current.at_mention != target.at_mention),
             ("nameMention", current.name_mention != target.name_mention),
-            ("question", current.question_boolean != target.question_boolean),
+            (
+                "question",
+                current.question_boolean != target.question_boolean,
+            ),
             ("poke", current.poke != target.poke),
             ("anyMessage", current.any_message != target.any_message),
             ("probability", current.probability != target.probability),
@@ -2425,20 +2605,22 @@ fn access_policy(cfg: &Value) -> Value {
 fn admits_unlisted(cfg: &Value, current_mode: Mode) -> bool {
     current_mode.is_companion()
         && cfg.get("allowAllWhenEmpty").and_then(Value::as_bool) == Some(true)
-        && ["group", "private"]
-            .iter()
-            .any(|kind| policy_list(cfg, "allow", kind).unwrap_or_default().is_empty())
+        && ["group", "private"].iter().any(|kind| {
+            policy_list(cfg, "allow", kind)
+                .unwrap_or_default()
+                .is_empty()
+        })
 }
 
 fn cancel_ledger_turns(context: &RuntimeContext, key: &str, why: &str) -> Result<(), String> {
-    let turns = crate::turn_ledger::read_turns(context)
-        .map_err(|e| format!("读取回合账本失败：{e}"))?;
+    let turns =
+        crate::turn_ledger::read_turns(context).map_err(|e| format!("读取回合账本失败：{e}"))?;
     let mut failures = Vec::new();
     for turn in turns.iter().filter(|t| {
         t.key == key && (t.state.is_open() || t.state == crate::turn_ledger::State::Paused)
     }) {
-        if let Err(error) = crate::turn_ledger::Recorder::attach(context, &turn.id, key)
-            .end("cancelled", why)
+        if let Err(error) =
+            crate::turn_ledger::Recorder::attach(context, &turn.id, key).end("cancelled", why)
         {
             failures.push(format!("取消回合 {} 失败：{error}", turn.id));
         }
@@ -2587,7 +2769,8 @@ fn reconcile_policies(
     tracker: &Arc<StopTracker>,
     stopper: &Arc<dyn SessionStopper>,
 ) -> (Vec<String>, Vec<String>) {
-    let owner_changed = req.mode == Mode::ClosedAgent && owner_of(req.before) != owner_of(req.after);
+    let owner_changed =
+        req.mode == Mode::ClosedAgent && owner_of(req.before) != owner_of(req.after);
     let (mut keys, mut failures) = candidate_keys(context, req.before, req.after);
     keys.extend(req.targets.iter().cloned());
     keys.sort();
@@ -2749,17 +2932,18 @@ fn recorded_stops(context: &RuntimeContext) -> Result<Vec<(String, String)>, Str
     let Some(stops) = record.get("stops") else {
         return Ok(Vec::new());
     };
-    let malformed = || {
-        format!("data/{PENDING_REVOCATIONS} has a malformed stop record; repair or remove it")
-    };
+    let malformed =
+        || format!("data/{PENDING_REVOCATIONS} has a malformed stop record; repair or remove it");
     stops
         .as_array()
         .ok_or_else(malformed)?
         .iter()
-        .map(|stop| match (stop["key"].as_str(), stop["session"].as_str()) {
-            (Some(key), Some(session)) => Ok((key.to_string(), session.to_string())),
-            _ => Err(malformed()),
-        })
+        .map(
+            |stop| match (stop["key"].as_str(), stop["session"].as_str()) {
+                (Some(key), Some(session)) => Ok((key.to_string(), session.to_string())),
+                _ => Err(malformed()),
+            },
+        )
         .collect()
 }
 
@@ -2891,6 +3075,75 @@ pub(crate) fn finish_access_change_with(
     (revoked, failures)
 }
 
+fn affinity_generation_mismatches(
+    cfg: &Value,
+    mode: Mode,
+    states: &[(String, String)],
+) -> (Vec<String>, Vec<String>) {
+    let mut to_revoke = Vec::new();
+    let mut to_activate = Vec::new();
+    for (scope, state) in states {
+        let admitted = scope_admitted(cfg, mode, scope);
+        if !admitted && state == "active" {
+            to_revoke.push(scope.clone());
+        } else if admitted && state == "revoking" {
+            to_activate.push(scope.clone());
+        }
+    }
+    (to_revoke, to_activate)
+}
+
+fn read_affinity_generation_states_ro(
+    context: &RuntimeContext,
+) -> Result<Option<Vec<(String, String)>>, String> {
+    let ro = crate::memory::open_read_only_for_runtime(context)?;
+    let user_version: i64 = ro
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| format!("reading memory.db user_version failed: {e}"))?;
+    if user_version < 7 {
+        return Ok(None);
+    }
+    let mut stmt = ro
+        .prepare(
+            "SELECT canonical_scope, state FROM affinity_scope_generations ORDER BY canonical_scope ASC",
+        )
+        .map_err(|e| format!("preparing affinity_scope_generations query failed: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| format!("querying affinity_scope_generations failed: {e}"))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| format!("reading affinity_scope_generations failed: {e}"))?;
+    Ok(Some(rows))
+}
+
+fn reconcile_affinity_generations_locked(
+    context: &RuntimeContext,
+    current: &Value,
+    store: &crate::memory::MemoryStore,
+) -> Result<(), String> {
+    if !current.is_object() || current.as_object().is_none_or(serde_json::Map::is_empty) {
+        return Ok(());
+    }
+    let current_mode = mode_checked(context).map_err(|e| e.into_http().1)?;
+    let states = store
+        .affinity_generation_states()
+        .map_err(|e| format!("reading memory.db affinity generations failed: {e}"))?;
+    let (to_revoke, to_activate) = affinity_generation_mismatches(current, current_mode, &states);
+    if !to_revoke.is_empty() {
+        let refs: Vec<&str> = to_revoke.iter().map(String::as_str).collect();
+        store
+            .mark_scopes_revoking(&refs)
+            .map_err(|e| format!("reconciling revoked affinity scopes in memory.db failed: {e}"))?;
+    }
+    if !to_activate.is_empty() {
+        let refs: Vec<&str> = to_activate.iter().map(String::as_str).collect();
+        store
+            .mark_scopes_active(&refs)
+            .map_err(|e| format!("reconciling active affinity scopes in memory.db failed: {e}"))?;
+    }
+    Ok(())
+}
+
 fn finish_pending_revocations_locked(
     context: &RuntimeContext,
     _interaction_gate: &std::fs::File,
@@ -2898,7 +3151,9 @@ fn finish_pending_revocations_locked(
     stopper: &Arc<dyn SessionStopper>,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let mut pending = pending_revocations(context)?;
-    if pending.is_empty() && recorded_stops(context)?.is_empty() {
+    let stops = recorded_stops(context)?;
+    let db_exists = crate::memory::db_exists_for_runtime(context)?;
+    if pending.is_empty() && stops.is_empty() && !db_exists {
         return Ok((Vec::new(), Vec::new()));
     }
     if pending.iter().any(|entry| !entry["id"].is_string()) {
@@ -2908,12 +3163,38 @@ fn finish_pending_revocations_locked(
         write_pending_revocations(context, &pending)?;
     }
     let current = context.load_config().unwrap_or_else(|_| json!({}));
+    let ro_states = if db_exists {
+        read_affinity_generation_states_ro(context)
+    } else {
+        Ok(None)
+    };
+    let mut memory_store = match &ro_states {
+        Ok(None) => None,
+        Ok(Some(states)) => {
+            let needs_reconcile = if !pending.is_empty() {
+                true
+            } else if !current.is_object()
+                || current.as_object().is_none_or(serde_json::Map::is_empty)
+            {
+                false
+            } else {
+                let current_mode = mode_checked(context).map_err(|e| e.into_http().1)?;
+                let (rev, act) = affinity_generation_mismatches(&current, current_mode, states);
+                !rev.is_empty() || !act.is_empty()
+            };
+            needs_reconcile.then(|| crate::memory::open_store_under_gate(context, &current, None))
+        }
+        Err(err) => Some(Err(err.clone())),
+    };
     let mut revoked = Vec::new();
     let mut failures = Vec::new();
     let mut finished: Vec<String> = Vec::new();
     for entry in &pending {
         let id = entry["id"].as_str().unwrap_or_default();
-        let why = entry["why"].as_str().unwrap_or("access-revoked").to_string();
+        let why = entry["why"]
+            .as_str()
+            .unwrap_or("access-revoked")
+            .to_string();
         let entry_mode = match entry["mode"].as_str() {
             Some(raw) if crate::mode::is_retired_reserved(raw) => {
                 failures.push(crate::mode::RETIRED_RESERVED_MESSAGE.to_string());
@@ -2938,7 +3219,7 @@ fn finish_pending_revocations_locked(
             },
         };
         let targets = entry_targets(entry);
-        let (keys, entry_failures) = reconcile_policies(
+        let (keys, mut entry_failures) = reconcile_policies(
             context,
             &ReconcileRequest {
                 before: &entry["before"],
@@ -2952,6 +3233,25 @@ fn finish_pending_revocations_locked(
             tracker,
             stopper,
         );
+        if !keys.is_empty() {
+            if let Some(store_res) = memory_store.as_ref() {
+                match store_res {
+                    Ok(store) => {
+                        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+                        if let Err(error) = store.mark_scopes_revoking(&key_refs) {
+                            entry_failures.push(format!(
+                                "marking revoked scopes in memory.db failed: {error}"
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        entry_failures.push(format!(
+                            "opening memory.db to reconcile affinity revocations failed: {error}"
+                        ));
+                    }
+                }
+            }
+        }
         for key in keys {
             if !revoked.contains(&key) {
                 revoked.push(key);
@@ -2963,6 +3263,24 @@ fn finish_pending_revocations_locked(
             failures.extend(entry_failures);
         }
     }
+    if let Some(store_res) = memory_store.as_ref() {
+        match store_res {
+            Ok(store) => {
+                if let Err(error) = reconcile_affinity_generations_locked(context, &current, store)
+                {
+                    failures.push(error);
+                }
+            }
+            Err(error) => {
+                if pending.is_empty() {
+                    failures.push(format!(
+                        "opening memory.db to reconcile affinity generations failed: {error}"
+                    ));
+                }
+            }
+        }
+    }
+    drop(memory_store.take());
     if !finished.is_empty() {
         let mut left = pending_revocations(context)?;
         left.retain(|entry| {
@@ -2970,11 +3288,10 @@ fn finish_pending_revocations_locked(
                 .as_str()
                 .is_some_and(|id| finished.iter().any(|done| done == id))
         });
-        write_pending_revocations(context, &left).map_err(|e| {
-            format!("the finished revocations are still recorded as pending: {e}")
-        })?;
+        write_pending_revocations(context, &left)
+            .map_err(|e| format!("the finished revocations are still recorded as pending: {e}"))?;
     }
-    for (key, session) in recorded_stops(context)? {
+    for (key, session) in stops {
         stop_recorded_session_with(context, &current, &key, &session, tracker, stopper);
     }
     Ok((revoked, failures))
@@ -3022,11 +3339,41 @@ pub(crate) fn finish_pending_revocations_with(
     tracker: &Arc<StopTracker>,
     stopper: &Arc<dyn SessionStopper>,
 ) -> Result<(Vec<String>, Vec<String>), SocialError> {
-    if pending_revocations(context).is_ok_and(|pending| pending.is_empty())
-        && recorded_stops(context).is_ok_and(|stops| stops.is_empty())
-    {
-        return Ok((Vec::new(), Vec::new()));
+    let pending_empty = pending_revocations(context).is_ok_and(|pending| pending.is_empty());
+    let stops_empty = recorded_stops(context).is_ok_and(|stops| stops.is_empty());
+    if pending_empty && stops_empty {
+        let db_exists =
+            crate::memory::db_exists_for_runtime(context).map_err(SocialError::Unavailable)?;
+        if !db_exists {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let needs_affinity_reconcile = {
+            let _restore_gate =
+                crate::restore::writer_gate_shared(context).map_err(SocialError::Unavailable)?;
+            match read_affinity_generation_states_ro(context).map_err(SocialError::Unavailable)? {
+                None => false,
+                Some(states) if states.is_empty() => false,
+                Some(states) => {
+                    let current = context.load_config().unwrap_or_else(|_| json!({}));
+                    if !current.is_object()
+                        || current.as_object().is_none_or(serde_json::Map::is_empty)
+                    {
+                        false
+                    } else {
+                        let current_mode = mode_checked(context)?;
+                        let (rev, act) =
+                            affinity_generation_mismatches(&current, current_mode, &states);
+                        !rev.is_empty() || !act.is_empty()
+                    }
+                }
+            }
+        };
+        if !needs_affinity_reconcile {
+            return Ok((Vec::new(), Vec::new()));
+        }
     }
+    let _restore_gate =
+        crate::restore::writer_gate_shared(context).map_err(SocialError::Unavailable)?;
     let interaction = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
     finish_pending_revocations_locked(context, &interaction, tracker, stopper)
         .map_err(SocialError::Unavailable)
@@ -3076,8 +3423,10 @@ pub(crate) fn live_restart(context: &RuntimeContext, target: &[String]) -> Value
         } if marker.role == crate::lifecycle::OwnerRole::Live.as_str() => {
             let serving = marker.groups.clone().unwrap_or_default();
             let canonical = |list: &[String]| {
-                let mut keys: Vec<String> =
-                    list.iter().filter_map(|entry| canonical_key(entry)).collect();
+                let mut keys: Vec<String> = list
+                    .iter()
+                    .filter_map(|entry| canonical_key(entry))
+                    .collect();
                 keys.sort();
                 keys.dedup();
                 keys
@@ -3239,9 +3588,21 @@ mod tests {
         assert!(approved_group_allowed(&cfg, "group:42", "hello"));
         assert!(!approved_group_allowed(&cfg, "private:7001", "hello"));
         assert!(!approved_group_allowed(&cfg, "group:042", "hello"));
-        assert!(reserved2_menu_tool(&cfg, Some("group:42"), "qq_send_group_message"));
-        assert!(!reserved2_menu_tool(&cfg, Some("private:7001"), "qq_send_group_message"));
-        assert!(!reserved2_menu_tool(&cfg, Some("group:42"), "qq_set_sticker_remark"));
+        assert!(reserved2_menu_tool(
+            &cfg,
+            Some("group:42"),
+            "qq_send_group_message"
+        ));
+        assert!(!reserved2_menu_tool(
+            &cfg,
+            Some("private:7001"),
+            "qq_send_group_message"
+        ));
+        assert!(!reserved2_menu_tool(
+            &cfg,
+            Some("group:42"),
+            "qq_set_sticker_remark"
+        ));
 
         let root = TestDir::new("authority");
         let context = test_context(&root, cfg.clone());
@@ -3292,8 +3653,7 @@ mod tests {
         )
         .unwrap();
 
-        let bad = set_mode_with(&context, "bogus", None, &*FakeStopper::new(true))
-            .unwrap_err();
+        let bad = set_mode_with(&context, "bogus", None, &*FakeStopper::new(true)).unwrap_err();
         assert_eq!(bad.http_status(), 400);
 
         let stopper = FakeStopper::new(true);
@@ -3301,16 +3661,21 @@ mod tests {
         assert_eq!(reply["mode"], "reserved2");
         assert_eq!(mode_checked(&context).unwrap(), Mode::Reserved2);
 
-        let reply = set_mode_with(&context, "closed-agent", Some(&json!("p1")), &*stopper)
-            .unwrap();
+        let reply = set_mode_with(&context, "closed-agent", Some(&json!("p1")), &*stopper).unwrap();
         assert_eq!(reply["mode"], "closed-agent");
         assert!(reply.get("dshSynced").is_none());
         assert_eq!(
             stopper.recorded_stops(),
             vec![("group:42".to_string(), "dsh-mode-sess".to_string())]
         );
-        assert_eq!(crate::session_map::lookup(&context, "group:42").unwrap(), None);
-        assert_ne!(token(&context, "group:42").unwrap().as_deref(), Some(tok.as_str()));
+        assert_eq!(
+            crate::session_map::lookup(&context, "group:42").unwrap(),
+            None
+        );
+        assert_ne!(
+            token(&context, "group:42").unwrap().as_deref(),
+            Some(tok.as_str())
+        );
 
         std::fs::write(root.0.join("data/mode.json"), "not json").unwrap();
         let err = mode_checked(&context).unwrap_err();
@@ -3329,7 +3694,11 @@ mod tests {
         });
         let context = test_context(&root, cfg);
         std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-        std::fs::write(root.0.join("data/social-v2.json"), r#"{"paused":false,"conversations":{}}"#).unwrap();
+        std::fs::write(
+            root.0.join("data/social-v2.json"),
+            r#"{"paused":false,"conversations":{}}"#,
+        )
+        .unwrap();
 
         let store = ScheduleStore::new(&context);
         let now = crate::parity_clock::now_ms();
@@ -3470,7 +3839,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reply["revoked"], json!(["group:42"]));
-        assert_eq!(crate::session_map::lookup(&context, "group:42").unwrap(), None);
+        assert_eq!(
+            crate::session_map::lookup(&context, "group:42").unwrap(),
+            None
+        );
         assert_ne!(
             token(&context, "group:42").unwrap().as_deref(),
             Some(old_tok.as_str())
@@ -3518,6 +3890,228 @@ mod tests {
     }
 
     #[test]
+    fn finish_pending_revocations_marks_memory_scope_revoking() {
+        let root = TestDir::new("pending-affinity-revoke");
+        let cfg = json!({
+            "ownerQQ": 7001,
+            "allow": { "groups": [], "private": [7001] },
+        });
+        let context = test_context(&root, cfg.clone());
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let gen_before = store
+            .current_admission_generation("group:42")
+            .unwrap()
+            .unwrap();
+        drop(store);
+
+        let before = json!({ "allow": { "groups": [42], "private": [7001] } });
+        let after = json!({ "allow": { "groups": [], "private": [7001] } });
+        let pending_id = begin_access_change(&context, &before, &after, "access-revoked").unwrap();
+        assert!(pending_id.is_some());
+
+        let (revoked, failures) = finish_pending_revocations(&context).unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(revoked, vec!["group:42".to_string()]);
+
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        assert_eq!(
+            store.current_admission_generation("group:42").unwrap(),
+            None,
+            "crash-recovery pending revocation must mark scope revoking in memory.db"
+        );
+        let outcome = store
+            .apply_automated_affinity_update(
+                "1001",
+                "group:42",
+                "turn-crash-recovery-1",
+                4,
+                gen_before,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            crate::memory::AffinityUpdateOutcome::Rejected(
+                crate::memory::AffinityRejectReason::ScopeRevokingOrGenerationMismatch
+            )
+        );
+    }
+
+    #[test]
+    fn finish_pending_revocations_reconciles_interrupted_revocation_and_readmission_boundaries() {
+        let root = TestDir::new("reconcile-both-directions");
+        let cfg = json!({
+            "ownerQQ": 7001,
+            "allow": { "groups": [42], "private": [7001] },
+        });
+        let context = test_context(&root, cfg.clone());
+        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let gen_before = store
+            .current_admission_generation("group:42")
+            .unwrap()
+            .unwrap();
+
+        // Crash boundary A: mark_revoking_before_publish ran, but mode/config still admits group:42.
+        store.mark_scope_revoking("group:42").unwrap();
+        assert_eq!(
+            store.current_admission_generation("group:42").unwrap(),
+            None
+        );
+        drop(store);
+
+        let (_, failures) = finish_pending_revocations(&context).unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let gen_recovered = store
+            .current_admission_generation("group:42")
+            .unwrap()
+            .expect("admitted scope stuck revoking must recover to active");
+        assert!(gen_recovered > gen_before);
+        assert_eq!(
+            store
+                .apply_automated_affinity_update("1001", "group:42", "stale-a", 3, gen_before, 0)
+                .unwrap(),
+            crate::memory::AffinityUpdateOutcome::Rejected(
+                crate::memory::AffinityRejectReason::ScopeRevokingOrGenerationMismatch
+            )
+        );
+        drop(store);
+
+        // Crash boundary B: mode.json switched to closed-agent before mark_scope_revoking finished.
+        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
+        let (_, failures) = finish_pending_revocations(&context).unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        assert_eq!(
+            store.current_admission_generation("group:42").unwrap(),
+            None,
+            "revoked mode must fence active scope on recovery"
+        );
+        assert_eq!(
+            store
+                .apply_automated_affinity_update("1001", "group:42", "stale-b", 3, gen_recovered, 0)
+                .unwrap(),
+            crate::memory::AffinityUpdateOutcome::Rejected(
+                crate::memory::AffinityRejectReason::ScopeRevokingOrGenerationMismatch
+            )
+        );
+    }
+
+    #[test]
+    fn finish_pending_revocations_processes_recorded_stop_without_upgrading_v1_database() {
+        let root = TestDir::new("pending-stop-v1-no-upgrade");
+        let cfg = json!({
+            "ownerQQ": 7001,
+            "allow": { "groups": [42], "private": [7001] },
+        });
+        let context = test_context(&root, cfg);
+        let db_path = crate::memory::db_path_for_runtime(&context).unwrap();
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(include_str!("../../her-memory/spec/memory-schema.sql"))
+            .unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        drop(conn);
+
+        context
+            .write_atomic(
+                RuntimeArea::Data,
+                PENDING_REVOCATIONS,
+                json!({
+                    "pending": [],
+                    "stops": [{ "key": "group:42", "session": "dsh-sess-v1" }]
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+
+        let tracker = Arc::new(StopTracker::new());
+        let stopper = FakeStopper::new(true);
+        let stopper_dyn: Arc<dyn SessionStopper> = stopper.clone();
+        let (_, failures) =
+            finish_pending_revocations_with(&context, &tracker, &stopper_dyn).unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(tracker.wait(Duration::from_secs(5)));
+        assert_eq!(
+            stopper.recorded_stops(),
+            vec![("group:42".to_string(), "dsh-sess-v1".to_string())]
+        );
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            user_version, 1,
+            "recorded stop recovery must not upgrade legacy v1 database before migration backup"
+        );
+    }
+
+    #[test]
+    fn mode_switch_to_closed_agent_and_back_advances_affinity_scope_generations() {
+        let root = TestDir::new("mode-affinity-revoke");
+        let cfg = json!({
+            "ownerQQ": 7001,
+            "allow": { "groups": [42], "private": [7001] },
+        });
+        let context = test_context(&root, cfg.clone());
+        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(
+            root.0.join("data/social-v2.json"),
+            r#"{"paused":false,"conversations":{}}"#,
+        )
+        .unwrap();
+
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let gen_before = store
+            .current_admission_generation("group:42")
+            .unwrap()
+            .unwrap();
+        drop(store);
+
+        let stopper = FakeStopper::new(true);
+        set_mode_with(&context, "closed-agent", None, &*stopper).unwrap();
+
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        assert_eq!(
+            store.current_admission_generation("group:42").unwrap(),
+            None,
+            "switching to closed-agent must mark non-owner group scope revoking"
+        );
+        drop(store);
+
+        set_mode_with(&context, "reserved2", None, &*stopper).unwrap();
+
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let gen_after = store
+            .current_admission_generation("group:42")
+            .unwrap()
+            .expect("returning to reserved2 must mark group scope active");
+        assert!(
+            gen_after > gen_before,
+            "mode switch revoke+readmit must advance generation ({gen_before} -> {gen_after})"
+        );
+        let outcome = store
+            .apply_automated_affinity_update(
+                "1001",
+                "group:42",
+                "turn-mode-switch-1",
+                4,
+                gen_before,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            crate::memory::AffinityUpdateOutcome::Rejected(
+                crate::memory::AffinityRejectReason::ScopeRevokingOrGenerationMismatch
+            )
+        );
+    }
+
+    #[test]
     fn reserved2_wake_and_reset_lifecycle_preserve_sticker_liabilities_and_fence_wakes() {
         let root = TestDir::new("wake-reset");
         let cfg = json!({
@@ -3546,7 +4140,10 @@ mod tests {
         let old_tok = ensure_or_rotate(&context, "group:42", false).unwrap();
         let wake = queue_admin_wake(&context, &cfg, "group:42", "manual", &|_| true).unwrap();
         assert_eq!(wake["reason"], "manual");
-        assert_eq!(take_admin_wake(&context, "group:42").unwrap().as_deref(), Some("manual"));
+        assert_eq!(
+            take_admin_wake(&context, "group:42").unwrap().as_deref(),
+            Some("manual")
+        );
         assert_eq!(take_admin_wake(&context, "group:42").unwrap(), None);
 
         // Stale token epoch queued wake is dropped cleanly.
@@ -3665,10 +4262,20 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let future_claim = json!({"at": 10, "previous": {"wakeConfig": {"confirmedAt": 2, "sleepUntil": future}}});
-        rearm_interrupted_reserved2_wake(&context, &cfg, "group:42", Some(&future_claim), None, None).unwrap();
+        let future_claim =
+            json!({"at": 10, "previous": {"wakeConfig": {"confirmedAt": 2, "sleepUntil": future}}});
+        rearm_interrupted_reserved2_wake(
+            &context,
+            &cfg,
+            "group:42",
+            Some(&future_claim),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
-            context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"]["sleepUntil"],
+            context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"]
+                ["sleepUntil"],
             future,
             "still-future deadline from wake_claim must be restored"
         );
@@ -3682,8 +4289,17 @@ mod tests {
         .unwrap();
         let past_claim = json!({"at": 10, "previous": {"wakeConfig": {"confirmedAt": 2, "sleepUntil": "2000-01-01T00:00:00.000Z"}}});
         let before = now_ms();
-        rearm_interrupted_reserved2_wake(&context, &cfg, "group:42", Some(&past_claim), Some(10), Some(15)).unwrap();
-        let rearmed = context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"]["sleepUntil"]
+        rearm_interrupted_reserved2_wake(
+            &context,
+            &cfg,
+            "group:42",
+            Some(&past_claim),
+            Some(10),
+            Some(15),
+        )
+        .unwrap();
+        let rearmed = context.read_social_state().unwrap()["conversations"]["group:42"]
+            ["wakeConfig"]["sleepUntil"]
             .as_str()
             .and_then(crate::wake::parse_iso_ms)
             .expect("past deadline must re-arm a new sleepUntil across provisional claim");
@@ -3696,9 +4312,19 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        rearm_interrupted_reserved2_wake(&context, &cfg, "group:42", Some(&past_claim), Some(10), Some(15)).unwrap();
+        rearm_interrupted_reserved2_wake(
+            &context,
+            &cfg,
+            "group:42",
+            Some(&past_claim),
+            Some(10),
+            Some(15),
+        )
+        .unwrap();
         assert!(
-            context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"]["sleepUntil"].is_null(),
+            context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"]
+                ["sleepUntil"]
+                .is_null(),
             "newer live wake must keep its consumed sleepUntil untouched by older claim"
         );
 
@@ -3714,7 +4340,8 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        rearm_interrupted_reserved2_wake(&context, &cfg, "group:42", Some(&past_claim), None, None).unwrap();
+        rearm_interrupted_reserved2_wake(&context, &cfg, "group:42", Some(&past_claim), None, None)
+            .unwrap();
         let kept = &context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"];
         assert_eq!(kept["confirmedAt"], 9);
         assert_eq!(kept["infinite"], true);
@@ -3732,8 +4359,10 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        rearm_interrupted_reserved2_wake(&context, &cfg, "group:42", Some(&past_claim), None, None).unwrap();
-        let kept_finite = &context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"];
+        rearm_interrupted_reserved2_wake(&context, &cfg, "group:42", Some(&past_claim), None, None)
+            .unwrap();
+        let kept_finite =
+            &context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"];
         assert_eq!(kept_finite["confirmedAt"], 10);
         assert_eq!(kept_finite["infinite"], false);
         assert!(kept_finite["sleepUntil"].is_null());
@@ -3750,7 +4379,15 @@ mod tests {
         let mut disabled_cfg = cfg.clone();
         disabled_cfg["socialV2"]["enabled"] = json!(false);
         let before_paused = now_ms();
-        rearm_interrupted_reserved2_wake(&context, &disabled_cfg, "group:42", Some(&past_claim), Some(10), Some(15)).unwrap();
+        rearm_interrupted_reserved2_wake(
+            &context,
+            &disabled_cfg,
+            "group:42",
+            Some(&past_claim),
+            Some(10),
+            Some(15),
+        )
+        .unwrap();
         let paused_rearmed = context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"]["sleepUntil"]
             .as_str()
             .and_then(crate::wake::parse_iso_ms)
@@ -3771,9 +4408,12 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        rearm_interrupted_reserved2_wake(&context, &cfg, "group:42", None, Some(150), Some(150)).unwrap();
+        rearm_interrupted_reserved2_wake(&context, &cfg, "group:42", None, Some(150), Some(150))
+            .unwrap();
         assert!(
-            context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"]["sleepUntil"].is_null(),
+            context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"]
+                ["sleepUntil"]
+                .is_null(),
             "unclaimed turn must keep newer config (confirmedAt > begun_at) untouched"
         );
 
@@ -3790,14 +4430,14 @@ mod tests {
         })
         .unwrap();
         rollback_reserved2_wake(&context, "group:42", 10, &past_claim["previous"]).unwrap();
-        let rolled_back = context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"].clone();
+        let rolled_back =
+            context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"].clone();
         assert!(
             rolled_back["lastWakeAt"].is_null(),
             "rollback must run when confirmedAt and lastWakeAt match"
         );
         assert_eq!(
-            rolled_back["sleepUntil"],
-            future,
+            rolled_back["sleepUntil"], future,
             "rollback must not overwrite an already-valid finite sleepUntil with an old deadline"
         );
     }
@@ -3847,27 +4487,52 @@ mod tests {
 
         let claim = json!({"at": 10, "previous": {"wakeConfig": {"confirmedAt": 2, "sleepUntil": "2000-01-01T00:00:00.000Z"}}});
         let before = now_ms();
-        rearm_interrupted_reserved2_wake(&context, &cfg, "group:42", Some(&claim), Some(10), Some(15)).unwrap();
+        rearm_interrupted_reserved2_wake(
+            &context,
+            &cfg,
+            "group:42",
+            Some(&claim),
+            Some(10),
+            Some(15),
+        )
+        .unwrap();
         let after = now_ms();
-        let wc = context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"].clone();
-        assert_eq!(wc["infinite"], false, "zero-delay finite plan must not flip to infinite: true");
+        let wc =
+            context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"].clone();
+        assert_eq!(
+            wc["infinite"], false,
+            "zero-delay finite plan must not flip to infinite: true"
+        );
         let rearmed_iso = wc["sleepUntil"].as_str().expect("sleepUntil must be set");
-        let rearmed_ms = crate::wake::parse_iso_ms(rearmed_iso).expect("sleepUntil must parse as ISO");
+        let rearmed_ms =
+            crate::wake::parse_iso_ms(rearmed_iso).expect("sleepUntil must parse as ISO");
         assert!(
-            rearmed_ms >= before && rearmed_ms <= after && rearmed_iso == crate::sticker::iso_at(rearmed_ms),
+            rearmed_ms >= before
+                && rearmed_ms <= after
+                && rearmed_iso == crate::sticker::iso_at(rearmed_ms),
             "zero-delay bounds must re-arm sleepUntil to iso_at(now), got {rearmed_iso}"
         );
 
         // Unparseable sleepUntil with infinite=false is also re-armed rather than left invalid or flipped to infinite.
         update_raw(&context, |doc| {
-            doc["conversations"]["group:42"]["wakeConfig"]["sleepUntil"] = json!("invalid-timestamp");
+            doc["conversations"]["group:42"]["wakeConfig"]["sleepUntil"] =
+                json!("invalid-timestamp");
             Ok(())
         })
         .unwrap();
         let before_bad = now_ms();
-        rearm_interrupted_reserved2_wake(&context, &cfg, "group:42", Some(&claim), Some(10), Some(15)).unwrap();
+        rearm_interrupted_reserved2_wake(
+            &context,
+            &cfg,
+            "group:42",
+            Some(&claim),
+            Some(10),
+            Some(15),
+        )
+        .unwrap();
         let after_bad = now_ms();
-        let wc_bad = context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"].clone();
+        let wc_bad =
+            context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"].clone();
         assert_eq!(wc_bad["infinite"], false);
         let bad_rearmed_ms = wc_bad["sleepUntil"]
             .as_str()
@@ -3918,11 +4583,26 @@ mod tests {
         .unwrap();
 
         let claim = json!({"at": 10, "previous": {"wakeConfig": {"confirmedAt": 2, "infinite": true, "sleepUntil": null}}});
-        rearm_interrupted_reserved2_wake(&context, &cfg, "group:42", Some(&claim), Some(10), Some(15)).unwrap();
+        rearm_interrupted_reserved2_wake(
+            &context,
+            &cfg,
+            "group:42",
+            Some(&claim),
+            Some(10),
+            Some(15),
+        )
+        .unwrap();
 
-        let wc = context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"].clone();
-        assert_eq!(wc["infinite"], true, "operator-cancelled infinite plan must stay infinite: true");
-        assert!(wc["sleepUntil"].is_null(), "operator-cancelled infinite plan must keep sleepUntil null");
+        let wc =
+            context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"].clone();
+        assert_eq!(
+            wc["infinite"], true,
+            "operator-cancelled infinite plan must stay infinite: true"
+        );
+        assert!(
+            wc["sleepUntil"].is_null(),
+            "operator-cancelled infinite plan must keep sleepUntil null"
+        );
     }
 
     #[test]
@@ -4021,7 +4701,10 @@ mod tests {
             json!({"sender": "小鲸鱼", "userId": "9999", "text": "在吗", "isSelf": true, "time": 1000}),
         )
         .unwrap();
-        let group = ConversationState::for_runtime(&ctx).read("group:1").unwrap().unwrap();
+        let group = ConversationState::for_runtime(&ctx)
+            .read("group:1")
+            .unwrap()
+            .unwrap();
         assert_eq!(group.unanswered_reach_outs(), 2);
 
         // Unrelated group chatter from another user without addressing her must not reset
@@ -4033,7 +4716,10 @@ mod tests {
             json!({"sender": "路人", "userId": "1002", "text": "午饭吃啥", "isSelf": false, "time": 2000}),
         )
         .unwrap();
-        let group = ConversationState::for_runtime(&ctx).read("group:1").unwrap().unwrap();
+        let group = ConversationState::for_runtime(&ctx)
+            .read("group:1")
+            .unwrap()
+            .unwrap();
         assert_eq!(group.unanswered_reach_outs(), 2);
 
         // Non-bot member answering her (@bot / reply to her) resets cap
@@ -4045,7 +4731,10 @@ mod tests {
             json!({"sender": "路人", "userId": "1002", "text": "刚看到", "isSelf": false, "atSelf": true, "time": 3000}),
         )
         .unwrap();
-        let group = ConversationState::for_runtime(&ctx).read("group:1").unwrap().unwrap();
+        let group = ConversationState::for_runtime(&ctx)
+            .read("group:1")
+            .unwrap()
+            .unwrap();
         assert_eq!(group.unanswered_reach_outs(), 0);
         assert_eq!(group.last_reach_out_target(), None);
 
@@ -4065,7 +4754,10 @@ mod tests {
             json!({"sender": "阿明", "userId": "1001", "text": "怎么啦", "isSelf": false, "time": 4000}),
         )
         .unwrap();
-        let group = ConversationState::for_runtime(&ctx).read("group:1").unwrap().unwrap();
+        let group = ConversationState::for_runtime(&ctx)
+            .read("group:1")
+            .unwrap()
+            .unwrap();
         assert_eq!(group.unanswered_reach_outs(), 0);
 
         // Private chat: poke of someone else must not reset, target reply resets
@@ -4077,7 +4769,10 @@ mod tests {
             json!({"sender": "小北", "userId": "7001", "text": "[拍一拍] 小北拍了拍别人", "isSelf": false, "forYou": false, "time": 5000}),
         )
         .unwrap();
-        let priv_conv = ConversationState::for_runtime(&ctx).read("private:7001").unwrap().unwrap();
+        let priv_conv = ConversationState::for_runtime(&ctx)
+            .read("private:7001")
+            .unwrap()
+            .unwrap();
         assert_eq!(priv_conv.unanswered_reach_outs(), 2);
 
         record_reserved2_incoming(
@@ -4088,7 +4783,10 @@ mod tests {
             json!({"sender": "小北", "userId": "7001", "text": "刚看到你消息", "isSelf": false, "time": 6000}),
         )
         .unwrap();
-        let priv_conv = ConversationState::for_runtime(&ctx).read("private:7001").unwrap().unwrap();
+        let priv_conv = ConversationState::for_runtime(&ctx)
+            .read("private:7001")
+            .unwrap()
+            .unwrap();
         assert_eq!(priv_conv.unanswered_reach_outs(), 0);
         assert_eq!(priv_conv.last_reach_out_target(), None);
     }
@@ -4160,7 +4858,10 @@ mod tests {
         .unwrap();
         assert!(patched, "matching seq/inboundKey/[语音] must patch");
 
-        let conv = ConversationState::for_runtime(&ctx).read(key).unwrap().unwrap();
+        let conv = ConversationState::for_runtime(&ctx)
+            .read(key)
+            .unwrap()
+            .unwrap();
         let recent = conv
             .field("recentMessages")
             .and_then(Value::as_array)
@@ -4168,21 +4869,39 @@ mod tests {
             .unwrap();
         let expected_full = format!("[引用 小明：[语音]] {heard}");
         assert_eq!(recent["fullText"], json!(expected_full));
-        assert_eq!(recent["textChars"], json!(expected_full.encode_utf16().count()));
+        assert_eq!(
+            recent["textChars"],
+            json!(expected_full.encode_utf16().count())
+        );
         assert_eq!(recent["textTruncated"], json!(true));
         assert_eq!(recent["text"].as_str().unwrap().encode_utf16().count(), 200);
-        assert_eq!(recent["plain"].as_str().unwrap().encode_utf16().count(), 200);
+        assert_eq!(
+            recent["plain"].as_str().unwrap().encode_utf16().count(),
+            200
+        );
         assert_eq!(recent["forYou"], json!(true));
         assert_eq!(recent["forYouReason"], json!(crate::question::FOR_YOU_NAME));
 
         let unread = conv.unread().last().unwrap();
-        assert!(unread.field("fullText").is_none(), "unread must not carry fullText");
+        assert!(
+            unread.field("fullText").is_none(),
+            "unread must not carry fullText"
+        );
         assert_eq!(unread.field("textTruncated"), Some(&json!(true)));
-        assert_eq!(unread.field("textChars"), Some(&json!(expected_full.encode_utf16().count())));
+        assert_eq!(
+            unread.field("textChars"),
+            Some(&json!(expected_full.encode_utf16().count()))
+        );
         assert_eq!(unread.field("forYou"), Some(&json!(true)));
-        assert_eq!(unread.field("forYouReason"), Some(&json!(crate::question::FOR_YOU_NAME)));
+        assert_eq!(
+            unread.field("forYouReason"),
+            Some(&json!(crate::question::FOR_YOU_NAME))
+        );
         assert_eq!(conv.unanswered_reach_outs(), 0);
-        assert!(!root.0.join("data/qq-activity.log").exists(), "patching must not touch qq-activity.log");
+        assert!(
+            !root.0.join("data/qq-activity.log").exists(),
+            "patching must not touch qq-activity.log"
+        );
 
         // Second patch on same seq is a no-op because [语音] was already replaced.
         let second = patch_reserved2_incoming_transcript(

@@ -63,12 +63,17 @@ pub fn message_id(value: Option<&Value>) -> Option<i64> {
 }
 
 /// What proves delivery of an unknown item: our own message after the attempt with this text
-/// (compared in canonical face form), or with a segment of this type (`record`, `image`).
+/// (compared in canonical face form), with a typed non-forward segment (`record`, `image`), or
+/// a forward message correlated by gateway forward/res ID or verified `get_forward_msg` node digest.
 #[derive(Clone, Copy, Debug)]
 pub enum Proof<'a> {
     Text(&'a str),
     LiteralText(&'a str),
     Segment(&'static str),
+    Forward {
+        digest: &'a str,
+        forward_ids: &'a [&'a str],
+    },
 }
 
 /// The conversation whose recent history is searched.
@@ -213,16 +218,28 @@ impl<'a> Recorded<'a> {
     }
 
     fn confirmed(&self, idx: usize, message_id: Option<i64>, verified: bool) -> Result<(), String> {
+        self.confirmed_with_forward_ids(idx, message_id, None, None, verified)
+    }
+
+    fn confirmed_with_forward_ids(
+        &self,
+        idx: usize,
+        message_id: Option<i64>,
+        res_id: Option<&str>,
+        forward_id: Option<&str>,
+        verified: bool,
+    ) -> Result<(), String> {
+        let mut extra = vec![("messageId", json!(message_id))];
         if verified {
-            self.append(
-                "confirmed",
-                idx,
-                &[("messageId", json!(message_id)), ("verified", json!(true))],
-            )
-        } else {
-            self.append("confirmed", idx, &[("messageId", json!(message_id))])
+            extra.push(("verified", json!(true)));
         }
-        .map(|_| ())
+        if let Some(res_id) = res_id.filter(|s| !s.is_empty()) {
+            extra.push(("resId", json!(res_id)));
+        }
+        if let Some(forward_id) = forward_id.filter(|s| !s.is_empty()) {
+            extra.push(("forwardId", json!(forward_id)));
+        }
+        self.append("confirmed", idx, &extra).map(|_| ())
     }
 
     /// Look for proof that item `idx`, attempted at `since_ms`, was delivered. One history message
@@ -237,13 +254,19 @@ impl<'a> Recorded<'a> {
         proof: Proof<'_>,
         exclude: &[i64],
     ) -> Option<(i64, Result<(), String>)> {
-        let (claimed, unidentified) = confirmed_since(self.context)?;
+        let (claimed, claimed_forwards, unidentified) = confirmed_since(self.context)?;
         if unidentified || other_unresolved_recent(self.context, &self.batch_id, (self.clock)())? {
             return None;
         }
         let mut exclude = exclude.to_vec();
         exclude.extend(claimed);
-        let found = history_evidence(history, since_ms, &exclude, proof)?;
+        let found = history_evidence_with_excludes(
+            history,
+            since_ms,
+            &exclude,
+            &claimed_forwards,
+            proof,
+        )?;
         Some((found, self.confirmed(idx, Some(found), true)))
     }
 
@@ -261,7 +284,25 @@ impl<'a> Recorded<'a> {
         match outcome {
             Ok(data) => {
                 let id = message_id(data.get("message_id"));
-                let record_error = self.confirmed(idx, id, false).err();
+                let res_id = data
+                    .get("res_id")
+                    .and_then(Value::as_str)
+                    .map(crate::forward_fmt::sanitize_forward_id)
+                    .filter(|s| !s.is_empty());
+                let forward_id = data
+                    .get("forward_id")
+                    .and_then(Value::as_str)
+                    .map(crate::forward_fmt::sanitize_forward_id)
+                    .filter(|s| !s.is_empty());
+                let record_error = self
+                    .confirmed_with_forward_ids(
+                        idx,
+                        id,
+                        res_id.as_deref(),
+                        forward_id.as_deref(),
+                        false,
+                    )
+                    .err();
                 if let Some(key) = &self.key {
                     crate::group_mute::note_send_confirmed(self.context, key);
                 }
@@ -322,18 +363,39 @@ impl<'a> Recorded<'a> {
     }
 }
 
-/// Message ids of every `confirmed` record in the outbox, and whether one of them has no integer
-/// message id (it cannot be excluded by id). `None` when the outbox cannot be read: nothing is then
-/// proven.
-fn confirmed_since(context: &RuntimeContext) -> Option<(Vec<i64>, bool)> {
+/// Message ids and forward ids of every `confirmed` record in the outbox, and whether one of them
+/// has neither an integer message id nor a forward/res id (cannot be excluded). `None` when the
+/// outbox cannot be read: nothing is then proven.
+fn confirmed_since(context: &RuntimeContext) -> Option<(Vec<i64>, Vec<String>, bool)> {
     let records = read_records_waiting(context).ok()?;
     let confirmed: Vec<&Value> = records.iter().filter(|r| r["k"] == "confirmed").collect();
-    let unidentified = confirmed.iter().any(|r| !r["messageId"].is_i64());
-    let ids = confirmed
-        .iter()
-        .filter_map(|r| r["messageId"].as_i64())
-        .collect();
-    Some((ids, unidentified))
+    let mut ids = Vec::new();
+    let mut forward_ids = Vec::new();
+    let mut unidentified = false;
+    for r in confirmed {
+        let msg_id = r["messageId"].as_i64();
+        let res_id = r
+            .get("resId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let fwd_id = r
+            .get("forwardId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(id) = msg_id {
+            ids.push(id);
+        }
+        if let Some(s) = res_id {
+            forward_ids.push(s.to_string());
+        }
+        if let Some(s) = fwd_id {
+            forward_ids.push(s.to_string());
+        }
+        if msg_id.is_none() && res_id.is_none() && fwd_id.is_none() {
+            unidentified = true;
+        }
+    }
+    Some((ids, forward_ids, unidentified))
 }
 
 /// Whether a send from another batch is still unresolved (attempted or unknown, with no later
@@ -367,10 +429,11 @@ fn other_unresolved_recent(context: &RuntimeContext, batch_id: &str, now_ms: i64
 /// Our own message in the target's recent history, dated at or after `since_ms`, that matches
 /// `proof` and is not excluded. Exactly one such message is proof; zero or several is not proven,
 /// and an unreadable history is not proven either.
-pub fn history_evidence(
+fn history_evidence_with_excludes(
     history: &History<'_>,
     since_ms: i64,
     exclude: &[i64],
+    exclude_forward_ids: &[String],
     proof: Proof<'_>,
 ) -> Option<i64> {
     let ob = history.ob;
@@ -404,7 +467,7 @@ pub fn history_evidence(
         let found = message_id(m.get("message_id"))?;
         (sender == me
             && time >= threshold_s
-            && proof_matches(m, proof)
+            && proof_matches_with_ob(ob, m, proof, exclude_forward_ids)
             && !exclude.contains(&found))
         .then_some(found)
     });
@@ -412,7 +475,39 @@ pub fn history_evidence(
     candidates.next().is_none().then_some(first)
 }
 
+#[cfg(test)]
 fn proof_matches(message: &Value, proof: Proof<'_>) -> bool {
+    let ob = OneBot::new("http://127.0.0.1:1", String::new());
+    proof_matches_with_ob(&ob, message, proof, &[])
+}
+
+fn forward_ids_of_message(message: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    let top = crate::forward_fmt::forward_id_from_data(message);
+    if !top.is_empty() {
+        ids.push(top);
+    }
+    if let Some(segments) = message.get("message").and_then(Value::as_array) {
+        for seg in segments {
+            if seg.get("type").and_then(Value::as_str) == Some("forward") {
+                if let Some(data) = seg.get("data") {
+                    let id = crate::forward_fmt::forward_id_from_data(data);
+                    if !id.is_empty() && !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn proof_matches_with_ob(
+    ob: &OneBot,
+    message: &Value,
+    proof: Proof<'_>,
+    exclude_forward_ids: &[String],
+) -> bool {
     match proof {
         Proof::Text(text) => history_text_matches(message, text),
         Proof::LiteralText(text) => {
@@ -424,14 +519,54 @@ fn proof_matches(message: &Value, proof: Proof<'_>) -> bool {
                 None => plain_text_of_message(message) == expected,
             }
         }
-        Proof::Segment(kind) => message
-            .get("message")
-            .and_then(Value::as_array)
-            .is_some_and(|segments| {
-                segments
-                    .iter()
-                    .any(|s| s.get("type").and_then(Value::as_str) == Some(kind))
-            }),
+        Proof::Segment(kind) => {
+            if kind == "forward" {
+                return false;
+            }
+            message
+                .get("message")
+                .and_then(Value::as_array)
+                .is_some_and(|segments| {
+                    segments
+                        .iter()
+                        .any(|s| s.get("type").and_then(Value::as_str) == Some(kind))
+                })
+        }
+        Proof::Forward { digest, forward_ids } => {
+            let candidate_ids = forward_ids_of_message(message);
+            if candidate_ids.is_empty() {
+                return false;
+            }
+            if candidate_ids
+                .iter()
+                .any(|id| exclude_forward_ids.iter().any(|ex| ex == id))
+            {
+                return false;
+            }
+            if candidate_ids
+                .iter()
+                .any(|id| forward_ids.iter().any(|expected| *expected == id))
+            {
+                return true;
+            }
+            for fid in candidate_ids {
+                let Some(reply) = ob.request("get_forward_msg", json!({ "id": fid })) else {
+                    continue;
+                };
+                if reply.get("status").and_then(Value::as_str) != Some("ok")
+                    || reply.get("retcode").and_then(Value::as_i64) != Some(0)
+                {
+                    continue;
+                }
+                let data = reply.get("data").unwrap_or(&Value::Null);
+                if let Some(texts) = crate::forward_fmt::extract_forward_node_texts(data) {
+                    if crate::forward_fmt::forward_node_digest(&texts) == digest {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
     }
 }
 
@@ -1056,6 +1191,458 @@ mod tests {
         assert_eq!(mem.count("send_group_msg"), 4);
         assert_eq!(mem.count("get_login_info"), 1);
         assert_eq!(mem.count("get_group_msg_history"), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn t169_forward_proof_correlates_by_node_digest_forbids_generic_segment_and_excludes_claimed() {
+        use crate::onebot::{MemoryOneBot, MemoryReply, Target};
+        let (root, context) = root("her-recorded-fwd-");
+        let mem = MemoryOneBot::new();
+        let ob = OneBot::in_memory(mem.clone());
+        let history = History {
+            ob: &ob,
+            kind: "group",
+            id_s: "1",
+        };
+        let target = Target::Group(1);
+
+        let parts = vec!["part one".to_string(), "part two [表情28]".to_string()];
+        let digest = crate::forward_fmt::forward_node_digest(&parts);
+        let nodes = crate::forward_fmt::build_forward_nodes(&parts, "10001", "HER");
+
+        // Generic Proof::Segment("forward") must NEVER prove delivery.
+        let forward_hist = json!({
+            "message_id": 92001,
+            "user_id": 10001,
+            "time": 100_000_000,
+            "message": [{"type": "forward", "data": {"id": "fwd-92001"}}]
+        });
+        assert!(!proof_matches(&forward_hist, Proof::Segment("forward")));
+
+        // 1. Confirmed forward records resId/forwardId so later unknown batches exclude it.
+        let batch = Recorded::begin(
+            &context,
+            clock_far,
+            100_000_000_000,
+            json!({"key": "group:1", "epoch": "e", "kind": "forward", "messages": ["part one\npart two [表情28]"]}),
+        )
+        .unwrap();
+        mem.push_reply(
+            "send_group_forward_msg",
+            MemoryReply::Ok(json!({
+                "message_id": 92001,
+                "res_id": "res-92001",
+                "forward_id": "fwd-92001"
+            })),
+        );
+        let at0 = batch.attempt(0, None).unwrap();
+        let (out0, fwd_rej0) = ob.send_forward_outcome(&target, &nodes);
+        assert!(!fwd_rej0);
+        let s0 = batch.settle(
+            0,
+            at0,
+            out0,
+            &history,
+            Proof::Forward {
+                digest: &digest,
+                forward_ids: &[],
+            },
+            &[],
+        );
+        assert_eq!(
+            s0.state,
+            ItemState::Confirmed {
+                message_id: Some(92001),
+                verified: false,
+            }
+        );
+        drop(batch);
+
+        // 2. Unknown outcome with matching get_forward_msg digest on a NEW message confirms as verified,
+        // while the already-claimed fwd-92001 message is excluded.
+        let batch2 = Recorded::begin(
+            &context,
+            clock_far,
+            100_000_000_000,
+            json!({"key": "group:1", "epoch": "e", "kind": "forward", "messages": ["part one\npart two [表情28]"]}),
+        )
+        .unwrap();
+        mem.push_reply(
+            "send_group_forward_msg",
+            MemoryReply::TimeoutUnknown("read timed out".into()),
+        );
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    forward_hist,
+                    {
+                        "message_id": 92002,
+                        "user_id": 10001,
+                        "time": 100_000_001,
+                        "message": [{"type": "forward", "data": {"id": "fwd-92002"}}]
+                    }
+                ]
+            })),
+        );
+        mem.push_reply(
+            "get_forward_msg",
+            MemoryReply::Ok(json!({ "messages": nodes })),
+        );
+        let at1 = batch2.attempt(0, None).unwrap();
+        let (out1, fwd_rej1) = ob.send_forward_outcome(&target, &nodes);
+        assert!(!fwd_rej1);
+        let s1 = batch2.settle(
+            0,
+            at1,
+            out1,
+            &history,
+            Proof::Forward {
+                digest: &digest,
+                forward_ids: &[],
+            },
+            &[],
+        );
+        assert_eq!(
+            s1.state,
+            ItemState::Confirmed {
+                message_id: Some(92002),
+                verified: true,
+            }
+        );
+        drop(batch2);
+
+        // 3. Uncorrelatable forward (get_forward_msg unavailable) stays Unknown.
+        let batch3 = Recorded::begin(
+            &context,
+            clock_far,
+            100_000_000_000,
+            json!({"key": "group:1", "epoch": "e", "kind": "forward", "messages": ["part one\npart two [表情28]"]}),
+        )
+        .unwrap();
+        mem.push_reply(
+            "send_group_forward_msg",
+            MemoryReply::TimeoutUnknown("read timed out".into()),
+        );
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [{
+                    "message_id": 92003,
+                    "user_id": 10001,
+                    "time": 100_000_002,
+                    "message": [{"type": "forward", "data": {"id": "fwd-92003"}}]
+                }]
+            })),
+        );
+        mem.push_reply(
+            "get_forward_msg",
+            MemoryReply::Envelope(json!({"status": "failed", "retcode": 100, "wording": "missing"})),
+        );
+        let at2 = batch3.attempt(0, None).unwrap();
+        let (out2, fwd_rej2) = ob.send_forward_outcome(&target, &nodes);
+        assert!(!fwd_rej2);
+        let s2 = batch3.settle(
+            0,
+            at2,
+            out2,
+            &history,
+            Proof::Forward {
+                digest: &digest,
+                forward_ids: &[],
+            },
+            &[],
+        );
+        assert_eq!(s2.state, ItemState::Unknown);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn t169_forward_recovery_after_folded_restart_distinguishes_digest_id_unrelated_and_legacy() {
+        use crate::onebot::{MemoryOneBot, MemoryReply};
+
+        let (root, context) = root("her-recorded-fwd-restart-");
+        let mem = MemoryOneBot::new();
+        let ob = OneBot::in_memory(mem.clone());
+        let history = History {
+            ob: &ob,
+            kind: "group",
+            id_s: "1",
+        };
+        let parts = vec!["alpha node".to_string(), "beta node [表情28]".to_string()];
+        let digest = crate::forward_fmt::forward_node_digest(&parts);
+        let nodes = crate::forward_fmt::build_forward_nodes(&parts, "10001", "HER");
+        let wrong_nodes =
+            crate::forward_fmt::build_forward_nodes(&["wrong content".to_string()], "10001", "HER");
+        let epoch = crate::send_outbox::token_epoch("tok-fwd-restart");
+
+        // Prior confirmed batch whose messageId/resId/forwardId must remain excluded across restart.
+        crate::send_outbox::append_record(
+            &context,
+            &json!({
+                "batch": "b-prev",
+                "k": "intent",
+                "kind": "forward",
+                "key": "group:1",
+                "epoch": epoch,
+                "messages": ["alpha node\nbeta node [表情28]"],
+                "forwardDigest": digest,
+                "t": 99_999_000_000i64
+            }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &context,
+            &json!({ "batch": "b-prev", "k": "attempt", "idx": 0, "t": 99_999_000_100i64 }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &context,
+            &json!({
+                "batch": "b-prev",
+                "k": "confirmed",
+                "idx": 0,
+                "messageId": 94001,
+                "resId": "res-94001",
+                "forwardId": "fwd-94001",
+                "t": 99_999_000_200i64
+            }),
+        )
+        .unwrap();
+
+        // Batch 1: crashed right after attempt before confirmation.
+        crate::send_outbox::append_record(
+            &context,
+            &json!({
+                "batch": "b-crash-digest",
+                "k": "intent",
+                "kind": "forward",
+                "key": "group:1",
+                "epoch": epoch,
+                "messages": ["alpha node\nbeta node [表情28]"],
+                "forwardDigest": digest,
+                "t": 100_000_000_000i64
+            }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &context,
+            &json!({ "batch": "b-crash-digest", "k": "attempt", "idx": 0, "t": 100_000_001_000i64 }),
+        )
+        .unwrap();
+
+        let restarted = RuntimeContext::from_root(&root).unwrap();
+        let records = read_records(&restarted).unwrap();
+        let folded = crate::send_outbox::fold_batch(&records, "b-crash-digest").unwrap();
+        assert_eq!(folded.forward_digest.as_deref(), Some(digest.as_str()));
+
+        // Similarly-shaped unrelated messages must NEVER confirm:
+        // - earlier own forward (claimed + older than attempt)
+        // - other user's forward with matching digest
+        // - generic forward segment without verifiable ID
+        // - own plain-text message with identical text
+        // - own forward with mismatched digest
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    {
+                        "message_id": 94001,
+                        "user_id": 10001,
+                        "time": 99_999_000,
+                        "message": [{"type": "forward", "data": {"id": "fwd-94001"}}]
+                    },
+                    {
+                        "message_id": 94002,
+                        "user_id": 20002,
+                        "time": 100_000_002,
+                        "message": [{"type": "forward", "data": {"id": "fwd-other-user"}}]
+                    },
+                    {
+                        "message_id": 94003,
+                        "user_id": 10001,
+                        "time": 100_000_002,
+                        "message": [{"type": "forward", "data": {}}]
+                    },
+                    {
+                        "message_id": 94004,
+                        "user_id": 10001,
+                        "time": 100_000_002,
+                        "message": [{"type": "text", "data": {"text": "alpha node\nbeta node [表情28]"}}]
+                    },
+                    {
+                        "message_id": 94005,
+                        "user_id": 10001,
+                        "time": 100_000_002,
+                        "message": [{"type": "forward", "data": {"id": "fwd-wrong-digest"}}]
+                    }
+                ]
+            })),
+        );
+        mem.push_reply(
+            "get_forward_msg",
+            MemoryReply::Ok(json!({ "messages": wrong_nodes })),
+        );
+        let rec = Recorded::resume(&restarted, clock_far, "b-crash-digest").unwrap();
+        assert!(
+            rec.confirm_from_history(
+                0,
+                folded.verify_since(0),
+                &history,
+                Proof::Forward {
+                    digest: folded.forward_digest.as_deref().unwrap_or(""),
+                    forward_ids: &[],
+                },
+                &[],
+            )
+            .is_none(),
+            "unrelated/mismatched messages must leave crashed forward unconfirmed"
+        );
+
+        // Positive digest match confirms and persists verified confirmation.
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    {
+                        "message_id": 94006,
+                        "user_id": 10001,
+                        "time": 100_000_003,
+                        "message": [{"type": "forward", "data": {"id": "fwd-94006"}}]
+                    }
+                ]
+            })),
+        );
+        mem.push_reply(
+            "get_forward_msg",
+            MemoryReply::Ok(json!({ "messages": nodes })),
+        );
+        let (mid, res) = rec
+            .confirm_from_history(
+                0,
+                folded.verify_since(0),
+                &history,
+                Proof::Forward {
+                    digest: folded.forward_digest.as_deref().unwrap_or(""),
+                    forward_ids: &[],
+                },
+                &[],
+            )
+            .expect("matching digest confirms crashed forward batch");
+        assert_eq!(mid, 94006);
+        assert!(res.is_ok());
+        drop(rec);
+
+        // Positive and mismatched response IDs preserved across restart when get_forward_msg fails.
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({
+                "batch": "b-unk-id",
+                "k": "intent",
+                "kind": "forward",
+                "key": "group:1",
+                "epoch": epoch,
+                "messages": ["id only"],
+                "t": 100_000_010_000i64
+            }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({ "batch": "b-unk-id", "k": "attempt", "idx": 0, "t": 100_000_011_000i64 }),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &restarted,
+            &json!({
+                "batch": "b-unk-id",
+                "k": "unknown",
+                "idx": 0,
+                "forwardId": "fwd-94007",
+                "t": 100_000_012_000i64
+            }),
+        )
+        .unwrap();
+        let records2 = read_records(&restarted).unwrap();
+        let folded2 = crate::send_outbox::fold_batch(&records2, "b-unk-id").unwrap();
+        let id_refs: Vec<&str> = folded2
+            .forward_ids_for(0)
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(id_refs, vec!["fwd-94007"]);
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    {
+                        "message_id": 94007,
+                        "user_id": 10001,
+                        "time": 100_000_013,
+                        "message": [{"type": "forward", "data": {"id": "fwd-mismatch"}}]
+                    }
+                ]
+            })),
+        );
+        let rec2 = Recorded::resume(&restarted, clock_far, "b-unk-id").unwrap();
+        assert!(
+            rec2.confirm_from_history(
+                0,
+                folded2.verify_since(0),
+                &history,
+                Proof::Forward {
+                    digest: folded2.forward_digest.as_deref().unwrap_or(""),
+                    forward_ids: &id_refs,
+                },
+                &[],
+            )
+            .is_none(),
+            "mismatched forwardId must not confirm"
+        );
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({
+                "messages": [
+                    {
+                        "message_id": 94007,
+                        "user_id": 10001,
+                        "time": 100_000_013,
+                        "message": [{"type": "forward", "data": {"id": "fwd-94007"}}]
+                    }
+                ]
+            })),
+        );
+        let (mid2, res2) = rec2
+            .confirm_from_history(
+                0,
+                folded2.verify_since(0),
+                &history,
+                Proof::Forward {
+                    digest: folded2.forward_digest.as_deref().unwrap_or(""),
+                    forward_ids: &id_refs,
+                },
+                &[],
+            )
+            .expect("matching persisted forwardId confirms even without get_forward_msg");
+        assert_eq!(mid2, 94007);
+        assert!(res2.is_ok());
+
+        // Legacy row lacking digest and IDs never matches Proof::Forward.
+        assert!(!proof_matches(
+            &json!({
+                "message_id": 94008,
+                "user_id": 10001,
+                "time": 100_000_020,
+                "message": [{"type": "forward", "data": {"id": "fwd-94008"}}]
+            }),
+            Proof::Forward {
+                digest: "",
+                forward_ids: &[],
+            },
+        ));
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

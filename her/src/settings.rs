@@ -50,11 +50,16 @@ mod store;
 
 use serde_json::Value;
 
-pub(crate) use kinds::{daily_parts, SettingKind};
+pub(crate) use kinds::{
+    daily_parts, is_confined_ref_path_syntax, is_valid_tts_emotion, SettingKind,
+};
 #[cfg(test)]
 pub(crate) use probe::{AuditRow, StoreProbe};
 pub(crate) use registry::{reply, send, wake as wake_timing};
-pub(crate) use registry::{ADMINISTRATOR_PASSWORD, HARNESS_API_KEY, WEB_SEARCH_API_KEY};
+pub(crate) use registry::{
+    ADMINISTRATOR_PASSWORD, HARNESS_API_KEY, WEB_SEARCH_API_KEY, WEB_SEARCH_API_KEYS_DEEPSEEK,
+    WEB_SEARCH_API_KEYS_TAVILY,
+};
 pub(crate) use registry::{REMINDER_CONVERSATION_CAP, REMINDER_HORIZON, REMINDER_REPEAT_FLOOR, REMINDER_TOTAL_CAP};
 pub(crate) use registry::{
     daily, material_item_limit, BACKUP_CLOCK, BACKUP_TIME, DIGEST_CHECK_MINUTE, DIGEST_CHECK_PHASE, DIGEST_CLOCK, DIGEST_TIME, TIME_ZONE,
@@ -75,25 +80,30 @@ pub(crate) use registry::{
     CONVERSATION_ROUTE, DIGEST_MODEL, DIGEST_TIMEOUT_SECS, HARNESS_API_BASE_URL,
     HARNESS_CONTEXT_TOKENS, HARNESS_FIRST_ROUTE, HARNESS_HISTORY_SHARE, HARNESS_MAX_STEPS,
     HARNESS_MAX_TOKENS, HARNESS_MODEL, INTERCEPT_NOTIFY, HARNESS_ROUTES, HARNESS_SUMMARIES,
-    OUTBOUND_GUARD, OWNER, REQUIRE_PASSWORD_LOCALLY, WEB_SEARCH_MODEL, tool_enabled,
+    OUTBOUND_GUARD, OWNER, REQUIRE_PASSWORD_LOCALLY, WEB_SEARCH_MODEL, WEB_SEARCH_PROVIDER_ORDER,
+    tool_enabled,
     RULE_ADMIT_AI, RULE_CRISIS, RULE_CRISIS_ALERT, RULE_ENCOURAGE_OTHER_RELATIONSHIPS,
     RULE_NO_ACT_AS_OWNER, RULE_NO_GROUP_ADMIN, RULE_NO_GROUP_REWRITE_OWNER_OR_PERSONA,
     RULE_NO_LEAKS, RULE_PUSH_BACK,
     tool_switches, CONVERSATION_VOICE_TRANSCRIPTION, CONVERSATION_VOICE_TTS, VOICE_AUTO_READBACK,
+    QUOTA_BACKOFF_BASE_MS, QUOTA_BACKOFF_DAILY_TOKENS_CAP, QUOTA_BACKOFF_MAX_MS,
+    QUOTA_BACKOFF_SLEEP_MULTIPLIER,
     VOICE_ENABLED, VOICE_MAX_BYTES, VOICE_MAX_HOUR, VOICE_MAX_MINUTE, VOICE_MAX_SECONDS,
-    VOICE_STT_ENABLED, VOICE_STT_HELPER, VOICE_STT_MAX_BYTES, VOICE_STT_MAX_SECONDS,
-    VOICE_STT_TIMEOUT_MS, VOICE_TTS_ENABLED, VOICE_TTS_ENDPOINT, VOICE_TTS_MAX_CHARS,
+    VOICE_STT_ENABLED, VOICE_STT_EMOTION_ENABLED, VOICE_STT_HELPER, VOICE_STT_MAX_BYTES,
+    VOICE_STT_MAX_SECONDS, VOICE_STT_TIMEOUT_MS, VOICE_TTS_ENABLED, VOICE_TTS_EMOTION_REFS, VOICE_TTS_ENDPOINT, VOICE_TTS_MAX_CHARS,
     VOICE_TTS_PROMPT_LANG, VOICE_TTS_PROMPT_TEXT, VOICE_TTS_REF_AUDIO, VOICE_TTS_TEXT_LANG,
     VOICE_TTS_TIMEOUT_MS,
     COLLECT_BYTES, COLLECT_ENABLED,
     COLLECT_HOUR, COLLECT_MINUTE, COLLECT_REMARK, MEDIA_BYTES, MEDIA_COUNT, MEDIA_PIXELS, STICKERS_ENABLED,
     STICKERS_IN_PROMPT, STICKERS_LIST, STICKERS_PROMPT_COUNT, STICKERS_TTL, warn_legacy_sticker_enabled, ALERT_HOURLY_CAP, ALERT_KEY_WINDOW,
     GATEWAY_KIND, GATEWAY_SILENCE_WARN,
+    CONVERSATION_FORWARD_LONG_REPLIES,
 };
 #[cfg(test)]
 pub(crate) use store::{
-    create_store, FAIL_AFTER_CLEAR, FAIL_BEFORE_AUDIT, FAIL_MIGRATION, FAIL_SECOND_WAL_TRUNCATE,
-    FAIL_UNDO_LOOK, FAIL_WRITE_BACK, NEWER_SCHEMA_ERROR, PANIC_BEFORE_COMMIT, WAL_SWITCH_BUSY,
+    create_store, read_store_until, secret_value, FAIL_AFTER_CLEAR, FAIL_BEFORE_AUDIT,
+    FAIL_MIGRATION, FAIL_SECOND_WAL_TRUNCATE, FAIL_UNDO_LOOK, FAIL_WRITE_BACK, NEWER_SCHEMA_ERROR,
+    PANIC_BEFORE_COMMIT, WAL_SWITCH_BUSY,
 };
 pub(crate) use store::{
     apply, apply_changes, apply_checked_endpoint, apply_conversation, apply_schedule,
@@ -106,16 +116,18 @@ pub(crate) use store::{
     has_stored_setting, has_stored_values, history, holds_any,
     inspect_store, keep_file_members, keep_registry_values, last_good_text, migrate_store_v2,
     mirror_into, models_snapshot, open_store_for_write, ordinary_registry_pointers, overlay,
-    overlay_checked, overlay_values, place_changes, preview, read_archive_scrubbed_hashes,
-    read_archive_secrets, read_archive_values, read_store, record_setting_change,
+    overlay_checked, overlay_values, persist_snowluma_settings, place_changes, preview, read_archive_scrubbed_hashes,
+    read_archive_secrets, read_archive_values, read_store, read_store_snapshot_until,
+    record_setting_change,
     redact_route_array_with_hashes, registry_free, registry_free_for, reset, reset_conversation, resolve_config, resolve_live_batch, resolve_model_endpoint_and_key,
     restore_gate, route_redaction_material,
     schema_version_checked, scrub_archived_config_endpoint,
     scrub_restored_settings_db,
-    secret_revision, secret_value, security_restore, store_mark, store_path, store_schema_version,
+    secret_row_with_revision_checked, security_restore, snowluma_overrides, store_mark,
+    store_path, store_schema_version,
     stored_secrets, stored_setting_row, stored_setting_row_checked, undo, view, write_back,
     Applied, Change, InspectError, ModelEndpointSource, StoreInspection,
-    StoredEndpointOverride, CONVERSATION_ERROR, STORAGE_ERROR, STORE_SIDECARS,
+    StoredEndpointOverride, CONVERSATION_ERROR, STORAGE_ERROR, STORE_SIDECARS, WAL_SWITCH_WAIT,
 };
 
 /// #154: a request's `confirm` member: missing is false, a boolean is itself, anything else is 400.

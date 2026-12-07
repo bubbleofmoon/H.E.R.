@@ -15,17 +15,22 @@ pub use migrate::{
 };
 use parity_clock::now_ms;
 pub use store::{
-    ActiveMemoryRecord, Admin, CardEvidenceInput, CardVersionWithEvidence, DatedEvent,
-    DigestCardWrite, DigestCursor, DigestMemorySupersession, EventSourceLink, ForgetError,
-    ImpressionCard, ImpressionCardEvidence, ImpressionCardVersion, MemoryStore, NewDatedEvent,
-    NewMemory, PersonCardDetail, PersonCardSummary, Reader, VerifiedMessage, VisibleCard,
+    affinity_band, ActiveMemoryRecord, Admin, AffinityAdminAction, AffinityAdminConflict,
+    AffinityRejectReason, AffinityUpdateOutcome, AffinityView, CardEvidenceInput,
+    CardVersionWithEvidence, DatedEvent, DigestCardWrite, DigestCursor, DigestMemorySupersession,
+    EventSourceLink, ForgetError, ImpressionCard, ImpressionCardEvidence, ImpressionCardVersion,
+    MemoryStore, NewDatedEvent, NewMemory, PersonAffinity, PersonCardDetail, PersonCardSummary,
+    Reader, VerifiedMessage, VisibleCard, AFFINITY_24H_MAX_ABS_DELTA, AFFINITY_24H_WINDOW_MS,
+    AFFINITY_DECAY_PERIOD_MS, AFFINITY_DELTA_CLAMP, AFFINITY_MAX_SCORE, AFFINITY_MIN_SCORE,
+    DEFAULT_AFFINITY_SCORE,
 };
 
 /// Current memory schema version (`PRAGMA user_version`). Version 1 is the frozen
 /// `spec/memory-schema.sql`, version 2 adds `digest_cursor`, version 3 adds `memory_provenance`,
 /// version 4 adds the derived embedding cache, version 5 adds impression cards and digest token usage,
-/// and version 6 adds `dated_events`.
-pub const SCHEMA_VERSION: i64 = 6;
+/// version 6 adds `dated_events`, and version 7 adds scoped `person_affinity`,
+/// `person_affinity_updates`, and `affinity_scope_generations`.
+pub const SCHEMA_VERSION: i64 = 7;
 const PROVENANCE_V3: &str = "CREATE TABLE IF NOT EXISTS memory_provenance (
   memory_id INTEGER PRIMARY KEY, message_id TEXT, attributed_to TEXT, author_id TEXT, message_at INTEGER, message_seq INTEGER, superseded_by INTEGER
 );
@@ -94,6 +99,40 @@ const DATED_EVENTS_V6: &str = "CREATE TABLE IF NOT EXISTS dated_events (
 );
 CREATE INDEX IF NOT EXISTS idx_dated_events_conv ON dated_events(conversation, superseded_by, occurred_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_dated_events_scope ON dated_events(scope, superseded_by, created_at DESC);";
+/// Version 7: conversation-scoped per-person affinity, bounded update log, and admission generations.
+const AFFINITY_V7: &str = "CREATE TABLE IF NOT EXISTS person_affinity (
+  person_id TEXT NOT NULL,
+  canonical_scope TEXT NOT NULL,
+  score INTEGER NOT NULL DEFAULT 50 CHECK(score BETWEEN 0 AND 100),
+  pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0, 1)),
+  version INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL,
+  last_interaction_at INTEGER NOT NULL,
+  last_decay_at INTEGER NOT NULL,
+  PRIMARY KEY (person_id, canonical_scope)
+);
+CREATE TABLE IF NOT EXISTS person_affinity_updates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  person_id TEXT NOT NULL,
+  canonical_scope TEXT NOT NULL,
+  interaction_id TEXT,
+  delta INTEGER NOT NULL,
+  old_score INTEGER NOT NULL,
+  new_score INTEGER NOT NULL,
+  source TEXT NOT NULL CHECK(source IN ('decision','admin_set','admin_pin','admin_reset','decay')),
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_person_affinity_interaction
+  ON person_affinity_updates(person_id, canonical_scope, interaction_id)
+  WHERE interaction_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_person_affinity_updates_window
+  ON person_affinity_updates(person_id, canonical_scope, created_at);
+CREATE TABLE IF NOT EXISTS affinity_scope_generations (
+  canonical_scope TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL DEFAULT 1,
+  state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active', 'revoking')),
+  updated_at INTEGER NOT NULL
+);";
 
 /// Prepare an opened memory connection for the current schema. A newer version refuses to open.
 pub fn prepare_connection(conn: Connection) -> Result<Connection, String> {
@@ -150,6 +189,11 @@ fn migrate(conn: &Connection) -> rusqlite::Result<i64> {
     if version == 5 {
         conn.execute_batch(DATED_EVENTS_V6)?;
         version = 6;
+        conn.pragma_update(None, "user_version", version)?;
+    }
+    if version == 6 {
+        conn.execute_batch(AFFINITY_V7)?;
+        version = 7;
         conn.pragma_update(None, "user_version", version)?;
     }
     Ok(version)
@@ -2406,12 +2450,48 @@ mod tests {
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            6
+            SCHEMA_VERSION
         );
         conn.prepare(
             "SELECT id, conversation, scope, occurred_at, saved_at, participants_json, summary, sources_json, provenance, source_kind, superseded_by, created_at FROM dated_events",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn schema_v7_migrates_v6_and_adds_affinity_tables_without_reason_column() {
+        let conn = prepare_connection(Connection::open_in_memory().unwrap()).unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
+        conn.prepare(
+            "SELECT person_id, canonical_scope, score, pinned, version, updated_at, last_interaction_at, last_decay_at FROM person_affinity",
+        )
+        .unwrap();
+        conn.prepare(
+            "SELECT id, person_id, canonical_scope, interaction_id, delta, old_score, new_score, source, created_at FROM person_affinity_updates",
+        )
+        .unwrap();
+        conn.prepare(
+            "SELECT canonical_scope, generation, state, updated_at FROM affinity_scope_generations",
+        )
+        .unwrap();
+        for table in ["person_affinity", "person_affinity_updates"] {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(
+                !cols.iter().any(|c| c == "reason"),
+                "{table} must never have a reason column: {cols:?}"
+            );
+        }
     }
 
     #[test]

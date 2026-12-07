@@ -493,6 +493,8 @@ struct Behavior {
     history: Vec<Value>,
     /// The first N history requests answer with an empty history (evidence appears later).
     history_hidden_calls: usize,
+    /// Forward payloads returned by `/get_forward_msg` keyed by forward id.
+    forward_messages: std::collections::HashMap<String, Value>,
     /// Per `get_login_info` call: milliseconds to wait before answering (missing = 0).
     login_delays: std::collections::VecDeque<u64>,
     sends: i64,
@@ -584,6 +586,16 @@ fn handle_onebot(
                     .to_string(),
             )
         }
+    } else if path == "/get_forward_msg" {
+        let id = body.get("id").and_then(Value::as_str).unwrap_or_default();
+        if let Some(data) = behavior.forward_messages.get(id) {
+            Some(json!({ "status": "ok", "retcode": 0, "data": data }).to_string())
+        } else {
+            Some(
+                json!({ "status": "failed", "retcode": 100, "wording": "missing forward" })
+                    .to_string(),
+            )
+        }
     } else {
         behavior.sends += 1;
         let step = behavior
@@ -594,8 +606,21 @@ fn handle_onebot(
             } else {
                 Step::Ok
             });
-        let accepted =
-            json!({ "status": "ok", "retcode": 0, "data": { "message_id": 91000 + behavior.sends } }).to_string();
+        let msg_id = 91000 + behavior.sends;
+        let accepted = if path == "/send_private_forward_msg" || path == "/send_group_forward_msg" {
+            json!({
+                "status": "ok",
+                "retcode": 0,
+                "data": {
+                    "message_id": msg_id,
+                    "res_id": format!("res-{msg_id}"),
+                    "forward_id": format!("fwd-{msg_id}")
+                }
+            })
+            .to_string()
+        } else {
+            json!({ "status": "ok", "retcode": 0, "data": { "message_id": msg_id } }).to_string()
+        };
         match step {
             Step::Ok => Some(accepted),
             Step::OkDelayed(ms) => {
@@ -4478,5 +4503,587 @@ fn hf123_turn_epoch_does_not_reset_limits_or_owner_notice() {
             .filter(|r| r.path == "/send_private_msg")
             .count(),
         1
+    );
+}
+
+#[test]
+fn t169_forward_long_replies_reserved2_routing_correlation_and_fallbacks() {
+    // 1. Owner private inherit -> forwards replies > minChars even when > maxMessageChars,
+    //    records kind="forward", consumes 1 quota slot, and group inherit stays plain text.
+    {
+        let onebot = FakeOneBot::start(70001, false);
+        let root = fixture_root(
+            "t169-fwd-route",
+            CONSOLE_A,
+            AGENT_A,
+            ONEBOT_A,
+            &onebot.url,
+            "private:9001",
+            &[70001],
+            &["9001"],
+            20,
+            json!([]),
+        );
+        hf123_config(&root, |cfg| {
+            cfg["socialV2"]["send"]["maxMessageChars"] = json!(300);
+            cfg["socialV2"]["send"]["maxSendPerMinute"] = json!(20);
+            cfg["socialV2"]["send"]["maxSendPerHour"] = json!(100);
+            cfg["socialV2"]["send"]["duplicateWindowMs"] = json!(0);
+            cfg["socialV2"]["send"]["firstGapEnabled"] = json!(false);
+            cfg["socialV2"]["send"]["forwardLongReplies"] = json!({
+                "minChars": 200,
+                "maxNodeChars": 220
+            });
+        });
+        let mut state = read_selected_state(&root);
+        state["conversations"]["group:70001"] = json!({
+            "agentToken": AGENT_B,
+            "sendTimes": [],
+            "recentMessages": []
+        });
+        fs::write(
+            root.join("data/social-v2.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        let console = ConsoleProcess::start(&root);
+
+        let owner_long = format!("{}[表情028]{}", "甲".repeat(180), "乙".repeat(180));
+        let owner_res = post_send(
+            &console,
+            AGENT_A,
+            json!({ "key": "private:9001", "messages": [owner_long] }),
+        );
+        assert_eq!(
+            owner_res.status, 200,
+            "owner private long reply must forward: {}",
+            owner_res.body
+        );
+        assert_eq!(owner_res.body["sent"], 1, "{}", owner_res.body);
+        assert_eq!(owner_res.body["forward"], true, "{}", owner_res.body);
+
+        // Group default inherit stays plain text (within maxMessageChars=300 -> sends normally;
+        // 250 chars > minChars=200 still does NOT forward on group inherit).
+        let group_long = "丙".repeat(250);
+        let group_res = post_send(
+            &console,
+            AGENT_B,
+            json!({ "key": "group:70001", "messages": [group_long] }),
+        );
+        assert_eq!(
+            group_res.status, 200,
+            "group inherit must send plain text: {}",
+            group_res.body
+        );
+        assert_ne!(group_res.body["forward"], true, "{}", group_res.body);
+
+        // Toggle group -> on via console settings route -> forwards.
+        let toggle = http_request(
+            console.port,
+            "POST",
+            "/api/settings/conversation/set",
+            Some(CONSOLE_A),
+            None,
+            &json!({
+                "conversation": "group:70001",
+                "setting": "conversation.forwardLongReplies",
+                "value": "on"
+            }),
+        )
+        .unwrap();
+        assert_eq!(toggle.status, 200, "{}", toggle.body);
+        let group_fwd = post_send(
+            &console,
+            AGENT_B,
+            json!({ "key": "group:70001", "messages": ["丁".repeat(250)] }),
+        );
+        assert_eq!(
+            group_fwd.status, 200,
+            "group with forward=on must forward: {}",
+            group_fwd.body
+        );
+        assert_eq!(group_fwd.body["forward"], true, "{}", group_fwd.body);
+
+        let requests = onebot.finish();
+        let priv_fwds: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path == "/send_private_forward_msg")
+            .collect();
+        let grp_fwds: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path == "/send_group_forward_msg")
+            .collect();
+        let priv_texts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path == "/send_private_msg")
+            .collect();
+        let grp_texts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path == "/send_group_msg")
+            .collect();
+        assert_eq!(priv_fwds.len(), 1);
+        assert_eq!(priv_texts.len(), 0);
+        assert_eq!(grp_texts.len(), 1);
+        assert_eq!(grp_fwds.len(), 1);
+        let nodes = priv_fwds[0].body["messages"].as_array().unwrap();
+        assert!(nodes.len() >= 2, "{nodes:?}");
+        assert_eq!(nodes[0]["type"], "node");
+        assert_eq!(nodes[0]["data"]["user_id"], "9001");
+
+        let final_state = read_selected_state(&root);
+        assert_eq!(
+            final_state["conversations"]["private:9001"]["sendTimes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "forward send consumes 1 quota unit"
+        );
+        let outbox = read_outbox(&root);
+        assert!(outbox
+            .iter()
+            .any(|r| r["k"] == "intent" && r["kind"] == "forward"));
+        assert!(outbox
+            .iter()
+            .any(|r| r["k"] == "confirmed" && r["resId"] == "res-91001"));
+    }
+
+    // 2. Definite NotCommitted format rejection falls back to split-text send;
+    //    Unknown NEVER falls back (and correlates via get_forward_msg when present);
+    //    Mute & secret refusals NEVER fall back.
+    {
+        let mut forward_messages = std::collections::HashMap::new();
+        let corr_text = "戊".repeat(260);
+        forward_messages.insert(
+            "fwd-corr-1".to_string(),
+            json!({
+                "messages": [
+                    { "content": [{ "type": "text", "data": { "text": "戊".repeat(220) } }] },
+                    { "content": [{ "type": "text", "data": { "text": "戊".repeat(40) } }] }
+                ]
+            }),
+        );
+        let now_s = now_seconds();
+        let onebot = FakeOneBot::start_with(
+            70001,
+            Behavior {
+                steps: [
+                    // Call 1: forward rejected -> falls back to 2 split-text messages (Ok, Ok)
+                    Step::Reject,
+                    Step::Ok,
+                    Step::Ok,
+                    // Call 2: forward drops, history + get_forward_msg match -> Confirmed verified, NO fallback
+                    Step::Drop,
+                    // Call 3: forward drops with no matching history -> Unknown, NO fallback
+                    Step::Drop,
+                    // Call 4: forward muted (result=120) -> NotCommitted, NO fallback; followed by 1 owner mute alert
+                    Step::Muted,
+                    Step::Ok,
+                    // Call 5: forward rejected under TextBatch::Single -> 403 refusal, NO plain-text fallback
+                    Step::Reject,
+                ]
+                .into_iter()
+                .collect(),
+                history: vec![json!({
+                    "message_id": 98801,
+                    "user_id": 9001,
+                    "time": now_s + 60,
+                    "message": [{ "type": "forward", "data": { "id": "fwd-corr-1" } }]
+                })],
+                history_hidden_calls: 0,
+                forward_messages,
+                ..Behavior::default()
+            },
+        );
+        let root = fixture_root(
+            "t169-fwd-sep",
+            CONSOLE_A,
+            AGENT_A,
+            ONEBOT_A,
+            &onebot.url,
+            "private:9001",
+            &[70001],
+            &["9001"],
+            20,
+            json!([]),
+        );
+        hf123_config(&root, |cfg| {
+            cfg["socialV2"]["send"]["maxMessageChars"] = json!(250);
+            cfg["socialV2"]["send"]["maxSendPerMinute"] = json!(20);
+            cfg["socialV2"]["send"]["maxSendPerHour"] = json!(100);
+            cfg["socialV2"]["send"]["duplicateWindowMs"] = json!(0);
+            cfg["socialV2"]["send"]["firstGapEnabled"] = json!(false);
+            cfg["socialV2"]["send"]["forwardLongReplies"] = json!({
+                "minChars": 200,
+                "maxNodeChars": 220
+            });
+        });
+        let mut state = read_selected_state(&root);
+        state["conversations"]["group:70001"] = json!({
+            "agentToken": AGENT_B,
+            "sendTimes": [],
+            "recentMessages": []
+        });
+        fs::write(
+            root.join("data/social-v2.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        let console = ConsoleProcess::start(&root);
+        let enable_group_fwd = http_request(
+            console.port,
+            "POST",
+            "/api/settings/conversation/set",
+            Some(CONSOLE_A),
+            None,
+            &json!({
+                "conversation": "group:70001",
+                "setting": "conversation.forwardLongReplies",
+                "value": "on"
+            }),
+        )
+        .unwrap();
+        assert_eq!(enable_group_fwd.status, 200, "{}", enable_group_fwd.body);
+
+        // Call 0: Secret violation -> 403 before any OneBot contact or outbox write.
+        let secret_res = post_send(
+            &console,
+            AGENT_A,
+            json!({ "key": "private:9001", "messages": [format!("{}{CONSOLE_A}", "己".repeat(220))] }),
+        );
+        assert_eq!(secret_res.status, 403, "{}", secret_res.body);
+
+        // Call 1: Definite format rejection -> falls back to 2 split-text messages.
+        let fallback_res = post_send(
+            &console,
+            AGENT_A,
+            json!({ "key": "private:9001", "messages": ["庚".repeat(320)] }),
+        );
+        assert_eq!(fallback_res.status, 200, "{}", fallback_res.body);
+        assert_eq!(fallback_res.body["sent"], 2, "{}", fallback_res.body);
+
+        // Call 2: Unknown with verifiable get_forward_msg digest -> 200 confirmed, NO fallback.
+        let corr_res = post_send(
+            &console,
+            AGENT_A,
+            json!({ "key": "private:9001", "messages": [corr_text] }),
+        );
+        assert_eq!(corr_res.status, 200, "{}", corr_res.body);
+        assert_eq!(corr_res.body["sent"], 1, "{}", corr_res.body);
+
+        // Call 3: Unknown with no matching history -> 500, unknown=[0], NO split-text fallback.
+        let unk_res = post_send(
+            &console,
+            AGENT_A,
+            json!({ "key": "private:9001", "messages": ["辛".repeat(260)] }),
+        );
+        assert_eq!(unk_res.status, 500, "{}", unk_res.body);
+        assert_eq!(unk_res.body["unknown"], json!([0]), "{}", unk_res.body);
+
+        // Call 4: Group mute refusal -> 500 muted, NO fallback.
+        let mute_res = post_send(
+            &console,
+            AGENT_B,
+            json!({ "key": "group:70001", "messages": ["壬".repeat(260)] }),
+        );
+        assert_eq!(mute_res.status, 500, "{}", mute_res.body);
+        assert_eq!(mute_res.body["muted"], true, "{}", mute_res.body);
+
+        // Call 5: Format rejection under TextBatch::Single refuses 403 with zero plain-text sends.
+        for setting in ["send.mergeMultiIntoOne", "send.burstEnabled"] {
+            let disable = http_request(
+                console.port,
+                "POST",
+                "/api/settings/set",
+                Some(CONSOLE_A),
+                None,
+                &json!({ "setting": setting, "value": false }),
+            )
+            .unwrap();
+            assert_eq!(disable.status, 200, "{setting}: {}", disable.body);
+        }
+        let single_res = post_send(
+            &console,
+            AGENT_A,
+            json!({ "key": "private:9001", "messages": ["癸".repeat(320)] }),
+        );
+        assert_eq!(single_res.status, 403, "{}", single_res.body);
+
+        let requests = onebot.finish();
+        let fwd_count = requests
+            .iter()
+            .filter(|r| {
+                r.path == "/send_private_forward_msg" || r.path == "/send_group_forward_msg"
+            })
+            .count();
+        let priv_texts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path == "/send_private_msg")
+            .collect();
+        let grp_texts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path == "/send_group_msg")
+            .collect();
+        assert_eq!(fwd_count, 5);
+        assert_eq!(
+            grp_texts.len(),
+            0,
+            "muted group must NEVER fall back to split text"
+        );
+        // 2 split-text fallback bubbles from Call 1 + 1 owner-private mute alert from Call 4 (0 from Call 5).
+        assert_eq!(
+            priv_texts.len(),
+            3,
+            "unexpected private text requests: {priv_texts:?}"
+        );
+        let alert_text = priv_texts[2].body["message"][0]["data"]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            alert_text.contains("禁言"),
+            "expected owner mute alert: {alert_text}"
+        );
+    }
+}
+
+#[test]
+fn t169_forward_long_replies_restart_recovery_http() {
+    let reply_text = format!("{}[表情028]{}", "甲".repeat(200), "乙".repeat(120));
+    let mut forward_messages = std::collections::HashMap::new();
+    forward_messages.insert(
+        "fwd-wrong-digest".to_string(),
+        json!({
+            "messages": [
+                { "content": [{ "type": "text", "data": { "text": "错误转发内容" } }] }
+            ]
+        }),
+    );
+    forward_messages.insert(
+        "fwd-recovered-ok".to_string(),
+        json!({
+            "messages": [
+                { "content": [{ "type": "text", "data": { "text": format!("{}[表情28]", "甲".repeat(200)) } }] },
+                { "content": [{ "type": "text", "data": { "text": "乙".repeat(120) } }] }
+            ]
+        }),
+    );
+
+    let now_s = now_seconds();
+    let onebot = FakeOneBot::start_with(
+        70001,
+        Behavior {
+            steps: [Step::Drop].into_iter().collect(),
+            // Hide history on the initial inline verification so it stays Unknown; then reveal
+            // unrelated/mismatched messages on the first resume, and the real match on the second.
+            history_hidden_calls: 1,
+            history: vec![
+                json!({
+                    "message_id": 99101,
+                    "user_id": 8888,
+                    "time": now_s + 30,
+                    "message": [{ "type": "forward", "data": { "id": "fwd-recovered-ok" } }]
+                }),
+                json!({
+                    "message_id": 99102,
+                    "user_id": 9001,
+                    "time": now_s - 600,
+                    "message": [{ "type": "forward", "data": { "id": "fwd-recovered-ok" } }]
+                }),
+                json!({
+                    "message_id": 99103,
+                    "user_id": 9001,
+                    "time": now_s + 30,
+                    "message": [{ "type": "forward", "data": {} }]
+                }),
+                json!({
+                    "message_id": 99104,
+                    "user_id": 9001,
+                    "time": now_s + 30,
+                    "message": [{ "type": "forward", "data": { "id": "fwd-wrong-digest" } }]
+                }),
+            ],
+            forward_messages,
+            ..Behavior::default()
+        },
+    );
+    let root = fixture_root(
+        "t169-fwd-restart",
+        CONSOLE_A,
+        AGENT_A,
+        ONEBOT_A,
+        &onebot.url,
+        "private:9001",
+        &[70001],
+        &["9001"],
+        20,
+        json!([]),
+    );
+    hf123_config(&root, |cfg| {
+        cfg["socialV2"]["send"]["maxMessageChars"] = json!(250);
+        cfg["socialV2"]["send"]["maxSendPerMinute"] = json!(20);
+        cfg["socialV2"]["send"]["maxSendPerHour"] = json!(100);
+        cfg["socialV2"]["send"]["duplicateWindowMs"] = json!(0);
+        cfg["socialV2"]["send"]["firstGapEnabled"] = json!(false);
+        cfg["socialV2"]["send"]["forwardLongReplies"] = json!({
+            "minChars": 200,
+            "maxNodeChars": 206
+        });
+    });
+
+    let console = ConsoleProcess::start(&root);
+    let first = post_send(
+        &console,
+        AGENT_A,
+        json!({ "key": "private:9001", "messages": [reply_text] }),
+    );
+    assert_eq!(first.status, 500, "{}", first.body);
+    let batch_id = first.body["batchId"].as_str().unwrap().to_string();
+    drop(console);
+
+    // Simulate crash right after send_private_forward_msg before outcome persistence: drop "unknown".
+    let outbox_path = root.join("data/send-outbox.jsonl");
+    let kept: Vec<String> = fs::read_to_string(&outbox_path)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.contains("\"k\":\"unknown\""))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(kept.len(), 2, "intent + attempt remain: {kept:?}");
+    fs::write(&outbox_path, kept.join("\n") + "\n").unwrap();
+
+    // Restart: send-outbox view must preserve forwardDigest + kind=forward + unknown state.
+    let console = ConsoleProcess::start(&root);
+    let view = http_request(
+        console.port,
+        "GET",
+        "/api/socialV2/send-outbox?key=private:9001",
+        Some(CONSOLE_A),
+        None,
+        &Value::Null,
+    )
+    .unwrap();
+    assert_eq!(view.status, 200, "{}", view.body);
+    assert_eq!(view.body["batches"][0]["kind"], "forward");
+    assert!(
+        view.body["batches"][0]["forwardDigest"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{}",
+        view.body
+    );
+    assert_eq!(view.body["batches"][0]["items"][0]["state"], "unknown");
+
+    // Resume #1: only unrelated / mismatched / generic forward messages exist -> stays 409 Unknown,
+    // zero retries and zero plain-text fallback.
+    let miss = post_send(
+        &console,
+        AGENT_A,
+        json!({ "key": "private:9001", "resumeBatchId": batch_id }),
+    );
+    assert_eq!(miss.status, 409, "{}", miss.body);
+    assert_eq!(miss.body["ok"], false, "{}", miss.body);
+    assert_eq!(miss.body["unknown"], json!([0]), "{}", miss.body);
+    drop(console);
+    let _ = onebot.finish();
+
+    // Restart with a FakeOneBot whose history contains our own verifiable forward message.
+    let mut forward_messages2 = std::collections::HashMap::new();
+    forward_messages2.insert(
+        "fwd-recovered-ok".to_string(),
+        json!({
+            "messages": [
+                { "content": [{ "type": "text", "data": { "text": format!("{}[表情28]", "甲".repeat(200)) } }] },
+                { "content": [{ "type": "text", "data": { "text": "乙".repeat(120) } }] }
+            ]
+        }),
+    );
+    let onebot2 = FakeOneBot::start_with(
+        70001,
+        Behavior {
+            history: vec![json!({
+                "message_id": 99105,
+                "user_id": 9001,
+                "time": now_s + 60,
+                "message": [{ "type": "forward", "data": { "id": "fwd-recovered-ok" } }]
+            })],
+            forward_messages: forward_messages2,
+            ..Behavior::default()
+        },
+    );
+    let mut deps: Value =
+        serde_json::from_slice(&fs::read(root.join("dependencies.json")).unwrap()).unwrap();
+    deps["onebot"] = json!(onebot2.url);
+    fs::write(root.join("dependencies.json"), deps.to_string()).unwrap();
+    let mut cfg: Value =
+        serde_json::from_slice(&fs::read(root.join("config/config.json")).unwrap()).unwrap();
+    cfg["snowluma"]["httpUrl"] = json!(onebot2.url);
+    fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+
+    // Also append a legacy forward row lacking forwardDigest to verify it stays Unknown.
+    let mut lines = fs::read_to_string(&outbox_path).unwrap();
+    let epoch = read_outbox(&root)[0]["epoch"].as_str().unwrap().to_string();
+    lines.push_str(&format!(
+        "{}\n{}\n",
+        json!({
+            "batch": "b-legacy-fwd-http",
+            "k": "intent",
+            "kind": "forward",
+            "key": "private:9001",
+            "epoch": epoch,
+            "messages": ["legacy text"],
+            "delays": [],
+            "t": 100
+        }),
+        json!({
+            "batch": "b-legacy-fwd-http",
+            "k": "attempt",
+            "idx": 0,
+            "t": 101
+        })
+    ));
+    fs::write(&outbox_path, lines).unwrap();
+
+    let console2 = ConsoleProcess::start(&root);
+    // Legacy row must stay Unknown even when our own verifiable forward is in history!
+    let legacy_res = post_send(
+        &console2,
+        AGENT_A,
+        json!({ "key": "private:9001", "resumeBatchId": "b-legacy-fwd-http" }),
+    );
+    assert_eq!(legacy_res.status, 409, "{}", legacy_res.body);
+    assert_eq!(
+        legacy_res.body["unknown"],
+        json!([0]),
+        "{}",
+        legacy_res.body
+    );
+
+    // Real batch recovers via verifiable forwardDigest!
+    let ok_res = post_send(
+        &console2,
+        AGENT_A,
+        json!({ "key": "private:9001", "resumeBatchId": batch_id }),
+    );
+    assert_eq!(ok_res.status, 200, "{}", ok_res.body);
+    assert_eq!(ok_res.body["ok"], true, "{}", ok_res.body);
+    assert_eq!(ok_res.body["sent"], 1, "{}", ok_res.body);
+
+    let confirmed = read_outbox(&root)
+        .into_iter()
+        .rev()
+        .find(|r| r["batch"] == batch_id && r["k"] == "confirmed")
+        .expect("recovered forward batch must write confirmed record");
+    assert_eq!(confirmed["messageId"], 99105);
+    assert_eq!(confirmed["verified"], true);
+
+    drop(console2);
+    let requests2 = onebot2.finish();
+    assert_eq!(
+        requests2
+            .iter()
+            .filter(|r| r.path.starts_with("/send_"))
+            .count(),
+        0,
+        "recovery must perform zero retries or plain-text fallback: {requests2:?}"
     );
 }

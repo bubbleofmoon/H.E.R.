@@ -24,6 +24,7 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
   it('displays inherit/on/off for admitted conversations and submits set/reset with dirty-state tracking', async () => {
     let storedVoice: boolean | null = null;
     let storedTts: boolean | null = null;
+    let storedForward: 'on' | 'off' | null = null;
     const setCalls: Array<{ conversation: string; setting: string; value: unknown }> = [];
     const resetCalls: Array<{ conversation: string; setting: string }> = [];
 
@@ -80,6 +81,10 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
                     stored: storedTts,
                     value: storedTts ?? false,
                   },
+                  'conversation.forwardLongReplies': {
+                    stored: storedForward,
+                    value: storedForward ?? 'inherit',
+                  },
                 },
               },
             ],
@@ -96,6 +101,8 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
             storedVoice = Boolean(body.value);
           } else if (body.setting === 'conversation.voiceTts') {
             storedTts = Boolean(body.value);
+          } else if (body.setting === 'conversation.forwardLongReplies') {
+            storedForward = body.value === 'on' || body.value === 'off' ? body.value : null;
           }
           return jsonResponse({ ok: true, conversation: body.conversation, setting: body.setting, value: body.value });
         }
@@ -109,6 +116,8 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
             storedVoice = null;
           } else if (body.setting === 'conversation.voiceTts') {
             storedTts = null;
+          } else if (body.setting === 'conversation.forwardLongReplies') {
+            storedForward = null;
           }
           return jsonResponse({ ok: true, conversation: body.conversation, setting: body.setting, value: null });
         }
@@ -191,6 +200,34 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
       expect(resetCalls).toContainEqual({
         conversation: 'group:10001',
         setting: 'conversation.voiceTts',
+      });
+    });
+
+    const fwdSelect = (await screen.findByLabelText('单会话长回复合并转发')) as HTMLSelectElement;
+    expect(fwdSelect).toBeEnabled();
+    expect(fwdSelect.value).toBe('');
+
+    await user.selectOptions(fwdSelect, 'on');
+    expect(screen.getByText('有未保存的更改')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^保存$/ }));
+    await waitFor(() => {
+      expect(setCalls).toContainEqual({
+        conversation: 'group:10001',
+        setting: 'conversation.forwardLongReplies',
+        value: 'on',
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('有未保存的更改')).toBeNull();
+    });
+
+    await user.selectOptions(fwdSelect, '');
+    await user.click(screen.getByRole('button', { name: /^保存$/ }));
+    await waitFor(() => {
+      expect(resetCalls).toContainEqual({
+        conversation: 'group:10001',
+        setting: 'conversation.forwardLongReplies',
       });
     });
   });

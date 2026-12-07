@@ -11,13 +11,18 @@ const CHUNK: &str = "chat.completion.chunk";
 
 /// An HTTP 200 server-sent event stream of `chunks`.
 fn sse(chunks: &[Value]) -> String {
+    sse_with_headers(chunks, "")
+}
+
+/// An HTTP 200 server-sent event stream of `chunks` with extra response header lines (each ending in CRLF).
+fn sse_with_headers(chunks: &[Value], headers: &str) -> String {
     let mut body = String::new();
     for chunk in chunks {
         body.push_str(&format!("data: {chunk}\n\n"));
     }
     body.push_str("data: [DONE]\n\n");
     format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
 }
@@ -1259,6 +1264,7 @@ async fn chain_executor_offloads_route_health_observe_on_current_thread_runtime(
                     value: "ok".into(),
                     response_usage: None,
                     tokens_charged: 0,
+                    quota_signal: None,
                 }
             })
         }
@@ -1311,4 +1317,329 @@ async fn chain_executor_offloads_route_health_observe_on_current_thread_runtime(
         "route_health::observe blocked current_thread tokio reactor instead of offloading to spawn_blocking (ticks={})",
         ticker_ticks.load(std::sync::atomic::Ordering::SeqCst)
     );
+}
+
+#[tokio::test]
+async fn quota_backoff_triggers_on_429_burst_retry_after_and_resets_only_answering_pool() {
+    let rig = rig(
+        "qb-burst-failover",
+        json!({
+            "routes": [
+                { "id": "r1", "model": "openai/gpt-4o", "retry429": true },
+                { "id": "r2", "model": "anthropic/claude-3-5-sonnet", "retry429": true }
+            ]
+        }),
+        None,
+    )
+    .await;
+    let route = ModelRoute::for_conversation(&rig.context, &rig.cfg, "private:8808").unwrap();
+    let pool_a = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[0].spec);
+    let pool_b = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[1].spec);
+    assert_ne!(pool_a, pool_b);
+
+    let server = serve(
+        rig.model.clone(),
+        vec![
+            status(429, ""),
+            status(429, "Retry-After: 90\r\n"),
+            text("ok-from-b"),
+            text("ok-from-a"),
+        ],
+    );
+
+    let answer = rig.admit("qb-burst-1").wait().await.unwrap();
+    assert_eq!(answer, "ok-from-b");
+    let now_ms = crate::parity_clock::now_ms() as i64;
+    let backed_a = crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_a, now_ms)
+        .expect("429 burst on r1 must back off pool_a");
+    assert_eq!(backed_a.hits, 1);
+    assert!(
+        backed_a.remaining_ms >= 500_000,
+        "baseMs (600s) floors 90s Retry-After: {:?}",
+        backed_a
+    );
+    assert!(
+        crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_b, now_ms).is_none(),
+        "r2 healthy answer must keep pool_b clear"
+    );
+
+    // Next turn where pool_a answers directly clears pool_a's backoff.
+    let mut turn2_route = ModelRoute::for_specs(
+        &rig.context,
+        vec![route.routes[0].spec.clone()],
+        route.configured.clone(),
+    )
+    .unwrap();
+    let _ = &mut turn2_route;
+    let answer2 = Harness::open(&rig.context)
+        .unwrap()
+        .admit(TurnRequest {
+            id: "qb-burst-2".into(),
+            conversation: "private:8808".into(),
+            generation: rig.generation.clone(),
+            prompt: "reply".into(),
+            media: Vec::new(),
+            profile: "closed-agent".into(),
+            route: turn2_route,
+            deadline: Duration::from_secs(10),
+            tools: Tools::capture(
+                &rig.context,
+                &rig.cfg,
+                crate::config::Mode::ClosedAgent,
+                "private:8808",
+                &rig.generation,
+            )
+            .unwrap(),
+            limits: rig.limits(),
+        })
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(answer2, "ok-from-a");
+    assert!(
+        crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_a, now_ms).is_none(),
+        "healthy completion on pool_a must clear pool_a's backoff"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn quota_backoff_triggers_on_ratelimit_zero_and_quota_class_failures() {
+    let rig = rig(
+        "qb-headers-and-quota",
+        json!({
+            "routes": [
+                { "id": "r1", "model": "openai/gpt-4o", "retry429": false },
+                { "id": "r2", "model": "anthropic/claude-3-5-sonnet", "retry429": true }
+            ]
+        }),
+        None,
+    )
+    .await;
+    let route = ModelRoute::for_conversation(&rig.context, &rig.cfg, "private:8808").unwrap();
+    let pool_a = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[0].spec);
+    let pool_b = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[1].spec);
+
+    let server = serve(
+        rig.model.clone(),
+        vec![
+            status(503, "x-ratelimit-remaining: 0\r\nRetry-After: 75\r\n"),
+            status_with_code(402, "", Some("insufficient_quota")),
+        ],
+    );
+
+    let res = rig.admit("qb-headers-1").wait().await;
+    assert!(res.is_err());
+    let now_ms = crate::parity_clock::now_ms() as i64;
+    assert!(
+        crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_a, now_ms).is_some(),
+        "x-ratelimit-remaining: 0 must back off pool_a"
+    );
+    assert!(
+        crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_b, now_ms).is_some(),
+        "route_health quota class failure must back off pool_b"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn quota_backoff_stream_success_headers_preserve_extend_and_reset_only_own_pool_without_leaking_headers() {
+    let rig = rig(
+        "qb-stream-success-headers",
+        json!({
+            "routes": [
+                { "id": "r1", "model": "openai/gpt-4o", "retry429": true },
+                { "id": "r2", "model": "anthropic/claude-3-5-sonnet", "retry429": true }
+            ]
+        }),
+        None,
+    )
+    .await;
+    let route = ModelRoute::for_conversation(&rig.context, &rig.cfg, "private:8808").unwrap();
+    let pool_a = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[0].spec);
+    let pool_b = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[1].spec);
+    assert_ne!(pool_a, pool_b);
+
+    // Pre-seed backoff on separate pool_b so we verify pool_a operations never clear or disturb it.
+    let seed_ms = crate::parity_clock::now_ms() as i64;
+    crate::quota_backoff::record_quota_signal(
+        &rig.context,
+        &rig.cfg,
+        &pool_b,
+        crate::quota_backoff::QuotaSignal {
+            reason: "429",
+            retry_after_ms: None,
+        },
+        seed_ms,
+    )
+    .unwrap();
+
+    let stream_exhausted = sse_with_headers(
+        &[
+            json!({"id":"resp-stream-15","object":CHUNK,"model":"openai/gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"stream-plan"},"finish_reason":null}]}),
+            json!({"id":"resp-stream-15","object":CHUNK,"model":"openai/gpt-4o","choices":[{"index":0,"delta":{"content":"exhausted-stream-ok"},"finish_reason":null}]}),
+            stop("stop"),
+        ],
+        "x-ratelimit-remaining: 0\r\nRetry-After: 900\r\nX-Raw-Header-Check: secret-stream-header-15\r\n",
+    );
+    let stream_retry_after = sse_with_headers(
+        &[
+            json!({"id":"resp-stream-16","object":CHUNK,"model":"openai/gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"extend-stream-ok"},"finish_reason":null}]}),
+            stop("stop"),
+        ],
+        "Retry-After: 1800\r\n",
+    );
+    let stream_healthy = sse_with_headers(
+        &[
+            json!({"id":"resp-stream-17","object":CHUNK,"model":"openai/gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"healthy-stream-ok"},"finish_reason":null}]}),
+            stop("stop"),
+        ],
+        "x-ratelimit-remaining: 5\r\n",
+    );
+    let server = serve(
+        rig.model.clone(),
+        vec![stream_exhausted, stream_retry_after, stream_healthy],
+    );
+
+    // 1. Exhausted success returns its answer and records quota backoff on pool_a only.
+    let ans1 = rig.admit("qb-stream-ok-1").wait().await.unwrap();
+    assert_eq!(ans1, "exhausted-stream-ok");
+    let now_ms = crate::parity_clock::now_ms() as i64;
+    let backed_a1 = crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_a, now_ms)
+        .expect("x-ratelimit-remaining: 0 on HTTP 200 stream must back off pool_a");
+    assert_eq!(backed_a1.hits, 1);
+    assert_eq!(backed_a1.reason, "x-ratelimit-remaining:0");
+    assert!(
+        backed_a1.remaining_ms >= 800_000,
+        "Retry-After 900s must be honored on pool_a: {backed_a1:?}"
+    );
+    let backed_b1 = crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_b, now_ms)
+        .expect("separate pool_b must remain backed off");
+    assert_eq!(backed_b1.hits, 1);
+
+    // 2. Subsequent successful stream with Retry-After preserves and extends pool_a backoff.
+    let ans2 = rig.admit("qb-stream-ok-2").wait().await.unwrap();
+    assert_eq!(ans2, "extend-stream-ok");
+    let now_ms2 = crate::parity_clock::now_ms() as i64;
+    let backed_a2 = crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_a, now_ms2)
+        .expect("Retry-After on HTTP 200 stream must extend pool_a backoff");
+    assert_eq!(backed_a2.hits, 2);
+    assert_eq!(backed_a2.reason, "retry-after");
+    assert!(
+        backed_a2.until_ms > backed_a1.until_ms && backed_a2.remaining_ms >= 1_700_000,
+        "until_ms must extend from {} to >=1700s: {backed_a2:?}",
+        backed_a1.until_ms
+    );
+
+    // 3. Healthy stream completion clears only pool_a, leaving pool_b intact.
+    let ans3 = rig.admit("qb-stream-ok-3").wait().await.unwrap();
+    assert_eq!(ans3, "healthy-stream-ok");
+    let now_ms3 = crate::parity_clock::now_ms() as i64;
+    assert!(
+        crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_a, now_ms3).is_none(),
+        "healthy completion on pool_a must clear pool_a backoff"
+    );
+    let backed_b3 = crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_b, now_ms3)
+        .expect("healthy completion on pool_a must leave separate pool_b backed off");
+    assert_eq!(backed_b3.hits, 1);
+
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["stream"], true);
+    assert_eq!(requests[0]["stream_options"], json!({"include_usage": true}));
+
+    // Raw headers must never be persisted to conversations.db, quota-backoff.json, or run-record.jsonl.
+    let db = rusqlite::Connection::open(rig.root.join("data/conversations.db")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT response FROM model_attempts WHERE response IS NOT NULL")
+        .unwrap();
+    let responses: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(responses.len(), 3);
+    assert!(responses[0].contains("stream-plan"), "reasoning content preserved");
+    for raw in &responses {
+        assert!(!raw.contains("captured_response_headers"), "raw headers must not serialize: {raw}");
+        assert!(!raw.contains("X-Raw-Header-Check"), "raw header name leaked: {raw}");
+        assert!(!raw.contains("secret-stream-header-15"), "raw header value leaked: {raw}");
+    }
+    let qb_json = std::fs::read_to_string(rig.root.join("data/quota-backoff.json")).unwrap_or_default();
+    assert!(!qb_json.contains("secret-stream-header-15"));
+    let run_records = std::fs::read_to_string(rig.root.join("data/run-record.jsonl")).unwrap_or_default();
+    assert!(!run_records.contains("secret-stream-header-15"));
+    rig.no_more_requests().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stream_non_sse_200_json_errors_classify_quota_and_refusal_and_fail_over() {
+    let rig_quota = rig(
+        "stream-non-sse-200-quota",
+        json!({
+            "routes": [
+                { "id": "r1", "model": "openai/gpt-4o", "retry429": false },
+                { "id": "r2", "model": "anthropic/claude-3-5-sonnet", "retry429": false }
+            ]
+        }),
+        None,
+    )
+    .await;
+    let route = ModelRoute::for_conversation(&rig_quota.context, &rig_quota.cfg, "private:8808").unwrap();
+    let pool_a = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[0].spec);
+    let pool_b = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[1].spec);
+
+    let non_sse_429_body = json!({"error":{"code":"429","message":"rate limited"}}).to_string();
+    let non_sse_429 = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{non_sse_429_body}",
+        non_sse_429_body.len()
+    );
+    let ok_r2 = text("recovered-from-r2");
+    let server_quota = serve(rig_quota.model.clone(), vec![non_sse_429, ok_r2.clone()]);
+
+    let ans1 = rig_quota.admit("non-sse-429").wait().await.unwrap();
+    assert_eq!(ans1, "recovered-from-r2");
+    let now_ms = crate::parity_clock::now_ms() as i64;
+    let backed_a = crate::quota_backoff::is_backed_off(&rig_quota.context, &rig_quota.cfg, &pool_a, now_ms)
+        .expect("HTTP 200 non-SSE JSON 429 must back off pool_a");
+    assert_eq!(backed_a.reason, "429");
+    assert!(crate::quota_backoff::is_backed_off(&rig_quota.context, &rig_quota.cfg, &pool_b, now_ms).is_none());
+    assert_eq!(server_quota.await.unwrap().len(), 2);
+    let quota_records =
+        std::fs::read_to_string(rig_quota.root.join("data/run-record.jsonl")).unwrap_or_default();
+    assert!(
+        quota_records.contains("model/backend quota (429)"),
+        "expected quota 429 summary in run-record.jsonl: {quota_records}"
+    );
+    rig_quota.no_more_requests().await;
+
+    let rig_refusal = rig(
+        "stream-non-sse-200-refusal",
+        json!({
+            "routes": [
+                { "id": "r1", "model": "openai/gpt-4o", "retry429": false },
+                { "id": "r2", "model": "anthropic/claude-3-5-sonnet", "retry429": false }
+            ]
+        }),
+        None,
+    )
+    .await;
+    let non_sse_refusal_body =
+        json!({"choices":[{"finish_reason":"content_filter"}]}).to_string();
+    let non_sse_refusal = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{non_sse_refusal_body}",
+        non_sse_refusal_body.len()
+    );
+    let server_refusal = serve(rig_refusal.model.clone(), vec![non_sse_refusal, ok_r2]);
+    let ans2 = rig_refusal.admit("non-sse-refusal").wait().await.unwrap();
+    assert_eq!(ans2, "recovered-from-r2");
+    assert_eq!(server_refusal.await.unwrap().len(), 2);
+    let refusal_records =
+        std::fs::read_to_string(rig_refusal.root.join("data/run-record.jsonl")).unwrap_or_default();
+    assert!(
+        refusal_records.contains("model/backend refusal (MODEL_REFUSAL)"),
+        "expected refusal summary in run-record.jsonl: {refusal_records}"
+    );
+    rig_refusal.no_more_requests().await;
 }

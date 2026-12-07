@@ -1,7 +1,7 @@
 //! Global pacing and limits for delivery.
 
-use crate::settings::kinds::{FileRule, Integer, Probability, Switch};
-use crate::settings::Setting;
+use crate::settings::kinds::{Choice, FileRule, Integer, Probability, Switch};
+use crate::settings::{ConversationSetting, Setting};
 use serde_json::Value;
 
 const SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
@@ -40,9 +40,51 @@ pub(crate) const MAX_CHARS: Setting = setting!("send.maxMessageChars", "/socialV
 pub(crate) const REPEAT: Setting = setting!("send.repeatLimit", "/socialV2/send/repeatLimit", &Integer { min: 1, max: SAFE_INTEGER, default: Some(2), file: FileRule::Default }, "Identical text limit", "Maximum identical normalized bubbles in the repeat window.", false, "send limits");
 pub(crate) const REPEAT_WINDOW: Setting = setting!("send.repeatWindowSends", "/socialV2/send/repeatWindowSends", &Integer { min: 0, max: SAFE_INTEGER, default: Some(0), file: FileRule::Default }, "Repeat window", "Number of recent delivered or uncertain sends. Zero uses the current and prior turn.", false, "send limits");
 pub(crate) const DUPLICATE_WINDOW: Setting = setting!("send.duplicateWindowMs", "/socialV2/send/duplicateWindowMs", &Integer { min: 0, max: 86_400_000, default: Some(0), file: FileRule::LegacyDecimal }, "Duplicate tool-send window", "Milliseconds before another tool send in the conversation. Zero disables the window.", false, "send limits");
+pub(crate) const FORWARD_MIN_CHARS: Setting = setting!("send.forwardLongReplies.minChars", "/socialV2/send/forwardLongReplies/minChars", &Integer { min: 200, max: 10_000, default: Some(800), file: FileRule::Default }, "Forward reply minimum characters", "Replies longer than this UTF-16 length may be packaged as a forward message when enabled.", false, "send limits");
+pub(crate) const FORWARD_MAX_NODE_CHARS: Setting = setting!("send.forwardLongReplies.maxNodeChars", "/socialV2/send/forwardLongReplies/maxNodeChars", &Integer { min: 200, max: 10_000, default: Some(1_500), file: FileRule::Default }, "Forward node character limit", "Maximum UTF-16 length per forward node before splitting into another node.", false, "send limits");
+
+const FORWARD_LONG_REPLIES_FALLBACK: Setting = setting!(
+    "conversation.forwardLongReplies",
+    "/socialV2/send/forwardLongReplies/defaultMode",
+    &Choice { options: &["inherit", "on", "off"], default: "inherit" },
+    "Forward long replies",
+    "Packages replies exceeding send.forwardLongReplies.minChars as forward nodes. Inherit enables only for owner private chat.",
+    false,
+    "send limits"
+);
+
+pub(crate) const CONVERSATION_FORWARD_LONG_REPLIES: ConversationSetting = ConversationSetting {
+    key: "conversation.forwardLongReplies",
+    global: &FORWARD_LONG_REPLIES_FALLBACK,
+    label: "Forward long replies",
+    hint: "inherit = owner private chat only; on = always forward long replies; off = always send plain text.",
+};
+
+pub(super) const CONVERSATION: &[ConversationSetting] = &[CONVERSATION_FORWARD_LONG_REPLIES];
+
+pub(crate) fn resolve_forward_long_replies(cfg: &Value, stored: Option<&str>, conversation: &str) -> bool {
+    match stored.unwrap_or("inherit") {
+        "on" => true,
+        "off" => false,
+        _ => crate::config::owner_id(cfg).is_some_and(|owner| owner.matches_conversation(conversation)),
+    }
+}
+
+pub(crate) fn forward_long_replies_enabled(
+    context: &crate::runtime::RuntimeContext,
+    cfg: &Value,
+    conversation: &str,
+) -> bool {
+    let stored = crate::settings::conversation_value(
+        context,
+        conversation,
+        CONVERSATION_FORWARD_LONG_REPLIES.key,
+    );
+    resolve_forward_long_replies(cfg, stored.as_ref().and_then(|v| v.as_str()), conversation)
+}
 
 pub(crate) const SETTINGS: &[Setting] = &[
-    SEND_DELAY, FIRST_ENABLED, FILL_TYPING, FIRST_BASE, FIRST_PER_CHAR, GAP_BASE, GAP_PER_CHAR, GAP_MAX, STICKER_MIN, STICKER_MAX, MERGE_MULTI, BURST, BURST_MAX, BURST_MIN_MS, BURST_MAX_MS, LONG_MIN, LONG_MAX, LONG_CHANCE, RATE_MIN, RATE_HOUR, TURN_MAX, MAX_CHARS, REPEAT, REPEAT_WINDOW, DUPLICATE_WINDOW,
+    SEND_DELAY, FIRST_ENABLED, FILL_TYPING, FIRST_BASE, FIRST_PER_CHAR, GAP_BASE, GAP_PER_CHAR, GAP_MAX, STICKER_MIN, STICKER_MAX, MERGE_MULTI, BURST, BURST_MAX, BURST_MIN_MS, BURST_MAX_MS, LONG_MIN, LONG_MAX, LONG_CHANCE, RATE_MIN, RATE_HOUR, TURN_MAX, MAX_CHARS, REPEAT, REPEAT_WINDOW, DUPLICATE_WINDOW, FORWARD_MIN_CHARS, FORWARD_MAX_NODE_CHARS,
 ];
 
 pub(crate) const ORDERED: [[Setting; 2]; 3] = [

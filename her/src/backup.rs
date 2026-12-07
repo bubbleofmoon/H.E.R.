@@ -1152,11 +1152,14 @@ fn create_memory_snapshot_with(
     let scratch = Scratch::new(&destination)?;
     let database = scratch.0.join("memory.db");
     let source = crate::memory::open_read_only_for_runtime(context)?;
-    source.busy_timeout(Duration::from_millis(100)).map_err(|e| e.to_string())?;
-    // Pin the live view through both operations, even if another connection writes to the WAL.
-    source.execute_batch("BEGIN DEFERRED").map_err(|e| e.to_string())?;
-    let fingerprint = memory_fingerprint(&source, check)?;
     online_snapshot(source, &database, "memory", check)?;
+    let snapshot_conn = Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|e| e.to_string())?;
+    let fingerprint = memory_fingerprint(&snapshot_conn, check)?;
+    snapshot_conn.close().map_err(|(_, e)| e.to_string())?;
     let candidate = scratch.0.join("archive.zip");
     let file = crate::guarded_fs::create_protected_file(
         &candidate,
@@ -1406,32 +1409,63 @@ fn is_transient_snapshot_error(error: &rusqlite::Error) -> bool {
     )
 }
 
+const ONLINE_SNAPSHOT_DEADLINE: Duration = Duration::from_secs(30);
+const ONLINE_SNAPSHOT_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
+const ONLINE_SNAPSHOT_PAGES_PER_STEP: i32 = 128;
+const ONLINE_SNAPSHOT_INTER_STEP_YIELD: Duration = Duration::from_millis(2);
+const ONLINE_SNAPSHOT_MAX_CONSECUTIVE_BUSY: u32 = 48;
+const ONLINE_SNAPSHOT_BUSY_BASE_MS: u64 = 10;
+const ONLINE_SNAPSHOT_BUSY_MAX_MS: u64 = 100;
+
+fn online_snapshot_backoff(consecutive_busy: u32, remaining: Duration) -> Duration {
+    let shift = consecutive_busy.saturating_sub(1).min(4);
+    let ms = ONLINE_SNAPSHOT_BUSY_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(ONLINE_SNAPSHOT_BUSY_MAX_MS);
+    Duration::from_millis(ms).min(remaining)
+}
+
 fn online_snapshot(
     db: Connection,
     snapshot: &Path,
     label: &str,
     check: Check<'_>,
 ) -> Result<(), String> {
-    db.busy_timeout(Duration::from_millis(100))
+    db.busy_timeout(ONLINE_SNAPSHOT_BUSY_TIMEOUT)
         .map_err(|e| e.to_string())?;
+    db.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .map_err(|e| e.to_string())?;
     let mut copy = Connection::open(snapshot).map_err(|e| e.to_string())?;
     {
         let started = Instant::now();
+        let mut consecutive_busy: u32 = 0;
         loop {
             check()?;
-            if started.elapsed() >= Duration::from_secs(30) {
+            let Some(remaining) = ONLINE_SNAPSHOT_DEADLINE.checked_sub(started.elapsed()) else {
+                return Err(format!("{label} online backup timed out"));
+            };
+            if remaining.is_zero() {
                 return Err(format!("{label} online backup timed out"));
             }
             match Backup::new(&db, &mut copy) {
                 Ok(backup) => {
+                    consecutive_busy = 0;
                     loop {
                         check()?;
                         // A live writer may keep restarting a stepped backup, even without a
                         // BUSY result. Bound the whole snapshot, including successful partial steps.
-                        if started.elapsed() >= Duration::from_secs(30) {
+                        let Some(remaining) =
+                            ONLINE_SNAPSHOT_DEADLINE.checked_sub(started.elapsed())
+                        else {
+                            return Err(format!("{label} online backup timed out"));
+                        };
+                        if remaining.is_zero() {
                             return Err(format!("{label} online backup timed out"));
                         }
-                        let step = match backup.step(256) {
+                        let step = match backup.step(ONLINE_SNAPSHOT_PAGES_PER_STEP) {
                             Ok(step) => step,
                             Err(error) if is_transient_snapshot_error(&error) => StepResult::Busy,
                             Err(error) => return Err(format!("{label} online backup: {error}")),
@@ -1439,15 +1473,29 @@ fn online_snapshot(
                         match step {
                             StepResult::Done => break,
                             StepResult::Busy | StepResult::Locked => {
-                                std::thread::sleep(Duration::from_millis(20))
+                                consecutive_busy = consecutive_busy.saturating_add(1);
+                                if consecutive_busy >= ONLINE_SNAPSHOT_MAX_CONSECUTIVE_BUSY {
+                                    return Err(format!("{label} online backup timed out"));
+                                }
+                                std::thread::sleep(online_snapshot_backoff(
+                                    consecutive_busy,
+                                    remaining,
+                                ));
                             }
-                            _ => {}
+                            _ => {
+                                consecutive_busy = 0;
+                                std::thread::sleep(ONLINE_SNAPSHOT_INTER_STEP_YIELD.min(remaining));
+                            }
                         }
                     }
                     break;
                 }
                 Err(error) if is_transient_snapshot_error(&error) => {
-                    std::thread::sleep(Duration::from_millis(20));
+                    consecutive_busy = consecutive_busy.saturating_add(1);
+                    if consecutive_busy >= ONLINE_SNAPSHOT_MAX_CONSECUTIVE_BUSY {
+                        return Err(format!("{label} online backup timed out"));
+                    }
+                    std::thread::sleep(online_snapshot_backoff(consecutive_busy, remaining));
                 }
                 Err(error) => return Err(format!("{label} online backup: {error}")),
             }
@@ -4319,5 +4367,195 @@ mod tests {
         assert!(err2.contains("total size limit"), "{err2}");
         assert_eq!(checks2.get(), 1);
         assert_eq!(bytes2, 0);
+    }
+
+    #[test]
+    fn t570_memory_snapshot_does_not_pin_long_read_tx_across_online_snapshot() {
+        let fixture = Fixture::new("t570-no-pinned-read-tx");
+        let mem = Connection::open(fixture.0.join("data/memory.db")).unwrap();
+        mem.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
+             CREATE TABLE memory(id INTEGER PRIMARY KEY, content TEXT);
+             INSERT INTO memory(content) VALUES('seed');",
+        )
+        .unwrap();
+        let db_path = fixture.0.join("data/memory.db");
+        let checks = std::cell::Cell::new(0usize);
+        let target = super::create_memory_snapshot_with(
+            &fixture.context(),
+            1_700_000_000_000,
+            &|| {
+                let n = checks.get() + 1;
+                checks.set(n);
+                // Check #2 runs inside `online_snapshot` right before `Backup::new`:
+                // `source` must NOT hold an open read transaction from `memory_fingerprint`
+                // that blocks WAL truncation by writers.
+                if n == 2 {
+                    let probe = Connection::open(&db_path).unwrap();
+                    probe
+                        .execute("INSERT INTO memory(content) VALUES('during-check')", [])
+                        .unwrap();
+                    let (busy, _log, _ckpt): (i64, i64, i64) = probe
+                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })
+                        .unwrap();
+                    assert_eq!(
+                        busy, 0,
+                        "source connection must not pin a long read tx across online_snapshot"
+                    );
+                }
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        let verify_dir = fixture.0.join("verify-scratch");
+        fs::create_dir_all(&verify_dir).unwrap();
+        let manifest = super::verify_payload(
+            fs::File::open(&target).unwrap(),
+            &|| Ok(()),
+            super::Verification::MemoryBackup,
+            &verify_dir,
+        )
+        .unwrap();
+        assert!(manifest.manifest.memory_fingerprint.is_some());
+    }
+
+    #[test]
+    fn t570_online_snapshot_bounds_contention_without_starving_concurrent_writers() {
+        let fixture = Fixture::new("t570-snapshot-contention");
+        let mem_path = fixture.0.join("data/memory.db");
+        let conv_path = fixture.0.join("data/conversations.db");
+
+        // 1. Persistent exclusive lock must hit the bounded busy retry cap quickly (< 10s, not 30s).
+        {
+            let writer = Connection::open(&conv_path).unwrap();
+            writer
+                .execute_batch(
+                    "CREATE TABLE conversation_messages(id INTEGER PRIMARY KEY, body TEXT);
+                     INSERT INTO conversation_messages(body) VALUES('a');
+                     BEGIN EXCLUSIVE;
+                     INSERT INTO conversation_messages(body) VALUES('uncommitted');",
+                )
+                .unwrap();
+            let ro = Connection::open_with_flags(
+                &conv_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .unwrap();
+            let snap = fixture.0.join("busy-snap.db");
+            let started = Instant::now();
+            let err = super::online_snapshot(ro, &snap, "conversation", &|| Ok(())).unwrap_err();
+            let elapsed = started.elapsed();
+            assert!(err.contains("conversation online backup timed out"), "{err}");
+            assert!(
+                elapsed < Duration::from_secs(12),
+                "bounded consecutive busy retry must fail well before 30s deadline, elapsed={elapsed:?}"
+            );
+            writer.execute_batch("ROLLBACK;").unwrap();
+        }
+
+        // 2. Multi-page memory.db & conversations.db with active concurrent writers must both
+        // complete full backup cleanly and never starve live writes.
+        {
+            let mem = Connection::open(&mem_path).unwrap();
+            mem.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA synchronous=FULL;
+                 CREATE TABLE memory(id INTEGER PRIMARY KEY, content TEXT);
+                 BEGIN IMMEDIATE;",
+            )
+            .unwrap();
+            let payload = "m".repeat(1500);
+            for _ in 0..1200 {
+                mem.execute("INSERT INTO memory(content) VALUES(?1)", [&payload])
+                    .unwrap();
+            }
+            mem.execute_batch("COMMIT;").unwrap();
+
+            let conv = Connection::open(&conv_path).unwrap();
+            conv.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;")
+                .unwrap();
+            let c_payload = "c".repeat(1500);
+            for _ in 0..1200 {
+                conv.execute(
+                    "INSERT INTO conversation_messages(body) VALUES(?1)",
+                    [&c_payload],
+                )
+                .unwrap();
+            }
+            conv.execute_batch("COMMIT;").unwrap();
+        }
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mem_writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conv_writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let spawn_writer = |path: PathBuf,
+                            table: &'static str,
+                            col: &'static str,
+                            stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                            counter: std::sync::Arc<std::sync::atomic::AtomicUsize>| {
+            std::thread::spawn(move || {
+                let conn = Connection::open(&path).unwrap();
+                conn.busy_timeout(Duration::from_millis(500)).unwrap();
+                while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+                    conn.execute(
+                        &format!("INSERT INTO {table}({col}) VALUES('live-write')"),
+                        [],
+                    )
+                    .unwrap();
+                    conn.execute_batch("COMMIT;").unwrap();
+                    counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+        };
+
+        let w1 = spawn_writer(
+            mem_path.clone(),
+            "memory",
+            "content",
+            stop.clone(),
+            mem_writes.clone(),
+        );
+        let w2 = spawn_writer(
+            conv_path.clone(),
+            "conversation_messages",
+            "body",
+            stop.clone(),
+            conv_writes.clone(),
+        );
+
+        let step_checks = std::cell::Cell::new(0usize);
+        let archive_path = super::create(&fixture.context(), &|| {
+            step_checks.set(step_checks.get() + 1);
+            Ok(())
+        })
+        .expect("full backup must succeed alongside active concurrent writers");
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        w1.join().unwrap();
+        w2.join().unwrap();
+
+        assert!(
+            step_checks.get() >= 6,
+            "multi-page online_snapshot must yield across multiple stepped batches: {}",
+            step_checks.get()
+        );
+        assert!(
+            mem_writes.load(std::sync::atomic::Ordering::Acquire) > 0,
+            "memory.db concurrent writer must not starve"
+        );
+        assert!(
+            conv_writes.load(std::sync::atomic::Ordering::Acquire) > 0,
+            "conversations.db concurrent writer must not starve"
+        );
+        let manifest = super::verify_archive(&archive_path, &|| Ok(())).unwrap();
+        assert!(manifest.files.contains_key("memory.db"));
+        assert!(manifest.files.contains_key("conversations.db"));
     }
 }

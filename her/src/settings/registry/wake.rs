@@ -1,6 +1,6 @@
 //! Global wake and turn timing.
 
-use crate::settings::kinds::{FileRule, Integer, Probability, Switch};
+use crate::settings::kinds::{BoundedNumber, FileRule, Integer, Probability, Switch};
 use crate::settings::Setting;
 
 pub(crate) const TURN_LIMIT: i64 = 7_200_000;
@@ -53,6 +53,51 @@ pub(crate) const PROACTIVE_QUIET_START: Setting = setting!("proactive", "quietSt
 pub(crate) const PROACTIVE_QUIET_END: Setting = setting!("proactive", "quietEndHour", &Integer { min: 0, max: 23, default: Some(8), file: FileRule::Default }, "Proactive quiet end hour", "Local hour (0-23) when proactive wakes resume. Equal start and end disables quiet hours.", false);
 pub(crate) const PROACTIVE_MAX_SELF_MSGS_PER_HOUR: Setting = setting!("proactive", "maxSelfMsgsPerHour", &Integer { min: 0, max: 1_000, default: Some(5), file: FileRule::Default }, "Proactive hourly self-message cap", "Suppresses proactive wakes once own messages in the last hour reach this count. Zero disables this cap.", false);
 
+pub(crate) const QUOTA_BACKOFF_BASE_MS: Setting = Setting {
+    key: "socialV2.quotaBackoff.baseMs",
+    pointer: "/socialV2/quotaBackoff/baseMs",
+    kind: &Integer { min: 1_000, max: 86_400_000, default: Some(600_000), file: FileRule::Clamp },
+    applies: "live",
+    group: "wake",
+    label: "Quota backoff base delay",
+    hint: "Initial per-pool backoff duration in milliseconds after a provider quota signal.",
+    chat: false,
+    secret: false,
+};
+pub(crate) const QUOTA_BACKOFF_MAX_MS: Setting = Setting {
+    key: "socialV2.quotaBackoff.maxMs",
+    pointer: "/socialV2/quotaBackoff/maxMs",
+    kind: &Integer { min: 1_000, max: 604_800_000, default: Some(7_200_000), file: FileRule::Clamp },
+    applies: "live",
+    group: "wake",
+    label: "Quota backoff maximum delay",
+    hint: "Maximum per-pool backoff duration in milliseconds (at least baseMs).",
+    chat: false,
+    secret: false,
+};
+pub(crate) const QUOTA_BACKOFF_DAILY_TOKENS_CAP: Setting = Setting {
+    key: "socialV2.quotaBackoff.dailyTokensCap",
+    pointer: "/socialV2/quotaBackoff/dailyTokensCap",
+    kind: &Integer { min: 0, max: SAFE_INTEGER, default: Some(0), file: FileRule::Clamp },
+    applies: "live",
+    group: "wake",
+    label: "Quota backoff daily token cap",
+    hint: "Soft daily token budget across all model jobs before pausing opportunistic wakes. Zero disables the cap.",
+    chat: false,
+    secret: false,
+};
+pub(crate) const QUOTA_BACKOFF_SLEEP_MULTIPLIER: Setting = Setting {
+    key: "socialV2.quotaBackoff.sleepMultiplier",
+    pointer: "/socialV2/quotaBackoff/sleepMultiplier",
+    kind: &BoundedNumber { min: 1.0, max: 20.0, default: 3.0 },
+    applies: "live",
+    group: "wake",
+    label: "Quota backoff sleep multiplier",
+    hint: "Multiplier applied to proactive sleep intervals while quota backoff or daily token cap is active.",
+    chat: false,
+    secret: false,
+};
+
 pub(crate) const WAIT_MIN: Setting = setting!("wait", "minMs", &Integer { min: 1, max: TURN_LIMIT, default: Some(5_000), file: FileRule::Default }, "Minimum tool wait", "Milliseconds before a messages wait may time out.", false);
 pub(crate) const WAIT_MAX: Setting = setting!("wait", "maxMs", &Integer { min: 1, max: TURN_LIMIT, default: Some(600_000), file: FileRule::Default }, "Maximum tool wait", "Milliseconds that cap a caller-requested timeout.", false);
 pub(crate) const WAIT_QUIET: Setting = setting!("wait", "minQuietAfterNewMs", &Integer { min: 0, max: TURN_LIMIT, default: Some(10_000), file: FileRule::Clamp }, "Quiet after new messages", "Milliseconds of additional silence after messages arrive.", false);
@@ -65,8 +110,32 @@ pub(crate) const ORDERED: [[Setting; 2]; 2] = [[PROACTIVE_MIN, PROACTIVE_MAX], [
 pub(crate) const SETTINGS: &[Setting] = &[
     WAIT_MIN, WAIT_MAX, WAIT_QUIET, WAIT_BATCH_MAX,
     AUTO_REPLY_CHECK, BATCH, RATE_MIN, RATE_HOUR, DIRECTED_RATE_MIN, DIRECTED_RATE_HOUR, NO_ACTION, REMINDERS, PRE_SLEEP, PRE_SLEEP_ENABLED, PREEMPT, HARD_CAP, CEILING, QUESTION, POKE_TARGET_ONLY, RECOMMENDED_PROBABILITY, PROACTIVE_ENABLED, PROACTIVE_MIN, PROACTIVE_MAX, PROACTIVE_IDLE, PROACTIVE_PROBABILITY, PROACTIVE_QUIET_START, PROACTIVE_QUIET_END, PROACTIVE_MAX_SELF_MSGS_PER_HOUR,
+    QUOTA_BACKOFF_BASE_MS, QUOTA_BACKOFF_MAX_MS, QUOTA_BACKOFF_DAILY_TOKENS_CAP, QUOTA_BACKOFF_SLEEP_MULTIPLIER,
 ];
 
 pub(crate) fn refreshes_default_plan(key: &str) -> bool {
     [BATCH.key, RECOMMENDED_PROBABILITY.key].contains(&key)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn quota_backoff_settings_register_exact_four_live_keys_and_defaults() {
+        for (key, pointer, expected_default) in [
+            ("socialV2.quotaBackoff.baseMs", "/socialV2/quotaBackoff/baseMs", json!(600_000)),
+            ("socialV2.quotaBackoff.maxMs", "/socialV2/quotaBackoff/maxMs", json!(7_200_000)),
+            ("socialV2.quotaBackoff.dailyTokensCap", "/socialV2/quotaBackoff/dailyTokensCap", json!(0)),
+            ("socialV2.quotaBackoff.sleepMultiplier", "/socialV2/quotaBackoff/sleepMultiplier", json!(3.0)),
+        ] {
+            let setting = crate::settings::find(key).unwrap_or_else(|| panic!("missing setting {key}"));
+            assert_eq!(setting.pointer, pointer);
+            assert_eq!(setting.applies, "live");
+            assert!(!setting.chat);
+            assert!(!setting.secret);
+            assert_eq!(setting.default_value(), expected_default);
+        }
+        assert!(crate::settings::find("socialV2.quotaBackoff.enabled").is_none());
+    }
 }

@@ -497,8 +497,9 @@ pub fn compact_model_message(message: &Value) -> Value {
     let Some(obj) = message.as_object() else { return message.clone() };
     let mut result: Map<String, Value> = obj.clone();
     // The stored full text is read through `qq_get_message_detail`; message lists carry the preview,
-    // `textTruncated` and `textChars`.
+    // `textTruncated` and `textChars`. Internal voiceTranscript metadata is formatted before compaction.
     result.shift_remove("fullText");
+    result.shift_remove("voiceTranscript");
     // Preserve distinct plain/tail variants intact: plain carries resolved quote context, and tail holds
     // trailing content omitted from the leading preview.
     let mut seen_text: Vec<String> = Vec::new();

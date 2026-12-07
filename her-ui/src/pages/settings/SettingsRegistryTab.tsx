@@ -36,7 +36,7 @@ function groupLabel(group: string): string {
 }
 
 function isSettingNonDefault(item: SettingItemView): boolean {
-  if (item.kind.type === 'password') {
+  if (item.kind.type === 'password' || item.kind.type === 'password list') {
     return Boolean(item.isSet || item.boundElsewhere);
   }
   return !settingValuesEqual(item.value, item.default);

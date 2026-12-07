@@ -126,6 +126,7 @@ export const SettingsHistoryTab: React.FC = () => {
     const meta = settingMap.get(entry.setting);
     if (
       meta?.kind.type === 'password' ||
+      meta?.kind.type === 'password list' ||
       entry.old === '(hidden)' ||
       entry.new === '(hidden)'
     ) {

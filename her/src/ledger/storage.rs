@@ -178,6 +178,7 @@ impl LedgerStorage {
             context.write_atomic(RuntimeArea::Data, COMPACT_SIDECAR, plan.jsonl.as_bytes())?;
             write_locked_handle(&mut file, plan.jsonl.as_bytes())?;
             remove_sidecar(context);
+            crate::harness::usage::invalidate_daily_cache(context);
             plan.evicted_attempt_ids
         };
         // Ledger lock is released before querying `conversations.db` or taking `RECONCILE_LOCK`.
@@ -238,6 +239,7 @@ impl LedgerStorage {
                 .and_then(|_| rust_ledger.sync_all())
                 .map_err(|_| err())?;
             remove_sidecar(context);
+            crate::harness::usage::invalidate_daily_cache(context);
         }
         // Release ledger locks before querying `conversations.db` or taking `RECONCILE_LOCK`.
         if let Ok(max_seq) = crate::harness::store::max_attempt_event_seq(context, None) {
