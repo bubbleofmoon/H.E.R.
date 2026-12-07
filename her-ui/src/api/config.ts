@@ -96,6 +96,9 @@ export interface DetailedModelsResponse {
   ok?: boolean;
   setting?: string;
   firstRoute?: string | null;
+  decisionRoute?: string | null;
+  decisionRouteInChain?: boolean;
+  decisionRouteWarning?: string | null;
   effectiveModelEndpoint?: string | null;
   effectiveModelEndpointSource?: string | null;
   error?: string | null;

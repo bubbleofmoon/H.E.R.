@@ -1,5 +1,6 @@
 //! HER-owned model and tool turn execution. The pipeline retains admission authority and delivery.
 pub(crate) mod budget;
+pub(crate) mod decision;
 pub(crate) mod handover;
 pub(crate) mod interactions;
 pub(crate) mod one_shot;

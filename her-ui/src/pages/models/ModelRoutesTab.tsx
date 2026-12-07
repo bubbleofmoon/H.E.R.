@@ -40,6 +40,8 @@ import { validateSettingDraft } from '../../utils/settingValidation';
 const MODEL_SETTING_KEYS = new Set([
   'harness.apiBaseUrl',
   'harness.firstRoute',
+  'harness.decision.route',
+  'harness.decision.timeoutMs',
   'harness.model',
   'harness.maxSteps',
   'harness.maxTokens',
@@ -338,6 +340,7 @@ export const ModelRoutesTab: React.FC = () => {
       if (
         keys.includes(MODEL_ENDPOINT_KEY) ||
         keys.includes('harness.firstRoute') ||
+        keys.includes('harness.decision.route') ||
         keys.includes('harness.routes')
       ) {
         await loadModels();
@@ -644,6 +647,13 @@ export const ModelRoutesTab: React.FC = () => {
           </Callout>
         )}
 
+        {modelsData?.decisionRoute && modelsData.decisionRouteInChain === false && (
+          <Callout tone="warn" role="alert" compact className="mb-3">
+            {modelsData.decisionRouteWarning ||
+              `当前决策路由 harness.decision.route = ${modelsData.decisionRoute} 不在可用路由链中，Decision call 将处于失效状态。`}
+          </Callout>
+        )}
+
         {harnessRoutesItem?.redacted && (
           <Callout tone="neutral" compact className="mb-3">
             注意：当前 `harness.routes` 已脱敏（redacted），上下移排序已禁用以免覆盖隐藏字段；如需调整首选模型请使用「设为首选」。
@@ -684,6 +694,9 @@ export const ModelRoutesTab: React.FC = () => {
                           {route.health?.state || 'unknown'}
                         </Badge>
                         {isFirst && <Badge tone="accent">当前首选</Badge>}
+                        {modelsData.decisionRoute === route.id && (
+                          <Badge tone="accent">决策路由</Badge>
+                        )}
                         {route.retry429 && <Badge tone="neutral">429 自动重试</Badge>}
                       </div>
                       <div className="font-mono text-micro text-fg-secondary">

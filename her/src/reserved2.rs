@@ -110,7 +110,113 @@ impl Active {
 /// `claim_reserved2_wake` refusal: the conversation's token changed after the wake was queued.
 const STALE_WAKE: &str = "queued wake token invalidated";
 
-/// None lets idle ingress evaluate its ordinary triggers. Some never rolls probability.
+/// Lazy single-open `MemoryStore` cache scoped to one synchronous block.
+/// Must always be dropped before any `.await` or `locks/social-v2.lock` acquisition.
+#[derive(Default)]
+struct LazyMemoryStore {
+    cached: Option<Option<crate::memory::MemoryStore>>,
+}
+
+impl LazyMemoryStore {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_if_exists(
+        &mut self,
+        context: &RuntimeContext,
+        cfg: &Value,
+    ) -> Option<&crate::memory::MemoryStore> {
+        if self.cached.is_none() {
+            let store = if crate::memory::db_exists_for_runtime(context).unwrap_or(false) {
+                crate::memory::open_store(context, cfg).ok()
+            } else {
+                None
+            };
+            self.cached = Some(store);
+        }
+        self.cached.as_ref().and_then(Option::as_ref)
+    }
+
+    fn get_or_create(
+        &mut self,
+        context: &RuntimeContext,
+        cfg: &Value,
+    ) -> Option<&crate::memory::MemoryStore> {
+        if !matches!(self.cached, Some(Some(_))) {
+            self.cached = Some(crate::memory::open_store(context, cfg).ok());
+        }
+        self.cached.as_ref().and_then(Option::as_ref)
+    }
+}
+
+fn recent_context_snippet(conv: &Value, limit: usize) -> String {
+    let recent = conv["recentMessages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(crate::conversation_state::UnreadMessage::from_value);
+    let unread = conv["unreadMessages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(crate::conversation_state::UnreadMessage::from_value);
+    let mut lines: Vec<String> = recent
+        .chain(unread)
+        .filter_map(|msg| {
+            let text = msg.text().unwrap_or("").trim();
+            if text.is_empty() {
+                return None;
+            }
+            let who = if msg.is_self() {
+                "self".to_string()
+            } else {
+                msg.sender().unwrap_or("").trim().to_string()
+            };
+            Some(if who.is_empty() {
+                text.to_string()
+            } else {
+                format!("{who}: {text}")
+            })
+        })
+        .collect();
+    if lines.len() > limit {
+        lines.drain(0..lines.len() - limit);
+    }
+    lines.join("\n")
+}
+
+fn primary_counterparty_id(key: &str, conv: &Value) -> Option<String> {
+    if let Some(id) = key.strip_prefix("private:") {
+        let trimmed = id.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let recent = conv["recentMessages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(crate::conversation_state::UnreadMessage::from_value);
+    let unread = conv["unreadMessages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(crate::conversation_state::UnreadMessage::from_value);
+    recent
+        .chain(unread)
+        .filter(|msg| !msg.is_self())
+        .filter_map(|msg| {
+            msg.user_id_scalar()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    msg.sender()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+        })
+        .next_back()
+}
+
 pub(crate) fn in_turn_decision(in_turn: bool, at_self: bool, is_owner: bool, owner: &str) -> Option<(bool, String)> {
     if !in_turn { return None; }
     Some(if at_self { (true, "atMention".into()) }
@@ -187,6 +293,11 @@ pub struct Hub {
     lookups: Option<chat::Lookups>,
     /// Ticket 33: when a Schedule store error was last logged (at most one line a minute; the hub ticks every 500 ms).
     schedule_log_at: i64,
+    /// Non-blocking channel receiving Check 1 group chatter outcomes (`harness::decision`).
+    decision_tx: tokio::sync::mpsc::UnboundedSender<crate::harness::decision::ChatterOutcome>,
+    decision_rx: tokio::sync::mpsc::UnboundedReceiver<crate::harness::decision::ChatterOutcome>,
+    /// Inbound keys currently held pending Check 1 completion so `invalidate_key` can settle them.
+    decision_pending: HashMap<String, Vec<String>>,
 }
 
 impl Drop for Hub {
@@ -216,6 +327,7 @@ impl Hub {
         #[cfg(not(test))]
         let _ = slang.start_catch_up();
         let voice_stt = crate::voice_stt::VoiceTranscriber::new(context.clone(), journal.clone());
+        let (decision_tx, decision_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             #[cfg(test)]
             state_read_failure_after: std::cell::Cell::new(None),
@@ -258,6 +370,9 @@ impl Hub {
             slang_catch_up,
             lookups: None,
             schedule_log_at: 0,
+            decision_tx,
+            decision_rx,
+            decision_pending: HashMap::new(),
         }
     }
 
@@ -335,6 +450,9 @@ impl Hub {
                 keys.push(item.inbound_key);
             }
         }
+        for (_, pending) in self.decision_pending.drain() {
+            keys.extend(pending);
+        }
         self.journal.mark_handled(keys, now).await
     }
 
@@ -358,6 +476,9 @@ impl Hub {
             for (_, item) in hold.pending {
                 keys.push(item.inbound_key);
             }
+        }
+        if let Some(pending) = self.decision_pending.remove(key) {
+            keys.extend(pending);
         }
         if !keys.is_empty() {
             self.journal.mark_handled(keys, now).await?;
@@ -461,31 +582,267 @@ impl Hub {
         Ok((doc.into_value(), in_turn))
     }
 
-    fn wake_cfg_for_conv(&self, cfg: &Value, key: &str) -> crate::wake::WakeCfg {
-        let mut out = crate::wake_cfg_of(cfg);
-        out.proactive_neediness = crate::persona::active_neediness(&self.context, cfg, key);
-        out.quota_backoff_throttled = crate::quota_backoff::is_conversation_throttled(
-            &self.context,
-            cfg,
+    fn exact_scope_affinity_with_store(
+        store: Option<&crate::memory::MemoryStore>,
+        key: &str,
+        person_id: &str,
+    ) -> i32 {
+        let pid = person_id.trim();
+        if !key.starts_with("group:") || pid.is_empty() {
+            return her_memory::DEFAULT_AFFINITY_SCORE;
+        }
+        store
+            .and_then(|s| s.for_reader(key).affinity_for_person(pid).ok())
+            .map(|aff| aff.score)
+            .unwrap_or(her_memory::DEFAULT_AFFINITY_SCORE)
+    }
+
+    fn group_affinity_score_with_store(
+        store: Option<&crate::memory::MemoryStore>,
+        key: &str,
+        conv: Option<&Value>,
+    ) -> i32 {
+        if !key.starts_with("group:") {
+            return her_memory::DEFAULT_AFFINITY_SCORE;
+        }
+        let Some(conv_val) = conv else {
+            return her_memory::DEFAULT_AFFINITY_SCORE;
+        };
+        let Some(conv_doc) = crate::conversation_state::Conversation::from_value(conv_val) else {
+            return her_memory::DEFAULT_AFFINITY_SCORE;
+        };
+        let visible_cards = store
+            .and_then(|s| s.for_reader(key).visible_cards().ok())
+            .unwrap_or_default();
+        let candidate_ids =
+            crate::wake_sm::collect_reach_out_candidate_ids(Some(&conv_doc), &visible_cards);
+        let mut affinities = HashMap::new();
+        if let Some(s) = store {
+            let reader = s.for_reader(key);
+            for pid in &candidate_ids {
+                if let Ok(aff) = reader.affinity_for_person(pid) {
+                    affinities.insert(pid.clone(), aff.score);
+                }
+            }
+        }
+        crate::wake_sm::select_reach_out_target_with_cards_and_affinity(
+            &conv_doc,
             key,
-            crate::parity_clock::now_ms() as i64,
-        );
+            &visible_cards,
+            &affinities,
+        )
+        .and_then(|target| affinities.get(&target.match_id).copied())
+        .unwrap_or(her_memory::DEFAULT_AFFINITY_SCORE)
+    }
+
+    fn wake_cfg_for_conv_with_lazy_store(
+        context: &RuntimeContext,
+        cfg: &Value,
+        mem: &mut LazyMemoryStore,
+        key: &str,
+        conv: Option<&Value>,
+        quota_backoff_throttled: bool,
+    ) -> crate::wake::WakeCfg {
+        let mut out = crate::wake_cfg_of(cfg);
+        out.proactive_neediness = crate::persona::active_neediness(context, cfg, key);
+        out.quota_backoff_throttled = quota_backoff_throttled;
+        if key.starts_with("group:")
+            && (crate::harness::decision::active_route_id(cfg).is_some()
+                || (out.proactive_enabled && out.proactive_neediness > 0))
+        {
+            let store = mem.get_if_exists(context, cfg);
+            out.group_affinity_score = Self::group_affinity_score_with_store(store, key, conv);
+        }
         out
     }
 
-    fn reach_out_eligible_for_conv(
-        &self,
-        cfg: &Value,
-        wake_cfg: &crate::wake::WakeCfg,
-        key: &str,
-        conv: &Value,
-    ) -> bool {
-        Self::reach_out_eligible_for_context(&self.context, cfg, wake_cfg, key, conv)
+    fn remove_decision_pending(&mut self, key: &str, inbound_key: &str) -> bool {
+        let Some(entries) = self.decision_pending.get_mut(key) else {
+            return false;
+        };
+        let Some(pos) = entries.iter().position(|k| k == inbound_key) else {
+            return false;
+        };
+        entries.remove(pos);
+        if entries.is_empty() {
+            self.decision_pending.remove(key);
+        }
+        true
     }
 
-    fn reach_out_eligible_for_context(
+    async fn drain_decision_outcomes(&mut self, cfg: &Value, now: i64) -> Result<(), String> {
+        let mut outcomes = Vec::new();
+        while let Ok(item) = self.decision_rx.try_recv() {
+            outcomes.push(item);
+        }
+        for outcome in outcomes {
+            if !self.remove_decision_pending(&outcome.canonical_scope, &outcome.inbound_key) {
+                continue;
+            }
+            if !outcome.wake || outcome.superseded {
+                self.journal
+                    .mark_handled(vec![outcome.inbound_key], now)
+                    .await?;
+                continue;
+            }
+            let key = outcome.canonical_scope.clone();
+            let pre_ok = social_state::mode_checked(&self.context)
+                == Ok(crate::config::Mode::Reserved2)
+                && crate::config::social_v2_enabled(cfg)
+                && crate::harness::decision::active_route_id(cfg).as_deref()
+                    == Some(outcome.route_id.as_str())
+                && self.taken(&key)
+                && social_state::inbound_admitted(cfg, &key)
+                && crate::group_mute::active(&self.context, &key).is_none()
+                && !self.active.contains_key(&key)
+                && !self.recovered.contains_key(&key)
+                && !self.held.contains_key(&key)
+                && !self.retries.contains_key(&key)
+                && self.drivers.contains_key(&key)
+                && !crate::quota_backoff::is_conversation_throttled(&self.context, cfg, &key, now)
+                && !crate::harness::decision::is_decision_route_throttled(
+                    &self.context,
+                    cfg,
+                    &outcome.route_id,
+                    now,
+                );
+            if !pre_ok {
+                self.journal
+                    .mark_handled(vec![outcome.inbound_key], now)
+                    .await?;
+                continue;
+            }
+            let (fresh_state, in_turn) = self.observe_turn_epoch(&key)?;
+            let current_token = crate::conversation_state::Conversation::from_value(
+                &fresh_state["conversations"][&key],
+            )
+            .and_then(|c| c.token().map(str::to_string))
+            .unwrap_or_default();
+            let token_ok = !in_turn
+                && fresh_state["paused"] != true
+                && self
+                    .tokens
+                    .get(&key)
+                    .is_none_or(|expected| expected.as_str() == current_token.as_str());
+            let gen_ok = token_ok && {
+                let mut mem = LazyMemoryStore::new();
+                mem.get_if_exists(&self.context, cfg)
+                    .and_then(|s| s.current_admission_generation(&key).ok().flatten())
+                    == Some(outcome.expected_generation)
+            };
+            if !gen_ok {
+                self.journal
+                    .mark_handled(vec![outcome.inbound_key], now)
+                    .await?;
+                continue;
+            }
+            let sched_outcome = if let Some(d) = self.drivers.get_mut(&key) {
+                if d.sched.is_busy(now) {
+                    None
+                } else {
+                    Some(d.sched.schedule_wake("decision", now))
+                }
+            } else {
+                None
+            };
+            let armed = match sched_outcome {
+                Some(crate::wake::Outcome::Armed)
+                | Some(crate::wake::Outcome::Upgraded { .. })
+                | Some(crate::wake::Outcome::AlreadyArmed) => true,
+                Some(crate::wake::Outcome::RateLimited { wait_ms }) => {
+                    if let Some(d) = self.drivers.get_mut(&key) {
+                        d.last_rate_limited = Some((now, wait_ms));
+                    }
+                    true
+                }
+                _ => false,
+            };
+            self.record(
+                "logs/rbridge-live.jsonl",
+                &json!({"ts":now,"key":&key,"shouldWake":armed,"reason":"decision","shadow":false}),
+            )?;
+            if armed {
+                self.retries.remove(&key);
+                self.failures.remove(&key);
+                self.queued_messages
+                    .entry(key.clone())
+                    .or_default()
+                    .push((outcome.seq, outcome.inbound_key.clone()));
+                self.awaiting
+                    .entry(key)
+                    .or_default()
+                    .push(outcome.inbound_key);
+            } else {
+                self.journal
+                    .mark_handled(vec![outcome.inbound_key], now)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn maybe_spawn_check2_affinity_with_store(
+        &self,
+        cfg: &Value,
+        mem: &mut LazyMemoryStore,
+        key: &str,
+        active_at: i64,
+        active_token: &str,
+        conv: &Value,
+        now: i64,
+    ) {
+        let Some(route_id) = crate::harness::decision::active_route_id(cfg) else {
+            return;
+        };
+        if !social_state::inbound_admitted(cfg, key)
+            || crate::harness::decision::is_decision_route_throttled(
+                &self.context,
+                cfg,
+                &route_id,
+                now,
+            )
+        {
+            return;
+        }
+        let Some(person_id) = primary_counterparty_id(key, conv) else {
+            return;
+        };
+        let Some(store) = mem.get_or_create(&self.context, cfg) else {
+            return;
+        };
+        let Ok(Some(expected_generation)) = store.current_admission_generation(key) else {
+            return;
+        };
+        let Ok(aff) = store.for_reader(key).affinity_for_person(&person_id) else {
+            return;
+        };
+        if aff.pinned {
+            return;
+        }
+        let summary = recent_context_snippet(conv, 6);
+        let summary_input = if summary.trim().is_empty() {
+            "completed turn".to_string()
+        } else {
+            summary
+        };
+        crate::harness::decision::default_gate().spawn_affinity_check(
+            self.context.clone(),
+            crate::harness::decision::AffinityScoreRequest {
+                person_id,
+                canonical_scope: key.to_string(),
+                interaction_id: format!("turn:{active_at}:{active_token}"),
+                expected_generation,
+                expected_version: aff.version,
+                route_id,
+                summary_input,
+            },
+        );
+    }
+
+    fn reach_out_eligible_with_lazy_store(
         context: &RuntimeContext,
         cfg: &Value,
+        mem: &mut LazyMemoryStore,
         wake_cfg: &crate::wake::WakeCfg,
         key: &str,
         conv: &Value,
@@ -501,18 +858,9 @@ impl Hub {
         {
             return true;
         }
-        if crate::memory::db_path_for_runtime(context).is_ok_and(|p| p.exists()) {
-            if let Ok(store) = crate::memory::open_store(context, cfg) {
-                if store
-                    .for_reader(key)
-                    .visible_cards()
-                    .is_ok_and(|cards| !cards.is_empty())
-                {
-                    return true;
-                }
-            }
-        }
-        false
+        mem.get_if_exists(context, cfg)
+            .and_then(|store| store.for_reader(key).visible_cards().ok())
+            .is_some_and(|cards| !cards.is_empty())
     }
 
     fn taken(&self, key: &str) -> bool {
@@ -940,7 +1288,12 @@ impl Hub {
             replayed,
         };
         if stt_pending {
-            self.ensure_driver(&cfg, &key, conv, now);
+            let conv_throttled =
+                crate::quota_backoff::is_conversation_throttled(&self.context, &cfg, &key, now);
+            {
+                let mut mem = LazyMemoryStore::new();
+                self.ensure_driver_with_store(&cfg, &key, conv, now, conv_throttled, &mut mem);
+            }
             if !is_poke && !replayed {
                 crate::activity::append(&self.context, &format!("{key} [reserved2] 收到一则新的会话来信，已经顺手记入未读待办列表以便稍后处理：{preview}"));
             }
@@ -974,27 +1327,60 @@ impl Hub {
         Ok(())
     }
 
-    fn ensure_driver(&mut self, cfg: &Value, key: &str, conv: &Value, now: i64) -> &mut session::Driver {
+    fn ensure_driver_with_store(
+        &mut self,
+        cfg: &Value,
+        key: &str,
+        conv: &Value,
+        now: i64,
+        conv_throttled: bool,
+        mem: &mut LazyMemoryStore,
+    ) -> &mut session::Driver {
         let wc_record = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]);
-        let init_cfg = self.wake_cfg_for_conv(cfg, key);
-        let init_eligible = self.reach_out_eligible_for_conv(cfg, &init_cfg, key, conv);
         let conv_unanswered = crate::conversation_state::Conversation::from_value(conv)
             .map_or(0, |c| c.unanswered_reach_outs());
-        let driver = self.drivers.entry(key.to_string()).or_insert_with(|| {
-            let mut created = session::Driver::new(
-                session::scheduler_from_state(init_cfg, conv),
-                crate::text_seed(key, None),
-            );
-            created.sched.reach_out_eligible = init_eligible;
-            if let Some(record) = wc_record.as_ref() {
-                created.mark_wake_adopted(record);
+        let ctx_ref = &self.context;
+        let driver = match self.drivers.entry(key.to_string()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let init_cfg = Self::wake_cfg_for_conv_with_lazy_store(
+                    ctx_ref,
+                    cfg,
+                    mem,
+                    key,
+                    Some(conv),
+                    conv_throttled,
+                );
+                let init_eligible = Self::reach_out_eligible_with_lazy_store(
+                    ctx_ref,
+                    cfg,
+                    mem,
+                    &init_cfg,
+                    key,
+                    conv,
+                );
+                let mut created = session::Driver::new(
+                    session::scheduler_from_state(init_cfg, conv),
+                    crate::text_seed(key, None),
+                );
+                created.sched.reach_out_eligible = init_eligible;
+                if let Some(record) = wc_record.as_ref() {
+                    created.mark_wake_adopted(record);
+                }
+                entry.insert(created)
             }
-            created
-        });
+        };
         if let Some(record) = wc_record.as_ref() {
             wake_sm::sync_driver_wake_config(driver, record, now);
         }
-        driver.sched.reach_out_eligible = init_eligible;
+        driver.sched.reach_out_eligible = Self::reach_out_eligible_with_lazy_store(
+            ctx_ref,
+            cfg,
+            mem,
+            &driver.sched.cfg,
+            key,
+            conv,
+        );
         driver.sched.unanswered_reach_outs = conv_unanswered;
         driver.sched.last_incoming_at = now;
         driver.sched.prompt_running =
@@ -1047,19 +1433,98 @@ impl Hub {
         // The persona's names wake her like keywords, except the ones she dropped (`wake_words.rs`).
         tr.keywords =
             crate::wake_words::effective(&self.context, &inbound.key, &tr.keywords, &tr.drop_names);
-        // Do not even evaluate probability or question triggers for an active conversation.
-        // Urgent candidates survive only if no later read covers them before completion.
         let owner_message = inbound.is_owner && inbound.ev.post_type == "message";
-        let (mut wake, mut reason) =
-            in_turn_decision(in_turn, inbound.at_self, owner_message, &inbound.owner_qq)
-                .unwrap_or_else(|| {
-                    crate::decide(
+        // Claim bootstrap and snapshot quota-backoff state before opening `LazyMemoryStore`, so
+        // `locks/restore-writers.lock` never nests with `locks/social-v2.lock` or `locks/quota-backoff.lock`.
+        let claimed_first_wake =
+            !in_turn && social_state::claim_first_wake(&self.context, cfg, &inbound.key)?;
+        let conv_throttled =
+            crate::quota_backoff::is_conversation_throttled(&self.context, cfg, &inbound.key, now);
+        let active_route = crate::harness::decision::active_route_id(cfg);
+        let decision_route_throttled = active_route.as_deref().is_none_or(|route_id| {
+            crate::harness::decision::is_decision_route_throttled(
+                &self.context,
+                cfg,
+                route_id,
+                now,
+            )
+        });
+        let (wake, reason, decision_held) = {
+            let mut mem = LazyMemoryStore::new();
+            if !in_turn && inbound.key.starts_with("group:") && tr.probability > 0.0 {
+                let sender_id = inbound
+                    .ev
+                    .user_id
+                    .or(inbound.ev.sender_id)
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| inbound.sender.clone());
+                let sender_affinity = Self::exact_scope_affinity_with_store(
+                    mem.get_if_exists(&self.context, cfg),
+                    &inbound.key,
+                    &sender_id,
+                );
+                tr.probability = crate::wake_sm::scaled_group_opportunity_probability(
+                    tr.probability,
+                    sender_affinity,
+                );
+            }
+            // Do not even evaluate probability or question triggers for an active conversation.
+            // Urgent candidates survive only if no later read covers them before completion.
+            let (mut wake, mut reason) =
+                in_turn_decision(in_turn, inbound.at_self, owner_message, &inbound.owner_qq)
+                    .unwrap_or_else(|| {
+                        crate::decide(
+                            &inbound.ev,
+                            &inbound.body,
+                            inbound.at_self || inbound.quote_self,
+                            &inbound.nick,
+                            &inbound.cards,
+                            &tr,
+                            crate::question::directed(
+                                &inbound.ev,
+                                &inbound.body,
+                                inbound.quote_self,
+                                conv,
+                                cfg,
+                                now,
+                            ),
+                        )
+                    });
+            if claimed_first_wake {
+                wake = true;
+                reason = "bootstrap".into();
+            }
+            if !in_turn
+                && inbound.ev.post_type == "message"
+                && (inbound.is_owner || inbound.at_self)
+                && !wake
+            {
+                wake = true;
+                reason = if inbound.at_self {
+                    "atMention".into()
+                } else {
+                    format!("speaker:{}", inbound.owner_qq)
+                };
+            }
+            if wake
+                && crate::wake::is_opportunistic_reason(&reason)
+                && conv_throttled
+            {
+                if inbound.at_self {
+                    reason = "atMention".into();
+                } else if owner_message {
+                    reason = format!("speaker:{}", inbound.owner_qq);
+                } else {
+                    let mut tr_directed = tr.clone();
+                    tr_directed.any_message = false;
+                    tr_directed.probability = 0.0;
+                    let (dir_wake, dir_reason) = crate::decide(
                         &inbound.ev,
                         &inbound.body,
                         inbound.at_self || inbound.quote_self,
                         &inbound.nick,
                         &inbound.cards,
-                        &tr,
+                        &tr_directed,
                         crate::question::directed(
                             &inbound.ev,
                             &inbound.body,
@@ -1068,65 +1533,65 @@ impl Hub {
                             cfg,
                             now,
                         ),
-                    )
-                });
-        if !in_turn && social_state::claim_first_wake(&self.context, cfg, &inbound.key)? {
-            wake = true;
-            reason = "bootstrap".into();
-        }
-        if !in_turn
-            && inbound.ev.post_type == "message"
-            && (inbound.is_owner || inbound.at_self)
-            && !wake
-        {
-            wake = true;
-            reason = if inbound.at_self {
-                "atMention".into()
-            } else {
-                format!("speaker:{}", inbound.owner_qq)
-            };
-        }
-        if wake
-            && crate::wake::is_opportunistic_reason(&reason)
-            && crate::quota_backoff::is_conversation_throttled(&self.context, cfg, &inbound.key, now)
-        {
-            if inbound.at_self {
-                reason = "atMention".into();
-            } else if owner_message {
-                reason = format!("speaker:{}", inbound.owner_qq);
-            } else {
-                let mut tr_directed = tr.clone();
-                tr_directed.any_message = false;
-                tr_directed.probability = 0.0;
-                let (dir_wake, dir_reason) = crate::decide(
-                    &inbound.ev,
-                    &inbound.body,
-                    inbound.at_self || inbound.quote_self,
-                    &inbound.nick,
-                    &inbound.cards,
-                    &tr_directed,
-                    crate::question::directed(
-                        &inbound.ev,
-                        &inbound.body,
-                        inbound.quote_self,
-                        conv,
-                        cfg,
-                        now,
-                    ),
-                );
-                if dir_wake && crate::wake::is_directed_reason(&dir_reason) {
-                    reason = dir_reason;
+                    );
+                    if dir_wake && crate::wake::is_directed_reason(&dir_reason) {
+                        reason = dir_reason;
+                    }
                 }
             }
-        }
-        let throttled_opportunistic = wake
-            && crate::wake::is_opportunistic_reason(&reason)
-            && crate::quota_backoff::is_conversation_throttled(&self.context, cfg, &inbound.key, now);
-        if throttled_opportunistic {
-            wake = false;
-            reason = "quota-backoff".into();
-        }
-        self.ensure_driver(cfg, &inbound.key, conv, now);
+            let throttled_opportunistic = wake
+                && crate::wake::is_opportunistic_reason(&reason)
+                && conv_throttled;
+            if throttled_opportunistic {
+                wake = false;
+                reason = "quota-backoff".into();
+            }
+            let mut decision_held = false;
+            if !wake
+                && !in_turn
+                && !throttled_opportunistic
+                && inbound.key.starts_with("group:")
+                && inbound.ev.post_type == "message"
+                && !inbound.neutral
+                && !inbound.at_self
+                && !inbound.is_owner
+            {
+                if let Some(route_id) = active_route {
+                    if !conv_throttled && !decision_route_throttled {
+                        if let Some(expected_generation) = mem
+                            .get_or_create(&self.context, cfg)
+                            .and_then(|store| {
+                                store.current_admission_generation(&inbound.key).ok().flatten()
+                            })
+                        {
+                            let context_snippet = recent_context_snippet(conv, 4);
+                            self.decision_pending
+                                .entry(inbound.key.clone())
+                                .or_default()
+                                .push(inbound.inbound_key.clone());
+                            crate::harness::decision::default_gate().spawn_chatter_check(
+                                self.context.clone(),
+                                crate::harness::decision::ChatterRequest {
+                                    canonical_scope: inbound.key.clone(),
+                                    inbound_key: inbound.inbound_key.clone(),
+                                    seq: inbound.seq,
+                                    sender_label: inbound.sender.clone(),
+                                    message_text: inbound.plain.clone(),
+                                    context_snippet,
+                                    expected_generation,
+                                    route_id,
+                                },
+                                self.decision_tx.clone(),
+                            );
+                            decision_held = true;
+                        }
+                    }
+                }
+            }
+            self.ensure_driver_with_store(cfg, &inbound.key, conv, now, conv_throttled, &mut mem);
+            (wake, reason, decision_held)
+        };
+        let throttled_opportunistic = !wake && reason == "quota-backoff";
         self.record(
             "logs/rbridge-live.jsonl",
             &json!({"ts":now,"key":&inbound.key,"shouldWake":wake,"reason":reason,"shadow":false}),
@@ -1148,7 +1613,7 @@ impl Hub {
                 .entry(inbound.key.clone())
                 .or_default()
                 .push(inbound.inbound_key.clone());
-        } else {
+        } else if !decision_held {
             self.journal
                 .mark_handled(vec![inbound.inbound_key.clone()], now)
                 .await?;
@@ -1460,14 +1925,30 @@ impl Hub {
             && crate::config::social_v2_enabled(&cfg)
         {
             if let Some(conversations) = state["conversations"].as_object() {
+                let throttle_checker =
+                    crate::quota_backoff::ThrottleChecker::load(&self.context, &cfg, now);
+                let mut mem = LazyMemoryStore::new();
                 for (key, conv) in conversations {
                     if self.taken(key)
                         && social_state::inbound_admitted(&cfg, key)
                         && !self.drivers.contains_key(key)
                     {
-                        let init_cfg = self.wake_cfg_for_conv(&cfg, key);
-                        let reach_out_eligible =
-                            self.reach_out_eligible_for_conv(&cfg, &init_cfg, key, conv);
+                        let init_cfg = Self::wake_cfg_for_conv_with_lazy_store(
+                            &self.context,
+                            &cfg,
+                            &mut mem,
+                            key,
+                            Some(conv),
+                            throttle_checker.is_throttled(&self.context, &cfg, key, now),
+                        );
+                        let reach_out_eligible = Self::reach_out_eligible_with_lazy_store(
+                            &self.context,
+                            &cfg,
+                            &mut mem,
+                            &init_cfg,
+                            key,
+                            conv,
+                        );
                         let mut created = session::Driver::new(
                             session::scheduler_from_state(init_cfg, conv),
                             crate::text_seed(key, None),
@@ -1485,68 +1966,93 @@ impl Hub {
             &mut self.drivers,
             now,
         );
-        let ctx_ref = &self.context;
-        let throttle_checker = crate::quota_backoff::ThrottleChecker::load(ctx_ref, &cfg, now);
-        for (key, d) in self.drivers.iter_mut() {
-            let conv = &state["conversations"][key];
-            // Recovery may restore a consumed lease after this driver was initialized. This is
-            // not a tool configuration change, so confirmedAt alone cannot detect it. Local
-            // retries/holds already own their deadline and must retain their bounded backoff.
-            if !self.active.contains_key(key) && !self.held.contains_key(key)
-                && !self.retries.contains_key(key)
-            {
-                if let Some(record) = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]) {
-                    wake_sm::sync_driver_deadline(d, &record, now);
+        {
+            let ctx_ref = &self.context;
+            let throttle_checker = crate::quota_backoff::ThrottleChecker::load(ctx_ref, &cfg, now);
+            let has_decision_route = crate::harness::decision::active_route_id(&cfg).is_some();
+            let mut mem = LazyMemoryStore::new();
+            for (key, d) in self.drivers.iter_mut() {
+                let conv = &state["conversations"][key];
+                // Recovery may restore a consumed lease after this driver was initialized. This is
+                // not a tool configuration change, so confirmedAt alone cannot detect it. Local
+                // retries/holds already own their deadline and must retain their bounded backoff.
+                if !self.active.contains_key(key) && !self.held.contains_key(key)
+                    && !self.retries.contains_key(key)
+                {
+                    if let Some(record) = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]) {
+                        wake_sm::sync_driver_deadline(d, &record, now);
+                    }
                 }
+                let mut next_cfg = crate::wake_cfg_of(&cfg);
+                next_cfg.proactive_neediness = crate::persona::active_neediness(ctx_ref, &cfg, key);
+                next_cfg.quota_backoff_throttled = throttle_checker.is_throttled(ctx_ref, &cfg, key, now);
+                if key.starts_with("group:") {
+                    let need_affinity = has_decision_route
+                        || (next_cfg.proactive_enabled
+                            && next_cfg.proactive_neediness > 0
+                            && d.sched.proactive_at.is_some_and(|at| at <= now));
+                    next_cfg.group_affinity_score = if need_affinity {
+                        mem.get_if_exists(ctx_ref, &cfg)
+                            .map(|store| {
+                                Self::group_affinity_score_with_store(Some(store), key, Some(conv))
+                            })
+                            .unwrap_or(d.sched.cfg.group_affinity_score)
+                    } else {
+                        d.sched.cfg.group_affinity_score
+                    };
+                }
+                if self.active.contains_key(key) {
+                    next_cfg.turn_hard_cap_ms = d.sched.cfg.turn_hard_cap_ms;
+                    next_cfg.turn_ceiling_ms = d.sched.cfg.turn_ceiling_ms;
+                }
+                if d.last_rate_limited.is_some()
+                    && (d.sched.cfg.max_wake_per_minute != next_cfg.max_wake_per_minute
+                        || d.sched.cfg.max_wake_per_hour != next_cfg.max_wake_per_hour
+                        || d.sched.cfg.directed_max_wake_per_minute != next_cfg.directed_max_wake_per_minute
+                        || d.sched.cfg.directed_max_wake_per_hour != next_cfg.directed_max_wake_per_hour)
+                {
+                    d.sched.pending_wake_at = Some(now);
+                }
+                if d.sched.cfg.proactive_enabled != next_cfg.proactive_enabled
+                    || d.sched.cfg.proactive_min_ms != next_cfg.proactive_min_ms
+                    || d.sched.cfg.proactive_max_ms != next_cfg.proactive_max_ms
+                    || d.sched.cfg.proactive_neediness != next_cfg.proactive_neediness
+                    || d.sched.cfg.quota_backoff_throttled != next_cfg.quota_backoff_throttled
+                    || (next_cfg.quota_backoff_throttled
+                        && (d.sched.cfg.quota_backoff_sleep_multiplier - next_cfg.quota_backoff_sleep_multiplier).abs()
+                            > f64::EPSILON)
+                {
+                    d.sched.proactive_at = None;
+                }
+                if next_cfg.quota_backoff_throttled
+                    && d.sched
+                        .pending_wake_reason
+                        .as_deref()
+                        .is_some_and(crate::wake::is_opportunistic_reason)
+                {
+                    d.sched.pending_wake_at = None;
+                    d.sched.pending_wake_reason = None;
+                }
+                d.sched.cfg = next_cfg;
+                d.sched.reach_out_eligible = Self::reach_out_eligible_with_lazy_store(
+                    ctx_ref,
+                    &cfg,
+                    &mut mem,
+                    &d.sched.cfg,
+                    key,
+                    conv,
+                );
+                d.refresh_observed_state(conv, now);
+                self.tokens
+                    .entry(key.clone())
+                    .or_insert_with(|| {
+                        crate::conversation_state::Conversation::from_value(conv)
+                            .and_then(|c| c.token().map(str::to_string))
+                            .unwrap_or_default()
+                    });
+                d.arm_proactive_now(now);
+                d.sched.prompt_running = self.active.contains_key(key) || self.recovered.contains_key(key);
             }
-            let mut next_cfg = crate::wake_cfg_of(&cfg);
-            next_cfg.proactive_neediness = crate::persona::active_neediness(ctx_ref, &cfg, key);
-            next_cfg.quota_backoff_throttled = throttle_checker.is_throttled(ctx_ref, &cfg, key, now);
-            if self.active.contains_key(key) {
-                next_cfg.turn_hard_cap_ms = d.sched.cfg.turn_hard_cap_ms;
-                next_cfg.turn_ceiling_ms = d.sched.cfg.turn_ceiling_ms;
-            }
-            if d.last_rate_limited.is_some()
-                && (d.sched.cfg.max_wake_per_minute != next_cfg.max_wake_per_minute
-                    || d.sched.cfg.max_wake_per_hour != next_cfg.max_wake_per_hour
-                    || d.sched.cfg.directed_max_wake_per_minute != next_cfg.directed_max_wake_per_minute
-                    || d.sched.cfg.directed_max_wake_per_hour != next_cfg.directed_max_wake_per_hour)
-            {
-                d.sched.pending_wake_at = Some(now);
-            }
-            if d.sched.cfg.proactive_enabled != next_cfg.proactive_enabled
-                || d.sched.cfg.proactive_min_ms != next_cfg.proactive_min_ms
-                || d.sched.cfg.proactive_max_ms != next_cfg.proactive_max_ms
-                || d.sched.cfg.proactive_neediness != next_cfg.proactive_neediness
-                || d.sched.cfg.quota_backoff_throttled != next_cfg.quota_backoff_throttled
-                || (next_cfg.quota_backoff_throttled
-                    && (d.sched.cfg.quota_backoff_sleep_multiplier - next_cfg.quota_backoff_sleep_multiplier).abs()
-                        > f64::EPSILON)
-            {
-                d.sched.proactive_at = None;
-            }
-            if next_cfg.quota_backoff_throttled
-                && d.sched
-                    .pending_wake_reason
-                    .as_deref()
-                    .is_some_and(crate::wake::is_opportunistic_reason)
-            {
-                d.sched.pending_wake_at = None;
-                d.sched.pending_wake_reason = None;
-            }
-            d.sched.cfg = next_cfg;
-            d.sched.reach_out_eligible =
-                Self::reach_out_eligible_for_context(ctx_ref, &cfg, &d.sched.cfg, key, conv);
-            d.refresh_observed_state(conv, now);
-            self.tokens
-                .entry(key.clone())
-                .or_insert_with(|| {
-                    crate::conversation_state::Conversation::from_value(conv)
-                        .and_then(|c| c.token().map(str::to_string))
-                        .unwrap_or_default()
-                });
-            d.arm_proactive_now(now);
-            d.sched.prompt_running = self.active.contains_key(key) || self.recovered.contains_key(key);
         }
         #[cfg(test)]
         if let Some(finished) = self.collector_finished_hook.take() { let _ = finished.await; }
@@ -1582,6 +2088,8 @@ impl Hub {
             // TurnEngine already wrote the turn-error line and notified the administrator when ending in a model error.
             let model_error = outcome.is_model_error();
             let is_ok = outcome.is_completed();
+            let active_at = active.at;
+            let active_token = active.token.clone();
             let unsubmitted = outcome.is_unsubmitted();
             let token_res = social_state::token(&self.context, &key);
             let mode_res = social_state::mode_checked(&self.context);
@@ -1745,9 +2253,38 @@ impl Hub {
             self.drain_rearm_pending(&cfg);
             let completed_state = self.state()?;
             let conv = &completed_state["conversations"][&key];
-            let wake_cfg = self.wake_cfg_for_conv(&cfg, &key);
-            let reach_out_eligible =
-                self.reach_out_eligible_for_conv(&cfg, &wake_cfg, &key, conv);
+            let conv_throttled =
+                crate::quota_backoff::is_conversation_throttled(&self.context, &cfg, &key, now);
+            let reach_out_eligible = {
+                let mut mem = LazyMemoryStore::new();
+                if is_ok && completed_in_scope && !clean_sleep {
+                    self.maybe_spawn_check2_affinity_with_store(
+                        &cfg,
+                        &mut mem,
+                        &key,
+                        active_at,
+                        &active_token,
+                        conv,
+                        now,
+                    );
+                }
+                let wake_cfg = Self::wake_cfg_for_conv_with_lazy_store(
+                    &self.context,
+                    &cfg,
+                    &mut mem,
+                    &key,
+                    Some(conv),
+                    conv_throttled,
+                );
+                Self::reach_out_eligible_with_lazy_store(
+                    &self.context,
+                    &cfg,
+                    &mut mem,
+                    &wake_cfg,
+                    &key,
+                    conv,
+                )
+            };
             if let Some(d) = self.drivers.get_mut(&key) {
                 if let Some(record) = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]) {
                     let outcome = wake_sm::sync_driver_wake_config(d, &record, now);
@@ -1828,6 +2365,7 @@ impl Hub {
             }
             println!("[reserved2] 收到后台操作指令，主动唤醒会话 {key}，原因说明：{reason}");
         }
+        self.drain_decision_outcomes(&cfg, now).await?;
         if !suspended {
             self.pump_timers(&cfg, now);
         }
@@ -8032,6 +8570,544 @@ mod tests {
         for active in hub.active.values() {
             active.task.abort();
         }
+        drop(hub);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    async fn read_mock_http_request(sock: &mut tokio::net::TcpStream) -> Value {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_len {
+                    return serde_json::from_slice(&buf[end..end + content_len]).unwrap_or(Value::Null);
+                }
+            }
+        }
+        Value::Null
+    }
+
+    #[tokio::test]
+    async fn decision_call_check1_async_wakes_and_post_await_revocation_guard() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-574-c1-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data/logs", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut cfg = json!({
+            "ownerQQ": 8808,
+            "consoleToken": "synthetic-574-c1-token",
+            "allow": { "groups": [420042], "private": [8808] },
+            "harness": {
+                "routes": [{ "id": "fast", "model": "openai/gpt-4o-mini" }]
+            },
+            "socialV2": {
+                "wake": { "maxWakePerMinute": 30, "maxWakePerHour": 100 }
+            }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("config/harness-api-key"), "synthetic-key-574").unwrap();
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            format!(r#"{{"model":"http://127.0.0.1:{port}","onebot":"http://127.0.0.1:1"}}"#),
+        )
+        .unwrap();
+        let state = json!({
+            "conversations": {
+                "group:420042": {
+                    "agentToken": "tok-c1-grp",
+                    "bootstrapSent": true,
+                    "recentMessages": [{ "userId": "1001", "sender": "群友甲", "text": "聊什么", "isSelf": false, "time": 1 }],
+                    "wakeConfig": {
+                        "mode": "diving",
+                        "infinite": true,
+                        "confirmedAt": 1,
+                        "triggers": { "atMention": true, "anyMessage": false, "probability": 0.0 }
+                    }
+                },
+                "private:8808": {
+                    "agentToken": "tok-c1-owner",
+                    "bootstrapSent": true,
+                    "wakeConfig": {
+                        "mode": "active",
+                        "infinite": true,
+                        "confirmedAt": 1,
+                        "triggers": { "atMention": true }
+                    }
+                }
+            }
+        });
+        std::fs::write(root.join("data/social-v2.json"), state.to_string()).unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let hold_second = Arc::new(tokio::sync::Notify::new());
+        let hold_second_srv = hold_second.clone();
+        let second_started = Arc::new(tokio::sync::Notify::new());
+        let second_started_srv = second_started.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = read_mock_http_request(&mut s).await;
+                if n == 2 {
+                    second_started_srv.notify_one();
+                    hold_second_srv.notified().await;
+                }
+                let body = json!({
+                    "id": format!("dec-{n}"),
+                    "object": "chat.completion",
+                    "model": "openai/gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": r#"{"wake":true}"# },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11 }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let journal = inbound::SharedJournal::new(inbound::Journal::open(&context).unwrap());
+        let mut hub = Hub::new(&context, journal, vec!["group:420042".into(), "private:8808".into()]);
+        hub.tick("bot", 9001).await.unwrap();
+
+        // 1. Disabled decision.route: group chatter makes 0 Decision Call traffic
+        let msg1 = json!({
+            "post_type": "message", "message_type": "group", "group_id": 420042,
+            "user_id": 1001, "message_id": 61001,
+            "message": [{"type": "text", "data": {"text": "普通闲聊不唤起"}}]
+        });
+        let ev1: crate::Event = serde_json::from_value(msg1.clone()).unwrap();
+        hub.handle(&ev1, &msg1.to_string(), false, 9001, "bot", &HashMap::new()).await.unwrap();
+        assert!(hub.decision_pending.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Enable decision.route = "fast"
+        cfg["harness"]["decision"] = json!({ "route": "fast", "timeoutMs": 3000 });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+
+        // 2. Directed @mention & owner private wake immediately with ZERO Decision Call hits
+        let msg_at = json!({
+            "post_type": "message", "message_type": "group", "group_id": 420042,
+            "user_id": 1001, "message_id": 61002,
+            "message": [{"type": "at", "data": {"qq": "9001"}}, {"type": "text", "data": {"text": " 看下"}}]
+        });
+        let ev_at: crate::Event = serde_json::from_value(msg_at.clone()).unwrap();
+        hub.handle(&ev_at, &msg_at.to_string(), false, 9001, "bot", &HashMap::new()).await.unwrap();
+        let msg_owner = json!({
+            "post_type": "message", "message_type": "private", "user_id": 8808, "message_id": 61003,
+            "message": [{"type": "text", "data": {"text": "在么"}}]
+        });
+        let ev_owner: crate::Event = serde_json::from_value(msg_owner.clone()).unwrap();
+        hub.handle(&ev_owner, &msg_owner.to_string(), false, 9001, "bot", &HashMap::new()).await.unwrap();
+        assert!(hub.ready.iter().any(|(k, r)| k == "group:420042" && r == "atMention"));
+        assert!(hub.ready.iter().any(|(k, r)| k == "private:8808" && r == "private"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        hub.ready.clear();
+        {
+            let sched = &mut hub.drivers.get_mut("group:420042").unwrap().sched;
+            sched.pending_wake_at = None;
+            sched.pending_wake_reason = None;
+            sched.pending_wake_key_at = None;
+            sched.wake_times.clear();
+            sched.directed_wake_times.clear();
+        }
+
+        // 3. Unmentioned group chatter -> Check 1 async -> Hub::tick drains and schedules "decision"
+        let msg_chat = json!({
+            "post_type": "message", "message_type": "group", "group_id": 420042,
+            "user_id": 1001, "message_id": 61004,
+            "message": [{"type": "text", "data": {"text": "有人知道这个问题吗"}}]
+        });
+        let ev_chat: crate::Event = serde_json::from_value(msg_chat.clone()).unwrap();
+        hub.handle(&ev_chat, &msg_chat.to_string(), false, 9001, "bot", &HashMap::new()).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::harness::decision::default_gate().wait_chatter_idle(),
+        )
+        .await
+        .unwrap();
+        hub.tick("bot", 9001).await.unwrap();
+        assert_eq!(
+            hub.drivers
+                .get("group:420042")
+                .and_then(|d| d.sched.pending_wake_reason.as_deref()),
+            Some("decision"),
+            "Check 1 wake:true must arm opportunistic decision wake"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Clear driver wake, send another chatter and revoke group access before Check 1 completes.
+        hub.drivers.get_mut("group:420042").unwrap().sched.pending_wake_at = None;
+        hub.drivers.get_mut("group:420042").unwrap().sched.pending_wake_reason = None;
+        hub.drivers.get_mut("group:420042").unwrap().sched.pending_wake_key_at = None;
+        let msg_revoked = json!({
+            "post_type": "message", "message_type": "group", "group_id": 420042,
+            "user_id": 1001, "message_id": 61005,
+            "message": [{"type": "text", "data": {"text": "晚到的判断"}}]
+        });
+        let ev_revoked: crate::Event = serde_json::from_value(msg_revoked.clone()).unwrap();
+        hub.handle(&ev_revoked, &msg_revoked.to_string(), false, 9001, "bot", &HashMap::new()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), second_started.notified()).await.unwrap();
+        cfg["allow"]["groups"] = json!([]);
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        hold_second.notify_one();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::harness::decision::default_gate().wait_chatter_idle(),
+        )
+        .await
+        .unwrap();
+        hub.tick("bot", 9001).await.unwrap();
+        assert!(
+            hub.drivers.get("group:420042").and_then(|d| d.sched.pending_wake_reason.as_deref()) != Some("decision"),
+            "late Check 1 after access revocation must not arm decision wake"
+        );
+        let replayable = hub.journal.replayable_with_seq().await.unwrap();
+        assert!(
+            !replayable.iter().any(|(_, r)| r.event_key.contains("61005")),
+            "revoked late Check 1 inbound must be settled: {replayable:?}"
+        );
+
+        srv.abort();
+        for active in hub.active.values() {
+            active.task.abort();
+        }
+        drop(hub);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn decision_call_check2_and_group_affinity_isolation() {
+        use tokio::io::AsyncWriteExt;
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-574-c2-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data/logs", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg = json!({
+            "ownerQQ": 8808,
+            "consoleToken": "synthetic-574-c2-token",
+            "allow": { "groups": [420042, 420043], "private": [8808] },
+            "harness": {
+                "routes": [{ "id": "fast", "model": "openai/gpt-4o-mini" }],
+                "decision": { "route": "fast", "timeoutMs": 3000 }
+            }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("config/harness-api-key"), "synthetic-key-574").unwrap();
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            format!(r#"{{"model":"http://127.0.0.1:{port}","onebot":"http://127.0.0.1:1"}}"#),
+        )
+        .unwrap();
+        let state = json!({
+            "conversations": {
+                "group:420042": {
+                    "agentToken": "tok-c2-42",
+                    "bootstrapSent": true,
+                    "recentMessages": [{ "userId": "1001", "sender": "群友甲", "text": "谢谢帮忙", "isSelf": false, "time": 100 }],
+                    "wakeConfig": {
+                        "mode": "diving",
+                        "infinite": true,
+                        "confirmedAt": 2,
+                        "confirmedBy": "mark_read",
+                        "triggers": { "atMention": true }
+                    }
+                },
+                "group:420043": {
+                    "agentToken": "tok-c2-43",
+                    "bootstrapSent": true,
+                    "recentMessages": [{ "userId": "1001", "sender": "群友甲", "text": "你好", "isSelf": false, "time": 100 }],
+                    "wakeConfig": {
+                        "mode": "diving",
+                        "infinite": true,
+                        "confirmedAt": 2,
+                        "triggers": { "atMention": true }
+                    }
+                },
+                "private:8808": {
+                    "agentToken": "tok-c2-priv",
+                    "bootstrapSent": true,
+                    "wakeConfig": {
+                        "mode": "active",
+                        "infinite": true,
+                        "confirmedAt": 1,
+                        "triggers": { "atMention": true }
+                    }
+                }
+            }
+        });
+        std::fs::write(root.join("data/social-v2.json"), state.to_string()).unwrap();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let _ = read_mock_http_request(&mut s).await;
+                let body = json!({
+                    "id": "dec-c2",
+                    "object": "chat.completion",
+                    "model": "openai/gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": r#"{"delta":4,"reason":"discard me"}"# },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11 }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let mem = crate::memory::open_store(&context, &cfg).unwrap();
+        let _ = mem.current_admission_generation("group:420042").unwrap();
+        mem.admin()
+            .mutate_affinity("1001", "group:420043", her_memory::AffinityAdminAction::Set(92), None)
+            .unwrap()
+            .unwrap();
+        mem.admin()
+            .mutate_affinity("8808", "private:8808", her_memory::AffinityAdminAction::Set(15), None)
+            .unwrap()
+            .unwrap();
+        drop(mem);
+
+        let journal = inbound::SharedJournal::new(inbound::Journal::open(&context).unwrap());
+        let mut hub = Hub::new(
+            &context,
+            journal,
+            vec!["group:420042".into(), "group:420043".into(), "private:8808".into()],
+        );
+        hub.tick("bot", 9001).await.unwrap();
+        // group:420042 has default 50 (no bleed from group:420043=92), group:420043 has 92, private stays 50.
+        assert_eq!(hub.drivers["group:420042"].sched.cfg.group_affinity_score, 50);
+        assert_eq!(hub.drivers["group:420043"].sched.cfg.group_affinity_score, 92);
+        assert_eq!(hub.drivers["private:8808"].sched.cfg.group_affinity_score, 50);
+
+        let conv42 = state["conversations"]["group:420042"].clone();
+        let now = crate::now_ms() as i64;
+        hub.drivers.get_mut("group:420042").unwrap().sched.turn_started_at = Some(now - 500);
+        hub.drivers.get_mut("group:420042").unwrap().sched.prompt_running = true;
+        hub.active.insert(
+            "group:420042".into(),
+            Active {
+                task: tokio::spawn(async { turn_engine::TurnOutcome::test_ok(1) }),
+                inbound: vec![],
+                reason: "atMention".into(),
+                previous: conv42,
+                at: now - 500,
+                token: "tok-c2-42".into(),
+                mode_stamp: hub.mode_stamp.clone(),
+                control: turn_engine::TurnControl::default_harness(),
+            },
+        );
+        while !hub.active["group:420042"].task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        hub.tick("bot", 9001).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::harness::decision::default_gate().wait_affinity_idle(),
+        )
+        .await
+        .unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let aff_42 = store
+            .for_reader("group:420042")
+            .affinity_for_person("1001")
+            .unwrap();
+        assert_eq!(aff_42.score, 54);
+        assert_eq!(
+            store.for_reader("group:420043").affinity_for_person("1001").unwrap().score,
+            92,
+            "Check 2 update in group:420042 must not bleed into group:420043"
+        );
+
+        srv.abort();
+        for active in hub.active.values() {
+            active.task.abort();
+        }
+        drop(hub);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn decision_call_check1_drops_late_wake_when_decision_pool_backed_off_with_healthy_main_route() {
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-574-c1-pool-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data/logs", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg = json!({
+            "ownerQQ": 8808,
+            "consoleToken": "synthetic-574-pool-token",
+            "allow": { "groups": [420042], "private": [8808] },
+            "harness": {
+                "routes": [
+                    { "id": "main", "model": "anthropic/claude-3-5-sonnet" },
+                    { "id": "fast", "model": "openai/gpt-4o-mini" }
+                ],
+                "decision": { "route": "fast", "timeoutMs": 3000 }
+            },
+            "socialV2": {
+                "wake": { "maxWakePerMinute": 30, "maxWakePerHour": 100 }
+            }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("config/harness-api-key"), "synthetic-key-574").unwrap();
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            format!(r#"{{"model":"http://127.0.0.1:{port}","onebot":"http://127.0.0.1:1"}}"#),
+        )
+        .unwrap();
+        let state = json!({
+            "conversations": {
+                "group:420042": {
+                    "agentToken": "tok-c1-pool",
+                    "bootstrapSent": true,
+                    "recentMessages": [{ "userId": "1001", "sender": "群友甲", "text": "在吗", "isSelf": false, "time": 1 }],
+                    "wakeConfig": {
+                        "mode": "diving",
+                        "infinite": true,
+                        "confirmedAt": 1,
+                        "triggers": { "atMention": true, "anyMessage": false, "probability": 0.0 }
+                    }
+                }
+            }
+        });
+        std::fs::write(root.join("data/social-v2.json"), state.to_string()).unwrap();
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_srv = started.clone();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_srv = release.clone();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let _ = read_mock_http_request(&mut s).await;
+                started_srv.notify_one();
+                release_srv.notified().await;
+                let body = json!({
+                    "id": "dec-pool",
+                    "object": "chat.completion",
+                    "model": "openai/gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": r#"{"wake":true}"# },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11 }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let journal = inbound::SharedJournal::new(inbound::Journal::open(&context).unwrap());
+        let mut hub = Hub::new(&context, journal, vec!["group:420042".into()]);
+        hub.tick("bot", 9001).await.unwrap();
+
+        let msg_chat = json!({
+            "post_type": "message", "message_type": "group", "group_id": 420042,
+            "user_id": 1001, "message_id": 62001,
+            "message": [{"type": "text", "data": {"text": "帮忙看下"}}]
+        });
+        let ev_chat: crate::Event = serde_json::from_value(msg_chat.clone()).unwrap();
+        hub.handle(&ev_chat, &msg_chat.to_string(), false, 9001, "bot", &HashMap::new()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), started.notified()).await.unwrap();
+        release.notify_one();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::harness::decision::default_gate().wait_chatter_idle(),
+        )
+        .await
+        .unwrap();
+
+        // Back off ONLY "fast"'s pool key while keeping "main" healthy before Hub::tick drains outcome
+        let route = crate::harness::routes::ModelRoute::from_runtime(&context, &cfg).unwrap();
+        let pool_fast = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[1].spec);
+        let now_ms = crate::parity_clock::now_ms() as i64;
+        crate::quota_backoff::record_quota_signal(
+            &context,
+            &cfg,
+            &pool_fast,
+            crate::quota_backoff::QuotaSignal {
+                reason: "429",
+                retry_after_ms: Some(120_000),
+            },
+            now_ms,
+        )
+        .unwrap();
+        assert!(!crate::quota_backoff::is_conversation_throttled(&context, &cfg, "group:420042", now_ms));
+
+        hub.tick("bot", 9001).await.unwrap();
+        assert!(
+            hub.drivers.get("group:420042").and_then(|d| d.sched.pending_wake_reason.as_deref()) != Some("decision"),
+            "late Check 1 must fail closed when decision_pool_key is backed off even if main chain is healthy"
+        );
+        let replayable = hub.journal.replayable_with_seq().await.unwrap();
+        assert!(
+            !replayable.iter().any(|(_, r)| r.event_key.contains("62001")),
+            "late Check 1 dropped due to decision pool backoff must be settled in inbound.db: {replayable:?}"
+        );
+
+        srv.abort();
         drop(hub);
         let _ = std::fs::remove_dir_all(root);
     }

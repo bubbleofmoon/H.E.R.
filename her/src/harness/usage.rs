@@ -30,7 +30,6 @@ pub(crate) const PERSONA_CHECKER: &str = "persona_checker";
 /// The `job` of offline playbook evaluation samples.
 pub(crate) const PLAYBOOK_OFFLINE: &str = "playbook_offline";
 /// The `job` of decision-route samples (`harness::decision`).
-#[allow(dead_code)]
 pub(crate) const DECISION: &str = "decision";
 /// The ledger key the digest's samples are filed under.
 pub(crate) const DIGEST_KEY: &str = "internal:digest";

@@ -98,6 +98,42 @@ fn applied_reply(setting: &str, applied: crate::settings::Applied) -> Value {
     reply
 }
 
+fn active_decision_route_in_chain(context: &RuntimeContext) -> Option<String> {
+    let cfg = context.load_config().ok()?;
+    let id = crate::settings::HARNESS_DECISION_ROUTE
+        .read(&cfg)
+        .as_str()?
+        .to_string();
+    let chain = crate::harness::routes::chain(&cfg).ok()?;
+    chain.iter().any(|route| route.id == id).then_some(id)
+}
+
+fn attach_decision_route_warning(
+    context: &RuntimeContext,
+    setting: &str,
+    prev_in_chain: Option<String>,
+    reply: &mut Value,
+) {
+    if setting != crate::settings::HARNESS_ROUTES.key {
+        return;
+    }
+    let Some(prev_id) = prev_in_chain else {
+        return;
+    };
+    if active_decision_route_in_chain(context).as_deref() == Some(prev_id.as_str()) {
+        return;
+    }
+    let shown_id = match crate::settings::route_redaction_material(context) {
+        Ok((keys, hashes)) => {
+            crate::harness::routes::redact_credentials_and_hashes(&prev_id, &keys, &hashes)
+        }
+        Err(_) => "[REDACTED]".to_string(),
+    };
+    reply["warnings"] = json!([format!(
+        "harness.decision.route references removed route '{shown_id}'; decision calls are inactive until restored or updated"
+    )]);
+}
+
 /// #154: the request's `confirm` (`settings::confirm_field`) and the confirmation a change of `setting` needs
 /// (`settings::check_confirmation`): 409 for a security setting without `"confirm": true`, before anything is written.
 /// An unknown setting needs none here (the change itself answers 400 or 404).
@@ -153,6 +189,9 @@ fn set(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let found = crate::settings::find(setting);
     confirmed(&fields, found)?;
     let commit = || -> Result<Value, (u16, String)> {
+        let prev_decision = (setting == crate::settings::HARNESS_ROUTES.key)
+            .then(|| active_decision_route_in_chain(context))
+            .flatten();
         let applied = crate::settings::apply_checked_endpoint(
             context,
             setting,
@@ -161,7 +200,9 @@ fn set(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
             "console",
             expected_endpoint,
         )?;
-        Ok(applied_reply(setting, applied))
+        let mut reply = applied_reply(setting, applied);
+        attach_decision_route_warning(context, setting, prev_decision, &mut reply);
+        Ok(reply)
     };
     if found.is_some_and(|found| found.access()) {
         let change = crate::settings::Change::Set { key: setting, value };
@@ -218,8 +259,13 @@ fn reset(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let found = crate::settings::find(setting);
     confirmed(&fields, found)?;
     let commit = || -> Result<Value, (u16, String)> {
+        let prev_decision = (setting == crate::settings::HARNESS_ROUTES.key)
+            .then(|| active_decision_route_in_chain(context))
+            .flatten();
         let applied = crate::settings::reset(context, setting, "administrator")?;
-        Ok(applied_reply(setting, applied))
+        let mut reply = applied_reply(setting, applied);
+        attach_decision_route_warning(context, setting, prev_decision, &mut reply);
+        Ok(reply)
     };
     if found.is_some_and(|found| found.access()) {
         let change = crate::settings::Change::Reset { key: setting };
