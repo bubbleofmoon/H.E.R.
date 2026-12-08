@@ -111,7 +111,7 @@ impl Active {
 const STALE_WAKE: &str = "queued wake token invalidated";
 
 /// Lazy single-open `MemoryStore` cache scoped to one synchronous block.
-/// Must always be dropped before any `.await` or `locks/social-v2.lock` acquisition.
+/// Must always be dropped before any `.await`, `locks/social-v2.lock`, or `locks/quota-backoff.lock` acquisition.
 #[derive(Default)]
 struct LazyMemoryStore {
     cached: Option<Option<crate::memory::MemoryStore>>,

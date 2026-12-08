@@ -334,6 +334,58 @@ class CargoSlotTests(unittest.TestCase):
         self.assertIn("error[E0308]: mismatched types", tail_lines)
         self.assertIn("trailing stderr line", tail_lines)
 
+    @unittest.skipUnless(CSC_EXE.is_file(), "requires .NET Framework csc.exe")
+    def test_uncapped_pid_locks_sweep_dead_owners_and_keep_live_owners(self):
+        tmp = Path(tempfile.mkdtemp(prefix="cargo-slot-pid-sweep-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        pf86, vs_dir, home = _compile_fake_toolchain(tmp)
+        wt = tmp / "wt"
+        (wt / "her").mkdir(parents=True)
+        ev = tmp / "ev"
+        locks = tmp / "locks"
+        locks.mkdir()
+
+        dead_build = locks / "build-slot-pid-999999.lock"
+        dead_build.mkdir()
+        (dead_build / "owner.txt").write_text(
+            f"old run {datetime.now(timezone.utc).isoformat()} pid=999999\n",
+            encoding="ascii",
+        )
+        live_test = locks / f"test-slot-pid-{os.getpid()}.lock"
+        live_test.mkdir()
+        (live_test / "owner.txt").write_text(
+            f"live run {datetime.now(timezone.utc).isoformat()} pid={os.getpid()}\n",
+            encoding="ascii",
+        )
+
+        env = dict(os.environ)
+        for key in ("QQBOT_BUILD_SLOTS", "QQBOT_TEST_SLOTS", "QQBOT_BUILD_CPUS", "QQBOT_TEST_CPUS", "QQBOT_TEST2_CPUS"):
+            env.pop(key, None)
+        env.update(
+            {
+                "ProgramFiles(x86)": str(pf86),
+                "FAKE_VS_PATH": str(vs_dir),
+                "USERPROFILE": str(home),
+                "HER_TARGET_ROOT": str(tmp / "targets"),
+                "QQBOT_BUILD_SLOT": str(locks / "build-slot.lock"),
+                "QQBOT_TEST_SLOT": str(locks / "test-slot.lock"),
+                "QQBOT_MIN_FREE_GB": "0",
+                "FAKE_CARGO_EXIT": "0",
+            }
+        )
+
+        done = _run_cargo_slot(
+            "sweep-slot",
+            wt,
+            ev,
+            "sweep",
+            env=env,
+            cargo="fmt -- --check",
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertFalse(dead_build.exists(), "dead-PID lock directory must be swept on slot entry")
+        self.assertTrue(live_test.exists(), "live-PID lock directory must be preserved")
+
 
 if __name__ == "__main__":
     unittest.main()

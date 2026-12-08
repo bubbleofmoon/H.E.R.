@@ -121,8 +121,27 @@ function Test-Stale([string]$Candidate) {
   }
   return ((Get-Date) - (Get-Item -LiteralPath $Candidate).LastWriteTime).TotalSeconds -gt 60
 }
+function Clear-StalePidLocks {
+  foreach ($baseLock in @($firstLock, $firstTestLock)) {
+    $lockDirectory = Split-Path -Parent $baseLock
+    if (-not $lockDirectory -or -not (Test-Path -LiteralPath $lockDirectory)) { continue }
+    $lockPattern = '^' + [regex]::Escape([IO.Path]::GetFileNameWithoutExtension($baseLock)) +
+      '-pid-\d+' + [regex]::Escape([IO.Path]::GetExtension($baseLock)) + '$'
+    foreach ($entry in (Get-ChildItem -LiteralPath $lockDirectory -Directory -Force -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -match $lockPattern })) {
+      if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+      if (Test-Stale $entry.FullName) {
+        Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    }
+  }
+}
 function Enter-Slot([string[]]$Candidates) {
   while ($true) {
+    Enter-TargetMaintenance
+    try {
+      Clear-StalePidLocks
+    } finally { $targetMaintenance.ReleaseMutex() }
     foreach ($candidate in $Candidates) {
       Enter-TargetMaintenance
       try {

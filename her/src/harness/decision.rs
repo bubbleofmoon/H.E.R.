@@ -1467,7 +1467,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             after_backoff.score, 60,
-            "post-await Check 2 must drop delta when decision pool entered quota backoff in flight"
+            "post-await Check 2 must drop delta when dailyTokensCap is exceeded in flight"
         );
         assert_eq!(after_backoff.version, unpin_view.version);
 

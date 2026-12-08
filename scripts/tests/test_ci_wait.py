@@ -278,6 +278,7 @@ class CiWait(unittest.TestCase):
         self.server.hold = threading.Event()
         self.addCleanup(self.server.hold.set)
         self.server.runs = lambda: [self.make_run(11)]
+        started_at = time.time()
         first = self.start(*WAIT)
         deadline = time.time() + 20
         while not self.list_calls() and time.time() < deadline:
@@ -285,11 +286,15 @@ class CiWait(unittest.TestCase):
         self.assertEqual(len(self.list_calls()), 1)
         first.kill()
         first.wait()
+        state_files = list(self.cache.glob('runs-*.json'))
+        self.assertEqual(len(state_files), 1, state_files)
+        claimed_next_at = json.loads(state_files[0].read_text(encoding='utf-8'))['next_at']
+        self.assertGreaterEqual(claimed_next_at - started_at, REFRESH * 0.9)
         code, out, err = self.wait(*WAIT, '--timeout', '10')       # the OS released the dead holder's lock
         self.assertEqual(code, 0, out + err)
         calls = self.list_calls()
         self.assertEqual(len(calls), 2, calls)
-        self.assertGreaterEqual(calls[1][1] - calls[0][1], REFRESH * 0.9)
+        self.assertGreaterEqual(calls[1][1], claimed_next_at - 0.05)
 
     def test_a_held_lock_means_no_call_and_its_release_one_call(self):           # V1
         module = load_module()
