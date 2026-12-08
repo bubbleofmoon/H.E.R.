@@ -14,7 +14,7 @@ Binding for the single Windows Antigravity coordinator (`C:/her`, 48 GB, 10 core
 
 ## Review and planning gates
 
-- **Two-axis diff gate:** run parallel fresh reviewers for Standards (`CODING_STANDARDS.md`) and Spec/Rust-contract on every diff before opening or merging a PR.
+- **Two-axis diff gate:** run parallel fresh reviewers for Standards (`CODING_STANDARDS.md`) and Spec/Rust-contract on every diff before opening or merging a PR (stage new files with `git add -N` or commit first so `git diff origin/main` includes them).
 - **Independent second opinion:** use the `second-opinion` skill for risk-area plans or PRs (auth, tokens, ACLs, crypto, migrations/backups/restore, production ops, vendored C/FFI, new HTTP server parsers), cross-cutting/multi-module red-teaming, greenfield/architecture forks, or hard bugs.
 - **Review cap:** verify findings in code before requiring fixes; file non-blocking medium/low items as follow-up issues (new tickets).
 

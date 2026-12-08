@@ -7,6 +7,8 @@
 *.yml text eol=lf
 # Rust sources stay LF across OSes so rustfmt and EOL checks never drift.
 *.rs text eol=lf
+# Cargo lockfiles stay LF across OSes so Windows cargo update never churns line endings.
+Cargo.lock text eol=lf
 # Windows lifecycle launchers are ASCII with CRLF in a checkout.
 /停止机器人.bat text eol=crlf
 # The published default persona is read byte for byte by a unit test on every OS.
