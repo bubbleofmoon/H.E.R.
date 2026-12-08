@@ -90,7 +90,7 @@ $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
 if (-not (Test-Path -LiteralPath $vcvars)) { throw "vcvars64.bat not found under '$vsPath'" }
 
 $me = "$Ticket $RunName $(Get-Date -Format o) pid=$PID"
-# Serialize lock publication with pruning, so a new slot owner cannot appear during deletion.
+# Serialize lock publication, release, and stale-lock sweeps with pruning.
 $targetMaintenance = New-Object Threading.Mutex($false, 'Global\HER.CargoSlot.TargetMaintenance')
 function Enter-TargetMaintenance {
   try { $null = $targetMaintenance.WaitOne() } catch [Threading.AbandonedMutexException] { }
@@ -117,9 +117,13 @@ function Test-Stale([string]$Candidate) {
     $text = Get-Content -LiteralPath $owner -Raw -ErrorAction SilentlyContinue
     if ($text -match '\bpid=(\d+)') { return ([int]$Matches[1] -eq $PID) -or (-not (Test-OwnerProcessAlive $text)) }
     # An empty owner.txt means the owner was stopped between creating the lock and writing it.
-    return ((Get-Date) - (Get-Item -LiteralPath $owner).LastWriteTime).TotalSeconds -gt 60
+    $ownerItem = Get-Item -LiteralPath $owner -ErrorAction SilentlyContinue
+    if (-not $ownerItem) { return $false }
+    return ((Get-Date) - $ownerItem.LastWriteTime).TotalSeconds -gt 60
   }
-  return ((Get-Date) - (Get-Item -LiteralPath $Candidate).LastWriteTime).TotalSeconds -gt 60
+  $candidateItem = Get-Item -LiteralPath $Candidate -ErrorAction SilentlyContinue
+  if (-not $candidateItem) { return $false }
+  return ((Get-Date) - $candidateItem.LastWriteTime).TotalSeconds -gt 60
 }
 function Clear-StalePidLocks {
   foreach ($baseLock in @($firstLock, $firstTestLock)) {
@@ -156,8 +160,11 @@ function Enter-Slot([string[]]$Candidates) {
   }
 }
 function Exit-Slot([string]$Lock) {
-  $text = Get-Content -LiteralPath (Join-Path $Lock 'owner.txt') -Raw -ErrorAction SilentlyContinue
-  if ($text -and $text.Trim() -eq $me) { Remove-Item -LiteralPath $Lock -Recurse -Force -ErrorAction SilentlyContinue }
+  Enter-TargetMaintenance
+  try {
+    $text = Get-Content -LiteralPath (Join-Path $Lock 'owner.txt') -Raw -ErrorAction SilentlyContinue
+    if ($text -and $text.Trim() -eq $me) { Remove-Item -LiteralPath $Lock -Recurse -Force -ErrorAction SilentlyContinue }
+  } finally { $targetMaintenance.ReleaseMutex() }
 }
 function Get-TargetFreeBytes {
   # DriveInfo is recreated for each probe: free space can change while waiting for a slot or pruning.

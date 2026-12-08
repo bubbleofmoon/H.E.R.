@@ -5,12 +5,15 @@ Run: python -I scripts/tests/test_cargo_slot.py
 """
 from __future__ import annotations
 
+import ctypes
 from datetime import datetime, timezone
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -59,6 +62,11 @@ def _compile_fake_toolchain(base: Path) -> tuple[Path, Path, Path]:
         "  static int Main(string[] args) {\n"
         "    var cwdLog = Environment.GetEnvironmentVariable(\"FAKE_CARGO_CWD_LOG\");\n"
         "    if (!string.IsNullOrEmpty(cwdLog)) File.AppendAllText(cwdLog, Environment.CurrentDirectory + Environment.NewLine);\n"
+        "    var waitFile = Environment.GetEnvironmentVariable(\"FAKE_CARGO_WAIT_FILE\");\n"
+        "    if (!string.IsNullOrEmpty(waitFile)) {\n"
+        "      var deadline = DateTime.UtcNow.AddSeconds(15);\n"
+        "      while (!File.Exists(waitFile) && DateTime.UtcNow < deadline) System.Threading.Thread.Sleep(20);\n"
+        "    }\n"
         "    bool noRun = Array.IndexOf(args, \"--no-run\") >= 0;\n"
         "    if (noRun) {\n"
         "      var buildExit = Environment.GetEnvironmentVariable(\"FAKE_BUILD_EXIT\");\n"
@@ -385,6 +393,187 @@ class CargoSlotTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertFalse(dead_build.exists(), "dead-PID lock directory must be swept on slot entry")
         self.assertTrue(live_test.exists(), "live-PID lock directory must be preserved")
+
+    @unittest.skipUnless(CSC_EXE.is_file(), "requires .NET Framework csc.exe")
+    def test_exit_slot_serializes_under_maintenance_mutex_and_handles_vanishing_locks(self):
+        tmp = Path(tempfile.mkdtemp(prefix="cargo-slot-exit-mutex-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        pf86, vs_dir, home = _compile_fake_toolchain(tmp)
+        wt = tmp / "wt"
+        (wt / "her").mkdir(parents=True)
+        ev = tmp / "ev"
+        locks = tmp / "locks"
+        locks.mkdir()
+
+        base_env = dict(os.environ)
+        for key in ("QQBOT_BUILD_SLOTS", "QQBOT_TEST_SLOTS", "QQBOT_BUILD_CPUS", "QQBOT_TEST_CPUS", "QQBOT_TEST2_CPUS"):
+            base_env.pop(key, None)
+        base_env.update(
+            {
+                "ProgramFiles(x86)": str(pf86),
+                "FAKE_VS_PATH": str(vs_dir),
+                "USERPROFILE": str(home),
+                "HER_TARGET_ROOT": str(tmp / "targets"),
+                "QQBOT_BUILD_SLOT": str(locks / "build-slot.lock"),
+                "QQBOT_TEST_SLOT": str(locks / "test-slot.lock"),
+                "QQBOT_MIN_FREE_GB": "0",
+                "FAKE_CARGO_EXIT": "0",
+            }
+        )
+
+        # Part 1: Exit-Slot must acquire Global\HER.CargoSlot.TargetMaintenance before removing the lock.
+        cwd_log = tmp / "cwd.log"
+        wait_file = tmp / "release.flag"
+        part1_env = dict(base_env)
+        part1_env["FAKE_CARGO_CWD_LOG"] = str(cwd_log)
+        part1_env["FAKE_CARGO_WAIT_FILE"] = str(wait_file)
+
+        cmd = [
+            POWERSHELL,
+            "-NoProfile",
+            "-File",
+            str(CARGO_SLOT),
+            "-Ticket",
+            "mutex-slot",
+            "-WorkTree",
+            str(wt),
+            "-EvidenceDir",
+            str(ev),
+            "-RunName",
+            "mutex-hold",
+            "-Cargo",
+            "fmt -- --check",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=part1_env,
+        )
+        try:
+            deadline = time.monotonic() + 15.0
+            held_locks: list[Path] = []
+            while time.monotonic() < deadline:
+                if cwd_log.is_file():
+                    held_locks = list(locks.glob("build-slot-pid-*.lock"))
+                    if held_locks:
+                        break
+                self.assertIsNone(proc.poll(), "cargo-slot exited unexpectedly before holding lock")
+                time.sleep(0.02)
+            self.assertEqual(len(held_locks), 1, f"expected one active build lock, found {held_locks}")
+            held_lock = held_locks[0]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+            kernel32.CreateMutexW.restype = ctypes.c_void_p
+            kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+            kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+            kernel32.ReleaseMutex.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+            WAIT_OBJECT_0 = 0x0
+            WAIT_ABANDONED = 0x80
+            handle = kernel32.CreateMutexW(None, False, r"Global\HER.CargoSlot.TargetMaintenance")
+            if not handle:
+                raise ctypes.WinError(ctypes.get_last_error())
+            acquired = False
+            try:
+                wait_res = kernel32.WaitForSingleObject(handle, 10000)
+                self.assertIn(wait_res, (WAIT_OBJECT_0, WAIT_ABANDONED), f"WaitForSingleObject returned {wait_res:#x}")
+                acquired = True
+                wait_file.write_text("go\n", encoding="ascii")
+                time.sleep(0.4)
+                self.assertTrue(
+                    held_lock.exists(),
+                    "Exit-Slot must wait for Global\\HER.CargoSlot.TargetMaintenance before removing its lock",
+                )
+            finally:
+                if acquired:
+                    kernel32.ReleaseMutex(handle)
+                kernel32.CloseHandle(handle)
+
+            out, err = proc.communicate(timeout=30)
+            self.assertEqual(proc.returncode, 0, out + err)
+            self.assertFalse(held_lock.exists(), "Exit-Slot must remove its lock after mutex release")
+        finally:
+            if not wait_file.exists():
+                wait_file.write_text("cleanup\n", encoding="ascii")
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        # Part 2: concurrent cargo-slot runs survive rapidly disappearing transient lock directories.
+        stop_churn = threading.Event()
+
+        def churn_transient_locks() -> None:
+            idx = 0
+            while not stop_churn.is_set():
+                transient = locks / f"build-slot-pid-{888880 + (idx % 6)}.lock"
+                try:
+                    transient.mkdir(exist_ok=True)
+                    mode = idx % 3
+                    if mode == 0:
+                        (transient / "owner.txt").write_text("", encoding="ascii")
+                    elif mode == 2:
+                        (transient / "owner.txt").write_text(
+                            "old run 2020-01-01T00:00:00Z pid=999999\n",
+                            encoding="ascii",
+                        )
+                    shutil.rmtree(transient, ignore_errors=True)
+                except OSError:
+                    pass
+                idx += 1
+                time.sleep(0.002)
+
+        churner = threading.Thread(target=churn_transient_locks, daemon=True)
+        churner.start()
+        procs: list[subprocess.Popen[str]] = []
+        try:
+            for idx in range(3):
+                p = subprocess.Popen(
+                    [
+                        POWERSHELL,
+                        "-NoProfile",
+                        "-File",
+                        str(CARGO_SLOT),
+                        "-Ticket",
+                        f"race-slot-{idx}",
+                        "-WorkTree",
+                        str(wt),
+                        "-EvidenceDir",
+                        str(ev),
+                        "-RunName",
+                        f"race-{idx}",
+                        "-Cargo",
+                        "fmt -- --check",
+                    ],
+                    cwd=ROOT,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=base_env,
+                )
+                procs.append(p)
+            for idx, p in enumerate(procs):
+                out, err = p.communicate(timeout=30)
+                self.assertEqual(p.returncode, 0, f"concurrent proc {idx} failed:\n{out}{err}")
+        finally:
+            stop_churn.set()
+            churner.join(timeout=5)
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=5)
 
 
 if __name__ == "__main__":
