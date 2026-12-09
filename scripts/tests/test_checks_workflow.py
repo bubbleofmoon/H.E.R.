@@ -245,6 +245,10 @@ class WorkflowContract(unittest.TestCase):
             'if [ "$RUNNER_OS" = Windows ]; then\n            powershell.exe -NoProfile -File scripts/lifecycle/test-ps-count.ps1\n          fi',
             scans,
         )
+        self.assertIn(
+            'if [ "$RUNNER_OS" = Windows ]; then\n            powershell.exe -NoProfile -File scripts/production-cleanup.ps1 -Mode SelfTest\n          fi',
+            scans,
+        )
 
         ui_build = self.job_block(text, "ui-build")
         self.assertIn("name: ui-build (ubuntu-24.04)", ui_build)

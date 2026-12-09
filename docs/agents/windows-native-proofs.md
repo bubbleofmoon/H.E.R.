@@ -12,6 +12,7 @@ Disclosed reference for Windows-specific native proofs, scheduler elevation, dep
 
 - Proof runners: `scripts/lifecycle/test-release-proof.py <candidate.exe> <support-root> <evidence-dir> [--highest]` (elevated AC3 `--highest` records `execution-context.json` + `artifacts/task-principal.json`; non-elevated exits 2) and `scripts/lifecycle/test-release-chains.py`; timeout tests `scripts/lifecycle/test-release-timeout.py` (124 timeout / 125 launch fail).
 - Move rehearsal (#67): `scripts/lifecycle/test-production-move.ps1 -Candidate <dir> -NodePath <node.exe> -FixtureRoot <new %TEMP% dir>` (`HER-Test-67-<guid>` fixture tasks, ends `PASS production move rehearsal`).
+- Cleanup rehearsal (#127): `scripts/lifecycle/test-production-cleanup.ps1 -FixtureRoot <new %TEMP% dir> [-CliPath <her-cli.exe>]` (`HER-Test-127-<guid>-*` fixture tasks, ends `PASS production cleanup rehearsal`).
 
 ## Elevated tests (`HER-Elevated-Test`)
 
