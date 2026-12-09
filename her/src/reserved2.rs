@@ -269,15 +269,10 @@ fn covered_turn_messages(
                     return false;
                 }
             }
-            if msg
-                .field("inboundKey")
+            !msg.field("inboundKey")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .is_some_and(|k| unread_keys.contains(k))
-            {
-                return false;
-            }
-            true
         })
         .collect()
 }
