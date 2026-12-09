@@ -328,11 +328,9 @@ pub(crate) fn invalidate_daily_cache(context: &RuntimeContext) {
     }
 }
 
-fn read_prefix_bytes(file: &mut std::fs::File, limit: usize) -> Option<Vec<u8>> {
+fn read_prefix_bytes(file: &mut std::fs::File, limit: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
-    if file.seek(SeekFrom::Start(0)).is_err() {
-        return None;
-    }
+    file.seek(SeekFrom::Start(0))?;
     let mut buf = vec![0u8; limit];
     let mut read_total = 0;
     while read_total < limit {
@@ -340,11 +338,11 @@ fn read_prefix_bytes(file: &mut std::fs::File, limit: usize) -> Option<Vec<u8>> 
             Ok(0) => break,
             Ok(n) => read_total += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(e) => return Err(e),
         }
     }
     buf.truncate(read_total);
-    Some(buf)
+    Ok(buf)
 }
 
 fn bucket_tokens(b: Option<&Value>) -> u64 {
@@ -509,40 +507,108 @@ impl DailyUsageAccumulator {
 
 /// Aggregates total tokens (`cacheMiss + cacheHit + cacheWrite + output`) from
 /// `data/token-usage-rust.jsonl` for the active `time.zone` calendar day containing `now_ms`,
-/// including `job: "decision"`, compacted `"evict"` rollups (and preexisting `"evict"`/`"base"`
-/// formats as far as evidence permits), and deduplicating repeated places without double counting.
-pub(crate) fn daily_tokens_for_day(context: &RuntimeContext, cfg: &Value, now_ms: i64) -> u64 {
+/// distinguishing missing/empty ledgers (`Ok(0)`) from unreadable ledgers (`Err(...)`) so callers
+/// with an active quota cap can fail closed.
+pub(crate) fn daily_tokens_for_day_checked(
+    context: &RuntimeContext,
+    cfg: &Value,
+    now_ms: i64,
+) -> Result<u64, String> {
     let zone = crate::local_time::configured_zone(cfg);
     let zone_name = crate::local_time::stable_zone_name(&zone);
     let day = crate::local_time::at(now_ms, &zone).date();
 
-    let Ok(rust_path) = context.resolve_path(
-        crate::runtime::RuntimeArea::Data,
-        "token-usage-rust.jsonl",
-        crate::runtime::PathIntent::ReadFile,
-    ) else {
-        return 0;
-    };
-    let sidecar_path = context
+    let rust_path = context
         .resolve_path(
             crate::runtime::RuntimeArea::Data,
-            "token-usage-rust.jsonl.compact",
-            crate::runtime::PathIntent::ReadFile,
+            "token-usage-rust.jsonl",
+            crate::runtime::PathIntent::ReadOptionalFile,
         )
-        .ok();
-    let path = match std::fs::metadata(&rust_path) {
+        .map_err(|e| {
+            invalidate_daily_cache(context);
+            format!("token usage ledger path unavailable: {e}")
+        })?;
+    let path = match std::fs::symlink_metadata(&rust_path) {
+        Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
+            invalidate_daily_cache(context);
+            return Err("token usage ledger path is not a regular file".to_string());
+        }
         Ok(meta) if meta.len() > 0 => rust_path,
-        _ => match sidecar_path {
-            Some(sidecar) if std::fs::metadata(&sidecar).is_ok_and(|m| m.len() > 0) => sidecar,
-            _ => {
-                invalidate_daily_cache(context);
-                return 0;
+        Ok(_) => {
+            let sidecar_path = context
+                .resolve_path(
+                    crate::runtime::RuntimeArea::Data,
+                    "token-usage-rust.jsonl.compact",
+                    crate::runtime::PathIntent::ReadOptionalFile,
+                )
+                .map_err(|e| {
+                    invalidate_daily_cache(context);
+                    format!("token usage sidecar path unavailable: {e}")
+                })?;
+            match std::fs::symlink_metadata(&sidecar_path) {
+                Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
+                    invalidate_daily_cache(context);
+                    return Err("token usage sidecar path is not a regular file".to_string());
+                }
+                Ok(meta) if meta.len() > 0 => sidecar_path,
+                Ok(_) => {
+                    invalidate_daily_cache(context);
+                    return Ok(0);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    invalidate_daily_cache(context);
+                    return Ok(0);
+                }
+                Err(e) => {
+                    invalidate_daily_cache(context);
+                    return Err(format!("token usage sidecar unreadable: {e}"));
+                }
             }
-        },
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let sidecar_path = context
+                .resolve_path(
+                    crate::runtime::RuntimeArea::Data,
+                    "token-usage-rust.jsonl.compact",
+                    crate::runtime::PathIntent::ReadOptionalFile,
+                )
+                .map_err(|err| {
+                    invalidate_daily_cache(context);
+                    format!("token usage sidecar path unavailable: {err}")
+                })?;
+            match std::fs::symlink_metadata(&sidecar_path) {
+                Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
+                    invalidate_daily_cache(context);
+                    return Err("token usage sidecar path is not a regular file".to_string());
+                }
+                Ok(meta) if meta.len() > 0 => sidecar_path,
+                Ok(_) => {
+                    invalidate_daily_cache(context);
+                    return Ok(0);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    invalidate_daily_cache(context);
+                    return Ok(0);
+                }
+                Err(err) => {
+                    invalidate_daily_cache(context);
+                    return Err(format!("token usage sidecar unreadable: {err}"));
+                }
+            }
+        }
+        Err(e) => {
+            invalidate_daily_cache(context);
+            return Err(format!("token usage ledger unreadable: {e}"));
+        }
     };
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return 0;
-    };
+    let mut file = std::fs::File::open(&path).map_err(|e| {
+        invalidate_daily_cache(context);
+        format!("token usage ledger open failed: {e}")
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        invalidate_daily_cache(context);
+        format!("token usage ledger metadata failed: {e}")
+    })?;
     let file_len = meta.len();
     let modified = meta.modified().ok();
 
@@ -555,7 +621,7 @@ pub(crate) fn daily_tokens_for_day(context: &RuntimeContext, cfg: &Value, now_ms
                 if entry.file_len == file_len && entry.modified == modified {
                     let out = entry.acc.total_tokens;
                     cache.touch(&path);
-                    return out;
+                    return Ok(out);
                 }
                 if file_len > entry.file_len
                     && entry.offset <= file_len
@@ -577,12 +643,10 @@ pub(crate) fn daily_tokens_for_day(context: &RuntimeContext, cfg: &Value, now_ms
         }
     };
 
-    let Ok(mut file) = std::fs::File::open(&path) else {
-        return 0;
-    };
-    let Some(prefix_bytes) = read_prefix_bytes(&mut file, DAILY_CACHE_PREFIX_BYTES) else {
-        return 0;
-    };
+    let prefix_bytes = read_prefix_bytes(&mut file, DAILY_CACHE_PREFIX_BYTES).map_err(|e| {
+        invalidate_daily_cache(context);
+        format!("token usage ledger prefix read failed: {e}")
+    })?;
     let (start_offset, mut acc) = match candidate {
         Some((cand_offset, previous_prefix, cand_acc))
             if cand_offset > 0
@@ -592,9 +656,10 @@ pub(crate) fn daily_tokens_for_day(context: &RuntimeContext, cfg: &Value, now_ms
             (cand_offset, cand_acc)
         }
         _ => {
-            if file.seek(SeekFrom::Start(0)).is_err() {
-                return 0;
-            }
+            file.seek(SeekFrom::Start(0)).map_err(|e| {
+                invalidate_daily_cache(context);
+                format!("token usage ledger seek failed: {e}")
+            })?;
             (0, DailyUsageAccumulator::default())
         }
     };
@@ -604,9 +669,10 @@ pub(crate) fn daily_tokens_for_day(context: &RuntimeContext, cfg: &Value, now_ms
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        let Ok(read_bytes) = reader.read_until(b'\n', &mut buf) else {
-            break;
-        };
+        let read_bytes = reader.read_until(b'\n', &mut buf).map_err(|e| {
+            invalidate_daily_cache(context);
+            format!("token usage ledger read failed: {e}")
+        })?;
         if read_bytes == 0 {
             break;
         }
@@ -638,7 +704,12 @@ pub(crate) fn daily_tokens_for_day(context: &RuntimeContext, cfg: &Value, now_ms
         },
     );
     cache.touch(&path);
-    total_tokens
+    Ok(total_tokens)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn daily_tokens_for_day(context: &RuntimeContext, cfg: &Value, now_ms: i64) -> u64 {
+    daily_tokens_for_day_checked(context, cfg, now_ms).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1487,5 +1558,111 @@ mod tests {
         let reopened = RuntimeContext::from_root(&fixture.root).unwrap();
         assert_eq!(daily_tokens_for_day(&reopened, &fixture.cfg, today_ms + 50), 830);
         assert_eq!(daily_tokens_for_day(&reopened, &fixture.cfg, yesterday_ms), 900);
+    }
+
+    #[test]
+    fn unreadable_usage_ledger_returns_err_while_missing_or_empty_returns_ok_zero() {
+        let fixture = Fixture::new("unreadable", json!({}), 1);
+        let now_ms = 1_765_000_000_000i64;
+        assert_eq!(
+            daily_tokens_for_day_checked(&fixture.context, &fixture.cfg, now_ms),
+            Ok(0),
+            "absent ledger must report Ok(0)"
+        );
+        let ledger_path = fixture.root.join("data/token-usage-rust.jsonl");
+        std::fs::write(&ledger_path, b"").unwrap();
+        assert_eq!(
+            daily_tokens_for_day_checked(&fixture.context, &fixture.cfg, now_ms),
+            Ok(0),
+            "empty ledger file must report Ok(0)"
+        );
+
+        let capped_cfg = json!({
+            "socialV2": { "quotaBackoff": { "dailyTokensCap": 500 } }
+        });
+        let row = json!({
+            "k": "turn", "t": now_ms + 10, "sid": "s-warm",
+            "seq": 1, "turn": 1, "step": 0, "retry": 0,
+            "b": {"cacheMiss": 40, "output": 5}
+        });
+        std::fs::write(&ledger_path, format!("{row}\n")).unwrap();
+        assert_eq!(
+            daily_tokens_for_day_checked(&fixture.context, &capped_cfg, now_ms + 50),
+            Ok(45),
+            "valid non-empty ledger must warm the daily cache"
+        );
+        let meta_before = std::fs::symlink_metadata(&ledger_path).unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let exclusive = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&ledger_path)
+                .unwrap();
+            let meta_while_locked = std::fs::symlink_metadata(&ledger_path).unwrap();
+            assert_eq!(meta_while_locked.len(), meta_before.len());
+            assert_eq!(meta_while_locked.modified().ok(), meta_before.modified().ok());
+            assert!(
+                daily_tokens_for_day_checked(&fixture.context, &capped_cfg, now_ms + 50).is_err(),
+                "warmed daily cache must not hide an unreadable ledger file"
+            );
+            assert!(
+                crate::quota_backoff::is_daily_cap_exceeded(&fixture.context, &capped_cfg, now_ms + 50)
+                    .exceeded,
+                "warmed cache must fail closed under daily cap when ledger open fails"
+            );
+            drop(exclusive);
+            assert_eq!(
+                daily_tokens_for_day_checked(&fixture.context, &capped_cfg, now_ms + 50),
+                Ok(45)
+            );
+            assert!(
+                !crate::quota_backoff::is_daily_cap_exceeded(&fixture.context, &capped_cfg, now_ms + 50)
+                    .exceeded
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ledger_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let meta_while_chmod = std::fs::symlink_metadata(&ledger_path).unwrap();
+            assert_eq!(meta_while_chmod.len(), meta_before.len());
+            if std::fs::File::open(&ledger_path).is_err() {
+                assert!(
+                    daily_tokens_for_day_checked(&fixture.context, &capped_cfg, now_ms + 50)
+                        .is_err(),
+                    "warmed daily cache must not hide a chmod 000 ledger file"
+                );
+                assert!(
+                    crate::quota_backoff::is_daily_cap_exceeded(
+                        &fixture.context,
+                        &capped_cfg,
+                        now_ms + 50
+                    )
+                    .exceeded
+                );
+            }
+            std::fs::set_permissions(&ledger_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                daily_tokens_for_day_checked(&fixture.context, &capped_cfg, now_ms + 50),
+                Ok(45)
+            );
+        }
+
+        std::fs::remove_file(&ledger_path).unwrap();
+        std::fs::create_dir_all(&ledger_path).unwrap();
+        let err = daily_tokens_for_day_checked(&fixture.context, &fixture.cfg, now_ms)
+            .expect_err("unreadable directory ledger must return Err rather than 0");
+        assert!(
+            err.contains("unavailable")
+                || err.contains("not a regular file")
+                || err.contains("directory")
+                || err.contains("unreadable")
+                || err.contains("open"),
+            "unexpected error: {err}"
+        );
     }
 }

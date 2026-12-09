@@ -95,6 +95,8 @@ pub(crate) struct Applied {
     pub changed: bool,
     /// Why `config.json` does not hold every stored value after this write; the stored change stands either way.
     pub mirror_error: Option<String>,
+    /// Populated when a `harness.routes` change removes the configured `harness.decision.route` from the active chain.
+    pub removed_decision_route: Option<String>,
 }
 
 /// Applies the stored settings over `document`, the parsed `config.json`. A stored value goes to its registry pointer;
@@ -3144,6 +3146,38 @@ fn sync_unseeded_routes_marker(
     Ok(())
 }
 
+fn detect_removed_decision_route(
+    conn: &Connection,
+    document: &Value,
+    old_row: Option<&(String, i64)>,
+    new_value: &Value,
+) -> Result<Option<String>, (u16, String)> {
+    let mut before_doc = document.clone();
+    for setting in [&super::HARNESS_DECISION_ROUTE, &super::HARNESS_MODEL] {
+        if let Some(val) = stored_row(conn, setting.key)?
+            .and_then(|(text, _)| serde_json::from_str::<Value>(&text).ok())
+        {
+            set_at(&mut before_doc, setting.pointer, val);
+        }
+    }
+    let Some(decision_id) = crate::harness::decision::configured_route_id(&before_doc) else {
+        return Ok(None);
+    };
+    if let Some(val) = old_row.and_then(|(text, _)| serde_json::from_str::<Value>(text).ok()) {
+        set_at(&mut before_doc, HARNESS_ROUTES.pointer, val);
+    }
+    let was_in_chain = crate::harness::routes::chain(&before_doc)
+        .is_ok_and(|chain| chain.iter().any(|route| route.id == decision_id));
+    if !was_in_chain {
+        return Ok(None);
+    }
+    let mut after_doc = before_doc;
+    set_at(&mut after_doc, HARNESS_ROUTES.pointer, new_value.clone());
+    let now_in_chain = crate::harness::routes::chain(&after_doc)
+        .is_ok_and(|chain| chain.iter().any(|route| route.id == decision_id));
+    Ok((!now_in_chain).then_some(decision_id))
+}
+
 /// Sets one global setting: validated against the registry, then written with one audit row (`store`). The same value
 /// again writes no value and no audit row. A refused value leaves the stored value as it was.
 pub(crate) fn apply(
@@ -3758,13 +3792,24 @@ fn store(
                     }
                 }
                 return Ok((
-                    Ok(Applied { value, revision: *revision, changed: false, mirror_error: None }),
+                    Ok(Applied {
+                        value,
+                        revision: *revision,
+                        changed: false,
+                        mirror_error: None,
+                        removed_decision_route: None,
+                    }),
                     scrubbed_before || scrubbed_after,
                 ));
             }
         }
         validate_rollout_change(conn, document, [(setting, Some(&value))])?;
         validate_voice_emotion_refs_change(context, document, [(setting, Some(&value))])?;
+        let removed_decision_route = if setting.key == HARNESS_ROUTES.key {
+            detect_removed_decision_route(conn, document, old.as_ref(), &value)?
+        } else {
+            None
+        };
         let mut old = old;
         if setting.key == HARNESS_API_BASE_URL.key
             && scrub_old_endpoint_before_write(conn, &mut old, harness_key.as_deref(), actor)?
@@ -3781,7 +3826,13 @@ fn store(
         }
         validate_timing(conn, document, &[setting.key], None)?;
         Ok((
-            Ok(Applied { value, revision, changed: true, mirror_error: None }),
+            Ok(Applied {
+                value,
+                revision,
+                changed: true,
+                mirror_error: None,
+                removed_decision_route,
+            }),
             scrubbed_before || scrubbed_after,
         ))
     })?;
@@ -4267,6 +4318,7 @@ fn store_batch(
                             revision: *revision,
                             changed: false,
                             mirror_error: None,
+                            removed_decision_route: None,
                         },
                     ));
                     continue;
@@ -4286,6 +4338,7 @@ fn store_batch(
                     revision,
                     changed: true,
                     mirror_error: None,
+                    removed_decision_route: None,
                 },
             ));
         }

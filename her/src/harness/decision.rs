@@ -21,6 +21,7 @@ pub(crate) struct ChatterRequest {
     pub context_snippet: String,
     pub expected_generation: i64,
     pub route_id: String,
+    pub timeout: Duration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub(crate) struct AffinityScoreRequest {
     pub expected_generation: i64,
     pub expected_version: i64,
     pub route_id: String,
+    pub timeout: Duration,
     pub summary_input: String,
 }
 
@@ -256,35 +258,49 @@ impl GateShared {
         expected_generation: i64,
         expected_route_id: &str,
         raw_input: RawDecisionInput,
+        caller_timeout: Duration,
         system_prompt: &str,
     ) -> Option<String> {
-        let Ok(_permit) = self.semaphore.clone().try_acquire_owned() else {
+        let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
             return None;
         };
+        let caller_timeout = caller_timeout.clamp(
+            Duration::from_millis(1_000),
+            Duration::from_millis(15_000),
+        );
+        let started = tokio::time::Instant::now();
+        let prep_deadline = started + caller_timeout;
         let ctx_bg = context.clone();
         let scope_bg = canonical_scope.to_string();
         let route_bg = expected_route_id.to_string();
-        let prepared = tokio::task::spawn_blocking(move || {
-            prepare_call(
-                &ctx_bg,
-                kind,
-                &scope_bg,
-                expected_generation,
-                &route_bg,
-                raw_input,
-            )
-        })
+        let (permit, prepared) = tokio::time::timeout_at(
+            prep_deadline,
+            tokio::task::spawn_blocking(move || {
+                let prepared = prepare_call(
+                    &ctx_bg,
+                    kind,
+                    &scope_bg,
+                    expected_generation,
+                    &route_bg,
+                    raw_input,
+                );
+                (permit, prepared)
+            }),
+        )
         .await
-        .ok()
-        .flatten()?;
+        .ok()?
+        .ok()?;
+        let _permit = permit;
+        let prepared = prepared?;
 
+        let deadline = started + prepared.timeout.min(caller_timeout);
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
         let now_ms = crate::parity_clock::now_ms() as i64;
         if !self.reserve_rate_slot(context.runtime_root().to_path_buf(), canonical_scope, now_ms) {
             return None;
         }
-
-        let timeout = prepared.timeout;
-        let deadline = tokio::time::Instant::now() + timeout;
         let chain_cfg = crate::harness::routes::ChainConfig {
             context: context.clone(),
             route: prepared.route,
@@ -319,10 +335,11 @@ impl GateShared {
         };
         let mut cancel = crate::harness::routes::Cancellation::none();
         let mut executor = crate::harness::routes::ChainExecutor::new(chain_cfg);
-        let outcome = tokio::time::timeout(timeout, executor.next_answer(&mut adapter, &mut cancel))
-            .await
-            .ok()?
-            .ok()?;
+        let outcome =
+            tokio::time::timeout_at(deadline, executor.next_answer(&mut adapter, &mut cancel))
+                .await
+                .ok()?
+                .ok()?;
         let _ = prepared.route_id;
         Some(outcome.value)
     }
@@ -340,6 +357,7 @@ impl GateShared {
             req.expected_generation,
             &req.route_id,
             raw_input,
+            req.timeout,
             CHATTER_SYSTEM_PROMPT,
         )
         .await
@@ -366,6 +384,7 @@ impl GateShared {
                 req.expected_generation,
                 &req.route_id,
                 raw_input,
+                req.timeout,
                 AFFINITY_SYSTEM_PROMPT,
             )
             .await?;
@@ -459,14 +478,12 @@ impl GateShared {
             let mut current = req;
             loop {
                 if let Some(delta) = shared.evaluate_affinity_once(&context, &current).await {
-                    if delta != 0 {
-                        let ctx_bg = context.clone();
-                        let req_bg = current.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            persist_affinity_delta(&ctx_bg, &req_bg, delta);
-                        })
-                        .await;
-                    }
+                    let ctx_bg = context.clone();
+                    let req_bg = current.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        persist_affinity_delta(&ctx_bg, &req_bg, delta);
+                    })
+                    .await;
                 }
                 let next = {
                     let Ok(mut guard) = shared.state.lock() else {
@@ -640,9 +657,6 @@ fn prepare_call(
 }
 
 fn persist_affinity_delta(context: &RuntimeContext, req: &AffinityScoreRequest, delta: i32) {
-    if delta == 0 {
-        return;
-    }
     let Ok(cfg) = context.load_config_document() else {
         return;
     };
@@ -686,7 +700,7 @@ fn scrub_final(
     text: &str,
 ) -> String {
     let scrubbed = crate::model_view::scrub_secrets(text, secrets);
-    let scrubbed = crate::model_view::scrub_secrets(&scrubbed, session_tokens);
+    let scrubbed = crate::activity::mask_session_tokens(&scrubbed, session_tokens);
     crate::model_view::strip_from_model_text(&scrubbed, redacted_cfg)
 }
 
@@ -934,6 +948,7 @@ mod tests {
                     context_snippet: "".into(),
                     expected_generation: 1,
                     route_id: "".into(),
+                    timeout: timeout_from_config(&fx.cfg),
                 },
             )
             .await;
@@ -1004,6 +1019,7 @@ mod tests {
                     context_snippet: "recent context".into(),
                     expected_generation: 1,
                     route_id: "fast".into(),
+                    timeout: timeout_from_config(&fx.cfg),
                 },
             )
             .await;
@@ -1022,6 +1038,7 @@ mod tests {
                     context_snippet: "".into(),
                     expected_generation: 1,
                     route_id: "fast".into(),
+                    timeout: timeout_from_config(&fx.cfg),
                 },
             )
             .await;
@@ -1040,6 +1057,7 @@ mod tests {
                     context_snippet: "".into(),
                     expected_generation: 1,
                     route_id: "fast".into(),
+                    timeout: timeout_from_config(&fx.cfg),
                 },
             )
             .await;
@@ -1058,6 +1076,7 @@ mod tests {
                     context_snippet: "".into(),
                     expected_generation: 1,
                     route_id: "fast".into(),
+                    timeout: timeout_from_config(&fx.cfg),
                 },
             )
             .await;
@@ -1145,6 +1164,7 @@ mod tests {
             context_snippet: "".into(),
             expected_generation: 1,
             route_id: "fast".into(),
+            timeout: timeout_from_config(&fx.cfg),
         };
         assert!(!gate.evaluate_chatter_once(&fx.context, &req).await);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
@@ -1221,6 +1241,7 @@ mod tests {
             context_snippet: String::new(),
             expected_generation: 1,
             route_id: "fast".into(),
+            timeout: timeout_from_config(&fx.cfg),
         };
 
         gate.spawn_chatter_check(fx.context.clone(), make_req(1), tx.clone());
@@ -1329,6 +1350,7 @@ mod tests {
                     expected_generation: gen,
                     expected_version: 0,
                     route_id: "fast".into(),
+                    timeout: timeout_from_config(&fx.cfg),
                     summary_input: "friendly direct evaluation".into(),
                 },
             )
@@ -1344,6 +1366,7 @@ mod tests {
                 expected_generation: gen,
                 expected_version: 0,
                 route_id: "fast".into(),
+                timeout: timeout_from_config(&fx.cfg),
                 summary_input: "warm conversation SECRET_PHRASE_574".into(),
             },
         );
@@ -1368,6 +1391,7 @@ mod tests {
                 expected_generation: gen + 99,
                 expected_version: 1,
                 route_id: "fast".into(),
+                timeout: timeout_from_config(&fx.cfg),
                 summary_input: "stale generation follow-up".into(),
             },
         );
@@ -1416,6 +1440,7 @@ mod tests {
                 expected_generation: gen,
                 expected_version: pin_view.version,
                 route_id: "fast".into(),
+                timeout: timeout_from_config(&fx.cfg),
                 summary_input: "pinned check".into(),
             },
         );
@@ -1450,6 +1475,7 @@ mod tests {
                 expected_generation: gen,
                 expected_version: unpin_view.version,
                 route_id: "fast".into(),
+                timeout: timeout_from_config(&fx.cfg),
                 summary_input: "late backoff check".into(),
             },
         );
@@ -1478,6 +1504,264 @@ mod tests {
             .unwrap()
             .unwrap_or_default();
         assert!(!activity.contains("DISCARDED_REASON_PROSE_574"));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wrapped_session_tokens_are_masked_before_truncation_and_in_final_prompt() {
+        let mut fx = DecisionFixture::new(
+            "wrapped-token",
+            json!([{ "id": "fast", "model": "openai/gpt-4o-mini" }]),
+            json!({ "route": "fast", "timeoutMs": 3000 }),
+        )
+        .await;
+        let wrapped = "prefix synthetic-\n  agent-\ttok-574 suffix";
+        let scrubbed_chatter = scrub_prompt_input(&fx.context, wrapped, MAX_CHATTER_MESSAGE_CHARS);
+        assert!(
+            scrubbed_chatter.contains("***"),
+            "masked token expected: {scrubbed_chatter}"
+        );
+        assert!(!scrubbed_chatter.contains("tok-574"));
+        assert!(!scrubbed_chatter.contains("synthetic-agent"));
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let captured_srv = captured.clone();
+        let listener = fx.listener.take().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let req = read_req(&mut s).await;
+                captured_srv.lock().unwrap().push(req);
+                let body = json_ok_body(r#"{"wake":false}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let store = crate::memory::open_store(&fx.context, &fx.cfg).unwrap();
+        let gen = store.current_admission_generation("group:1001").unwrap().unwrap();
+        drop(store);
+
+        let prepared = prepare_call(
+            &fx.context,
+            DecisionKind::Affinity,
+            "group:1001",
+            gen,
+            "fast",
+            RawDecisionInput::Affinity {
+                summary_input: r#"Alice shared synthetic-agent-\ntok- 574"#.into(),
+            },
+        )
+        .unwrap();
+        assert!(!prepared.prompt_input.contains("574"));
+        assert!(!prepared.prompt_input.contains("synthetic-agent"));
+        assert!(prepared.prompt_input.contains("***"));
+
+        let gate = DecisionGate::new(4, 12);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        gate.spawn_chatter_check(
+            fx.context.clone(),
+            ChatterRequest {
+                canonical_scope: "group:1001".into(),
+                inbound_key: "ev-wrap".into(),
+                seq: 1,
+                sender_label: "Alice".into(),
+                message_text: wrapped.into(),
+                context_snippet: "synthetic-\n  agent-tok-574".into(),
+                expected_generation: gen,
+                route_id: "fast".into(),
+                timeout: timeout_from_config(&fx.cfg),
+            },
+            tx,
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!outcome.wake);
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body_text = reqs[0].to_string();
+        assert!(!body_text.contains("tok-574"), "token fragment leaked: {body_text}");
+        assert!(!body_text.contains("synthetic-agent"), "token prefix leaked: {body_text}");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn affinity_check_persists_neutral_zero_delta_interaction() {
+        let mut fx = DecisionFixture::new(
+            "neutral-delta",
+            json!([{ "id": "fast", "model": "openai/gpt-4o-mini" }]),
+            json!({ "route": "fast", "timeoutMs": 3000 }),
+        )
+        .await;
+        let listener = fx.listener.take().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let _ = read_req(&mut s).await;
+                let body = json_ok_body(r#"{"delta":0,"reason":"neutral check"}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let store = crate::memory::open_store(&fx.context, &fx.cfg).unwrap();
+        let gen = store.current_admission_generation("group:1001").unwrap().unwrap();
+        drop(store);
+
+        let gate = DecisionGate::new(4, 12);
+        gate.spawn_affinity_check(
+            fx.context.clone(),
+            AffinityScoreRequest {
+                person_id: "person-neutral".into(),
+                canonical_scope: "group:1001".into(),
+                interaction_id: "turn:neutral-1".into(),
+                expected_generation: gen,
+                expected_version: 0,
+                route_id: "fast".into(),
+                timeout: timeout_from_config(&fx.cfg),
+                summary_input: "ordinary neutral exchange".into(),
+            },
+        );
+        gate.wait_affinity_idle().await;
+
+        let store = crate::memory::open_store(&fx.context, &fx.cfg).unwrap();
+        let row = store
+            .for_reader("group:1001")
+            .affinity_for_person("person-neutral")
+            .unwrap();
+        assert_eq!(row.score, 50);
+        assert_eq!(row.version, 1, "neutral delta=0 must advance version and record interaction");
+        assert!(row.last_interaction_at > 0);
+        // Same interaction_id cannot apply a second time even if evaluated again.
+        let dup = store
+            .apply_automated_affinity_update("person-neutral", "group:1001", "turn:neutral-1", 2, gen, row.version)
+            .unwrap();
+        assert_eq!(
+            dup,
+            her_memory::AffinityUpdateOutcome::Rejected(
+                her_memory::AffinityRejectReason::DuplicateInteraction
+            )
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn decision_timeout_includes_blocking_prepare_call_and_skips_rate_slot() {
+        let mut fx = DecisionFixture::new(
+            "prep-timeout",
+            json!([{ "id": "fast", "model": "openai/gpt-4o-mini" }]),
+            json!({ "route": "fast", "timeoutMs": 2000 }),
+        )
+        .await;
+        let store = crate::memory::open_store(&fx.context, &fx.cfg).unwrap();
+        let gen = store.current_admission_generation("group:1001").unwrap().unwrap();
+        drop(store);
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let listener = fx.listener.take().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_req(&mut s).await;
+                let body = json_ok_body(r#"{"wake":true}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let restore_lock = fx
+            .context
+            .open_locked_file(RuntimeArea::Data, "locks/restore-writers.lock")
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(3500));
+            drop(restore_lock);
+        });
+
+        let gate = DecisionGate::new(1, 1);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let call_started = tokio::time::Instant::now();
+        gate.spawn_chatter_check(
+            fx.context.clone(),
+            ChatterRequest {
+                canonical_scope: "group:1001".into(),
+                inbound_key: "ev-slow-prep".into(),
+                seq: 1,
+                sender_label: "Alice".into(),
+                message_text: "hello".into(),
+                context_snippet: String::new(),
+                expected_generation: gen,
+                route_id: "fast".into(),
+                timeout: timeout_from_config(&fx.cfg),
+            },
+            tx,
+        );
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let elapsed = call_started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(2800),
+            "blocking prepare_call must abort at deadline before the 3500ms lock release (elapsed {elapsed:?})"
+        );
+        assert_eq!(
+            gate.semaphore.available_permits(),
+            0,
+            "permit must remain held while blocking prepare_call is still executing"
+        );
+        releaser.join().unwrap();
+        let permit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while gate.semaphore.available_permits() == 0
+            && tokio::time::Instant::now() < permit_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            gate.semaphore.available_permits(),
+            1,
+            "permit must be released once blocking prepare_call exits"
+        );
+        assert!(!first.wake);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "expired preparation must not dispatch a provider request"
+        );
+
+        // Immediately following call succeeds, proving rate slot was not burned by expired preparation.
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+        gate.spawn_chatter_check(
+            fx.context.clone(),
+            ChatterRequest {
+                canonical_scope: "group:1001".into(),
+                inbound_key: "ev-fast-after".into(),
+                seq: 2,
+                sender_label: "Alice".into(),
+                message_text: "hello again".into(),
+                context_snippet: String::new(),
+                expected_generation: gen,
+                route_id: "fast".into(),
+                timeout: timeout_from_config(&fx.cfg),
+            },
+            tx2,
+        );
+        let second = tokio::time::timeout(Duration::from_secs(5), rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(second.wake);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
         srv.abort();
     }
 }

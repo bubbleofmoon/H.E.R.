@@ -259,10 +259,22 @@ pub(crate) fn reset_conversation(
     let (applied, mirror_error) = write_store_with(context, false, &[], true, |conn, _| {
         let old = stored_row(conn, conversation, setting.key)?;
         if old.is_none() {
-            return Ok(Applied { value: Value::Null, revision: 0, changed: false, mirror_error: None });
+            return Ok(Applied {
+                value: Value::Null,
+                revision: 0,
+                changed: false,
+                mirror_error: None,
+                removed_decision_route: None,
+            });
         }
         let revision = record_change(conn, setting, conversation, old, None, actor, "reset")?;
-        Ok(Applied { value: Value::Null, revision, changed: true, mirror_error: None })
+        Ok(Applied {
+            value: Value::Null,
+            revision,
+            changed: true,
+            mirror_error: None,
+            removed_decision_route: None,
+        })
     })?;
     Ok(Applied { mirror_error, ..applied })
 }
@@ -281,11 +293,23 @@ fn store(
         let old = stored_row(conn, conversation, setting.key)?;
         if let Some((old_text, revision)) = &old {
             if *old_text == text {
-                return Ok(Applied { value, revision: *revision, changed: false, mirror_error: None });
+                return Ok(Applied {
+                    value,
+                    revision: *revision,
+                    changed: false,
+                    mirror_error: None,
+                    removed_decision_route: None,
+                });
             }
         }
         let revision = record_change(conn, setting, conversation, old, Some(&text), actor, source)?;
-        Ok(Applied { value, revision, changed: true, mirror_error: None })
+        Ok(Applied {
+            value,
+            revision,
+            changed: true,
+            mirror_error: None,
+            removed_decision_route: None,
+        })
     })?;
     Ok(Applied { mirror_error, ..applied })
 }

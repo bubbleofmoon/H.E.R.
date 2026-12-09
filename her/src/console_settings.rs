@@ -98,34 +98,21 @@ fn applied_reply(setting: &str, applied: crate::settings::Applied) -> Value {
     reply
 }
 
-fn active_decision_route_in_chain(context: &RuntimeContext) -> Option<String> {
-    let cfg = context.load_config().ok()?;
-    let id = crate::settings::HARNESS_DECISION_ROUTE
-        .read(&cfg)
-        .as_str()?
-        .to_string();
-    let chain = crate::harness::routes::chain(&cfg).ok()?;
-    chain.iter().any(|route| route.id == id).then_some(id)
-}
-
-fn attach_decision_route_warning(
+fn attach_removed_decision_route_warning(
     context: &RuntimeContext,
-    setting: &str,
-    prev_in_chain: Option<String>,
+    removed_id: &str,
     reply: &mut Value,
 ) {
-    if setting != crate::settings::HARNESS_ROUTES.key {
-        return;
-    }
-    let Some(prev_id) = prev_in_chain else {
-        return;
-    };
-    if active_decision_route_in_chain(context).as_deref() == Some(prev_id.as_str()) {
-        return;
-    }
+    #[cfg(test)]
+    assert!(
+        context
+            .open_locked_file(crate::runtime::RuntimeArea::Data, "locks/social-v2.lock")
+            .is_ok(),
+        "locks/social-v2.lock must be released before removed-route warning redaction runs"
+    );
     let shown_id = match crate::settings::route_redaction_material(context) {
         Ok((keys, hashes)) => {
-            crate::harness::routes::redact_credentials_and_hashes(&prev_id, &keys, &hashes)
+            crate::harness::routes::redact_credentials_and_hashes(removed_id, &keys, &hashes)
         }
         Err(_) => "[REDACTED]".to_string(),
     };
@@ -188,11 +175,9 @@ fn set(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     };
     let found = crate::settings::find(setting);
     confirmed(&fields, found)?;
+    let removed_decision_route = std::cell::RefCell::new(None);
     let commit = || -> Result<Value, (u16, String)> {
-        let prev_decision = (setting == crate::settings::HARNESS_ROUTES.key)
-            .then(|| active_decision_route_in_chain(context))
-            .flatten();
-        let applied = crate::settings::apply_checked_endpoint(
+        let mut applied = crate::settings::apply_checked_endpoint(
             context,
             setting,
             value,
@@ -200,18 +185,21 @@ fn set(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
             "console",
             expected_endpoint,
         )?;
-        let mut reply = applied_reply(setting, applied);
-        attach_decision_route_warning(context, setting, prev_decision, &mut reply);
-        Ok(reply)
+        *removed_decision_route.borrow_mut() = applied.removed_decision_route.take();
+        Ok(applied_reply(setting, applied))
     };
-    if found.is_some_and(|found| found.access()) {
+    let mut reply = if found.is_some_and(|found| found.access()) {
         let change = crate::settings::Change::Set { key: setting, value };
-        return caller
-            .with_authority(|authority| access_change(context, authority, &change, commit));
+        caller.with_authority(|authority| access_change(context, authority, &change, commit))?
+    } else {
+        caller.with_authority(|authority| {
+            crate::config_tx::commit_setting_write(context, authority, commit)
+        })?
+    };
+    if let Some(removed_id) = removed_decision_route.into_inner() {
+        attach_removed_decision_route_warning(context, &removed_id, &mut reply);
     }
-    caller.with_authority(|authority| {
-        crate::config_tx::commit_setting_write(context, authority, commit)
-    })
+    Ok(reply)
 }
 
 /// `{"settings": {"memory.digest.time": ..., "backup.time": ..., "memory.digest.checkMinute": ...}}`:
@@ -258,23 +246,24 @@ fn reset(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let setting = setting_field(&fields)?;
     let found = crate::settings::find(setting);
     confirmed(&fields, found)?;
+    let removed_decision_route = std::cell::RefCell::new(None);
     let commit = || -> Result<Value, (u16, String)> {
-        let prev_decision = (setting == crate::settings::HARNESS_ROUTES.key)
-            .then(|| active_decision_route_in_chain(context))
-            .flatten();
-        let applied = crate::settings::reset(context, setting, "administrator")?;
-        let mut reply = applied_reply(setting, applied);
-        attach_decision_route_warning(context, setting, prev_decision, &mut reply);
-        Ok(reply)
+        let mut applied = crate::settings::reset(context, setting, "administrator")?;
+        *removed_decision_route.borrow_mut() = applied.removed_decision_route.take();
+        Ok(applied_reply(setting, applied))
     };
-    if found.is_some_and(|found| found.access()) {
+    let mut reply = if found.is_some_and(|found| found.access()) {
         let change = crate::settings::Change::Reset { key: setting };
-        return caller
-            .with_authority(|authority| access_change(context, authority, &change, commit));
+        caller.with_authority(|authority| access_change(context, authority, &change, commit))?
+    } else {
+        caller.with_authority(|authority| {
+            crate::config_tx::commit_setting_write(context, authority, commit)
+        })?
+    };
+    if let Some(removed_id) = removed_decision_route.into_inner() {
+        attach_removed_decision_route_warning(context, &removed_id, &mut reply);
     }
-    caller.with_authority(|authority| {
-        crate::config_tx::commit_setting_write(context, authority, commit)
-    })
+    Ok(reply)
 }
 
 /// `{"entry": <history entry id>}`, plus `"confirm": true` when the entry's setting is a security setting; the reply
@@ -353,4 +342,96 @@ fn history(context: &RuntimeContext, query: &HashMap<String, String>) -> Result<
 
 fn failure(status: u16, message: &str) -> (u16, &'static str, String) {
     (status, JSON_TYPE, json!({"ok": false, "error": message}).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::RuntimeArea;
+
+    #[test]
+    fn route_removal_warning_runs_after_social_gate_release_for_set_and_reset() {
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-583-warn-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "synthetic-583-warn-token",
+            "harness": {
+                "routes": [
+                    { "id": "main", "model": "anthropic/claude-3-5-sonnet" },
+                    { "id": "fast", "model": "openai/gpt-4o-mini" }
+                ],
+                "decision": { "route": "fast" }
+            }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("config/harness-api-key"), "synthetic-key-583").unwrap();
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+
+        let context = RuntimeContext::from_root(&root).unwrap();
+        // Resetting harness.routes while harness.decision.route == "fast" must warn without nested store reads.
+        let (status, _, body, _) = route(
+            AdminCaller::new(&context),
+            "POST",
+            "/api/settings/reset",
+            &HashMap::new(),
+            &json!({"setting": "harness.routes"}).to_string(),
+        );
+        assert_eq!(status, 200, "{body}");
+        let reset_reply: Value = serde_json::from_str(&body).unwrap();
+        let warnings = reset_reply["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].as_str().unwrap().contains("fast"));
+
+        // Restore both routes -> no removal warning.
+        let (status, _, body, _) = route(
+            AdminCaller::new(&context),
+            "POST",
+            "/api/settings/set",
+            &HashMap::new(),
+            &json!({
+                "setting": "harness.routes",
+                "value": [
+                    { "id": "main", "model": "anthropic/claude-3-5-sonnet" },
+                    { "id": "fast", "model": "openai/gpt-4o-mini" }
+                ]
+            })
+            .to_string(),
+        );
+        assert_eq!(status, 200, "{body}");
+        let restored: Value = serde_json::from_str(&body).unwrap();
+        assert!(restored.get("warnings").is_none());
+
+        // Dropping "fast" via set must emit the warning and leave locks/social-v2.lock released.
+        let (status, _, body, _) = route(
+            AdminCaller::new(&context),
+            "POST",
+            "/api/settings/set",
+            &HashMap::new(),
+            &json!({
+                "setting": "harness.routes",
+                "value": [{ "id": "main", "model": "anthropic/claude-3-5-sonnet" }]
+            })
+            .to_string(),
+        );
+        assert_eq!(status, 200, "{body}");
+        let set_reply: Value = serde_json::from_str(&body).unwrap();
+        let warnings = set_reply["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].as_str().unwrap().contains("fast"));
+        assert!(context
+            .open_locked_file(RuntimeArea::Data, "locks/social-v2.lock")
+            .is_ok());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
