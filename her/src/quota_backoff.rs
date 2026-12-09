@@ -384,11 +384,17 @@ pub(crate) fn is_daily_cap_exceeded(
     let cap = crate::settings::QUOTA_BACKOFF_DAILY_TOKENS_CAP
         .integer(cfg)
         .max(0) as u64;
-    let tokens_today = crate::harness::usage::daily_tokens_for_day(context, cfg, now_ms);
-    DailyCapStatus {
-        exceeded: cap > 0 && tokens_today >= cap,
-        tokens_today,
-        cap,
+    match crate::harness::usage::daily_tokens_for_day_checked(context, cfg, now_ms) {
+        Ok(tokens_today) => DailyCapStatus {
+            exceeded: cap > 0 && tokens_today >= cap,
+            tokens_today,
+            cap,
+        },
+        Err(_) => DailyCapStatus {
+            exceeded: cap > 0,
+            tokens_today: 0,
+            cap,
+        },
     }
 }
 
@@ -896,6 +902,36 @@ mod tests {
         assert_eq!(json_view["dailyTokensToday"], json!(110));
         assert_eq!(json_view["dailyTokensCap"], json!(100));
         assert!(!json_view.to_string().contains("synthetic-test-key-m2"));
+    }
+
+    #[test]
+    fn unreadable_usage_ledger_fails_closed_under_daily_cap_and_blocks_decision_route() {
+        let uncapped_cfg = json!({
+            "harness": {
+                "routes": [{ "id": "fast", "model": "openai/gpt-4o-mini" }],
+                "decision": { "route": "fast" }
+            }
+        });
+        let fixture = Fixture::new("qb-unreadable", uncapped_cfg.clone());
+        let now_ms = 1_765_000_000_000i64;
+        std::fs::create_dir_all(fixture.root.join("data/token-usage-rust.jsonl")).unwrap();
+
+        let uncapped = is_daily_cap_exceeded(&fixture.context, &uncapped_cfg, now_ms);
+        assert!(!uncapped.exceeded);
+
+        let capped_cfg = json!({
+            "harness": {
+                "routes": [{ "id": "fast", "model": "openai/gpt-4o-mini" }],
+                "decision": { "route": "fast" }
+            },
+            "socialV2": { "quotaBackoff": { "dailyTokensCap": 100 } }
+        });
+        let capped = is_daily_cap_exceeded(&fixture.context, &capped_cfg, now_ms);
+        assert!(capped.exceeded, "unreadable ledger must fail closed when dailyTokensCap > 0");
+        assert!(
+            crate::harness::decision::is_decision_route_throttled(&fixture.context, &capped_cfg, "fast", now_ms),
+            "decision route admission must fail closed when usage ledger is unreadable under cap"
+        );
     }
 
     #[test]

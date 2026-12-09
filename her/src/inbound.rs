@@ -270,6 +270,8 @@ struct SharedInner {
     busy_retries: AtomicUsize,
     #[cfg(test)]
     busy_notified: tokio::sync::Notify,
+    #[cfg(test)]
+    fail_mark_handled: AtomicUsize,
 }
 
 struct InFlightGuard(Arc<SharedInner>);
@@ -337,6 +339,8 @@ impl SharedJournal {
             busy_retries: AtomicUsize::new(0),
             #[cfg(test)]
             busy_notified: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            fail_mark_handled: AtomicUsize::new(0),
         }))
     }
 
@@ -519,7 +523,25 @@ impl SharedJournal {
             .await
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_mark_handled(&self, count: usize) {
+        self.0.fail_mark_handled.store(count, Ordering::Release);
+    }
+
     pub async fn mark_handled(&self, keys: Vec<String>, now: i64) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            let prev = self.0.fail_mark_handled.load(Ordering::Acquire);
+            if prev > 0
+                && self
+                    .0
+                    .fail_mark_handled
+                    .compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return Err("injected mark_handled failure".to_string());
+            }
+        }
         self.run_retryable(move |j| j.mark_handled_inner(&keys, now))
             .await
     }
