@@ -1236,23 +1236,58 @@ function Assert-TreePrivateAcl([string]$TargetPath, [string]$What) {
     if ($foreign.Count -gt 0) { Stop-Failed ($What + ' file grants access to another account: ' + $f.FullName) }
   }
 }
-function Confirm-QuarantineDestinations([object[]]$Moves, [string]$QuarantineRoot, [string]$ArchiveRoot) {
+function Test-SinglePathSegment([string]$Segment) {
+  if ([string]::IsNullOrWhiteSpace($Segment)) { return $false }
+  if ($Segment -eq '.' -or $Segment -eq '..') { return $false }
+  if ($Segment.Trim() -cne $Segment -or $Segment.EndsWith('.')) { return $false }
+  if ($Segment.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) { return $false }
+  return ($Segment -ceq [IO.Path]::GetFileName($Segment))
+}
+function Confirm-QuarantineDestinations([object[]]$Moves, [string]$QuarantineRoot, [string]$ArchiveRoot, [string]$InstallRoot, [string]$DshHome) {
+  $qRootNorm = Resolve-NormalPath $QuarantineRoot
+  $aRootNorm = Resolve-NormalPath $ArchiveRoot
+  $installNorm = Resolve-NormalPath $InstallRoot
+  $dshNorm = Resolve-NormalPath $DshHome
+  $bridgeFromNorm = Resolve-NormalPath (Join-Path $installNorm 'qq-bridge')
   foreach ($m in @($Moves)) {
     $kind = [string]$m.Kind
     $toRaw = [string]$m.To
+    $fromRaw = [string]$m.From
     $label = [string]$m.Label
+    if (-not (Test-SinglePathSegment $label)) { Stop-Failed ('recorded move has invalid label component: ' + $label) }
+    if (-not $fromRaw) { Stop-Failed ('recorded move lacks source path for ' + $label) }
     if (-not $toRaw) { Stop-Failed ('recorded move lacks destination path for ' + $label) }
+    $from = Resolve-NormalPath $fromRaw
     $to = Resolve-NormalPath $toRaw
+    $expectedFrom = ''
     $expectedTo = ''
     if ($kind -ceq 'archive' -and $label -ceq 'data') {
-      $expectedTo = Join-Path $ArchiveRoot 'data'
+      if (-not ((Test-Within $to $aRootNorm) -and ($to -ine $aRootNorm))) {
+        Stop-Failed ('recorded archive destination lies outside ArchiveRoot: ' + $to)
+      }
+      $expectedFrom = Resolve-NormalPath (Join-Path $installNorm 'data')
+      $expectedTo = Resolve-NormalPath (Join-Path $aRootNorm 'data')
     } elseif ($kind -ceq 'quarantine') {
-      $sub = if ($label -ieq 'qq-bridge') { 'qq-bridge' } elseif ($label -ieq 'profile-dsh') { 'profile-dsh' } else { 'root\' + $label }
-      $expectedTo = Join-Path $QuarantineRoot $sub
+      if (-not ((Test-Within $to $qRootNorm) -and ($to -ine $qRootNorm))) {
+        Stop-Failed ('recorded quarantine destination lies outside QuarantineRoot: ' + $to)
+      }
+      if ($from -ieq $bridgeFromNorm -and $label -ieq 'qq-bridge') {
+        $expectedFrom = $bridgeFromNorm
+        $expectedTo = Resolve-NormalPath (Join-Path $qRootNorm 'qq-bridge')
+      } elseif ($from -ieq $dshNorm -and $label -ceq 'profile-dsh') {
+        $expectedFrom = $dshNorm
+        $expectedTo = Resolve-NormalPath (Join-Path $qRootNorm 'profile-dsh')
+      } else {
+        $expectedFrom = Resolve-NormalPath (Join-Path $installNorm $label)
+        $expectedTo = Resolve-NormalPath (Join-Path (Join-Path $qRootNorm 'root') $label)
+      }
     } else {
       Stop-Failed ('unexpected move kind/label in state.json: ' + $kind + '/' + $label)
     }
-    if ($to -ine (Resolve-NormalPath $expectedTo)) {
+    if ($from -ine $expectedFrom) {
+      Stop-Failed ('recorded source does not match expected mapping for ' + $label + ': ' + $from)
+    }
+    if ($to -ine $expectedTo) {
       Stop-Failed ('recorded destination does not match expected mapping for ' + $label + ': ' + $to)
     }
     Assert-NoLinkAbove $to ('recorded destination ' + $label)
@@ -1329,7 +1364,7 @@ function Invoke-Quarantine {
       }
       Save-State
       $script:MutationStarted = $true
-      Confirm-QuarantineDestinations @($reconciledMoves) $plan.QuarantineRoot $plan.ArchiveRoot
+      Confirm-QuarantineDestinations @($reconciledMoves) $plan.QuarantineRoot $plan.ArchiveRoot $plan.Root $plan.DshHome
       $script:State.QuarantineComplete = $true
       Save-State
       Write-Step ('QUARANTINE DONE (finalized resumed state); state file ' + $script:StatePath)
@@ -1428,8 +1463,9 @@ function Invoke-Quarantine {
 
   # 3. Move qq-bridge and profile-dsh (plus other non-keep items) to quarantine, hardening all moved trees
   $bridgeItem = @($plan.QuarantineItems | Where-Object { $_.Label -ieq 'qq-bridge' })
-  $dshItem = @($plan.QuarantineItems | Where-Object { $_.Label -ieq 'profile-dsh' })
-  $others = @($plan.QuarantineItems | Where-Object { $_.Label -ine 'qq-bridge' -and $_.Label -ine 'profile-dsh' })
+  $dshFromNorm = Resolve-NormalPath $plan.DshHome
+  $dshItem = @($plan.QuarantineItems | Where-Object { (Resolve-NormalPath $_.From) -ieq $dshFromNorm })
+  $others = @($plan.QuarantineItems | Where-Object { $_.Label -ine 'qq-bridge' -and ((Resolve-NormalPath $_.From) -ine $dshFromNorm) })
   $ordered = @($bridgeItem) + @($dshItem) + @($others)
 
   foreach ($item in $ordered) {
@@ -1448,7 +1484,7 @@ function Invoke-Quarantine {
   }
 
   # Final destination presence, ancestor, and ACL verification before certifying completion
-  Confirm-QuarantineDestinations @($script:State.Moves) $plan.QuarantineRoot $plan.ArchiveRoot
+  Confirm-QuarantineDestinations @($script:State.Moves) $plan.QuarantineRoot $plan.ArchiveRoot $plan.Root $plan.DshHome
 
   $script:State.QuarantineComplete = $true
   Save-State
@@ -1649,6 +1685,23 @@ function Invoke-SelfTest {
   Assert-SelfTest (Test-ContainsLegacyReference 'path: C:/qqbot/qq-bridge/x' @()) 'qq-bridge forward slash detected'
   Assert-SelfTest (Test-ContainsLegacyReference '{"p":"C:\\qqbot-rust\\r"}' @('C:\qqbot-rust')) 'escaped json legacy path detected'
   Assert-SelfTest (-not (Test-ContainsLegacyReference 'C:\qqbot\runtime\user\dsh\bundles\b' @('C:\qqbot-rust'))) 'new layout clean'
+
+  Assert-SelfTest (Test-SinglePathSegment 'SnowLuma') 'single path segment accepted'
+  Assert-SelfTest (-not (Test-SinglePathSegment '..\escape')) 'parent traversal label rejected'
+  Assert-SelfTest (-not (Test-SinglePathSegment 'a\b')) 'multi-segment label rejected'
+  Assert-SelfTest (-not (Test-SinglePathSegment '..')) 'dot-dot label rejected'
+
+  $travRefused = $false
+  try {
+    Confirm-QuarantineDestinations @([pscustomobject]@{ Kind = 'quarantine'; Label = '..\escape'; From = 'C:\qqbot\SnowLuma'; To = 'C:\escape' }) 'C:\qqbot-quarantine' 'C:\qqbot-archive' 'C:\qqbot' 'C:\profile\.dsh'
+  } catch { $travRefused = $true }
+  Assert-SelfTest $travRefused 'malformed traversal label refused by destination verifier'
+
+  $outsideRefused = $false
+  try {
+    Confirm-QuarantineDestinations @([pscustomobject]@{ Kind = 'quarantine'; Label = 'SnowLuma'; From = 'C:\qqbot\SnowLuma'; To = 'C:\outside\SnowLuma' }) 'C:\qqbot-quarantine' 'C:\qqbot-archive' 'C:\qqbot' 'C:\profile\.dsh'
+  } catch { $outsideRefused = $true }
+  Assert-SelfTest $outsideRefused 'outside QuarantineRoot destination refused by destination verifier'
 
   Write-Step ('PASS self-test: ' + $script:SelfChecks + ' checks')
 }

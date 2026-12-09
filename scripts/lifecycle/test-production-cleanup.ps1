@@ -243,6 +243,7 @@ try {
   [void](New-Item -ItemType Junction -Path (Join-Path $dshHome 'plugins\qq-mode-console') -Target (Join-Path $root 'qq-bridge\plugins\qq-mode-console'))
   Write-Fixture (Join-Path $dshHome 'secret.json') '{"token":"fixture"}'
   Write-Fixture (Join-Path $root 'SnowLuma\config\snowluma.json') '{"legacy":true}'
+  Write-Fixture (Join-Path $root 'profile-dsh\root-item.txt') 'root-profile-dsh-collision-check'
   Write-Fixture (Join-Path $root 'move-67-attempt-1\runtime\data\memory.db') 'attempt-unique-memory-db'
   Write-Fixture (Join-Path $root 'move-67-attempt-1\runtime\data\memory.db-wal') 'attempt-unique-memory-wal'
   Write-Fixture (Join-Path $root 'move-67-attempt-1\backups\unique-attempt-backup.zip') 'attempt-unique-backup-zip'
@@ -477,6 +478,31 @@ try {
     $qForeign = @($qAcl.Access | Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-545' })
     Assert-True ($qAcl.AreAccessRulesProtected -and $qForeign.Count -eq 0) ('S3: child ACL still grants Users access: ' + $qSensitive)
   }
+  Assert-True ([IO.File]::ReadAllText((Join-Path $quarantine 'root\profile-dsh\root-item.txt')) -ceq 'root-profile-dsh-collision-check') 'S3: <root>\profile-dsh must quarantine under root\profile-dsh'
+  Assert-True (Test-Path -LiteralPath (Join-Path $quarantine 'profile-dsh\secret.json')) 'S3: profile .dsh must quarantine under profile-dsh'
+
+  # Forged traversal Label/To in state.json must fail resume BEFORE hardening any outside directory ACL
+  $outsideDir = Join-Path $fixtureRootPath 'outside-escape-target'
+  $outsideFile = Join-Path $outsideDir 'keep-acl.txt'
+  Write-Fixture $outsideFile 'must-not-touch-acl'
+  $outAcl = [IO.File]::GetAccessControl($outsideFile)
+  $outAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($usersSid, [Security.AccessControl.FileSystemRights]::Read, [Security.AccessControl.AccessControlType]::Allow))
+  [IO.File]::SetAccessControl($outsideFile, $outAcl)
+  $badTravState = Join-Path $fixtureRootPath 'tampered-traversal-state.json'
+  $travObj = [IO.File]::ReadAllText($completedState) | ConvertFrom-Json
+  $travObj.Moves = @($travObj.Moves) + @([pscustomobject]@{
+    Label = '..\outside-escape-target'
+    From = (Join-Path $root 'outside-escape-target')
+    To = $outsideDir
+    Kind = 'quarantine'
+  })
+  Write-FixtureJson $badTravState $travObj
+  $goTrav = Write-GoFile 'QUARANTINE'
+  $s3Trav = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-StateFile', $badTravState, '-OwnerGoFile', $goTrav)) 'S3-traversal-label-refused'
+  Assert-Run $s3Trav 2 'invalid label component' 'S3-traversal-label-refused'
+  $outAclAfter = Get-Acl -LiteralPath $outsideFile
+  $outForeignAfter = @($outAclAfter.Access | Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-545' })
+  Assert-True ($outForeignAfter.Count -gt 0) 'S3-traversal-label-refused: outside directory ACL was modified!'
   Assert-True ((Get-FileSha (Join-Path $archive 'data\memory.db')) -ceq $oldDataSha) 'S3: archived data\memory.db missing or altered'
   # Even though live runtime\data\memory.db matched attempt-1 memory.db bytes, legacy attempt-1 DB was still preserved!
   Assert-True ((Get-FileSha (Join-Path $archive 'preserved\move-67-attempt-1\runtime\data\memory.db')) -ceq $attMemSha) 'S3: attempt memory.db skipped (must not rely on live runtime)'
@@ -606,6 +632,7 @@ try {
   Assert-True ((Get-FileSha (Join-Path $root 'backups\live-backup.zip')) -ceq $liveZipSha) 'S4: live backup zip lost'
   Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'qq-bridge'))) 'S4: qq-bridge still in root'
   Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'SnowLuma'))) 'S4: SnowLuma still in root'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'profile-dsh'))) 'S4: profile-dsh still in root'
   Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'move-67-attempt-1'))) 'S4: attempt folder still in root'
   Assert-True (Test-Path -LiteralPath (Join-Path $root 'current\her-cli.exe')) 'S4: current\her-cli.exe lost'
 
