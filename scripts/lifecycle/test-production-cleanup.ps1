@@ -351,6 +351,26 @@ try {
     Assert-Run $s1BadUtf8 1 'live DSH workspace file could not be read as UTF-8' 'S1-dsh-bad-utf8'
   } finally { Remove-Item -LiteralPath $liveBadUtf8 -Force }
 
+  # BOM-prefixed invalid UTF-8 must also fail strict UTF-8 decoding
+  [IO.File]::WriteAllBytes($liveBadUtf8, [byte[]](0xEF, 0xBB, 0xBF, 0xFF, 0xFE))
+  try {
+    $s1BadUtf8Bom = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory')) 'S1-dsh-bad-utf8-bom'
+    Assert-Run $s1BadUtf8Bom 1 'live DSH workspace file could not be read as UTF-8' 'S1-dsh-bad-utf8-bom'
+  } finally { Remove-Item -LiteralPath $liveBadUtf8 -Force }
+
+  # Junction at runtime\user\dsh root itself must block Inventory
+  $liveDshRoot = Join-Path $root 'runtime\user\dsh'
+  $liveDshMoved = Join-Path $fixtureRootPath 'dsh-root-saved'
+  [IO.Directory]::Move($liveDshRoot, $liveDshMoved)
+  [void](New-Item -ItemType Junction -Path $liveDshRoot -Target $dshHome)
+  try {
+    $s1DshRootLink = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory')) 'S1-dsh-root-link'
+    Assert-Run $s1DshRootLink 1 'live DSH workspace root' 'S1-dsh-root-link'
+  } finally {
+    [IO.Directory]::Delete($liveDshRoot)
+    [IO.Directory]::Move($liveDshMoved, $liveDshRoot)
+  }
+
   # Standalone empty bundle references without inventory.json must be rejected
   $badInvDir = Join-Path $fixtureRootPath 'bad-inv'
   Write-Fixture (Join-Path $badInvDir 'dsh-other-bundle-references.txt') ''
@@ -501,13 +521,26 @@ try {
   Assert-Run $s3Preserve2 0 'QUARANTINE DONE' 'S3-preserve-retry-v2'
   $completedState = @(Get-ChildItem -LiteralPath $evidence -Recurse -Filter 'state.json' | Sort-Object -Property FullName -Descending)[0].FullName
 
+  # $nothingLeft resume branch must require owner confirmation before touching ACLs
+  $s3ResumeConfirm = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-StateFile', $completedState, '-RehearsalConfirm')) 'S3-resume-wrong-confirm' 'NOPE'
+  Assert-Run $s3ResumeConfirm 1 'the owner did not confirm' 'S3-resume-wrong-confirm'
+
+  # Recreated attempt directory reusing move-67-attempt-1 name must be refused by Delete
+  $lateAttemptSame = Join-Path $root 'move-67-attempt-1'
+  Write-Fixture (Join-Path $lateAttemptSame 'note.txt') 'recreated-same-attempt'
+  $goLateSame = Write-GoFile 'DELETE'
+  try {
+    $s3LateSame = Invoke-Cleanup ($baseArgs + @('-Mode', 'Delete', '-StateFile', $completedState, '-OwnerGoFile', $goLateSame, '-LegacyTaskNames', $legacyArg)) 'S3-recreated-same-attempt'
+    Assert-Run $s3LateSame 1 'unquarantined move-67-attempt-*' 'S3-recreated-same-attempt'
+  } finally { Remove-Item -LiteralPath $lateAttemptSame -Recurse -Force }
+
   # A new move-67-attempt-* appearing after Quarantine completed must be refused by Delete
   $lateAttempt = Join-Path $root 'move-67-attempt-999'
   Write-Fixture (Join-Path $lateAttempt 'note.txt') 'new-attempt-after-quarantine'
   $goLateAttempt = Write-GoFile 'DELETE'
   try {
     $s3LateAttempt = Invoke-Cleanup ($baseArgs + @('-Mode', 'Delete', '-StateFile', $completedState, '-OwnerGoFile', $goLateAttempt, '-LegacyTaskNames', $legacyArg)) 'S3-late-attempt-refused'
-    Assert-Run $s3LateAttempt 1 'attempt folder appeared after Quarantine completed' 'S3-late-attempt-refused'
+    Assert-Run $s3LateAttempt 1 'unquarantined move-67-attempt-*' 'S3-late-attempt-refused'
   } finally { Remove-Item -LiteralPath $lateAttempt -Recurse -Force }
 
   # S4: Reparse-safe deletion (nested junction inside recorded move dir; file symlink when elevated) + Delete completion
@@ -529,9 +562,18 @@ try {
     Write-Host '  S4 file-symlink: skipped (non-elevated account)'
   }
 
+  # Extra unrelated folder injected into state ExternalDeleteTargets must NOT be deleted by Delete
+  $extraKeepDir = Join-Path $fixtureRootPath 'extra-not-in-plan'
+  Write-Fixture (Join-Path $extraKeepDir 'keep.txt') 'must-survive'
+  $tamperedState = Join-Path $fixtureRootPath 'tampered-state.json'
+  $stateObj = [IO.File]::ReadAllText($completedState) | ConvertFrom-Json
+  $stateObj.ExternalDeleteTargets = @($stateObj.ExternalDeleteTargets) + @($extraKeepDir)
+  Write-FixtureJson $tamperedState $stateObj
+
   $goDel = Write-GoFile 'DELETE'
-  $s4Delete = Invoke-Cleanup ($baseArgs + @('-Mode', 'Delete', '-StateFile', $completedState, '-OwnerGoFile', $goDel, '-LegacyTaskNames', $legacyArg)) 'S4-delete'
+  $s4Delete = Invoke-Cleanup ($baseArgs + @('-Mode', 'Delete', '-StateFile', $tamperedState, '-OwnerGoFile', $goDel, '-LegacyTaskNames', $legacyArg)) 'S4-delete'
   Assert-Run $s4Delete 0 'DELETE DONE' 'S4-delete'
+  Assert-True ([IO.File]::ReadAllText((Join-Path $extraKeepDir 'keep.txt')) -ceq 'must-survive') 'S4: extra state ExternalDeleteTargets entry was deleted!'
 
   Assert-True (-not (Test-Path -LiteralPath $quarantine)) 'S4: quarantine root still exists'
   Assert-True (-not (Test-Path -LiteralPath $oldRuntime)) 'S4: oldRuntime still exists'

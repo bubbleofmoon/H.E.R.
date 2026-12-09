@@ -219,6 +219,23 @@ function Write-Log([string]$Text) {
 function Write-Utf8([string]$Path, [string]$Text) {
   [IO.File]::WriteAllText($Path, $Text, [Text.UTF8Encoding]::new($false))
 }
+function Read-StrictUtf8([string]$Path) {
+  $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+  try {
+    if ($stream.Length -gt 512MB) { throw ([IO.IOException]::new('file exceeds 512 MiB limit')) }
+    $len = [int]$stream.Length
+    $bytes = New-Object byte[] $len
+    $read = 0
+    while ($read -lt $len) {
+      $got = $stream.Read($bytes, $read, $len - $read)
+      if ($got -le 0) { break }
+      $read += $got
+    }
+  } finally { $stream.Dispose() }
+  $offset = 0
+  if ($read -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $offset = 3 }
+  return [Text.UTF8Encoding]::new($false, $true).GetString($bytes, $offset, $read - $offset)
+}
 function Read-Text([string]$Path) {
   $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
   try { return ([IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false, $true), $true)).ReadToEnd() }
@@ -708,12 +725,16 @@ function Collect-UniqueArtifacts([object[]]$Sources, [hashtable]$KnownHashes) {
   }
   return ,$toArchive
 }
+function Format-ArchiveCopyPath([string]$ArchiveRoot, [string]$SourceLabel, [string]$RelativePath, [int]$Version = 1) {
+  $suffix = if ($Version -le 1) { '' } else { '-v' + $Version }
+  return (Join-Path $ArchiveRoot ('preserved\' + $SourceLabel + $suffix + '\' + $RelativePath))
+}
 function Resolve-ArchiveCopyTarget([string]$ArchiveRoot, [string]$SourceLabel, [string]$RelativePath, [string]$Sha256) {
-  $baseDest = Join-Path $ArchiveRoot ('preserved\' + $SourceLabel + '\' + $RelativePath)
+  $baseDest = Format-ArchiveCopyPath $ArchiveRoot $SourceLabel $RelativePath 1
   if (-not (Test-Present $baseDest)) { return $baseDest }
   if ((Get-FileSha $baseDest) -ceq $Sha256) { return '' }
   for ($n = 2; $n -lt 999; $n++) {
-    $candidate = Join-Path $ArchiveRoot ('preserved\' + $SourceLabel + '-v' + $n + '\' + $RelativePath)
+    $candidate = Format-ArchiveCopyPath $ArchiveRoot $SourceLabel $RelativePath $n
     if (-not (Test-Present $candidate)) { return $candidate }
     if ((Get-FileSha $candidate) -ceq $Sha256) { return '' }
   }
@@ -1092,28 +1113,32 @@ function Get-CleanupPlan {
     }
     # Always verify live DSH workspace (excluding historical conversation sessions/) has zero legacy links or text
     $newDsh = Join-Path $script:Root 'runtime\user\dsh'
-    if (Test-Path -LiteralPath $newDsh -PathType Container) {
+    if (Test-Present $newDsh) {
       $dshWalk = Walk-NoFollow $newDsh -SkipTopSubdirs @('sessions')
-      $scanTargets = @($plan.DshHome, (Join-Path $script:Root 'qq-bridge'), $plan.OldRuntimeFolder)
-      foreach ($lnk in $dshWalk.Links) {
-        $lnkTarget = Get-LinkTarget $lnk.FullName
-        if (-not $lnkTarget -or (Test-ContainsPathReference $lnkTarget $scanTargets)) {
-          Add-Blocker ('live DSH workspace contains a link to a legacy or invalid target: ' + $lnk.Name)
+      if ($dshWalk.StartIsLink) {
+        Add-Blocker 'live DSH workspace root (runtime\user\dsh) is a junction or link'
+      } else {
+        $scanTargets = @($plan.DshHome, (Join-Path $script:Root 'qq-bridge'), $plan.OldRuntimeFolder)
+        foreach ($lnk in $dshWalk.Links) {
+          $lnkTarget = Get-LinkTarget $lnk.FullName
+          if (-not $lnkTarget -or (Test-ContainsPathReference $lnkTarget $scanTargets)) {
+            Add-Blocker ('live DSH workspace contains a link to a legacy or invalid target: ' + $lnk.Name)
+          }
         }
-      }
-      $binaryExts = @('.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.woff', '.woff2', '.ttf', '.wasm', '.node', '.exe', '.dll', '.pdb', '.db', '.zip', '.gz')
-      foreach ($f in $dshWalk.Files) {
-        if ($binaryExts -contains $f.Extension.ToLowerInvariant()) { continue }
-        $txt = $null
-        $readErr = ''
-        try { $txt = Read-Text $f.FullName }
-        catch { $readErr = [string]$_.Exception.Message }
-        if ($readErr) {
-          Add-Blocker ('live DSH workspace file could not be read as UTF-8: ' + $f.Name)
-          continue
-        }
-        if ($null -ne $txt -and (Test-ContainsLegacyReference $txt $scanTargets)) {
-          Add-Blocker ('live DSH workspace still references legacy bundle, old DSH home, or old runtime: ' + $f.Name)
+        $binaryExts = @('.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.woff', '.woff2', '.ttf', '.wasm', '.node', '.exe', '.dll', '.pdb', '.db', '.zip', '.gz')
+        foreach ($f in $dshWalk.Files) {
+          if ($binaryExts -contains $f.Extension.ToLowerInvariant()) { continue }
+          $txt = $null
+          $readErr = ''
+          try { $txt = Read-StrictUtf8 $f.FullName }
+          catch { $readErr = [string]$_.Exception.Message }
+          if ($readErr) {
+            Add-Blocker ('live DSH workspace file could not be read as UTF-8: ' + $f.Name)
+            continue
+          }
+          if ($null -ne $txt -and (Test-ContainsLegacyReference $txt $scanTargets)) {
+            Add-Blocker ('live DSH workspace still references legacy bundle, old DSH home, or old runtime: ' + $f.Name)
+          }
         }
       }
     }
@@ -1211,6 +1236,26 @@ function Assert-TreePrivateAcl([string]$TargetPath, [string]$What) {
     if ($foreign.Count -gt 0) { Stop-Failed ($What + ' file grants access to another account: ' + $f.FullName) }
   }
 }
+function Confirm-QuarantineDestinations([object[]]$Moves, [string]$QuarantineRoot, [string]$ArchiveRoot) {
+  foreach ($m in @($Moves)) {
+    $kind = [string]$m.Kind
+    $toRaw = [string]$m.To
+    $label = [string]$m.Label
+    if (-not $toRaw) { Stop-Failed ('recorded move lacks destination path for ' + $label) }
+    $to = Resolve-NormalPath $toRaw
+    if ($kind -ceq 'archive') {
+      if (-not (Test-Within $to $ArchiveRoot)) { Stop-Failed ('recorded archive destination lies outside ArchiveRoot: ' + $to) }
+    } elseif ($kind -ceq 'quarantine') {
+      if (-not (Test-Within $to $QuarantineRoot)) { Stop-Failed ('recorded quarantine destination lies outside QuarantineRoot: ' + $to) }
+    } else {
+      Stop-Failed ('unexpected move kind in state.json: ' + $kind)
+    }
+    Assert-NoLinkAbove $to ('recorded destination ' + $label)
+    if (-not (Test-Present $to)) { Stop-Failed ('recorded destination is missing before completion: ' + $to) }
+    Protect-TreeDescendants $to ('verified ' + $label)
+    Assert-TreePrivateAcl $to ('verified ' + $label)
+  }
+}
 function Invoke-Quarantine {
   $priorMoves = @()
   $priorPreserved = @()
@@ -1257,6 +1302,8 @@ function Invoke-Quarantine {
   $nothingLeft = (@($plan.QuarantineItems).Count -eq 0 -and $null -eq $plan.ArchiveData -and $plan.UniqueArtifactsToArchive.Count -eq 0)
   if ($nothingLeft) {
     if ($StateFile -and $reconciledMoves.Count -gt 0) {
+      Write-Step ('Quarantine resume plan: verify ' + $reconciledMoves.Count + ' recorded destinations')
+      Confirm-Owner 'QUARANTINE' ('Confirm verifying and finalizing ' + $reconciledMoves.Count + ' quarantined/archived destinations.')
       $script:StatePath = Join-Path $script:Evidence 'state.json'
       $script:State = [ordered]@{
         v = 1; Root = $plan.Root; QuarantineRoot = $plan.QuarantineRoot; ArchiveRoot = $plan.ArchiveRoot
@@ -1267,12 +1314,7 @@ function Invoke-Quarantine {
       }
       Save-State
       $script:MutationStarted = $true
-      foreach ($m in $reconciledMoves) {
-        if ($m.To -and (Test-Present ([string]$m.To))) {
-          Protect-TreeDescendants ([string]$m.To) ('resumed ' + [string]$m.Label)
-          Assert-TreePrivateAcl ([string]$m.To) ('resumed ' + [string]$m.Label)
-        }
-      }
+      Confirm-QuarantineDestinations @($reconciledMoves) $plan.QuarantineRoot $plan.ArchiveRoot
       $script:State.QuarantineComplete = $true
       Save-State
       Write-Step ('QUARANTINE DONE (finalized resumed state); state file ' + $script:StatePath)
@@ -1389,13 +1431,8 @@ function Invoke-Quarantine {
     }
   }
 
-  # Final ACL reconciliation and verification over ALL recorded destinations before certifying completion
-  foreach ($m in @($script:State.Moves)) {
-    if ($m.To -and (Test-Present ([string]$m.To))) {
-      Protect-TreeDescendants ([string]$m.To) ('verified ' + [string]$m.Label)
-      Assert-TreePrivateAcl ([string]$m.To) ('verified ' + [string]$m.Label)
-    }
-  }
+  # Final destination presence, ancestor, and ACL verification before certifying completion
+  Confirm-QuarantineDestinations @($script:State.Moves) $plan.QuarantineRoot $plan.ArchiveRoot
 
   $script:State.QuarantineComplete = $true
   Save-State
@@ -1421,8 +1458,11 @@ function Invoke-Delete {
   if ((Test-Present (Join-Path $plan.Root 'qq-bridge')) -or (Test-Present $plan.DshHome) -or (Test-Present (Join-Path $plan.Root 'data'))) {
     Stop-Refused 'InstallRoot or profile .dsh still holds unquarantined items; run Quarantine again first'
   }
+  if (@($plan.AttemptDeleteFolders).Count -gt 0) {
+    Stop-Refused 'InstallRoot still holds an unquarantined move-67-attempt-* folder; run Quarantine first'
+  }
 
-  # Enforce strict parity against Quarantine-time ExternalDeleteTargets and AttemptDeleteFolders
+  # Enforce strict parity against Quarantine-time ExternalDeleteTargets; verify every recorded archive move still exists
   $savedExt = @($saved.ExternalDeleteTargets | Where-Object { $_ } | ForEach-Object { (Resolve-NormalPath ([string]$_)).ToLowerInvariant() })
   foreach ($curExt in @($plan.ExternalDeleteFolders)) {
     $curNorm = (Resolve-NormalPath $curExt).ToLowerInvariant()
@@ -1430,23 +1470,23 @@ function Invoke-Delete {
       Stop-Refused ('external target was not present in completed Quarantine plan: ' + $curExt)
     }
   }
-  $savedAttempts = @($saved.AttemptDeleteFolders | Where-Object { $_ } | ForEach-Object { (Resolve-NormalPath ([string]$_)).ToLowerInvariant() })
-  foreach ($curAtt in @($plan.AttemptDeleteFolders)) {
-    $attNorm = (Resolve-NormalPath $curAtt).ToLowerInvariant()
-    if ($savedAttempts -notcontains $attNorm) {
-      Stop-Refused ('attempt folder appeared after Quarantine completed: ' + $curAtt)
-    }
-  }
 
-  # Delete ONLY the recorded quarantine move destinations (never unrelated pre-existing files in QuarantineRoot)
+  # Delete ONLY the recorded quarantine move destinations (plus current eligible external targets validated against state)
   $recordedQuarantineTargets = [Collections.Generic.List[string]]::new()
   $recordedIndex = @{}
   foreach ($mv in @($saved.Moves)) {
-    if ([string]$mv.Kind -ceq 'quarantine' -and $mv.To) {
+    $mvKind = [string]$mv.Kind
+    if ($mvKind -ceq 'archive' -and $mv.To) {
+      $archTo = Resolve-NormalPath ([string]$mv.To)
+      if (-not (Test-Within $archTo $plan.ArchiveRoot)) { Stop-Refused ('state.json archive entry lies outside ArchiveRoot: ' + $archTo) }
+      Assert-NoLinkAbove $archTo 'an archived destination'
+      if (-not (Test-Present $archTo)) { Stop-Refused ('archived destination from Quarantine is missing: ' + $archTo) }
+    } elseif ($mvKind -ceq 'quarantine' -and $mv.To) {
       $normTo = Resolve-NormalPath ([string]$mv.To)
       if (-not (Test-Within $normTo $plan.QuarantineRoot)) {
         Stop-Refused ('state.json quarantine entry lies outside QuarantineRoot: ' + $normTo)
       }
+      Assert-NoLinkAbove $normTo 'a quarantined destination'
       $recordedIndex[$normTo.ToLowerInvariant()] = $true
       if (Test-Present $normTo) { $recordedQuarantineTargets.Add($normTo) }
     }
@@ -1466,14 +1506,9 @@ function Invoke-Delete {
 
   $deleteTargets = [Collections.Generic.List[string]]::new()
   foreach ($qt in $recordedQuarantineTargets) { $deleteTargets.Add($qt) }
-  foreach ($ext in @($saved.ExternalDeleteTargets)) {
-    if ($ext -and (Test-Present ([string]$ext))) { $deleteTargets.Add((Resolve-NormalPath ([string]$ext))) }
-  }
-  foreach ($att in @($saved.AttemptDeleteFolders)) {
-    if ($att -and (Test-Present ([string]$att))) {
-      $normAtt = Resolve-NormalPath ([string]$att)
-      if (-not $deleteTargets.Contains($normAtt)) { $deleteTargets.Add($normAtt) }
-    }
+  foreach ($curExt in @($plan.ExternalDeleteFolders)) {
+    $normExt = Resolve-NormalPath $curExt
+    if (-not $deleteTargets.Contains($normExt)) { $deleteTargets.Add($normExt) }
   }
 
   foreach ($d in $deleteTargets) {
@@ -1564,7 +1599,8 @@ function Invoke-SelfTest {
   $rootedOutsideRefused = $false
   try { $null = Resolve-BackupDestination 'C:\qqbot' '\other\snapshots' } catch { $rootedOutsideRefused = $true }
   Assert-SelfTest $rootedOutsideRefused 'drive-rooted backup.dir outside install root refused'
-  Assert-SelfTest ((Resolve-ArchiveCopyTarget 'C:\qqbot-archive' 'old' 'runtime\memory.db' ('a' * 64)) -ieq 'C:\qqbot-archive\preserved\old\runtime\memory.db') 'first preserved version keeps original filename'
+  Assert-SelfTest ((Format-ArchiveCopyPath 'C:\qqbot-archive' 'old' 'runtime\memory.db' 1) -ieq 'C:\qqbot-archive\preserved\old\runtime\memory.db') 'first preserved version keeps original filename'
+  Assert-SelfTest ((Format-ArchiveCopyPath 'C:\qqbot-archive' 'old' 'runtime\memory.db' 2) -ieq 'C:\qqbot-archive\preserved\old-v2\runtime\memory.db') 'second preserved version uses -v2 label'
 
   $rEmpty = Parse-BundleReferences ''
   $rCrlf = Parse-BundleReferences "`r`n"
