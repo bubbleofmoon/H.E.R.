@@ -33,9 +33,9 @@ if ($Candidate) {
 if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) { throw ('her-cli.exe not found at ' + $cli) }
 if (-not (Test-Path -LiteralPath $herExe -PathType Leaf)) { $herExe = $cli }
 
-$F = [IO.Path]::GetFullPath($FixtureRoot).TrimEnd('\')
+$fixtureRootPath = [IO.Path]::GetFullPath($FixtureRoot).TrimEnd('\')
 $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
-if (-not $F.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $F)) {
+if (-not $fixtureRootPath.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $fixtureRootPath)) {
   throw 'FixtureRoot must be a new folder under the temporary folder.'
 }
 function Test-FixturePlace([string]$Path) {
@@ -47,7 +47,7 @@ function Test-FixturePlace([string]$Path) {
   }
   return $true
 }
-if (-not (Test-FixturePlace $F)) { throw 'FixtureRoot must not lie behind a junction or link under the temporary folder.' }
+if (-not (Test-FixturePlace $fixtureRootPath)) { throw 'FixtureRoot must not lie behind a junction or link under the temporary folder.' }
 
 $savedInstallRoot = $env:HER_INSTALL_ROOT
 $savedScheduler = $env:HER_TASK_SCHEDULER_FILE
@@ -62,7 +62,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 public static class HerCleanup127RehearsalNative {
-  [StructLayout(LayoutKind.Sequential)] struct Overlapped { public UIntPtr Internal; public UIntPtr InternalHigh; public uint Offset; public uint OffsetHigh; public IntPtr Event; }
+  [StructLayout(LayoutKind.Sequential)] struct Overlapped { public UIntPtr Internal; public UIntPtr InternalHigh; public uint Offset; public uint OffsetHigh; IntPtr Event; }
   [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
   [DllImport("kernel32.dll", SetLastError = true)] static extern bool LockFileEx(SafeFileHandle file, uint flags, uint reserved, uint low, uint high, ref Overlapped overlapped);
   public static SafeFileHandle HoldLock(string path) {
@@ -85,17 +85,17 @@ public static class HerCleanup127RehearsalNative {
 }
 
 $boundary = Join-Path $temp ('her-127-boundary-' + [guid]::NewGuid().ToString('N'))
-$root = Join-Path $F 'qqbot'
-$quarantine = Join-Path $F 'qqbot-quarantine'
-$archive = Join-Path $F 'qqbot-archive'
-$profileFolder = Join-Path $F 'profile''x'
+$root = Join-Path $fixtureRootPath 'qqbot'
+$quarantine = Join-Path $fixtureRootPath 'qqbot-quarantine'
+$archive = Join-Path $fixtureRootPath 'qqbot-archive'
+$profileFolder = Join-Path $fixtureRootPath 'profile''x'
 $dshHome = Join-Path $profileFolder '.dsh'
-$oldRuntime = Join-Path $F 'qqbot-rust'
-$oldRelay = Join-Path $F 'her-orch\relay'
-$evidence = Join-Path $F 'evidence'
-$moveInvDir = Join-Path $F 'move-67-inventory'
-$goFolder = Join-Path $F 'go'
-$herScheduler = Join-Path $F 'scheduler\her-task.xml'
+$oldRuntime = Join-Path $fixtureRootPath 'qqbot-rust'
+$oldRelay = Join-Path $fixtureRootPath 'her-orch\relay'
+$evidence = Join-Path $fixtureRootPath 'evidence'
+$moveInvDir = Join-Path $fixtureRootPath 'move-67-inventory'
+$goFolder = Join-Path $fixtureRootPath 'go'
+$herScheduler = Join-Path $fixtureRootPath 'scheduler\her-task.xml'
 $guidTag = [guid]::NewGuid().ToString('N')
 $legacyTask1 = 'HER-Test-127-' + $guidTag + '-qqbot-old'
 $legacyTask2 = 'HER-Test-127-' + $guidTag + '-relay'
@@ -135,8 +135,16 @@ function Get-TreeHash([string]$Folder) {
   }
   return ((@($lines | Sort-Object)) -join "`n")
 }
+function Wait-For([scriptblock]$Condition, [string]$Description, [int]$Seconds = 15) {
+  $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+  while ([DateTime]::UtcNow -lt $deadline) {
+    if (& $Condition) { return }
+    Start-Sleep -Milliseconds 100
+  }
+  throw ('Timed out waiting for: ' + $Description)
+}
 function Invoke-Cleanup([string[]]$Arguments, [string]$Name, [string]$InputText = '') {
-  $log = Join-Path $F ('run-' + $Name + '.log')
+  $log = Join-Path $fixtureRootPath ('run-' + $Name + '.log')
   $flags = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $cleanupScript)
   $previous = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
@@ -176,15 +184,15 @@ function Remove-FixtureTree([string]$Folder) {
 }
 
 try {
-  [void][IO.Directory]::CreateDirectory($F)
+  [void][IO.Directory]::CreateDirectory($fixtureRootPath)
   $prevPref = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
   try {
-    $null = & $cli install-root check-development --runtime-root $F --install-root $boundary 2>&1
+    $null = & $cli install-root check-development --runtime-root $fixtureRootPath --install-root $boundary 2>&1
     if ($LASTEXITCODE -ne 0) { throw 'check-development refused fixture root' }
   } finally { $ErrorActionPreference = $prevPref }
 
-  # Scenario S0: Pure SelfTest
+  # S0: Pure SelfTest
   Write-Host 'scenario S0 SelfTest'
   $s0 = Invoke-Cleanup @('-Mode', 'SelfTest') 'S0'
   Assert-Run $s0 0 'PASS self-test:' 'S0'
@@ -206,7 +214,8 @@ try {
   [void][IO.Directory]::CreateDirectory((Join-Path $root 'runtime\config'))
   [void][IO.Directory]::CreateDirectory((Join-Path $root 'runtime\data\locks'))
   [void][IO.Directory]::CreateDirectory((Join-Path $root 'runtime\user\dsh\bundles\qq-mode-console'))
-  Write-Fixture (Join-Path $root 'runtime\data\memory.db') 'live-memory-db'
+  # Deliberately give live runtime\data\memory.db distinct content and verify legacy identical-content DB is still archived
+  Write-Fixture (Join-Path $root 'runtime\data\memory.db') 'attempt-unique-memory-db'
   Write-FixtureJson (Join-Path $root 'runtime\config\config.json') ([ordered]@{
     consolePort = 39001
     backup = [ordered]@{ dir = (Join-Path $root 'backups') }
@@ -225,12 +234,15 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'her-cli install failed for rehearsal scheduler file' }
   } finally { $ErrorActionPreference = 'Stop' }
 
-  # Legacy items to quarantine/archive/delete
+  # Legacy items + realistic .dsh bundle junction pointing into <root>\qq-bridge
   Write-Fixture (Join-Path $root 'data\memory.db') 'old-root-data-memory-db-unique'
   $oldDataSha = Get-FileSha (Join-Path $root 'data\memory.db')
   Write-Fixture (Join-Path $root 'qq-bridge\plugins\qq-mode-console\index.js') 'console.log(1);'
-  Write-Fixture (Join-Path $root 'SnowLuma\config\snowluma.json') '{"legacy":true}'
+  Write-Fixture (Join-Path $root 'qq-bridge\config.json') '{"snowluma":{"accessToken":"fixture-bridge-secret"}}'
+  [void][IO.Directory]::CreateDirectory((Join-Path $dshHome 'plugins'))
+  [void](New-Item -ItemType Junction -Path (Join-Path $dshHome 'plugins\qq-mode-console') -Target (Join-Path $root 'qq-bridge\plugins\qq-mode-console'))
   Write-Fixture (Join-Path $dshHome 'secret.json') '{"token":"fixture"}'
+  Write-Fixture (Join-Path $root 'SnowLuma\config\snowluma.json') '{"legacy":true}'
   Write-Fixture (Join-Path $root 'move-67-attempt-1\runtime\data\memory.db') 'attempt-unique-memory-db'
   Write-Fixture (Join-Path $root 'move-67-attempt-1\runtime\data\memory.db-wal') 'attempt-unique-memory-wal'
   Write-Fixture (Join-Path $root 'move-67-attempt-1\backups\unique-attempt-backup.zip') 'attempt-unique-backup-zip'
@@ -242,14 +254,15 @@ try {
   Write-Fixture (Join-Path $oldRuntime 'runtimes\prod\marker.txt') 'old-runtime'
   Write-Fixture (Join-Path $oldRelay 'cliproxy\config.yaml') 'port: 39004'
 
-  # Grant Users:R on a sensitive child file to verify Protect-TreeDescendants hardens child ACLs on same-volume move
+  # Grant Users:R on sensitive child files in SnowLuma and qq-bridge to verify descendant ACL hardening
   $usersSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
-  $snowCfg = Join-Path $root 'SnowLuma\config\snowluma.json'
-  $fsAcl = [IO.File]::GetAccessControl($snowCfg)
-  $fsAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($usersSid, [Security.AccessControl.FileSystemRights]::Read, [Security.AccessControl.AccessControlType]::Allow))
-  [IO.File]::SetAccessControl($snowCfg, $fsAcl)
+  foreach ($sensitiveChild in @((Join-Path $root 'SnowLuma\config\snowluma.json'), (Join-Path $root 'qq-bridge\config.json'))) {
+    $fsAcl = [IO.File]::GetAccessControl($sensitiveChild)
+    $fsAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($usersSid, [Security.AccessControl.FileSystemRights]::Read, [Security.AccessControl.AccessControlType]::Allow))
+    [IO.File]::SetAccessControl($sensitiveChild, $fsAcl)
+  }
 
-  # Valid #67 move inventory dir (with CRLF-only empty bundle references)
+  # Valid #67 move inventory dir
   Write-FixtureJson (Join-Path $moveInvDir 'inventory.json') ([ordered]@{
     Root = $root
     BridgeRoot = (Join-Path $root 'qq-bridge')
@@ -275,19 +288,30 @@ try {
   $s1Temp = Invoke-Cleanup @('-Rehearsal', '-Mode', 'Inventory', '-InstallRoot', ($temp.TrimEnd('\')), '-ProfileFolder', $profileFolder, '-EvidenceRoot', $evidence, '-CliPath', $cli) 'S1-temp-root'
   Assert-Run $s1Temp 1 'strictly inside the temporary folder' 'S1-temp-root'
 
-  Remove-Item -LiteralPath (Join-Path $root 'runtime\config\config.json') -Force -ErrorAction SilentlyContinue
+  $s1Ops = Invoke-Cleanup (@($baseArgs + @('-Mode', 'Inventory', '-OldOpsFolder', 'C:\her-orch'))) 'S1-ops-overlap'
+  Assert-Run $s1Ops 1 'strictly inside the temporary folder' 'S1-ops-overlap'
+
   Write-FixtureJson (Join-Path $root 'runtime\config\config.json') ([ordered]@{ consolePort = 39001; backup = [ordered]@{ dir = (Join-Path $root 'backups') }; legacy = $oldRuntime })
   $s1LegacyCfg = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory')) 'S1-legacy-config'
   Assert-Run $s1LegacyCfg 1 'runtime\config\config.json still references a legacy path' 'S1-legacy-config'
   Write-FixtureJson (Join-Path $root 'runtime\config\config.json') ([ordered]@{ consolePort = 39001; backup = [ordered]@{ dir = (Join-Path $root 'backups') } })
 
+  # Relative custom backup.dir inside root must stay in keep set and not be quarantined
+  [void][IO.Directory]::CreateDirectory((Join-Path $root 'custom-backups'))
+  Write-FixtureJson (Join-Path $root 'runtime\config\config.json') ([ordered]@{ consolePort = 39001; backup = [ordered]@{ dir = 'custom-backups' } })
+  $s1CustomBackup = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory')) 'S1-relative-backup-custom'
+  Assert-Run $s1CustomBackup 0 'INVENTORY: 0 blockers' 'S1-relative-backup-custom'
+  $invCustom = ([IO.File]::ReadAllText((@(Get-ChildItem -LiteralPath $evidence -Recurse -Filter 'inventory.json' | Sort-Object -Property FullName -Descending)[0].FullName)) | ConvertFrom-Json)
+  Assert-True (@($invCustom.KeepTopLevel) -contains 'custom-backups') 'S1-relative-backup-custom: custom-backups not in KeepTopLevel'
+  Assert-True (-not (@($invCustom.QuarantineItems | ForEach-Object { $_.Label }) -contains 'custom-backups')) 'S1-relative-backup-custom: custom-backups classified for quarantine!'
+  Write-FixtureJson (Join-Path $root 'runtime\config\config.json') ([ordered]@{ consolePort = 39001; backup = [ordered]@{ dir = (Join-Path $root 'backups') } })
+  Remove-Item -LiteralPath (Join-Path $root 'custom-backups') -Recurse -Force
+
   [IO.Directory]::Delete($currentLink)
   try {
     $s1MissingCurrent = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory')) 'S1-missing-current'
     Assert-Run $s1MissingCurrent 1 'current junction is missing or not a reparse point' 'S1-missing-current'
-  } finally {
-    [void](New-Item -ItemType Junction -Path $currentLink -Target $relDir)
-  }
+  } finally { [void](New-Item -ItemType Junction -Path $currentLink -Target $relDir) }
 
   $pendingNext = Join-Path $root '.current-next'
   [void](New-Item -ItemType Junction -Path $pendingNext -Target $relDir)
@@ -303,8 +327,15 @@ try {
     Assert-Run $s1Lock 1 'update-restore.lock is locked' 'S1-update-lock'
   } finally { $held.Dispose() }
 
+  # F2 sessions.json check
+  Write-FixtureJson (Join-Path $root 'runtime\data\sessions.json') ([ordered]@{ workspace = (Join-Path $oldRuntime 'data\agents') })
+  try {
+    $s1Sessions = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory')) 'S1-sessions-f2'
+    Assert-Run $s1Sessions 1 'F2 workspace check failed' 'S1-sessions-f2'
+  } finally { Remove-Item -LiteralPath (Join-Path $root 'runtime\data\sessions.json') -Force }
+
   # Standalone empty bundle references without inventory.json must be rejected
-  $badInvDir = Join-Path $F 'bad-inv'
+  $badInvDir = Join-Path $fixtureRootPath 'bad-inv'
   Write-Fixture (Join-Path $badInvDir 'dsh-other-bundle-references.txt') ''
   $s1BadInv = Invoke-Cleanup (@(
     '-Rehearsal', '-Mode', 'Inventory', '-InstallRoot', $root, '-QuarantineRoot', $quarantine,
@@ -313,41 +344,41 @@ try {
   )) 'S1-bad-inv'
   Assert-Run $s1BadInv 1 'must contain both inventory.json and dsh-other-bundle-references.txt' 'S1-bad-inv'
 
-  # Populated dsh-other-bundle-references.txt requires -BundleDispositionsFile
+  # Populated dsh-other-bundle-references.txt requires resolved disposition
   Write-FixtureJson (Join-Path $moveInvDir 'inventory.json') ([ordered]@{
-    Root = $root
-    BridgeRoot = (Join-Path $root 'qq-bridge')
-    OtherBundleReferences = 1
+    Root = $root; BridgeRoot = (Join-Path $root 'qq-bridge'); OtherBundleReferences = 1
   })
   Write-Fixture (Join-Path $moveInvDir 'dsh-other-bundle-references.txt') "state\fixture-index.json`r`n"
   $s1Unsettled = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory')) 'S1-bundle-unsettled'
   Assert-Run $s1Unsettled 1 'supply -BundleDispositionsFile' 'S1-bundle-unsettled'
 
-  $dispFile = Join-Path $F 'bundle-dispositions.json'
-  Write-FixtureJson $dispFile ([ordered]@{ 'state\fixture-index.json' = 'settled-offline' })
+  $dispFile = Join-Path $fixtureRootPath 'bundle-dispositions.json'
+  Write-FixtureJson $dispFile ([ordered]@{ 'state\fixture-index.json' = 'pending' })
+  $s1PendingDisp = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory', '-BundleDispositionsFile', $dispFile)) 'S1-pending-disposition'
+  Assert-Run $s1PendingDisp 1 'must be settled/migrated/ignored/removed/replaced' 'S1-pending-disposition'
+
+  Write-FixtureJson $dispFile ([ordered]@{ 'state\fixture-index.json' = 'settled' })
   $s1Settled = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory', '-BundleDispositionsFile', $dispFile)) 'S1-bundle-settled'
   Assert-Run $s1Settled 0 'INVENTORY: 0 blockers' 'S1-bundle-settled'
 
-  # S1-profile-mask: verify profile'x never leaks into inventory.json or console output
-  $invLog = $s1Settled.Text
-  Assert-True ($invLog.IndexOf('profile''x', [StringComparison]::OrdinalIgnoreCase) -lt 0) 'S1-profile-mask: console leaked profile'
+  # Profile masking check
+  Assert-True ($s1Settled.Text.IndexOf('profile''x', [StringComparison]::OrdinalIgnoreCase) -lt 0) 'S1-profile-mask: console leaked profile'
   $invJsonFiles = @(Get-ChildItem -LiteralPath $evidence -Recurse -Filter 'inventory.json' | Sort-Object -Property FullName -Descending)
-  Assert-True ($invJsonFiles.Count -ge 1) 'S1-profile-mask: missing inventory.json'
   $invJsonText = [IO.File]::ReadAllText($invJsonFiles[0].FullName)
-  Assert-True ($invJsonText.IndexOf('<profile>', [StringComparison]::Ordinal) -ge 0) 'S1-profile-mask: inventory.json lacks <profile>'
-  Assert-True ($invJsonText.IndexOf('profile''x', [StringComparison]::OrdinalIgnoreCase) -lt 0) 'S1-profile-mask: inventory.json leaked plain profile'
-  Assert-True ($invJsonText.IndexOf('u0027', [StringComparison]::OrdinalIgnoreCase) -lt 0) 'S1-profile-mask: inventory.json leaked escaped apostrophe'
+  Assert-True ($invJsonText.IndexOf('<profile>', [StringComparison]::Ordinal) -ge 0) 'S1-profile-mask: missing <profile>'
+  Assert-True ($invJsonText.IndexOf('profile''x', [StringComparison]::OrdinalIgnoreCase) -lt 0) 'S1-profile-mask: leaked plain profile'
+  Assert-True ($invJsonText.IndexOf('u0027', [StringComparison]::OrdinalIgnoreCase) -lt 0) 'S1-profile-mask: leaked escaped apostrophe'
 
-  # S1-wrong-confirm: tree untouched
+  # Wrong confirmation word leaves root untouched
   $beforeTree = Get-TreeHash $root
   $s1Wrong = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-BundleDispositionsFile', $dispFile, '-RehearsalConfirm')) 'S1-wrong-confirm' 'NOPE'
   Assert-Run $s1Wrong 1 'the owner did not confirm' 'S1-wrong-confirm'
   Assert-True ((Get-TreeHash $root) -ceq $beforeTree) 'S1-wrong-confirm: install root changed'
 
-  # Register rehearsal legacy tasks (one disabled, one enabled -> Inventory/Delete must refuse enabled!)
+  # Register rehearsal legacy tasks (-Hidden so no window pops)
   $action = New-ScheduledTaskAction -Execute (Join-Path $env:WINDIR 'System32\cmd.exe') -Argument '/c exit 0'
-  $settingsDisabled = New-ScheduledTaskSettingsSet -Disable
-  $settingsEnabled = New-ScheduledTaskSettingsSet
+  $settingsDisabled = New-ScheduledTaskSettingsSet -Disable -Hidden
+  $settingsEnabled = New-ScheduledTaskSettingsSet -Hidden
   [void](Register-ScheduledTask -TaskName $legacyTask1 -TaskPath '\' -Action $action -Settings $settingsDisabled -Force)
   $registeredTasks += $legacyTask1
   [void](Register-ScheduledTask -TaskName $legacyTask2 -TaskPath '\' -Action $action -Settings $settingsEnabled -Force)
@@ -356,71 +387,105 @@ try {
   $legacyArg = $legacyTask1 + ',' + $legacyTask2
   $s1EnabledTask = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory', '-BundleDispositionsFile', $dispFile, '-LegacyTaskNames', $legacyArg)) 'S1-enabled-task'
   Assert-Run $s1EnabledTask 1 ('legacy task ' + $legacyTask2 + ' is still enabled') 'S1-enabled-task'
-  # Start legacyTask2 with a short sleeper, then disable it while running to prove disabled-with-Running-state is refused
-  $sleepAction = New-ScheduledTaskAction -Execute (Join-Path $env:WINDIR 'System32\cmd.exe') -Argument '/c ping -n 20 127.0.0.1 >nul'
+
+  # Start sleeper task, wait deterministically for Running state, disable while running, and assert refusal
+  $sleepAction = New-ScheduledTaskAction -Execute $powershell -Argument '-NoProfile -WindowStyle Hidden -Command Start-Sleep -Seconds 20'
   [void](Register-ScheduledTask -TaskName $legacyTask2 -TaskPath '\' -Action $sleepAction -Settings $settingsEnabled -Force)
   Start-ScheduledTask -TaskName $legacyTask2 -TaskPath '\'
-  Start-Sleep -Milliseconds 500
+  Wait-For { (Get-ScheduledTask -TaskName $legacyTask2 -TaskPath '\').State -eq 'Running' } 'legacyTask2 entering Running state'
   Disable-ScheduledTask -TaskName $legacyTask2 -TaskPath '\' | Out-Null
-  $t2State = (Get-ScheduledTask -TaskName $legacyTask2 -TaskPath '\').State
-  if ($t2State -eq 'Running') {
-    $s1RunningDisabled = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory', '-BundleDispositionsFile', $dispFile, '-LegacyTaskNames', $legacyArg)) 'S1-disabled-running-task'
-    Assert-Run $s1RunningDisabled 1 'is still enabled or running' 'S1-disabled-running-task'
-    Stop-ScheduledTask -TaskName $legacyTask2 -TaskPath '\' -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 400
-  }
+  $s1RunningDisabled = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory', '-BundleDispositionsFile', $dispFile, '-LegacyTaskNames', $legacyArg)) 'S1-disabled-running-task'
+  Assert-Run $s1RunningDisabled 1 'is still enabled or running' 'S1-disabled-running-task'
+  Stop-ScheduledTask -TaskName $legacyTask2 -TaskPath '\' -ErrorAction SilentlyContinue
+  Wait-For { (Get-ScheduledTask -TaskName $legacyTask2 -TaskPath '\').State -ne 'Running' } 'legacyTask2 stopping'
   [void](Register-ScheduledTask -TaskName $legacyTask2 -TaskPath '\' -Action $action -Settings $settingsDisabled -Force)
 
-  # S2: Mid-quarantine interruption & retry with single-use OwnerGoFile
-  Write-Host 'scenario S2 Quarantine interruption & retry'
+  # S2: Mid-quarantine interruption (AfterQqBridgeMove) -> partial Delete refused -> resume Quarantine with -StateFile
+  Write-Host 'scenario S2 Quarantine interruption & resume'
   $go1 = Write-GoFile 'QUARANTINE'
   $s2Abort = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-BundleDispositionsFile', $dispFile, '-OwnerGoFile', $go1, '-RehearsalAbortAfter', 'AfterQqBridgeMove')) 'S2-abort'
   Assert-Run $s2Abort 4 'REHEARSAL ABORT after AfterQqBridgeMove' 'S2-abort'
   Assert-True (-not (Test-Path -LiteralPath $go1)) 'S2-abort: go file not deleted'
   Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'qq-bridge'))) 'S2-abort: qq-bridge still in root'
-  Assert-True (Test-Path -LiteralPath $dshHome) 'S2-abort: profile .dsh should still exist before retry'
+  Assert-True (Test-Path -LiteralPath $dshHome) 'S2-abort: profile .dsh should still exist before resume'
 
   $partialState = @(Get-ChildItem -LiteralPath $evidence -Recurse -Filter 'state.json' | Sort-Object -Property FullName -Descending)[0].FullName
   $s2DelPartial = Invoke-Cleanup ($baseArgs + @('-Mode', 'Delete', '-StateFile', $partialState, '-LegacyTaskNames', $legacyArg)) 'S2-delete-partial'
   Assert-Run $s2DelPartial 1 'QuarantineComplete is false' 'S2-delete-partial'
 
-  # Retry Quarantine with a fresh go file
+  # Fresh Quarantine without -StateFile refuses non-empty QuarantineRoot
+  $goNoResume = Write-GoFile 'QUARANTINE'
+  $s2NoResume = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-BundleDispositionsFile', $dispFile, '-OwnerGoFile', $goNoResume)) 'S2-fresh-quarantine-refused'
+  Assert-Run $s2NoResume 1 'QuarantineRoot already exists and is non-empty' 'S2-fresh-quarantine-refused'
+
+  # Resume Quarantine with -StateFile (with realistic .dsh bundle junction present!)
   $go2 = Write-GoFile 'QUARANTINE'
-  $s2Finish = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-BundleDispositionsFile', $dispFile, '-OwnerGoFile', $go2)) 'S2-finish'
+  $s2Finish = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-BundleDispositionsFile', $dispFile, '-StateFile', $partialState, '-OwnerGoFile', $go2)) 'S2-finish'
   Assert-Run $s2Finish 0 'QUARANTINE DONE' 'S2-finish'
-  # Replaying same path fails (missing)
   $s2Replay = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-OwnerGoFile', $go2)) 'S2-replay'
   Assert-Run $s2Replay 1 'owner go file is not there' 'S2-replay'
 
   $completedState = @(Get-ChildItem -LiteralPath $evidence -Recurse -Filter 'state.json' | Sort-Object -Property FullName -Descending)[0].FullName
 
-  # S3: Verify child ACL hardening + memory/backup preservation + unarchived DB guard
+  # S3: Verify child ACL hardening on BOTH SnowLuma AND qq-bridge, plus non-overwriting preservation
   Write-Host 'scenario S3 Memory/backup preservation & ACL hardening'
-  $qSnowCfg = Join-Path $quarantine 'root\SnowLuma\config\snowluma.json'
-  $qAcl = Get-Acl -LiteralPath $qSnowCfg
-  $qForeign = @($qAcl.Access | Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-545' })
-  Assert-True ($qAcl.AreAccessRulesProtected -and $qForeign.Count -eq 0) 'S3: child ACL on moved sensitive file still grants Users access'
+  foreach ($qSensitive in @((Join-Path $quarantine 'root\SnowLuma\config\snowluma.json'), (Join-Path $quarantine 'qq-bridge\config.json'))) {
+    $qAcl = Get-Acl -LiteralPath $qSensitive
+    $qForeign = @($qAcl.Access | Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-545' })
+    Assert-True ($qAcl.AreAccessRulesProtected -and $qForeign.Count -eq 0) ('S3: child ACL still grants Users access: ' + $qSensitive)
+  }
   Assert-True ((Get-FileSha (Join-Path $archive 'data\memory.db')) -ceq $oldDataSha) 'S3: archived data\memory.db missing or altered'
+  # Even though live runtime\data\memory.db matched attempt-1 memory.db bytes, legacy attempt-1 DB was still preserved!
+  Assert-True ((Get-FileSha (Join-Path $archive 'preserved\move-67-attempt-1\runtime\data\memory.db')) -ceq $attMemSha) 'S3: attempt memory.db skipped (must not rely on live runtime)'
 
-  # Inject an unarchived unique memory DB inside quarantine and verify Delete refuses
-  $injectedDb = Join-Path $quarantine 'injected\memory-unarchived.db'
-  Write-Fixture $injectedDb 'unarchived-unique-memory-db-payload'
-  $goDelFail = Write-GoFile 'DELETE'
-  $s3Unarchived = Invoke-Cleanup ($baseArgs + @('-Mode', 'Delete', '-StateFile', $completedState, '-OwnerGoFile', $goDelFail, '-LegacyTaskNames', $legacyArg)) 'S3-unarchived-refused'
+  # Test non-overwriting preservation when an earlier preserved path exists with different bytes
+  Write-Fixture (Join-Path $quarantine 'root\move-67-attempt-1\runtime\data\memory.db') 'second-distinct-memory-db'
+  $distinctSha = Get-FileSha (Join-Path $quarantine 'root\move-67-attempt-1\runtime\data\memory.db')
+  # Inject an unrecorded unrelated file inside QuarantineRoot -> Delete must refuse!
+  Write-Fixture (Join-Path $quarantine 'unrelated-owner-note.txt') 'keep-me'
+  $goDelUnrelated = Write-GoFile 'DELETE'
+  $s3Unrelated = Invoke-Cleanup ($baseArgs + @('-Mode', 'Delete', '-StateFile', $completedState, '-OwnerGoFile', $goDelUnrelated, '-LegacyTaskNames', $legacyArg)) 'S3-unrelated-quarantine-file'
+  Assert-Run $s3Unrelated 1 'QuarantineRoot holds an unrecorded file' 'S3-unrelated-quarantine-file'
+  Remove-Item -LiteralPath (Join-Path $quarantine 'unrelated-owner-note.txt') -Force
+
+  # Inject an unarchived memory DB inside recorded quarantine subfolder -> Delete refuses -> Quarantine -StateFile preserves as .v2 without overwriting!
+  $retryDb = Join-Path $quarantine 'root\move-67-attempt-1\runtime\data\memory-retry.db'
+  Write-Fixture $retryDb 'retry-unique-payload-v1'
+  $retrySha1 = Get-FileSha $retryDb
+  $goDelUnarchived = Write-GoFile 'DELETE'
+  $s3Unarchived = Invoke-Cleanup ($baseArgs + @('-Mode', 'Delete', '-StateFile', $completedState, '-OwnerGoFile', $goDelUnarchived, '-LegacyTaskNames', $legacyArg)) 'S3-unarchived-refused'
   Assert-Run $s3Unarchived 1 'unarchived memory DB or backup archive' 'S3-unarchived-refused'
-  Remove-Item -LiteralPath (Join-Path $quarantine 'injected') -Recurse -Force
 
-  # S4: Reparse-safe deletion (nested junction + file symlink to external sentinels) + Delete completion
+  # Mismatched OldRuntimeFolder refused by Delete
+  $goMismatch = Write-GoFile 'DELETE'
+  $s3Mismatch = Invoke-Cleanup (@(
+    '-Rehearsal', '-Mode', 'Delete', '-InstallRoot', $root, '-QuarantineRoot', $quarantine,
+    '-ArchiveRoot', $archive, '-ProfileFolder', $profileFolder, '-OldRuntimeFolder', (Join-Path $fixtureRootPath 'other-old-runtime'),
+    '-OldRelayFolder', $oldRelay, '-EvidenceRoot', $evidence, '-CliPath', $cli, '-StateFile', $completedState, '-OwnerGoFile', $goMismatch, '-LegacyTaskNames', $legacyArg
+  )) 'S3-mismatch-old-runtime'
+  Assert-Run $s3Mismatch 1 'do not match this Delete invocation' 'S3-mismatch-old-runtime'
+
+  # Preserve retry DBs via Quarantine -StateFile without overwriting earlier archive
+  $goPreserve = Write-GoFile 'QUARANTINE'
+  $s3Preserve = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-StateFile', $completedState, '-OwnerGoFile', $goPreserve)) 'S3-preserve-retry'
+  Assert-Run $s3Preserve 0 'QUARANTINE DONE' 'S3-preserve-retry'
+  $completedState = @(Get-ChildItem -LiteralPath $evidence -Recurse -Filter 'state.json' | Sort-Object -Property FullName -Descending)[0].FullName
+
+  # S4: Reparse-safe deletion (nested junction inside recorded move dir; file symlink when elevated) + Delete completion
   Write-Host 'scenario S4 Reparse-safe Delete & legacy task unregister'
-  $sentinelDir = Join-Path $F 'external-sentinel-dir'
-  $sentinelFile = Join-Path $F 'external-sentinel-file.txt'
+  $sentinelDir = Join-Path $fixtureRootPath 'external-sentinel-dir'
   Write-Fixture (Join-Path $sentinelDir 'keep.txt') 'sentinel-dir-content'
-  Write-Fixture $sentinelFile 'sentinel-file-content'
-  $qJunction = Join-Path $quarantine 'links\dir-junction'
-  [void][IO.Directory]::CreateDirectory((Split-Path -Parent $qJunction))
-  [void](New-Item -ItemType Junction -Path $qJunction -Target $sentinelDir)
-  $qSymFile = Join-Path $quarantine 'links\file-symlink.txt'
-  try { [void](New-Item -ItemType SymbolicLink -Path $qSymFile -Target $sentinelFile -ErrorAction Stop) } catch { }
+  $qNestedJunction = Join-Path $quarantine 'root\move-67-attempt-1\nested\dir-junction'
+  [void][IO.Directory]::CreateDirectory((Split-Path -Parent $qNestedJunction))
+  [void](New-Item -ItemType Junction -Path $qNestedJunction -Target $sentinelDir)
+
+  $isAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  $sentinelFile = Join-Path $fixtureRootPath 'external-sentinel-file.txt'
+  if ($isAdmin) {
+    Write-Fixture $sentinelFile 'sentinel-file-content'
+    $qSymFile = Join-Path $quarantine 'root\move-67-attempt-1\nested\file-symlink.txt'
+    [void](New-Item -ItemType SymbolicLink -Path $qSymFile -Target $sentinelFile)
+  }
 
   $goDel = Write-GoFile 'DELETE'
   $s4Delete = Invoke-Cleanup ($baseArgs + @('-Mode', 'Delete', '-StateFile', $completedState, '-OwnerGoFile', $goDel, '-LegacyTaskNames', $legacyArg)) 'S4-delete'
@@ -429,12 +494,16 @@ try {
   Assert-True (-not (Test-Path -LiteralPath $quarantine)) 'S4: quarantine root still exists'
   Assert-True (-not (Test-Path -LiteralPath $oldRuntime)) 'S4: oldRuntime still exists'
   Assert-True (-not (Test-Path -LiteralPath $oldRelay)) 'S4: oldRelay still exists'
-  Assert-True (Test-Path -LiteralPath (Join-Path $sentinelDir 'keep.txt')) 'S4: external sentinel behind junction was deleted!'
+  Assert-True (Test-Path -LiteralPath (Join-Path $sentinelDir 'keep.txt')) 'S4: external sentinel behind nested junction was deleted!'
   Assert-True ([IO.File]::ReadAllText((Join-Path $sentinelDir 'keep.txt')) -ceq 'sentinel-dir-content') 'S4: sentinel content altered'
-  Assert-True (Test-Path -LiteralPath $sentinelFile) 'S4: external sentinel file was deleted!'
-  Assert-True ([IO.File]::ReadAllText($sentinelFile) -ceq 'sentinel-file-content') 'S4: sentinel file content altered'
+  if ($isAdmin) {
+    Assert-True (Test-Path -LiteralPath $sentinelFile) 'S4: external sentinel behind file symlink was deleted!'
+    Assert-True ([IO.File]::ReadAllText($sentinelFile) -ceq 'sentinel-file-content') 'S4: sentinel file content altered'
+  }
   Assert-True ((Get-FileSha (Join-Path $archive 'data\memory.db')) -ceq $oldDataSha) 'S3/S4: archived data\memory.db lost after Delete'
-  Assert-True ((Get-FileSha (Join-Path $archive 'preserved\move-67-attempt-1\runtime\data\memory.db')) -ceq $attMemSha) 'S3/S4: preserved attempt memory.db lost'
+  Assert-True ((Get-FileSha (Join-Path $archive 'preserved\move-67-attempt-1\runtime\data\memory.db')) -ceq $attMemSha) 'S3/S4: original preserved memory.db overwritten or lost'
+  $preservedRetryFiles = @(Get-ChildItem -LiteralPath $archive -Recurse -File | Where-Object { (Get-FileSha $_.FullName) -ceq $distinctSha })
+  Assert-True ($preservedRetryFiles.Count -ge 1) 'S3/S4: distinct second memory.db version was not preserved separately'
   Assert-True ((Get-FileSha (Join-Path $archive 'preserved\move-67-attempt-1\runtime\data\memory.db-wal')) -ceq $attWalSha) 'S3/S4: preserved attempt memory.db-wal lost'
   Assert-True ((Get-FileSha (Join-Path $archive 'preserved\move-67-attempt-1\backups\unique-attempt-backup.zip')) -ceq $attZipSha) 'S3/S4: preserved attempt backup zip lost'
   Assert-True ((Get-FileSha (Join-Path $root 'backups\live-backup.zip')) -ceq $liveZipSha) 'S4: live backup zip lost'
@@ -461,7 +530,7 @@ try {
   if ($savedScheduler) { $env:HER_TASK_SCHEDULER_FILE = $savedScheduler }
   if ($savedInstallRoot) { $env:HER_INSTALL_ROOT = $savedInstallRoot }
   if ($passed -and -not $KeepFixture) {
-    [void](Remove-FixtureTree $F)
+    [void](Remove-FixtureTree $fixtureRootPath)
   }
 }
 if (-not $passed) { exit 1 }
