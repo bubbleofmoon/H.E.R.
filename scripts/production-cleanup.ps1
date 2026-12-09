@@ -1243,12 +1243,17 @@ function Confirm-QuarantineDestinations([object[]]$Moves, [string]$QuarantineRoo
     $label = [string]$m.Label
     if (-not $toRaw) { Stop-Failed ('recorded move lacks destination path for ' + $label) }
     $to = Resolve-NormalPath $toRaw
-    if ($kind -ceq 'archive') {
-      if (-not (Test-Within $to $ArchiveRoot)) { Stop-Failed ('recorded archive destination lies outside ArchiveRoot: ' + $to) }
+    $expectedTo = ''
+    if ($kind -ceq 'archive' -and $label -ceq 'data') {
+      $expectedTo = Join-Path $ArchiveRoot 'data'
     } elseif ($kind -ceq 'quarantine') {
-      if (-not (Test-Within $to $QuarantineRoot)) { Stop-Failed ('recorded quarantine destination lies outside QuarantineRoot: ' + $to) }
+      $sub = if ($label -ieq 'qq-bridge') { 'qq-bridge' } elseif ($label -ieq 'profile-dsh') { 'profile-dsh' } else { 'root\' + $label }
+      $expectedTo = Join-Path $QuarantineRoot $sub
     } else {
-      Stop-Failed ('unexpected move kind in state.json: ' + $kind)
+      Stop-Failed ('unexpected move kind/label in state.json: ' + $kind + '/' + $label)
+    }
+    if ($to -ine (Resolve-NormalPath $expectedTo)) {
+      Stop-Failed ('recorded destination does not match expected mapping for ' + $label + ': ' + $to)
     }
     Assert-NoLinkAbove $to ('recorded destination ' + $label)
     if (-not (Test-Present $to)) { Stop-Failed ('recorded destination is missing before completion: ' + $to) }
@@ -1292,10 +1297,20 @@ function Invoke-Quarantine {
   }
   foreach ($pm in $priorPlanned) {
     if (-not $pm.To -or -not $pm.From) { continue }
-    $k = (Resolve-NormalPath ([string]$pm.To)).ToLowerInvariant()
-    if (-not $recordedDestSet.ContainsKey($k) -and -not (Test-Present ([string]$pm.From)) -and (Test-Present ([string]$pm.To))) {
+    $pmFrom = Resolve-NormalPath ([string]$pm.From)
+    $pmTo = Resolve-NormalPath ([string]$pm.To)
+    $k = $pmTo.ToLowerInvariant()
+    if ($recordedDestSet.ContainsKey($k)) {
+      if (-not (Test-Present $pmTo)) { Stop-Refused ('recorded move destination is missing on resume: ' + $pmTo) }
+      continue
+    }
+    $fromExists = Test-Present $pmFrom
+    $toExists = Test-Present $pmTo
+    if (-not $fromExists -and $toExists) {
       $reconciledMoves.Add($pm)
       $recordedDestSet[$k] = $true
+    } elseif (-not $fromExists -and -not $toExists) {
+      Stop-Refused ('planned move source and destination are both missing on resume: ' + $pmFrom)
     }
   }
 
@@ -1420,6 +1435,7 @@ function Invoke-Quarantine {
   foreach ($item in $ordered) {
     if (Test-Present $item.To) { Stop-Failed ('quarantine destination already exists: ' + $item.To) }
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $item.To))
+    Assert-NoLinkAbove (Split-Path -Parent $item.To) ('quarantine destination parent for ' + $item.Label)
     if ($item.IsDir) { [IO.Directory]::Move($item.From, $item.To) } else { [IO.File]::Move($item.From, $item.To) }
     $script:State.Moves += [ordered]@{ Label = $item.Label; From = $item.From; To = $item.To; Kind = 'quarantine' }
     Save-State

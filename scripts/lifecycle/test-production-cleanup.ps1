@@ -522,8 +522,19 @@ try {
   $completedState = @(Get-ChildItem -LiteralPath $evidence -Recurse -Filter 'state.json' | Sort-Object -Property FullName -Descending)[0].FullName
 
   # $nothingLeft resume branch must require owner confirmation before touching ACLs
+  $qResumeTarget = Join-Path $quarantine 'qq-bridge\config.json'
+  $rAclBefore = [IO.File]::GetAccessControl($qResumeTarget)
+  $rAclBefore.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($usersSid, [Security.AccessControl.FileSystemRights]::Read, [Security.AccessControl.AccessControlType]::Allow))
+  [IO.File]::SetAccessControl($qResumeTarget, $rAclBefore)
   $s3ResumeConfirm = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-StateFile', $completedState, '-RehearsalConfirm')) 'S3-resume-wrong-confirm' 'NOPE'
   Assert-Run $s3ResumeConfirm 1 'the owner did not confirm' 'S3-resume-wrong-confirm'
+  $rAclAfter = Get-Acl -LiteralPath $qResumeTarget
+  $rForeignAfter = @($rAclAfter.Access | Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-545' })
+  Assert-True ($rForeignAfter.Count -gt 0) 'S3-resume-wrong-confirm: ACL changed despite failed owner confirmation!'
+  $goReharden = Write-GoFile 'QUARANTINE'
+  $s3Reharden = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-StateFile', $completedState, '-OwnerGoFile', $goReharden)) 'S3-resume-reharden'
+  Assert-Run $s3Reharden 0 'QUARANTINE DONE' 'S3-resume-reharden'
+  $completedState = @(Get-ChildItem -LiteralPath $evidence -Recurse -Filter 'state.json' | Sort-Object -Property FullName -Descending)[0].FullName
 
   # Recreated attempt directory reusing move-67-attempt-1 name must be refused by Delete
   $lateAttemptSame = Join-Path $root 'move-67-attempt-1'
