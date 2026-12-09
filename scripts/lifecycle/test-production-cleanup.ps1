@@ -289,7 +289,7 @@ try {
   Assert-Run $s1Temp 1 'strictly inside the temporary folder' 'S1-temp-root'
 
   $s1Ops = Invoke-Cleanup (@($baseArgs + @('-Mode', 'Inventory', '-OldOpsFolder', 'C:\her-orch'))) 'S1-ops-overlap'
-  Assert-Run $s1Ops 1 'strictly inside the temporary folder' 'S1-ops-overlap'
+  Assert-Run $s1Ops 1 'protected ops folder' 'S1-ops-overlap'
 
   Write-FixtureJson (Join-Path $root 'runtime\config\config.json') ([ordered]@{ consolePort = 39001; backup = [ordered]@{ dir = (Join-Path $root 'backups') }; legacy = $oldRuntime })
   $s1LegacyCfg = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory')) 'S1-legacy-config'
@@ -333,6 +333,23 @@ try {
     $s1Sessions = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory')) 'S1-sessions-f2'
     Assert-Run $s1Sessions 1 'F2 workspace check failed' 'S1-sessions-f2'
   } finally { Remove-Item -LiteralPath (Join-Path $root 'runtime\data\sessions.json') -Force }
+
+  # Live DSH workspace link and undecodable UTF-8 file must both block Inventory
+  $liveBadLink = Join-Path $root 'runtime\user\dsh\plugins\bad-link'
+  [void][IO.Directory]::CreateDirectory((Split-Path -Parent $liveBadLink))
+  [void](New-Item -ItemType Junction -Path $liveBadLink -Target (Join-Path $root 'qq-bridge\plugins\qq-mode-console'))
+  try {
+    $s1LiveLink = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory')) 'S1-dsh-live-link'
+    Assert-Run $s1LiveLink 1 'live DSH workspace contains a link to a legacy or invalid target' 'S1-dsh-live-link'
+  } finally { [IO.Directory]::Delete($liveBadLink) }
+
+  $liveBadUtf8 = Join-Path $root 'runtime\user\dsh\profiles\bad.json'
+  [void][IO.Directory]::CreateDirectory((Split-Path -Parent $liveBadUtf8))
+  [IO.File]::WriteAllBytes($liveBadUtf8, [byte[]](0x80, 0x81, 0xC3, 0x28))
+  try {
+    $s1BadUtf8 = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory')) 'S1-dsh-bad-utf8'
+    Assert-Run $s1BadUtf8 1 'live DSH workspace file could not be read as UTF-8' 'S1-dsh-bad-utf8'
+  } finally { Remove-Item -LiteralPath $liveBadUtf8 -Force }
 
   # Standalone empty bundle references without inventory.json must be rejected
   $badInvDir = Join-Path $fixtureRootPath 'bad-inv'
@@ -418,6 +435,12 @@ try {
   $s2NoResume = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-BundleDispositionsFile', $dispFile, '-OwnerGoFile', $goNoResume)) 'S2-fresh-quarantine-refused'
   Assert-Run $s2NoResume 1 'QuarantineRoot already exists and is non-empty' 'S2-fresh-quarantine-refused'
 
+  # Re-grant Users:R on interrupted qq-bridge child to prove resume re-hardens & verifies ACLs before QuarantineComplete
+  $qBridgeCfg = Join-Path $quarantine 'qq-bridge\config.json'
+  $qBridgeAcl = [IO.File]::GetAccessControl($qBridgeCfg)
+  $qBridgeAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($usersSid, [Security.AccessControl.FileSystemRights]::Read, [Security.AccessControl.AccessControlType]::Allow))
+  [IO.File]::SetAccessControl($qBridgeCfg, $qBridgeAcl)
+
   # Resume Quarantine with -StateFile (with realistic .dsh bundle junction present!)
   $go2 = Write-GoFile 'QUARANTINE'
   $s2Finish = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-BundleDispositionsFile', $dispFile, '-StateFile', $partialState, '-OwnerGoFile', $go2)) 'S2-finish'
@@ -465,11 +488,27 @@ try {
   )) 'S3-mismatch-old-runtime'
   Assert-Run $s3Mismatch 1 'do not match this Delete invocation' 'S3-mismatch-old-runtime'
 
-  # Preserve retry DBs via Quarantine -StateFile without overwriting earlier archive
+  # Preserve retry DBs via Quarantine -StateFile, then overwrite with a 3rd version to prove same-label -v2 preservation + Delete verification!
   $goPreserve = Write-GoFile 'QUARANTINE'
   $s3Preserve = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-StateFile', $completedState, '-OwnerGoFile', $goPreserve)) 'S3-preserve-retry'
   Assert-Run $s3Preserve 0 'QUARANTINE DONE' 'S3-preserve-retry'
   $completedState = @(Get-ChildItem -LiteralPath $evidence -Recurse -Filter 'state.json' | Sort-Object -Property FullName -Descending)[0].FullName
+
+  Write-Fixture (Join-Path $quarantine 'root\move-67-attempt-1\runtime\data\memory.db') 'third-distinct-memory-db'
+  $distinctSha3 = Get-FileSha (Join-Path $quarantine 'root\move-67-attempt-1\runtime\data\memory.db')
+  $goPreserve2 = Write-GoFile 'QUARANTINE'
+  $s3Preserve2 = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-StateFile', $completedState, '-OwnerGoFile', $goPreserve2)) 'S3-preserve-retry-v2'
+  Assert-Run $s3Preserve2 0 'QUARANTINE DONE' 'S3-preserve-retry-v2'
+  $completedState = @(Get-ChildItem -LiteralPath $evidence -Recurse -Filter 'state.json' | Sort-Object -Property FullName -Descending)[0].FullName
+
+  # A new move-67-attempt-* appearing after Quarantine completed must be refused by Delete
+  $lateAttempt = Join-Path $root 'move-67-attempt-999'
+  Write-Fixture (Join-Path $lateAttempt 'note.txt') 'new-attempt-after-quarantine'
+  $goLateAttempt = Write-GoFile 'DELETE'
+  try {
+    $s3LateAttempt = Invoke-Cleanup ($baseArgs + @('-Mode', 'Delete', '-StateFile', $completedState, '-OwnerGoFile', $goLateAttempt, '-LegacyTaskNames', $legacyArg)) 'S3-late-attempt-refused'
+    Assert-Run $s3LateAttempt 1 'attempt folder appeared after Quarantine completed' 'S3-late-attempt-refused'
+  } finally { Remove-Item -LiteralPath $lateAttempt -Recurse -Force }
 
   # S4: Reparse-safe deletion (nested junction inside recorded move dir; file symlink when elevated) + Delete completion
   Write-Host 'scenario S4 Reparse-safe Delete & legacy task unregister'
@@ -485,6 +524,9 @@ try {
     Write-Fixture $sentinelFile 'sentinel-file-content'
     $qSymFile = Join-Path $quarantine 'root\move-67-attempt-1\nested\file-symlink.txt'
     [void](New-Item -ItemType SymbolicLink -Path $qSymFile -Target $sentinelFile)
+    Write-Host '  S4 file-symlink: created (elevated)'
+  } else {
+    Write-Host '  S4 file-symlink: skipped (non-elevated account)'
   }
 
   $goDel = Write-GoFile 'DELETE'
@@ -504,6 +546,8 @@ try {
   Assert-True ((Get-FileSha (Join-Path $archive 'preserved\move-67-attempt-1\runtime\data\memory.db')) -ceq $attMemSha) 'S3/S4: original preserved memory.db overwritten or lost'
   $preservedRetryFiles = @(Get-ChildItem -LiteralPath $archive -Recurse -File | Where-Object { (Get-FileSha $_.FullName) -ceq $distinctSha })
   Assert-True ($preservedRetryFiles.Count -ge 1) 'S3/S4: distinct second memory.db version was not preserved separately'
+  $preservedRetryFiles3 = @(Get-ChildItem -LiteralPath $archive -Recurse -File | Where-Object { (Get-FileSha $_.FullName) -ceq $distinctSha3 })
+  Assert-True ($preservedRetryFiles3.Count -ge 1) 'S3/S4: distinct third memory.db (-v2) version was not preserved separately'
   Assert-True ((Get-FileSha (Join-Path $archive 'preserved\move-67-attempt-1\runtime\data\memory.db-wal')) -ceq $attWalSha) 'S3/S4: preserved attempt memory.db-wal lost'
   Assert-True ((Get-FileSha (Join-Path $archive 'preserved\move-67-attempt-1\backups\unique-attempt-backup.zip')) -ceq $attZipSha) 'S3/S4: preserved attempt backup zip lost'
   Assert-True ((Get-FileSha (Join-Path $root 'backups\live-backup.zip')) -ceq $liveZipSha) 'S4: live backup zip lost'
