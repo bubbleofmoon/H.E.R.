@@ -404,7 +404,9 @@ async fn harness_routes_a_restart_starts_on_the_first_route() {
     assert_eq!(ended(&mut rig.admit("restart-1")).await, Ok("from b".to_string()));
     assert_eq!(models(&first.await.unwrap()), ["model-a", "model-b"]);
     // A new process has an empty route memory.
-    routes::with_memory(&routes::scope_of(&rig.context), |memory| *memory = routes::RouteMemory::default());
+    routes::with_memory(&rig.context, |memory| {
+        *memory = routes::RouteMemory::default()
+    });
     let second = serve(rig.model.clone(), vec![text("from a")]);
     assert_eq!(ended(&mut rig.admit("restart-2")).await, Ok("from a".to_string()));
     assert_eq!(models(&second.await.unwrap()), ["model-a"]);

@@ -178,9 +178,22 @@ pub fn known_session_tokens(context: &RuntimeContext) -> Vec<String> {
     known_tokens(context)
 }
 
+type Cache = HashMap<String, ((u64, std::time::SystemTime), Vec<String>)>;
+static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn retains_runtime_for_test(context: &crate::runtime::RuntimeContext) -> bool {
+    CACHE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|map| map.contains_key(context.runtime_root().to_string_lossy().as_ref()))
+}
+
 fn known_tokens(context: &RuntimeContext) -> Vec<String> {
-    type Cache = HashMap<String, ((u64, std::time::SystemTime), Vec<String>)>;
-    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+    if context.scenario.is_some() {
+        return crate::conversation_state::read_active_tokens(context).unwrap_or_default();
+    }
     let scope = context.runtime_root().to_string_lossy().to_string();
     let identity = context
         .resolve_path(

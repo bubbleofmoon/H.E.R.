@@ -146,6 +146,13 @@ mod blacklist_probe {
 #[cfg(test)]
 pub(crate) use blacklist_probe::install_blacklist_read_probe;
 
+#[cfg(test)]
+pub(crate) fn retains_runtime_for_test(context: &crate::runtime::RuntimeContext) -> bool {
+    PROCESS_STATES
+        .get()
+        .is_some_and(|map| map.lock().unwrap().contains_key(context.runtime_root()))
+}
+
 /// Test hook: this runtime's in-process record is forgotten, as a new process would have none.
 #[cfg(test)]
 fn forget_process_states(context: &crate::runtime::RuntimeContext) {
@@ -189,13 +196,15 @@ fn shared_state_transition(context: &crate::runtime::RuntimeContext, state: &'st
 }
 
 /// Records `state` as this process's last seen state for the runtime, on every read. Returns whether to warn by the
-/// process record alone, which is the fallback when the shared record cannot be used.
-fn process_state_transition(context: &crate::runtime::RuntimeContext, state: &'static str) -> bool {
-    let mut states = PROCESS_STATES
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-        .lock().unwrap_or_else(|p| p.into_inner());
+/// process record alone, or None when the disposable runtime has expired.
+fn process_state_transition(context: &crate::runtime::RuntimeContext, state: &'static str) -> Option<bool> {
     let scope = context.runtime_root().to_path_buf();
-    states.insert(scope, state) != Some(state) && state != "ready"
+    context
+        .with_cache(
+            &PROCESS_STATES,
+            |local| &local.blacklist,
+            |states| states.insert(scope, state) != Some(state) && state != "ready",
+        )
 }
 
 fn merge_blacklist_items(cfg: &Value, file_items: Vec<Value>) -> Value {
@@ -228,8 +237,8 @@ fn merge_blacklist_items(cfg: &Value, file_items: Vec<Value>) -> Value {
 pub fn with_blacklist(context: &crate::runtime::RuntimeContext, cfg: &Value) -> Value {
     let (state, file_items) = read_blacklist(context);
     // The process record is updated on every read, so a fallback never compares against a stale state.
-    let process_warn = process_state_transition(context, state);
-    let warn = shared_state_transition(context, state).unwrap_or(process_warn);
+    let warn = process_state_transition(context, state)
+        .is_some_and(|fallback| shared_state_transition(context, state).unwrap_or(fallback));
     if warn { warn_blacklist_state(state); }
     merge_blacklist_items(cfg, file_items)
 }
