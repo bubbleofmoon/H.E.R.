@@ -12,6 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPT = ROOT / "scripts" / "ci" / "dispatch-windows-quick.py"
@@ -180,6 +181,27 @@ class DispatchWindowsQuickTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             rc = mod.dispatch_and_wait(specs, ref="her/demo", runner=runner_wait_fail, sleep=lambda _: None)
         self.assertEqual(rc, 3)
+
+    def test_cli_forwards_unicode_wait_output_and_result_through_legacy_pipes(self):
+        mod = load_module()
+        for code in (0, 1, 3):
+            with self.subTest(code=code):
+                out, err = io.BytesIO(), io.BytesIO()
+                dispatched = subprocess.CompletedProcess(["gh"], 0, "https://github.com/example/repo/actions/runs/123\n", "")
+                waited = subprocess.CompletedProcess(["ci-wait"], code, "result \N{THINKING FACE}\n", "detail \N{WAVING HAND SIGN}\n")
+                with (
+                    io.TextIOWrapper(out, encoding="gbk", newline="\n") as stdout,
+                    io.TextIOWrapper(err, encoding="gbk", newline="\n") as stderr,
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                    patch.object(subprocess, "run", side_effect=[dispatched, waited]),
+                ):
+                    result = mod.main(["--ref", "her/demo", "her/tests/aux_mcp_e2e.rs"])
+                    self.assertEqual(result, code)
+                    stdout.flush()
+                    stderr.flush()
+                    self.assertTrue(out.getvalue().decode("utf-8").endswith(waited.stdout))
+                    self.assertEqual(err.getvalue().decode("utf-8"), waited.stderr)
 
     def test_transient_dispatch_error_retries_with_backoff_and_stops_on_exhaustion(self):
         mod = load_module()

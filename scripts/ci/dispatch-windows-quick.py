@@ -217,6 +217,11 @@ def dispatch_and_wait(
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Match ci-wait.py even when Windows redirects the launcher to a legacy code page.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description="Dispatch affected Windows quick.yml batches and wait via ci-wait.py.")
     parser.add_argument("paths", nargs="*", help="Explicit repo-relative paths (omit to diff against --base)")
     parser.add_argument("--ref", required=True, help="Branch or git ref to pass to `gh workflow run --ref`")
