@@ -1930,28 +1930,16 @@ fn prune_suggestions_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
         if count <= SUGGESTIONS_MAX as i64 {
             break;
         }
-        let non_pending_seq: Option<i64> = tx
+        // An activation may have reached personas.json before its final commit.
+        // Keep the reservation even when every other suggestion is pending.
+        let seq: i64 = tx
             .query_row(
-                "SELECT seq FROM persona_suggestions WHERE status != 'pending' ORDER BY seq ASC LIMIT 1",
+                "SELECT seq FROM persona_suggestions WHERE status != 'publishing'
+                 ORDER BY (status = 'pending'), seq LIMIT 1",
                 [],
                 |r| r.get(0),
             )
-            .optional()
             .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-        let target_seq = match non_pending_seq {
-            Some(seq) => Some(seq),
-            None => tx
-                .query_row(
-                    "SELECT seq FROM persona_suggestions ORDER BY seq ASC LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| db_err(503, STORAGE_ERROR, e))?,
-        };
-        let Some(seq) = target_seq else {
-            break;
-        };
         tx.execute("DELETE FROM persona_suggestions WHERE seq=?1", [seq])
             .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
     }
@@ -2046,6 +2034,96 @@ pub(crate) fn find_persona_suggestion(
             }
         },
     )
+}
+
+/// Prepared after the initial lookup and before acquiring fresh authority.
+/// Under the persona writer use only short, zero-wait leaf transactions.
+/// The library replacement happens between transactions, never inside one.
+pub(crate) struct ManualDecisions(Connection);
+
+impl ManualDecisions {
+    pub(crate) fn open(context: &RuntimeContext) -> Result<Self, Failure> {
+        let path = validate_db_and_sidecars(context.runtime_root(), PathIntent::WriteFile)?;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        conn.busy_timeout(Duration::ZERO)
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        if version != SCHEMA_VERSION || !mode.eq_ignore_ascii_case("wal") {
+            return Err(fail(503, STORAGE_ERROR));
+        }
+        conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        Ok(Self(conn))
+    }
+
+    pub(crate) fn commit<T>(
+        &mut self,
+        change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        let result = change(&tx)?;
+        tx.commit().map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        Ok(result)
+    }
+}
+
+/// The index columns used by competing writers and pruning must agree with
+/// the proposal we evaluated, as well as the full stored payload.
+pub(crate) fn decision_row_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    persona: &str,
+    status: &str,
+) -> Result<Option<Value>, Failure> {
+    let raw: Option<String> = tx.query_row(
+        "SELECT payload_json FROM persona_suggestions WHERE id=?1 AND persona_id=?2 AND status=?3",
+        params![id, persona, status],
+        |r| r.get(0),
+    ).optional().map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    raw.map(|s| serde_json::from_str(&s).map_err(|_| fail(503, DAMAGED_ERROR)))
+        .transpose()
+}
+
+pub(crate) fn publishing_suggestion_tx(tx: &Transaction<'_>) -> Result<Option<Value>, Failure> {
+    let mut stmt = tx
+        .prepare("SELECT id,persona_id,payload_json FROM persona_suggestions WHERE status='publishing' LIMIT 2")
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    let mut rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    let Some((id, persona_id, raw)) = rows
+        .next()
+        .transpose()
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?
+    else {
+        return Ok(None);
+    };
+    if rows.next().is_some() {
+        return Err(fail(503, DAMAGED_ERROR));
+    }
+    let item: Value = serde_json::from_str(&raw).map_err(|_| fail(503, DAMAGED_ERROR))?;
+    if item["id"] != id || item["personaId"] != persona_id {
+        return Err(fail(503, DAMAGED_ERROR));
+    }
+    Ok(Some(item))
 }
 
 pub(crate) fn mutate_persona_suggestions<T>(

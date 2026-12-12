@@ -177,45 +177,85 @@ fn empty() -> Value {
 
 /// The stored library; a missing file is an empty library. A damaged file is refused, never repaired.
 pub fn load(context: &RuntimeContext) -> Result<Value, Failure> {
+    Ok(load_optional(context)?.unwrap_or_else(empty))
+}
+
+fn load_optional(context: &RuntimeContext) -> Result<Option<Value>, Failure> {
     let text = context
         .read_optional_text(RuntimeArea::Data, FILE)
         .map_err(|_| fail(503, "persona library is unavailable"))?;
-    let Some(text) = text else { return Ok(empty()) };
+    let Some(text) = text else { return Ok(None) };
     let doc: Value = serde_json::from_str(text.strip_prefix('\u{FEFF}').unwrap_or(&text))
         .map_err(|_| fail(503, "persona library is damaged"))?;
     if !has_valid_library_shape(&doc) {
         return Err(fail(503, "persona library is damaged"));
     }
-    Ok(doc)
+    Ok(Some(doc))
 }
 
-/// One read-modify-write under the process mutex and `locks/personas.lock`.
-fn mutate<T>(context: &RuntimeContext, authority: Authority<'_>, change: impl FnOnce(&mut Value) -> Result<T, Failure>) -> Result<T, Failure> {
-    // Order: authority (the social gate) → process mutex → library file lock. The re-brief, which
-    // takes the social gate itself, always runs after this guard is dropped.
-    let _authority = authority()?;
-    let _process = GATE.lock().unwrap_or_else(|p| p.into_inner());
+/// Only available inside the authorized library writer. A manual decision uses
+/// the same writer for validation, publication and receipt settlement.
+pub(crate) struct LibraryWriter<'a> {
+    context: &'a RuntimeContext,
+    pub(crate) doc: Value,
+    pub(crate) has_file: bool,
+}
+
+impl LibraryWriter<'_> {
+    pub(crate) fn publish(&self) -> Result<(), Failure> {
+        let bytes = serde_json::to_vec_pretty(&self.doc)
+            .map_err(|_| fail(500, "persona library could not be encoded"))?;
+        let result = self.context.write_atomic(RuntimeArea::Data, FILE, &bytes);
+        // A post-replacement check can fail after the new document became visible.
+        invalidate_wake_names_cache(self.context);
+        result.map_err(|_| fail(500, "persona library could not be written"))
+    }
+}
+
+/// Order is fresh social authority, process mutex, personas.lock, then only
+/// nonblocking evolution transactions. Release every guard before retry or rebrief.
+pub(crate) fn with_library_writer<T>(
+    context: &RuntimeContext,
+    authority: Authority<'_>,
+    change: impl FnOnce(&mut LibraryWriter<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
     let deadline = std::time::Instant::now() + GATE_WAIT;
-    let _file = loop {
-        match context.open_locked_file(RuntimeArea::Data, GATE_FILE) {
-            Ok(file) => break file,
-            Err(error) if error == "runtime file is already locked" => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(fail(503, "persona library is busy"));
+    loop {
+        {
+            let _authority = authority()?;
+            let process = match GATE.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if process.is_some() {
+                match context.open_locked_file(RuntimeArea::Data, GATE_FILE) {
+                    Ok(_file) => {
+                        let doc = load_optional(context)?;
+                        return change(&mut LibraryWriter {
+                            context,
+                            has_file: doc.is_some(),
+                            doc: doc.unwrap_or_else(empty),
+                        });
+                    }
+                    Err(error) if error == "runtime file is already locked" => {}
+                    Err(_) => return Err(fail(503, "persona library is unavailable")),
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Err(_) => return Err(fail(503, "persona library is unavailable")),
         }
-    };
-    let mut doc = load(context)?;
-    let out = change(&mut doc)?;
-    let bytes = serde_json::to_vec_pretty(&doc).map_err(|_| fail(500, "persona library could not be encoded"))?;
-    context
-        .write_atomic(RuntimeArea::Data, FILE, &bytes)
-        .map_err(|_| fail(500, "persona library could not be written"))?;
-    invalidate_wake_names_cache(context);
-    Ok(out)
+        if std::time::Instant::now() >= deadline {
+            return Err(fail(503, "persona library is busy"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn mutate<T>(context: &RuntimeContext, authority: Authority<'_>, change: impl FnOnce(&mut Value) -> Result<T, Failure>) -> Result<T, Failure> {
+    with_library_writer(context, authority, |writer| {
+        let out = change(&mut writer.doc)?;
+        writer.publish()?;
+        Ok(out)
+    })
 }
 
 fn persona<'a>(doc: &'a Value, id: &str) -> Result<&'a Value, Failure> {
@@ -410,13 +450,16 @@ fn settle(entry: &mut Value, mut next: Value) -> u64 {
 }
 
 /// Keeps at most `VERSIONS_MAX` versions: the oldest unapproved go first, then the oldest approved;
-/// the active and the newest version are never dropped.
+/// keep the active version, its one-step undo target and the newest version.
 fn prune(entry: &mut Value) {
+    let undo = active(entry).and_then(|v| v["previousActiveVersion"].as_u64());
     let active = entry["activeVersion"].as_u64();
     let Some(list) = entry["versions"].as_array_mut() else { return };
     while list.len() > VERSIONS_MAX {
         let newest = list.last().and_then(|v| v["version"].as_u64());
-        let keep = |v: &Value| v["version"].as_u64().is_some_and(|n| Some(n) == active || Some(n) == newest);
+        let keep = |v: &Value| v["version"].as_u64().is_some_and(|n| {
+            Some(n) == active || Some(n) == newest || Some(n) == undo
+        });
         let Some(index) = list.iter().position(|v| !keep(v) && v["approved"] != true).or_else(|| list.iter().position(|v| !keep(v))) else { break };
         list.remove(index);
     }
@@ -1165,34 +1208,59 @@ pub(crate) fn create_candidate_version(
     authority: Authority<'_>,
 ) -> Result<(u64, Value), Failure> {
     mutate(context, authority, |doc| {
-        let found = persona(doc, persona_id)?;
-        let current_active = active(found).ok_or_else(|| fail(409, "persona has no approved active version"))?;
-        if current_active["version"].as_u64() != Some(expected_base_version) {
-            return Err(fail(409, "persona active version changed concurrently"));
-        }
-        let next_num = latest(found).and_then(|v| v["version"].as_u64()).unwrap_or(0) + 1;
-        let mut next = build(current_active, patched_fields, next_num, source)?;
-        if let Some(error) = over_budget(&next) {
-            return Err(fail(409, &error));
-        }
-        if name_taken(doc, next["name"].as_str().unwrap_or(""), Some(persona_id)) {
-            return Err(fail(409, "persona name already exists"));
-        }
-        if auto_activate {
-            next["approved"] = json!(true);
-            next["approvedAt"] = json!(now());
-        }
-        let entry = doc["personas"].get_mut(persona_id).ok_or_else(|| fail(404, "persona not found"))?;
-        if auto_activate {
-            entry["activeVersion"] = json!(next_num);
-        }
-        match entry["versions"].as_array_mut() {
-            Some(list) => list.push(next.clone()),
-            None => entry["versions"] = json!([next.clone()]),
-        }
-        prune(entry);
-        Ok((next_num, next))
+        append_candidate(
+            doc,
+            persona_id,
+            expected_base_version,
+            patched_fields,
+            source,
+            auto_activate,
+        )
     })
+}
+
+pub(crate) fn append_candidate(
+    doc: &mut Value,
+    persona_id: &str,
+    expected_base_version: u64,
+    patched_fields: &Value,
+    source: &str,
+    auto_activate: bool,
+) -> Result<(u64, Value), Failure> {
+    let found = persona(doc, persona_id)?;
+    let current_active =
+        active(found).ok_or_else(|| fail(409, "persona has no approved active version"))?;
+    if current_active["version"].as_u64() != Some(expected_base_version) {
+        return Err(fail(409, "persona active version changed concurrently"));
+    }
+    let next_num = latest(found)
+        .and_then(|v| v["version"].as_u64())
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| fail(503, "persona version is unavailable"))?;
+    let mut next = build(current_active, patched_fields, next_num, source)?;
+    if let Some(error) = over_budget(&next) {
+        return Err(fail(409, &error));
+    }
+    if name_taken(doc, next["name"].as_str().unwrap_or(""), Some(persona_id)) {
+        return Err(fail(409, "persona name already exists"));
+    }
+    if auto_activate {
+        next["approved"] = json!(true);
+        next["approvedAt"] = json!(now());
+        next["previousActiveVersion"] = json!(expected_base_version);
+    }
+    let entry = doc["personas"]
+        .get_mut(persona_id)
+        .ok_or_else(|| fail(404, "persona not found"))?;
+    if auto_activate {
+        entry["activeVersion"] = json!(next_num);
+    }
+    match entry["versions"].as_array_mut() {
+        Some(list) => list.push(next.clone()),
+        None => entry["versions"] = json!([next.clone()]),
+    }
+    prune(entry);
+    Ok((next_num, next))
 }
 
 /// Activates or reverts a candidate auto version after faithfulness verification.

@@ -193,7 +193,8 @@ export async function withFixture(cli, action) {
           personaId: 'p1',
           personaName: 'Fixture persona v2',
           conversation: GROUP_KEY,
-          baseVersion: 2,
+          // The approval walk renames the persona and applies its edit rules first.
+          baseVersion: 4,
           part: 'notes',
           proposedText: 'Fixture suggestion note.',
           reason: 'Fixture seeded suggestion 1',
