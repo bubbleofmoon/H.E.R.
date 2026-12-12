@@ -307,41 +307,6 @@ impl RuntimeContext {
         let data_dir = contained_path(&root, "data", true)?;
         let resources_dir = contained_path(&root, "resources", true)?;
         let dependencies_file = contained_path(&root, "dependencies.json", false)?;
-        let config = if pending {
-            None
-        } else {
-            let config_text =
-                fs::read_to_string(&config_file).map_err(|_| "runtime config is unavailable")?;
-            let raw_config: Value = serde_json::from_str(config_text.trim_start_matches('\u{feff}'))
-                .map_err(|_| "runtime config is invalid")?;
-            let (config, _) = crate::config::canonical_config(&raw_config)
-                .map_err(|_| "runtime config is invalid")?;
-            crate::backup::Settings::from_config(&root, &config)
-                .map_err(|_| "backup destination is invalid or inside install-root releases, deps or runtime")?;
-            // An empty `consoleToken` means a generated token kept in `data/console-token` (JS
-            // `loadOrCreateConsoleToken`); with neither the console would have no credential.
-            let configured = config
-                .get("consoleToken")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|token| !token.is_empty())
-                .is_some();
-            let from_file = || {
-                contained_path(&root, "data/console-token", false)
-                    .ok()
-                    .and_then(|path| fs::read_to_string(path).ok())
-                    .is_some_and(|token| !token.trim().is_empty())
-            };
-            if !config.is_object() || !(configured || from_file()) {
-                return Err("runtime config is invalid");
-            }
-
-            let state_file = contained_path(&root, &format!("data/{}", crate::conversation_state::FILE), false)?;
-            crate::conversation_state::validate_startup_document(&state_file)?;
-
-            Some(config)
-        };
-
         let dependency_text = fs::read_to_string(&dependencies_file)
             .map_err(|_| "runtime dependencies are unavailable")?;
         let dependency_value: Value =
@@ -393,19 +358,58 @@ impl RuntimeContext {
             dependencies.insert("onebot_ws".to_string(), url.to_string());
         }
 
-        Ok(Self {
+        let mut context = Self {
             runtime_root: root.clone(),
             config_file,
             data_dir,
             resources_dir,
             console_port: None,
             dependencies,
-            config,
+            config: None,
             browser_anchors: Default::default(),
             console_authority: None,
             #[cfg(test)]
             test_one_shots: Default::default(),
-        })
+        };
+        context.config = if pending {
+            None
+        } else {
+            let config_text =
+                fs::read_to_string(&context.config_file).map_err(|_| "runtime config is unavailable")?;
+            let raw_config: Value = serde_json::from_str(config_text.trim_start_matches('\u{feff}'))
+                .map_err(|_| "runtime config is invalid")?;
+            // A legacy archive may contain an obsolete backup time shadowed by a valid setting.
+            // Validate that effective value without rewriting the stored bootstrap document.
+            let (config, _) = crate::config::canonical_config(&raw_config)
+                .or_else(|_| crate::config::canonical_config(&context.overlay_config_checked(raw_config)?))
+                .map_err(|_| "runtime config is invalid")?;
+            crate::backup::Settings::from_config(&root, &config)
+                .map_err(|_| "backup destination is invalid or inside install-root releases, deps or runtime")?;
+            // An empty `consoleToken` means a generated token kept in `data/console-token` (JS
+            // `loadOrCreateConsoleToken`); with neither the console would have no credential.
+            let configured = config
+                .get("consoleToken")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .is_some();
+            let from_file = || {
+                contained_path(&root, "data/console-token", false)
+                    .ok()
+                    .and_then(|path| fs::read_to_string(path).ok())
+                    .is_some_and(|token| !token.trim().is_empty())
+            };
+            if !config.is_object() || !(configured || from_file()) {
+                return Err("runtime config is invalid");
+            }
+
+            let state_file = contained_path(&root, &format!("data/{}", crate::conversation_state::FILE), false)?;
+            crate::conversation_state::validate_startup_document(&state_file)?;
+
+            Some(config)
+        };
+
+        Ok(context)
     }
 
     fn isolated(root: &Path) -> Result<Self, &'static str> {
@@ -1198,7 +1202,13 @@ impl RuntimeContext {
     /// the settings overlay applied. Every reader of configuration values goes through this or `load_config`, which
     /// normalizes it; only writers and backup archives read the stored file directly.
     pub fn load_config_document(&self) -> Result<Value, ConfigReadError> {
-        Ok(self.overlay_config(self.read_config_document()?))
+        let document = self.read_config_document()?;
+        // Document readers can inspect non-objects. The normalized configuration rejects them.
+        if !document.is_object() {
+            return Ok(document);
+        }
+        self.overlay_config_checked(document)
+            .map_err(|_| ConfigReadError::Unavailable(crate::settings::STORAGE_ERROR))
     }
 
     fn read_config_document(&self) -> Result<Value, ConfigReadError> {
@@ -1211,10 +1221,27 @@ impl RuntimeContext {
         Ok(document)
     }
 
-    /// Applies the stored settings in `data/settings.db` over the parsed `config.json` (`settings::overlay`).
-    /// A runtime without a settings store reads the file as it is.
-    pub(crate) fn overlay_config(&self, file: Value) -> Value {
-        apply_settings_overlay(crate::settings::overlay(self, file))
+    /// Every policy consumer needs the complete view. A store error cannot silently restore
+    /// bootstrap defaults after the corresponding settings have moved out of the file.
+    pub(crate) fn overlay_config_checked(&self, mut file: Value) -> Result<Value, String> {
+        crate::settings::overlay_checked(self, &mut file)?;
+        Ok(apply_settings_overlay(file))
+    }
+
+    /// The restore owner retries the migration after publishing its terminal outcome.
+    pub(crate) fn migrate_settings_from_config_json(&self) -> Result<bool, String> {
+        if crate::restore::recovery_pending(self) {
+            return Ok(false);
+        }
+        if !crate::settings::migration_needed(self)? {
+            return Ok(true);
+        }
+        let _gate = crate::config_tx::acquire_config_gate(self).map_err(|(_, error)| error)?;
+        if crate::restore::recovery_pending(self) {
+            return Ok(false);
+        }
+        crate::settings::migrate_settings_under_config_gate(self)?;
+        Ok(true)
     }
 
     /// The change stamp of the stored `config.json` (`ConfigStamp`); the path checks of the loader apply. It does not
@@ -1234,14 +1261,13 @@ impl RuntimeContext {
         self.normalized_config(&raw)
     }
 
-    /// Loads a selected runtime's effective configuration for a durable repair that requires a successful store read.
+    /// Load the effective view with the detailed store error for the local operator.
     pub(crate) fn load_config_requiring_settings(&self) -> Result<Value, String> {
-        let mut document = self.read_config_document().map_err(|error| match error {
+        let document = self.read_config_document().map_err(|error| match error {
             ConfigReadError::Invalid => "runtime config is invalid",
             ConfigReadError::Unavailable(message) => message,
         })?;
-        crate::settings::overlay_checked(self, &mut document)?;
-        let document = apply_settings_overlay(document);
+        let document = self.overlay_config_checked(document)?;
         self.normalized_config(&document).map_err(str::to_owned)
     }
 
@@ -1254,7 +1280,9 @@ impl RuntimeContext {
         raw: &Value,
         changes: &[(&'static crate::settings::Setting, Option<Value>)],
     ) -> Result<Value, &'static str> {
-        let mut document = self.overlay_config(raw.clone());
+        let mut document = self
+            .overlay_config_checked(raw.clone())
+            .map_err(|_| crate::settings::STORAGE_ERROR)?;
         crate::settings::place_changes(&mut document, changes);
         self.normalized_config(&document)
     }

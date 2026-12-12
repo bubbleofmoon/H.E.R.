@@ -89,12 +89,8 @@ fn model_and_cost_settings_are_live_on_the_next_use() {
     assert_eq!(next_turn_budgets(&context), (12, 64_000));
     assert_eq!(next_digest(&context), (Some("store-digest".to_string()), 45));
     assert_eq!(next_search_model(&context), "store-search");
-    let file = stored_config(&root);
-    for (key, value) in &changes {
-        let pointer = crate::settings::find(key).unwrap().pointer;
-        assert_eq!(file.pointer(pointer), Some(value), "{key} is written back into config.json");
-    }
-    assert_eq!(std::fs::read(pre_settings_copy(&root)).unwrap(), stored_file, "config.json from before the first write is kept");
+    assert_eq!(std::fs::read(&config_path).unwrap(), stored_file);
+    assert!(!pre_settings_copy(&root).exists());
     let rows = audit_rows(&root);
     assert_eq!(rows.len(), seeded.len() + changes.len(), "{rows:?}");
     for (row, key) in rows.iter().zip(seeded) {
@@ -218,7 +214,7 @@ fn settings_followups_undo_restores_the_clamped_file_value() {
             clamped,
             "undo must restore the clamped file value for {file_value}"
         );
-        assert_eq!(stored_config(&root)["harness"]["maxSteps"], json!(clamped));
+        assert_eq!(stored_config(&root)["harness"]["maxSteps"], json!(file_value));
     }
 }
 
@@ -373,7 +369,7 @@ fn harness_route_list_uses_store_on_next_read_and_keeps_ordered_history() {
     let reversed = json!([seeded[1], seeded[0]]);
     let (status, reply) = set_setting(&context, ROUTES_KEY, reversed.clone());
     assert_eq!((status, &reply["revision"], &reply["value"]), (200, &json!(2), &reversed), "{reply}");
-    assert_eq!(stored_config(&root)["harness"]["routes"], reversed, "the older reader gets the new order too");
+    assert_eq!(stored_config(&root)["harness"]["routes"], file_routes, "explicit edits leave bootstrap untouched");
     write_config(&root, |config| config["harness"]["routes"] = file_routes);
     let view = setting_view(&context, ROUTES_KEY);
     assert_eq!(view["kind"], json!({"type": "route list", "minItems": 1, "maxItems": 8}));
@@ -381,15 +377,14 @@ fn harness_route_list_uses_store_on_next_read_and_keeps_ordered_history() {
     assert_eq!(next_turn_model(&context).as_deref(), Ok("file-second"));
     assert_eq!(next_digest(&context).0.as_deref(), Some("file-second"));
 
-    crate::settings::FAIL_WRITE_BACK.with(|fail| fail.set(true));
     let (status, reply) = post(&context, "/api/settings/reset", json!({"setting": ROUTES_KEY}));
     assert_eq!((status, &reply["value"]), (200, &Value::Null), "{reply}");
-    assert_eq!(reply["mirrorError"], "runtime config is unavailable");
+    assert!(reply.get("mirrorError").is_none());
     assert_eq!(stored_config(&root)["harness"]["routes"][0]["id"], "first", "the file still holds the old list");
     let context = RuntimeContext::from_root(&root.0).unwrap();
     assert_eq!(next_turn_model(&context).as_deref(), Ok("fallback"), "a restart reads the committed reset");
-    finish_settings_write_back(&context);
-    assert_eq!(stored_config(&root)["harness"].get("routes"), Some(&Value::Null), "start finishes writing back the reset");
+    context.migrate_settings_from_config_json().unwrap();
+    assert!(stored_config(&root).pointer("/harness/routes").is_none(), "stored null wins over the legacy list");
 
     let (entries, _) = history_page(&context, "?setting=harness.routes");
     assert_eq!(entries.len(), 3, "{entries:?}");
@@ -398,7 +393,7 @@ fn harness_route_list_uses_store_on_next_read_and_keeps_ordered_history() {
     assert_eq!((&entries[0]["source"], &entries[0]["old"], &entries[0]["new"]), (&json!("reset"), &reversed, &Value::Null));
     let (status, reply) = post(&context, "/api/settings/undo", json!({"entry": entries[0]["entry"]}));
     assert_eq!((status, &reply["stored"]), (200, &reversed), "{reply}");
-    assert_eq!(stored_config(&root)["harness"]["routes"], reversed);
+    assert!(stored_config(&root).pointer("/harness/routes").is_none());
     assert_eq!(next_turn_model(&context).as_deref(), Ok("file-second"));
     let (entries, _) = history_page(&context, "?setting=harness.routes");
     assert_eq!((&entries[0]["source"], &entries[0]["new"]), (&json!("undo"), &reversed));
@@ -478,7 +473,7 @@ fn stored_model_and_cost_rows_the_registry_refuses_are_not_applied() {
         assert_eq!(status, 200, "{key}: {body}");
     }
     assert_eq!(next_turn_model(&context), Ok("store-model".to_string()));
-    // config.json as it was before the write-backs, so only the store could supply these values.
+    // The bootstrap file alone cannot supply the new values.
     std::fs::write(&config_path, &file_before).unwrap();
     let store = StoreProbe::at(&root.0);
     store.set_value("harness.model", &json!("bad\nid").to_string());
@@ -596,18 +591,15 @@ fn a_store_from_before_the_model_settings_is_read_and_extended() {
     std::fs::write(settings_db(&root), &older).unwrap();
     assert_eq!(next_use_quiet(&context), Some(4500));
     assert_eq!(setting_view(&context, "harness.maxSteps")["stored"], Value::Null, "the restored store has no model settings");
-    assert_eq!(next_turn_budgets(&context), (12, 512_000), "config.json holds the last written-back value");
+    assert_eq!(next_turn_budgets(&context), (8, 512_000), "the absent setting returns to its default");
     let (status, body) = set_setting(&context, "harness.model", json!("after-restore"));
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["revision"], 1);
     assert_eq!(next_turn_model(&context), Ok("after-restore".to_string()));
     let rows = audit_rows(&root);
-    assert_eq!(rows.len(), 3, "the restored audit row, the seeded copy of the file's harness.maxSteps and the new one: {rows:?}");
-    assert_eq!(
-        (rows[1]["key"].clone(), rows[1]["source"].clone(), rows[1]["new"].clone()),
-        (json!("harness.maxSteps"), json!("migration"), json!("12"))
-    );
-    assert_eq!(next_turn_budgets(&context), (12, 512_000));
+    assert_eq!(rows.len(), 2, "the restored row and the new model: {rows:?}");
+    assert_eq!(rows[1]["key"], "harness.model");
+    assert_eq!(next_turn_budgets(&context), (8, 512_000));
 }
 
 #[test]
@@ -687,7 +679,7 @@ fn ticket443_harness_api_base_url_normalization_fallback_reset_and_undo() {
     let (status, undo_reply) = post(&context, "/api/settings/undo", json!({"entry": entries[0]["entry"]}));
     assert_eq!(status, 200, "{undo_reply}");
     assert_eq!(undo_reply["stored"], json!("https://api.example.com"));
-    assert_eq!(stored_config(&root)["harness"]["apiBaseUrl"], json!("https://api.example.com"));
+    assert!(stored_config(&root).pointer("/harness/apiBaseUrl").is_none());
 }
 
 #[test]
@@ -756,7 +748,7 @@ fn harness_route_list_undo_preserves_fail_closed_over_unseeded_invalid_file_valu
         "undo must never silently fall back to harness.model"
     );
     assert_eq!(next_turn_model(&context).as_deref(), Ok("model-valid"));
-    assert_eq!(stored_config(&root)["harness"]["routes"][0]["id"], "valid");
+    assert_eq!(stored_config(&root)["harness"]["routes"], invalid);
 
     // Explicit reset intentionally clears routes to fall back to harness.model.
     let (status, reply) = post(&context, "/api/settings/reset", json!({"setting": ROUTES_KEY}));
@@ -779,6 +771,25 @@ fn harness_route_list_undo_preserves_fail_closed_over_unseeded_invalid_file_valu
     assert_eq!(status, 200, "undo over absent routes must still restore fallback: {reply}");
     assert_eq!(next_turn_model(&ctx_clean).as_deref(), Ok("fallback"));
     assert!(stored_config(&root_clean)["harness"].get("routes").is_none());
+}
+
+#[test]
+fn settings_startup_masks_a_disk_key_rotated_before_the_first_explicit_write() {
+    let (root, context) = settings_fixture("route history immediately after migration");
+    let old = "fixture-rotation-key";
+    let path = root.0.join("config/harness-api-key");
+    std::fs::write(&path, old).unwrap();
+    write_config(&root, |cfg| cfg["harness"] = json!({"routes":[{"id": "a", "model":format!("model-{old}")}]}));
+    context.migrate_settings_from_config_json().unwrap();
+    assert!(!json!(audit_rows(&root)).to_string().contains(old), "migration stored the disk key");
+    std::fs::write(path, "fixture-replacement-key").unwrap();
+    context.migrate_settings_from_config_json().unwrap();
+    let (rows, _) = history_page(&context, "?setting=harness.routes");
+    assert!(rows.is_empty(), "a credential-bearing route must not migrate");
+    assert!(stored_config(&root).pointer("/harness/routes").is_some());
+    let view = setting_view(&context, ROUTES_KEY);
+    assert_eq!(view["value"][0]["model"], "model-[REDACTED]");
+    assert!(!view.to_string().contains(old), "the old disk key was exposed");
 }
 
 #[test]

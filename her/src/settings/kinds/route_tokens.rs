@@ -62,10 +62,6 @@ impl SettingKind for RouteTokens {
         self.read(found)
     }
 
-    fn file_holds(&self, found: &Value, stored: &Value) -> bool {
-        found == stored || (found.is_object() && self.read(found).as_ref() == Some(stored))
-    }
-
     fn refusal(&self, key: &str, _value: &Value) -> String {
         format!(
             "{key} must be a JSON object mapping route ids to integers from {} to {}",

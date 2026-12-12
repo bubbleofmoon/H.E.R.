@@ -957,11 +957,8 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
         const actionStartGen = { ...editGenRef.current };
         setBusy(true);
         try {
-          const res = await undoSetting(entry.entry);
-          pushToast(
-            res.mirrorError ? `已撤销（回写警告：${res.mirrorError}）` : '已撤销该配置变更',
-            res.mirrorError ? 'warn' : 'success',
-          );
+          await undoSetting(entry.entry);
+          pushToast('已撤销该配置变更', 'success');
           const candidateSync: InspectorFieldKey[] =
             entry.setting === 'conversation.route'
               ? ['route']

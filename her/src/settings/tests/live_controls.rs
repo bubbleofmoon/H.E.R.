@@ -46,18 +46,19 @@ fn settings_batch_gate_reports_the_minimum_voice_duration() {
 }
 
 #[test]
-fn settings_batch_tools_seed_and_mirror_without_changing_the_effective_switch() {
+fn settings_batch_tools_seed_without_changing_the_effective_switch() {
     let (root, context) = settings_fixture("settings tool upgrade");
     write_config(&root, |cfg| cfg["socialV2"] = json!({"tools":{"sendVoice":null}}));
     assert!(tool_enabled(&context.load_config().unwrap(), "sendVoice"));
     let (status, answer) = post(&context, "/api/settings/set", json!({"setting":"socialV2.tools.getImages","value":false}));
     assert_eq!(status, 200, "{answer}");
-    assert_eq!(stored_config(&root)["socialV2"]["tools"]["sendVoice"], true, "the legacy null must seed as an enabled switch");
+    assert_eq!(setting_view(&context, "socialV2.tools.sendVoice")["stored"], true);
+    assert_eq!(stored_config(&root).pointer("/socialV2/tools/sendVoice"), Some(&Value::Null));
     let rows = audit_rows(&root);
     assert!(rows.iter().any(|row| row["key"] == "socialV2.tools.sendVoice" && row["source"] == "migration"), "{rows:?}");
     let (status, reply) = post(&context, "/api/socialV2/config", json!({"tools":{"sendVoice":false}}));
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(stored_config(&root)["socialV2"]["tools"]["sendVoice"], false);
+    assert_eq!(setting_view(&context, "socialV2.tools.sendVoice")["stored"], false);
     assert_eq!(reply["config"]["tools"]["getImages"], false, "an omitted stored switch keeps its value");
     assert!(!tool_enabled(&context.load_config().unwrap(), "sendVoice"));
 }
@@ -103,7 +104,7 @@ fn settings_batch_sticker_chat_spelling_writes_the_live_sticker_switch() {
     let reply = chat(&context, "settings-set", json!({"settingKey":name,"value":false})).expect("legacy sticker chat path");
     assert_eq!(reply["value"], false);
     assert!(!crate::sticker::enabled(&context.load_config().unwrap()), "the chat change disables stickers");
-    assert_eq!(stored_config(&root)["socialV2"]["sticker"]["enabled"], false, "rollback reads the canonical file member");
+    assert!(stored_config(&root).pointer("/socialV2/sticker/enabled").is_none());
     let cfg = context.load_config().unwrap();
     assert!(!crate::prompt::sticker_parts_with_runtime(&context, &cfg).0, "the prompt reports the disabled feature");
     let reply = chat(&context, "settings-set", json!({"settingKey":name,"value":true})).unwrap();
@@ -269,7 +270,8 @@ fn voice_transcription_global_settings_validate_clamp_and_canonicalize_empty_hel
     // Setting empty string or null stores null; setting valid loopback origin stores it.
     let (status, body) = post(&context, "/api/settings/set", json!({"setting": "voiceTranscription.helper", "value": "http://127.0.0.1:9000"}));
     assert_eq!((status, body["value"].clone()), (200, json!("http://127.0.0.1:9000")), "{body}");
-    assert_eq!(stored_config(&root)["voiceTranscription"]["helper"], json!("http://127.0.0.1:9000"));
+    assert_eq!(context.load_config().unwrap()["voiceTranscription"]["helper"], "http://127.0.0.1:9000");
+    assert_eq!(stored_config(&root)["voiceTranscription"]["helper"], "");
 
     let (status, body) = post(&context, "/api/settings/set", json!({"setting": "voiceTranscription.helper", "value": ""}));
     assert_eq!((status, body["value"].clone(), body["changed"].clone()), (200, Value::Null, json!(true)), "{body}");

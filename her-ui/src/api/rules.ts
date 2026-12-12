@@ -38,7 +38,6 @@ export interface RuleToggleResponse {
   changed: boolean;
   revision?: number;
   rule: RuleEntryView;
-  mirrorError?: string;
 }
 
 export function fetchRules(): Promise<RulesListResponse> {

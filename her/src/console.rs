@@ -60,7 +60,7 @@ fn acquire_social_state_gate(
 use crate::config_tx::redact_setting;
 #[cfg(test)]
 use crate::config_tx::{
-    is_setting_writable, setting_is_secret, SETTINGS_MIRROR_UNFINISHED, SETTINGS_READ_REFUSED,
+    is_setting_writable, setting_is_secret, SETTINGS_READ_REFUSED,
     SETTINGS_WRITABLE,
 };
 #[cfg(test)]
@@ -4000,7 +4000,7 @@ fn handle_social_config_post_tx(
         let file_before = file.clone();
         let file_section = file.get("socialV2").filter(|v| v.is_object());
         let current = file_section.cloned().unwrap_or_else(|| json!({}));
-        let overlaid = ctx.overlay_config(file_before.clone());
+        let overlaid = ctx.overlay_config_checked(file_before.clone()).map_err(|e| (503, e))?;
         let effective_before = effective_social_v2(overlaid.get("socialV2"));
         normalize_social_timing_post(&mut body_v, &effective_before);
         let mut merged = current.as_object().cloned().unwrap_or_default();
@@ -4264,7 +4264,7 @@ fn handle_social_config_post_tx(
             wake_error_prefix: "设置已保存，但继承默认唤醒策略的会话未能完成同步：",
             finish: Box::new(move |finish_ctx, written| {
                 crate::safe_println!("[console] 二代社交参数已更新");
-                let mut effective = finish_ctx.overlay_config(written.clone());
+                let mut effective = finish_ctx.overlay_config_checked(written.clone()).map_err(|e| (503, e))?;
                 crate::settings::resolve_live_batch(&mut effective);
                 Ok(handle_social_config(&effective))
             }),
@@ -9267,12 +9267,23 @@ fn handle_conn_with_migration(
     if !crate::restore::recovery_pending(&context) {
         if let Ok(mut ready) = startup.lock() {
             if !*ready {
-                if let Ok(Some(current)) = selected_startup_config(&context) {
-                    initialize_console(&context, &current);
-                    if let Some(slot) = migration.as_ref() {
-                        ensure_background_migration(slot, &context);
+                match initialize_console(&context) {
+                    Ok(true) => {
+                        if let Some(slot) = migration.as_ref() {
+                            ensure_background_migration(slot, &context);
+                        }
+                        *ready = true;
                     }
-                    *ready = true;
+                    Ok(false) => {}
+                    Err(error) => {
+                        crate::safe_eprintln!("[console] initialization deferred: {error}");
+                        respond(&mut stream, front::ConsoleResponse::from((
+                            503,
+                            "application/json; charset=utf-8".to_string(),
+                            json!({"ok":false,"error":"console initialization failed"}).to_string(),
+                        )));
+                        return;
+                    }
                 }
             }
         }
@@ -9317,7 +9328,9 @@ pub(crate) fn agent_request(context: &RuntimeContext, method: &str, path: &str, 
 
 #[cfg(test)]
 fn test_request(context: &RuntimeContext, method: &str, path: &str, body: Option<&Value>, agent_token: Option<&str>) -> (u16, Value) {
-    let cfg = context.load_config().unwrap_or_else(|_| json!({}));
+    let cfg = context.load_config()
+        .or_else(|_| crate::console_auth::raw_token_config(context))
+        .unwrap_or_else(|_| json!({}));
     let port = 3999;
     let mut headers = HashMap::new();
     headers.insert("x-console-token".to_string(), context.effective_console_token(&cfg));
@@ -9445,24 +9458,23 @@ fn audit_undo(context: &RuntimeContext, body: &str) -> Result<Value, (u16, Strin
         .map_err(crate::config_tx::CommitError::into_http)
 }
 
-/// The configuration text with a non-empty `consoleToken` replaced by a marker. A configuration
-/// that does not parse is not backed up (its token could not be located).
-fn redact_console_token(text: &str) -> Result<String, String> {
-    let mut value: Value = serde_json::from_str(text).map_err(|_| "config.json is not JSON; no redacted backup".to_string())?;
-    if let Some(token) = value.get_mut("consoleToken") {
-        let secret = match token {
-            Value::String(t) => !t.trim().is_empty(),
-            Value::Number(_) => true,
-            _ => false,
-        };
-        if secret {
-            *token = json!(REDACTED_CONSOLE_TOKEN);
+/// Undo keeps live credentials. Audit blobs must never contain the credentials they replace.
+fn redact_audit_config(text: &str) -> Result<String, String> {
+    let mut value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|_| "config.json is not JSON, cannot redact audit backup".to_string())?;
+    // File undo keeps the current registry values. Rejected legacy text and routes
+    // can themselves contain credentials, so omit their contents from the audit.
+    for pointer in crate::config_tx::audit_credential_pointers()
+        .chain(crate::settings::ordinary_registry_pointers())
+    {
+        if let Some(field) = value.pointer_mut(pointer) {
+            if !field.is_null() && !field.as_str().is_some_and(|s| s.trim().is_empty()) {
+                *field = json!("[redacted]");
+            }
         }
     }
     serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
 }
-
-const REDACTED_CONSOLE_TOKEN: &str = "[redacted]";
 
 /// 对比前后快照，有变化就落一条审计（并把旧内容存成可撤销的 blob）。
 fn audit_write(
@@ -9484,7 +9496,9 @@ fn audit_write(
     // the config gate (a concurrent request's change is never attributed to this one); the request
     // snapshots cover the other audited files.
     let mut pairs: Vec<(String, String, String)> = Vec::new();
+    let mut settings_changes = Vec::new();
     if let Some(diff) = config_diff {
+        settings_changes = diff.settings_changes;
         pairs.push(("config/config.json".to_string(), diff.before, diff.after));
     }
     for (path, old) in before {
@@ -9506,7 +9520,7 @@ fn audit_write(
         let name = path.rsplit('/').next().unwrap_or("file");
         let backup = format!("audit/blobs/{uid}/{name}");
         // A configuration backup never keeps the console token (undo keeps the current one).
-        let stored = if path == "config/config.json" { redact_console_token(old)? } else { old.clone() };
+        let stored = if path == "config/config.json" { redact_audit_config(old)? } else { old.clone() };
         context
             .write_atomic(RuntimeArea::Data, &backup, stored.as_bytes())
             .map_err(|e| format!("cannot create isolated audit backup: {e}"))?;
@@ -9525,7 +9539,7 @@ fn audit_write(
         }
         changed.push(record);
     }
-    if changed.is_empty() && !administrator {
+    if changed.is_empty() && settings_changes.is_empty() && !administrator {
         return Ok(()); // 没改到文件（比如只读了状态），不留噪音
     }
 
@@ -9535,7 +9549,9 @@ fn audit_write(
         "method": req.method,
         "path": req.path,
         "status": status,
+        "version": 2,
         "files": changed,
+        "settingsChanges": settings_changes,
     });
     if administrator {
         // Only the outcome and, for per-conversation operations, the conversation key: request
@@ -9558,12 +9574,6 @@ fn audit_write(
     let record = format!("{line}\n");
     context.append_bytes(RuntimeArea::Data, "audit/audit.jsonl", record.as_bytes())?;
     Ok(())
-}
-
-/// Before serving requests, finish any pending settings write-back and repair stale inherited wake
-/// defaults. A busy gate, read error or write error is reported so the next console start can retry.
-fn finish_settings_write_back(context: &RuntimeContext) {
-    crate::config_tx::finish_startup_write_back(context);
 }
 
 /// 当前控制台监听的端口（自重启要用它拉起新进程）。
@@ -9600,8 +9610,7 @@ pub fn serve(
     crate::safe_println!("[console] Rust 控制台已启动：{}", crate::console_auth::canonical_origin(port));
     let mut initialized = false;
     let migration = std::sync::Arc::new(std::sync::Mutex::new(None));
-    if let Some(cfg) = selected_startup_config(&context)? {
-        initialize_console(&context, &cfg);
+    if initialize_console(&context)? {
         ensure_background_migration(&migration, &context);
         initialized = true;
     }
@@ -9691,20 +9700,6 @@ fn dispatch_accepted_stream(
         handle_conn_with_migration(s, cfg, context, startup, Some(migration));
     }) {
         crate::safe_println!("[console] 无法创建连接处理线程：{err}");
-    }
-}
-
-fn selected_startup_config(context: &RuntimeContext) -> Result<Option<Value>, String> {
-    let _gate = config_gate(context).map_err(|(_, e)| e)?;
-    if crate::restore::recovery_pending(context) { return Ok(None); }
-    let cfg = context.load_config().map_err(str::to_owned)?;
-    if crate::console_auth::ensure_credentials_ready(context).is_ok() {
-        if crate::console_auth::start_browser_clock(context).is_err() {
-            crate::safe_eprintln!("[console] browser session state is unavailable");
-        }
-        Ok(Some(cfg))
-    } else {
-        Ok(None)
     }
 }
 
@@ -9799,19 +9794,34 @@ fn spawn_pending_revocation_maintenance(
     PendingRevocationMaintenanceHandle { stop, thread }
 }
 
-fn initialize_console(context: &RuntimeContext, cfg: &Value) {
-    crate::backup::sweep_stale_scratch(context, cfg);
+/// Defer all settings work while restore owns the files. Read the effective state under the
+/// same gate as migration, then release it before refreshing inherited conversation plans.
+fn initialize_console(context: &RuntimeContext) -> Result<bool, String> {
+    let cfg = {
+        let _gate = config_gate(context).map_err(|(_, error)| error)?;
+        if crate::console_auth::ensure_credentials_ready(context).is_err() {
+            return Ok(false);
+        }
+        crate::settings::migrate_settings_under_config_gate(context)?;
+        let cfg = context.load_config_requiring_settings()?;
+        if crate::console_auth::start_browser_clock(context).is_err() {
+            crate::safe_eprintln!("[console] browser session state is unavailable");
+        }
+        cfg
+    };
+    crate::backup::sweep_stale_scratch(context, &cfg);
     access::harden_selected_state_dir(context);
-    // Before the start stamp of config.json is noted: the write-back may change the file.
-    finish_settings_write_back(context);
+    if let Err(error) = crate::config_tx::refresh_default_wake_configs(context) {
+        crate::safe_eprintln!("[console] inherited wake plans could not be refreshed: {error}");
+    }
     access::note_config_start(context);
     // #192: an access change cut off between its configuration write and its revocation is finished before the
     // console answers any request.
     let mut warning = None;
     log_pending_revocations_once(context, &mut warning);
     // Warm the local sticker cache once at startup without blocking on transient errors.
-    if crate::sticker::enabled(cfg) {
-        let (cfg, context) = (cfg.clone(), context.clone());
+    if crate::sticker::enabled(&cfg) {
+        let context = context.clone();
         std::thread::spawn(move || {
             match sync_sticker_forced_with_counts(&context, &cfg) {
                 Ok((fetched, total)) => crate::safe_println!("[sticker] 已向网关拉取同步收藏图 {fetched} 张（本地现存 {total} 条）"),
@@ -9819,6 +9829,7 @@ fn initialize_console(context: &RuntimeContext, cfg: &Value) {
             }
         });
     }
+    Ok(true)
 }
 
 #[cfg(test)]

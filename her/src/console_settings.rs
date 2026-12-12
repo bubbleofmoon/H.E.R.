@@ -19,9 +19,7 @@ pub fn is_route(path: &str) -> bool {
     path == "/api/settings" || path.starts_with("/api/settings/")
 }
 
-/// `caller` takes the configuration gate and re-checks the console credential; a set, reset or undo holds it until
-/// it commits and its write-back into `config.json` is done (the store gate is taken inside it,
-/// `settings::store::write_store`).
+/// Settings writes hold the configuration gate through the store commit and credential recheck.
 pub fn route(
     caller: AdminCaller<'_>,
     method: &str,
@@ -79,8 +77,6 @@ fn setting_field(fields: &Map<String, Value>) -> Result<&str, (u16, String)> {
     fields.get("setting").and_then(Value::as_str).ok_or((400, "setting is required".to_string()))
 }
 
-/// The reply of a set or reset: the setting, the stored value, its revision and whether it changed, plus `mirrorError`
-/// when `config.json` could not be updated (the stored change stands).
 fn applied_reply(setting: &str, applied: crate::settings::Applied) -> Value {
     let mut reply = json!({
         "ok": true,
@@ -91,9 +87,6 @@ fn applied_reply(setting: &str, applied: crate::settings::Applied) -> Value {
     });
     if crate::settings::find(setting).is_some_and(|setting| setting.secret) {
         reply["isSet"] = reply.as_object_mut().and_then(|fields| fields.remove("value")).unwrap_or(Value::Null);
-    }
-    if let Some(error) = applied.mirror_error {
-        reply["mirrorError"] = json!(error);
     }
     reply
 }
@@ -217,7 +210,7 @@ fn schedule(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)>
         settings.iter().map(|(key, value)| (key.as_str(), value)).collect();
     caller.with_authority(|authority| {
         crate::config_tx::commit_setting_write(context, authority, || {
-            let (applied, mirror_error) =
+            let applied =
                 crate::settings::apply_schedule(context, &updates, "administrator", "console")?;
             let entries: Vec<Value> = applied
                 .into_iter()
@@ -230,11 +223,7 @@ fn schedule(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)>
                     })
                 })
                 .collect();
-            let mut reply = json!({ "ok": true, "applied": entries });
-            if let Some(error) = mirror_error {
-                reply["mirrorError"] = json!(error);
-            }
-            Ok(reply)
+            Ok(json!({ "ok": true, "applied": entries }))
         })
     })
 }
@@ -267,8 +256,7 @@ fn reset(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
 }
 
 /// `{"entry": <history entry id>}`, plus `"confirm": true` when the entry's setting is a security setting; the reply
-/// names the entry, the setting and its stored value now (`null`: none), plus `mirrorError` when `config.json` could not
-/// be updated (the undo stands). An undo of an access setting revokes like a whitelist write.
+/// names the entry, setting and stored value. Access changes revoke like a whitelist write.
 fn undo(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let context = caller.context();
     let fields = body_fields(body, &["entry", "confirm"])?;
@@ -308,9 +296,6 @@ fn undo(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
         let mut reply = json!({"ok": true, "entry": entry, "setting": undone.key, "stored": undone.stored});
         if let Some(conversation) = undone.conversation {
             reply["conversation"] = json!(conversation);
-        }
-        if let Some(error) = undone.mirror_error {
-            reply["mirrorError"] = json!(error);
         }
         Ok(reply)
     };

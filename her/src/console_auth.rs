@@ -457,7 +457,7 @@ pub(crate) fn desktop_sign_in(
     let revoked = || (401, "console credential was revoked".into());
     let load_cfg = || {
         context
-            .load_config()
+            .load_config_requiring_settings()
             .map_err(|_| (503, "runtime config is unavailable".to_string()))
     };
     let (token_digest, generation, authority_proof) = {
@@ -772,7 +772,7 @@ pub(crate) fn rotate_console_token(
     }
     #[cfg(feature = "parity-clock")]
     rotation_fixture_cut("after-config");
-    let diff = crate::config_tx::ConfigDiff { before, after };
+    let diff = crate::config_tx::ConfigDiff { before, after, settings_changes: Vec::new() };
     remove_rotation_file(context, ROTATION_FILE).map_err(|_| {
         crate::config_tx::CommitError::with_diff(503, ROTATION_UNAVAILABLE, Some(diff.clone()))
     })?;
@@ -869,7 +869,7 @@ fn validate_new_password(password: &str) -> Result<(), PasswordError> {
 /// First-run accepts only the selected runtime's effective raw token. Reload it at each check.
 fn check_first_run_proof(context: &RuntimeContext, proof: &str) -> Result<(), PasswordError> {
     let cfg = context
-        .load_config()
+        .load_config_requiring_settings()
         .map_err(|_| PasswordError::Unavailable)?;
     let expected = checked_console_token(context, &cfg).map_err(|_| PasswordError::Unavailable)?;
     if !credential_eq(&expected, proof) {
@@ -941,7 +941,7 @@ pub(crate) enum ChangePasswordError {
 }
 
 fn current_token_digest(context: &RuntimeContext) -> Result<Generation, ()> {
-    let cfg = context.load_config().map_err(|_| ())?;
+    let cfg = context.load_config_requiring_settings().map_err(|_| ())?;
     let expected = checked_console_token(context, &cfg).map_err(|_| ())?;
     if expected.is_empty() {
         return Err(());
@@ -993,7 +993,7 @@ fn acquire_change_password_gates(
         }
     })?;
     let cfg = context
-        .load_config()
+        .load_config_requiring_settings()
         .map_err(|_| ChangePasswordError::Unavailable)?;
     authority.recheck(context, &cfg).map_err(|(code, _)| {
         if code == 401 {
@@ -1137,8 +1137,8 @@ pub(crate) fn auth_local_browser_auto_sign_in(
     let _config = crate::social_state::acquire_config_gate(&unauth)
         .map_err(crate::social_state::SocialError::into_http)?;
     let cfg = unauth
-        .load_config()
-        .map_err(|error| (503, error.to_string()))?;
+        .load_config_requiring_settings()
+        .map_err(|error| (503, error))?;
     if require_password_locally(&cfg) {
         return Ok(None);
     }
@@ -1270,7 +1270,7 @@ pub(crate) fn revoke_browser_sessions_authorized(
     let _config = crate::social_state::acquire_config_gate(context)
         .map_err(crate::social_state::SocialError::into_http)?;
     let cfg = context
-        .load_config()
+        .load_config_requiring_settings()
         .map_err(|_| (503, "runtime config is unavailable".to_string()))?;
     authority.recheck(context, &cfg)?;
     let (revoked_count, delete_own) = match (target, authority) {
@@ -1532,9 +1532,6 @@ pub(crate) mod tests {
             .unwrap()
             .pointer("/console/administratorPassword")
             .is_none());
-        let mut pending = json!({});
-        crate::settings::mirror_into(&context, &mut pending).unwrap();
-        assert!(pending.pointer("/console/administratorPassword").is_none());
         let page = entry(&context);
         assert!(!page.to_string().contains(&phc));
         for field in ["value", "stored", "default"] {

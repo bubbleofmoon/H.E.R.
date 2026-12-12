@@ -561,7 +561,6 @@ export const SecurityPage: React.FC = () => {
       const acknowledgedPatch: Partial<WhitelistDraft> = {};
       const abortedDeps: string[] = [];
       const errors: string[] = [];
-      const mirrorWarnings: string[] = [];
       let restrictionFailed = false;
       let targetFailed = false;
       let anyWriteDispatched = false;
@@ -582,12 +581,9 @@ export const SecurityPage: React.FC = () => {
           }
           anyWriteDispatched = true;
           try {
-            const res = await op.run();
+            await op.run();
             acknowledgedPatch[op.field] = op.committedDraft;
             savedFields.push({ field: op.field, sGen: op.sGen });
-            if (typeof res.mirrorError === 'string' && res.mirrorError) {
-              mirrorWarnings.push(`${op.label}: ${res.mirrorError}`);
-            }
           } catch (err) {
             errors.push(`${op.label}: ${formatErrorMessage(err, '保存失败')}`);
             if (op.phase === 'restrict') {
@@ -645,12 +641,6 @@ export const SecurityPage: React.FC = () => {
           pushToast(`部分白名单配置保存失败：${errors.join('；')}`, 'danger');
         } else if (savedFields.length > 0) {
           pushToast('白名单与主人配置已保存', 'success');
-        }
-        if (mirrorWarnings.length > 0) {
-          pushToast(
-            `黑白名单及主人设置已存入本地配置库，但同步到主配置文件未成：${mirrorWarnings.join('；')}`,
-            'warn',
-          );
         }
       } finally {
         wlSavingRef.current = false;

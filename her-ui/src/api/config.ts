@@ -439,7 +439,6 @@ export async function undoGlobalSetting(
   setting?: string;
   stored?: unknown;
   conversation?: string | null;
-  mirrorError?: string | null;
   wakeRefreshError?: string | null;
 }> {
   return apiRequest('/api/settings/undo', {

@@ -16,24 +16,24 @@ fn audit_undo_keeps_the_current_value_of_every_registry_setting() {
         recent["entries"].as_array().unwrap().iter().find(|entry| entry["path"] == "/api/socialV2/config").unwrap()["id"]
             .clone()
     };
-    let file = || -> Value { serde_json::from_slice(&std::fs::read(root.0.join("config/config.json")).unwrap()).unwrap() };
+    let file = || stored_config(&root);
     config_post(json!({"reply": {"wakeQuietMs": 7000}, "initialPromptMaxChars": 4000}));
     config_post(json!({"reply": {"wakeQuietMs": 8000}, "initialPromptMaxChars": 5000}));
     let (status, reply) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": latest_config_entry()})));
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(reply["settingsKept"], json!([QUIET_KEY]), "{reply}");
+    assert_eq!(reply["settingsKept"], json!([]), "neither file contains the live setting");
     assert_eq!(file()["socialV2"]["initialPromptMaxChars"], 4000, "other members are restored");
-    assert_eq!(file()["socialV2"]["reply"]["wakeQuietMs"], 8000, "the registry setting keeps its current value");
-    // A save without the member keeps the stored value in config.json. The store then changes the value (a settings write
-    // this record does not hold), and the undo keeps the value the store holds now.
+    assert!(file().pointer("/socialV2/reply/wakeQuietMs").is_none());
+    assert_eq!(next_use_quiet(&context), Some(8000), "the registry setting keeps its current value");
+    // An independent setting change also survives an undo of the page's bootstrap edit.
     config_post(json!({"reply": {}, "initialPromptMaxChars": 6000}));
-    assert_eq!(file()["socialV2"]["reply"]["wakeQuietMs"], 8000, "the stored value stays in config.json");
+    assert!(file().pointer("/socialV2/reply/wakeQuietMs").is_none());
     let (status, body) = set_quiet(&context, json!(9000));
     assert_eq!(status, 200, "{body}");
     let (status, reply) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": latest_config_entry()})));
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(reply["settingsKept"], json!([QUIET_KEY]), "{reply}");
-    assert_eq!(file()["socialV2"]["reply"]["wakeQuietMs"], 9000, "the registry setting keeps its current value");
+    assert_eq!(reply["settingsKept"], json!([]), "{reply}");
+    assert_eq!(next_use_quiet(&context), Some(9000), "the registry setting keeps its current value");
     assert_eq!(file()["socialV2"]["initialPromptMaxChars"], 4000, "other members are restored");
     // An undo whose backup holds the current registry values keeps nothing.
     config_post(json!({"initialPromptMaxChars": 6000}));
@@ -52,7 +52,8 @@ fn audit_undo_refuses_a_backup_that_cannot_hold_a_current_registry_value() {
     write_config(&root, |config| config["socialV2"] = json!({"reply": false}));
     let (status, reply) = post(&context, "/api/socialV2/config", json!({"reply": {"wakeQuietMs": 8000}}));
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(stored_config(&root)["socialV2"]["reply"]["wakeQuietMs"], 8000);
+    assert!(stored_config(&root).pointer("/socialV2/reply/wakeQuietMs").is_none());
+    assert_eq!(next_use_quiet(&context), Some(8000));
     let before = std::fs::read(root.0.join("config/config.json")).unwrap();
     let (status, recent) = admin_request(&context, "GET", "/api/audit/recent?limit=10", None);
     assert_eq!(status, 200, "{recent}");
@@ -66,7 +67,7 @@ fn audit_undo_refuses_a_backup_that_cannot_hold_a_current_registry_value() {
 }
 
 #[test]
-fn settings_config_writers_keep_the_stored_values_in_config_json() {
+fn settings_config_writers_leave_live_settings_in_the_store() {
     let (root, context) = settings_fixture("settings config writer");
     let (status, body) = set_quiet(&context, json!(4500));
     assert_eq!(status, 200, "{body}");
@@ -81,9 +82,10 @@ fn settings_config_writers_keep_the_stored_values_in_config_json() {
     let file = stored_config(&root);
     assert_eq!(
         file["socialV2"],
-        json!({"enabled": true, "reply": {"wakeQuietMs": 4500}}),
-        "a writer without the member keeps the stored value"
+        json!({"enabled": true}),
+        "a writer without the member leaves it absent"
     );
+    assert_eq!(next_use_quiet(&context), Some(4500));
     assert_eq!(file["dsh"]["model"], "fixture-model-edited", "the writer's own change is kept");
     // #177: a writer that changes the member in the file itself is refused and writes nothing.
     edited["socialV2"] = json!({"enabled": true, "reply": {"wakeQuietMs": 9000}});
@@ -97,23 +99,35 @@ fn settings_config_writers_keep_the_stored_values_in_config_json() {
 }
 
 #[test]
-fn settings_console_writer_keeps_the_copy_before_it_mirrors() {
-    let (root, context) = settings_fixture("settings console copy");
-    let (status, body) = set_quiet(&context, json!(4500));
-    assert_eq!(status, 200, "{body}");
-    let _ = std::fs::remove_file(pre_settings_copy(&root));
-    std::fs::create_dir(pre_settings_copy(&root)).unwrap();
-    // config.json lacks the stored value (a write-back that did not finish), so this write must put it in.
-    write_config(&root, |config| config["socialV2"]["reply"] = json!({}));
-    let before = std::fs::read(root.0.join("config/config.json")).unwrap();
-    let text = json!({"socialV2": {"reply": {}}}).to_string();
-    assert_eq!(
-        crate::config_tx::write_selected_config_text(&context, &text),
-        Err("config.json.pre-settings cannot be written".to_string()),
-        "a console write that would mirror a stored value is refused without its copy"
-    );
-    assert_eq!(std::fs::read(root.0.join("config/config.json")).unwrap(), before, "config.json is untouched");
-    assert!(pre_settings_copy(&root).is_dir(), "what is there is left alone");
+fn settings_migration_console_rejects_access_aliases_before_writing() {
+    let (root, context) = settings_fixture("settings alias guard");
+    let before = stored_config(&root);
+    for (section, alias, key) in [
+        ("allow", "group", "allow.groups"),
+        ("allow", "privates", "allow.private"),
+        ("deny", "group", "deny.groups"),
+        ("deny", "privates", "deny.private"),
+    ] {
+        let mut edited = before.clone();
+        edited[section][alias] = json!([7003]);
+        let written = crate::config_tx::write_selected_config_text(&context, &edited.to_string());
+        assert_eq!(written, Err(format!("{key} changes only through the settings store")));
+        assert_eq!(stored_config(&root), before);
+    }
+}
+
+#[test]
+fn settings_migration_backup_edits_keep_the_effective_time_out_of_the_file() {
+    let (root, context) = settings_fixture("settings backup bootstrap");
+    let (status, reply) = post(&context, "/api/backups/settings", json!({"time": "06:30", "keepDays": 9}));
+    assert_eq!(status, 200, "{reply}");
+    let stored = stored_config(&root);
+    assert_eq!(stored["backup"]["keepDays"], 9);
+    assert!(stored.pointer("/backup/time").is_none(), "the live schedule belongs to the store");
+    let (status, reply) = post(&context, "/api/backups/settings", json!({"keepDays": 10}));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(context.load_config().unwrap()["backup"]["time"], "06:30");
+    assert!(stored_config(&root).pointer("/backup/time").is_none(), "do not reinsert the default");
 }
 
 #[test]
@@ -122,9 +136,12 @@ fn settings_writers_take_the_configuration_gate_before_the_store_gate() {
     // authority, the chat tools' `memory_actions::handle`) and takes the store gate inside it. The settings module
     // never takes the configuration gate, so no writer holds the store gate while it waits for the configuration gate.
     for (file, source) in SETTINGS_SOURCES {
-        for needle in ["acquire_social_state_gate", "config_gate(", "conversation_state::acquire"] {
-            assert!(!source.contains(needle), "{file} takes the configuration gate ({needle})");
+        for name in source.lines().filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')) {
+            assert!(!matches!(name, "acquire_social_state_gate" | "acquire_config_gate" | "config_gate"),
+                "{file} takes the configuration gate ({name})");
         }
+        assert!(!source.contains("conversation_state::acquire"), "{file} acquires conversation state");
     }
     let (_root, context) = chat_fixture("settings gate order");
     let (status, body) = set_quiet(&context, json!(4500));
@@ -134,13 +151,12 @@ fn settings_writers_take_the_configuration_gate_before_the_store_gate() {
         let latest = entries[0]["entry"].clone();
         let config_gate = acquire_social_state_gate(&context).unwrap();
         let status = std::thread::scope(|scope| {
-            let running = scope.spawn(|| match writer {
+            let running = blocked_writer(scope, || match writer {
                 "set" => set_quiet(&context, json!(5000)).0,
                 "reset" => post(&context, "/api/settings/reset", json!({"setting": QUIET_KEY})).0,
                 "undo" => post(&context, "/api/settings/undo", json!({"entry": latest})).0,
                 _ => chat(&context, "settings-set", json!({"settingKey": CHAT_NAME, "value": 6000})).map_or(503, |_| 200),
             });
-            std::thread::sleep(std::time::Duration::from_millis(300));
             assert!(!running.is_finished(), "{writer} went ahead while another writer held the configuration gate");
             let store_gate = context.open_locked_file(RuntimeArea::Data, "locks/settings-store.lock");
             assert!(store_gate.is_ok(), "{writer} holds the store gate while it waits for the configuration gate");
@@ -154,20 +170,18 @@ fn settings_writers_take_the_configuration_gate_before_the_store_gate() {
 }
 
 #[test]
-fn audit_undo_keeps_a_stored_value_and_its_write_back() {
-    // A whole-file audit undo with a stored value: config.json holds the written-back value, a console write never
-    // puts another over it, and the undo keeps it.
+fn audit_undo_of_a_bootstrap_edit_keeps_an_earlier_stored_value() {
     let (root, context) = settings_fixture("settings audit undo stored");
     let (status, body) = set_quiet(&context, json!(4500));
     assert_eq!(status, 200, "{body}");
-    assert_eq!(file_quiet(&root), Some(4500));
+    assert!(stored_config(&root).pointer("/socialV2/reply/wakeQuietMs").is_none());
     let config_post = |body: Value| {
         let (status, reply) = admin_request(&context, "POST", "/api/socialV2/config", Some(&body));
         assert_eq!(status, 200, "{reply}");
     };
     config_post(json!({"initialPromptMaxChars": 4000}));
     config_post(json!({"reply": {}, "initialPromptMaxChars": 5000}));
-    assert_eq!(file_quiet(&root), Some(4500), "a console config write without the member keeps the stored value");
+    assert!(stored_config(&root).pointer("/socialV2/reply/wakeQuietMs").is_none());
     let (status, recent) = admin_request(&context, "GET", "/api/audit/recent?limit=10", None);
     assert_eq!(status, 200, "{recent}");
     let latest = recent["entries"].as_array().unwrap().iter().find(|entry| entry["path"] == "/api/socialV2/config").unwrap()
@@ -175,17 +189,15 @@ fn audit_undo_keeps_a_stored_value_and_its_write_back() {
         .clone();
     let (status, reply) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": latest})));
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(reply["settingsKept"], json!([]), "the backup and the current file both hold the stored value: {reply}");
+    assert_eq!(reply["settingsKept"], json!([]), "the backup and the current file both omit the stored value: {reply}");
     assert_eq!(stored_config(&root)["socialV2"]["initialPromptMaxChars"], 4000, "other members are restored");
-    assert_eq!(file_quiet(&root), Some(4500), "the stored value stays in config.json");
+    assert!(stored_config(&root).pointer("/socialV2/reply/wakeQuietMs").is_none());
     assert_eq!(next_use_quiet(&context), Some(4500));
     assert_eq!(audit_rows(&root).len(), 1, "an audit undo writes nothing to the store");
 }
 
 #[test]
-fn audit_undo_survives_a_write_back_into_a_null_or_empty_parent() {
-    // A null or an empty object on a registry pointer's path reads as absent: the write-back fills it, and that is no
-    // later change of the file the audit record describes. Each case runs on its own and fails the test at the end.
+fn audit_undo_keeps_null_and_empty_parents_while_the_store_supplies_a_setting() {
     const SOCIAL: usize = 0;
     const SLANG: usize = 1;
     // The console route, its body and the member its write adds, which the undo removes again.
@@ -223,7 +235,8 @@ fn audit_undo_survives_a_write_back_into_a_null_or_empty_parent() {
         let entry = recent["entries"].as_array().unwrap().iter().find(|entry| entry["path"] == *route).unwrap()["id"].clone();
         let (status, reply) = admin_request(&context, "POST", "/api/settings/set", Some(&json!({"setting": key, "value": value})));
         assert_eq!(status, 200, "{label}: {reply}");
-        assert!(stored_config(&root).pointer(at).is_some_and(Value::is_object), "{label}: the write-back made an object");
+        assert_eq!(stored_config(&root).pointer(at), Some(&initial), "{label}: the parent is unchanged");
+        assert_eq!(setting_view(&context, key)["value"], value, "{label}: the new setting is effective");
         let (status, reply) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": entry})));
         if status != 200 {
             failures.push(format!("{label}: undo answered {status}: {reply}"));
@@ -235,10 +248,8 @@ fn audit_undo_survives_a_write_back_into_a_null_or_empty_parent() {
 }
 
 #[test]
-fn audit_undo_of_a_console_write_survives_a_later_settings_write_back() {
-    // A settings write rewrites config.json with no audit record of its own; the audit undo of an earlier console
-    // write must still apply, because registry members belong to the store and are never undone through the audit.
-    let (root, context) = settings_fixture("settings audit undo write-back");
+fn audit_undo_of_a_console_write_survives_a_later_setting_change() {
+    let (root, context) = settings_fixture("settings audit undo independent setting");
     let config_post = |body: Value| {
         let (status, reply) = admin_request(&context, "POST", "/api/socialV2/config", Some(&body));
         assert_eq!(status, 200, "{reply}");
@@ -253,12 +264,12 @@ fn audit_undo_of_a_console_write_survives_a_later_settings_write_back() {
     let entry = latest_config_entry();
     let (status, body) = set_quiet(&context, json!(4500));
     assert_eq!(status, 200, "{body}");
-    assert_eq!(file_quiet(&root), Some(4500), "the write-back put the stored value in config.json");
+    assert!(stored_config(&root).pointer("/socialV2/reply/wakeQuietMs").is_none());
     assert_eq!(stored_config(&root)["socialV2"]["initialPromptMaxChars"], 4000);
     let (status, reply) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": entry})));
-    assert_eq!(status, 200, "a registry write-back is no later change of the record's file: {reply}");
+    assert_eq!(status, 200, "the new setting leaves the record usable: {reply}");
     assert_ne!(stored_config(&root)["socialV2"]["initialPromptMaxChars"], 4000, "the console member is restored");
-    assert_eq!(file_quiet(&root), Some(4500), "the stored registry value stays in config.json");
+    assert!(stored_config(&root).pointer("/socialV2/reply/wakeQuietMs").is_none());
     assert_eq!(next_use_quiet(&context), Some(4500));
 }
 
@@ -281,14 +292,14 @@ fn audit_undo_is_still_refused_after_a_later_non_registry_change() {
     let (status, reply) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": entry})));
     assert_eq!(status, 409, "{reply}");
     assert_eq!(stored_config(&root)["socialV2"]["initialPromptMaxChars"], 5000, "a refused undo changes nothing");
-    assert_eq!(file_quiet(&root), Some(4500));
+    assert!(stored_config(&root).pointer("/socialV2/reply/wakeQuietMs").is_none());
 }
 
 #[test]
 fn audit_undo_tolerates_pre_upgrade_and_versioned_registry_free_digests_across_registry_additions() {
     // Part A: A pre-existing unversioned audit record written before `/harness/routes` joined `registry()`
     // holds an `afterRegistryFreeSha` that still contains `/harness/routes`. Even after a later ordinary
-    // settings write-back changes `config.json`, undo must still succeed without spurious 409.
+    // registry edit changes `config.json`, undo must still succeed without spurious 409.
     let (root, context) = settings_fixture("audit undo legacy registry free");
     let routes = json!([{"id": "primary", "model": "fixture-model"}]);
     write_config(&root, |cfg| {
@@ -360,12 +371,14 @@ fn audit_undo_tolerates_pre_upgrade_and_versioned_registry_free_digests_across_r
     )
     .unwrap();
 
-    // A later ordinary settings write-back changes `config.json` (`afterSha` no longer matches either).
+    // A historical ordinary edit changed the raw file after the record. Only the registry-free digest matches.
+    write_config(&root, |cfg| cfg["socialV2"]["reply"]["wakeQuietMs"] = json!(4200));
     assert_eq!(set_quiet(&context, json!(4500)).0, 200);
     let (status, reply) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": "legacy-1"})));
     assert_eq!(status, 200, "pre-upgrade unversioned audit undo must succeed: {reply}");
     assert_eq!(stored_config(&root)["socialV2"]["initialPromptMaxChars"], 3000);
-    assert_eq!(file_quiet(&root), Some(4500));
+    assert_eq!(stored_config(&root)["socialV2"]["reply"]["wakeQuietMs"], 4200);
+    assert_eq!(next_use_quiet(&context), Some(4500));
     assert_eq!(stored_config(&root)["harness"]["routes"][0]["id"], "primary");
 
     // Part B: A new console config edit records versioned pointer metadata (`afterRegistryPointers`),
@@ -397,7 +410,7 @@ fn audit_undo_tolerates_pre_upgrade_and_versioned_registry_free_digests_across_r
     );
 
     // Simulate a versioned audit record whose `afterRegistryPointers` omitted a newly-added pointer (`/harness/routes`)
-    // plus a later ordinary settings write-back (`reply.wakeQuietMs`): undo must still succeed (200),
+    // plus a later ordinary setting change (`reply.wakeQuietMs`): undo must still succeed (200),
     // while editing a non-registry field or the omitted `/harness/routes` directly must refuse (409).
     let versioned_before = std::fs::read_to_string(root.0.join("config/config.json")).unwrap();
     let (status, reply) = admin_request(
@@ -439,21 +452,22 @@ fn audit_undo_tolerates_pre_upgrade_and_versioned_registry_free_digests_across_r
     std::fs::write(root.0.join("config/config.json"), &versioned_after).unwrap();
     assert_eq!(set_quiet(&context, json!(4600)).0, 200);
     let (status, reply) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": "ver-1"})));
-    assert_eq!(status, 200, "versioned audit undo must tolerate ordinary settings write-back: {reply}");
+    assert_eq!(status, 200, "versioned audit undo must tolerate ordinary setting change: {reply}");
     assert_eq!(stored_config(&root)["socialV2"]["initialPromptMaxChars"], 4200);
-    assert_eq!(file_quiet(&root), Some(4600));
+    assert_eq!(stored_config(&root)["socialV2"]["reply"]["wakeQuietMs"], 4200);
+    assert_eq!(next_use_quiet(&context), Some(4600));
 }
 
 #[test]
 fn settings_console_config_page_changes_a_registry_setting_through_the_store() {
     let (root, context) = settings_fixture("settings console config write");
     let config_post = |body: Value| admin_request(&context, "POST", "/api/socialV2/config", Some(&body));
-    // Without a store: the page's value is stored with one audit row, written back, and read on the next use.
+    // The page's value is stored with one audit row and read on the next use.
     let (status, reply) = config_post(json!({"reply": {"wakeQuietMs": 4500}, "initialPromptMaxChars": 4000}));
     assert_eq!(status, 200, "{reply}");
     assert_eq!(quiet_view(&context)["stored"], 4500, "the page's value is in the store");
     assert_eq!(next_use_quiet(&context), Some(4500), "the next use reads the page's value");
-    assert_eq!(file_quiet(&root), Some(4500), "written back into config.json");
+    assert!(stored_config(&root).pointer("/socialV2/reply/wakeQuietMs").is_none());
     assert_eq!(stored_config(&root)["socialV2"]["initialPromptMaxChars"], 4000, "the page's other members are written");
     let rows = audit_rows(&root);
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -466,7 +480,7 @@ fn settings_console_config_page_changes_a_registry_setting_through_the_store() {
     let (status, reply) = config_post(json!({"reply": {"wakeQuietMs": 8000}}));
     assert_eq!(status, 200, "{reply}");
     assert_eq!(next_use_quiet(&context), Some(8000));
-    assert_eq!(file_quiet(&root), Some(8000));
+    assert!(stored_config(&root).pointer("/socialV2/reply/wakeQuietMs").is_none());
     let rows = audit_rows(&root);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!((rows[1]["old"].clone(), rows[1]["new"].clone()), (json!("4500"), json!("8000")));
@@ -481,7 +495,7 @@ fn settings_console_config_page_changes_a_registry_setting_through_the_store() {
         let (status, reply) = config_post(body.clone());
         assert_eq!(status, 200, "{body}: {reply}");
         assert_eq!(next_use_quiet(&context), Some(8000), "{body}");
-        assert_eq!(file_quiet(&root), Some(8000), "{body}");
+        assert!(stored_config(&root).pointer("/socialV2/reply/wakeQuietMs").is_none());
     }
     assert_eq!(audit_rows(&root).len(), 2, "no change, no audit row");
     // The page's change is undone on the settings page like any other.
@@ -489,7 +503,7 @@ fn settings_console_config_page_changes_a_registry_setting_through_the_store() {
     let (status, body) = post(&context, "/api/settings/undo", json!({"entry": entries[0]["entry"]}));
     assert_eq!(status, 200, "{body}");
     assert_eq!(next_use_quiet(&context), Some(4500));
-    assert_eq!(file_quiet(&root), Some(4500));
+    assert!(stored_config(&root).pointer("/socialV2/reply/wakeQuietMs").is_none());
 }
 
 #[test]
@@ -519,11 +533,11 @@ fn settings_console_config_page_refuses_an_invalid_registry_value_and_writes_not
     );
     // A store that cannot take the change: 503 and nothing written, the page's other members included.
     let before = std::fs::read(root.0.join("config/config.json")).unwrap();
-    std::fs::create_dir(pre_settings_copy(&root)).unwrap();
+    crate::settings::FAIL_BEFORE_AUDIT.with(|fail| fail.set(true));
     let body = json!({"reply": {"wakeQuietMs": 4500}, "initialPromptMaxChars": 4000});
     let (status, reply) = admin_request(&context, "POST", "/api/socialV2/config", Some(&body));
+    crate::settings::FAIL_BEFORE_AUDIT.with(|fail| fail.set(false));
     assert_eq!(status, 503, "{reply}");
-    assert_eq!(reply["error"], "config.json.pre-settings cannot be written");
     assert_eq!(std::fs::read(root.0.join("config/config.json")).unwrap(), before, "nothing is written");
     assert_eq!(next_use_quiet(&context), Some(3000));
 }
@@ -533,10 +547,9 @@ fn settings_console_config_page_takes_the_configuration_gate_before_the_store_ga
     let (root, context) = settings_fixture("settings console config gate order");
     let config_gate = acquire_social_state_gate(&context).unwrap();
     let status = std::thread::scope(|scope| {
-        let running = scope.spawn(|| {
+        let running = blocked_writer(scope, || {
             admin_request(&context, "POST", "/api/socialV2/config", Some(&json!({"reply": {"wakeQuietMs": 7000}}))).0
         });
-        std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!running.is_finished(), "the page went ahead while another writer held the configuration gate");
         assert!(!settings_db(&root).exists(), "the page wrote the store before it held the configuration gate");
         let store_gate = context.open_locked_file(RuntimeArea::Data, "locks/settings-store.lock");
@@ -728,14 +741,14 @@ fn settings_console_config_page_takes_the_posted_value_when_the_file_lags_the_st
     let (root, context) = settings_fixture("settings console config lagging file");
     let (status, body) = set_quiet(&context, json!(8000));
     assert_eq!(status, 200, "{body}");
-    // config.json lags the store (an unfinished write-back, or a hand edit): the page's value differs from the value in effect.
+    // A hand edit matches the posted value but differs from the setting in effect.
     write_config(&root, |config| config["socialV2"]["reply"]["wakeQuietMs"] = json!(4500));
     let (status, reply) =
         admin_request(&context, "POST", "/api/socialV2/config", Some(&json!({"reply": {"wakeQuietMs": 4500}})));
     assert_eq!(status, 200, "{reply}");
     assert_eq!(quiet_view(&context)["stored"], 4500, "the posted value replaces the stored one");
     assert_eq!(next_use_quiet(&context), Some(4500), "the next use reads the posted value");
-    assert_eq!(file_quiet(&root), Some(4500), "written back into config.json");
+    assert_eq!(stored_config(&root)["socialV2"]["reply"]["wakeQuietMs"], 4500, "the hand edit remains");
 }
 
 #[test]

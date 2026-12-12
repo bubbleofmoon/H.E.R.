@@ -46,7 +46,7 @@
   },
   "her/src/config_tx.rs": {
     "unwrap": 0,
-    "expect": 9,
+    "expect": 5,
     "undocumented_unsafe": 0
   },
   "her/src/console.rs": {

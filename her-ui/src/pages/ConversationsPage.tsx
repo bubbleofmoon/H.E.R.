@@ -302,9 +302,6 @@ export const ConversationsPage: React.FC = () => {
         try {
           const res = await changeConversationScope(targetKey, 'admit', true);
           pushToast(`已接入会话 ${res.conversation}`, 'success');
-          if (res.mirrorError) {
-            pushToast(`配置回写告警：${res.mirrorError}`, 'warn');
-          }
           if (res.liveRestart?.state === 'required') {
             persistRestartState({ info: res.liveRestart, watchdogRunId: null });
           }

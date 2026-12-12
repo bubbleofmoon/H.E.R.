@@ -71,7 +71,7 @@ fn wake_batch_chat_write_refreshes_inherited_plans() {
 
     let reply = chat(&context, "settings-set", json!({"settingKey": "socialV2.wake.batchWindowMs", "value": 4500})).unwrap();
     assert_eq!(reply["value"], 4500);
-    assert_eq!(stored_config(&root)["socialV2"]["wake"]["batchWindowMs"], 4500);
+    assert!(stored_config(&root).pointer("/socialV2/wake/batchWindowMs").is_none());
     let loaded = context.load_config().unwrap();
     assert_eq!(crate::wake_cfg_of(&loaded).batch_window_ms, 4500);
     let state = context.read_social_state().unwrap();
@@ -83,7 +83,7 @@ fn wake_batch_chat_write_refreshes_inherited_plans() {
     let mut stale = state;
     stale["conversations"]["group:101"]["wakeConfig"]["batchWindowMs"] = json!(3000);
     context.write_atomic(RuntimeArea::Data, "social-v2.json", stale.to_string().as_bytes()).unwrap();
-    finish_settings_write_back(&context);
+    crate::config_tx::refresh_default_wake_configs(&context).unwrap();
     let restarted = context.read_social_state().unwrap();
     assert_eq!(restarted["conversations"]["group:101"]["wakeConfig"]["batchWindowMs"], 4500, "startup repairs an interrupted plan refresh");
 }
@@ -106,7 +106,7 @@ fn restart_preserves_inherited_wake_plan_sleep_until() {
     state["conversations"][OWNER_CHAT]["wakeConfig"] = stale;
     context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
 
-    finish_settings_write_back(&context);
+    crate::config_tx::refresh_default_wake_configs(&context).unwrap();
 
     let restarted = context.read_social_state().unwrap();
     let current = &restarted["conversations"]["group:101"]["wakeConfig"];
@@ -143,7 +143,7 @@ fn restart_reconciles_all_inherited_wake_defaults() {
         state["conversations"][OWNER_CHAT]["wakeConfig"] = confirmed.clone();
         context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
 
-        finish_settings_write_back(&context);
+        crate::config_tx::refresh_default_wake_configs(&context).unwrap();
 
         let restarted = context.read_social_state().unwrap();
         let plan = &restarted["conversations"]["group:101"]["wakeConfig"];
@@ -173,7 +173,7 @@ fn restart_keeps_omitted_wake_values_that_already_follow_settings() {
     let before = serde_json::to_vec(&state).unwrap();
     context.write_atomic(RuntimeArea::Data, "social-v2.json", &before).unwrap();
 
-    finish_settings_write_back(&context);
+    crate::config_tx::refresh_default_wake_configs(&context).unwrap();
 
     assert_eq!(std::fs::read(path).unwrap(), before, "startup does not rewrite an effectively current wake plan");
 }
@@ -394,12 +394,12 @@ fn finite_deadline_follows_range_changes_once() {
     let saved = group_plan(&context);
     let deadline = crate::wake::parse_iso_ms(saved["sleepUntil"].as_str().unwrap()).unwrap();
     assert!((before + 8000..=now_ms() + 8000).contains(&deadline));
-    finish_settings_write_back(&context);
+    crate::config_tx::refresh_default_wake_configs(&context).unwrap();
     assert_eq!(group_plan(&context), saved, "a second reconcile keeps the sampled deadline");
 
     write_config(&root, |cfg| cfg["socialV2"]["wake"]["sleepMaxMs"] = json!(2000));
     let before = now_ms();
-    finish_settings_write_back(&context);
+    crate::config_tx::refresh_default_wake_configs(&context).unwrap();
     let repaired = group_plan(&context);
     let deadline = crate::wake::parse_iso_ms(repaired["sleepUntil"].as_str().unwrap()).unwrap();
     assert!((before + 2000..=now_ms() + 2000).contains(&deadline), "restart repairs a changed effective range");
@@ -451,7 +451,7 @@ fn audit_undo_restores_inherited_poke_and_restart_repairs_interruption() {
     assert_eq!(group_plan(&context)["triggers"]["poke"], true, "undo restores the inherited trigger immediately");
 
     store_group_plan(&context, disabled);
-    finish_settings_write_back(&context);
+    crate::config_tx::refresh_default_wake_configs(&context).unwrap();
     assert_eq!(group_plan(&context)["triggers"]["poke"], true, "restart finishes an interrupted undo without wake history");
 }
 
@@ -480,7 +480,7 @@ fn restart_preserves_no_action_reset_keywords() {
         assert_eq!(reset["confirmedBy"], "default");
         assert_eq!(reset["triggers"]["keywords"], json!(["local"]));
 
-        finish_settings_write_back(&context);
+        crate::config_tx::refresh_default_wake_configs(&context).unwrap();
         assert_eq!(group_plan(&context), reset, "restart keeps the no-action reset's custom keywords");
         let (status, reply) = post(&context, "/api/socialV2/config", json!({"wake": {"recommendedKeywords": recommended}}));
         assert_eq!(status, 200, "{reply}");
@@ -489,7 +489,7 @@ fn restart_preserves_no_action_reset_keywords() {
         assert_eq!(status, 200, "{reply}");
         assert_eq!(group_plan(&context)["triggers"]["keywords"], json!(["replacement"]));
         write_config(&root, |cfg| cfg["socialV2"]["wake"]["recommendedKeywords"] = json!([]));
-        finish_settings_write_back(&context);
+        crate::config_tx::refresh_default_wake_configs(&context).unwrap();
         assert_eq!(group_plan(&context)["triggers"]["keywords"], json!([]), "clearing the recommendation clears inherited words");
     }
 }

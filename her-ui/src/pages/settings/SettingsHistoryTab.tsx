@@ -156,14 +156,13 @@ export const SettingsHistoryTab: React.FC = () => {
       onConfirm: async () => {
         setUndoingEntry(entry.entry);
         try {
-          const res = await undoGlobalSetting(entry.entry, needsConfirm);
+          const { wakeRefreshError } = await undoGlobalSetting(entry.entry, needsConfirm);
           if (!mountedRef.current) return;
-          const warnMsg = [res.mirrorError, res.wakeRefreshError].filter(Boolean).join('；');
           pushToast(
-            warnMsg
-              ? `已撤销 ${entry.setting}（附加提示：${warnMsg}）`
+            wakeRefreshError
+              ? `已撤销 ${entry.setting}（唤醒计划刷新失败：${wakeRefreshError}）`
               : `已撤销变更 #${entry.entry}（${entry.setting}）`,
-            warnMsg ? 'warn' : 'success',
+            wakeRefreshError ? 'warn' : 'success',
           );
           await Promise.all([loadHistory({ append: false, before: null }), refreshLiveData()]);
         } catch (err) {

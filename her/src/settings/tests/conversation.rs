@@ -113,7 +113,7 @@ fn conversation_settings_global_default_applies_to_conversations_without_their_o
     let (status, body) = reset_route(&context, OWNER_CHAT);
     assert_eq!((status, body["value"].clone(), body["changed"].clone()), (200, Value::Null, json!(true)), "{body}");
     assert_eq!(conversation_entry(&context, OWNER_CHAT).unwrap()["settings"][ROUTE], json!({"stored": null, "storedNone": true, "value": null}));
-    assert_eq!(stored_config(&root)["harness"]["firstRoute"], "primary");
+    assert!(stored_config(&root).pointer("/harness/firstRoute").is_none());
 }
 
 #[test]
@@ -212,8 +212,10 @@ fn conversation_settings_store_refuses_a_version_two_store_that_is_not_exactly_i
         let (status, body) = set_quiet(&context, json!(4500));
         assert_eq!(status, 503, "{label}: a global write is refused too: {body}");
         assert_eq!(std::fs::read(settings_db(&root)).unwrap(), before, "{label}: a refused store is never touched");
-        let body = conversations_view(&context);
-        assert_eq!(body["storeError"], "settings storage is unavailable", "{label}");
+        let (status, body) = admin_request(&context, "GET", "/api/settings/conversations", None);
+        assert_eq!((status, &body["error"]), (503, &json!(crate::settings::STORAGE_ERROR)), "{label}");
+        let (status, body) = admin_request(&context, "GET", "/api/settings", None);
+        assert_eq!((status, &body["storeError"]), (200, &json!(crate::settings::STORAGE_ERROR)), "{label}");
     }
     // A newer release's store (version 4) is refused as newer by a conversation write too, and never migrated down.
     let (root, context) = settings_fixture("conversation settings v4");
@@ -249,7 +251,7 @@ fn conversation_settings_skip_rows_with_a_non_canonical_conversation() {
     assert_eq!(status, 200, "{body}");
     let after = stored_config(&root);
     assert!(after.get("conversationEngines").is_none() && after.get("group:1").is_none(), "no row reaches config.json: {after}");
-    assert_ne!(std::fs::read(root.0.join("config/config.json")).unwrap(), before, "the global write-back still runs");
+    assert_eq!(std::fs::read(root.0.join("config/config.json")).unwrap(), before);
     for conversation in ["group:1/x", "group:~0", "group:~1"] {
         let (status, body) = set_route(&context, conversation, json!("primary"));
         assert_eq!((status, body["error"].clone()), (400, json!(CONVERSATION_REFUSED)), "{conversation}");
@@ -974,10 +976,10 @@ fn model_route_setting_is_kept_per_conversation_and_a_reset_stores_none_that_an_
         let (status, body) = set(value.clone());
         assert_eq!((status, body["error"].clone()), (400, json!(ROUTE_REFUSED)), "{value}");
     }
-    // The global setting follows the global rules (written back into config.json); a conversation's value never is.
+    // Both scopes leave the bootstrap file unchanged.
     let (status, body) = post(&context, "/api/settings/set", json!({"setting": "harness.firstRoute", "value": "b"}));
     assert_eq!(status, 200, "{body}");
-    assert_eq!(stored_config(&root)["harness"]["firstRoute"], "b");
+    assert_eq!(context.load_config().unwrap()["harness"]["firstRoute"], "b");
     assert!(!std::fs::read_to_string(root.0.join("config/config.json")).unwrap().contains(ROUTE), "no conversation's route reaches config.json");
     assert_eq!(crate::settings::conversation_value(&context, "group:101", ROUTE), None, "a conversation without a value");
     assert_eq!(crate::settings::conversation_value(&context, "group:1/x", ROUTE), None, "not a conversation key");

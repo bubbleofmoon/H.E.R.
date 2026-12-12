@@ -80,11 +80,10 @@ fn ticket24_safe_undo_refuses_to_overwrite_a_later_change() {
     assert_eq!(std::fs::read(root.0.join("config/config.json")).unwrap(), after_second);
     // Undoing the latest change is safe, and then the earlier one is too.
     audit_undo(&context, &json!({"id": entries[1]["id"], "confirm": true}).to_string()).unwrap();
-    let config: Value = serde_json::from_slice(&std::fs::read(root.0.join("config/config.json")).unwrap()).unwrap();
-    assert_eq!(config["allow"]["groups"], json!([420042]));
+    assert_eq!(context.load_config_document().unwrap()["allow"]["groups"], json!([420042]));
     audit_undo(&context, &json!({"id": entries[0]["id"], "confirm": true}).to_string()).unwrap();
-    let config: Value = serde_json::from_slice(&std::fs::read(root.0.join("config/config.json")).unwrap()).unwrap();
-    assert!(config.get("sessions").is_none(), "{config}");
+    assert_eq!(context.load_config_document().unwrap()["allow"]["groups"], json!([]));
+    assert_eq!(std::fs::read(root.0.join("config/config.json")).unwrap(), after_second);
 }
 
 #[test]

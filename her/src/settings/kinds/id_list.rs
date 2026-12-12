@@ -96,11 +96,6 @@ impl SettingKind for IdList {
         self.alias
     }
 
-    /// A file list that reads as the stored ids (digit strings, repeats, skipped items) is left as it is.
-    fn file_holds(&self, found: &Value, stored: &Value) -> bool {
-        self.read(found).as_ref() == Some(stored)
-    }
-
     /// The ids the next use reads from the file, when the store can keep them (at most `ID_LIST_MAX`).
     fn seed(&self, found: &Value) -> Option<Value> {
         self.read(found).and_then(|read| self.normalize(&read))

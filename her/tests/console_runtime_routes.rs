@@ -3245,7 +3245,28 @@ fn backup_console_settings_preserve_raw_config_and_apply_to_the_next_run() {
         .file_names()
         .any(|name| name.unwrap().starts_with("state/")));
     let archived: Value = serde_json::from_reader(zip.by_name("config.json").unwrap()).unwrap();
-    assert_eq!(archived["backup"]["time"], "06:30");
+    assert!(archived.pointer("/backup/time").is_none());
+    let mut store = Vec::new();
+    zip.by_name("settings.db")
+        .unwrap()
+        .read_to_end(&mut store)
+        .unwrap();
+    let copy_path = workspace.root("archived-settings.db");
+    fs::write(&copy_path, store).unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        copy_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let time: String = db
+        .query_row(
+            "SELECT value FROM settings WHERE key='backup.time'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&time).unwrap(), "06:30");
+    drop(db);
     assert_eq!(archived["backup"]["keepDays"], 2);
     assert!(archived["backup"].get("keep").is_none());
     assert!(
@@ -3987,6 +4008,8 @@ fn backup_job_through_real_console_preserves_selected_wal_contents_settings_and_
     }
     drop(archive);
     let relative = root.join("backup's relative destination");
+    // Preserve the binding installed at startup when editing the bootstrap destination.
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
     config["backup"] =
         json!({"dir":"backup's relative destination", "keepDays":1, "includeState":false});
     fs::write(&config_file, serde_json::to_vec(&config).unwrap()).unwrap();

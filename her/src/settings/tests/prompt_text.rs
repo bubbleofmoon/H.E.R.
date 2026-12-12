@@ -109,7 +109,7 @@ fn settings_followups_global_prompt_fallback_ignores_conversation_audit() {
     assert_eq!(status, 200, "{body}");
     let pointer = crate::settings::find(key).unwrap().pointer;
     write_config(&root, |config| {
-        *config.pointer_mut(pointer).unwrap() = json!("文件里的规则。");
+        config["prompts"] = json!({"behaviour":{"notAClerk":"文件里的规则。"}});
     });
 
     let store = StoreProbe::at(&root.0);
@@ -159,9 +159,9 @@ fn prompt_text_refused_at_load_falls_back_to_its_last_good_version() {
     // An audit row without a new value (an undo that removed the stored value writes one) ends the search: the
     // default applies.
     store.insert_audit(&[AuditRow::test("prompt.notAClerk", None, None, "removed")]);
-    // The search ends, and the file's value applies when the registry accepts it: the file holds the last text a write
-    // stored (#176 writes the stored values back), so the second version still renders.
-    assert!(next_render(&context).contains("【别像客服】第二版 140\n\n"), "the file's value after a removal");
+    assert!(!next_render(&context).contains("【别像客服】"), "a removed value has no file mirror");
+    write_config(&root, |config| config["prompts"] = json!({"behaviour":{"notAClerk":"【别像客服】旧文件"}}));
+    assert!(next_render(&context).contains("【别像客服】旧文件"), "an explicit legacy file value is still read");
     // A file with no prompt text leaves the default.
     write_config(&root, |config| config["prompts"] = json!({}));
     assert!(!next_render(&context).contains("【别像客服】"), "the default after a removal, with nothing in the file");
@@ -470,7 +470,8 @@ fn model_text_logs_and_falls_back_to_compiled_default_when_settings_db_unreadabl
             });
         });
         std::fs::write(settings_db(&unreadable_root), b"unreadable fixture").unwrap();
-        let unreadable_cfg = unreadable_ctx.load_config_document().unwrap();
+        assert!(unreadable_ctx.load_config_document().is_err());
+        let unreadable_cfg = stored_config(&unreadable_root);
         assert_eq!(
             crate::prompt_text::model_text(&unreadable_ctx, &unreadable_cfg, crate::prompt_text::GROUP_CONDUCT_KEY),
             crate::prompt_text::GROUP_CONDUCT,
@@ -508,7 +509,8 @@ fn model_text_logs_and_falls_back_to_compiled_default_when_settings_db_unreadabl
                 }
             });
         });
-        let newer_cfg = newer_ctx.load_config_document().unwrap();
+        assert!(newer_ctx.load_config_document().is_err());
+        let newer_cfg = stored_config(&newer_root);
         assert_eq!(
             crate::prompt_text::model_text(&newer_ctx, &newer_cfg, crate::prompt_text::REPEAT_KEY),
             crate::prompt_text::REPEAT,
@@ -577,7 +579,8 @@ fn compiled_default_prompt_texts_never_carry_stored_secrets() {
         config["prompts"] = json!({"behaviour": {"groupConduct": format!("leaked {harness_secret}")}});
     });
     std::fs::write(settings_db(&root), b"unreadable after secret save").unwrap();
-    let cfg = context.load_config_document().unwrap();
+    assert!(context.load_config_document().is_err());
+    let cfg = stored_config(&root);
     for (key, default) in text_settings {
         let rendered = crate::prompt_text::model_text(&context, &cfg, key);
         assert_eq!(rendered, default, "{key} did not fall back to compiled default");

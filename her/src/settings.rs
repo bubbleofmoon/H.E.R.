@@ -12,17 +12,16 @@
 //! audit row each, under the store gate (`write_store`), for the console routes and for the owner's chat settings tools
 //! (`chat_setting`, `config_tx::settings_action`); `console_changes` and `apply_changes` store the registry settings a
 //! console configuration page changes (#177), and `keep_file_members` keeps every console write of `config.json` off
-//! the registry members; `history` lists the audit rows. Each write first seeds the store from
-//! `config.json` (`seed`: every registry setting never in the store, with one `migration` audit row each) and keeps
-//! `config/config.json.pre-settings`; after it, `write_back` mirrors ordinary stored values into `config.json`, so a
-//! release without the store reads the current values. Every writer holds the configuration gate
-//! (`config_tx::acquire_config_gate`) and takes the store gate inside it, never the reverse.
-//! store. The registry owns each setting's default and bounds: a reader reads its setting through `Setting::read` (or
+//! the registry members. Startup transfers eligible values through `migrate_settings_under_config_gate`, keeping a
+//! private original, committing the SQLite values and audit rows, then stripping their file members. Explicit writes
+//! seed eligible values in their own transaction but leave unrelated policy in the file. Writers take the configuration
+//! gate, transport authority for policy changes, then the store gate.
+//! The registry owns each setting's default and bounds: a reader reads its setting through `Setting::read` (or
 //! `integer`, `text`, `switch`) on the loader's document, never with a default of its own. Backups copy the
 //! store through `backup_source`; a restore names it through `store_path`.
 //!
 //! Endpoint credentials (`registry/secrets.rs`) keep a key for one endpoint. They are administrator-only and read through
-//! `secret_value`. Ordinary overlays, seeding and mirroring exclude them. History holds a fixed marker on both sides
+//! `secret_value`. Ordinary overlays and seeding exclude them. History holds a fixed marker on both sides
 //! of every change and refuses undo. Reset clears the stored credential and lets an explicit compatibility source apply.
 //! The administrator password keeps a PHC string and uses its own transaction for first-run and reset. Settings exposes
 //! only its presence, and the configuration loader has no password value to apply.
@@ -30,7 +29,7 @@
 //! Security settings (#154, `registry/access.rs`: the allow and deny lists, the owner, the outbound guard switches)
 //! change only with an explicit confirmation (`confirm_field`, `check_confirmation`) on every route that changes one;
 //! a change of a list or the owner is an access change (`Setting::access`), revoked as a whitelist write is
-//! (`config_tx::commit_access_setting_change`). A security setting is seeded only by a write of itself, so a write of another
+//! (`config_tx::commit_access_setting_change`). Outside startup, a security setting is seeded only by a write of itself, so another
 //! setting never takes the access lists over from `config.json`.
 //!
 //! Scopes (#218): a setting of `registry()` is global. A setting of `conversation_registry()` (`ConversationSetting`)
@@ -103,21 +102,35 @@ pub(crate) use registry::{
 #[cfg(test)]
 pub(crate) use store::{
     create_store, read_store_until, secret_value, FAIL_AFTER_CLEAR, FAIL_BEFORE_AUDIT,
-    FAIL_MIGRATION, FAIL_SECOND_WAL_TRUNCATE, FAIL_UNDO_LOOK, FAIL_WRITE_BACK, NEWER_SCHEMA_ERROR,
-    PANIC_BEFORE_COMMIT, WAL_SWITCH_BUSY,
+    FAIL_MIGRATION, FAIL_SECOND_WAL_TRUNCATE, FAIL_UNDO_LOOK, NEWER_SCHEMA_ERROR,
+    BEFORE_FRESH_SCHEMA_CHECK, PANIC_BEFORE_COMMIT, WAL_SWITCH_BUSY,
 };
+/// Literal credentials in legacy configuration. Bootstrap endpoint URLs are not credentials.
+pub(crate) fn bootstrap_credential_pointers() -> impl Iterator<Item = &'static str> {
+    registry()
+        .filter(|setting| setting.secret)
+        .map(|setting| setting.pointer)
+        .chain([
+            "/consoleToken",
+            "/gateway/accessToken",
+            "/gateway/wsAccessToken",
+            "/snowluma/accessToken",
+            "/snowluma/wsAccessToken",
+        ])
+}
+
 pub(crate) use store::{
     apply, apply_changes, apply_checked_endpoint, apply_conversation, apply_schedule,
     archive_effective_model_endpoint, archive_known_secrets, archive_model_endpoint_override,
-    backup_source,
+    backup_source, bootstrap_credentials,
     canonical_conversation, check_store_schema, classify_archive_model_endpoint_override,
     complete_timing, console_changes,
     conversation_admitted, conversation_value, conversation_view, direct_change_error,
     harness_credential, has_endpoint_credentials,
-    has_stored_setting, has_stored_values, history, holds_any,
-    inspect_store, keep_file_members, keep_registry_values, last_good_text, migrate_store_v2,
-    mirror_into, models_snapshot, open_store_for_write, ordinary_registry_pointers, overlay,
-    overlay_checked, overlay_values, persist_snowluma_settings, place_changes, preview, read_archive_scrubbed_hashes,
+    has_stored_setting, history, holds_any,
+    inspect_store, keep_file_members, keep_pointer, keep_registry_values, last_good_text, migrate_store_v2,
+    migrate_settings_under_config_gate, migration_needed, models_snapshot, open_store_for_write, ordinary_registry_pointers,
+    overlay_checked, overlay_policy_checked, overlay_values, persist_snowluma_settings, place_changes, preview, read_archive_scrubbed_hashes,
     read_archive_secrets, read_archive_values, read_store, read_store_snapshot_until,
     record_setting_change,
     redact_route_array_with_hashes, registry_free, registry_free_for, reset, reset_conversation, resolve_config, resolve_live_batch, resolve_model_endpoint_and_key,
@@ -126,7 +139,9 @@ pub(crate) use store::{
     scrub_restored_settings_db,
     secret_row_with_revision_checked, security_restore, snowluma_overrides, store_mark,
     store_path, store_schema_version,
-    stored_secrets, stored_setting_row, stored_setting_row_checked, undo, view, write_back,
+    stored_secrets, stored_setting_row, stored_setting_row_checked, undo, view,
+    apply_policy_changes, apply_policy_undo, policy_undo_changes, PolicyChange, PolicyReceipt,
+    original_settings_config, scrub_config_endpoint, verify_archive_store, POLICY_BINDING,
     Applied, Change, InspectError, ModelEndpointSource, StoreInspection,
     StoredEndpointOverride, CONVERSATION_ERROR, STORAGE_ERROR, STORE_SIDECARS, WAL_SWITCH_WAIT,
 };

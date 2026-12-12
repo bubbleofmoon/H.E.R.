@@ -94,12 +94,6 @@ pub(crate) trait SettingKind: Sync {
         None
     }
 
-    /// Whether `found`, the value `config.json` holds for this setting, already holds `stored`, so the write-back leaves
-    /// the file's spelling as it is: equality, unless the kind reads two spellings the same (an id list, the owner).
-    fn file_holds(&self, found: &Value, stored: &Value) -> bool {
-        found == stored
-    }
-
     /// The value the store keeps when it seeds the setting from `found`, its value in `config.json`; `None` when the
     /// store cannot keep one. The accepted value (`normalize`), unless the kind keeps what the next use reads (a
     /// clamped integer, a switch, an id list) or reads a blank value as its default (the owner).

@@ -30,8 +30,8 @@ fn chat_settings_set_validates_and_audits_through_the_registry() {
     assert_eq!(text, format!("已改 {CHAT_NAME} = 4500。下次唤醒时生效"));
     assert_eq!(next_use_quiet(&context), Some(4500), "the next use reads the chat's value");
     assert_eq!(quiet_view(&context)["stored"], 4500, "the console shows the chat's value");
-    assert_eq!(file_quiet(&root), Some(4500), "a registry setting is written to the store and back into config.json");
-    assert_eq!(std::fs::read(pre_settings_copy(&root)).unwrap(), stored_file, "config.json from before the first write is kept");
+    assert_eq!(std::fs::read(&config_path).unwrap(), stored_file);
+    assert!(!pre_settings_copy(&root).exists());
     let rows = audit_rows(&root);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!((rows[0]["actor"].clone(), rows[0]["source"].clone()), (json!("owner"), json!("chat")));
@@ -46,7 +46,7 @@ fn chat_settings_set_validates_and_audits_through_the_registry() {
     assert_eq!((reply["key"].clone(), reply["value"].clone(), reply["changed"].clone()), (json!(CHAT_NAME), json!(1), json!(true)));
     let reply = chat(&context, "settings-set", json!({"settingKey": CHAT_NAME, "value": 30000})).unwrap();
     assert_eq!(reply["value"], 30000);
-    assert!(reply.get("mirrorError").is_none(), "a write-back that succeeded adds nothing: {reply}");
+    assert!(reply.get("mirrorError").is_none(), "no file warning: {reply}");
 
     // An invalid value is refused under the chat's name with the registry's bounds, and changes nothing.
     let requirement = format!("{CHAT_NAME} 必须是 1 到 30000 的整数");
@@ -94,7 +94,7 @@ fn chat_settings_set_validates_and_audits_through_the_registry() {
     }
     assert_eq!(audit_rows(&root).len(), 3, "a refusal writes no audit row");
     assert_eq!(next_use_quiet(&context), Some(30000), "every refusal keeps the old value");
-    assert_eq!(file_quiet(&root), Some(30000), "config.json holds the last stored value");
+    assert_eq!(std::fs::read(&config_path).unwrap(), stored_file);
 }
 
 #[test]
@@ -123,10 +123,10 @@ fn chat_settings_get_reads_registry_settings_as_the_next_use_and_hides_everythin
     StoreProbe::at(&root.0).set_value("reply.wakeQuietMs", "50000");
     assert_eq!(
         (read(&context), listed(&context)),
-        (json!(4500), json!(4500)),
-        "a stored value the registry refuses is not applied; the file's written-back value is read"
+        (json!(9000), json!(9000)),
+        "a refused value leaves the original file value in effect"
     );
-    assert_eq!(next_use_quiet(&context), Some(4500));
+    assert_eq!(next_use_quiet(&context), Some(9000));
     write_config(&root, |config| config["socialV2"] = json!({"reply": {"wakeQuietMs": 90000, "apiKey": "fixture-reply-value-149"}}));
     assert_eq!((read(&context), listed(&context)), (json!(3000), json!(3000)), "an out-of-bounds file value reads as the default");
     assert_eq!(next_use_quiet(&context), Some(3000));
@@ -173,9 +173,9 @@ fn chat_settings_answer_store_trouble_without_its_details() {
         assert_eq!(text, format!("改配置失败：{CHAT_STORE_UNAVAILABLE}"), "{trouble}");
         assert!(crate::model_text_policy::denied_terms(&text).is_empty(), "{trouble}: {text}");
         assert_eq!(std::fs::read(settings_db(&root)).unwrap(), before, "{trouble}: the store keeps every byte");
-        let read = chat(&context, "settings-get", json!({"settingKey": CHAT_NAME})).unwrap();
-        assert_eq!(read["value"], 3000, "{trouble}: a read shows what the next use reads");
-        assert_eq!(next_use_quiet(&context), Some(3000), "{trouble}");
+        let read = chat(&context, "settings-get", json!({"settingKey": CHAT_NAME}));
+        assert_eq!(read, Err(CHAT_STORE_UNAVAILABLE.to_string()), "{trouble}");
+        assert!(context.load_config().is_err(), "{trouble}");
     }
     // A change cut off before its audit row (a crash midway) leaves no value and no row; the next change continues.
     let (root, context) = chat_fixture("chat settings cut off");
@@ -285,7 +285,7 @@ fn chat_settings_writable_validates_bounds_and_rejects_invalid_values() {
         }
     }
 
-    let cfg = stored_config(&root);
+    let cfg = context.load_config().unwrap();
     assert_eq!(cfg["socialV2"]["context"]["wakeMaxChars"], 20_000);
     assert_eq!(cfg["socialV2"]["context"]["wakeRecentLimit"], 20);
     assert_eq!(cfg["role"]["maxInjectChars"], 20_000);
@@ -331,29 +331,6 @@ fn chat_settings_come_from_the_registry_and_are_never_secret() {
             "{path} is registered: mark its registry setting chat and delete it from SETTINGS_WRITABLE"
         );
     }
-}
-
-#[test]
-fn chat_settings_set_reply_carries_a_failed_write_back_as_a_fixed_text() {
-    let (root, context) = chat_fixture("chat settings mirror error");
-    assert_eq!(chat(&context, "settings-set", json!({"settingKey": CHAT_NAME, "value": 4500})).unwrap()["value"], 4500);
-    // The write-back's own error names files, so the chat gets one fixed text; the change stands.
-    crate::settings::FAIL_WRITE_BACK.with(|fail| fail.set(true));
-    let reply = chat(&context, "settings-set", json!({"settingKey": CHAT_NAME, "value": 5000})).unwrap();
-    assert_eq!((reply["value"].clone(), reply["changed"].clone()), (json!(5000), json!(true)));
-    assert_eq!(reply["mirrorError"], SETTINGS_MIRROR_UNFINISHED, "{reply}");
-    assert_eq!(reply["note"], format!("下次唤醒时生效；{SETTINGS_MIRROR_UNFINISHED}"), "{reply}");
-    assert_eq!(next_use_quiet(&context), Some(5000));
-    assert_eq!(file_quiet(&root), Some(4500), "config.json still holds the earlier value");
-    crate::settings::FAIL_WRITE_BACK.with(|fail| fail.set(true));
-    let text = chat_text(&context, "settings_set", json!({"settingKey": CHAT_NAME, "value": 6000}));
-    assert_eq!(text, format!("已改 {CHAT_NAME} = 6000。下次唤醒时生效；{SETTINGS_MIRROR_UNFINISHED}"));
-    assert!(!text.contains("config.json") && !text.contains("runtime config"), "{text}");
-    assert!(crate::model_text_policy::denied_terms(&text).is_empty(), "{text}");
-    let reply = chat(&context, "settings-set", json!({"settingKey": CHAT_NAME, "value": 6000})).unwrap();
-    assert_eq!(reply["changed"], false);
-    assert!(reply.get("mirrorError").is_none(), "{reply}");
-    assert_eq!(file_quiet(&root), Some(6000), "the next settings change finished the write-back");
 }
 
 const CHAT_RATE_LIMITED: &str = "配置修改过于频繁，请稍后再试";

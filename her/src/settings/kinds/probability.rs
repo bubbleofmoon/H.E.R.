@@ -24,10 +24,6 @@ impl SettingKind for Probability {
         self.read(found)
     }
 
-    fn file_holds(&self, found: &Value, stored: &Value) -> bool {
-        found == stored || self.normalize(found).as_ref() == Some(stored)
-    }
-
     fn refusal(&self, key: &str, _value: &Value) -> String {
         format!("{key} must be a number from 0 to 1")
     }
@@ -50,9 +46,5 @@ impl SettingKind for Probability {
             assert_eq!(setting.normalize(&input), None, "{}", setting.key);
         }
         assert_eq!(setting.read(&Value::Null), self.default_value());
-        assert!(setting.kind.file_holds(&json!(0), &json!(0.0)), "{}", setting.key);
-        assert!(setting.kind.file_holds(&json!(1), &json!(1.0)), "{}", setting.key);
-        assert!(setting.kind.file_holds(&json!(-0.0), &json!(0.0)), "{}", setting.key);
-        assert!(!setting.kind.file_holds(&json!("0.5"), &json!(0.5)), "{}", setting.key);
     }
 }

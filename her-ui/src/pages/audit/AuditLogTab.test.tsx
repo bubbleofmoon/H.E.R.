@@ -80,6 +80,55 @@ describe('AuditLogTab loading skeletons and empty-state variants', () => {
     expect(screen.getByText('/api/settings/set')).toBeInTheDocument();
   });
 
+  it('includes settings-only changes and legacy file snapshots in 可撤销, excluding token rotations and empty entries', async () => {
+    const user = userEvent.setup();
+    const onInspect = vi.fn();
+    const security = {
+      id: 'policy',
+      version: 2,
+      ts: Date.UTC(2025, 0, 1),
+      method: 'POST',
+      path: '/api/security',
+      status: 200,
+      files: [],
+      settingsChanges: [{ key: 'security.interceptNotify', priorRevision: null, revision: 1 }],
+    };
+    render(
+      <AuditLogTab
+        entries={[
+          security,
+          { ...security, id: 'rotate', path: '/api/console/token' },
+          { ...security, id: 'empty', path: '/api/whitelist', settingsChanges: [] },
+          {
+            id: 'legacy',
+            ts: security.ts,
+            method: 'POST',
+            path: '/api/socialV2/config',
+            status: 200,
+            files: [{ file: 'config/config.json', backup: 'config.bak', beforeSha: 'a', afterSha: 'b' }],
+          },
+        ]}
+        error={null}
+        limit={50}
+        loading={false}
+        inspector={null}
+        onInspect={onInspect}
+        onRetry={vi.fn()}
+        onLoadMore={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: '可撤销' }));
+    expect(screen.getByText('/api/security')).toBeInTheDocument();
+    expect(screen.getByText('/api/socialV2/config')).toBeInTheDocument();
+    expect(screen.queryByText('/api/console/token')).not.toBeInTheDocument();
+    expect(screen.queryByText('/api/whitelist')).not.toBeInTheDocument();
+    const actions = screen.getAllByRole('button', { name: '检视 / 撤销' });
+    expect(actions).toHaveLength(2);
+    await user.click(actions[0]);
+    expect(onInspect).toHaveBeenCalledWith('policy');
+  });
+
   it('supports keyboard Enter/Space row activation with tabIndex={0} on audit and restore rows', () => {
     const onInspect = vi.fn();
     render(

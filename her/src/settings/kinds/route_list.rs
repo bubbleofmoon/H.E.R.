@@ -40,10 +40,6 @@ impl SettingKind for RouteList {
         format!("{name} 只能在控制台修改")
     }
 
-    fn file_holds(&self, found: &Value, stored: &Value) -> bool {
-        found == stored || self.normalize(found).as_ref() == Some(stored)
-    }
-
     #[cfg(test)]
     fn check_entry(&self, setting: &crate::settings::Setting) {
         assert_eq!(setting.default_value(), Value::Null, "{}", setting.key);

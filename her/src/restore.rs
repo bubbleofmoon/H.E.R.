@@ -880,7 +880,16 @@ fn finish_recovery(context: &RuntimeContext, phase: RestorePhase) -> Result<(), 
     if clear_finished_recovery(context).is_err() {
         crate::safe_eprintln!("[restore] terminal recovery cleanup remains pending");
     }
+    migrate_after_recovery(context);
     Ok(())
+}
+
+/// The restore outcome is final. A migration failure must not roll it back. The next startup
+/// retries from the original file and its durable settings, under the same configuration gate.
+fn migrate_after_recovery(context: &RuntimeContext) {
+    if let Err(error) = crate::settings::migrate_settings_under_config_gate(context) {
+        crate::safe_eprintln!("[restore] settings migration deferred to startup: {error}");
+    }
 }
 
 fn stage_full_restore(
@@ -897,7 +906,7 @@ fn stage_full_restore(
     let rollback_config = rollback.config.as_deref().ok_or_else(recovery_error)?;
     let live = console_auth::raw_token_config(context)?;
     let effective = context.effective_console_token(&live);
-    let overlaid = context.overlay_config(live.clone());
+    let overlaid = context.overlay_config_checked(live.clone())?;
     let (live_cfg, _) = crate::config::canonical_config(&overlaid).map_err(|_| recovery_error())?;
     let mode = token_from_canonical_config(&live_cfg);
     if effective.is_empty() || rollback.configured_token != mode {
@@ -1346,13 +1355,23 @@ fn execute_with(
             );
         }
         control.preflight(context)?;
-        let config = context.load_config().map_err(str::to_owned)?;
-        crate::backup::check_pre_restore_destination(context).map_err(|error| {
-            control.alert(
-                context,
-                &config,
-                &format!("Restore refused before stopping: {error}"),
-            );
+        let config = match context.load_config_requiring_settings() {
+            Ok(config) => Some(config),
+            Err(error) if memory_only => {
+                crate::safe_eprintln!("[restore] local notices only, settings unavailable: {error}");
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let alert = |control: &mut dyn Control, detail: &str| {
+            if let Some(cfg) = &config {
+                control.alert(context, cfg, detail);
+            } else {
+                crate::safe_eprintln!("[restore] {detail}");
+            }
+        };
+        crate::backup::check_pre_restore_destination(context, memory_only).map_err(|error| {
+            alert(control, &format!("Restore refused before stopping: {error}"));
             error
         })?;
         audit(
@@ -1416,7 +1435,7 @@ fn execute_with(
                         "Restore refused after stopping, nothing changed: {reason}; the bridge could not be started again: {error}"
                     ),
                 };
-                control.alert(context, &config, &detail);
+                alert(control, &detail);
                 Err(detail)
             }
             Err(Step::Failed(reason)) => {
@@ -1473,7 +1492,7 @@ fn execute_with(
                         )
                     }
                 };
-                control.alert(context, &config, &detail);
+                alert(control, &detail);
                 Err(detail)
             }
         }
@@ -1578,6 +1597,7 @@ fn recover_with(context: &RuntimeContext, control: &mut dyn Control) -> Result<V
                 let outcome = read_recovery_intent(context, RECOVERY_OUTCOME)?.ok_or_else(recovery_error)?;
                 if !outcome.phase.terminal() { return Err(recovery_error()); }
                 clear_finished_recovery(context)?;
+                migrate_after_recovery(context);
                 return Ok(json!({"ok":true,"result":"cleanup-complete"}));
             }
         }

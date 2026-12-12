@@ -296,7 +296,6 @@ pub(crate) fn verify_file_private(path: &Path, policy: AclPolicy) -> bool {
 }
 
 /// Verify on an already-open handle that ownership and every non-zero allow ACE belong to `policy` trustees.
-#[cfg(any(windows, test))]
 pub(crate) fn verify_handle_trustees(file: &File, policy: AclPolicy) -> Result<(), AclError> {
     #[cfg(unix)]
     {
@@ -321,7 +320,6 @@ pub(crate) fn verify_handle_trustees(file: &File, policy: AclPolicy) -> Result<(
 
 /// Open `path` without following links, verify handle ownership/ACL against `policy`, and read all bytes
 /// from that same pinned handle.
-#[cfg(any(windows, test))]
 pub(crate) fn read_verified_private_file(path: &Path, policy: AclPolicy) -> Result<Vec<u8>, String> {
     let error = || "protected file is unavailable or has unsafe ownership/ACL".to_string();
     let mut options = fs::OpenOptions::new();

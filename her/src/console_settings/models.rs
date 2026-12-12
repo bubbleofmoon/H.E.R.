@@ -56,16 +56,11 @@ pub(super) fn redact_route_settings(context: &RuntimeContext, reply: &mut Value)
 pub(super) fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     let models_snap = crate::settings::models_snapshot(context, super::conversation::admitted_conversations)?;
     let cfg = &models_snap.cfg;
-    let route_credentials = models_snap
-        .store_error
-        .is_none()
-        .then(|| models_snap.endpoint_snapshot.as_ref().map(|snap| snap.all_secrets.as_slice()))
-        .flatten();
-    let shown = |text: &str| match route_credentials {
-        Some(keys) => crate::harness::routes::redact_credentials_and_hashes(
+    let shown = |text: &str| match models_snap.endpoint_snapshot.as_ref() {
+        Some(snapshot) => crate::harness::routes::redact_credentials_and_hashes(
             text,
-            keys,
-            &models_snap.known_secret_hashes,
+            &snapshot.all_secrets,
+            &snapshot.known_secret_hashes,
         ),
         None => "[REDACTED]".to_string(),
     };
@@ -99,11 +94,10 @@ pub(super) fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     let now = crate::parity_clock::now_ms();
     let routes: Vec<Value> = chain
         .iter()
-        .map(|route| {
-            let seen = health
-                .as_ref()
-                .and_then(|report| report["routes"].as_array())
-                .and_then(|entries| entries.iter().find(|entry| entry["id"] == route.id.as_str()));
+        .enumerate()
+        .map(|(index, route)| {
+            // Both lists use the configured order. Masked IDs need not be unique.
+            let seen = health.as_ref().and_then(|report| report["routes"].get(index));
             let rates = crate::pricing::rates_at(&route.model, now, &table);
             json!({
                 "id": shown(&route.id),

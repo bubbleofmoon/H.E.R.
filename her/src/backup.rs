@@ -1324,9 +1324,9 @@ pub(crate) fn create_pre_restore_scoped(
 }
 
 /// Validate the pre-restore destination path before stopping owners without opening databases.
-pub(crate) fn check_pre_restore_destination(context: &RuntimeContext) -> Result<(), String> {
+pub(crate) fn check_pre_restore_destination(context: &RuntimeContext, memory_only: bool) -> Result<(), String> {
     let root = context.runtime_root();
-    let (_, raw) = snapshot_config(context)?;
+    let (_, raw) = snapshot_for_scope(context, memory_only)?;
     let settings = Settings::from_config_resolved(root, &raw)?;
     ensure_destination(&settings.destination)
 }
@@ -1542,6 +1542,7 @@ pub(crate) fn archive_location(name: &str) -> Result<(RuntimeArea, String), Stri
         "memory.db" | "conversations.db" | "settings.db" | "evolution.db" => {
             Ok((RuntimeArea::Data, name.into()))
         }
+        crate::settings::POLICY_BINDING => Ok((RuntimeArea::Data, name.into())),
         "config.json" => Ok((RuntimeArea::Config, "config.json".into())),
         crate::console_auth::RESTORE_GENERATION_FILE => {
             Err("cannot restore a destination console generation".into())
@@ -1602,6 +1603,12 @@ pub(crate) fn runtime_inventory(
         .map_err(|e| e.to_string())?
     {
         files.insert("settings.db".into(), archive_location("settings.db")?);
+    }
+    let binding = crate::settings::POLICY_BINDING;
+    let path = context.resolve_path(RuntimeArea::Data, binding, PathIntent::ReadOptionalFile)?;
+    check_optional_single_link(&path, "settings store binding is unavailable")?;
+    if path.try_exists().map_err(|e| e.to_string())? {
+        files.insert(binding.into(), archive_location(binding)?);
     }
     if evolution_db_path(context)?
         .try_exists()
@@ -1711,7 +1718,7 @@ pub(crate) fn validate_archive_config(
     mut raw: serde_json::Value,
     settings_overlay: &[(&'static crate::settings::Setting, serde_json::Value)],
 ) -> Result<(serde_json::Value, Settings), String> {
-    crate::settings::overlay_values(&mut raw, settings_overlay);
+    crate::settings::overlay_policy_checked(&mut raw, settings_overlay)?;
     let (config, _) = crate::config::canonical_config(&raw)?;
     let settings = Settings::from_config_resolved(runtime, &config)?;
     Ok((config, settings))
@@ -1722,7 +1729,23 @@ pub(crate) fn validate_archive_config(
 pub(crate) fn snapshot_config(context: &RuntimeContext) -> Result<(Vec<u8>, serde_json::Value), String> {
     let config = context.read_file(RuntimeArea::Config, "config.json")?;
     let raw = parse_archive_config(&config)?;
-    Ok((config, context.overlay_config(raw)))
+    let effective = context.overlay_config_checked(raw)
+        .map_err(|error| format!("settings backup: {error}"))?;
+    Ok((config, effective))
+}
+
+// A memory-only recovery must work even with a damaged settings store. Its archive uses
+// only the bootstrap destination, never the schedule, and contains no configuration.
+fn snapshot_for_scope(context: &RuntimeContext, memory_only: bool) -> Result<(Vec<u8>, serde_json::Value), String> {
+    if !memory_only {
+        return snapshot_config(context);
+    }
+    let config = context.read_file(RuntimeArea::Config, "config.json")?;
+    let mut raw = parse_archive_config(&config)?;
+    if let Some(backup) = raw.get_mut("backup").and_then(serde_json::Value::as_object_mut) {
+        backup.remove("time");
+    }
+    Ok((config, raw))
 }
 
 fn create_snapshot(
@@ -1733,7 +1756,7 @@ fn create_snapshot(
 ) -> Result<PathBuf, String> {
     check()?;
     let root = context.runtime_root();
-    let (config, raw) = snapshot_config(context)?;
+    let (config, raw) = snapshot_for_scope(context, scope.is_memory_only())?;
     let settings = Settings::from_config_resolved(root, &raw)?;
     let destination = settings.destination;
     ensure_destination(&destination)?;
@@ -2060,6 +2083,9 @@ fn verify_payload_with_limits(
             .ok_or_else(|| "backup archive exceeds total size limit".to_string())?;
     }
     let mut total_decompressed = manifest_bytes_len;
+    let verify_settings = has_config && !matches!(verification, Verification::Restore { memory_only: true });
+    let mut config_bytes = Vec::new();
+    let mut binding = Vec::new();
     let mut seen = BTreeSet::new();
     for index in 0..archive.len() {
         check()?;
@@ -2113,6 +2139,15 @@ fn verify_payload_with_limits(
             check,
             |chunk| {
                 hash.update(chunk);
+                if verify_settings && name == "config.json" {
+                    config_bytes.extend_from_slice(chunk);
+                }
+                if verify_settings && name == crate::settings::POLICY_BINDING {
+                    if binding.len() + chunk.len() > 64 {
+                        return Err("invalid settings store binding".into());
+                    }
+                    binding.extend_from_slice(chunk);
+                }
                 if let Some(db) = &mut db {
                     db.write_all(chunk).map_err(|e| e.to_string())?;
                 }
@@ -2126,6 +2161,11 @@ fn verify_payload_with_limits(
     }
     if seen.len() != manifest.files.len() + 1 {
         return Err("backup files missing from ZIP".into());
+    }
+    let config = verify_settings.then(|| parse_archive_config(&config_bytes)).transpose()?;
+    let binding = manifest.files.contains_key(crate::settings::POLICY_BINDING).then_some(binding.as_slice());
+    if let Some(raw) = config.as_ref().filter(|_| !manifest.files.contains_key("settings.db")) {
+        crate::settings::verify_archive_store(raw, binding, None)?;
     }
     let mut credentials = crate::console_auth::ArchivedCredentials::default();
     let mut archive_model_endpoint = None;
@@ -2157,6 +2197,9 @@ fn verify_payload_with_limits(
         }
         if !ok {
             return Err("backup database integrity check returned no result".into());
+        }
+        if let Some(raw) = config.as_ref().filter(|_| name == "settings.db") {
+            crate::settings::verify_archive_store(raw, binding, Some(&db))?;
         }
         if matches!(verification, Verification::Restore { memory_only: false })
             && name == "settings.db"

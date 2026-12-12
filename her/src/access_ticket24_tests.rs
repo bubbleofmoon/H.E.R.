@@ -63,7 +63,9 @@ fn ticket24_whitelist_revocation_is_immediate_and_undo_grants_only_a_new_epoch()
     let entries = audit_entries(&context);
     let revoke = entries.iter().find(|e| e["path"] == "/api/whitelist").expect("whitelist audited");
     assert_eq!(revoke["ok"], true);
-    assert_eq!(revoke["files"][0]["file"], "config/config.json");
+    assert_eq!(revoke["version"], 2);
+    assert_eq!(revoke["files"], json!([]));
+    assert_eq!(revoke["settingsChanges"][0]["key"], "allow.groups");
     let (status, reply) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": revoke["id"], "confirm": true})));
     assert_eq!(status, 200, "{reply}");
     let config = context.load_config().unwrap();
@@ -83,7 +85,8 @@ fn ticket24_whitelist_revocation_is_immediate_and_undo_grants_only_a_new_epoch()
     // The undo is itself audited, and the revocation can no longer be undone over it.
     let entries = audit_entries(&context);
     assert_eq!(entries[0]["path"], "/api/audit/undo");
-    assert_eq!(entries[0]["files"][0]["file"], "config/config.json");
+    assert_eq!(entries[0]["files"], json!([]));
+    assert_eq!(entries[0]["settingsChanges"][0]["key"], "allow.groups");
     let (status, reply) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": revoke["id"], "confirm": true})));
     assert_eq!(status, 409, "{reply}");
     // Undoing the undo is an ordinary access change: it revokes again, with a newer epoch.
@@ -354,9 +357,9 @@ fn ticket24_whitelist_refuses_without_the_interaction_gate_and_writes_nothing() 
 #[test]
 fn ticket24_undo_refuses_a_backup_the_runtime_cannot_load() {
     let (root, context) = seeded("票据24 undo invalid", "fixture-ticket24-undoinvalid-token-abcdefghij");
-    let (status, _) = admin_request(&context, "POST", "/api/whitelist", Some(&json!({"allow": {"groups": [420042, 420043]}, "confirm": true})));
-    assert_eq!(status, 200);
-    let entry = audit_entries(&context).into_iter().find(|e| e["path"] == "/api/whitelist").unwrap();
+    let (status, reply) = admin_request(&context, "POST", "/api/socialV2/config", Some(&json!({"initialPromptMaxChars": 4500})));
+    assert_eq!(status, 200, "{reply}");
+    let entry = audit_entries(&context).into_iter().find(|e| e["path"] == "/api/socialV2/config").unwrap();
     let backup = entry["files"][0]["backup"].as_str().unwrap().to_string();
     std::fs::write(root.0.join("data").join(&backup), "[]").unwrap();
     let current = std::fs::read(root.0.join("config/config.json")).unwrap();
@@ -464,14 +467,15 @@ fn ticket24_undo_of_a_console_token_change_is_refused() {
     drop(root);
 }
 
-/// AC6: undoing a record that changed no file says that nothing was restored (not success).
+/// AC6: an audit record with no changed files or policy settings cannot be undone.
 #[test]
-fn ticket24_undo_of_a_record_without_files_is_not_a_success() {
+fn ticket24_undo_of_a_record_without_changes_is_not_a_success() {
     let (root, context) = seeded("票据24 undo nothing", "fixture-ticket24-undonothing-token-abcdefghij");
     let (status, _) = admin_request(&context, "POST", "/api/socialV2/wake", Some(&json!({"key": GROUP})));
     assert_eq!(status, 200);
     let entry = audit_entries(&context).into_iter().find(|e| e["path"] == "/api/socialV2/wake").unwrap();
     assert_eq!(entry["files"], json!([]));
+    assert_eq!(entry["settingsChanges"], json!([]));
     let (status, reply) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": entry["id"], "confirm": true})));
     assert_ne!(status, 200, "{reply}");
     assert_eq!(reply["ok"], false);
@@ -598,7 +602,7 @@ fn ticket24_fix2_a_generated_token_stays_out_of_config_settings_and_audit() {
     assert_eq!(status, 200, "{reply}");
     let generated = reply["token"].as_str().unwrap().to_string();
     let writes = [
-        ("/api/socialV2/config", json!({"send": {"maxSendPerMinute": 7}})),
+        ("/api/socialV2/config", json!({"initialPromptMaxChars": 4500, "send": {"maxSendPerMinute": 7}})),
         ("/api/role-mode", json!({"mode": "active"})),
         ("/api/slang/config", json!({"injectMax": 5})),
         ("/api/security", json!({"interceptNotify": false, "confirm": true})),
@@ -628,7 +632,12 @@ fn ticket24_fix2_a_generated_token_stays_out_of_config_settings_and_audit() {
     let log = std::fs::read_to_string(root.0.join("data/audit/audit.jsonl")).unwrap();
     assert!(!log.contains(&generated), "the audit log carries the generated token");
     let blobs = audit_blob_texts(&root);
-    assert!(blobs.len() >= 6, "every config change keeps a blob: {}", blobs.len());
+    let entries = audit_entries(&context);
+    for path in ["/api/console/token", "/api/socialV2/config", "/api/slang/config"] {
+        let entry = entries.iter().find(|entry| entry["path"] == path).unwrap();
+        assert!(entry["files"].as_array().is_some_and(|files| !files.is_empty()), "missing file audit for {path}");
+    }
+    assert!(blobs.len() >= 3, "the file edits keep backups: {}", blobs.len());
     assert!(blobs.iter().all(|b| !b.contains(&generated)), "an audit blob carries the generated token");
     assert_eq!(admin_request(&context, "GET", "/api/whitelist", None).0, 200, "the console still authenticates with the file token");
     drop(root);
@@ -644,7 +653,7 @@ fn ticket24_fix2_every_config_writer_waits_for_the_gate_and_rereads_inside_it() 
     let post = |path: &'static str, body: Value| -> Call { Box::new(move |c: RuntimeContext| admin_request(&c, "POST", path, Some(&body))) };
     let writers: Vec<(&str, Call, fn(&Value) -> bool)> = vec![
         ("slang-config", post("/api/slang/config", json!({"injectMax": 7})), |c| c["slang"]["injectMax"] == 7),
-        ("socialV2-config", post("/api/socialV2/config", json!({"send": {"maxSendPerMinute": 9}})), |c| c["socialV2"]["send"]["maxSendPerMinute"] == 9),
+        ("socialV2-config", post("/api/socialV2/config", json!({"initialPromptMaxChars": 4500})), |c| c["socialV2"]["initialPromptMaxChars"] == 4500),
     ];
     for (name, call, landed) in writers {
         let held = acquire_social_state_gate(&context).unwrap();
@@ -652,7 +661,7 @@ fn ticket24_fix2_every_config_writer_waits_for_the_gate_and_rereads_inside_it() 
         let worker = std::thread::spawn(move || call(worker_context));
         std::thread::sleep(std::time::Duration::from_millis(400));
         let while_held = raw_config(&root);
-        // A revocation is written meanwhile, the way the whitelist handler writes it (under the gate).
+        // A legacy file-backed revocation lands under the gate.
         let mut revoked = while_held.clone();
         revoked["allow"]["groups"] = json!([]);
         write_raw_config(&root, &revoked);
@@ -696,7 +705,7 @@ fn ticket24_fix2_an_audit_record_holds_only_its_own_change() {
     assert_eq!(status, 200, "{reply}");
     let after = raw_config(&root);
     assert_eq!(after["consoleToken"], rotated, "undoing the security change brought back the replaced console token");
-    assert_ne!(after.pointer("/security/interceptNotify"), Some(&json!(false)), "the security change must be undone: {after}");
+    assert_ne!(context.load_config().unwrap().pointer("/security/interceptNotify"), Some(&json!(false)), "the security change must be undone");
     drop(root);
 }
 
@@ -716,6 +725,9 @@ fn ticket24_fix2_an_unwritable_audit_trail_is_reported_in_the_response() {
     std::fs::write(root.0.join("data/audit/blobs"), "not a directory").unwrap();
     let (status, reply) = admin_request(&context, "POST", "/api/whitelist", Some(&json!({"allow": {"groups": [420042]}, "confirm": true})));
     assert_eq!(status, 200, "{reply}");
+    assert_ne!(reply["audit"]["ok"], false, "a policy receipt needs no backup blob");
+    let (status, reply) = admin_request(&context, "POST", "/api/socialV2/config", Some(&json!({"initialPromptMaxChars": 4500})));
+    assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["audit"]["ok"], false, "an unwritable undo backup must be reported: {reply}");
     drop(root);
 }
@@ -725,17 +737,25 @@ fn ticket24_fix2_an_unwritable_audit_trail_is_reported_in_the_response() {
 fn ticket24_fix2_audit_blobs_never_carry_a_manual_console_token() {
     let manual = "fixture-ticket24-fix2-blob-manual-abcdefghij";
     let (root, context) = seeded("票据24 fix2 blob redaction", manual);
-    let (status, _) = admin_request(&context, "POST", "/api/whitelist", Some(&json!({"allow": {"groups": [420042, 420043]}, "confirm": true})));
-    assert_eq!(status, 200);
+    let mut config = raw_config(&root);
+    config["snowluma"] = json!({"accessToken":"fixture-gateway-secret", "wsAccessToken":"fixture-ws-secret"});
+    config["webSearch"] = json!({"apiKey":"fixture-search-secret"});
+    write_raw_config(&root, &config);
+    let (status, reply) = admin_request(&context, "POST", "/api/socialV2/config", Some(&json!({"initialPromptMaxChars": 4500})));
+    assert_eq!(status, 200, "{reply}");
     let blobs = audit_blob_texts(&root);
     assert!(!blobs.is_empty());
-    assert!(blobs.iter().all(|b| !b.contains(manual)), "an audit blob carries the manual console token");
-    let entry = audit_entries(&context).into_iter().find(|e| e["path"] == "/api/whitelist").unwrap();
+    for credential in [manual, "fixture-gateway-secret", "fixture-ws-secret", "fixture-search-secret"] {
+        assert!(blobs.iter().all(|b| !b.contains(credential)), "an audit blob carries a credential");
+    }
+    let entry = audit_entries(&context).into_iter().find(|e| e["path"] == "/api/socialV2/config").unwrap();
     let (status, reply) = admin_request(&context, "POST", "/api/audit/undo", Some(&json!({"id": entry["id"], "confirm": true})));
     assert_eq!(status, 200, "{reply}");
     let after = raw_config(&root);
     assert_eq!(after["consoleToken"], manual, "undo must keep the current console token");
-    assert_eq!(after["allow"]["groups"], json!([420042]), "undo restores the rest of the configuration");
+    assert_eq!(after["snowluma"], config["snowluma"]);
+    assert_eq!(after["webSearch"], config["webSearch"]);
+    assert_eq!(after["socialV2"], config["socialV2"], "undo restores the rest of the configuration");
     drop(root);
 }
 
@@ -769,7 +789,7 @@ fn ticket24_fix2_owner_changes_follow_the_effective_owner() {
     // #154: a list-only change keeps the stored owner; the admin agent mode's owner still wins while that mode is on.
     let (status, reply) = admin_request(&context, "POST", "/api/whitelist", Some(&json!({"allow": {"groups": [420042, 420043]}, "confirm": true})));
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(raw_config(&root)["ownerQQ"], 10002, "a list-only change never copies the admin agent mode's owner into the setting");
+    assert_eq!(context.load_config_document().unwrap()["ownerQQ"], 10002, "a list-only change never copies the admin agent mode's owner into the setting");
     assert_eq!(context.load_config().unwrap()["ownerQQ"], 7001);
     drop(root);
 }
@@ -1057,4 +1077,28 @@ fn reset_count_reads_concurrently_under_sqlite_wal_writer() {
     assert_eq!(crate::turn_ledger::reset_count(&context, GROUP), Ok(1));
     tx.commit().unwrap();
     assert_eq!(crate::turn_ledger::reset_count(&context, GROUP), Ok(2));
+}
+
+#[test]
+fn ticket24_configuration_audit_masks_registry_and_bootstrap_credentials() {
+    let config = json!({
+        "untouched":"unchanged",
+        "consoleToken":"fixture-credential-value",
+        "console":{"administratorPassword":"fixture-credential-value"},
+        "gateway":{"accessToken":"fixture-credential-value", "wsAccessToken":"fixture-credential-value"},
+        "snowluma":{"accessToken":"fixture-credential-value", "wsAccessToken":"fixture-credential-value",
+            "httpUrl":"fixture-credential-value", "wsUrl":"fixture-credential-value"},
+        "harness":{"apiKey":"fixture-credential-value", "apiBaseUrl":"fixture-credential-value",
+            "routes":[{"id":"default","model":"model-fixture-credential-value"}]},
+        "prompts":{"behaviour":{"notAClerk":"fixture-credential-value"}},
+        "webSearch":{"apiKey":"fixture-credential-value",
+            "apiKeys":{"deepseek":["fixture-credential-value"],"tavily":["fixture-credential-value"]}}
+    });
+    let text = redact_audit_config(&config.to_string()).unwrap();
+    assert!(!text.contains("fixture-credential-value"));
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed["untouched"], "unchanged");
+    for pointer in ["/consoleToken", "/snowluma/accessToken", "/gateway/accessToken", "/gateway/wsAccessToken", "/harness/apiKey", "/harness/apiBaseUrl"] {
+        assert_eq!(parsed.pointer(pointer), Some(&json!("[redacted]")), "{pointer}");
+    }
 }

@@ -513,13 +513,7 @@ export function useSettingsDrafts(
           const res = isClearedEndpoint
             ? await resetSettingValue(key, confirm)
             : await saveSettingValue(key, parsedValue, confirm, expectedEndpoint);
-          const mirrorErr =
-            typeof res.mirrorError === 'string' && res.mirrorError ? res.mirrorError : null;
-          const wakeErr =
-            typeof res.wakeRefreshError === 'string' && res.wakeRefreshError
-              ? res.wakeRefreshError
-              : null;
-          const warn = [mirrorErr, wakeErr].filter(Boolean).join('；') || null;
+          const warn = typeof res.wakeRefreshError === 'string' ? res.wakeRefreshError : null;
           return { key, rev, ok: true as const, warn, value: res.value };
         } catch (err) {
           return {
@@ -625,7 +619,7 @@ export function useSettingsDrafts(
         }
       } else if (warnings.length > 0) {
         pushToast(
-          `已保存 ${savedEntries.length} 项${labelPrefix}（写回警告：${warnings.join('；')}）`,
+          `已保存 ${savedEntries.length} 项${labelPrefix}（唤醒计划刷新失败：${warnings.join('；')}）`,
           'warn',
         );
       } else if (savedEntries.length > 0) {

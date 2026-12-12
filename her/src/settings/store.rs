@@ -1,10 +1,16 @@
-//! The settings store `data/settings.db`: its gate, inspection, schema, seed, write-back, apply, reset, undo, history and
+//! The settings store `data/settings.db`: its gate, inspection, schema, seed, apply, reset, undo, history and
 //! view, the overlay the configuration loader applies, and the registry helpers of the console's `config.json` writers
 //! (`console_changes`, `apply_changes`, `keep_file_members`, `keep_registry_values`, `registry_free`). The values kept per
 //! conversation (#218, schema version 2) are in `store/conversation.rs`. The module root (`settings.rs`) re-exports what
 //! callers use; the contract is described there.
 
 mod conversation;
+mod migration;
+mod policy;
+
+pub(crate) use migration::{migrate_settings_under_config_gate, migration_needed, original_settings_config, verify_archive_store, POLICY_BINDING};
+pub(crate) use policy::{apply_policy_changes, apply_policy_undo, policy_undo_changes, PolicyChange, PolicyReceipt};
+use migration::STORE_REQUIRED;
 
 pub(crate) use conversation::{
     apply_conversation, canonical_conversation, conversation_admitted, conversation_value,
@@ -24,7 +30,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const DB: &str = "settings.db";
 const SIDECARS: [&str; 3] = ["settings.db-wal", "settings.db-shm", "settings.db-journal"];
@@ -52,12 +58,9 @@ const MANAGED_PASSWORD_ERROR: &str = "setting is managed by console authenticati
 pub(crate) const STORAGE_ERROR: &str = "settings storage is unavailable";
 pub(crate) const NEWER_SCHEMA_ERROR: &str = "settings database is newer than this release";
 const UNSUPPORTED_SCHEMA_ERROR: &str = "settings database version is not supported";
-/// The configuration file the store seeds from and writes back into (`RuntimeArea::Config`).
+/// The configuration file the store seeds from (`RuntimeArea::Config`).
 const CONFIG: &str = "config.json";
-/// The copy of `config.json` from before settings first wrote anything, beside it.
-const PRE_SETTINGS_COPY: &str = "config.json.pre-settings";
 const CONFIG_ERROR: &str = "runtime config is unavailable";
-const COPY_ERROR: &str = "config.json.pre-settings cannot be written";
 /// Who a seeded value is recorded as (`updated_by` and the audit actor); the audit source is `migration`.
 const SEED_ACTOR: &str = "system";
 
@@ -66,9 +69,9 @@ thread_local! {
     /// Makes the next change (`apply`, `reset` or `undo`) on this thread fail after it wrote the value and before the
     /// audit row.
     pub(crate) static FAIL_BEFORE_AUDIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Makes the next write of `config.json` by the settings on this thread (a `write_back` that would change it, or an
-    /// undo's `remove_from_config`) fail before it writes, as a full disk or a crash before that write would.
-    pub(crate) static FAIL_WRITE_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Publish a first schema between the reader's version and table checks.
+    pub(crate) static BEFORE_FRESH_SCHEMA_CHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
     /// Makes the next store write on this thread panic just before its commit, as a crash there would (#154).
     pub(crate) static PANIC_BEFORE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Makes the next look at an undo's entry (`preview`) on this thread fail as a store that cannot be read right now
@@ -80,7 +83,7 @@ thread_local! {
     /// Makes the next clear of unadmitted conversations' values on this thread fail after it removed them and before
     /// the commit, as a crash there would (#218).
     pub(crate) static FAIL_AFTER_CLEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Makes the post-delete second `checkpoint_wal_truncate` inside `write_store_scrubbable` fail on this thread.
+    /// Makes the post-delete second `checkpoint_wal_truncate` inside `write_store` fail on this thread.
     pub(crate) static FAIL_SECOND_WAL_TRUNCATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -93,24 +96,8 @@ pub(crate) struct Applied {
     pub value: Value,
     pub revision: i64,
     pub changed: bool,
-    /// Why `config.json` does not hold every stored value after this write; the stored change stands either way.
-    pub mirror_error: Option<String>,
     /// Populated when a `harness.routes` change removes the configured `harness.decision.route` from the active chain.
     pub removed_decision_route: Option<String>,
-}
-
-/// Applies the stored settings over `document`, the parsed `config.json`. A stored value goes to its registry pointer;
-/// missing or null objects on the way are created, and any other non-object on the way leaves that setting unapplied.
-/// A document that is not an object is returned unchanged. A store this release cannot read
-/// applies nothing and is reported once per process on stderr (MCP servers use stdout).
-pub(crate) fn overlay(context: &RuntimeContext, mut document: Value) -> Value {
-    if let Err(error) = overlay_checked(context, &mut document) {
-        static REPORTED: AtomicBool = AtomicBool::new(false);
-        if !REPORTED.swap(true, Ordering::Relaxed) {
-            crate::safe_eprintln!("[settings] stored settings are not applied: {error}");
-        }
-    }
-    document
 }
 
 /// Applies a pre-read set of registry values over `document`, leaving non-object parents untouched.
@@ -122,18 +109,84 @@ pub(crate) fn overlay_values(document: &mut Value, values: &[(&'static Setting, 
     }
 }
 
-/// Applies the overlay only after a successful read, so durable repairs can refuse to use file-only values.
-pub(crate) fn overlay_checked(context: &RuntimeContext, document: &mut Value) -> Result<(), String> {
-    if document.is_object() {
-        let (values, snowluma) = read_store(context, |conn| match conn {
-            None => Ok((Vec::new(), Vec::new())),
-            Some(conn) => read_snapshot_tx(conn, |tx| {
-                Ok((read_stored_values_checked(tx)?, read_snowluma_overrides_checked(tx)?))
-            }),
-        })?;
-        overlay_values(document, &values);
-        apply_snowluma_overrides(document, &snowluma);
+/// A parent which cannot carry a policy row must never turn a durable guard into its default.
+fn check_policy_parents(document: &Value) -> Result<(), String> {
+    if !document.is_object() {
+        return Err(CONFIG_ERROR.to_owned());
     }
+    for setting in registry().filter(|setting| setting.confirmed()) {
+        let mut pointer = setting.pointer;
+        while let Some((parent, _)) = pointer.rsplit_once('/') {
+            if parent.is_empty() {
+                break;
+            }
+            if document.pointer(parent).is_some_and(|v| !v.is_object()) {
+                return Err(format!("config.json cannot hold {}", setting.key));
+            }
+            pointer = parent;
+        }
+    }
+    Ok(())
+}
+
+fn check_policy_fields(document: &Value) -> Result<(), String> {
+    for setting in registry().filter(|s| s.confirmed()) {
+        let Some(value) = setting.found_in(document) else { continue };
+        // Oversized and noncanonical lists remain file-backed with their legacy semantics.
+        // A non-array allow or deny list must never be interpreted as unrestricted.
+        let invalid = if setting.access() {
+            setting.key != OWNER.key && !value.is_null() && !value.is_array()
+        } else {
+            setting.key != ROLLOUT_GROUPS.key && !value.is_boolean()
+        };
+        if invalid {
+            return Err(format!("invalid policy value for {}", setting.key));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the same policy before and after applying live or archived settings.
+pub(crate) fn overlay_policy_checked(document: &mut Value, values: &[(&'static Setting, Value)]) -> Result<(), String> {
+    check_policy_parents(document)?;
+    overlay_values(document, values);
+    check_policy_fields(document)
+}
+
+/// A rejected scalar stays on disk for correction. It must not become a live prompt,
+/// model name or search parameter just because no SQLite row has replaced it.
+fn retained_text(setting: &Setting, document: &Value) -> bool {
+    !setting.secret && !setting.confirmed() && setting.key != HARNESS_API_BASE_URL.key
+        && setting.found_in(document).is_some_and(Value::is_string)
+}
+
+pub(crate) fn overlay_checked(context: &RuntimeContext, document: &mut Value) -> Result<(), String> {
+    let retained: Vec<_> = registry().filter(|s| retained_text(s, document)).collect();
+    let (values, snowluma, hashes) = read_store_snapshot_until(
+        context, std::time::Instant::now() + WAL_SWITCH_WAIT, |conn| {
+            migration::require_live_store(context, document, conn).map_err(InspectError::Fatal)?;
+            match conn {
+                None => Ok((Vec::new(), Vec::new(), Vec::new())),
+                Some(tx) => {
+                    let hashes = if retained.is_empty() { Vec::new() } else { read_known_secret_hashes(tx)? };
+                    Ok((read_stored_values_checked(tx)?, read_snowluma_overrides_checked(tx)?, hashes))
+                }
+            }
+        },
+    )?;
+    if !retained.is_empty() {
+        let credentials = bootstrap_credentials(document);
+        for setting in retained {
+            if let Some(text) = setting.found_in(document).and_then(Value::as_str) {
+                if crate::harness::routes::redact_credentials_and_hashes(text, &credentials, &hashes) != text {
+                    remove_setting(document, setting);
+                    report_refused_text(setting.key);
+                }
+            }
+        }
+    }
+    overlay_policy_checked(document, &values)?;
+    apply_snowluma_overrides(document, &snowluma);
     Ok(())
 }
 
@@ -207,7 +260,7 @@ fn apply_snowluma_overrides(
     changed
 }
 
-/// Fill the timing settings in the effective runtime snapshot. Raw documents and mirror writes keep their spelling.
+/// Fill the timing settings in the effective runtime snapshot. Raw documents keep their spelling.
 pub(crate) fn complete_timing(document: &mut Value) {
     use super::send::{first_gap_setting, FIRST_BASE, FIRST_PER_CHAR, GAP_BASE, GAP_PER_CHAR};
     for (first, fallback) in [(FIRST_BASE, GAP_BASE), (FIRST_PER_CHAR, GAP_PER_CHAR)] {
@@ -307,32 +360,6 @@ fn set_at(document: &mut Value, pointer: &str, value: Value) -> bool {
         }
         None => false,
     }
-}
-
-/// Puts each stored value at its registry pointer in `document`, unless the member the setting reads there already
-/// holds it (`SettingKind::file_holds`: an id list's digit strings or alias spelling stay as they are). Returns whether
-/// `document` changed and the keys whose pointer passes through a non-object (left in place).
-fn place(document: &mut Value, stored: Vec<(&'static Setting, Value)>) -> (bool, Vec<&'static str>) {
-    let mut changed = false;
-    let mut blocked = Vec::new();
-    for (setting, value) in stored {
-        if setting.key == super::wake_timing::HARD_CAP.key && value.is_null() {
-            if document.pointer(setting.pointer).is_some() {
-                remove_at(document, setting.pointer);
-                changed = true;
-            }
-            continue;
-        }
-        if setting.found_in(document).is_some_and(|found| setting.kind.file_holds(found, &value)) {
-            continue;
-        }
-        if set_at(document, setting.pointer, value) {
-            changed = true;
-        } else {
-            blocked.push(setting.key);
-        }
-    }
-    (changed, blocked)
 }
 
 /// Resolves a store or gate file with detailed I/O error classification so transient sidecar
@@ -576,10 +603,9 @@ type Inspection = StoreInspection;
 /// (`write_store`).
 const STORE_GATE: &str = "locks/settings-store.lock";
 
-/// The refusal for a rollback journal beside the store. Nothing recovers it: our store has a journal only while its
-/// schema is being created, so the owner removes both files.
+/// A rollback journal needs operator recovery. Never discard authoritative settings or credentials.
 const LEFTOVER_JOURNAL_ERROR: &str =
-    "settings storage has a leftover journal; remove settings.db and settings.db-journal";
+    "settings storage has a leftover journal. Preserve settings.db and settings.db-journal for recovery";
 
 fn file_len_checked(path: &std::path::Path) -> Result<Option<u64>, InspectError> {
     match std::fs::symlink_metadata(path) {
@@ -590,11 +616,6 @@ fn file_len_checked(path: &std::path::Path) -> Result<Option<u64>, InspectError>
         Ok(metadata) if metadata.is_file() => Ok(Some(metadata.len())),
         _ => Err(InspectError::Fatal(STORAGE_ERROR.to_string())),
     }
-}
-
-/// The length of a store file, `None` when it is missing; anything but a plain file is refused.
-fn file_len(path: &std::path::Path) -> Result<Option<u64>, String> {
-    file_len_checked(path).map_err(InspectError::into_message)
 }
 
 fn classify_link_count(links: std::io::Result<u64>) -> Result<(), InspectError> {
@@ -682,6 +703,10 @@ pub(crate) fn check_store_schema(conn: &Connection) -> Result<bool, String> {
 fn check_schema_checked(conn: &Connection) -> Result<bool, InspectError> {
     match schema_version_checked(conn)? {
         0 => {
+            #[cfg(test)]
+            if let Some(publish) = BEFORE_FRESH_SCHEMA_CHECK.take() {
+                publish();
+            }
             let objects: i64 = conn
                 .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
                 .map_err(InspectError::from_sqlite)?;
@@ -804,7 +829,8 @@ fn inspect_attempt(
     // A journal is hot when no connection holds the store's write lock: a leftover
     // (`SQLITE_READONLY_ROLLBACK`), which this read-only connection refuses to play back. A live
     // writer's journal is retried across `WAL_SWITCH_WAIT`.
-    if check_schema_checked(&conn)? {
+    // The first writer may publish its schema between the version and table queries.
+    if read_snapshot_tx(&conn, check_schema_checked)? {
         Ok(Inspection::Ready(conn))
     } else {
         Ok(Inspection::Fresh)
@@ -920,6 +946,7 @@ pub(super) fn read_stored_values_checked(
         let Some(setting) = find(&key).filter(|setting| !setting.secret) else { continue };
         match serde_json::from_str::<Value>(&text).ok().and_then(|value| setting.storable(&value)) {
             Some(value) => values.push((setting, value)),
+            None if setting.confirmed() => return Err(InspectError::Fatal(STORAGE_ERROR.to_owned())),
             None if setting.kind.text_default().is_some() => {
                 report_refused_text(setting.key);
                 if let Some(value) = last_good(conn, setting, |_| true) {
@@ -929,6 +956,7 @@ pub(super) fn read_stored_values_checked(
             None => {}
         }
     }
+    policy::check_policy_rows(conn, &values)?;
     Ok(values)
 }
 
@@ -1099,6 +1127,7 @@ pub(crate) struct ModelEndpointSnapshot {
     pub harness_disk_key: Option<String>,
     pub harness_bound_elsewhere: bool,
     pub all_secrets: Vec<String>,
+    pub known_secret_hashes: Vec<(usize, String)>,
 }
 
 impl ModelEndpointSnapshot {
@@ -1580,18 +1609,7 @@ fn resolve_model_endpoint_from_parts(
         }
     }
     if let Some(doc) = document {
-        for pointer in ["/snowluma/accessToken", "/snowluma/wsAccessToken"] {
-            if let Some(tok) = doc
-                .pointer(pointer)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| s.len() >= 4 && !matches!(*s, "(已隐藏)" | "(hidden)" | "[redacted]"))
-            {
-                if !all_secrets.iter().any(|s| s == tok) {
-                    all_secrets.push(tok.to_string());
-                }
-            }
-        }
+        all_secrets.extend(bootstrap_credentials(doc));
     }
     if let Some(extra) = extra_secret.filter(|s| !s.is_empty()) {
         all_secrets.push(extra.to_string());
@@ -1657,6 +1675,7 @@ fn resolve_model_endpoint_from_parts(
         harness_disk_key,
         harness_bound_elsewhere,
         all_secrets,
+        known_secret_hashes: conn.map(read_known_secret_hashes).transpose()?.unwrap_or_default(),
     })
 }
 
@@ -1742,7 +1761,7 @@ pub(crate) fn stored_secrets(context: &RuntimeContext) -> Result<Vec<String>, St
 pub(crate) fn route_redaction_material(
     context: &RuntimeContext,
 ) -> Result<(Vec<String>, Vec<(usize, String)>), String> {
-    let disk_key = harness_credential(context);
+    let disk_key = read_harness_key(context)?;
     read_store(context, |conn| match conn {
         None => {
             let mut keys = Vec::new();
@@ -1758,9 +1777,13 @@ pub(crate) fn route_redaction_material(
 }
 
 pub(crate) fn harness_credential(context: &RuntimeContext) -> Option<String> {
-    let text = context.read_text(RuntimeArea::Config, "harness-api-key").ok()?;
-    let key = text.trim();
-    (!key.is_empty()).then(|| key.to_string())
+    read_harness_key(context).ok().flatten()
+}
+
+fn read_harness_key(context: &RuntimeContext) -> Result<Option<String>, String> {
+    let text = context.read_optional_text(RuntimeArea::Config, "harness-api-key")
+        .map_err(|_| CONFIG_ERROR.to_string())?;
+    Ok(text.map(|key| key.trim().to_owned()).filter(|key| !key.is_empty()))
 }
 
 fn reject_credential_text(
@@ -1851,7 +1874,7 @@ fn report_refused_text(key: &'static str) {
     let mut reported = REPORTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if !reported.contains(&key) {
         reported.push(key);
-        crate::safe_eprintln!("[settings] {key}: the stored text is refused; its last good version or the default applies");
+        crate::safe_eprintln!("[settings] {key}: the text is refused; its last good version or the default applies");
     }
 }
 
@@ -2009,7 +2032,7 @@ fn has_settings_schema(conn: &Connection, version: i64) -> Result<bool, InspectE
 }
 
 pub(crate) fn open_store_for_write(context: &RuntimeContext) -> Result<Connection, String> {
-    open_for_write(context)
+    open_for_write(context, &raw_config(context)?)
 }
 
 fn is_transient_acl_error(reason: &str) -> bool {
@@ -2040,9 +2063,12 @@ fn restrict_store_file(
 /// schema is newer than this release's (checked before anything is written). A new store gets schema version 1; a
 /// write that keeps a conversation's value migrates it to version 2 inside its own transaction (`migrate`). The caller
 /// holds the store gate (`write_store`).
-fn open_for_write(context: &RuntimeContext) -> Result<Connection, String> {
+fn open_for_write(context: &RuntimeContext, document: &Value) -> Result<Connection, String> {
     // Refuse what this release cannot use before any connection that can write opens the store.
-    drop(inspect(context)?);
+    match inspect(context)? {
+        Inspection::Ready(conn) => migration::require_live_store(context, document, Some(&conn))?,
+        Inspection::Missing | Inspection::Fresh => migration::require_live_store(context, document, None)?,
+    }
     let deadline = std::time::Instant::now() + WAL_SWITCH_WAIT;
     let path = check_write_paths(context, deadline)?;
     // Protect existing files before opening a write connection. SQLite's Unix sidecars use the database mode.
@@ -2108,53 +2134,85 @@ fn request_id(at: i64) -> String {
 /// The stored `config.json` as a JSON object (a leading UTF-8 BOM accepted), never the overlaid view.
 pub(super) fn raw_config(context: &RuntimeContext) -> Result<Value, String> {
     let text = context.read_text(RuntimeArea::Config, CONFIG).map_err(|_| CONFIG_ERROR.to_string())?;
+    parse_config(&text)
+}
+
+fn parse_config(text: &str) -> Result<Value, String> {
     serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
         .ok()
         .filter(Value::is_object)
         .ok_or_else(|| CONFIG_ERROR.to_string())
 }
 
-/// Keeps `config/config.json.pre-settings`, a byte-for-byte copy of `config.json` from before settings first wrote
-/// anything: made when missing, never replaced. Anything there but a plain file is refused and left alone. The caller
-/// holds the configuration gate, so no other writer changes `config.json` between the check and the copy.
-fn keep_pre_settings_copy(context: &RuntimeContext) -> Result<(), String> {
-    let path = context
-        .resolve_path(RuntimeArea::Config, PRE_SETTINGS_COPY, PathIntent::ReadOptionalFile)
-        .map_err(|_| COPY_ERROR.to_string())?;
-    if file_len(&path).map_err(|_| COPY_ERROR.to_string())?.is_some() {
-        return Ok(());
-    }
-    let bytes = context.read_file(RuntimeArea::Config, CONFIG).map_err(|_| CONFIG_ERROR.to_string())?;
-    context.write_atomic(RuntimeArea::Config, PRE_SETTINGS_COPY, &bytes).map_err(|_| COPY_ERROR.to_string())
+/// Startup takes all eligible global values. An interactive write can only take ownership of
+/// security policy that it explicitly changes, and must be able to undo that change.
+enum Seed<'a> {
+    Startup,
+    Write(&'a [&'static str]),
+    Undo,
 }
 
-/// Copies into the store, inside the writer's transaction (`write_store`), every registry setting that has never been
-/// in it (no row and no audit row) and whose kind can seed a value from `document`, the stored `config.json`:
-/// revision 1 and one audit row each (actor `system`, source `migration`, one request id for the batch). Later
-/// writes retry values that could not be seeded. A setting a later release adds is seeded by the first write after
-/// the upgrade, and nothing is seeded twice. A seeded value's
-/// one audit row keeps `record_change`'s revision rule: no revision is ever reused. The value is the kind's
-/// (`SettingKind::seed`) of the member the setting reads (`Setting::found_in`, an alias spelling included).
-///
-/// Other than rollout, a security setting is seeded only by a write of itself (`written` names the keys the
-/// write changes), so a write of another setting never takes the access lists over from `config.json`, and its first
-/// change's undo restores the file's value. When `config.json` holds a value for it that the store cannot keep (an id
-/// list over its limit, an owner that is not an id), that write is 409 and nothing is written: its undo could not
-/// restore the file's value. Rollout seeds only when its file value can launch and is within the effective allow lists.
+pub(crate) fn bootstrap_credentials(document: &Value) -> Vec<String> {
+    super::bootstrap_credential_pointers()
+        .filter_map(|pointer| document.pointer(pointer))
+        .flat_map(|value| value.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(value)))
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty() && !matches!(*key, "(已隐藏)" | "(hidden)" | "[redacted]"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Copy each never-stored setting and its migration audit row in one transaction. Finish with
+/// rollout so its eligibility check sees every access row, regardless of registry order.
 fn seed(
-    conn: &Connection, document: &Value, at: i64, written: &[&'static str], harness_key: Option<&str>,
+    conn: &Connection, document: &Value, at: i64, mode: Seed<'_>, harness_key: Option<&str>,
 ) -> Result<(), (u16, String)> {
     let failed = |_: rusqlite::Error| (503, STORAGE_ERROR.to_string());
+    let previous = read_known_secret_hashes(conn).map_err(|e| (503, e.into_message()))?;
+    if let Some(disk_key) = harness_key {
+        record_known_secret_hashes(conn, &[disk_key], SEED_ACTOR)?;
+    }
+    if matches!(mode, Seed::Undo) {
+        return Ok(());
+    }
+    let mut credentials = bootstrap_credentials(document);
+    if matches!(mode, Seed::Startup) {
+        let stored = secrets_in(conn).map_err(|error| (503, error))?;
+        credentials.extend(collect_known_secrets(&stored, harness_key));
+        credentials.extend(read_snowluma_secrets(conn).map_err(|e| (503, e.into_message()))?);
+    }
+    // Record both spellings before normalization can drop a credential's trailing slash.
+    // A retry after key rotation must still suppress the original URL.
+    remember_config_endpoint(conn, document, &credentials, SEED_ACTOR)?;
     let request = request_id(at);
-    for setting in registry() {
-        if setting.secret {
-            continue;
-        }
+    let ordinary = registry().filter(|setting| !setting.secret && setting.key != ROLLOUT_GROUPS.key);
+    for setting in ordinary.chain([&ROLLOUT_GROUPS]) {
         let own_write_only = setting.confirmed() && setting.key != ROLLOUT_GROUPS.key;
-        if own_write_only && !written.contains(&setting.key) {
-            continue;
+        if let Seed::Write(written) = mode {
+            if own_write_only && !written.contains(&setting.key) {
+                continue;
+            }
         }
         let Some(found) = setting.found_in(document) else { continue };
+        // A legacy prompt or route may repeat a key that has never been stored in SQLite.
+        // Keep it out of the migration audit, including on retries after key rotation.
+        if !setting.confirmed() && !found.is_number() {
+            let mut fields = Vec::new();
+            collect_value_strings(found, &mut fields);
+            let matched: Vec<_> = credentials.iter().map(String::as_str)
+                .filter(|key| fields.iter().any(|text| text.contains(*key)))
+                .collect();
+            if !matched.is_empty() {
+                record_known_secret_hashes(conn, &matched, SEED_ACTOR)?;
+                continue;
+            }
+            if !previous.is_empty() && fields.iter().any(|text| {
+                crate::harness::routes::redact_credentials_and_hashes(text, &[], &previous) != *text
+            }) {
+                continue;
+            }
+        }
         let known: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1) OR EXISTS(SELECT 1 FROM settings_audit WHERE key=?1)",
@@ -2168,8 +2226,21 @@ fn seed(
         if setting.key == ROLLOUT_GROUPS.key && !rollout_can_seed(conn, document, found)? {
             continue;
         }
-        let Some(value) = setting.kind.seed(found) else {
-            if own_write_only {
+        let strict_list = matches!(mode, Seed::Startup)
+            || (setting.key.starts_with("allow.") && found.as_array().is_some_and(|items| {
+                !items.is_empty() && setting.read(document).as_array().is_some_and(Vec::is_empty)
+            }));
+        let candidate = if own_write_only && setting.key != OWNER.key
+            && (!setting.access() || strict_list)
+        {
+            // The legacy runtime compares IDs as strings. A lossy conversion such as
+            // ["07001"] to [] would enable allowAllWhenEmpty.
+            setting.normalize(found)
+        } else {
+            setting.kind.seed(found)
+        };
+        let Some(value) = candidate else {
+            if own_write_only && matches!(mode, Seed::Write(_)) {
                 return Err((
                     409,
                     format!(
@@ -2181,8 +2252,10 @@ fn seed(
             }
             continue;
         };
-        if reject_credential_text(conn, setting, Some(found), &value, harness_key).is_err() {
-            continue;
+        match reject_credential_text(conn, setting, Some(found), &value, harness_key) {
+            Ok(()) => {}
+            Err((400, _)) => continue,
+            Err(error) => return Err(error),
         }
         let text = value.to_string();
         conn.execute(
@@ -2196,17 +2269,13 @@ fn seed(
             params![at, SEED_ACTOR, setting.key, text, request],
         )
         .map_err(failed)?;
+        if setting.confirmed() {
+            policy::mark_required(conn, setting, true, at)?;
+        }
     }
     Ok(())
 }
 
-/// Writes every stored value into `config.json` at its registry pointer, through one atomic write and only when the
-/// file differs, so a release without the store reads the current values. A stored `null` (a model id reset to its
-/// missing default) is written as `null`, which every release reads as not configured; a setting the store does not
-/// hold keeps the file's value. The caller holds the configuration gate. Before the first change to the file,
-/// `config.json.pre-settings` is kept. Returns the keys whose pointer passes through a non-object in the file (left in
-/// place); a file `canonical_config` refuses is not written. No store, no schema yet and no stored value write
-/// nothing; a store that cannot be read is an error.
 struct EndpointWriteGuard {
     known_secrets: Vec<String>,
     scrubbed_hashes: Vec<String>,
@@ -2222,8 +2291,14 @@ impl EndpointWriteGuard {
         }
     }
 
-    fn can_scrub(&self) -> bool {
-        self.endpoint_suppressed || !self.known_secrets.is_empty() || !self.scrubbed_hashes.is_empty()
+    fn scrub(&self, document: &mut Value) -> bool {
+        if self.endpoint_suppressed
+            || config_has_leaked_endpoint(document, Some(&self.known_secrets), Some(&self.scrubbed_hashes))
+            || config_has_leaked_endpoint(document, Some(&bootstrap_credentials(document)), None)
+        {
+            return remove_member(document, HARNESS_API_BASE_URL.pointer);
+        }
+        false
     }
 }
 
@@ -2268,91 +2343,15 @@ fn read_endpoint_write_guard(
     })
 }
 
-fn filter_stored_for_config(
-    stored: Vec<(&'static Setting, Value)>,
-    guard: &EndpointWriteGuard,
-) -> (Vec<(&'static Setting, Value)>, bool) {
-    let mut scrubbed = guard.endpoint_suppressed;
-    let filtered = stored
-        .into_iter()
-        .filter(|(setting, value)| {
-            if setting.key != HARNESS_API_BASE_URL.key {
-                return true;
-            }
-            let leaked = scrubbed
-                || value.as_str().is_some_and(|raw| {
-                    endpoint_value_is_scrubbed(
-                        raw,
-                        Some(&guard.known_secrets),
-                        Some(&guard.scrubbed_hashes),
-                    )
-                });
-            if leaked {
-                scrubbed = true;
-                false
-            } else {
-                true
-            }
-        })
-        .collect();
-    (filtered, scrubbed)
-}
-
-fn should_scrub_config_endpoint(
-    document: &Value,
-    has_stored_endpoint: bool,
-    scrubbed: bool,
-    guard: &EndpointWriteGuard,
-) -> bool {
-    !has_stored_endpoint
-        && document.pointer(HARNESS_API_BASE_URL.pointer).is_some()
-        && (scrubbed
-            || config_has_leaked_endpoint(
-                document,
-                Some(&guard.known_secrets),
-                Some(&guard.scrubbed_hashes),
-            ))
-}
-
-fn apply_stored_for_config(
-    document: &mut Value,
-    stored: Vec<(&'static Setting, Value)>,
-    snowluma: &[(&'static str, Option<String>)],
-    guard: &EndpointWriteGuard,
-) -> (bool, Vec<&'static str>) {
-    let (filtered_stored, scrubbed) = filter_stored_for_config(stored, guard);
-    let has_stored_endpoint = filtered_stored
-        .iter()
-        .any(|(setting, _)| setting.key == HARNESS_API_BASE_URL.key);
-    let scrub_endpoint = should_scrub_config_endpoint(document, has_stored_endpoint, scrubbed, guard);
-    let (mut changed, blocked) = place(document, filtered_stored);
-    if apply_snowluma_overrides(document, snowluma) {
-        changed = true;
-    }
-    if scrub_endpoint {
-        remove_at(document, HARNESS_API_BASE_URL.pointer);
-        changed = true;
-    }
-    (changed, blocked)
-}
-
-pub(crate) fn write_back(context: &RuntimeContext) -> Result<Vec<&'static str>, String> {
-    let harness_key = harness_credential(context);
-    let (stored, snowluma, guard) = read_store(context, |conn| match conn {
-        None => Ok((
-            Vec::new(),
-            Vec::new(),
-            EndpointWriteGuard::from_disk_key(harness_key.as_deref()),
-        )),
-        Some(conn) => read_snapshot_tx(conn, |tx| {
-            Ok((
-                read_stored_values_checked(tx)?,
-                read_snowluma_overrides_checked(tx)?,
-                read_endpoint_write_guard(tx, harness_key.as_deref(), true)?,
-            ))
-        }),
+/// Guard a bootstrap edit against publishing an endpoint containing a credential, including
+/// malformed values and entries whose credentials have since been rotated.
+pub(crate) fn scrub_config_endpoint(context: &RuntimeContext, document: &mut Value) -> Result<bool, String> {
+    let key = read_harness_key(context)?;
+    let guard = read_store(context, |conn| match conn {
+        None => Ok(EndpointWriteGuard::from_disk_key(key.as_deref())),
+        Some(conn) => read_snapshot_tx(conn, |tx| read_endpoint_write_guard(tx, key.as_deref(), true)),
     })?;
-    write_back_values(context, stored, &snowluma, &guard, None)
+    Ok(guard.scrub(document))
 }
 
 fn collect_value_strings<'a>(value: &'a Value, out: &mut Vec<std::borrow::Cow<'a, str>>) {
@@ -2397,219 +2396,72 @@ fn config_has_leaked_endpoint(
         .is_some_and(|value| value_has_leaked_endpoint(value, known_secrets, scrubbed_hashes))
 }
 
-/// `write_back` of stored values already read: by a writer, on its own read-write connection before it closed, so that
-/// close stays the store's last and removes the WAL and its index (a read-only connection opened after it would leave
-/// `settings.db-wal` and `settings.db-shm` behind).
-fn write_back_values(
-    context: &RuntimeContext,
-    stored: Vec<(&'static Setting, Value)>,
-    snowluma: &[(&'static str, Option<String>)],
-    guard: &EndpointWriteGuard,
-    authority: Option<&crate::runtime::AuthorityGuard<'_>>,
-) -> Result<Vec<&'static str>, String> {
-    if stored.is_empty() && snowluma.is_empty() && !guard.endpoint_suppressed && !guard.can_scrub() {
-        return Ok(Vec::new());
-    }
-    let mut document = raw_config(context)?;
-    if crate::config::canonical_config(&document).is_err() {
-        return Err(CONFIG_ERROR.to_string());
-    }
-    let (changed, blocked) = apply_stored_for_config(&mut document, stored, snowluma, guard);
-    if changed {
-        #[cfg(test)]
-        if FAIL_WRITE_BACK.with(|fail| fail.replace(false)) {
-            return Err(CONFIG_ERROR.to_string());
-        }
-        keep_pre_settings_copy(context)?;
-        let text = serde_json::to_string_pretty(&document).map_err(|_| CONFIG_ERROR.to_string())?;
-        context
-            .write_atomic_from(
-                RuntimeArea::Config,
-                CONFIG,
-                &mut text.as_bytes(),
-                authority,
-            )
-            .map_err(|_| CONFIG_ERROR.to_string())?;
-    }
-    Ok(blocked)
-}
-
-/// Writes `stored`, read by a writer after its commit, back into `config.json` (`write_back_values`): `None` when
-/// `config.json` holds every stored value, else why not. The stored change stands either way, and the next write or
-/// the console's start finishes the write-back. A failure is reported on stderr.
-fn mirror_after_commit(
-    context: &RuntimeContext,
-    stored: Result<Vec<(&'static Setting, Value)>, String>,
-    snowluma: Result<Vec<(&'static str, Option<String>)>, String>,
-    guard: Result<&EndpointWriteGuard, &str>,
-    authority: Option<&crate::runtime::AuthorityGuard<'_>>,
-) -> Option<String> {
-    let mirror_error = match (stored, snowluma, guard) {
-        (Ok(stored), Ok(snowluma), Ok(guard)) => {
-            match write_back_values(context, stored, &snowluma, guard, authority) {
-                Ok(blocked) if blocked.is_empty() => None,
-                Ok(blocked) => Some(format!("config.json cannot hold {}", blocked.join(", "))),
-                Err(error) => Some(error),
-            }
-        }
-        (Err(error), _, _) | (_, Err(error), _) => Some(error),
-        (_, _, Err(error)) => Some(error.to_string()),
-    };
-    if let Some(error) = &mirror_error {
-        crate::safe_eprintln!("[settings] config.json does not hold the stored settings: {error}");
-    }
-    mirror_error
-}
-
-/// Puts every stored value into `document`, a `config.json` a console writer is about to write, so the writer never
-/// puts back an older value of a stored setting and never leaves a leaked `harness.apiBaseUrl` behind. Returns whether
-/// `document` changed; a change keeps `config.json.pre-settings` first, and a copy that cannot be kept is an error.
-/// A document that is not an object changes nothing; store-read errors fail closed so a caller never publishes an
-/// unscrubbed `config.json`.
-pub(crate) fn mirror_into(context: &RuntimeContext, document: &mut Value) -> Result<bool, String> {
-    if !document.is_object() {
-        return Ok(false);
-    }
-    let harness_key = harness_credential(context);
-    let (stored, snowluma, guard) = read_store(context, |conn| match conn {
-        None => Ok((
-            Vec::new(),
-            Vec::new(),
-            EndpointWriteGuard::from_disk_key(harness_key.as_deref()),
-        )),
-        Some(conn) => read_snapshot_tx(conn, |tx| {
-            Ok((
-                read_stored_values_checked(tx)?,
-                read_snowluma_overrides_checked(tx)?,
-                read_endpoint_write_guard(tx, harness_key.as_deref(), true)?,
-            ))
-        }),
-    })?;
-    let (changed, _) = apply_stored_for_config(document, stored, &snowluma, &guard);
-    if changed {
-        keep_pre_settings_copy(context)?;
-    }
-    Ok(changed)
-}
-
-/// Whether the store holds a value `write_back` would write; false for no store and a store that
-/// cannot be read. Reports a read error on stderr. Reads only: nothing is created.
-pub(crate) fn has_stored_values(context: &RuntimeContext) -> bool {
-    match stored_values(context) {
-        Ok(stored) => !stored.is_empty(),
-        Err(error) => {
-            crate::safe_eprintln!("[settings] could not read stored settings for write-back: {error}");
-            false
-        }
-    }
-}
-
 /// Creates the store with its schema and no value, as a crash after the schema commit leaves it (test seam). It takes
 /// the store gate like every writer.
 #[cfg(test)]
 pub(crate) fn create_store(context: &RuntimeContext) -> Result<(), String> {
     let _gate = store_gate(context, std::time::Instant::now() + WAL_SWITCH_WAIT)?;
-    open_for_write(context).map(drop)
+    open_for_write(context, &raw_config(context)?).map(drop)
 }
 
-/// Removes `setting`'s member from `config.json`, for an undo that removes the stored value: the file holds the
-/// written-back copy of that value, which would otherwise go on applying once the store no longer holds it. It runs
-/// inside the undo's transaction, before the commit: a failure refuses the undo and rolls it back, and a commit that
-/// fails after it leaves the stored value, which the overlay still applies and the next write-back puts back into the
-/// file. A missing member writes nothing. The caller holds the configuration gate and `locks/authority.lock`.
-fn remove_from_config(
+fn write_config(
     context: &RuntimeContext,
-    setting: &Setting,
-    guard: &EndpointWriteGuard,
-    has_clean_stored_endpoint: bool,
+    document: &Value,
     authority: Option<&crate::runtime::AuthorityGuard<'_>>,
 ) -> Result<(), String> {
-    let mut document = raw_config(context)?;
-    if crate::config::canonical_config(&document).is_err() {
-        return Err(CONFIG_ERROR.to_string());
-    }
-    let mut changed = false;
-    if document.pointer(setting.pointer).is_some() {
-        remove_at(&mut document, setting.pointer);
-        changed = true;
-    }
-    let config_leaked = config_has_leaked_endpoint(
-        &document,
-        Some(&guard.known_secrets),
-        Some(&guard.scrubbed_hashes),
-    );
-    if config_leaked
-        || should_scrub_config_endpoint(
-            &document,
-            has_clean_stored_endpoint,
-            guard.endpoint_suppressed,
-            guard,
-        )
-    {
-        remove_at(&mut document, HARNESS_API_BASE_URL.pointer);
-        changed = true;
-    }
-    if !changed {
-        return Ok(());
-    }
-    #[cfg(test)]
-    if FAIL_WRITE_BACK.with(|fail| fail.replace(false)) {
-        return Err(CONFIG_ERROR.to_string());
-    }
-    keep_pre_settings_copy(context)?;
-    let text = serde_json::to_string_pretty(&document).map_err(|_| CONFIG_ERROR.to_string())?;
-    context
-        .write_atomic_from(
-            RuntimeArea::Config,
-            CONFIG,
-            &mut text.as_bytes(),
-            authority,
-        )
-        .map_err(|_| CONFIG_ERROR.to_string())
+    let text = serde_json::to_vec_pretty(document).map_err(|_| CONFIG_ERROR.to_owned())?;
+    context.write_atomic_from(RuntimeArea::Config, CONFIG, &mut text.as_slice(), authority)
+        .map_err(|_| CONFIG_ERROR.to_owned())
 }
 
-/// Runs one write under the store gate. The caller holds the configuration gate (`social_state::acquire_config_gate`: the console's
-/// settings routes take it through their authority, the chat settings tools through `memory_actions::handle`), so the
-/// order is always the configuration gate, then the store gate, never the reverse. The store gate
-/// is taken (waiting up to `WAL_SWITCH_WAIT`, else 503) before the inspection and held until the
-/// connection closes, so no other writer of
-/// this store can stop between this writer's inspection and its read-write open and leave a journal that open would
-/// play back. With `existing_only`, a store that is missing or fresh is 404 under the gate and none is created. Then
-/// `config.json` is read (not a JSON object: 503 before any store is created), the store is opened,
-/// `config.json.pre-settings` is kept (503 when it cannot be) and, in one immediate transaction, the store is seeded
-/// from `config.json` (`seed`) before `write` runs; the transaction commits when `write` returns `Ok` and rolls back,
-/// seed included, otherwise. After the commit the stored values are read on the same connection, so its read-write
-/// close is the store's last and leaves no `-wal` or `-shm`; with the connection closed and the store gate released
-/// they are written back into `config.json` (`write_back_values`). The second value says why `config.json` does not
-/// hold every stored value (`None` when it does); the stored change stands either way. `written` names the keys the
-/// write changes, for the seed of the security settings (`seed`).
-fn write_store<T>(
+/// An undo to SQL absence must not resurrect the file's old fallback value. Remove both
+/// spellings before committing, while the old row still protects reads if the commit fails.
+fn remove_from_config<'a>(
     context: &RuntimeContext,
-    existing_only: bool,
-    written: &[&'static str],
-    authority: Option<&crate::runtime::AuthorityGuard<'_>>,
-    write: impl FnOnce(&Connection, &Value) -> Result<T, (u16, String)>,
-) -> Result<(T, Option<String>), (u16, String)> {
-    write_store_scrubbable(context, existing_only, written, false, authority, |conn, doc| {
-        write(conn, doc).map(|result| (result, false))
-    })
+    conn: &Connection,
+    document: &mut Value,
+    removed: impl IntoIterator<Item = &'a Setting>,
+    key: Option<&str>,
+    authority: &crate::runtime::AuthorityGuard<'_>,
+) -> Result<(), (u16, String)> {
+    let guard = read_endpoint_write_guard(conn, key, true)
+        .map_err(|error| (503, error.into_message()))?;
+    let mut changed = guard.scrub(document);
+    for setting in removed {
+        changed |= remove_setting(document, setting);
+    }
+    if changed {
+        let mut effective = document.clone();
+        overlay_values(&mut effective, &read_stored_values(conn).map_err(|e| (503, e))?);
+        crate::config::canonical_config(&effective).map_err(|_| (503, CONFIG_ERROR.to_owned()))?;
+        write_config(context, document, Some(authority)).map_err(|error| (503, error))?;
+    }
+    Ok(())
 }
 
-/// `write_store`, and #218: a write that keeps a conversation's value (`conversations`) first migrates a version-1
-/// store to version 2 inside the same transaction (`migrate`), and every write that changes the stored value of an
-/// access setting (`Setting::access`: an allow or deny list, the owner) then clears, still inside its transaction, the
-/// values of every conversation that is no longer admitted (`conversation::clear_unadmitted`), so a commit holds both
-/// or neither.
-fn write_store_with<T>(
+/// The durable transaction can succeed even when the subsequent physical cleanup fails.
+/// Policy callers also need the committed revision receipt in that case.
+struct Committed<T> {
+    value: T,
+    cleanup_error: Option<String>,
+}
+
+impl<T> Committed<T> {
+    fn finish(self) -> Result<T, (u16, String)> {
+        match self.cleanup_error {
+            Some(error) => Err((503, error)),
+            None => Ok(self.value),
+        }
+    }
+}
+
+fn write_conversation<T>(
     context: &RuntimeContext,
-    existing_only: bool,
-    written: &[&'static str],
-    conversations: bool,
-    write: impl FnOnce(&Connection, &Value) -> Result<T, (u16, String)>,
-) -> Result<(T, Option<String>), (u16, String)> {
-    write_store_scrubbable(context, existing_only, written, conversations, None, |conn, doc| {
-        write(conn, doc).map(|result| (result, false))
-    })
+    write: impl FnOnce(&Connection) -> Result<T, (u16, String)>,
+) -> Result<T, (u16, String)> {
+    write_store(context, false, &[], true, None, |conn, _, _| {
+        write(conn).map(|result| (result, false))
+    })?.finish()
 }
 
 pub(crate) fn checkpoint_wal_truncate(
@@ -2641,57 +2493,69 @@ fn upsert_scrub_cleanup_pending(conn: &Connection) -> Result<(), String> {
     .map_err(|_| STORAGE_ERROR.to_string())
 }
 
-fn write_store_scrubbable<T>(
+/// The caller holds the configuration gate. Publish policy under transport authority, then
+/// the settings gate. Scoped revocation and audit rows share the immediate transaction.
+/// Any config scrub uses the held authority or runs after the store gate is released.
+fn write_store<T>(
     context: &RuntimeContext,
     existing_only: bool,
     written: &[&'static str],
     conversations: bool,
     authority: Option<&crate::runtime::AuthorityGuard<'_>>,
-    write: impl FnOnce(&Connection, &Value) -> Result<(T, bool), (u16, String)>,
-) -> Result<(T, Option<String>), (u16, String)> {
+    write: impl FnOnce(&Connection, &mut Value, Option<&str>) -> Result<(T, bool), (u16, String)>,
+) -> Result<Committed<T>, (u16, String)> {
     let unavailable = |error: String| -> (u16, String) { (503, error) };
-    let harness_key = harness_credential(context);
+    let harness_key = read_harness_key(context).map_err(unavailable)?;
+    let mut document = raw_config(context).map_err(unavailable)?;
+    let policy = written.iter().any(|key| find(key).is_some_and(Setting::confirmed));
+    if policy {
+        check_policy_parents(&document).map_err(unavailable)?;
+    }
+    // Undo never takes ownership of unrelated file settings, including rollout.
+    let may_publish_policy = policy || (!existing_only && ROLLOUT_GROUPS.found_in(&document).is_some());
+    let acquired = if authority.is_none() && may_publish_policy {
+        Some(context.authority_gate().map_err(unavailable)?)
+    } else {
+        None
+    };
+    let authority = authority.or(acquired.as_ref());
     let mut cleanup_failed = false;
-    let (result, stored, snowluma, guard) = {
+    let (result, scrub_config) = {
         let _gate = store_gate(context, std::time::Instant::now() + WAL_SWITCH_WAIT)
             .map_err(unavailable)?;
         if existing_only && matches!(inspect(context).map_err(unavailable)?, Inspection::Missing | Inspection::Fresh) {
             return Err((404, UNKNOWN_ENTRY_ERROR.to_string()));
         }
-        let document = raw_config(context).map_err(unavailable)?;
-        let mut conn = open_for_write(context).map_err(unavailable)?;
-        keep_pre_settings_copy(context).map_err(unavailable)?;
+        let mut conn = open_for_write(context, &document).map_err(unavailable)?;
+        if may_publish_policy {
+            migration::bind_policy_store(context, &document, &conn).map_err(unavailable)?;
+        }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| unavailable(STORAGE_ERROR.to_string()))?;
         if conversations {
             migrate(&tx).map_err(unavailable)?;
         }
-        seed(&tx, &document, now_ms(), written, harness_key.as_deref())?;
-        if let Some(disk_key) = harness_key.as_deref() {
-            record_known_secret_hashes(&tx, &[disk_key], SEED_ACTOR)?;
-        }
+        let mode = if existing_only { Seed::Undo } else { Seed::Write(written) };
+        seed(&tx, &document, now_ms(), mode, harness_key.as_deref())?;
         let access_before = access_rows(&tx)?;
         let pending_before = stored_row(&tx, SCRUB_CLEANUP_PENDING_KEY)?;
-        let (result, scrubbed) = write(&tx, &document)?;
+        let (result, scrubbed) = write(&tx, &mut document, harness_key.as_deref())?;
+        let scrub_config = document.pointer(HARNESS_API_BASE_URL.pointer).is_some()
+            && read_endpoint_write_guard(&tx, harness_key.as_deref(), false)
+                .map_err(|e| unavailable(e.into_message()))?.scrub(&mut document);
         let needs_cleanup = scrubbed || pending_before.is_some();
         if scrubbed && pending_before.is_none() {
             upsert_scrub_cleanup_pending(&tx).map_err(unavailable)?;
         }
         if access_rows(&tx)? != access_before {
-            conversation::clear_unadmitted(&tx, context)?;
+            conversation::clear_unadmitted(&tx, context, &document)?;
         }
         #[cfg(test)]
         if PANIC_BEFORE_COMMIT.with(|panic| panic.replace(false)) {
             panic!("settings: simulated crash before the store commit");
         }
         tx.commit().map_err(|_| unavailable(STORAGE_ERROR.to_string()))?;
-        // Read on this connection, so its read-write close below stays the store's last close and removes the WAL and
-        // its index; reading before cleanup also lets us mirror scrubbed config.json if cleanup hits 503.
-        let stored = read_stored_values(&conn);
-        let snowluma = read_snowluma_overrides_checked(&conn).map_err(InspectError::into_message);
-        let guard = read_endpoint_write_guard(&conn, harness_key.as_deref(), false)
-            .map_err(InspectError::into_message);
         if needs_cleanup {
             let deadline = std::time::Instant::now() + WAL_SWITCH_WAIT;
             let pre_delete = conn
@@ -2725,19 +2589,15 @@ fn write_store_scrubbable<T>(
                 }
             }
         }
-        (result, stored, snowluma, guard)
+        (result, scrub_config)
     };
-    let mirror_error = mirror_after_commit(
-        context,
-        stored,
-        snowluma,
-        guard.as_ref().map_err(String::as_str),
-        authority,
-    );
-    if cleanup_failed {
-        return Err(unavailable(STORAGE_ERROR.to_string()));
-    }
-    Ok((result, mirror_error))
+    // Always remove a credential-bearing endpoint, even after a failed WAL truncate.
+    let cleanup_error = if scrub_config {
+        write_config(context, &document, authority).err()
+    } else {
+        None
+    }.or_else(|| cleanup_failed.then(|| STORAGE_ERROR.to_owned()));
+    Ok(Committed { value: result, cleanup_error })
 }
 
 /// Authoritatively commits healed SnowLuma credentials/endpoints to `settings.db` (Step 1)
@@ -2758,7 +2618,7 @@ pub(crate) fn persist_snowluma_settings(
         .chain(http_url)
         .any(|s| !s.is_empty())
         || distinct_ws_token.is_some();
-    let harness_key = harness_credential(context);
+    let harness_key = read_harness_key(context)?;
     let _gate = store_gate(context, std::time::Instant::now() + WAL_SWITCH_WAIT)?;
     let document = raw_config(context)?;
     let had_cfg_ws = document
@@ -2767,17 +2627,15 @@ pub(crate) fn persist_snowluma_settings(
     if !has_any_non_ws_entry && !had_cfg_ws {
         return Ok(());
     }
-    let mut conn = open_for_write(context)?;
-    keep_pre_settings_copy(context)?;
+    let mut conn = open_for_write(context, &document)?;
+    if ROLLOUT_GROUPS.found_in(&document).is_some() {
+        migration::bind_policy_store(context, &document, &conn)?;
+    }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| STORAGE_ERROR.to_string())?;
-    seed(&tx, &document, now_ms(), &[], harness_key.as_deref())
+    seed(&tx, &document, now_ms(), Seed::Write(&[]), harness_key.as_deref())
         .map_err(|(_, error)| error)?;
-    if let Some(disk_key) = harness_key.as_deref() {
-        record_known_secret_hashes(&tx, &[disk_key], SEED_ACTOR).map_err(|(_, error)| error)?;
-    }
-
     let mut snowluma_secrets: Vec<String> = Vec::new();
     for tok in [Some(access_token), distinct_ws_token].into_iter().flatten() {
         if !tok.is_empty() && !snowluma_secrets.iter().any(|s| s == tok) {
@@ -2984,7 +2842,7 @@ fn rollout_can_seed(conn: &Connection, document: &Value, found: &Value) -> Resul
     }))
 }
 
-/// Validate the proposal after the in-transaction seed, before writing or mirroring any change.
+/// Validate the proposal after the in-transaction seed, before publishing any change.
 /// A file without a usable rollout list has no launch target. A change of rollout checks both kinds.
 fn validate_voice_emotion_refs_change<'a>(
     context: &RuntimeContext,
@@ -3022,7 +2880,7 @@ fn validate_rollout_change<'a>(
                 return Err((400, format!("config.json cannot hold {}", setting.key)));
             }
         } else {
-            remove_at(&mut after, setting.pointer);
+            remove_setting(&mut after, setting);
         }
     }
     let Ok(keys) = crate::watchdog::rollout_groups(&after["rollout"]["rustGroups"]) else { return Ok(()) };
@@ -3063,6 +2921,18 @@ fn record_change(
     actor: &str,
     source: &str,
 ) -> Result<i64, (u16, String)> {
+    record_with_request(conn, setting, old, new, actor, source, request_id(now_ms()))
+}
+
+fn record_with_request(
+    conn: &Connection,
+    setting: &Setting,
+    old: Option<(String, i64)>,
+    new: Option<&str>,
+    actor: &str,
+    source: &str,
+    request: String,
+) -> Result<i64, (u16, String)> {
     let failed = |_: rusqlite::Error| (503, STORAGE_ERROR.to_string());
     let at = now_ms();
     let revision = match new {
@@ -3098,6 +2968,9 @@ fn record_change(
     if FAIL_BEFORE_AUDIT.with(|fail| fail.replace(false)) {
         return Err((503, STORAGE_ERROR.to_string()));
     }
+    if setting.confirmed() {
+        policy::mark_required(conn, setting, new.is_some(), at)?;
+    }
     let mut old_value = old.map(|(old_text, _)| old_text);
     let mut new_value = new.map(str::to_string);
     if setting.secret {
@@ -3107,7 +2980,7 @@ fn record_change(
     conn.execute(
         "INSERT INTO settings_audit(at_ms, actor, source, scope, key, old_value, new_value, request_id)
          VALUES(?1, ?2, ?3, 'global', ?4, ?5, ?6, ?7)",
-        params![at, actor, source, setting.key, old_value, new_value, request_id(at)],
+        params![at, actor, source, setting.key, old_value, new_value, request],
     )
     .map_err(failed)?;
     Ok(revision)
@@ -3210,7 +3083,7 @@ fn check_schedule_change(
     stored: Vec<(&'static Setting, Value)>,
     changes: impl IntoIterator<Item = (&'static Setting, Option<Value>)>,
 ) -> Result<(), (u16, String)> {
-    place(&mut document, stored);
+    overlay_values(&mut document, &stored);
     for (setting, value) in changes {
         if let Some(value) = value {
             if !set_at(&mut document, setting.pointer, value) {
@@ -3285,6 +3158,26 @@ fn push_endpoint_hashes(hashes: &mut Vec<String>, text: &str) {
             hashes.push(endpoint_text_hash(&canonical));
         }
     }
+}
+
+fn remember_config_endpoint(
+    conn: &Connection,
+    document: &Value,
+    credentials: &[String],
+    actor: &str,
+) -> Result<bool, (u16, String)> {
+    let Some(endpoint) = HARNESS_API_BASE_URL.found_in(document) else { return Ok(false) };
+    let mut fields = Vec::new();
+    collect_value_strings(endpoint, &mut fields);
+    let mut hashes = Vec::new();
+    for field in fields {
+        if endpoint_value_is_scrubbed(&field, Some(credentials), None) {
+            push_endpoint_hashes(&mut hashes, &field);
+        }
+    }
+    let leaked = !hashes.is_empty();
+    record_scrubbed_endpoint_hashes(conn, hashes, actor)?;
+    Ok(leaked)
 }
 
 fn extract_leaked_endpoint_texts(
@@ -3634,7 +3527,7 @@ fn fail_preserving_scrub(
     }
 }
 
-/// Writes one valid stored value and its audit row, then mirrors the committed value to config.json.
+/// Writes one valid stored value and its audit row.
 fn store(
     context: &RuntimeContext,
     setting: &'static Setting,
@@ -3652,8 +3545,7 @@ fn store(
             [(setting, Some(value.clone()))],
         )?;
     }
-    let harness_key = harness_credential(context);
-    let (applied, mirror_error) = write_store_scrubbable(context, false, &[setting.key], false, None, |conn, document| {
+    let applied = write_store(context, false, &[setting.key], false, None, |conn, document, harness_key| {
         let old = stored_row(conn, setting.key)?;
         let raw_secrets: Vec<String> = if setting.secret {
             match &value {
@@ -3706,28 +3598,15 @@ fn store(
             if scrub_routes_for_secret(conn, secret, actor)? {
                 scrubbed_before = true;
             }
-            if let Some(cfg_endpoint) = document.pointer(HARNESS_API_BASE_URL.pointer) {
-                let mut strings = Vec::new();
-                collect_value_strings(cfg_endpoint, &mut strings);
-                let mut cfg_hashes = Vec::new();
-                for s in strings {
-                    if endpoint_text_matches_secret(s.as_ref(), secret) {
-                        push_endpoint_hashes(&mut cfg_hashes, s.as_ref());
-                    }
-                }
-                if !cfg_hashes.is_empty() {
-                    record_scrubbed_endpoint_hashes(conn, cfg_hashes, actor)?;
-                    scrubbed_before = true;
-                }
-            }
         }
+        scrubbed_before |= remember_config_endpoint(conn, document, &secrets_to_scrub, actor)?;
         let is_model_secret = setting.key == HARNESS_API_KEY.key;
         let snapshot = if expected_endpoint.is_some() || (setting.secret && !value.is_null() && is_model_secret) {
             match resolve_model_endpoint_in_conn_with_pending(
                 Some(conn),
                 Some(document),
                 context.dependency_url("model"),
-                harness_key.clone(),
+                harness_key.map(str::to_owned),
                 raw_secrets.first().map(String::as_str),
             ) {
                 Ok(snapshot) => Some(snapshot),
@@ -3779,7 +3658,7 @@ fn store(
         } else {
             value.to_string()
         };
-        if let Err(err) = reject_credential_text(conn, setting, raw_value, &value, harness_key.as_deref()) {
+        if let Err(err) = reject_credential_text(conn, setting, raw_value, &value, harness_key) {
             return fail_preserving_scrub(err, scrubbed_before);
         }
         let value = if setting.secret { json!(!value.is_null()) } else { value };
@@ -3796,7 +3675,6 @@ fn store(
                         value,
                         revision: *revision,
                         changed: false,
-                        mirror_error: None,
                         removed_decision_route: None,
                     }),
                     scrubbed_before || scrubbed_after,
@@ -3812,7 +3690,7 @@ fn store(
         };
         let mut old = old;
         if setting.key == HARNESS_API_BASE_URL.key
-            && scrub_old_endpoint_before_write(conn, &mut old, harness_key.as_deref(), actor)?
+            && scrub_old_endpoint_before_write(conn, &mut old, harness_key, actor)?
         {
             scrubbed_before = true;
         }
@@ -3830,13 +3708,11 @@ fn store(
                 value,
                 revision,
                 changed: true,
-                mirror_error: None,
                 removed_decision_route,
             }),
             scrubbed_before || scrubbed_after,
         ))
-    })?;
-    let applied = applied?;
+    })?.finish()??;
     if applied.changed {
         if setting.key == WEB_SEARCH_API_KEY.key || setting.key == WEB_SEARCH_API_KEYS_DEEPSEEK.key
         {
@@ -3845,13 +3721,11 @@ fn store(
             crate::aux_search::clear_provider_cooldowns(context, "tavily");
         }
     }
-    Ok(Applied { mirror_error, ..applied })
+    Ok(applied)
 }
 
 /// Returns a global setting to its registry default: the default is stored, so it wins over `config.json`, with one
-/// audit row (source `reset`), and is written back into `config.json` like any change. A model id without a default
-/// stores `null`, read as not configured, and `config.json` gets `null`; a text setting stores its compiled text, an
-/// empty one included. A stored default already changes nothing.
+/// audit row (source `reset`). A model id without a default stores JSON null.
 pub(crate) fn reset(context: &RuntimeContext, key: &str, actor: &str) -> Result<Applied, (u16, String)> {
     let setting = generic_setting(key)?;
     store(context, setting, None, setting.default_value(), actor, "reset", None)
@@ -3869,8 +3743,6 @@ pub(crate) struct Undone {
     pub conversation: Option<String>,
     /// The stored value now; `None` when the undo removed it.
     pub stored: Option<Value>,
-    /// Why `config.json` does not hold every stored value after this undo; the undo stands either way.
-    pub mirror_error: Option<String>,
 }
 
 /// Undoes one history entry (`settings_audit.id`): restores its old value (none removes the stored value) with one
@@ -3897,8 +3769,7 @@ pub(crate) fn undo(
     // Lock order: `locks/authority.lock` before `locks/settings-store.lock` (`store_gate`), matching
     // `restore.rs`, because `remove_from_config` writes `config.json` inside the transaction.
     let authority = context.authority_gate().map_err(|error| (503, error))?;
-    let harness_key = harness_credential(context);
-    let (undone, mirror_error) = write_store(context, true, &[], Some(&authority), |conn, document| {
+    write_store(context, true, &[], false, Some(&authority), |conn, document, harness_key| {
         let failed = |_: rusqlite::Error| (503, STORAGE_ERROR.to_string());
         let row: Option<(String, String, String, Option<String>, Option<String>)> = conn
             .query_row(
@@ -3910,7 +3781,8 @@ pub(crate) fn undo(
             .map_err(failed)?;
         let (scope, key, source, old_text, new_text) = row.ok_or((404, UNKNOWN_ENTRY_ERROR.to_string()))?;
         if scope != "global" {
-            return conversation::undo_entry(conn, context, entry, (scope, key, source, old_text, new_text), actor);
+            return conversation::undo_entry(conn, context, document, entry, (scope, key, source, old_text, new_text), actor)
+                .map(|undone| (undone, false));
         }
         let raw_old = old_text
             .as_deref()
@@ -3922,7 +3794,7 @@ pub(crate) fn undo(
             let scrubbed_hashes =
                 read_scrubbed_endpoint_hashes(conn).map_err(|e| (503, e.into_message()))?;
             let secrets = secrets_in(conn).map_err(|error| (503, error))?;
-            let known_secrets = collect_known_secrets(&secrets, harness_key.as_deref());
+            let known_secrets = collect_known_secrets(&secrets, harness_key);
             let is_scrubbed = [old_text.as_deref(), new_text.as_deref()]
                 .into_iter()
                 .flatten()
@@ -3984,7 +3856,7 @@ pub(crate) fn undo(
                 setting,
                 raw_old.as_ref(),
                 restored,
-                harness_key.as_deref(),
+                harness_key,
             )?;
         }
         if super::registry::checks_schedule(setting.key) {
@@ -4001,34 +3873,13 @@ pub(crate) fn undo(
         record_change(conn, setting, current, restored_text.as_deref(), actor, "undo")?;
         validate_timing(conn, document, &[setting.key], restored.is_none().then_some(setting))?;
         if restored.is_none() {
-            let guard = read_endpoint_write_guard(conn, harness_key.as_deref(), true)
-                .map_err(|error| (503, error.into_message()))?;
-            let has_clean_stored_endpoint = matches!(
-                stored_model_endpoint_override(conn).map_err(|error| (503, error.into_message()))?,
-                Some(StoredEndpointOverride::Value { ref raw_text, ref raw, ref canonical })
-                    if !value_override_is_scrubbed(
-                        raw_text,
-                        raw,
-                        canonical,
-                        &guard.known_secrets,
-                        &guard.scrubbed_hashes,
-                    )
-            );
-            remove_from_config(
-                context,
-                setting,
-                &guard,
-                has_clean_stored_endpoint,
-                Some(&authority),
-            )
-                .map_err(|error| (503, error))?;
+            remove_from_config(context, conn, document, [setting], harness_key, &authority)?;
         }
-        Ok(Undone { key: setting.key, conversation: None, stored: restored, mirror_error: None })
-    })?;
-    Ok(Undone { mirror_error, ..undone })
+        Ok((Undone { key: setting.key, conversation: None, stored: restored }, false))
+    })?.finish()
 }
 
-/// The most entries one history page lists.
+/// Maximum number of settings audit entries returned at once.
 pub(crate) const HISTORY_PAGE: usize = 100;
 
 /// The change history (`settings_audit`), newest first: at most `HISTORY_PAGE` entries with an id below `before` (from
@@ -4147,31 +3998,38 @@ pub(crate) fn history(
     Ok(json!({"ok": true, "entries": entries, "next": next}))
 }
 
-/// For a whole `config.json` an audit undo restores: keeps `current`'s value at every ordinary registry pointer in `restored`,
-/// and removes it where `current` has none, because registry settings change and undo through the store only. A
-/// value in `restored` differed from `current`'s. Err with the key when a non-object on the way in `restored` cannot
-/// hold `current`'s value: the undo must refuse, because the restored file would lose that value. The console then
-/// writes the restored file through its one write path, which puts every stored value in as well (`mirror_into`).
+/// Retain both spellings of every registry setting during a file undo. A missing member
+/// stays missing, including its newly empty parent chain. Never replace the store marker
+/// with the marker from a historical bootstrap document.
 pub(crate) fn keep_registry_values(current: &Value, restored: &mut Value) -> Result<Vec<&'static str>, &'static str> {
     let mut kept = Vec::new();
     for setting in registry().filter(|setting| !setting.secret) {
-        let now = current.pointer(setting.pointer).cloned();
-        if restored.pointer(setting.pointer) == now.as_ref() {
-            continue;
-        }
-        kept.push(setting.key);
-        let placed = match now {
-            Some(value) => set_at(restored, setting.pointer, value),
-            None => {
-                remove_at(restored, setting.pointer);
-                true
+        for pointer in setting_pointers(setting) {
+            if current.pointer(pointer) == restored.pointer(pointer) {
+                continue;
             }
-        };
-        if !placed {
-            return Err(setting.key);
+            if !keep_pointer(current, restored, pointer) {
+                return Err(setting.key);
+            }
+            if kept.last() != Some(&setting.key) {
+                kept.push(setting.key);
+            }
         }
     }
+    if !keep_pointer(current, restored, "/settingsStoreRequired") {
+        return Err(STORE_REQUIRED);
+    }
     Ok(kept)
+}
+
+pub(crate) fn keep_pointer(current: &Value, restored: &mut Value, pointer: &str) -> bool {
+    match current.pointer(pointer) {
+        Some(value) => set_at(restored, pointer, value.clone()),
+        None => {
+            remove_member(restored, pointer);
+            true
+        }
+    }
 }
 
 /// The registry settings a console configuration page's save changes (#177): each setting whose member `carried`, the
@@ -4187,7 +4045,8 @@ pub(crate) fn console_changes(
     base: &Value,
     carried: &Value,
 ) -> Result<Vec<(&'static Setting, Value)>, (u16, String)> {
-    let mut now = overlay(context, base.clone());
+    let mut now = base.clone();
+    overlay_checked(context, &mut now).map_err(|error| (503, error))?;
     complete_timing(&mut now);
     let mut changes = Vec::new();
     for setting in registry().filter(|setting| !setting.secret) {
@@ -4227,18 +4086,14 @@ pub(crate) fn console_changes(
     Ok(changes)
 }
 
-/// Stores `changes` (`console_changes`) for a console page in one transaction through `write_store`: one audit row per
-/// setting whose stored value changes (`actor`, `source`), seeded first and written back after the commit like
-/// `apply`. The caller holds the configuration gate and writes its own `config.json` change afterwards, keeping the
-/// file's registry members. No change writes nothing. Returns why `config.json` does not hold every stored value
-/// (`None` when it does); the stored changes stand either way.
+/// Stores a console page's registry changes in a single transaction.
 pub(crate) fn apply_changes(
     context: &RuntimeContext,
     changes: Vec<(&'static Setting, Value)>,
     actor: &str,
     source: &str,
-) -> Result<Option<String>, (u16, String)> {
-    store_batch(context, &changes, actor, source).map(|(_, mirror_error)| mirror_error)
+) -> Result<(), (u16, String)> {
+    store_batch(context, &changes, actor, source).map(drop)
 }
 
 /// Validates and applies multiple schedule timing settings (`memory.digest.time`, `backup.time`,
@@ -4248,7 +4103,7 @@ pub(crate) fn apply_schedule(
     updates: &[(&str, &Value)],
     actor: &str,
     source: &str,
-) -> Result<(Vec<(&'static str, Applied)>, Option<String>), (u16, String)> {
+) -> Result<Vec<(&'static str, Applied)>, (u16, String)> {
     if updates.is_empty() {
         return Err((400, "at least one schedule setting is required".to_string()));
     }
@@ -4267,12 +4122,12 @@ pub(crate) fn apply_schedule(
             .ok_or_else(|| (400, setting.refusal(raw_value)))?;
         changes.push((setting, value));
     }
-    let (applied, mirror_error) = store_batch(context, &changes, actor, source)?;
+    let applied = store_batch(context, &changes, actor, source)?;
     let results = applied
         .into_iter()
         .map(|(setting, item)| (setting.key, item))
         .collect();
-    Ok((results, mirror_error))
+    Ok(results)
 }
 
 fn store_batch(
@@ -4280,7 +4135,7 @@ fn store_batch(
     changes: &[(&'static Setting, Value)],
     actor: &str,
     source: &str,
-) -> Result<(Vec<(&'static Setting, Applied)>, Option<String>), (u16, String)> {
+) -> Result<Vec<(&'static Setting, Applied)>, (u16, String)> {
     if changes.iter().any(|(setting, _)| setting.key == ADMINISTRATOR_PASSWORD.key) {
         return Err((409, MANAGED_PASSWORD_ERROR.to_string()));
     }
@@ -4288,7 +4143,7 @@ fn store_batch(
         return Err((400, "credentials require the settings route".to_string()));
     }
     if changes.is_empty() {
-        return Ok((Vec::new(), None));
+        return Ok(Vec::new());
     }
     if changes.iter().any(|(setting, _)| super::registry::checks_schedule(setting.key)) {
         let unavailable = |error| (503, error);
@@ -4299,14 +4154,13 @@ fn store_batch(
         )?;
     }
     let written: Vec<&'static str> = changes.iter().map(|(setting, _)| setting.key).collect();
-    let harness_key = harness_credential(context);
-    let (applied, mirror_error) = write_store_scrubbable(context, false, &written, false, None, |conn, document| {
+    write_store(context, false, &written, false, None, |conn, document, harness_key| {
         validate_rollout_change(conn, document, changes.iter().map(|(setting, value)| (*setting, Some(value))))?;
         validate_voice_emotion_refs_change(context, document, changes.iter().map(|(setting, value)| (*setting, Some(value))))?;
         let mut scrubbed = false;
         let mut applied = Vec::with_capacity(changes.len());
         for (setting, value) in changes {
-            reject_credential_text(conn, setting, Some(value), value, harness_key.as_deref())?;
+            reject_credential_text(conn, setting, Some(value), value, harness_key)?;
             let text = value.to_string();
             let mut old = stored_row(conn, setting.key)?;
             if let Some((old_text, revision)) = old.as_ref() {
@@ -4317,7 +4171,6 @@ fn store_batch(
                             value: value.clone(),
                             revision: *revision,
                             changed: false,
-                            mirror_error: None,
                             removed_decision_route: None,
                         },
                     ));
@@ -4325,7 +4178,7 @@ fn store_batch(
                 }
             }
             if setting.key == HARNESS_API_BASE_URL.key
-                && scrub_old_endpoint_before_write(conn, &mut old, harness_key.as_deref(), actor)?
+                && scrub_old_endpoint_before_write(conn, &mut old, harness_key, actor)?
             {
                 scrubbed = true;
             }
@@ -4337,15 +4190,13 @@ fn store_batch(
                     value: value.clone(),
                     revision,
                     changed: true,
-                    mirror_error: None,
                     removed_decision_route: None,
                 },
             ));
         }
         validate_timing(conn, document, &written, None)?;
         Ok((applied, scrubbed))
-    })?;
-    Ok((applied, mirror_error))
+    })?.finish()
 }
 
 /// The refusal of a console write that would change a registry setting's member in `config.json` itself
@@ -4354,34 +4205,52 @@ pub(crate) fn direct_change_error(key: &str) -> String {
     format!("{key} changes only through the settings store")
 }
 
-/// For a console write of `config.json` (`config_tx::write_selected_config_text`, #177): every ordinary registry member of `next`
-/// must be the one `current`, the stored file, holds. A member `next` lacks or holds as `null` is put back from
-/// `current` (removed when `current` has none), because a console writer never removes a registry setting; any other
-/// value that differs is refused with the setting's key, because a console writer changes a registry setting through
-/// the store (`console_changes`, `apply_changes`). Err with the key too when a non-object on the way in `next` cannot
-/// hold `current`'s value. Returns whether `next` changed.
+/// Bootstrap edits cannot introduce a setting, including an alias or explicit null.
+/// Retain omitted legacy members until the startup migration takes ownership of them.
 pub(crate) fn keep_file_members(current: &Value, next: &mut Value) -> Result<bool, &'static str> {
     let mut changed = false;
-    for setting in registry().filter(|setting| !setting.secret) {
-        let now = current.pointer(setting.pointer);
-        let written = next.pointer(setting.pointer);
-        if written == now {
+    let members = registry().filter(|setting| !setting.secret)
+        .flat_map(|setting| setting_pointers(setting).map(move |pointer| (setting.key, pointer)))
+        .chain([(STORE_REQUIRED, "/settingsStoreRequired")]);
+    for (key, pointer) in members {
+        let written = next.pointer(pointer);
+        if current.pointer(pointer) == written {
             continue;
         }
-        if written.is_some_and(|value| !value.is_null()) {
-            return Err(setting.key);
-        }
-        match now.cloned() {
-            Some(value) => {
-                if !set_at(next, setting.pointer, value) {
-                    return Err(setting.key);
-                }
-            }
-            None => remove_at(next, setting.pointer),
+        if written.is_some() || !keep_pointer(current, next, pointer) {
+            return Err(key);
         }
         changed = true;
     }
     Ok(changed)
+}
+
+fn setting_pointers(setting: &Setting) -> impl Iterator<Item = &'static str> {
+    std::iter::once(setting.pointer).chain(setting.kind.alias())
+}
+
+fn remove_setting(document: &mut Value, setting: &Setting) -> bool {
+    let mut changed = false;
+    for pointer in setting_pointers(setting) {
+        changed |= remove_member(document, pointer);
+    }
+    changed
+}
+
+/// Prune only parents made empty by the removal. Unrelated empty or null objects are bootstrap data.
+fn remove_member(document: &mut Value, pointer: &str) -> bool {
+    if document.pointer(pointer).is_none() {
+        return false;
+    }
+    let mut below = pointer;
+    while let Some((above, _)) = below.rsplit_once('/') {
+        remove_at(document, below);
+        if above.is_empty() || !document.pointer(above).and_then(Value::as_object).is_some_and(|o| o.is_empty()) {
+            break;
+        }
+        below = above;
+    }
+    true
 }
 
 /// Removes the member a pointer of plain member names ends at, if its parent is an object.
@@ -4408,6 +4277,7 @@ pub(crate) fn registry_free_for<'a>(
     pointers: impl IntoIterator<Item = &'a str>,
 ) -> Value {
     let mut stripped = document.clone();
+    remove_at(&mut stripped, "/settingsStoreRequired");
     for pointer in pointers {
         remove_at(&mut stripped, pointer);
         let mut below = pointer;
@@ -4431,8 +4301,8 @@ pub(crate) fn registry_free_for<'a>(
 /// `document` as the console audit compares a configuration: ordinary registry pointers are removed, along with every
 /// member on their paths that is missing, null or an empty object (null and empty read as
 /// absent, `set_at` fills them), from the deepest to the shallowest, up to the first member that holds something; the
-/// members of every object in sorted order, so its serialization is canonical. An ordinary settings write-back does not
-/// change the audited file. Legacy credential literals remain in the digest. The security settings
+/// members of every object in sorted order, so its serialization is canonical. Legacy credential literals remain
+/// in the digest. The settings migration marker is excluded. The security settings
 /// (#154) stay: an audit undo restores them through the store (`security_restore`), so any later change of one, on the
 /// settings page included, makes an older record stale.
 pub(crate) fn registry_free(document: &Value) -> Value {
@@ -4462,6 +4332,8 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     let default_raw = context.dependency_url("model");
     let snapshot_read = read_store(context, |conn| match conn {
         None => {
+            migration::require_live_store(context, &raw_doc, None).map_err(InspectError::Fatal)?;
+            check_policy_parents(&raw_doc).map_err(InspectError::Fatal)?;
             let snapshot = resolve_model_endpoint_from_parts(
                 None,
                 Some(&raw_doc),
@@ -4470,9 +4342,11 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
                 Vec::new(),
                 None,
             )?;
-            Ok((Vec::new(), Vec::new(), Some(snapshot), false, Vec::new()))
+            Ok((Vec::new(), Vec::new(), Some(snapshot), false))
         }
         Some(conn) => read_snapshot_tx(conn, |tx| {
+            migration::require_live_store(context, &raw_doc, Some(tx)).map_err(InspectError::Fatal)?;
+            check_policy_parents(&raw_doc).map_err(InspectError::Fatal)?;
             let stored = read_stored_values_checked(tx)?;
             let secrets = secrets_in_checked(tx)?;
             let snapshot = resolve_model_endpoint_from_parts(
@@ -4484,18 +4358,17 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
                 None,
             )?;
             let password_is_set = crate::console_auth::administrator_password_is_set_in(tx)?;
-            let known_secret_hashes = read_known_secret_hashes(tx)?;
-            Ok((stored, secrets, Some(snapshot), password_is_set, known_secret_hashes))
+            Ok((stored, secrets, Some(snapshot), password_is_set))
         }),
     });
-    let (stored, secrets, endpoint_snapshot, password_is_set, known_secret_hashes, store_error) = match snapshot_read {
-        Ok((stored, secrets, snapshot, password_is_set, known_secret_hashes)) => {
-            (stored, secrets, snapshot, password_is_set, known_secret_hashes, None)
-        }
-        Err(error) => (Vec::new(), Vec::new(), None, false, Vec::new(), Some(error)),
+    let (stored, secrets, endpoint_snapshot, password_is_set, store_error) = match snapshot_read {
+        Ok((stored, secrets, snapshot, password_is_set)) => (stored, secrets, snapshot, password_is_set, None),
+        Err(error) => (Vec::new(), Vec::new(), None, false, Some(error)),
     };
+    let known_secret_hashes = endpoint_snapshot.as_ref()
+        .map(|snap| snap.known_secret_hashes.as_slice()).unwrap_or_default();
     let mut document = raw_doc;
-    overlay_values(&mut document, &stored);
+    let store_error = store_error.or_else(|| overlay_policy_checked(&mut document, &stored).err());
     complete_timing(&mut document);
     let effective_owner = context.normalized_config(&document).ok().map(|effective| OWNER.read(&effective));
     let search_endpoint = crate::aux_search::settings_endpoint(&document);
@@ -4592,18 +4465,18 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
             } else {
                 setting.read(&document)
             };
-            if setting.key == HARNESS_ROUTES.key {
-                if let Some(stored_routes) = stored_value.as_mut() {
+            if setting.key == HARNESS_ROUTES.key || retained_text(setting, &document) {
+                if let Some(stored_text) = stored_value.as_mut() {
                     redact_route_array_with_hashes(
-                        stored_routes,
+                        stored_text,
                         route_credentials,
-                        &known_secret_hashes,
+                        known_secret_hashes,
                     );
                 }
                 if redact_route_array_with_hashes(
                     &mut value,
                     route_credentials,
-                    &known_secret_hashes,
+                    known_secret_hashes,
                 ) {
                     entry["redacted"] = json!(true);
                 }
@@ -4634,7 +4507,6 @@ pub(crate) struct ModelsSnapshot {
     pub cfg: Value,
     pub endpoint_snapshot: Option<ModelEndpointSnapshot>,
     pub conversations: Value,
-    pub known_secret_hashes: Vec<(usize, String)>,
     pub store_error: Option<String>,
 }
 
@@ -4648,6 +4520,8 @@ pub(crate) fn models_snapshot(
     let default_raw = context.dependency_url("model");
     let snapshot_read = read_store(context, |conn| match conn {
         None => {
+            migration::require_live_store(context, &raw_doc, None).map_err(InspectError::Fatal)?;
+            check_policy_parents(&raw_doc).map_err(InspectError::Fatal)?;
             let endpoint_snapshot = resolve_model_endpoint_from_parts(
                 None,
                 Some(&raw_doc),
@@ -4656,9 +4530,11 @@ pub(crate) fn models_snapshot(
                 Vec::new(),
                 None,
             )?;
-            Ok((Vec::new(), Vec::new(), Some(endpoint_snapshot), Vec::new(), Vec::new()))
+            Ok((Vec::new(), Vec::new(), Some(endpoint_snapshot), Vec::new()))
         }
         Some(conn) => read_snapshot_tx(conn, |tx| {
+            migration::require_live_store(context, &raw_doc, Some(tx)).map_err(InspectError::Fatal)?;
+            check_policy_parents(&raw_doc).map_err(InspectError::Fatal)?;
             let stored = read_stored_values_checked(tx)?;
             let snowluma = read_snowluma_overrides_checked(tx)?;
             let secrets = secrets_in_checked(tx)?;
@@ -4671,15 +4547,12 @@ pub(crate) fn models_snapshot(
                 None,
             )?;
             let conv_values = conversation::read_values_checked(tx)?;
-            let known_secret_hashes = read_known_secret_hashes(tx)?;
-            Ok((stored, snowluma, Some(endpoint_snapshot), conv_values, known_secret_hashes))
+            Ok((stored, snowluma, Some(endpoint_snapshot), conv_values))
         }),
     });
-    let (stored, snowluma, endpoint_snapshot, conv_values, known_secret_hashes, store_error) = match snapshot_read {
-        Ok((stored, snowluma, endpoint_snapshot, conv_values, known_secret_hashes)) => {
-            (stored, snowluma, endpoint_snapshot, conv_values, known_secret_hashes, None)
-        }
-        Err(error) => (Vec::new(), Vec::new(), None, Vec::new(), Vec::new(), Some(error)),
+    let (stored, snowluma, endpoint_snapshot, conv_values, store_error) = match snapshot_read {
+        Ok((stored, snowluma, snapshot, conv_values)) => (stored, snowluma, snapshot, conv_values, None),
+        Err(error) => (Vec::new(), Vec::new(), None, Vec::new(), Some(error)),
     };
     let mut effective_doc = raw_doc;
     overlay_values(&mut effective_doc, &stored);
@@ -4695,7 +4568,6 @@ pub(crate) fn models_snapshot(
         cfg,
         endpoint_snapshot,
         conversations,
-        known_secret_hashes,
         store_error,
     })
 }
@@ -4711,7 +4583,10 @@ pub(crate) fn security_restore(
     current: &Value,
     restored: &Value,
 ) -> Result<Vec<(&'static Setting, Value)>, (u16, String)> {
-    let now = overlay(context, current.clone());
+    let mut now = current.clone();
+    overlay_checked(context, &mut now).map_err(|error| (503, error))?;
+    check_policy_parents(restored).and_then(|()| check_policy_fields(restored))
+        .map_err(|error| (409, error))?;
     let mut changes = Vec::new();
     for setting in registry().filter(|setting| setting.confirmed()) {
         if setting.key == ROLLOUT_GROUPS.key {
@@ -4725,14 +4600,25 @@ pub(crate) fn security_restore(
             changes.push((setting, value));
             continue;
         }
-        let value = setting.read(restored);
-        if value == setting.read(&now) {
+        if setting.found_in(&now) == setting.found_in(restored) {
             continue;
         }
-        let value = setting.storable(&value).ok_or_else(|| {
-            (409, format!("the backup's {} cannot be stored ({}); nothing was undone", setting.key, setting.refusal(&value)))
-        })?;
-        changes.push((setting, value));
+        let value = match setting.found_in(restored) {
+            None => setting.default_value(),
+            Some(found) => {
+                let stored = if setting.key == OWNER.key {
+                    setting.kind.seed(found)
+                } else {
+                    setting.normalize(found)
+                };
+                stored.ok_or_else(|| {
+                    (409, format!("the backup's {} cannot be stored ({}); nothing was undone", setting.key, setting.refusal(found)))
+                })?
+            }
+        };
+        if value != setting.read(&now) {
+            changes.push((setting, value));
+        }
     }
     Ok(changes)
 }
@@ -4801,7 +4687,9 @@ pub(crate) fn place_changes(document: &mut Value, changes: &[(&'static Setting, 
             Some(value) => {
                 set_at(document, setting.pointer, value.clone());
             }
-            None => remove_at(document, setting.pointer),
+            None => {
+                remove_setting(document, setting);
+            }
         }
     }
 }
