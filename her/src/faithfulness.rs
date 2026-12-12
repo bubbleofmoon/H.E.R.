@@ -85,6 +85,7 @@ struct EvalOneBotState {
 /// runtime contexts, so the link from a context back to its scenario must be weak.
 pub(crate) struct ScenarioContext {
     model_url: String,
+    onebot_url: String,
     workers: [tokio::task::AbortHandle; 2],
     pub(crate) alerts: crate::admin_alert::ScenarioAlerts,
     pub(crate) writer: std::sync::OnceLock<Arc<crate::run_record::RunRecordWriter>>,
@@ -93,6 +94,15 @@ pub(crate) struct ScenarioContext {
 impl ScenarioContext {
     fn serving(&self) -> bool {
         self.workers.iter().all(|worker| !worker.is_finished())
+    }
+
+    pub(crate) fn owns_dependency(&self, name: &str, url: &str) -> bool {
+        self.serving()
+            && match name {
+                "onebot" => url == self.onebot_url,
+                "model" => url == self.model_url,
+                _ => false,
+            }
     }
 
     pub(crate) fn owns_model(&self, url: &str) -> bool {
@@ -105,7 +115,6 @@ impl ScenarioContext {
 
 struct EvalServers {
     scenario: Arc<ScenarioContext>,
-    onebot_url: String,
     model_state: Arc<Mutex<EvalModelState>>,
     onebot_state: Arc<Mutex<EvalOneBotState>>,
     listeners: tokio::task::JoinSet<Result<(), String>>,
@@ -387,8 +396,8 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
             writer: Default::default(),
             workers: [model_worker, onebot_worker],
             model_url: format!("http://127.0.0.1:{model_port}"),
+            onebot_url: format!("http://127.0.0.1:{onebot_port}"),
         }),
-        onebot_url: format!("http://127.0.0.1:{onebot_port}"),
         model_state,
         onebot_state,
         listeners,
@@ -668,7 +677,7 @@ fn setup_scenario_runtime(
         scenario_dir.join("dependencies.json"),
         json!({
             "model": servers.scenario.model_url,
-            "onebot": servers.onebot_url
+            "onebot": servers.scenario.onebot_url
         })
         .to_string(),
     )
@@ -1000,6 +1009,9 @@ async fn run_single_scenario(
             }
             let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             loop {
+                if !servers.scenario.serving() {
+                    return Err("eval listener stopped before the compaction alert".into());
+                }
                 let alerted = {
                     let sends = servers.lock_onebot().private_sends.clone();
                     sends.iter().any(|send| {
@@ -1559,6 +1571,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scenario_alerts_require_the_live_owned_onebot_destination() {
+        let root = EvalRootGuard::create().unwrap();
+        let dir = root.path.join("alerts");
+        let corpus = load_default_corpus().unwrap();
+        let (name, core, compact, names) = load_xiaojingyu_fixture();
+        let mut servers = start_eval_servers().await.unwrap();
+        let (ctx, cfg, _) = setup_scenario_runtime(
+            &dir,
+            &corpus,
+            &corpus.scenarios[0],
+            &servers,
+            &name,
+            &core,
+            compact.as_deref(),
+            &names,
+        )
+        .unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::fs::write(
+            dir.join("dependencies.json"),
+            json!({
+                "model": servers.scenario.model_url,
+                "onebot": format!("http://{}", other.local_addr().unwrap()),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let changed = ctx.refreshed().unwrap();
+        assert!(!crate::admin_alert::notify_memory(
+            &changed, &cfg, "other", "redirect"
+        ));
+        assert!(crate::console::media_onebot(&changed, &cfg).is_err());
+
+        // The current-thread runtime has not yet dispatched this accepted job.
+        assert!(crate::admin_alert::notify_memory(
+            &ctx, &cfg, "owned", "queued"
+        ));
+        servers.scenario.workers[1].abort();
+        let exit = servers.listeners.join_next().await.unwrap();
+        assert!(exit.unwrap_err().is_cancelled());
+        assert!(crate::console::media_onebot(&ctx, &cfg).is_err());
+        assert!(!crate::admin_alert::notify_memory(
+            &ctx, &cfg, "late", "late"
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(3), servers.finish())
+            .await
+            .expect("queued notice waited for a stopped listener");
+        assert!(result.is_err());
+        assert!(futures_util::poll!(std::pin::pin!(other.accept())).is_pending());
+    }
+
+    #[tokio::test]
     async fn early_listener_exit_revokes_requests_and_reserves_both_ports() {
         let mut servers = start_eval_servers().await.unwrap();
         assert!(servers.scenario.owns_model(&servers.scenario.model_url));
@@ -1566,7 +1630,7 @@ mod tests {
         while let Some(exit) = servers.listeners.join_next().await {
             assert!(exit.unwrap_err().is_cancelled());
         }
-        for url in [&servers.scenario.model_url, &servers.onebot_url] {
+        for url in [&servers.scenario.model_url, &servers.scenario.onebot_url] {
             let address = url.strip_prefix("http://").unwrap();
             assert!(
                 TcpListener::bind(address).await.is_err(),
@@ -1582,7 +1646,7 @@ mod tests {
         let servers = start_eval_servers().await.unwrap();
         let endpoints = [
             servers.scenario.model_url.clone(),
-            servers.onebot_url.clone(),
+            servers.scenario.onebot_url.clone(),
         ];
         servers.finish().await.unwrap();
         for url in endpoints {
@@ -1630,7 +1694,7 @@ mod tests {
             ));
             assert!(!crate::harness::routes::local_model_allowed(
                 &ctx,
-                &servers.onebot_url
+                &servers.scenario.onebot_url
             ));
             assert!(!servers
                 .scenario

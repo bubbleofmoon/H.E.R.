@@ -189,7 +189,10 @@ fn admit_with_limits(
     limits: Limits,
 ) -> AlertVerdict {
     if let Some(binding) = &context.scenario {
-        let Some(scenario) = binding.upgrade() else {
+        let Some(scenario) = binding
+            .upgrade()
+            .filter(|_| context.dependency_url("onebot").is_some())
+        else {
             return AlertVerdict::ScenarioEnded;
         };
         return scenario.alerts.limits[budget as usize]
@@ -588,6 +591,9 @@ fn send_private_job(
     };
     let accepted = match &context.scenario {
         Some(binding) => {
+            if context.dependency_url("onebot").is_none() {
+                return false;
+            }
             let Some(tx) = binding.upgrade().and_then(|s| s.alerts.tx.upgrade()) else {
                 return false;
             };

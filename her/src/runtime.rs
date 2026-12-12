@@ -1183,7 +1183,14 @@ impl RuntimeContext {
     }
 
     pub fn dependency_url(&self, name: &str) -> Option<&str> {
-        self.dependencies.get(name).map(String::as_str)
+        let url = self.dependencies.get(name)?.as_str();
+        if let Some(binding) = &self.scenario {
+            // A refresh must not redirect an offline turn or a queued notice.
+            if !binding.upgrade()?.owns_dependency(name, url) {
+                return None;
+            }
+        }
+        Some(url)
     }
 
     /// The console credential this runtime authorizes with (JS `startConsoleServer` and
