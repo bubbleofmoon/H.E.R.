@@ -1379,6 +1379,9 @@ export const walks = {
       await page.locator('#setup-password-confirm').fill(initialPhrase);
       await click(page, page.getByRole('button', { name: '完成设置并进入控制台' }), 'POST', '/api/auth/first-run');
       await page.waitForURL(url => url.pathname === '/');
+      // Setup navigates before the shell and overview have finished their authenticated reads.
+      await usable(page.locator('header').getByText(/^(运行中|已暂停)$/));
+      await usable(page.getByText(/^上次更新 \d{2}:\d{2}:\d{2}$/));
       state.authPhrase = initialPhrase;
     },
     login: async ({ page, state }) => {

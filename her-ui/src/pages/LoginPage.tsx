@@ -11,10 +11,8 @@ export const LoginPage: React.FC = () => {
     expiredNotice,
     clearExpiredNotice,
     navigate,
-    navigatePath,
     nextPathAfterAuth,
-    pushToast,
-    refreshAuthAndShell,
+    authenticate,
   } = useConsole();
 
   const [password, setPassword] = useState('');
@@ -51,12 +49,9 @@ export const LoginPage: React.FC = () => {
     setErrorMessage(null);
     clearExpiredNotice();
     try {
-      await submitPasswordLogin(password);
-      pushToast('管理员密码验证成功', 'success');
       const queryNext = sanitizeNextPath(new URLSearchParams(window.location.search).get('next'));
       const destination = queryNext ?? sanitizeNextPath(nextPathAfterAuth) ?? '/';
-      await refreshAuthAndShell();
-      navigatePath(destination);
+      await authenticate(() => submitPasswordLogin(password), destination);
     } catch (err) {
       if (err instanceof ApiRequestError) {
         if (err.payload.passwordSet === false) {
