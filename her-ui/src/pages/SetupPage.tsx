@@ -5,7 +5,7 @@ import { Button, Callout, Card, TextInput } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
 
 export const SetupPage: React.FC = () => {
-  const { authStatus, navigate, navigatePath, pushToast, refreshAuthAndShell } = useConsole();
+  const { authStatus, navigate, pushToast, authenticate } = useConsole();
   const [token, setToken] = useState('');
   const [pwd, setPwd] = useState('');
   const [pwd2, setPwd2] = useState('');
@@ -32,10 +32,7 @@ export const SetupPage: React.FC = () => {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      await submitFirstRunSetup(token.trim(), pwd);
-      pushToast('已完成管理员密码初始化并登录', 'success');
-      await refreshAuthAndShell();
-      navigatePath('/');
+      await authenticate(() => submitFirstRunSetup(token.trim(), pwd), '/');
     } catch (err) {
       if (err instanceof ApiRequestError) {
         if (err.status === 409) {

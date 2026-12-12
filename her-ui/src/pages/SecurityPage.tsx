@@ -770,6 +770,7 @@ export const SecurityPage: React.FC = () => {
       );
       await Promise.all([refreshAuthAndShell(), loadAll()]);
     } catch (err) {
+      if (!mountedRef.current) return;
       pushToast(formatErrorMessage(err, '修改密码失败'), 'danger');
       if (err instanceof ApiRequestError && err.status === 401 && !err.message.includes('当前密码')) {
         void refreshAuthAndShell();
@@ -801,15 +802,14 @@ export const SecurityPage: React.FC = () => {
         setSwitchBusy(key);
         try {
           const res = await saveSecuritySwitches({ [key]: next, confirm: true });
+          if (!mountedRef.current) return;
           secGenRef.current += 1;
-          if (mountedRef.current) {
-            setSecurityState((prev) => (prev ? { ...prev, security: res.security } : prev));
-            setSecurityError(null);
-          }
+          setSecurityState((prev) => (prev ? { ...prev, security: res.security } : prev));
+          setSecurityError(null);
           pushToast(`已${next ? '开启' : '关闭'} ${labelMap[key]}`, 'success');
-          await Promise.all([refreshAuthAndShell(), refreshLiveData(), loadAll()]);
+          await Promise.all([refreshAuthAndShell(), loadAll()]);
         } catch (err) {
-          pushToast(formatErrorMessage(err, '更新安全开关失败'), 'danger');
+          if (mountedRef.current) pushToast(formatErrorMessage(err, '更新安全开关失败'), 'danger');
         } finally {
           if (mountedRef.current) setSwitchBusy(null);
         }

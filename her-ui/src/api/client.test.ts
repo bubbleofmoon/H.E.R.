@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { changePassword } from './security';
 import {
   ApiRequestError,
   DEFAULT_API_TIMEOUT_MS,
@@ -7,6 +8,10 @@ import {
   isSettingWriteLocked,
   resetSettingValue,
   saveSettingValue,
+  setUnauthorizedHandler,
+  submitFirstRunSetup,
+  submitLogout,
+  submitPasswordLogin,
 } from './client';
 import {
   checkDependencies,
@@ -42,6 +47,38 @@ function jsonResponse(body: unknown, status = 200): Response {
     headers: { 'content-type': 'application/json' },
   });
 }
+
+describe('Unauthorized responses across browser sessions', () => {
+  afterEach(() => {
+    setUnauthorizedHandler(null);
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['setup', () => submitFirstRunSetup('fixture', 'fixture')],
+    ['login', () => submitPasswordLogin('fixture')],
+    ['logout', () => submitLogout()],
+    ['rotation', () => changePassword('before', 'after')],
+  ] as const)('rejects an old 401 without redirecting the new page after %s', async (_, changeSession) => {
+    window.history.replaceState(null, '', '/');
+    const redirect = vi.fn();
+    setUnauthorizedHandler(redirect);
+    const previous = deferred<Response>();
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (path) => {
+      if (path === '/api/old') return previous.promise;
+      if (path === '/api/auth/change-password') return jsonResponse({ ok: true, sessionRotated: true });
+      if (path === '/api/current') return jsonResponse({ ok: false }, 401);
+      return jsonResponse({ ok: true });
+    }));
+    const pending = apiRequest('/api/old');
+    await changeSession();
+    previous.resolve(jsonResponse({ ok: false }, 401));
+    await expect(pending).rejects.toMatchObject({ status: 401 });
+    expect(redirect).not.toHaveBeenCalled();
+    await expect(apiRequest('/api/current')).rejects.toMatchObject({ status: 401 });
+    expect(redirect).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('live setting write-lock serialization', () => {
   afterEach(() => {
