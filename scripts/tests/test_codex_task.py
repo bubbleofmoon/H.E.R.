@@ -122,6 +122,34 @@ def install_fake(out, windows):
     return {'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}'}
 
 
+def assert_model_selection(case, launch):
+    """Only an explicit override may change the configured model or default effort."""
+    for override in (False, True):
+        with case.subTest(override=override):
+            with tempfile.TemporaryDirectory(prefix='codex-task-model-') as tmp:
+                out = Path(tmp)
+                script, ledger = install_fake_usage(out)
+                args_file = out / 'args.txt'
+                done = launch(out, {
+                    'FAKE_ARGS': str(args_file),
+                    'HER_USAGE_SCRIPT': str(script),
+                    'FAKE_USAGE_LEDGER': str(ledger),
+                }, override)
+                case.assertEqual(done.returncode, 0, done.stderr)
+                args = args_file.read_text().splitlines()
+                model, effort = ('test-model', 'medium') if override else ('configured', 'high')
+                case.assertEqual(args.count('-m'), int(override))
+                case.assertNotIn('--model', args)
+                if override:
+                    case.assertEqual(args[args.index('-m') + 1], model)
+                case.assertIn(f'model_reasoning_effort="{effort}"', args)
+                case.assertEqual(args[args.index('-s') + 1], 'read-only')
+                case.assertNotIn('--dangerously-bypass-approvals-and-sandbox', args)
+                case.assertFalse(any('exclude_slash_tmp' in a for a in args))
+                row = json.loads(ledger.read_text(encoding='utf-8'))
+                case.assertEqual((row['model'], row['effort']), (model, effort))
+
+
 class Receipts:
     """Shared cases; a subclass supplies launch(mode, out) -> (return code, name, output)."""
 
@@ -171,34 +199,15 @@ class Receipts:
         rc, receipt, _ = self.run_case('report-fail')
         self.assertEqual((rc, receipt), (3, '3'))
 
-    def test_defaults_inherit_model_with_high_effort_and_read_only(self):
-        out = Path(tempfile.mkdtemp(prefix='codex-task-test-'))
-        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
-        prompt, work, env = prepare(out, 'report')
-        env.update(FAKE_ARGS=str(out / 'args.txt'))
-        done = self.launch_sandbox(out, prompt, work, env, None)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        args = (out / 'args.txt').read_text().splitlines()
-        self.assertNotIn('-m', args)
-        self.assertNotIn('--model', args)
-        self.assertIn('model_reasoning_effort="high"', args)
-        self.assertEqual(args[args.index('-s') + 1], 'read-only')
-        self.assertNotIn('--dangerously-bypass-approvals-and-sandbox', args)
-        self.assertFalse(any('exclude_slash_tmp' in a for a in args))     # workspace-write settings only
+    def test_inherit_model_unless_overridden(self):
+        def run(out, env, override):
+            prompt, work, prepared = prepare(out, 'report')
+            prepared.update(env)
+            if override:
+                return self.launch_sandbox(out, prompt, work, prepared, 'read-only', model='test-model', effort='medium')
+            return self.launch_sandbox(out, prompt, work, prepared, None)
 
-    def test_model_and_effort_overrides_are_forwarded_and_recorded(self):
-        out = Path(tempfile.mkdtemp(prefix='codex-task-test-'))
-        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
-        prompt, work, env = prepare(out, 'report')
-        script, ledger = install_fake_usage(out)
-        env.update(FAKE_ARGS=str(out / 'args.txt'), HER_USAGE_SCRIPT=str(script), FAKE_USAGE_LEDGER=str(ledger))
-        done = self.launch_sandbox(out, prompt, work, env, 'read-only', model='test-model', effort='medium')
-        self.assertEqual(done.returncode, 0, done.stderr)
-        args = (out / 'args.txt').read_text().splitlines()
-        self.assertEqual(args[args.index('-m') + 1], 'test-model')
-        self.assertIn('model_reasoning_effort="medium"', args)
-        row = json.loads(ledger.read_text(encoding='utf-8'))
-        self.assertEqual((row['model'], row['effort']), ('test-model', 'medium'))
+        assert_model_selection(self, run)
 
     def test_workspace_write_excludes_the_shared_temp_roots_and_adds_the_dirs(self):
         out = Path(tempfile.mkdtemp(prefix='codex-task-test-'))
@@ -615,7 +624,8 @@ class WinPs1UsageTests(unittest.TestCase):
             '    for (int i = 0; i + 1 < args.Length; i++) {\n'
             '      if (args[i] == "-o") report = args[i + 1];\n'
             '    }\n'
-            '    File.WriteAllLines(Path.Combine(Path.GetDirectoryName(report), "args.txt"), args);\n'
+            '    string argsFile = Environment.GetEnvironmentVariable("FAKE_ARGS");\n'
+            '    if (!string.IsNullOrEmpty(argsFile)) File.WriteAllLines(argsFile, args);\n'
             '    string mode = Environment.GetEnvironmentVariable("FAKE_MODE") ?? "";\n'
             '    if (mode == "report-tokens") {\n'
             '      if (!string.IsNullOrEmpty(report)) File.WriteAllText(report, "looks fine\\nPASS\\n");\n'
@@ -673,14 +683,12 @@ class WinPs1UsageTests(unittest.TestCase):
             env=env, capture_output=True, text=True, timeout=120,
         )
 
-    def test_windows_model_and_effort_overrides(self):
-        out = Path(tempfile.mkdtemp(prefix='codex-task-win-usage-'))
-        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
-        done = self.run_ps1(out, 'report-tokens', extra_args=['-Model', 'test-model', '-Effort', 'medium'])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        args = (out / 'args.txt').read_text().splitlines()
-        self.assertEqual(args[args.index('-m') + 1], 'test-model')
-        self.assertIn('model_reasoning_effort="medium"', args)
+    def test_windows_inherit_model_unless_overridden(self):
+        def run(out, env, override):
+            args = ['-Model', 'test-model', '-Effort', 'medium'] if override else []
+            return self.run_ps1(out, 'report-tokens', env, args)
+
+        assert_model_selection(self, run)
 
     def test_windows_usage_records_tokens_used_from_err_log(self):
         out = Path(tempfile.mkdtemp(prefix='codex-task-win-usage-'))
@@ -693,9 +701,6 @@ class WinPs1UsageTests(unittest.TestCase):
         row = rows[0]
         self.assertEqual(row['cmd'], 'record-codex')
         self.assertTrue(row['isolated'])
-        args = (out / 'args.txt').read_text().splitlines()
-        self.assertNotIn('-m', args)
-        self.assertNotIn('--model', args)
         self.assertEqual(row['host'], 'windows')
         self.assertEqual(row['model'], 'configured')
         self.assertEqual(row['effort'], 'high')
