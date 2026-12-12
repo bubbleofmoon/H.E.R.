@@ -122,6 +122,34 @@ def install_fake(out, windows):
     return {'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}'}
 
 
+def assert_model_selection(case, launch):
+    """Only an explicit override may change the configured model or default effort."""
+    for override in (False, True):
+        with case.subTest(override=override):
+            with tempfile.TemporaryDirectory(prefix='codex-task-model-') as tmp:
+                out = Path(tmp)
+                script, ledger = install_fake_usage(out)
+                args_file = out / 'args.txt'
+                done = launch(out, {
+                    'FAKE_ARGS': str(args_file),
+                    'HER_USAGE_SCRIPT': str(script),
+                    'FAKE_USAGE_LEDGER': str(ledger),
+                }, override)
+                case.assertEqual(done.returncode, 0, done.stderr)
+                args = args_file.read_text().splitlines()
+                model, effort = ('test-model', 'medium') if override else ('configured', 'high')
+                case.assertEqual(args.count('-m'), int(override))
+                case.assertNotIn('--model', args)
+                if override:
+                    case.assertEqual(args[args.index('-m') + 1], model)
+                case.assertIn(f'model_reasoning_effort="{effort}"', args)
+                case.assertEqual(args[args.index('-s') + 1], 'read-only')
+                case.assertNotIn('--dangerously-bypass-approvals-and-sandbox', args)
+                case.assertFalse(any('exclude_slash_tmp' in a for a in args))
+                row = json.loads(ledger.read_text(encoding='utf-8'))
+                case.assertEqual((row['model'], row['effort']), (model, effort))
+
+
 class Receipts:
     """Shared cases; a subclass supplies launch(mode, out) -> (return code, name, output)."""
 
@@ -171,19 +199,15 @@ class Receipts:
         rc, receipt, _ = self.run_case('report-fail')
         self.assertEqual((rc, receipt), (3, '3'))
 
-    def test_defaults_are_sol_high_read_only(self):
-        out = Path(tempfile.mkdtemp(prefix='codex-task-test-'))
-        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
-        prompt, work, env = prepare(out, 'report')
-        env.update(FAKE_ARGS=str(out / 'args.txt'))
-        done = self.launch_sandbox(out, prompt, work, env, None)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        args = (out / 'args.txt').read_text().splitlines()
-        self.assertEqual(args[args.index('-m') + 1], 'gpt-6.2-sol')
-        self.assertIn('model_reasoning_effort="high"', args)
-        self.assertEqual(args[args.index('-s') + 1], 'read-only')
-        self.assertNotIn('--dangerously-bypass-approvals-and-sandbox', args)
-        self.assertFalse(any('exclude_slash_tmp' in a for a in args))     # workspace-write settings only
+    def test_inherit_model_unless_overridden(self):
+        def run(out, env, override):
+            prompt, work, prepared = prepare(out, 'report')
+            prepared.update(env)
+            if override:
+                return self.launch_sandbox(out, prompt, work, prepared, 'read-only', model='test-model', effort='medium')
+            return self.launch_sandbox(out, prompt, work, prepared, None)
+
+        assert_model_selection(self, run)
 
     def test_workspace_write_excludes_the_shared_temp_roots_and_adds_the_dirs(self):
         out = Path(tempfile.mkdtemp(prefix='codex-task-test-'))
@@ -222,7 +246,7 @@ class Receipts:
         row = rows[0]
         self.assertEqual(row['cmd'], 'record-codex')
         self.assertTrue(row['isolated'])
-        self.assertEqual(row['model'], 'gpt-6.2-sol')
+        self.assertEqual(row['model'], 'configured')
         self.assertEqual(row['effort'], 'high')
         self.assertEqual(row['name'], 'case')
         self.assertEqual(row['outcome'], '0')
@@ -311,13 +335,13 @@ class ShReceipts(Receipts, unittest.TestCase):
     def launch(self, mode, out):
         prompt, work, env = prepare(out, mode)
         env.update(install_fake(out, False))
-        done = subprocess.run([BASH, str(SH), 'case', str(work), str(prompt), 'gpt-6.2-astra', 'high', 'read-only', '1'],
+        done = subprocess.run([BASH, str(SH), 'case', str(work), str(prompt), 'test-model', 'high', 'read-only', '1'],
                               env=env, capture_output=True, text=True, timeout=120)
         return done.returncode, 'case', done.stdout + done.stderr
 
-    def launch_sandbox(self, out, prompt, work, env, sandbox, add=()):
+    def launch_sandbox(self, out, prompt, work, env, sandbox, add=(), model='', effort='high'):
         env.update(install_fake(out, False))
-        tail = [] if sandbox is None else ['gpt-6.2-sol', 'high', sandbox, '5', *map(str, add)]
+        tail = [] if sandbox is None else [model, effort, sandbox, '5', *map(str, add)]
         return subprocess.run([BASH, str(SH), 'case', str(work), str(prompt), *tail], env=env, capture_output=True,
                               text=True, timeout=120)
 
@@ -373,11 +397,13 @@ class Ps1Receipts(Receipts, unittest.TestCase):
                               env=env, capture_output=True, text=True, timeout=120)
         return done.returncode, 'case', done.stdout + done.stderr
 
-    def launch_sandbox(self, out, prompt, work, env, sandbox, add=()):
+    def launch_sandbox(self, out, prompt, work, env, sandbox, add=(), model='', effort='high'):
         env.update(install_fake(out, True))
         cmd = [PWSH, '-NoProfile', '-File', str(PS1), '-Name', 'case', '-WorkDir', str(work), '-PromptFile', str(prompt)]
         if sandbox is not None:
-            cmd += ['-Sandbox', sandbox]
+            cmd += ['-Sandbox', sandbox, '-Effort', effort]
+        if model:
+            cmd += ['-Model', model]
         if add:
             cmd += ['-AddDir', ','.join(map(str, add))]
         return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
@@ -598,6 +624,8 @@ class WinPs1UsageTests(unittest.TestCase):
             '    for (int i = 0; i + 1 < args.Length; i++) {\n'
             '      if (args[i] == "-o") report = args[i + 1];\n'
             '    }\n'
+            '    string argsFile = Environment.GetEnvironmentVariable("FAKE_ARGS");\n'
+            '    if (!string.IsNullOrEmpty(argsFile)) File.WriteAllLines(argsFile, args);\n'
             '    string mode = Environment.GetEnvironmentVariable("FAKE_MODE") ?? "";\n'
             '    if (mode == "report-tokens") {\n'
             '      if (!string.IsNullOrEmpty(report)) File.WriteAllText(report, "looks fine\\nPASS\\n");\n'
@@ -635,7 +663,7 @@ class WinPs1UsageTests(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls._bin_tmp, ignore_errors=True)
 
-    def run_ps1(self, out, mode, extra_env=()):
+    def run_ps1(self, out, mode, extra_env=(), extra_args=()):
         prompt, work, env = prepare(out, mode)
         pkg = out / 'appdata' / 'npm' / 'node_modules' / '@openai' / 'codex' / 'node_modules' / '@openai' / \
             'codex-win32-x64' / 'vendor' / 'x86_64-pc-windows-msvc' / 'bin'
@@ -650,10 +678,17 @@ class WinPs1UsageTests(unittest.TestCase):
             [
                 POWERSHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(PS1),
                 '-Name', 'case', '-WorkDir', str(work), '-PromptFile', str(prompt),
-                '-Sandbox', 'read-only', '-TimeoutMinutes', '1',
+                '-Sandbox', 'read-only', '-TimeoutMinutes', '1', *extra_args,
             ],
             env=env, capture_output=True, text=True, timeout=120,
         )
+
+    def test_windows_inherit_model_unless_overridden(self):
+        def run(out, env, override):
+            args = ['-Model', 'test-model', '-Effort', 'medium'] if override else []
+            return self.run_ps1(out, 'report-tokens', env, args)
+
+        assert_model_selection(self, run)
 
     def test_windows_usage_records_tokens_used_from_err_log(self):
         out = Path(tempfile.mkdtemp(prefix='codex-task-win-usage-'))
@@ -667,7 +702,7 @@ class WinPs1UsageTests(unittest.TestCase):
         self.assertEqual(row['cmd'], 'record-codex')
         self.assertTrue(row['isolated'])
         self.assertEqual(row['host'], 'windows')
-        self.assertEqual(row['model'], 'gpt-6.2-sol')
+        self.assertEqual(row['model'], 'configured')
         self.assertEqual(row['effort'], 'high')
         self.assertEqual(row['name'], 'case')
         self.assertEqual(row['outcome'], '0')

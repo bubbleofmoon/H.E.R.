@@ -3,7 +3,7 @@ param(
   [Parameter(Mandatory)][string]$Name,
   [Parameter(Mandatory)][string]$WorkDir,
   [Parameter(Mandatory)][string]$PromptFile,
-  [string]$Model = 'gpt-6.2-sol',
+  [string]$Model,
   [string]$Effort = 'high',
   [ValidateSet('workspace-write', 'read-only', 'bypass')][string]$Sandbox = 'read-only',
   [string[]]$AddDir = @(),
@@ -13,6 +13,7 @@ param(
 # Windows counterpart of scripts/codex-task.sh. Runs one Codex CLI task hidden at BelowNormal and writes receipts
 # next to the prompt: <Name>.report.md (last message), <Name>.out.log, <Name>.err.log, <Name>.exit.txt (numeric code,
 # "timeout", or "no-report" / "quota" when no report was written; <Name>.stopped.txt when the run was stopped after its report).
+# Omit -Model to use the model configured in Codex.
 # The sandbox is read-only, workspace-write or bypass. workspace-write writes only -WorkDir and -AddDir
 # (neither the temp folder nor $env:TEMP: the caller points TEMP at a writable -AddDir) and gets loopback/network access.
 # Time spent only reconnecting during a network outage extends the timeout (at most 6 h).
@@ -29,7 +30,9 @@ $errLog = Join-Path $outDir "$Name.err.log"
 $exitFile = Join-Path $outDir "$Name.exit.txt"
 Remove-Item -LiteralPath $report, $exitFile -ErrorAction SilentlyContinue
 
-$codexArgs = @('exec', '--skip-git-repo-check', '-m', $Model, '-c', "model_reasoning_effort=`"$Effort`"", '-C', $WorkDir, '--color', 'never', '-o', $report)
+$codexArgs = @('exec', '--skip-git-repo-check')
+if ($Model) { $codexArgs += @('-m', $Model) }
+$codexArgs += @('-c', "model_reasoning_effort=`"$Effort`"", '-C', $WorkDir, '--color', 'never', '-o', $report)
 if ($Sandbox -eq 'bypass') { $codexArgs += '--dangerously-bypass-approvals-and-sandbox' }
 else { $codexArgs += @('-s', $Sandbox) }
 if ($Sandbox -eq 'workspace-write') {
@@ -159,10 +162,11 @@ function Invoke-UsageRecord([string]$Outcome) {
     $hostOs = if ($IsWindows -ne $false) { 'windows' } else { 'linux' }
     $elapsedMinutes = [Math]::Round(([DateTimeOffset]::UtcNow - $startedAt).TotalMinutes, 2)
     $minutesArg = $elapsedMinutes.ToString('0.00', [Globalization.CultureInfo]::InvariantCulture)
+    $usageModel = if ($Model) { $Model } else { 'configured' }
     & $pyCmds[0].Source -I $usageScript record-codex `
       --host $hostOs `
       --name $Name `
-      --model $Model `
+      --model $usageModel `
       --effort $Effort `
       --outcome $Outcome `
       --start $startIso `
