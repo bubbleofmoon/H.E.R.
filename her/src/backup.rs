@@ -49,7 +49,7 @@ enum Verification {
     Restore { memory_only: bool },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileDigest {
     pub size: u64,
@@ -1294,11 +1294,7 @@ fn restore_test(context: &RuntimeContext, check: Check<'_>) -> Result<PathBuf, S
 
 /// One selected-runtime snapshot, verified before publication and retention.
 pub fn create(context: &RuntimeContext, check: Check<'_>) -> Result<PathBuf, String> {
-    let (_, raw) = snapshot_config(context)?;
-    let include_state = crate::config::backup_config(&raw)?["includeState"]
-        .as_bool()
-        .expect("validated state setting");
-    create_snapshot(context, check, ArchiveScope::Full { include_state }, false)
+    create_snapshot(context, check, None)
 }
 
 /// A complete rollback snapshot, protected from ordinary retention for seven days.
@@ -1320,7 +1316,7 @@ pub(crate) fn create_pre_restore_scoped(
             include_state: true,
         }
     };
-    create_snapshot(context, check, scope, true)
+    create_snapshot(context, check, Some(scope))
 }
 
 /// Validate the pre-restore destination path before stopping owners without opening databases.
@@ -1748,16 +1744,38 @@ fn snapshot_for_scope(context: &RuntimeContext, memory_only: bool) -> Result<(Ve
     Ok((config, raw))
 }
 
+const PERSONA_LIBRARY: &str = "state/personas.json";
+const APPROVAL_DRIFT: &str = "persona or evolution state changed during backup, please retry";
+
+fn persona_digest(
+    context: &RuntimeContext,
+    check: Check<'_>,
+) -> Result<Option<FileDigest>, String> {
+    let path = context.resolve_path(
+        RuntimeArea::Data,
+        crate::persona::FILE,
+        PathIntent::ReadOptionalFile,
+    )?;
+    crate::guarded_file::open_no_follow_regular(&path, true)
+        .map_err(|e| e.to_string())?
+        .map(|input| copy_digest(input, std::io::sink(), check))
+        .transpose()
+}
+
 fn create_snapshot(
     context: &RuntimeContext,
     check: Check<'_>,
-    scope: ArchiveScope,
-    pre_restore: bool,
+    rollback: Option<ArchiveScope>,
 ) -> Result<PathBuf, String> {
     check()?;
     let root = context.runtime_root();
-    let (config, raw) = snapshot_for_scope(context, scope.is_memory_only())?;
+    let pre_restore = rollback.is_some();
+    let (config, raw) =
+        snapshot_for_scope(context, rollback.is_some_and(ArchiveScope::is_memory_only))?;
     let settings = Settings::from_config_resolved(root, &raw)?;
+    let scope = rollback.unwrap_or(ArchiveScope::Full {
+        include_state: settings.include_state,
+    });
     let destination = settings.destination;
     ensure_destination(&destination)?;
     let _ = sweep_stale_scratch_in(&destination);
@@ -1770,6 +1788,13 @@ fn create_snapshot(
         check,
     )?;
     let mut databases = vec!["memory.db"];
+    let mut library = None;
+    let include_library = matches!(
+        scope,
+        ArchiveScope::Full {
+            include_state: true
+        }
+    );
     if !scope.is_memory_only() {
         if inventory.contains_key("conversations.db") {
             let conversations = conversation_db_path(context)?;
@@ -1797,8 +1822,20 @@ fn create_snapshot(
                 .map_err(|error| format!("settings backup: {error}"))?;
             databases.push("settings.db");
         }
-        if inventory.contains_key("evolution.db") {
-            let evolution = evolution_db_path(context)?;
+        // Bracket the SQLite copy with the digest of the live library and
+        // the bytes actually archived. No writer gate spans a stepped backup.
+        if include_library {
+            library = persona_digest(context, check)?;
+            if library.is_some() != inventory.contains_key(PERSONA_LIBRARY) {
+                return Err(APPROVAL_DRIFT.into());
+            }
+        }
+        let evolution = evolution_db_path(context)?;
+        let present = evolution.try_exists().map_err(|e| e.to_string())?;
+        if present != inventory.contains_key("evolution.db") {
+            return Err(APPROVAL_DRIFT.into());
+        }
+        if present {
             let db = Connection::open_with_flags(
                 evolution,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -1846,6 +1883,22 @@ fn create_snapshot(
             .ok_or_else(|| format!("backup source missing: {name}"))?;
         add(&mut archive, &mut manifest, name, file, check)?;
     }
+    if include_library {
+        // A late first publication has no inventory entry to compare.
+        if library.as_ref() != manifest.files.get(PERSONA_LIBRARY)
+            || (library.is_none() && persona_digest(context, check)?.is_some())
+        {
+            return Err(APPROVAL_DRIFT.into());
+        }
+    }
+    if !scope.is_memory_only()
+        && !inventory.contains_key("evolution.db")
+        && evolution_db_path(context)?
+            .try_exists()
+            .map_err(|e| e.to_string())?
+    {
+        return Err(APPROVAL_DRIFT.into());
+    }
     finish_archive(archive, &manifest)?;
     verify_file_inner(
         File::open(&candidate).map_err(|e| e.to_string())?,
@@ -1892,12 +1945,22 @@ fn add(
     archive: &mut ZipWriter<File>,
     manifest: &mut Manifest,
     name: &str,
-    mut input: impl Read,
+    input: impl Read,
     check: Check<'_>,
 ) -> Result<(), String> {
     archive
         .start_file(name, SimpleFileOptions::default().large_file(true))
         .map_err(|e| e.to_string())?;
+    let digest = copy_digest(input, archive, check)?;
+    manifest.files.insert(name.to_string(), digest);
+    Ok(())
+}
+
+fn copy_digest(
+    mut input: impl Read,
+    mut output: impl Write,
+    check: Check<'_>,
+) -> Result<FileDigest, String> {
     let mut digest = Sha256::new();
     let mut size = 0;
     let mut buffer = [0u8; 64 * 1024];
@@ -1908,23 +1971,20 @@ fn add(
             break;
         }
         digest.update(&buffer[..count]);
-        archive
+        output
             .write_all(&buffer[..count])
             .map_err(|e| e.to_string())?;
         size += count as u64;
     }
-    manifest.files.insert(
-        name.to_string(),
-        FileDigest {
-            size,
-            sha256: format!("{:x}", digest.finalize()),
-        },
-    );
-    Ok(())
+    Ok(FileDigest {
+        size,
+        sha256: format!("{:x}", digest.finalize()),
+    })
 }
 
 pub(crate) struct VerifiedArchive {
     pub manifest: Manifest,
+    pub has_publication: bool,
     pub credentials: crate::console_auth::ArchivedCredentials,
     pub archive_model_endpoint: Option<crate::settings::StoredEndpointOverride>,
     pub archive_secrets: Vec<String>,
@@ -2171,6 +2231,7 @@ fn verify_payload_with_limits(
     let mut archive_model_endpoint = None;
     let mut archive_secrets = Vec::new();
     let mut archive_scrubbed_hashes = Vec::new();
+    let mut has_publication = false;
     let mut settings_overlay = Vec::new();
     for &name in ArchiveScope::for_restore(false).databases() {
         if !manifest.files.contains_key(name) {
@@ -2178,7 +2239,7 @@ fn verify_payload_with_limits(
         }
         let db = Connection::open_with_flags(
             restored.join(name),
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|e| format!("backup integrity check ({name}): {e}"))?;
         let mut statement = db
@@ -2197,6 +2258,14 @@ fn verify_payload_with_limits(
         }
         if !ok {
             return Err("backup database integrity check returned no result".into());
+        }
+        if name == "evolution.db"
+            && !matches!(verification, Verification::Restore { memory_only: true })
+        {
+            has_publication = crate::evolution_store::snapshot_has_publication(&db)?;
+            if has_publication && !manifest.files.contains_key(PERSONA_LIBRARY) {
+                return Err("unfinished persona approval needs its library, resolve the approval before backing up without state".into());
+            }
         }
         if let Some(raw) = config.as_ref().filter(|_| name == "settings.db") {
             crate::settings::verify_archive_store(raw, binding, Some(&db))?;
@@ -2219,6 +2288,7 @@ fn verify_payload_with_limits(
     check()?;
     Ok(VerifiedArchive {
         manifest,
+        has_publication,
         credentials,
         archive_model_endpoint,
         archive_secrets,
@@ -3774,6 +3844,126 @@ mod tests {
         assert_eq!(fs::read(&victim).unwrap(), b"important-backup-victim");
         let probe = fs::File::open(&victim).unwrap();
         assert!(probe.try_lock().is_ok());
+    }
+
+    fn approval_fixture(label: &str, include_state: bool) -> Fixture {
+        let fixture = Fixture::new(label);
+        fs::write(
+            fixture.0.join("config/config.json"),
+            json!({
+                "consoleToken":"backup-fixture", "backup":{"includeState":include_state}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        Connection::open(fixture.0.join("data/memory.db"))
+            .unwrap()
+            .execute_batch("CREATE TABLE memory(content TEXT);")
+            .unwrap();
+        fixture
+    }
+
+    fn approval_store(fixture: &Fixture, status: &str) {
+        let db = Connection::open(fixture.0.join("data/evolution.db")).unwrap();
+        db.execute("CREATE TABLE persona_suggestions(status TEXT)", [])
+            .unwrap();
+        db.execute("INSERT INTO persona_suggestions VALUES(?1)", [status])
+            .unwrap();
+    }
+
+    #[test]
+    fn approval_snapshot_refuses_library_drift_and_a_new_evolution_store() {
+        for change in ["replace", "create", "database"] {
+            let f = approval_fixture(change, true);
+            let library = f.0.join("data/personas.json");
+            if change != "create" {
+                fs::write(&library, r#"{"active":1}"#).unwrap();
+            }
+            let scratch_name = if change == "database" {
+                "memory.db"
+            } else {
+                approval_store(&f, "pending");
+                "evolution.db"
+            };
+            let ran = std::cell::Cell::new(false);
+            let backups = f.0.join("backups");
+            let result = super::create(&f.context(), &|| {
+                if !ran.get()
+                    && backups.exists()
+                    && fs::read_dir(&backups).unwrap().any(|entry| {
+                        let entry = entry.unwrap();
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(super::SCRATCH_PREFIX)
+                            && entry.path().join(scratch_name).is_file()
+                    })
+                {
+                    ran.set(true);
+                    if change == "database" {
+                        approval_store(&f, "publishing");
+                    } else {
+                        fs::write(&library, r#"{"active":2}"#).unwrap();
+                    }
+                }
+                Ok(())
+            });
+            assert!(ran.get(), "fixture did not run during {change}");
+            assert!(
+                result.is_err(),
+                "published inconsistent snapshot after {change}"
+            );
+            assert!(!fs::read_dir(&backups).unwrap().any(|e| e
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "zip")));
+            super::create(&f.context(), &|| Ok(())).unwrap();
+        }
+    }
+
+    #[test]
+    fn approval_snapshot_requires_the_library_for_a_publication() {
+        for include_state in [false, true] {
+            let f = approval_fixture("required", include_state);
+            approval_store(&f, "publishing");
+            if !include_state {
+                fs::write(f.0.join("data/personas.json"), "{}").unwrap();
+            }
+            let ctx = f.context();
+            assert!(
+                super::create(&ctx, &|| Ok(())).is_err(),
+                "snapshot omitted a reserved decision's library"
+            );
+            super::create_pre_restore_scoped(&ctx, true, &|| Ok(())).unwrap();
+            Connection::open(f.0.join("data/evolution.db"))
+                .unwrap()
+                .execute("UPDATE persona_suggestions SET status='approved'", [])
+                .unwrap();
+            super::create(&ctx, &|| Ok(())).unwrap();
+        }
+    }
+
+    #[test]
+    fn approval_snapshot_uses_one_config_for_state_selection_and_restore() {
+        let f = approval_fixture("scope", false);
+        let ran = std::cell::Cell::new(false);
+        let archive = super::create(&f.context(), &|| {
+            if !ran.replace(true) {
+                fs::write(
+                    f.0.join("config/config.json"),
+                    json!({
+                        "consoleToken":"backup-fixture","backup":{"includeState":true}
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        let manifest = super::verify_archive(&archive, &|| Ok(())).unwrap();
+        assert!(manifest.files.contains_key("state/social-v2.json"));
     }
 
     #[test]

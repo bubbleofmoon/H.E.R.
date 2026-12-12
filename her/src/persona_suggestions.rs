@@ -1976,6 +1976,7 @@ pub(crate) fn approve(
         .to_string();
 
     let personas_doc = crate::persona::load(context)?;
+    manual::recover_previous(context, authority)?;
     let active_ver = crate::persona::active_version_record(&personas_doc, &persona_id)
         .ok_or_else(|| fail(409, "persona has no approved active version"))?;
     let base_version = active_ver["version"]
@@ -2314,6 +2315,21 @@ mod tests {
             assert_eq!(find_persona_suggestion(ctx, "ps1").unwrap().unwrap(), item);
             assert_eq!(crate::persona::load(ctx).unwrap(), initial);
             assert!(manual_outcomes(ctx).is_empty());
+            if blocked {
+                let open = &crate::persona::open_authority;
+                assert_eq!(approve(ctx, &item, open).unwrap_err().0, 409);
+                assert_eq!(approve(ctx, &item, open).unwrap_err().0, 409);
+                let stored = find_persona_suggestion(ctx, "ps1").unwrap().unwrap();
+                assert_eq!(stored["resolvedBy"], "regression_gate");
+                assert_eq!(stored["status"], "rejected");
+                assert_eq!(crate::persona::load(ctx).unwrap(), initial);
+                let events = manual_outcomes(ctx);
+                assert_eq!(events.len(), 1);
+                assert_eq!(
+                    events[0].status,
+                    crate::evolution_ledger::LedgerStatus::Rejected
+                );
+            }
         }
     }
 
@@ -2496,26 +2512,6 @@ mod tests {
     }
 
     #[test]
-    fn manual_settlement_records_a_gate_rejection_once() {
-        let (fix, item) = pending_manual("denied", true);
-        let ctx = &fix.context;
-        let open = &crate::persona::open_authority;
-        let before = crate::persona::load(ctx).unwrap();
-        assert_eq!(approve(ctx, &item, open).unwrap_err().0, 409);
-        assert_eq!(approve(ctx, &item, open).unwrap_err().0, 409);
-        let stored = find_persona_suggestion(ctx, "ps1").unwrap().unwrap();
-        assert_eq!(stored["resolvedBy"], "regression_gate");
-        assert_eq!(stored["status"], "rejected");
-        assert_eq!(crate::persona::load(ctx).unwrap(), before);
-        let events = manual_outcomes(ctx);
-        assert_eq!(events.len(), 1);
-        assert_eq!(
-            events[0].status,
-            crate::evolution_ledger::LedgerStatus::Rejected
-        );
-    }
-
-    #[test]
     fn manual_settlement_checks_the_current_active_record_on_both_verdicts() {
         for blocked in [false, true] {
             let (fix, item) = pending_manual("moved", blocked);
@@ -2617,6 +2613,209 @@ mod tests {
             manual_outcomes(ctx)[0].status,
             crate::evolution_ledger::LedgerStatus::Accepted
         );
+    }
+
+    fn interrupted_approval(label: &str) -> (Fixture, Value) {
+        let (fix, item) = pending_manual(label, false);
+        let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER stop_commit BEFORE UPDATE ON persona_suggestions
+             WHEN NEW.status='approved' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        )
+        .unwrap();
+        assert_eq!(
+            approve(&fix.context, &item, &crate::persona::open_authority)
+                .unwrap_err()
+                .0,
+            503
+        );
+        db.execute_batch("DROP TRIGGER stop_commit").unwrap();
+        (fix, item)
+    }
+
+    #[test]
+    fn manual_settlement_never_overwrites_an_existing_claim_with_a_reused_counter() {
+        let (fix, _) = interrupted_approval("counter");
+        let ctx = &fix.context;
+        let claim = find_persona_suggestion(ctx, "ps1").unwrap().unwrap();
+        let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE evolution_meta SET value='1' WHERE key='next_suggestion_id'",
+                []
+            )
+            .unwrap(),
+            1
+        );
+        let result = mutate_persona_suggestions(ctx, |tx| {
+            insert_new_suggestion_tx(tx, json!({"personaId":"p1","status":"pending"}))
+        });
+        assert!(result.is_err(), "recycled id replaced a publishing claim");
+        assert_eq!(find_persona_suggestion(ctx, "ps1").unwrap().unwrap(), claim);
+    }
+
+    #[test]
+    fn manual_settlement_requires_a_new_ledger_row_for_each_rejection() {
+        let (fix, first) = pending_manual("counter-ledger", true);
+        let ctx = &fix.context;
+        let open = &crate::persona::open_authority;
+        reject(ctx, &first, open).unwrap();
+        let next =
+            mutate_persona_suggestions(ctx, |tx| insert_new_suggestion_tx(tx, first)).unwrap();
+        let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE evolution_meta SET value='1' WHERE key='next_ledger_id'",
+                []
+            )
+            .unwrap(),
+            1
+        );
+        assert!(
+            reject(ctx, &next, open).is_err(),
+            "a duplicate ledger id was silently skipped"
+        );
+        assert_eq!(find_persona_suggestion(ctx, "ps2").unwrap().unwrap(), next);
+        let events = manual_outcomes(ctx);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].suggestion_id.as_deref(), Some("ps1"));
+    }
+
+    #[test]
+    fn manual_settlement_checks_reserved_and_final_write_counts() {
+        for phase in ["publishing", "approved"] {
+            let (fix, item) = pending_manual("zero-rows", false);
+            let ctx = &fix.context;
+            let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+            db.execute_batch(&format!(
+                "CREATE TRIGGER skip BEFORE UPDATE ON persona_suggestions
+                 WHEN NEW.status='{phase}' BEGIN SELECT RAISE(IGNORE); END;"
+            ))
+            .unwrap();
+            let open = &crate::persona::open_authority;
+            assert_eq!(approve(ctx, &item, open).unwrap_err().0, 503);
+            let doc = crate::persona::load(ctx).unwrap();
+            assert_eq!(
+                doc["personas"]["p1"]["activeVersion"],
+                if phase == "publishing" { 1 } else { 2 }
+            );
+            assert!(manual_outcomes(ctx).is_empty());
+            db.execute_batch("DROP TRIGGER skip").unwrap();
+            assert_eq!(approve(ctx, &item, open).unwrap()["activeVersion"], 2);
+            assert_eq!(manual_outcomes(ctx).len(), 1);
+        }
+    }
+
+    #[test]
+    fn manual_settlement_keeps_a_more_recent_rejection_of_the_same_edit() {
+        let (fix, item) = interrupted_approval("dedup");
+        let ctx = &fix.context;
+        let open = &crate::persona::open_authority;
+        let other =
+            mutate_persona_suggestions(ctx, |tx| insert_new_suggestion_tx(tx, item.clone()))
+                .unwrap();
+        reject(ctx, &other, open).unwrap();
+        let fp = manual_outcomes(ctx)[0].edit_fingerprint.clone();
+        assert!(crate::evolution_ledger::is_recently_rejected(ctx, "p1", &fp).unwrap());
+        approve(ctx, &item, open).unwrap();
+        let entries = manual_outcomes(ctx);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.edit_fingerprint == fp));
+        assert!(
+            crate::evolution_ledger::is_recently_rejected(ctx, "p1", &fp).unwrap(),
+            "delayed acceptance erased a newer rejection"
+        );
+    }
+
+    #[test]
+    fn manual_settlement_recovers_the_previous_round_before_scoring_the_next() {
+        let (fix, mut item) = interrupted_approval("prior-round");
+        let ctx = &fix.context;
+        item["baseVersion"] = json!(2);
+        item["proposedText"] = json!("喜欢大海、白米饭、夜聊和星星。");
+        let next =
+            mutate_persona_suggestions(ctx, |tx| insert_new_suggestion_tx(tx, item)).unwrap();
+        let result = approve(ctx, &next, &crate::persona::open_authority).unwrap();
+        let gate = &result["gateSummary"];
+        let gain = gate["deltaGain"]
+            .as_u64()
+            .unwrap()
+            .saturating_sub(gate["deltaHurt"].as_u64().unwrap());
+        // One prior accepted round scales both coefficients to four fifths.
+        assert_eq!(gate["costBudgetTokens"], 19 + 32 * gain);
+        assert_eq!(manual_outcomes(ctx).len(), 2);
+    }
+
+    #[test]
+    fn manual_settlement_reports_an_already_superseded_publication() {
+        let (fix, item) = interrupted_approval("superseded");
+        let ctx = &fix.context;
+        let open = &crate::persona::open_authority;
+        crate::persona::update(ctx, &json!({"id":"p1","notes":"a different draft"}), open).unwrap();
+        crate::persona::approve(ctx, &json!({"id":"p1","version":3}), open).unwrap();
+        let doc = crate::persona::load(ctx).unwrap();
+        assert_eq!(approve(ctx, &item, open).unwrap_err().0, 409);
+        assert_eq!(crate::persona::load(ctx).unwrap(), doc);
+        assert_eq!(
+            find_persona_suggestion(ctx, "ps1").unwrap().unwrap()["status"],
+            "approved"
+        );
+        let entries = manual_outcomes(ctx);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].version_after, Some(2));
+    }
+
+    #[test]
+    fn manual_settlement_refuses_a_stripped_first_receipt_after_publication() {
+        let (fix, item) = interrupted_approval("no-proof");
+        let ctx = &fix.context;
+        let mut doc = crate::persona::load(ctx).unwrap();
+        assert!(doc
+            .as_object_mut()
+            .unwrap()
+            .remove("lastManualApproval")
+            .is_some());
+        std::fs::write(fix.root.join("data/personas.json"), doc.to_string()).unwrap();
+        assert_eq!(
+            reject(ctx, &item, &crate::persona::open_authority)
+                .unwrap_err()
+                .0,
+            503
+        );
+        assert_eq!(
+            find_persona_suggestion(ctx, "ps1").unwrap().unwrap()["status"],
+            "publishing"
+        );
+        assert!(manual_outcomes(ctx).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn manual_settlement_never_retries_a_sharing_error_inside_owner_authority() {
+        let (fix, item) = pending_manual("sharing", false);
+        let ctx = &fix.context;
+        let initial = crate::persona::load(ctx).unwrap();
+        let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let called = std::cell::Cell::new(false);
+        let result = approve(ctx, &item, &|| {
+            if called.replace(true) {
+                let count = attempts.clone();
+                crate::guarded_file::STEP_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |step| {
+                        if step == "leaf/replace" && count.replace(count.get() + 1) == 0 {
+                            return Err(std::io::Error::from_raw_os_error(32));
+                        }
+                        Ok(())
+                    }));
+                });
+            }
+            Ok(None)
+        });
+        crate::guarded_file::STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(result.unwrap_err().0, 503);
+        assert_eq!(crate::persona::load(ctx).unwrap(), initial);
+        assert!(manual_outcomes(ctx).is_empty());
     }
 
     struct StubChecker(Mutex<VecDeque<Result<String, ModelError>>>);

@@ -177,13 +177,11 @@ fn empty() -> Value {
 
 /// The stored library; a missing file is an empty library. A damaged file is refused, never repaired.
 pub fn load(context: &RuntimeContext) -> Result<Value, Failure> {
-    Ok(load_optional(context)?.unwrap_or_else(empty))
+    Ok(decode_library(context.read_optional_text(RuntimeArea::Data, FILE))?.unwrap_or_else(empty))
 }
 
-fn load_optional(context: &RuntimeContext) -> Result<Option<Value>, Failure> {
-    let text = context
-        .read_optional_text(RuntimeArea::Data, FILE)
-        .map_err(|_| fail(503, "persona library is unavailable"))?;
+fn decode_library(text: Result<Option<String>, &'static str>) -> Result<Option<Value>, Failure> {
+    let text = text.map_err(|_| fail(503, "persona library is unavailable"))?;
     let Some(text) = text else { return Ok(None) };
     let doc: Value = serde_json::from_str(text.strip_prefix('\u{FEFF}').unwrap_or(&text))
         .map_err(|_| fail(503, "persona library is damaged"))?;
@@ -205,7 +203,7 @@ impl LibraryWriter<'_> {
     pub(crate) fn publish(&self) -> Result<(), Failure> {
         let bytes = serde_json::to_vec_pretty(&self.doc)
             .map_err(|_| fail(500, "persona library could not be encoded"))?;
-        let result = self.context.write_atomic(RuntimeArea::Data, FILE, &bytes);
+        let result = self.context.write_personas_once(&bytes);
         // A post-replacement check can fail after the new document became visible.
         invalidate_wake_names_cache(self.context);
         result.map_err(|_| fail(500, "persona library could not be written"))
@@ -231,7 +229,12 @@ pub(crate) fn with_library_writer<T>(
             if process.is_some() {
                 match context.open_locked_file(RuntimeArea::Data, GATE_FILE) {
                     Ok(_file) => {
-                        let doc = load_optional(context)?;
+                        let doc = decode_library(context.read_optional_text_for_wait(
+                            RuntimeArea::Data,
+                            FILE,
+                            std::time::Duration::ZERO,
+                            std::time::Duration::ZERO,
+                        ))?;
                         return change(&mut LibraryWriter {
                             context,
                             has_file: doc.is_some(),

@@ -52,6 +52,7 @@ struct Prepared {
     files: BTreeMap<String, (RuntimeArea, String)>,
     sizes: BTreeMap<String, u64>,
     state_included: bool,
+    has_publication: bool,
     config: Option<Vec<u8>>,
     configured_token: Option<String>,
     expected_live_endpoint: Option<String>,
@@ -347,6 +348,7 @@ impl Prepared {
             files,
             sizes,
             state_included,
+            has_publication: verified.has_publication,
             config: config_bytes,
             configured_token,
             expected_live_endpoint: live_effective_endpoint,
@@ -1035,6 +1037,13 @@ fn stop_and_replace(
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned());
             let rb = Prepared::open(context, &prev, memory_only).map_err(Step::Refused)?;
+            // A state-excluding restore would remove the local reservation
+            // but leave its persona library behind. Check after quiescence.
+            if !memory_only && !prepared.state_included && rb.has_publication {
+                return Err(Step::Refused(
+                    "resolve the unfinished persona approval before restoring without state".into(),
+                ));
+            }
             *previous_path = Some(prev);
             *rollback = Some(rb);
             #[cfg(feature = "parity-clock")]
@@ -3309,6 +3318,81 @@ mod tests {
             json!({"conversations": {"private:7001": {"agentToken": "tok-216"}}}).to_string(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn approval_snapshot_partial_restore_keeps_a_late_publication() {
+        let f = Fixture::new();
+        fs::write(
+            f.0.join("config/config.json"),
+            json!({
+                "consoleToken":"fixture","backup":{"includeState":false}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let archive = f.backup();
+        let ctx = f.context();
+        let plan = preview(&ctx, &archive, false).unwrap();
+        assert_eq!(plan["includesState"], false);
+        let generation = console_auth::restore_generation(&ctx).unwrap();
+        let mut control = FakeControl {
+            on_stop: Some(Box::new(|context, stops| {
+                if stops == 1 {
+                    fs::write(
+                        context.data_dir().join("personas.json"),
+                        r#"{"published":true}"#,
+                    )
+                    .unwrap();
+                    rusqlite::Connection::open(context.data_dir().join("evolution.db"))
+                        .unwrap()
+                        .execute_batch(
+                            "CREATE TABLE persona_suggestions(status TEXT);
+                           INSERT INTO persona_suggestions VALUES('publishing');",
+                        )
+                        .unwrap();
+                }
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let result = execute_with(
+            &ctx,
+            &archive,
+            false,
+            plan["confirmation"].as_str().unwrap(),
+            "approval-admin",
+            &mut control,
+        );
+        let error = result.expect_err("partial restore erased an outstanding approval");
+        assert!(error.contains("Restore refused after stopping"), "{error}");
+        assert_eq!((control.writes, control.restarts), (0, 1));
+        assert_eq!(console_auth::restore_generation(&ctx).unwrap(), generation);
+        let path = ctx.data_dir().join("evolution.db");
+        assert!(path.is_file());
+        assert_eq!(
+            fs::read_to_string(ctx.data_dir().join("personas.json")).unwrap(),
+            r#"{"published":true}"#
+        );
+        assert_eq!(
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .query_row("SELECT status FROM persona_suggestions", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            "publishing"
+        );
+        let memory = preview(&ctx, &archive, true).unwrap();
+        execute_with(
+            &ctx,
+            &archive,
+            true,
+            memory["confirmation"].as_str().unwrap(),
+            "approval-admin",
+            &mut FakeControl::default(),
+        )
+        .unwrap();
+        assert!(ctx.data_dir().join("evolution.db").is_file());
     }
 
     #[test]

@@ -1007,7 +1007,7 @@ pub(crate) fn with_write_tx_at_root<T>(
 fn insert_raw_ledger_entry_in_tx(
     tx: &Transaction<'_>,
     entry: &LedgerEntry,
-) -> Result<(), Failure> {
+) -> Result<usize, Failure> {
     let gate_json = entry
         .gate_summary
         .as_ref()
@@ -1044,8 +1044,7 @@ fn insert_raw_ledger_entry_in_tx(
             gate_json,
         ],
     )
-    .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-    Ok(())
+    .map_err(|e| db_err(503, STORAGE_ERROR, e))
 }
 
 fn insert_raw_rejection_in_tx(
@@ -1096,6 +1095,25 @@ fn prune_ledger_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
 pub(crate) fn insert_ledger_entry_in_tx(
     tx: &Transaction<'_>,
     input: NewLedgerEntry,
+) -> Result<LedgerEntry, Failure> {
+    insert_outcome_through(tx, input, i64::MAX)
+}
+
+/// Capture the rejection window in the same transaction as a publication.
+/// The sequence is monotonic even when pruning removes the last entry.
+pub(crate) fn rejection_ceiling(tx: &Transaction<'_>) -> Result<i64, Failure> {
+    tx.query_row(
+        "SELECT COALESCE(MAX(seq),0) FROM ledger_recent_rejections",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| db_err(503, STORAGE_ERROR, e))
+}
+
+pub(crate) fn insert_outcome_through(
+    tx: &Transaction<'_>,
+    input: NewLedgerEntry,
+    last_rejection: i64,
 ) -> Result<LedgerEntry, Failure> {
     let target_id = input.target_id.trim().to_string();
     if target_id.is_empty() {
@@ -1162,7 +1180,9 @@ pub(crate) fn insert_ledger_entry_in_tx(
         gate_summary: input.gate_summary,
     };
 
-    insert_raw_ledger_entry_in_tx(tx, &entry)?;
+    if insert_raw_ledger_entry_in_tx(tx, &entry)? != 1 {
+        return Err(fail(503, DAMAGED_ERROR));
+    }
 
     if matches!(entry.status, LedgerStatus::Rejected | LedgerStatus::Reverted)
         && !entry.edit_fingerprint.is_empty()
@@ -1181,8 +1201,8 @@ pub(crate) fn insert_ledger_entry_in_tx(
         )?;
     } else if entry.status == LedgerStatus::Accepted && !entry.edit_fingerprint.is_empty() {
         tx.execute(
-            "DELETE FROM ledger_recent_rejections WHERE target_id=?1 AND edit_fingerprint=?2",
-            params![entry.target_id, entry.edit_fingerprint],
+            "DELETE FROM ledger_recent_rejections WHERE target_id=?1 AND edit_fingerprint=?2 AND seq<=?3",
+            params![entry.target_id, entry.edit_fingerprint, last_rejection],
         )
         .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
     }
@@ -1870,7 +1890,7 @@ fn upsert_suggestion_value_in_tx(
     tx: &Transaction<'_>,
     suggestion: &Value,
     replace_existing: bool,
-) -> Result<(), Failure> {
+) -> Result<usize, Failure> {
     let id = suggestion
         .get("id")
         .and_then(Value::as_str)
@@ -1909,7 +1929,7 @@ fn upsert_suggestion_value_in_tx(
                 payload_json=excluded.payload_json",
             params![id, persona_id, status, mode, created_at_ms, payload_json],
         )
-        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))
     } else {
         tx.execute(
             "INSERT OR IGNORE INTO persona_suggestions(
@@ -1917,9 +1937,8 @@ fn upsert_suggestion_value_in_tx(
              ) VALUES(?1,?2,?3,?4,?5,?6)",
             params![id, persona_id, status, mode, created_at_ms, payload_json],
         )
-        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))
     }
-    Ok(())
 }
 
 fn prune_suggestions_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
@@ -2041,6 +2060,27 @@ pub(crate) fn find_persona_suggestion(
 /// The library replacement happens between transactions, never inside one.
 pub(crate) struct ManualDecisions(Connection);
 
+/// The archive verifier operates only on a private read-only copy. Older
+/// snapshots can predate the suggestions table. Never migrate them here.
+pub(crate) fn snapshot_has_publication(db: &Connection) -> Result<bool, String> {
+    let table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='persona_suggestions' COLLATE NOCASE)",
+        [], |row| row.get(0)
+    ).map_err(|_| DAMAGED_ERROR.to_owned())?;
+    if !table {
+        return Ok(false);
+    }
+    has_publication(db).map_err(|_| DAMAGED_ERROR.to_owned())
+}
+
+fn has_publication(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM persona_suggestions WHERE status='publishing')",
+        [],
+        |row| row.get(0),
+    )
+}
+
 impl ManualDecisions {
     pub(crate) fn open(context: &RuntimeContext) -> Result<Self, Failure> {
         let path = validate_db_and_sidecars(context.runtime_root(), PathIntent::WriteFile)?;
@@ -2063,6 +2103,10 @@ impl ManualDecisions {
         conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
             .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
         Ok(Self(conn))
+    }
+
+    pub(crate) fn has_publication(&self) -> Result<bool, Failure> {
+        has_publication(&self.0).map_err(|e| db_err(503, STORAGE_ERROR, e))
     }
 
     pub(crate) fn commit<T>(
@@ -2142,7 +2186,10 @@ pub(crate) fn insert_new_suggestion_tx(
     if let Some(obj) = suggestion.as_object_mut() {
         obj.insert("id".to_string(), Value::String(id));
     }
-    upsert_suggestion_value_in_tx(tx, &suggestion, true)?;
+    // A stale counter on import must never replace an existing decision.
+    if upsert_suggestion_value_in_tx(tx, &suggestion, false)? != 1 {
+        return Err(fail(503, DAMAGED_ERROR));
+    }
     prune_suggestions_in_tx(tx)?;
     Ok(suggestion)
 }
@@ -2168,7 +2215,10 @@ pub(crate) fn load_suggestion_tx(
 }
 
 pub(crate) fn save_suggestion_tx(tx: &Transaction<'_>, suggestion: &Value) -> Result<(), Failure> {
-    upsert_suggestion_value_in_tx(tx, suggestion, true)
+    if upsert_suggestion_value_in_tx(tx, suggestion, true)? != 1 {
+        return Err(fail(503, DAMAGED_ERROR));
+    }
+    Ok(())
 }
 
 pub(crate) fn is_persona_auto_paused_tx(

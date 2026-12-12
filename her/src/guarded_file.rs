@@ -226,7 +226,13 @@ fn folder(target: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn check_target(target: &Path) -> Result<(), Failure> {
+#[derive(Clone, Copy)]
+enum Retry {
+    Transient,
+    Never,
+}
+
+fn check_target(target: &Path, retry: Retry) -> Result<(), Failure> {
     let deadline = Instant::now() + Duration::from_millis(500);
     loop {
         match fs::symlink_metadata(target) {
@@ -237,7 +243,11 @@ fn check_target(target: &Path) -> Result<(), Failure> {
                 ))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) if transient(&error) && Instant::now() < deadline => {
+            Err(error)
+                if matches!(retry, Retry::Transient)
+                    && transient(&error)
+                    && Instant::now() < deadline =>
+            {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(error) => {
@@ -255,6 +265,7 @@ pub(crate) struct Staged {
     temp: PathBuf,
     target: PathBuf,
     published: bool,
+    retry: Retry,
 }
 
 /// Write `input` to a new sibling temporary file and fsync it. `unix_mode` sets the temporary
@@ -284,7 +295,27 @@ pub(crate) fn stage_with(
     input: &mut dyn Read,
     open: impl FnOnce(&Path) -> io::Result<File>,
 ) -> Result<Staged, Failure> {
-    check_target(target)?;
+    stage_using(target, input, open, Retry::Transient)
+}
+
+/// Plain file publication while holding authority. A sharing conflict must
+/// release the caller's gates before any retry, including during staging.
+pub(crate) fn stage_once(target: &Path, input: &mut dyn Read) -> Result<Staged, Failure> {
+    stage_using(
+        target,
+        input,
+        |temp| OpenOptions::new().write(true).create_new(true).open(temp),
+        Retry::Never,
+    )
+}
+
+fn stage_using(
+    target: &Path,
+    input: &mut dyn Read,
+    open: impl FnOnce(&Path) -> io::Result<File>,
+    retry: Retry,
+) -> Result<Staged, Failure> {
+    check_target(target, retry)?;
     let name = target
         .file_name()
         .ok_or_else(|| Failure::Refused("guarded file has no name".into()))?
@@ -300,6 +331,7 @@ pub(crate) fn stage_with(
         temp,
         target: target.to_path_buf(),
         published: false,
+        retry,
     };
     let written = io::copy(input, &mut file)
         .map_err(io_failure("temp/write"))
@@ -318,7 +350,8 @@ impl Staged {
     }
 
     /// Replace the target, then fsync its folder. `before_each` runs before every attempt and its
-    /// refusal is never retried; only Windows access/sharing/lock violations retry, for at most one second.
+    /// refusal is never retried; normal staging retries only Windows access/sharing/lock violations for up to one second.
+    /// A file opened by `stage_once` is attempted only once.
     pub(crate) fn commit(
         mut self,
         before_each: &mut dyn FnMut() -> Result<(), String>,
@@ -326,10 +359,14 @@ impl Staged {
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
             before_each().map_err(Failure::Refused)?;
-            check_target(&self.target)?;
+            check_target(&self.target, self.retry)?;
             match step("leaf/replace").and_then(|()| replace(&self.temp, &self.target)) {
                 Ok(()) => break,
-                Err(error) if transient(&error) && Instant::now() < deadline => {
+                Err(error)
+                    if matches!(self.retry, Retry::Transient)
+                        && transient(&error)
+                        && Instant::now() < deadline =>
+                {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => {
