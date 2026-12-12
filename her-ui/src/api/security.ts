@@ -1,4 +1,4 @@
-import { ApiRequestError, apiRequest } from './client';
+import { ApiRequestError, apiRequest, markSessionChanged } from './client';
 
 export interface BrowserSessionEntry {
   id: string;
@@ -174,15 +174,17 @@ export interface RecoveryRecord {
   lastTs?: number;
 }
 
-export function changePassword(
+export async function changePassword(
   currentPassword: string,
   newPassword: string,
 ): Promise<{ ok: boolean; sessionRotated: boolean }> {
-  return apiRequest('/api/auth/change-password', {
+  const result = await apiRequest<{ ok: boolean; sessionRotated: boolean }>('/api/auth/change-password', {
     method: 'POST',
     body: { currentPassword, newPassword },
     skipUnauthorizedRedirect: true,
   });
+  if (result.sessionRotated) markSessionChanged();
+  return result;
 }
 
 export async function fetchBrowserSessions(): Promise<{

@@ -14,6 +14,9 @@ describe('sanitizeNextPath', () => {
     expect(sanitizeNextPath('/login?next=/')).toBeNull();
     expect(sanitizeNextPath('/setup')).toBeNull();
     expect(sanitizeNextPath('/setup?step=1')).toBeNull();
+    expect(sanitizeNextPath('/settings/../login')).toBeNull();
+    expect(sanitizeNextPath('/settings/%2e%2e/setup')).toBeNull();
+    expect(sanitizeNextPath('/\\example.invalid/')).toBeNull();
   });
 
   it('preserves valid relative console paths with query parameters', () => {

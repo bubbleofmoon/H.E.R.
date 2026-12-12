@@ -70,6 +70,7 @@ interface ConsoleContextValue {
   authLoading: boolean;
   expiredNotice: string | null;
   clearExpiredNotice: () => void;
+  authenticate: (submit: () => Promise<void>, destination: string) => Promise<void>;
   refreshAuthAndShell: () => Promise<void>;
   refreshLiveData: () => Promise<void>;
   liveDisconnected: boolean;
@@ -208,6 +209,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
   const suppressPopRef = useRef(0);
   const bypassGuardOnceRef = useRef(false);
+  const navigationSeqRef = useRef(0);
+  const authSeqRef = useRef(0);
   const liveSeqRef = useRef(0);
   const consecutiveLiveFailuresRef = useRef(0);
   const qqEventSeqRef = useRef(0);
@@ -267,6 +270,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const targetPathname = redirected ?? url.pathname;
     const nextUrl = `${targetPathname}${url.search}`;
     if (`${window.location.pathname}${window.location.search}` !== nextUrl) {
+      navigationSeqRef.current++;
       if (replace) {
         window.history.replaceState(
           { ...(window.history.state ?? {}), herHistIdx: histIdxRef.current },
@@ -451,66 +455,99 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, []);
 
-  const refreshAuthAndShell = useCallback(async () => {
+  const cancelRefresh = useCallback(() => {
+    authSeqRef.current++;
+    liveSeqRef.current++;
+  }, []);
+
+  const clearSession = useCallback(() => {
+    setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, authKind: null } : prev));
+    consecutiveLiveFailuresRef.current = 0;
+    setLiveDisconnected(false);
+  }, []);
+
+  const refreshAuthAndShell = useCallback(async (destination?: string, entry = navigationSeqRef.current) => {
+    if (signingOutRef.current) return;
+    const seq = ++authSeqRef.current;
     setAuthLoading(true);
     try {
       const status = await fetchAuthStatus();
+      if (seq !== authSeqRef.current) return;
+      const { pathname, search } = window.location;
+      const onAuthPage = pathname === '/login' || pathname === '/setup';
+      if (onAuthPage && entry !== navigationSeqRef.current) return;
       setAuthStatus(status);
+      if (!status.authenticated) liveSeqRef.current++;
       if (!status.passwordSet && !isDesktopOrigin()) {
-        if (pageRef.current !== 'setup') {
-          navigate('setup');
-        }
+        if (pathname !== '/setup') navigate('setup');
         return;
       }
       if (!status.authenticated) {
-        if (pageRef.current !== 'login' && pageRef.current !== 'setup') {
-          const current = `${window.location.pathname}${window.location.search}`;
-          const safe = sanitizeNextPath(current) ?? '/';
-          setNextPathAfterAuth(safe);
+        if (!onAuthPage) {
+          const safe = sanitizeNextPath(pathname + search) ?? '/';
           navigate('login', undefined, `next=${encodeURIComponent(safe)}`);
+        } else if (destination !== undefined) {
+          pushToast('未能确认浏览器会话，请重新登录', 'warn');
+          if (pathname === '/setup') navigate('login');
         }
         return;
       }
-      signingOutRef.current = false;
-      if (pageRef.current === 'login' || pageRef.current === 'setup') {
-        const dest = sanitizeNextPath(new URLSearchParams(window.location.search).get('next')) ?? '/';
-        navigatePath(dest);
+      if (onAuthPage) {
+        if (destination !== undefined) {
+          pushToast(pathname === '/setup' ? '已完成管理员密码初始化并登录' : '管理员密码验证成功', 'success');
+        }
+        const next = destination ?? new URLSearchParams(search).get('next');
+        navigatePath(sanitizeNextPath(next) ?? '/');
       }
       consecutiveLiveFailuresRef.current = 0;
       setLiveDisconnected(false);
       await refreshLiveData();
     } catch {
-      // Load live data when a desktop bearer token is already available.
+      if (seq !== authSeqRef.current) return;
       if (readDesktopBearer()) {
         await refreshLiveData();
+      } else if (destination !== undefined && entry === navigationSeqRef.current) {
+        pushToast('无法确认浏览器会话，请刷新页面重试', 'warn');
       }
     } finally {
-      setAuthLoading(false);
+      if (seq === authSeqRef.current) setAuthLoading(false);
     }
-  }, [navigate, navigatePath, refreshLiveData]);
+  }, [navigate, navigatePath, pushToast, refreshLiveData]);
+
+  const authenticate = useCallback(async (submit: () => Promise<void>, destination: string) => {
+    if (signingOutRef.current) return;
+    const seq = ++authSeqRef.current;
+    const entry = navigationSeqRef.current;
+    setAuthLoading(false);
+    try {
+      await submit();
+    } catch (err) {
+      // A discarded form no longer owns the error or its redirect.
+      if (seq === authSeqRef.current && entry === navigationSeqRef.current) throw err;
+      return;
+    }
+    if (seq === authSeqRef.current) await refreshAuthAndShell(destination, entry);
+  }, [refreshAuthAndShell]);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
       if (signingOutRef.current) return;
-      consecutiveLiveFailuresRef.current = 0;
-      setLiveDisconnected(false);
+      cancelRefresh();
+      setAuthLoading(false);
+      clearSession();
       const current = `${window.location.pathname}${window.location.search}`;
       const safe = sanitizeNextPath(current) ?? '/';
-      setNextPathAfterAuth(safe);
       setExpiredNotice('会话已过期，请重新登录');
       navigate('login', undefined, `next=${encodeURIComponent(safe)}`);
     });
     return () => setUnauthorizedHandler(null);
-  }, [navigate]);
+  }, [cancelRefresh, clearSession, navigate]);
 
   const isAuthenticated = authStatus?.authenticated === true;
   const isAuthRoute = page === 'login' || page === 'setup';
 
   useEffect(() => {
-    if (!isAuthenticated || isAuthRoute) {
-      signingOutRef.current = false;
-      return undefined;
-    }
+    if (!isAuthenticated || isAuthRoute) return undefined;
     const timer = window.setInterval(() => {
       if (!document.hidden && !signingOutRef.current) {
         void refreshLiveData();
@@ -537,8 +574,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
     return () => {
       cancelled = true;
+      cancelRefresh();
     };
-  }, [refreshAuthAndShell]);
+  }, [cancelRefresh, refreshAuthAndShell]);
 
   useEffect(() => {
     if (typeof window !== 'undefined' && typeof window.history.state?.herHistIdx !== 'number') {
@@ -568,29 +606,14 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
           ? window.history.state.herHistIdx
           : null;
 
-      if (bypassGuardOnceRef.current) {
-        bypassGuardOnceRef.current = false;
-        if (targetIdx !== null) {
-          histIdxRef.current = targetIdx;
-        }
-        if (redirected) {
-          window.history.replaceState(
-            { ...(window.history.state ?? {}), herHistIdx: histIdxRef.current },
-            '',
-            resolvedPath,
-          );
-        }
-        lastPathRef.current = resolvedPath;
-        setPage(targetPage);
-        return;
-      }
-
+      const confirmed = bypassGuardOnceRef.current;
+      bypassGuardOnceRef.current = false;
       const curDirty = dirtyEntryRef.current;
       const hasPageDirty = Boolean(curDirty && curDirty.count > 0);
       const hasDrawerDirty =
         (targetPage === 'login' || targetPage === 'setup') && inspectorDirtyRef.current;
 
-      if (targetPage !== pageRef.current && (hasPageDirty || hasDrawerDirty)) {
+      if (!confirmed && targetPage !== pageRef.current && (hasPageDirty || hasDrawerDirty)) {
         const currentIdx = histIdxRef.current;
         const deltaToCurrent =
           targetIdx !== null && targetIdx !== currentIdx ? currentIdx - targetIdx : 1;
@@ -640,6 +663,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
           resolvedPath,
         );
       }
+      navigationSeqRef.current++;
       lastPathRef.current = resolvedPath;
       setPage(targetPage);
     };
@@ -787,24 +811,25 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const signOut = useCallback(async () => {
+    if (signingOutRef.current) return;
     signingOutRef.current = true;
-    liveSeqRef.current += 1;
+    cancelRefresh();
+    setAuthLoading(false);
     try {
       await submitLogout();
     } catch (err) {
       if (!isDesktopOrigin()) {
-        signingOutRef.current = false;
         pushToast(
           err instanceof Error && err.message ? err.message : '退出登录失败，请稍后重试',
           'danger',
         );
         return;
       }
+    } finally {
+      signingOutRef.current = false;
     }
     clearDesktopBearer();
-    consecutiveLiveFailuresRef.current = 0;
-    setLiveDisconnected(false);
-    setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, authKind: null } : prev));
+    clearSession();
     inspectorDirtyRef.current = false;
     inspectorHasErrorsRef.current = false;
     inspectorSaveRef.current = null;
@@ -812,7 +837,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setInspectorState(null);
     pushToast('已退出浏览器会话', 'info');
     navigate('login');
-  }, [navigate, pushToast]);
+  }, [cancelRefresh, clearSession, navigate, pushToast]);
 
   const triggerQqLoginWindow = useCallback(() => {
     if (window.ipc) {
@@ -884,6 +909,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         authLoading,
         expiredNotice,
         clearExpiredNotice,
+        authenticate,
         refreshAuthAndShell,
         refreshLiveData,
         liveDisconnected,

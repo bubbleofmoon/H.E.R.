@@ -85,6 +85,12 @@ export interface ConversationStateSummary {
 type UnauthorizedHandler = () => void;
 
 let onUnauthorized: UnauthorizedHandler | null = null;
+let sessionRevision = 0;
+
+// Requests from a prior browser session still reject, but cannot redirect its replacement.
+export function markSessionChanged(): void {
+  sessionRevision++;
+}
 
 export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
   onUnauthorized = handler;
@@ -158,6 +164,7 @@ export async function apiRequest<T = Record<string, unknown>>(
 ): Promise<T> {
   const method = options.method ?? (options.body !== undefined ? 'POST' : 'GET');
   const headers: Record<string, string> = {};
+  const requestSession = sessionRevision;
   const desktopBearer = readDesktopBearer();
   if (desktopBearer) {
     headers['x-console-token'] = desktopBearer;
@@ -216,7 +223,7 @@ export async function apiRequest<T = Record<string, unknown>>(
     }
   }
 
-  if (response.status === 401 && !options.skipUnauthorizedRedirect && onUnauthorized) {
+  if (response.status === 401 && requestSession === sessionRevision && !options.skipUnauthorizedRedirect && onUnauthorized) {
     const currentPath = typeof window !== 'undefined' ? window.location.pathname : '/';
     if (currentPath !== '/login' && currentPath !== '/setup') {
       onUnauthorized();
@@ -247,6 +254,7 @@ export async function submitFirstRunSetup(consoleToken: string, password: string
     body: { consoleToken, password },
     skipUnauthorizedRedirect: true,
   });
+  markSessionChanged();
 }
 
 export async function submitPasswordLogin(password: string): Promise<void> {
@@ -255,6 +263,7 @@ export async function submitPasswordLogin(password: string): Promise<void> {
     body: { password },
     skipUnauthorizedRedirect: true,
   });
+  markSessionChanged();
 }
 
 export async function submitLogout(): Promise<void> {
@@ -263,6 +272,7 @@ export async function submitLogout(): Promise<void> {
     body: {},
     skipUnauthorizedRedirect: true,
   });
+  markSessionChanged();
 }
 
 export async function fetchConsoleStatus(): Promise<Record<string, unknown>> {

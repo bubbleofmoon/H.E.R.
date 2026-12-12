@@ -246,8 +246,13 @@ export function sanitizeNextPath(rawNext: string | null): string | null {
   if (!rawNext || !rawNext.startsWith('/') || rawNext.startsWith('//')) {
     return null;
   }
-  if (rawNext.startsWith('/login') || rawNext.startsWith('/setup')) {
+  // Check the same resolved path the router will navigate to, including dot segments.
+  try {
+    const url = new URL(rawNext, window.location.origin);
+    if (url.origin !== window.location.origin || url.pathname.startsWith('//')
+        || url.pathname.startsWith('/login') || url.pathname.startsWith('/setup')) return null;
+    return url.pathname + url.search + url.hash;
+  } catch {
     return null;
   }
-  return rawNext;
 }

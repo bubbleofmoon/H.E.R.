@@ -1,6 +1,7 @@
 import React from 'react';
 import { CommandPalette } from './components/CommandPalette';
-import { ConfirmModal, StickySaveBar, ToastHost } from './components/Primitives';
+import { readDesktopBearer } from './api/client';
+import { Button, Callout, ConfirmModal, StickySaveBar, ToastHost } from './components/Primitives';
 import { WorkbenchLayout } from './layouts/WorkbenchLayout';
 import { AuditPage } from './pages/AuditPage';
 import { BehaviorPage } from './pages/BehaviorPage';
@@ -19,7 +20,22 @@ import { SystemPage } from './pages/SystemPage';
 import { ConsoleProvider, useConsole } from './stores/consoleStore';
 
 const ConsoleRouter: React.FC = () => {
-  const { page } = useConsole();
+  const { page, authLoading, authStatus, refreshAuthAndShell } = useConsole();
+
+  if (!authStatus && !readDesktopBearer()) {
+    if (authLoading) return <div role="status">正在检查登录状态…</div>;
+    return (
+      <main className="p-4">
+        <Callout
+          role="alert"
+          tone="danger"
+          actions={<Button onClick={() => void refreshAuthAndShell()}>重试</Button>}
+        >
+          无法确认登录状态，请检查本地控制台连接。
+        </Callout>
+      </main>
+    );
+  }
 
   if (page === 'login') {
     return (

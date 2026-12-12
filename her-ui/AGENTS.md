@@ -8,6 +8,7 @@ Vite, React, TypeScript and Tailwind CSS v4 SPA embedded into `her` via `her/bui
 - **Strict CSP (`console_front.rs`):** Zero inline `style=` or `style={{...}}` attributes in components or `index.html`. Use CSS classes and tokens in `src/index.css`.
 - **Desktop WebView safety (`her/src/desktop.rs`):** New-window requests (`target="_blank"`) are denied and navigation is restricted to the desktop loopback host. Show copyable canonical browser URLs (`canonicalOrigin`) rather than opening canonical setup links inside the WebView.
 - **Terminology (`GLOSSARY.md`):** Use `管理员密码`, `控制台令牌` and `浏览器会话`; avoid non-glossary variants and never add raw token-paste login forms.
+- **Browser sessions:** The console store enters the workbench once after confirming the current session. Login and setup pass the return path to the store. Delayed status or dashboard responses cannot reverse a later logout or navigation. An earlier session's unauthorized response still fails its own request without redirecting the new session.
 - **Cross-mount state:** Shared settings baselines, write fences and in-flight save locks across pages/tabs or remounts live in `src/api/` or `src/stores/`, not component-local refs.
 - **Local checks:** Before pushing UI changes, run:
   - In fresh worktrees lacking `her-ui/node_modules`, run `npm --prefix her-ui ci --offline` first.
