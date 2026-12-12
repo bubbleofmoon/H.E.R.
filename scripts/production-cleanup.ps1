@@ -435,7 +435,7 @@ function Walk-NoFollow([string]$Folder, [switch]$IncludeStartLinks, [string[]]$S
     foreach ($item in $items) {
       if ($SkipTopSubdirs.Count -gt 0 -and $current.TrimEnd('\').Length -eq $baseLen) {
         $skip = $false
-        foreach ($s in $SkipTopSubdirs) { if ($item.Name -ieq $s) { $skip = $true; break } }
+        foreach ($s in $SkipTopSubdirs) { if ((Test-SamePath $item.Name $s)) { $skip = $true; break } }
         if ($skip) { continue }
       }
       if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $links.Add($item); continue }
@@ -480,7 +480,7 @@ function Assert-LinksInside([string]$Path, [string]$What) {
   $base = Resolve-NormalPath $Path
   foreach ($link in (Get-ReparsePoints $base)) {
     $target = ''
-    if ($link -ine $base) { $target = Get-LinkTarget $link }
+    if (-not (Test-SamePath $link $base)) { $target = Get-LinkTarget $link }
     if (-not $target -or -not (Test-Within $target $base)) {
       Stop-Failed ($What + ' is or holds a junction or link that leads outside it, so its access was not changed')
     }
@@ -549,7 +549,7 @@ function Use-GoLedger([string]$Identity) {
 }
 function Test-OwnerGoLine([string[]]$Lines, [string]$Word) {
   $all = @($Lines)
-  return ($all.Count -eq 1 -and [string]$all[0] -ceq $Word)
+  return ($all.Count -eq 1 -and [string]::Equals($all[0], $Word, [StringComparison]::Ordinal))
 }
 function Test-GoAge([DateTime]$WrittenUtc, [DateTime]$NowUtc) {
   $age = $NowUtc - $WrittenUtc
@@ -598,7 +598,7 @@ function Confirm-Owner([string]$Word, [string]$Summary) {
   if ($Rehearsal -and -not $RehearsalConfirm) { return }
   Write-Step ('Type ' + $Word + ' to go on; anything else stops here with nothing changed')
   $answer = if ($Rehearsal) { [string][Console]::In.ReadLine() } else { Read-Host 'Confirmation' }
-  if ($answer -cne $Word) { Stop-Refused 'the owner did not confirm' }
+  if (-not [string]::Equals($answer, $Word, [StringComparison]::Ordinal)) { Stop-Refused 'the owner did not confirm' }
 }
 
 # ---------- domain helpers: keep set, bundle refs, memory/backup protection, tasks ----------
@@ -620,7 +620,7 @@ function Test-ResolvedDisposition([string]$Value) {
   if (-not $Value) { return $false }
   $v = $Value.Trim()
   foreach ($allowed in $ResolvedDispositions) {
-    if ($v -ieq $allowed) { return $true }
+    if ($v.Equals($allowed, [StringComparison]::OrdinalIgnoreCase)) { return $true }
   }
   return $false
 }
@@ -658,7 +658,7 @@ function Get-LegacyTaskList {
 function Test-LegacyTaskName([string]$Name) {
   if ($Name -ieq 'HER' -or $Name -ieq 'HER-Elevated-Test') { return $false }
   if ($Rehearsal) { return ($Name -cmatch '^HER-Test-127-[0-9a-f]{32}-(qqbot-[a-z0-9-]+|relay)$') }
-  return ($Name -imatch '^QQBot-' -or $Name -ieq 'HER-Relay')
+  return ($Name.StartsWith('QQBot-', [StringComparison]::OrdinalIgnoreCase) -or $Name.Equals('HER-Relay', [StringComparison]::OrdinalIgnoreCase))
 }
 function Test-ContainsPathReference([string]$Text, [string[]]$Roots) {
   if (-not $Text) { return $false }
@@ -900,7 +900,7 @@ function Get-CleanupPlan {
     } else {
       $currentTarget = Get-LinkTarget $currentLink
       $releasesDir = Join-Path $script:Root 'releases'
-      if (-not $currentTarget -or $currentTarget -ieq $releasesDir -or -not (Test-Within $currentTarget $releasesDir)) {
+      if (-not $currentTarget -or (Test-SamePath $currentTarget $releasesDir) -or -not (Test-Within $currentTarget $releasesDir)) {
         Add-Blocker 'current junction does not resolve strictly inside <install root>\releases'
       }
       foreach ($bin in @('her.exe', 'her-cli.exe')) {
@@ -980,7 +980,7 @@ function Get-CleanupPlan {
         if (-not $wd -or -not (Test-Within $wd $script:Root)) { Add-Blocker 'the HER scheduled task working directory is outside the install root' }
       }
     } else {
-      $herTasks = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object { $_.TaskName -ceq $SupervisorTask })
+      $herTasks = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object { [string]::Equals($_.TaskName, $SupervisorTask, [StringComparison]::Ordinal) })
       if ($herTasks.Count -ne 1) { Add-Blocker ('scheduled task ' + $SupervisorTask + ' was not found') }
       else {
         $t = $herTasks[0]
@@ -1100,7 +1100,7 @@ function Get-CleanupPlan {
           $invRoot = [string](Get-Prop $inv 'Root')
           $invBridge = [string](Get-Prop $inv 'BridgeRoot')
           $invRefCount = Get-Prop $inv 'OtherBundleReferences'
-          if (-not $invRoot -or ($invRoot -ine $script:Root) -or -not $invBridge -or ($invBridge -ine (Join-Path $script:Root 'qq-bridge')) -or $null -eq $invRefCount) {
+          if (-not $invRoot -or (-not (Test-SamePath $invRoot $script:Root)) -or -not $invBridge -or (-not (Test-SamePath $invBridge (Join-Path $script:Root 'qq-bridge'))) -or $null -eq $invRefCount) {
             Add-Blocker 'inventory.json does not match a valid #67 inventory for this install root'
           } else {
             $bundleEntries = Parse-BundleReferences (Read-Text $bundleRefPath)
@@ -1147,7 +1147,7 @@ function Get-CleanupPlan {
         }
         $binaryExts = @('.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.woff', '.woff2', '.ttf', '.wasm', '.node', '.exe', '.dll', '.pdb', '.db', '.zip', '.gz')
         foreach ($f in $dshWalk.Files) {
-          if ($binaryExts -contains $f.Extension.ToLowerInvariant()) { continue }
+          if ([Array]::IndexOf([string[]]$binaryExts, $f.Extension.ToLowerInvariant()) -ge 0) { continue }
           $txt = $null
           $readErr = ''
           try { $txt = Read-StrictUtf8 $f.FullName }
@@ -1201,7 +1201,7 @@ function Get-CleanupPlan {
     $allTasks = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop)
     $selectedNames = if ($Rehearsal) { Get-LegacyTaskList } else { @($allTasks | Where-Object { Test-LegacyTaskName $_.TaskName } | ForEach-Object { $_.TaskName }) }
     foreach ($name in $selectedNames) {
-      $matches = @($allTasks | Where-Object { $_.TaskName -ceq $name })
+      $matches = @($allTasks | Where-Object { [string]::Equals($_.TaskName, $name, [StringComparison]::Ordinal) })
       if ($matches.Count -ne 1) { continue }
       $t = $matches[0]
       $enabled = [bool]$t.Settings.Enabled
@@ -1281,13 +1281,13 @@ function Assert-MoveMappings([object[]]$Moves, [string]$QuarantineRoot, [string]
     $to = Resolve-NormalPath $toRaw
     $expectedFrom = ''
     $expectedTo = ''
-    if ($kind -ceq 'archive' -and (Test-SamePath $label 'data')) {
+    if ($kind.Equals('archive', [StringComparison]::Ordinal) -and (Test-SamePath $label 'data')) {
       if (-not (Test-Within $to $aRootNorm) -or (Test-SamePath $to $aRootNorm)) {
         Stop-Failed ('recorded archive destination lies outside ArchiveRoot: ' + $to)
       }
       $expectedFrom = Resolve-NormalPath (Join-Path $installNorm 'data')
       $expectedTo = Resolve-NormalPath (Join-Path $aRootNorm 'data')
-    } elseif ($kind -ceq 'quarantine') {
+    } elseif ($kind.Equals('quarantine', [StringComparison]::Ordinal)) {
       if ((Test-SamePath $label 'data') -or (Test-KeepTopLevelName $label)) { Stop-Failed ('protected move label: ' + $label) }
       if (-not (Test-Within $to $qRootNorm) -or (Test-SamePath $to $qRootNorm)) {
         Stop-Failed ('recorded quarantine destination lies outside QuarantineRoot: ' + $to)
@@ -1384,7 +1384,7 @@ function Invoke-Quarantine {
     } elseif ($fromExists) {
       if ($toExists) { Stop-Refused ('planned destination already exists: ' + $pmTo) }
       $pending = @($plan.QuarantineItems) + @($plan.ArchiveData)
-      if ($pmTo -notin @($pending | ForEach-Object { $_.To })) {
+      if (-not ($pending | Where-Object { Test-SamePath $_.To $pmTo })) {
         Stop-Refused ('planned move no longer eligible: ' + $pmFrom)
       }
     } else {
@@ -1555,11 +1555,11 @@ function Get-DeletePlan {
   $recordedIndex = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   foreach ($mv in @($saved.Moves)) {
     $mvKind = [string]$mv.Kind
-    if ($mvKind -ceq 'archive' -and $mv.To) {
+    if ($mvKind.Equals('archive', [StringComparison]::Ordinal) -and $mv.To) {
       $archTo = Resolve-NormalPath ([string]$mv.To)
       Assert-NoLinkAbove $archTo 'an archived destination'
       if (-not (Test-Present $archTo)) { Stop-Refused ('archived destination from Quarantine is missing: ' + $archTo) }
-    } elseif ($mvKind -ceq 'quarantine' -and $mv.To) {
+    } elseif ($mvKind.Equals('quarantine', [StringComparison]::Ordinal) -and $mv.To) {
       $normTo = Resolve-NormalPath ([string]$mv.To)
       Assert-NoLinkAbove $normTo 'a quarantined destination'
       if (-not $recordedIndex.Add($normTo)) { Stop-Refused 'duplicate quarantine destination' }
@@ -1655,7 +1655,7 @@ function Invoke-Delete {
   if (Test-Present $plan.QuarantineRoot) { Stop-Failed 'quarantine is not empty after deleting recorded targets' }
   foreach ($t in @($plan.LegacyTasks)) {
     if (-not (Test-LegacyTaskName $t.Name)) { Stop-Failed ('refusing to unregister unexpected task ' + $t.Name) }
-    $current = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object { $_.TaskName -ceq $t.Name })
+    $current = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object { [string]::Equals($_.TaskName, $t.Name, [StringComparison]::Ordinal) })
     if ($current.Count -ne 1 -or $current[0].Settings.Enabled -or $current[0].State -ne 'Disabled') {
       Stop-Failed ('legacy task changed before removal: ' + $t.Name)
     }
@@ -1716,6 +1716,8 @@ function Invoke-SelfTest {
   Assert-SelfTest (-not (Test-LegacyTaskName 'HER')) 'HER never treated as legacy'
   Assert-SelfTest (-not (Test-LegacyTaskName 'HER-Elevated-Test')) 'HER-Elevated-Test never treated as legacy'
   Assert-SelfTest (Test-LegacyTaskName 'QQBot-StartAll') 'QQBot-* recognized in prod'
+  Assert-SelfTest (-not (Test-LegacyTaskName ('HER-' + [char]0xAD + 'Relay'))) 'different task names remain distinct'
+  Assert-SelfTest (-not (Test-OwnerGoLine @(('DEL' + [char]0xAD + 'ETE')) 'DELETE')) 'exact confirmation required'
   Assert-SelfTest (Test-LegacyTaskName 'HER-Relay') 'HER-Relay recognized in prod'
 
   Assert-SelfTest (Test-OwnerGoLine @('QUARANTINE') 'QUARANTINE') 'go line QUARANTINE'
