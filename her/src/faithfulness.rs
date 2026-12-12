@@ -22,8 +22,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const PARALLEL_CASES: usize = 4;
-// Acquire before spawning a blocking worker, outside all turn and store gates.
-// Keep capacity for the nested work of every suite on the shared route runtime.
+// The auto-edit path can hold the live turn gates. Acquire the case permit
+// before spawning a blocking worker or entering any disposable fixture gates.
+// No store gate is held while waiting for shared route runtime capacity.
 static CASE_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES)));
 const EVAL_CONSOLE_TOKEN: &str = "eval-console-token-30";
@@ -84,14 +85,21 @@ struct EvalOneBotState {
 /// runtime contexts, so the link from a context back to its scenario must be weak.
 pub(crate) struct ScenarioContext {
     model_url: String,
+    workers: [tokio::task::AbortHandle; 2],
     pub(crate) alerts: crate::admin_alert::ScenarioAlerts,
     pub(crate) writer: std::sync::OnceLock<Arc<crate::run_record::RunRecordWriter>>,
 }
 
 impl ScenarioContext {
+    fn serving(&self) -> bool {
+        self.workers.iter().all(|worker| !worker.is_finished())
+    }
+
     pub(crate) fn owns_model(&self, url: &str) -> bool {
-        url.strip_prefix(&self.model_url)
-            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+        self.serving()
+            && url
+                .strip_prefix(&self.model_url)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
     }
 }
 
@@ -102,6 +110,9 @@ struct EvalServers {
     onebot_state: Arc<Mutex<EvalOneBotState>>,
     listeners: tokio::task::JoinSet<Result<(), String>>,
     alerts: crate::admin_alert::ScenarioOutbox,
+    // Keep both ports reserved through the last request and outbox delivery
+    // even if a worker exits after a caller has checked its destination.
+    _bindings: [Arc<TcpListener>; 2],
 }
 
 impl EvalServers {
@@ -125,6 +136,7 @@ impl EvalServers {
 
     async fn finish(mut self) -> Result<(), String> {
         let mut result = self.alerts.drain().await;
+        let exited_early = !self.scenario.serving();
         self.listeners.abort_all();
         while let Some(exit) = self.listeners.join_next().await {
             match exit {
@@ -133,7 +145,11 @@ impl EvalServers {
                 Ok(status) => result = result.and(status),
             }
         }
-        result
+        if exited_early {
+            result.and(Err("eval listener stopped early".into()))
+        } else {
+            result
+        }
     }
 }
 
@@ -247,7 +263,7 @@ fn extract_messages_joined_text(body: &Value) -> (String, bool) {
 
 // Own the connections in the listener future, so closing it drops even partial requests.
 async fn serve_fixture<F: std::future::Future<Output = ()>>(
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
     respond: impl Fn(TcpStream) -> F,
 ) -> Result<(), String> {
     use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -285,13 +301,15 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
         .map_err(|e| format!("eval onebot addr failed: {e}"))?
         .port();
 
+    let model_listener = Arc::new(model_listener);
+    let onebot_listener = Arc::new(onebot_listener);
     let model_state = Arc::new(Mutex::new(EvalModelState::default()));
     let onebot_state = Arc::new(Mutex::new(EvalOneBotState::default()));
     let mut listeners = tokio::task::JoinSet::new();
 
-    {
+    let model_worker = {
         let state = model_state.clone();
-        listeners.spawn(serve_fixture(model_listener, move |mut socket| {
+        listeners.spawn(serve_fixture(model_listener.clone(), move |mut socket| {
             let state = state.clone();
             async move {
                 let Some((_, raw_body)) = read_http_request(&mut socket).await else {
@@ -336,12 +354,12 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
                     write_model_sse(&mut socket, &model, "[SILENT]", 2500).await;
                 }
             }
-        }));
-    }
+        }))
+    };
 
-    {
+    let onebot_worker = {
         let state = onebot_state.clone();
-        listeners.spawn(serve_fixture(onebot_listener, move |mut socket| {
+        listeners.spawn(serve_fixture(onebot_listener.clone(), move |mut socket| {
             let state = state.clone();
             async move {
                 let Some((path, raw_body)) = read_http_request(&mut socket).await else {
@@ -359,14 +377,15 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
                     json!({"status": "ok", "retcode": 0, "data": {"message_id": 9100}}).to_string();
                 write_http_json(&mut socket, 200, &reply).await;
             }
-        }));
-    }
+        }))
+    };
 
     let (alerts, outbox) = crate::admin_alert::ScenarioOutbox::start();
     Ok(EvalServers {
         scenario: Arc::new(ScenarioContext {
             alerts,
             writer: Default::default(),
+            workers: [model_worker, onebot_worker],
             model_url: format!("http://127.0.0.1:{model_port}"),
         }),
         onebot_url: format!("http://127.0.0.1:{onebot_port}"),
@@ -374,6 +393,7 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
         onebot_state,
         listeners,
         alerts: outbox,
+        _bindings: [model_listener, onebot_listener],
     })
 }
 
@@ -1539,6 +1559,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn early_listener_exit_revokes_requests_and_reserves_both_ports() {
+        let mut servers = start_eval_servers().await.unwrap();
+        assert!(servers.scenario.owns_model(&servers.scenario.model_url));
+        servers.listeners.abort_all();
+        while let Some(exit) = servers.listeners.join_next().await {
+            assert!(exit.unwrap_err().is_cancelled());
+        }
+        for url in [&servers.scenario.model_url, &servers.onebot_url] {
+            let address = url.strip_prefix("http://").unwrap();
+            assert!(
+                TcpListener::bind(address).await.is_err(),
+                "active scenario released its loopback endpoint"
+            );
+        }
+        assert!(!servers.scenario.owns_model(&servers.scenario.model_url));
+        assert!(servers.finish().await.is_err());
+    }
+
+    #[tokio::test]
     async fn scenario_batch_releases_both_listeners_before_return() {
         let servers = start_eval_servers().await.unwrap();
         let endpoints = [
@@ -1593,10 +1632,9 @@ mod tests {
                 &ctx,
                 &servers.onebot_url
             ));
-            assert!(!crate::harness::routes::local_model_allowed(
-                &ctx,
-                &format!("{}1/v1/", servers.scenario.model_url)
-            ));
+            assert!(!servers
+                .scenario
+                .owns_model(&format!("{}1/v1/", servers.scenario.model_url)));
             assert_eq!(
                 admit_notice(&refreshed, &cfg, scope, "second", now),
                 AlertVerdict::SkipHourlyCap,
