@@ -418,7 +418,7 @@ fn settle(state: &mut State, hash: &str, n: u64, sent: bool) {
 /// `ok` (its last observed request answered), `failed` with its class (its last observed request failed over or ended a
 /// turn) or `unknown` (nothing observed for this chain), each known state with `since`, and `allFailed`. `None` when no
 /// harness model is configured; an invalid chain gives its `error` and no routes; an unreadable state gives an `error`
-/// and reads as unknown. It reads only the state file: never a model.
+/// and reads as unknown. It reads local state and credential redaction data only.
 pub(crate) fn report(context: &RuntimeContext, cfg: &Value) -> Option<Value> {
     let chain = match routes::chain(cfg) {
         Ok(chain) => chain,
@@ -433,13 +433,21 @@ pub(crate) fn report(context: &RuntimeContext, cfg: &Value) -> Option<Value> {
     };
     let hash = chain_hash(&chain);
     let state = state.filter(|state| state.v == 1 && state.chain == hash);
+    let material = crate::settings::route_redaction_material(context).map(|(mut keys, hashes)| {
+        keys.extend(crate::settings::bootstrap_credentials(cfg));
+        (keys, hashes)
+    });
+    let shown = |id: &str| match &material {
+        Ok((keys, hashes)) => routes::redact_credentials_and_hashes(id, keys, hashes),
+        Err(_) => "[REDACTED]".to_string(),
+    };
     let routes: Vec<Value> = chain
         .iter()
         .map(|route| match state.as_ref().and_then(|state| state.routes.get(&route.id)) {
-            Some(entry) if entry.state == "failed" => json!({"id": route.id, "state": "failed", "since": entry.since,
+            Some(entry) if entry.state == "failed" => json!({"id": shown(&route.id), "state": "failed", "since": entry.since,
                 "class": known_class(entry.class.as_deref().unwrap_or(""))}),
-            Some(entry) if entry.state == "ok" => json!({"id": route.id, "state": "ok", "since": entry.since}),
-            _ => json!({"id": route.id, "state": "unknown"}),
+            Some(entry) if entry.state == "ok" => json!({"id": shown(&route.id), "state": "ok", "since": entry.since}),
+            _ => json!({"id": shown(&route.id), "state": "unknown"}),
         })
         .collect();
     let mut out = json!({

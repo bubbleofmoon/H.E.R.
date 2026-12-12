@@ -96,12 +96,21 @@ pub(crate) fn tool_action(context: &RuntimeContext, action: &str, args: &Value) 
     tool_action_with_status(context, action, args).map_err(|(_, error)| error)
 }
 
+fn action_config(context: &RuntimeContext, action: &str) -> Result<Value, (u16, String)> {
+    context.load_config().map_err(|error| match (action, error) {
+        ("settings-get" | "settings-set", crate::settings::STORAGE_ERROR) =>
+            (503, crate::config_tx::SETTINGS_STORE_UNAVAILABLE.to_string()),
+        ("settings-set", "runtime config is invalid") => (400, "selected runtime config is invalid".to_string()),
+        _ => (503, error.to_string()),
+    })
+}
+
 pub(crate) fn tool_action_with_status(
     context: &RuntimeContext,
     action: &str,
     args: &Value,
 ) -> Result<Value, (u16, String)> {
-    let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
+    let cfg = action_config(context, action)?;
     let (body, headers) = normalize_tool_call(action, args);
     handle_inner(action, &headers, &HashMap::new(), &body, &cfg, context,
         ConsoleCapability::Conversation, None, &mut None)
@@ -205,7 +214,7 @@ pub(crate) fn prepare_tool_action(
         None
     };
     let _gate = crate::conversation_state::acquire(context)?;
-    let fresh_cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
+    let fresh_cfg = action_config(context, action)?;
     let (body, headers) = normalize_tool_call(action, args);
     match parse_and_authorize(
         action,
@@ -341,13 +350,7 @@ fn handle_inner(
     // Serialize with session reset/token rotation, and re-read configuration after waiting.
     // SQLite writers and ACL revocation below share this gate with MCP calls.
     let _gate = crate::conversation_state::acquire(context)?;
-    let fresh_cfg = context.load_config().map_err(|e| {
-        if action == "settings-set" && e == "runtime config is invalid" {
-            (400, "selected runtime config is invalid".to_string())
-        } else {
-            (503, e.to_string())
-        }
-    })?;
+    let fresh_cfg = action_config(context, action)?;
     let cfg = &fresh_cfg;
     match parse_and_authorize(
         action,

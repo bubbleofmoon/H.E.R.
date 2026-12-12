@@ -5,6 +5,9 @@
 
 #[path = "../src/install_root.rs"]
 mod install_root;
+#[path = "../src/settings/probe.rs"]
+#[allow(dead_code)]
+mod probe;
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -938,8 +941,16 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
         [(&a, "alpha", "beta", true), (&b, "beta", "alpha", false)]
     {
         let config = read_json(&fixture.root.join("config/config.json"));
-        assert_eq!(config["harness"]["model"], format!("{own}-session-model"));
-        assert_eq!(config["socialV2"]["send"]["burstEnabled"], burst);
+        assert!(config.pointer("/harness/model").is_none());
+        assert!(config.pointer("/socialV2/send/burstEnabled").is_none());
+        let store = probe::StoreProbe::at(&fixture.root);
+        let stored =
+            |key: &str| -> Value { serde_json::from_str(&store.value(key).unwrap()).unwrap() };
+        assert!(!store.audit_rows().iter().any(|row| row
+            .to_string()
+            .contains(&format!("{foreign}-session-model"))));
+        assert_eq!(stored("harness.model"), format!("{own}-session-model"));
+        assert_eq!(stored("send.burstEnabled"), burst);
         assert!(!config
             .to_string()
             .contains(&format!("{foreign}-session-model")));

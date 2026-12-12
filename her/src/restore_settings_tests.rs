@@ -61,7 +61,9 @@ fn settings_handles(f: &Fixture) -> usize {
 
 /// The fixture's backup destination.
 fn destination(f: &Fixture) -> PathBuf {
-    crate::backup::Settings::from_config_resolved(&f.0, &f.context().load_config().unwrap()).unwrap().destination
+    // Inspect the destination even when this fixture deliberately makes the store unreadable.
+    let raw: Value = serde_json::from_slice(&fs::read(f.0.join("config/config.json")).unwrap()).unwrap();
+    crate::backup::Settings::from_config_resolved(&f.0, &raw).unwrap().destination
 }
 
 /// The archives published in the fixture's backup destination.
@@ -398,21 +400,8 @@ fn restore_settings_unusable_store_fails_the_backup_and_refuses_a_restore_before
         )
         .expect_err(case);
         assert!(full_error.contains("settings"), "{case}: {full_error}");
-        if case == "symlink" {
-            assert_eq!(full_control.stops, 0, "{case}: symlink refused before stopping");
-        } else {
-            assert_eq!(full_control.stops, 1, "{case}: full pre-restore backup runs after quiesce");
-            assert_eq!(full_control.writes, 0, "{case}: nothing replaced");
-            assert_eq!(full_control.restarts, 1, "{case}: owners restarted after refusal");
-            assert!(
-                full_control
-                    .alerts
-                    .iter()
-                    .any(|alert| alert.contains("Restore refused after stopping")),
-                "{case}: {:?}",
-                full_control.alerts
-            );
-        }
+        assert_eq!(full_control.stops, 0, "{case}: no quiescence without a readable policy");
+        assert_eq!(full_control.writes, 0, "{case}: nothing replaced");
 
         let mem_plan = preview(&f.context(), &archive, true).unwrap();
         let mut mem_control = FakeControl::default();
@@ -427,6 +416,89 @@ fn restore_settings_unusable_store_fails_the_backup_and_refuses_a_restore_before
         .unwrap();
         assert_eq!(memory(&f), "old memory");
     }
+}
+
+#[test]
+fn restore_settings_binds_explicit_policy_and_releases_the_binding_for_a_legacy_archive() {
+    let f = Fixture::new();
+    let legacy = f.backup();
+    let context = f.context();
+    crate::settings::apply(&context, "security.requirePasswordLocally", &json!(true), "owner", "console").unwrap();
+    let archive = f.backup();
+    let marker = f.0.join("data").join(crate::settings::POLICY_BINDING);
+    assert!(marker.is_file());
+    let broken = rewrite_settings_archive(&f, &archive, "missing-binding.zip",
+        "DELETE FROM settings WHERE key GLOB '__migrated.*';");
+    assert!(preview(&context, &broken, false).unwrap_err().contains("settings"));
+    assert!(preview(&context, &broken, true).is_ok());
+    for (path, required) in [(&legacy, false), (&archive, true)] {
+        let plan = preview(&context, path, false).unwrap();
+        execute_with(&context, path, false, plan["confirmation"].as_str().unwrap(),
+            "fixture", &mut FakeControl::default()).unwrap();
+        assert_eq!(marker.exists(), required);
+        assert_eq!(crate::console_auth::require_password_locally(&context.load_config().unwrap()), required);
+    }
+    fs::remove_file(f.0.join("data/settings.db")).unwrap();
+    assert!(context.load_config().is_err());
+}
+
+#[test]
+fn restore_settings_detects_a_binding_omitted_by_an_earlier_inventory() {
+    let f = Fixture::new();
+    let earlier = f.backup();
+    let ctx = f.context();
+    crate::settings::apply(&ctx, "security.requirePasswordLocally", &json!(true), "owner", "console").unwrap();
+    let later = f.backup();
+    let database = fs::read(extract_settings(&f, &later)).unwrap();
+    let raced = rewrite_archive(&earlier, "missing-protection.zip", "settings.db", &database);
+    assert!(crate::backup::verify_archive(&raced, &|| Ok(())).is_err());
+    assert!(preview(&ctx, &raced, false).is_err());
+    assert!(preview(&ctx, &raced, true).is_ok());
+}
+
+#[test]
+fn restore_settings_rejects_a_mismatched_migrated_pair_before_stopping() {
+    let f = Fixture::new();
+    let path = f.0.join("config/config.json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    raw["security"] = json!({"requirePasswordLocally":true});
+    fs::write(&path, raw.to_string()).unwrap();
+    let context = f.context();
+    assert!(context.migrate_settings_from_config_json().unwrap());
+    let archive = f.backup();
+    let other = rewrite_settings_archive(
+        &f, &archive, "unmatched-settings.zip",
+        "DELETE FROM settings WHERE key GLOB '__migrated.*';",
+    );
+    assert!(preview(&context, &other, false).unwrap_err().contains("settings"));
+    let mut control = FakeControl::default();
+    assert!(execute_with(&context, &other, false, "unused", "fixture", &mut control).is_err());
+    assert_eq!((control.stops, control.writes), (0, 0));
+    assert!(preview(&context, &other, true).is_ok(), "memory recovery is independent");
+    assert!(crate::console_auth::require_password_locally(&context.load_config().unwrap()));
+}
+
+#[test]
+fn restore_settings_migrates_legacy_values_only_after_recovery_finishes() {
+    let f = Fixture::new();
+    let path = f.0.join("config/config.json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    raw["socialV2"] = json!({"reply":{"wakeQuietMs":5500}});
+    fs::write(&path, raw.to_string()).unwrap();
+    let archive = f.backup();
+    set_quiet(&f, 4000);
+    let context = f.context();
+    let plan = preview(&context, &archive, false).unwrap();
+    execute_with(&context, &archive, false, plan["confirmation"].as_str().unwrap(),
+        "fixture", &mut FakeControl::default()).unwrap();
+    assert!(!recovery_pending(&context));
+    assert_eq!(quiet(&f), Some(5500));
+    let config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(config.pointer(QUIET).is_none());
+    assert!(config.get("settingsStoreRequired").is_some());
+    let rows = settings_audit_rows(&f);
+    assert!(context.migrate_settings_from_config_json().unwrap());
+    assert_eq!(settings_audit_rows(&f), rows, "resuming cannot duplicate migration");
 }
 
 #[test]

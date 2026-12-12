@@ -54,7 +54,15 @@ export interface AuditFileDiff {
   afterRegistryFreeSha?: string;
 }
 
+export interface AuditSettingChange {
+  key: string;
+  priorRevision: number | null;
+  revision: number;
+}
+
 export interface StandardAuditEntry {
+  version?: number;
+  settingsChanges?: AuditSettingChange[];
   id: string;
   ts: number;
   method: string;
@@ -64,6 +72,15 @@ export interface StandardAuditEntry {
   ok?: boolean;
   error?: string;
   key?: string;
+}
+
+export function auditSettingChanges(entry: StandardAuditEntry): AuditSettingChange[] {
+  return entry.version === 2 && Array.isArray(entry.settingsChanges) ? entry.settingsChanges : [];
+}
+
+export function canUndoAuditEntry(entry: StandardAuditEntry): boolean {
+  return entry.path !== '/api/console/token' &&
+    (entry.files.length > 0 || auditSettingChanges(entry).length > 0);
 }
 
 export interface RestoreAuditEntry {

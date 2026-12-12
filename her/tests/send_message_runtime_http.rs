@@ -1063,14 +1063,16 @@ fn send_message_rejects_bad_auth_mode_allow_and_disabled_tool_without_onebot_cal
 
     fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#)
         .expect("restore synthetic selected mode");
-    let mut config: Value =
-        serde_json::from_slice(&fs::read(root.join("config/config.json")).unwrap()).unwrap();
-    config["socialV2"]["tools"]["sendMessage"] = json!(false);
-    fs::write(
-        root.join("config/config.json"),
-        serde_json::to_vec_pretty(&config).unwrap(),
+    let disable = http_request(
+        console.port,
+        "POST",
+        "/api/settings/set",
+        Some(CONSOLE_A),
+        None,
+        &json!({"setting": "socialV2.tools.sendMessage", "value": false}),
     )
     .expect("disable only the synthetic selected tool");
+    assert_eq!(disable.status, 200, "{}", disable.body);
     let disabled_tool = send_message(&console, CONSOLE_A, AGENT_A, payload);
     assert_eq!(
         disabled_tool.status, 403,
@@ -1364,8 +1366,6 @@ fn send_message_rejects_oversized_chunked_body_after_auth_without_side_effects()
     let dependencies_b = root_b.join("dependencies.json");
     let state_a_before = fs::read(&state_a).expect("snapshot selected A state");
     let state_b_before = fs::read(&state_b).expect("snapshot selected B state");
-    let config_a_before = fs::read(&config_a).expect("snapshot selected A config");
-    let config_b_before = fs::read(&config_b).expect("snapshot selected B config");
     let mode_a_before = fs::read(&mode_a).expect("snapshot selected A mode");
     let mode_b_before = fs::read(&mode_b).expect("snapshot selected B mode");
     let dependencies_a_before =
@@ -1374,6 +1374,8 @@ fn send_message_rejects_oversized_chunked_body_after_auth_without_side_effects()
         fs::read(&dependencies_b).expect("snapshot selected B dependencies");
     let console_a = ConsoleProcess::start(&root_a);
     let console_b = ConsoleProcess::start(&root_b);
+    let config_a_before = fs::read(&config_a).expect("snapshot selected A config");
+    let config_b_before = fs::read(&config_b).expect("snapshot selected B config");
 
     let unauthorized = http_request_with_chunked_oversize_body(
         console_a.port,
@@ -3775,9 +3777,16 @@ fn hf123_turn_cap_counts_bubbles_atomically_and_varied_sends_are_allowed() {
         429
     );
     // Settings are read on the next request; increasing the cap requires no restart.
-    hf123_config(&root, |cfg| {
-        cfg["socialV2"]["send"]["maxPerTurn"] = json!(9)
-    });
+    let result = http_request(
+        console.port,
+        "POST",
+        "/api/settings/set",
+        Some(CONSOLE_A),
+        None,
+        &json!({"setting":"send.maxPerTurn","value":9}),
+    )
+    .unwrap();
+    assert_eq!(result.status, 200, "{}", result.body);
     assert_eq!(
         post_send(
             &console,

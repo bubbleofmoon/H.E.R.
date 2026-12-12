@@ -580,8 +580,6 @@ fn role_mode_lifecycle_uses_each_selected_runtime_root() {
     let dsh_home_b = prepare_runtime_root(&root_b, token_b, "config-b");
     let config_a_path = root_a.join("config/config.json");
     let config_b_path = root_b.join("config/config.json");
-    let config_a_initial = fs::read(&config_a_path).expect("snapshot A selected config");
-    let config_b_initial = fs::read(&config_b_path).expect("snapshot B selected config");
 
     let stale_a = root_a.join("resources/roles/LegacyA.md");
     let stale_b = root_b.join("resources/roles/LegacyB.md");
@@ -595,6 +593,8 @@ fn role_mode_lifecycle_uses_each_selected_runtime_root() {
     let (port_a, port_b) = reserve_distinct_ports();
     let mut console_a = ConsoleProcess::start("role-mode root A", &root_a, port_a, &dsh_home_a);
     let mut console_b = ConsoleProcess::start("role-mode root B", &root_b, port_b, &dsh_home_b);
+    let config_a_initial = fs::read(&config_a_path).expect("snapshot A selected config");
+    let config_b_initial = fs::read(&config_b_path).expect("snapshot B selected config");
     assert_ne!(console_a.port, console_b.port);
 
     let wrong_mode = post_json(
@@ -738,14 +738,14 @@ fn role_mode_rejects_bad_json_shapes_without_selected_root_writes() {
     fs::write(&role_b, b"B body-shape sentinel\n").expect("write selected B role fixture");
     let state_a_before = fs::read(&state_a).expect("snapshot A state");
     let state_b_before = fs::read(&state_b).expect("snapshot B state");
-    let config_a_before = fs::read(&config_a).expect("snapshot A config");
-    let config_b_before = fs::read(&config_b).expect("snapshot B config");
     let role_a_before = fs::read(&role_a).expect("snapshot A role");
     let role_b_before = fs::read(&role_b).expect("snapshot B role");
 
     let (port_a, port_b) = reserve_distinct_ports();
     let mut console_a = ConsoleProcess::start("bad JSON root A", &root_a, port_a, &dsh_home_a);
     let mut console_b = ConsoleProcess::start("bad JSON root B", &root_b, port_b, &dsh_home_b);
+    let config_a_before = fs::read(&config_a).expect("snapshot A config");
+    let config_b_before = fs::read(&config_b).expect("snapshot B config");
 
     let bodies = [
         ("{malformed", "请求正文未能解析为合法 JSON"),

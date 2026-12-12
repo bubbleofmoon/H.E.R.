@@ -2,9 +2,9 @@
 //! Domain authority, token rotation, mode transitions, and immediate revocation live in `social_state`.
 
 use super::*;
-use crate::config_tx::{CommitError, CommitOutcome, PageConfigWrite};
+use crate::config_tx::{CommitError, CommitOutcome};
 use crate::social_state::{
-    self, js_string, js_string_or, js_trim, owner_of, policy_list, raw_config_object, SocialError,
+    self, js_string, js_string_or, js_trim, owner_of, policy_list, SocialError,
 };
 
 type StartStamp = (Option<crate::runtime::ConfigStamp>, Option<i64>);
@@ -225,53 +225,13 @@ pub(super) fn security_post_tx(
             config_diff: None,
         });
     }
-    crate::config_tx::commit_page_config(context, |ctx| {
-        let unchanged = raw_config_object(ctx).map_err(SocialError::into_http)?;
-        let mut file = unchanged.clone();
-        crate::settings::mirror_into(ctx, &mut file).map_err(|e| (503, e))?;
-        let mut next = file
-            .get("security")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let mut fields = body.as_object().cloned().unwrap_or_default();
-        fields.remove("confirm");
-        fields.remove("rehardenStateDir");
-        next.extend(fields);
-        file["security"] = Value::Object(next);
-        Ok(PageConfigWrite {
-            carried: file.clone(),
-            file,
-            base_for_changes: unchanged,
-            confirm,
-            check_canonical_before_store: true,
-            keep_stored_always: true,
-            prior_wake: None,
-            keep_error_fmt: |key| {
-                (
-                    500,
-                    format!(
-                        "config.json cannot hold {key}: a member on its path is not an object; \
-                         stored settings stand"
-                    ),
-                )
-            },
-            isolated_write_error_503: true,
-            wake_error_prefix: "",
-            finish: Box::new(move |ctx, _| {
-                let effective = ctx
-                    .load_config_requiring_settings()
-                    .map_err(|error| (503, error))?;
-                let view = security_view(&effective);
-                crate::safe_println!(
-                    "[console] 管理台已将本次调整的安全拦截提示通知策略写入硬盘并生效，当前开关取值（interceptNotify={}）",
-                    view.get("interceptNotify")
-                        .map(js_string)
-                        .unwrap_or_default()
-                );
-                Ok(json!({ "ok": true, "security": view }))
-            }),
-        })
+    crate::config_tx::commit_security(context, &body, confirm, |effective| {
+        let view = security_view(effective);
+        crate::safe_println!(
+            "[console] 安全设置已保存并生效（interceptNotify={}）",
+            view.get("interceptNotify").map(js_string).unwrap_or_default()
+        );
+        Ok(json!({ "ok": true, "security": view }))
     })
 }
 

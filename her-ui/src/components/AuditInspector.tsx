@@ -10,6 +10,8 @@ import { ApiRequestError } from '../api/client';
 import {
   AuditEntry,
   StandardAuditEntry,
+  auditSettingChanges,
+  canUndoAuditEntry,
   fetchAuditRecent,
   isRestoreAuditEntry,
   undoAuditEntry,
@@ -121,7 +123,7 @@ export const AuditInspector: React.FC<{ auditId: string }> = ({ auditId }) => {
   const requestUndo = (stdEntry: StandardAuditEntry) => {
     openConfirm({
       title: '确认撤销该审计变更？',
-      description: `将按变更前快照回滚 ${stdEntry.method} ${stdEntry.path}（记录 ID: ${stdEntry.id}）。若涉及安全策略或文件已被后续修改，后端可能拦截。`,
+      description: `将撤销 ${stdEntry.method} ${stdEntry.path}（记录 ID: ${stdEntry.id}）。若设置或文件已被后续修改，撤销将被拒绝。安全策略变更需要二次确认。`,
       confirmLabel: '确认撤销',
       danger: true,
       onConfirm: () => executeUndo(stdEntry, false),
@@ -204,8 +206,9 @@ export const AuditInspector: React.FC<{ auditId: string }> = ({ auditId }) => {
   }
 
   const tokenRotation = entry.path === '/api/console/token';
-  const hasUndoFiles = Array.isArray(entry.files) && entry.files.length > 0;
+  const changes = auditSettingChanges(entry);
   const settingsChange =
+    changes.length > 0 ||
     entry.path.startsWith('/api/settings') ||
     entry.path === '/api/whitelist' ||
     entry.path === '/api/security';
@@ -253,8 +256,20 @@ export const AuditInspector: React.FC<{ auditId: string }> = ({ auditId }) => {
             </Button>
           }
         >
-          审计日志记录文件摘要；设置字段值前/后对比请查看设置变更历史。
+          要对比设置变更前后的值，请查看设置变更历史。
         </Callout>
+      )}
+
+      {changes.length > 0 && (
+        <Card className="space-y-2 p-3">
+          <div className="text-compact font-semibold text-fg">设置版本变更 ({changes.length})</div>
+          {changes.map(({ key, priorRevision, revision }) => (
+            <div key={key} className="flex flex-wrap justify-between gap-2 font-mono text-micro">
+              <span className="break-all text-fg">{key}</span>
+              <span className="text-fg-secondary">{priorRevision ?? '未设置'} → {revision}</span>
+            </div>
+          ))}
+        </Card>
       )}
 
       <div className="space-y-2">
@@ -304,6 +319,7 @@ export const AuditInspector: React.FC<{ auditId: string }> = ({ auditId }) => {
       {undoResult && (
         <Callout tone="success" role="status" title="撤销已执行" compact>
           <div className="space-y-0.5 text-micro text-fg-secondary">
+            {changes.length > 0 && <div>已撤销 {changes.length} 项设置变更</div>}
             <div>已恢复文件：{undoResult.restored.join(', ') || '无'}</div>
             {undoResult.revoked && undoResult.revoked.length > 0 && (
               <div>已吊销会话/令牌：{undoResult.revoked.join(', ')}</div>
@@ -323,12 +339,16 @@ export const AuditInspector: React.FC<{ auditId: string }> = ({ auditId }) => {
         ) : (
           <div className="flex items-center justify-between gap-2">
             <span className="text-micro text-fg-muted">
-              {hasUndoFiles ? '基于修改前备份文件恢复内容并校验哈希' : '无文件快照时撤销可能被拒绝'}
+              {changes.length > 0
+                ? '校验当前设置版本后恢复变更前的值'
+                : entry.files.length > 0
+                  ? '基于修改前备份文件恢复内容并校验哈希'
+                  : '没有可撤销的设置变更或文件快照'}
             </span>
             <Button
               size="sm"
               variant="danger"
-              disabled={undoing || !hasUndoFiles}
+              disabled={undoing || !canUndoAuditEntry(entry)}
               onClick={() => requestUndo(entry)}
             >
               <RotateCcw className="h-3.5 w-3.5" />

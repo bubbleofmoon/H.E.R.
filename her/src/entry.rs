@@ -369,7 +369,7 @@ async fn run_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> 
                 }
                 evolution_store::import_legacy_if_present(&runtime_context)
                     .map_err(|(_, error)| error)?;
-                runtime_context.load_config().map_err(str::to_owned)?
+                runtime_context.load_config_requiring_settings()?
             }
         };
         console::serve(&cfg, port, runtime_context)?;

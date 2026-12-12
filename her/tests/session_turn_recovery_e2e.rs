@@ -1169,13 +1169,18 @@ impl Drop for Rig {
 
 impl Rig {
     fn new(name: &str) -> Self {
-        Self::new_with_console_hook(name, None, |_| {})
+        Self::configured(name, None, |_| {})
+    }
+
+    fn configured(name: &str, epoch: Option<i64>, configure: impl FnOnce(&mut Value)) -> Self {
+        Self::new_with_console_hook(name, epoch, configure, |_| {})
     }
 
     // The hook runs in the reservation-to-child-bind interval, only in this fixture.
     fn new_with_console_hook(
         name: &str,
         epoch: Option<i64>,
+        configure: impl FnOnce(&mut Value),
         mut after_release: impl FnMut(u16),
     ) -> Self {
         let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
@@ -1221,26 +1226,25 @@ impl Rig {
             "ws://127.0.0.1:{}",
             ws_listener.local_addr().unwrap().port()
         );
-        fs::write(
-            root.join("config/config.json"),
-            json!({
-                "consoleToken": CONSOLE_TOKEN, "ownerQQ": 8808,
-                "allow": {"groups": [GROUP_ID], "private": []},
-                "snowluma": {"accessToken": ONEBOT_TOKEN, "httpUrl": ob_url, "wsUrl": ws_url},
-                "socialV2": {
-                    "wake": {"batchWindowMs": 1000, "maxWakePerMinute": 30, "maxWakePerHour": 100, "directedMaxWakePerMinute": 30, "directedMaxWakePerHour": 100},
-                    "social": {"skipProbability": 0.0},
-                    "tools": {"sendMessage": true, "getPrompt": true},
-                    "send": {"mergeMultiIntoOne": true, "maxMessageChars": 800, "maxSendPerMinute": 0, "maxSendPerHour": 0, "burstIntervalMinMs": 0, "maxGapMs": 0, "gapBaseMs": 0, "gapPerCharMs": 0},
-                    "recovery": {"waitSecs": 30}
-                },
-                "slang": {"enabled": false},
-                "harness": {"model": "ticket10-model", "summaries": false, "fallbacks": []},
-                "rollout": {"enabled": false, "rustGroups": []}
-            })
-            .to_string(),
-        )
-        .unwrap();
+        // Console startup imports registered settings. Apply the fixture's initial
+        // configuration before either process can store it.
+        let mut config = json!({
+            "consoleToken": CONSOLE_TOKEN, "ownerQQ": 8808,
+            "allow": {"groups": [GROUP_ID], "private": []},
+            "snowluma": {"accessToken": ONEBOT_TOKEN, "httpUrl": ob_url, "wsUrl": ws_url},
+            "socialV2": {
+                "wake": {"batchWindowMs": 1000, "maxWakePerMinute": 30, "maxWakePerHour": 100, "directedMaxWakePerMinute": 30, "directedMaxWakePerHour": 100},
+                "social": {"skipProbability": 0.0},
+                "tools": {"sendMessage": true, "getPrompt": true},
+                "send": {"mergeMultiIntoOne": true, "maxMessageChars": 800, "maxSendPerMinute": 0, "maxSendPerHour": 0, "burstIntervalMinMs": 0, "maxGapMs": 0, "gapBaseMs": 0, "gapPerCharMs": 0},
+                "recovery": {"waitSecs": 30}
+            },
+            "slang": {"enabled": false},
+            "harness": {"model": "ticket10-model", "summaries": false, "fallbacks": []},
+            "rollout": {"enabled": false, "rustGroups": []}
+        });
+        configure(&mut config);
+        fs::write(root.join("config/config.json"), config.to_string()).unwrap();
         fs::write(
             root.join("data/social-v2.json"),
             json!({"conversations": {GROUP_KEY: {
@@ -1321,11 +1325,22 @@ impl Rig {
         self.candidate = Some(command.spawn().expect("spawn candidate"));
     }
 
-    fn patch_config(&self, change: impl FnOnce(&mut Value)) {
-        let path = self.root.join("config/config.json");
-        let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        change(&mut config);
-        fs::write(path, config.to_string()).unwrap();
+    fn reset_model(&self) {
+        let (status, result) = self.console(
+            "POST",
+            "/api/settings/reset",
+            Some(&json!({"setting":"harness.model"})),
+        );
+        assert_eq!(status, 200, "{result}");
+    }
+
+    fn set_setting(&self, setting: &str, value: Value) {
+        let (status, result) = self.console(
+            "POST",
+            "/api/settings/set",
+            Some(&json!({"setting":setting,"value":value})),
+        );
+        assert_eq!(status, 200, "{result}");
     }
 
     fn kill_candidate(&mut self) {
@@ -1534,14 +1549,20 @@ fn fixture_drop_joins_all_listeners_with_silent_peers() {
 fn fixture_console_retries_port_taken_after_reservation_release() {
     let mut collision = None;
     let mut attempts = Vec::new();
-    let mut rig = Rig::new_with_console_hook("console-bind-collision", None, |port| {
-        attempts.push(port);
-        if collision.is_none() {
-            // Synchronously take the released reservation before Command::spawn can bind.
-            collision =
-                Some(TcpListener::bind(("127.0.0.1", port)).expect("occupy released console port"));
-        }
-    });
+    let mut rig = Rig::new_with_console_hook(
+        "console-bind-collision",
+        None,
+        |_| {},
+        |port| {
+            attempts.push(port);
+            if collision.is_none() {
+                // Synchronously take the released reservation before Command::spawn can bind.
+                collision = Some(
+                    TcpListener::bind(("127.0.0.1", port)).expect("occupy released console port"),
+                );
+            }
+        },
+    );
     assert_eq!(
         attempts.len(),
         2,
@@ -1619,8 +1640,9 @@ fn scheduling_unclosed_wake_gets_one_reminder_then_resets_its_counter() {
 
 #[test]
 fn scheduling_wake_snapshot_grants_only_offered_receipts_in_the_console_process() {
-    let mut rig = Rig::new("wake-receipts");
-    rig.patch_config(|cfg| cfg["socialV2"]["context"] = json!({"wakeMessageLimit":1}));
+    let mut rig = Rig::configured("wake-receipts", None, |cfg| {
+        cfg["socialV2"]["context"] = json!({"wakeMessageLimit":1})
+    });
     rig.model.set_plan(Plan {
         send: None,
         hold: true,
@@ -1676,8 +1698,11 @@ fn scheduling_wake_snapshot_grants_only_offered_receipts_in_the_console_process(
 
 #[test]
 fn scheduling_first_typing_budget_subtracts_time_already_spent_in_the_turn() {
-    let mut rig = Rig::new("filled-typing");
-    rig.patch_config(|c|c["socialV2"]["send"]=json!({"firstGapEnabled":true,"fillTypingBudget":true,"firstGapBaseMs":3000,"firstGapPerCharMs":10,"maxGapMs":4000,"burstIntervalMinMs":100,"duplicateWindowMs":0}));
+    let mut rig = Rig::configured(
+        "filled-typing",
+        None,
+        |c| c["socialV2"]["send"] = json!({"firstGapEnabled":true,"fillTypingBudget":true,"firstGapBaseMs":3000,"firstGapPerCharMs":10,"maxGapMs":4000,"burstIntervalMinMs":100,"duplicateWindowMs":0}),
+    );
     rig.model.set_plan(Plan {
         send: Some("filled budget"),
         hold: true,
@@ -1731,7 +1756,7 @@ fn scheduling_refused_dispatch_restores_finite_sleep_and_retries_without_ingress
     state["conversations"][GROUP_KEY]["wakeConfig"]["sleepUntil"] =
         json!("2020-01-01T00:00:00.000Z");
     fs::write(&path, state.to_string()).unwrap();
-    rig.patch_config(|c| c["harness"]["model"] = json!(""));
+    rig.reset_model();
     rig.model.set_plan(Plan {
         send: None,
         hold: false,
@@ -1747,7 +1772,7 @@ fn scheduling_refused_dispatch_restores_finite_sleep_and_retries_without_ingress
         "refused delivery consumed the finite deadline"
     );
     assert!(rig.model.applied().is_empty());
-    rig.patch_config(|c| c["harness"]["model"] = json!("ticket10-model"));
+    rig.set_setting("harness.model", json!("ticket10-model"));
     assert!(
         wait_for(Duration::from_secs(9), || rig.model.applied().len() == 1),
         "dispatch lease prevented the safe retry"
@@ -1756,8 +1781,7 @@ fn scheduling_refused_dispatch_restores_finite_sleep_and_retries_without_ingress
 
 #[test]
 fn scheduling_failed_send_does_not_advance_read_or_reply_state() {
-    let mut rig = Rig::new("send-refused");
-    rig.patch_config(|c| {
+    let mut rig = Rig::configured("send-refused", None, |c| {
         c["socialV2"]["autoReplyCheckMs"] = json!(1000);
         c["socialV2"]["send"]["firstGapEnabled"] = json!(false);
     });
@@ -1899,8 +1923,9 @@ fn scheduling_console_wake_setting_changes_next_message_and_delivered_prompt() {
 
 #[test]
 fn scheduling_silent_turn_does_not_invent_a_send_or_reply_check() {
-    let mut rig = Rig::new("silent-outcome");
-    rig.patch_config(|c| c["socialV2"]["autoReplyCheckMs"] = json!(1000));
+    let mut rig = Rig::configured("silent-outcome", None, |c| {
+        c["socialV2"]["autoReplyCheckMs"] = json!(1000)
+    });
     rig.model.set_plan(Plan {
         send: None,
         hold: false,
@@ -1998,23 +2023,33 @@ fn scheduling_timer_held_by_recovery_is_released_without_new_ingress() {
 
 #[test]
 fn scheduling_restart_keeps_rate_limit_and_console_config_changes_next_dispatch() {
-    let mut rig = Rig::new("rate-restart");
+    let mut rig = Rig::configured("rate-restart", None, |c| {
+        c["socialV2"]["wake"]["directedMaxWakePerMinute"] = json!(1)
+    });
     let path = rig.root.join("data/social-v2.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     state["conversations"][GROUP_KEY]["directedWakeTimes"] = json!([now_ms()]);
     fs::write(&path, state.to_string()).unwrap();
-    rig.patch_config(|c| c["socialV2"]["wake"]["directedMaxWakePerMinute"] = json!(1));
     rig.model.set_plan(Plan {
         send: None,
         hold: false,
     });
     rig.start_candidate(mention(16801, "rate limited after restart"));
-    thread::sleep(Duration::from_secs(4));
+    let decisions = rig.root.join("data/logs/rbridge-live.jsonl");
     assert!(
-        rig.model.applied().is_empty(),
+        wait_for(LONG, || read_locked_or_default(&decisions)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(
+                |event| event["key"] == GROUP_KEY && event["reason"] == "atMention"
+            )),
+        "the mention must reach the wake scheduler before the cooldown is tested"
+    );
+    assert!(
+        !wait_for(Duration::from_secs(4), || !rig.model.applied().is_empty()),
         "restart reset the persisted cooldown"
     );
-    rig.patch_config(|c| c["socialV2"]["wake"]["directedMaxWakePerMinute"] = json!(0));
+    rig.set_setting("wake.directedMaxWakePerMinute", json!(0));
     assert!(
         wait_for(Duration::from_secs(4), || rig.model.applied().len() == 1),
         "new wake rate settings did not release the queued retry"
@@ -2056,8 +2091,9 @@ fn scheduling_elapsed_finite_wake_is_consumed_once_and_recorded() {
 
 #[test]
 fn scheduling_paused_batch_is_not_dispatched_and_does_not_return_on_resume() {
-    let mut rig = Rig::new("pause-batch");
-    rig.patch_config(|c| c["socialV2"]["reply"] = json!({"wakeQuietMs":15_000}));
+    let mut rig = Rig::configured("pause-batch", None, |c| {
+        c["socialV2"]["reply"] = json!({"wakeQuietMs":15_000})
+    });
     let path = rig.root.join("data/social-v2.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     state["conversations"][GROUP_KEY]["wakeConfig"]["triggers"]["anyMessage"] = json!(true);
@@ -2101,8 +2137,7 @@ fn scheduling_paused_batch_is_not_dispatched_and_does_not_return_on_resume() {
 
 #[test]
 fn scheduling_successful_tool_send_arms_reply_check_for_later_nontrigger_message() {
-    let mut rig = Rig::new("reply-check");
-    rig.patch_config(|c| {
+    let mut rig = Rig::configured("reply-check", None, |c| {
         c["socialV2"]["autoReplyCheckMs"] = json!(3000);
         c["socialV2"]["send"]["firstGapEnabled"] = json!(false);
     });
@@ -2150,8 +2185,7 @@ fn scheduling_successful_tool_send_arms_reply_check_for_later_nontrigger_message
 
 #[test]
 fn scheduling_busy_reply_check_is_suppressed_after_turn_answers_and_marks_read() {
-    let mut rig = Rig::new("busy-reply-check");
-    rig.patch_config(|c| {
+    let mut rig = Rig::configured("busy-reply-check", None, |c| {
         c["socialV2"]["autoReplyCheckMs"] = json!(5000);
         c["socialV2"]["proactive"]["enabled"] = json!(false);
         c["socialV2"]["send"]["firstGapEnabled"] = json!(false);
@@ -2226,8 +2260,9 @@ fn scheduling_busy_reply_check_is_suppressed_after_turn_answers_and_marks_read()
 fn scheduling_persisted_conversation_gets_proactive_opportunity_without_ingress() {
     // The console checks the bridge's absolute snapshot deadline. Both need the same daytime clock.
     let daytime_epoch = 1_793_001_600_000; // 2026-10-26 08:00 UTC
-    let mut rig = Rig::new_with_console_hook("proactive", Some(daytime_epoch), |_| {});
-    rig.patch_config(|c| c["socialV2"]["proactive"] = json!({"enabled":true,"checkIntervalMinMs":60000,"checkIntervalMaxMs":60000,"idleThresholdMs":1,"probability":1}));
+    let mut rig = Rig::configured("proactive", Some(daytime_epoch), |c| {
+        c["socialV2"]["proactive"] = json!({"enabled":true,"checkIntervalMinMs":60000,"checkIntervalMaxMs":60000,"idleThresholdMs":1,"probability":1})
+    });
     let mut state: Value =
         serde_json::from_slice(&fs::read(rig.root.join("data/social-v2.json")).unwrap()).unwrap();
     state["conversations"][GROUP_KEY]["recentMessages"] = json!([
@@ -2253,8 +2288,9 @@ fn scheduling_persisted_conversation_gets_proactive_opportunity_without_ingress(
 
 #[test]
 fn scheduling_mode_roundtrip_invalidates_batched_work_and_old_token() {
-    let mut rig = Rig::new("mode-queue");
-    rig.patch_config(|c| c["socialV2"]["reply"] = json!({"wakeQuietMs":4000}));
+    let mut rig = Rig::configured("mode-queue", None, |c| {
+        c["socialV2"]["reply"] = json!({"wakeQuietMs":4000})
+    });
     let path = rig.root.join("data/social-v2.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     state["conversations"][GROUP_KEY]["wakeConfig"]["triggers"]["anyMessage"] = json!(true);
@@ -2295,8 +2331,9 @@ fn scheduling_mode_roundtrip_invalidates_batched_work_and_old_token() {
 
 #[test]
 fn scheduling_preemption_cancels_pipeline_and_refuses_late_tool_calls() {
-    let mut rig = Rig::new("preempt");
-    rig.patch_config(|c| c["socialV2"]["wake"]["preemptAfterMs"] = json!(500));
+    let mut rig = Rig::configured("preempt", None, |c| {
+        c["socialV2"]["wake"]["preemptAfterMs"] = json!(500)
+    });
     rig.model.set_plan(Plan {
         send: None,
         hold: true,
@@ -2403,8 +2440,9 @@ fn scheduling_busy_ingress_remains_unread_and_replays_once_after_turn_end() {
 
 #[test]
 fn scheduling_priority_upgrade_flushes_quiet_on_mention() {
-    let mut rig = Rig::new("batch-upgrade");
-    rig.patch_config(|c| c["socialV2"]["reply"] = json!({"wakeQuietMs": 30_000}));
+    let mut rig = Rig::configured("batch-upgrade", None, |c| {
+        c["socialV2"]["reply"] = json!({"wakeQuietMs": 30_000})
+    });
     let path = rig.root.join("data/social-v2.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     state["conversations"][GROUP_KEY]["wakeConfig"]["triggers"]["keywords"] = json!(["lower"]);
@@ -2463,8 +2501,9 @@ fn scheduling_priority_upgrade_flushes_quiet_on_mention() {
 
 #[test]
 fn scheduling_private_poke_uses_actual_peer_and_not_group_zero() {
-    let mut rig = Rig::new("private-poke");
-    rig.patch_config(|c| c["allow"]["private"] = json!([1001]));
+    let mut rig = Rig::configured("private-poke", None, |c| {
+        c["allow"]["private"] = json!([1001])
+    });
     let path = rig.root.join("data/social-v2.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     state["conversations"]["private:1001"] = state["conversations"][GROUP_KEY].clone();
@@ -2551,8 +2590,7 @@ fn scheduling_ingress_self_echo_is_filtered_before_quote_lookup_or_turn() {
 fn hf136_observation_budget_sleeps_once_and_restart_does_not_reopen() {
     use sha2::{Digest, Sha256};
     for forced_cap in [false, true] {
-        let mut rig = Rig::new("hf136-observation");
-        rig.patch_config(|c| {
+        let mut rig = Rig::configured("hf136-observation", None, |c| {
             c["socialV2"]["wake"]["preSleepWaitMs"] = json!(1);
             c["socialV2"]["wake"]["turnHardCapMs"] = json!(180000);
             c["socialV2"]["wait"] = json!({"minMs":100,"maxMs":120000,"minQuietAfterNewMs":0,
@@ -2726,8 +2764,7 @@ fn chatter_event(message_id: i64, text: &str) -> Value {
 /// never extends the window; its end is a clean sleep with exactly one terminal record.
 #[test]
 fn engage_window_end_is_a_clean_sleep_with_one_terminal_record() {
-    let mut rig = Rig::new("engage-window");
-    rig.patch_config(|c| {
+    let mut rig = Rig::configured("engage-window", None, |c| {
         c["socialV2"]["wake"]["preSleepWaitMs"] = json!(8000);
         c["socialV2"]["wait"] = json!({"minMs":100,"maxMs":120000,"minQuietAfterNewMs":0,
             "batchWindowMs":100,"batchMaxMs":100});
@@ -2815,8 +2852,7 @@ fn engage_window_end_is_a_clean_sleep_with_one_terminal_record() {
 
 #[test]
 fn harness_exhausted_wait_completes_as_observation_sleep_and_rearms_deadline() {
-    let mut rig = Rig::new("harness-wait-limit-closeout");
-    rig.patch_config(|cfg| {
+    let mut rig = Rig::configured("harness-wait-limit-closeout", None, |cfg| {
         let wake = &mut cfg["socialV2"]["wake"];
         wake["preSleepWaitEnabled"] = json!(false);
         wake["recommendedSleepMinMs"] = json!(75_000);
@@ -2982,8 +3018,7 @@ fn restart_with_owner_route(rig: &mut Rig, script: Vec<Step>) {
 #[test]
 fn hf84_owner_private_commands_resolve_before_model_dispatch() {
     for (index, command) in ["放弃", "重试", "abandon", "retry"].iter().enumerate() {
-        let mut rig = Rig::new(&format!("hf84-owner-{index}"));
-        rig.patch_config(|c| {
+        let mut rig = Rig::configured(&format!("hf84-owner-{index}"), None, |c| {
             c["socialV2"]["pausedTurnAutoAbandonMinutes"] = json!(0);
             c["allow"]["private"] = json!([8808]);
         });
@@ -3060,8 +3095,7 @@ fn hf84_owner_private_commands_resolve_before_model_dispatch() {
 #[test]
 fn hf84_unknown_send_retry_requires_confirmation_and_stale_codes_stay_out_of_models() {
     for (index, confirmation) in ["确认", "confirm"].iter().enumerate() {
-        let mut rig = Rig::new(&format!("hf84-confirm-{index}"));
-        rig.patch_config(|c| {
+        let mut rig = Rig::configured(&format!("hf84-confirm-{index}"), None, |c| {
             c["socialV2"]["pausedTurnAutoAbandonMinutes"] = json!(0);
             c["allow"]["private"] = json!([8808]);
         });
@@ -3172,9 +3206,10 @@ fn hf84_unknown_send_retry_requires_confirmation_and_stale_codes_stay_out_of_mod
 
 #[test]
 fn hf84_auto_abandon_waits_until_timeout_revokes_unknown_sends_and_notifies_once() {
-    let mut rig = Rig::new("hf84-auto");
+    let mut rig = Rig::configured("hf84-auto", None, |c| {
+        c["socialV2"]["pausedTurnAutoAbandonMinutes"] = json!(1)
+    });
     let origin = now_ms();
-    rig.patch_config(|c| c["socialV2"]["pausedTurnAutoAbandonMinutes"] = json!(1));
     seed_paused(&rig, GROUP_KEY, "send-unresolved", origin);
     let db = open_v3_test_db(&rig.root);
     db.execute(
@@ -3274,9 +3309,10 @@ fn hf84_default_expiry_is_ten_minutes_from_the_pause() {
 
 #[test]
 fn hf84_zero_disables_expiry_and_console_resolution_is_notified_once() {
-    let mut rig = Rig::new("hf84-disabled");
+    let mut rig = Rig::configured("hf84-disabled", None, |c| {
+        c["socialV2"]["pausedTurnAutoAbandonMinutes"] = json!(0)
+    });
     let origin = now_ms();
-    rig.patch_config(|c| c["socialV2"]["pausedTurnAutoAbandonMinutes"] = json!(0));
     seed_paused(&rig, GROUP_KEY, "send-unresolved", origin);
     let code = rig.turns()[0]["code"].as_str().unwrap().to_string();
     rig.epoch = Some(origin + 3_600_000);
@@ -3323,8 +3359,7 @@ fn hf84_zero_disables_expiry_and_console_resolution_is_notified_once() {
 #[test]
 fn hf84_commands_bypass_a_paused_owner_conversation_in_every_mode() {
     for mode in ["chat", "closed-agent", "reserved2"] {
-        let mut rig = Rig::new(&format!("hf84-mode-{mode}"));
-        rig.patch_config(|c| {
+        let mut rig = Rig::configured(&format!("hf84-mode-{mode}"), None, |c| {
             c["socialV2"]["pausedTurnAutoAbandonMinutes"] = json!(0);
             c["allow"]["private"] = json!([8808]);
         });
@@ -3372,8 +3407,7 @@ fn hf84_commands_bypass_a_paused_owner_conversation_in_every_mode() {
 
 #[test]
 fn hf84_non_owner_private_and_owner_group_commands_are_ordinary_model_input() {
-    let mut rig = Rig::new("hf84-ordinary");
-    rig.patch_config(|c| {
+    let mut rig = Rig::configured("hf84-ordinary", None, |c| {
         c["socialV2"]["pausedTurnAutoAbandonMinutes"] = json!(0);
         c["allow"]["private"] = json!([7707]);
         c["allow"]["groups"] = json!([GROUP_ID, GROUP_ID + 1]);
@@ -3426,8 +3460,7 @@ fn hf84_non_owner_private_and_owner_group_commands_are_ordinary_model_input() {
 
 #[test]
 fn owner_private_text_that_only_starts_with_a_recovery_verb_is_ordinary_model_input() {
-    let mut rig = Rig::new("hf84-verb-words");
-    rig.patch_config(|c| {
+    let mut rig = Rig::configured("hf84-verb-words", None, |c| {
         c["socialV2"]["pausedTurnAutoAbandonMinutes"] = json!(0);
         c["allow"]["private"] = json!([8808]);
     });
@@ -3626,7 +3659,7 @@ fn recall_hits_count_once_per_accepted_delivery_and_not_for_a_refused_attempt() 
         Some(&json!({"key": GROUP_KEY, "kind": "fact", "subject": "测试", "content": "zebra148kw 的回忆内容"}))).expect("memory write reply");
     assert_eq!(written.0, 200, "{:?}", written.1);
     assert_eq!(memory_hits(&rig), 0);
-    rig.patch_config(|c| c["harness"]["model"] = json!(""));
+    rig.reset_model();
     rig.model.set_plan(Plan {
         send: None,
         hold: false,
@@ -3643,7 +3676,7 @@ fn recall_hits_count_once_per_accepted_delivery_and_not_for_a_refused_attempt() 
         0,
         "a refused submission delivered no recall, so it counts no hit"
     );
-    rig.patch_config(|c| c["harness"]["model"] = json!("ticket10-model"));
+    rig.set_setting("harness.model", json!("ticket10-model"));
     assert!(
         wait_for(Duration::from_secs(20), || !rig.model.applied().is_empty()),
         "the retry was never accepted"
@@ -3743,13 +3776,7 @@ fn neediness_0_disables_reachouts_and_neediness_scales_frequency_monotonically_s
     let daytime_epoch = 1_793_001_600_000; // 2026-10-26 08:00 UTC (16:00 CST)
                                            // 1) neediness = 0 disables reach-outs even when idle threshold is met and probability is 1.0
     {
-        let mut rig = Rig::new_with_console_hook("neediness-0", Some(daytime_epoch), |_| {});
-        let advance_file = rig.root.join("clock-advance-ms");
-        rig.clock_advance_file = Some(advance_file.clone());
-        set_clock_advance(&advance_file, 0);
-        rig.restart_console_at_epoch();
-        seed_neediness_persona(&rig.root, 0);
-        rig.patch_config(|c| {
+        let mut rig = Rig::configured("neediness-0", Some(daytime_epoch), |c| {
             c["time"] = json!({"zone": "Asia/Shanghai"});
             c["socialV2"]["proactive"] = json!({
                 "enabled": true,
@@ -3759,6 +3786,11 @@ fn neediness_0_disables_reachouts_and_neediness_scales_frequency_monotonically_s
                 "probability": 1.0
             });
         });
+        let advance_file = rig.root.join("clock-advance-ms");
+        rig.clock_advance_file = Some(advance_file.clone());
+        set_clock_advance(&advance_file, 0);
+        rig.restart_console_at_epoch();
+        seed_neediness_persona(&rig.root, 0);
         let mut state: Value =
             serde_json::from_slice(&fs::read(rig.root.join("data/social-v2.json")).unwrap())
                 .unwrap();
@@ -3793,26 +3825,25 @@ fn neediness_0_disables_reachouts_and_neediness_scales_frequency_monotonically_s
     // 2) neediness = 3 fires before neediness = 2, which fires before neediness = 1
     let mut fired_at_ms = Vec::new();
     for neediness in [3u8, 2, 1] {
-        let mut rig = Rig::new_with_console_hook(
+        let mut rig = Rig::configured(
             &format!("neediness-{neediness}"),
             Some(daytime_epoch),
-            |_| {},
+            |c| {
+                c["time"] = json!({"zone": "Asia/Shanghai"});
+                c["socialV2"]["proactive"] = json!({
+                    "enabled": true,
+                    "checkIntervalMinMs": 600_000,
+                    "checkIntervalMaxMs": 600_000,
+                    "idleThresholdMs": 1,
+                    "probability": 1.0
+                });
+            },
         );
         let advance_file = rig.root.join("clock-advance-ms");
         rig.clock_advance_file = Some(advance_file.clone());
         set_clock_advance(&advance_file, 0);
         rig.restart_console_at_epoch();
         seed_neediness_persona(&rig.root, neediness);
-        rig.patch_config(|c| {
-            c["time"] = json!({"zone": "Asia/Shanghai"});
-            c["socialV2"]["proactive"] = json!({
-                "enabled": true,
-                "checkIntervalMinMs": 600_000,
-                "checkIntervalMaxMs": 600_000,
-                "idleThresholdMs": 1,
-                "probability": 1.0
-            });
-        });
         let mut state: Value =
             serde_json::from_slice(&fs::read(rig.root.join("data/social-v2.json")).unwrap())
                 .unwrap();
@@ -3867,13 +3898,7 @@ fn neediness_0_disables_reachouts_and_neediness_scales_frequency_monotonically_s
 #[test]
 fn proactive_unanswered_cap_stops_at_two_and_resets_on_reply_seam3() {
     let daytime_epoch = 1_793_001_600_000; // 2026-10-26 08:00 UTC (16:00 CST)
-    let mut rig = Rig::new_with_console_hook("cap-reset", Some(daytime_epoch), |_| {});
-    let advance_file = rig.root.join("clock-advance-ms");
-    rig.clock_advance_file = Some(advance_file.clone());
-    set_clock_advance(&advance_file, 0);
-    rig.restart_console_at_epoch();
-    seed_neediness_persona(&rig.root, 2);
-    rig.patch_config(|c| {
+    let mut rig = Rig::configured("cap-reset", Some(daytime_epoch), |c| {
         c["time"] = json!({"zone": "Asia/Shanghai"});
         c["socialV2"]["proactive"] = json!({
             "enabled": true,
@@ -3883,6 +3908,11 @@ fn proactive_unanswered_cap_stops_at_two_and_resets_on_reply_seam3() {
             "probability": 1.0
         });
     });
+    let advance_file = rig.root.join("clock-advance-ms");
+    rig.clock_advance_file = Some(advance_file.clone());
+    set_clock_advance(&advance_file, 0);
+    rig.restart_console_at_epoch();
+    seed_neediness_persona(&rig.root, 2);
     let mut state: Value =
         serde_json::from_slice(&fs::read(rig.root.join("data/social-v2.json")).unwrap()).unwrap();
     state["conversations"][GROUP_KEY]["lastIncomingAt"] = json!(daytime_epoch - 60_000);
@@ -4013,13 +4043,7 @@ fn proactive_unanswered_cap_stops_at_two_and_resets_on_reply_seam3() {
 fn proactive_quiet_hours_and_empty_group_skip_seam3() {
     // 23:30 Asia/Shanghai (15:30 UTC) -> inside quiet hours 23..8
     let quiet_epoch = 1_793_028_600_000; // 2026-10-26 15:30:00 UTC = 2026-10-26 23:30:00 CST
-    let mut rig = Rig::new_with_console_hook("quiet-hours", Some(quiet_epoch), |_| {});
-    let advance_file = rig.root.join("clock-advance-ms");
-    rig.clock_advance_file = Some(advance_file.clone());
-    set_clock_advance(&advance_file, 0);
-    rig.restart_console_at_epoch();
-    seed_neediness_persona(&rig.root, 3);
-    rig.patch_config(|c| {
+    let mut rig = Rig::configured("quiet-hours", Some(quiet_epoch), |c| {
         c["time"] = json!({"zone": "Asia/Shanghai"});
         c["socialV2"]["proactive"] = json!({
             "enabled": true,
@@ -4031,6 +4055,11 @@ fn proactive_quiet_hours_and_empty_group_skip_seam3() {
             "probability": 1.0
         });
     });
+    let advance_file = rig.root.join("clock-advance-ms");
+    rig.clock_advance_file = Some(advance_file.clone());
+    set_clock_advance(&advance_file, 0);
+    rig.restart_console_at_epoch();
+    seed_neediness_persona(&rig.root, 3);
     let mut state: Value =
         serde_json::from_slice(&fs::read(rig.root.join("data/social-v2.json")).unwrap()).unwrap();
     state["conversations"][GROUP_KEY]["lastIncomingAt"] = json!(quiet_epoch - 60_000);
@@ -4061,13 +4090,7 @@ fn proactive_quiet_hours_and_empty_group_skip_seam3() {
 
     // Empty group (no recent non-bot messages and no impressions) must skip reach-out
     let daytime_epoch = 1_793_001_600_000;
-    let mut empty_rig = Rig::new_with_console_hook("empty-group", Some(daytime_epoch), |_| {});
-    let empty_adv = empty_rig.root.join("clock-advance-ms");
-    empty_rig.clock_advance_file = Some(empty_adv.clone());
-    set_clock_advance(&empty_adv, 0);
-    empty_rig.restart_console_at_epoch();
-    seed_neediness_persona(&empty_rig.root, 3);
-    empty_rig.patch_config(|c| {
+    let mut empty_rig = Rig::configured("empty-group", Some(daytime_epoch), |c| {
         c["time"] = json!({"zone": "Asia/Shanghai"});
         c["socialV2"]["proactive"] = json!({
             "enabled": true,
@@ -4077,6 +4100,11 @@ fn proactive_quiet_hours_and_empty_group_skip_seam3() {
             "probability": 1.0
         });
     });
+    let empty_adv = empty_rig.root.join("clock-advance-ms");
+    empty_rig.clock_advance_file = Some(empty_adv.clone());
+    set_clock_advance(&empty_adv, 0);
+    empty_rig.restart_console_at_epoch();
+    seed_neediness_persona(&empty_rig.root, 3);
     empty_rig.model.set_plan(Plan {
         send: Some("有人吗"),
         hold: false,
@@ -4102,13 +4130,7 @@ fn proactive_quiet_hours_and_empty_group_skip_seam3() {
 #[test]
 fn private_chat_neediness_and_unanswered_cap_reset_seam3() {
     let daytime_epoch = 1_793_001_600_000; // 2026-10-26 08:00 UTC (16:00 CST)
-    let mut rig = Rig::new_with_console_hook("private-cap", Some(daytime_epoch), |_| {});
-    let advance_file = rig.root.join("clock-advance-ms");
-    rig.clock_advance_file = Some(advance_file.clone());
-    set_clock_advance(&advance_file, 0);
-    rig.restart_console_at_epoch();
-    seed_neediness_persona(&rig.root, 2);
-    rig.patch_config(|c| {
+    let mut rig = Rig::configured("private-cap", Some(daytime_epoch), |c| {
         c["time"] = json!({"zone": "Asia/Shanghai"});
         c["allow"]["private"] = json!([7001]);
         c["socialV2"]["proactive"] = json!({
@@ -4119,6 +4141,11 @@ fn private_chat_neediness_and_unanswered_cap_reset_seam3() {
             "probability": 1.0
         });
     });
+    let advance_file = rig.root.join("clock-advance-ms");
+    rig.clock_advance_file = Some(advance_file.clone());
+    set_clock_advance(&advance_file, 0);
+    rig.restart_console_at_epoch();
+    seed_neediness_persona(&rig.root, 2);
     let mut state: Value =
         serde_json::from_slice(&fs::read(rig.root.join("data/social-v2.json")).unwrap()).unwrap();
     if let Some(convs) = state["conversations"].as_object_mut() {

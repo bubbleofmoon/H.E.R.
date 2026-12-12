@@ -26,7 +26,7 @@ fn settings_reset_stores_the_default_over_the_file_and_is_audited() {
     assert_eq!(body, json!({"ok": true, "setting": QUIET_KEY, "value": 3000, "revision": 3, "changed": true}));
     assert_eq!(next_use_quiet(&context), Some(3000), "the default wins over the file's value");
     assert_eq!(quiet_view(&context)["stored"], 3000);
-    assert_eq!(file_quiet(&root), Some(3000), "the default is written back into config.json");
+    assert_eq!(file_quiet(&root), Some(9000), "reset does not edit legacy bootstrap values");
     let rows = audit_rows(&root);
     assert_eq!(rows.len(), 3, "{rows:?}");
     assert_eq!((rows[0]["source"].clone(), rows[0]["new"].clone()), (json!("migration"), json!("9000")));
@@ -40,14 +40,14 @@ fn settings_reset_stores_the_default_over_the_file_and_is_audited() {
     assert_eq!(body["changed"], false, "a stored default is not a change");
     assert_eq!(audit_rows(&root).len(), 3);
     // Without a stored value a reset first seeds the file's value, then stores the default over it, so the file's
-    // value stops applying and config.json gets the default.
+    // value stops applying.
     let (fresh_root, fresh) = settings_fixture("settings reset fresh");
     write_config(&fresh_root, |config| config["socialV2"] = json!({"reply": {"wakeQuietMs": 9000}}));
     let (status, body) = post(&fresh, "/api/settings/reset", json!({"setting": QUIET_KEY}));
     assert_eq!(status, 200, "{body}");
     assert_eq!((body["revision"].clone(), body["changed"].clone()), (json!(2), json!(true)));
     assert_eq!(next_use_quiet(&fresh), Some(3000));
-    assert_eq!(file_quiet(&fresh_root), Some(3000));
+    assert_eq!(file_quiet(&fresh_root), Some(9000));
     let rows = audit_rows(&fresh_root);
     assert_eq!((rows[0]["source"].clone(), rows[0]["old"].clone()), (json!("migration"), Value::Null));
     assert_eq!(
@@ -69,8 +69,8 @@ fn settings_reset_of_a_model_id_without_a_default_stores_not_configured_over_the
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, json!({"ok": true, "setting": model.key, "value": null, "revision": 3, "changed": true}));
     assert_eq!(next_use(&context), None, "the missing default wins over the file's value");
-    assert_eq!(stored_config(&root)["harness"]["model"], Value::Null, "a stored null is written back as null");
-    assert_eq!(model.text(&stored_config(&root)), None, "a release without the store reads not configured too");
+    assert_eq!(stored_config(&root)["harness"]["model"], "file-model");
+    assert_eq!(context.load_config_document().unwrap().pointer("/harness/model"), Some(&Value::Null));
     let rows = audit_rows(&root);
     assert_eq!((rows[0]["source"].clone(), rows[0]["new"].clone()), (json!("migration"), json!("\"file-model\"")));
     assert_eq!(
@@ -85,12 +85,12 @@ fn settings_reset_of_a_model_id_without_a_default_stores_not_configured_over_the
     let (status, body) = post(&context, "/api/settings/undo", json!({"entry": entries[0]["entry"]}));
     assert_eq!(status, 200, "{body}");
     assert_eq!(next_use(&context).as_deref(), Some("model-a"), "undoing the reset restores the old value");
-    assert_eq!(stored_config(&root)["harness"]["model"], "model-a", "and writes it back");
+    assert_eq!(stored_config(&root)["harness"]["model"], "file-model");
     let (entries, _) = history_page(&context, "");
     let (status, body) = post(&context, "/api/settings/undo", json!({"entry": entries[0]["entry"]}));
     assert_eq!(status, 200, "undoing the undo stores the missing default again: {body}");
     assert_eq!(next_use(&context), None);
-    assert_eq!(stored_config(&root)["harness"]["model"], Value::Null);
+    assert_eq!(stored_config(&root)["harness"]["model"], "file-model");
 }
 
 #[test]
@@ -145,7 +145,9 @@ fn settings_undo_of_a_first_change_removes_the_stored_value_and_never_reuses_a_r
     let (root, context) = settings_fixture("settings undo first");
     let (status, body) = set_quiet(&context, json!(4500));
     assert_eq!(status, 200, "{body}");
-    assert_eq!(file_quiet(&root), Some(4500), "the change is written back");
+    assert!(stored_config(&root).pointer("/socialV2/reply/wakeQuietMs").is_none());
+    // An external stale edit cannot resurrect the value when undo removes the SQLite row.
+    write_config(&root, |doc| doc["socialV2"] = json!({"reply":{"wakeQuietMs":9000}}));
     let (entries, _) = history_page(&context, "");
     let (status, body) = post(&context, "/api/settings/undo", json!({"entry": entries[0]["entry"]}));
     assert_eq!(status, 200, "{body}");
@@ -153,10 +155,10 @@ fn settings_undo_of_a_first_change_removes_the_stored_value_and_never_reuses_a_r
     assert_eq!(quiet_view(&context)["stored"], Value::Null);
     assert!(
         stored_config(&root).pointer("/socialV2/reply/wakeQuietMs").is_none(),
-        "the undo removed the written-back value from config.json"
+        "undo must remove the stale bootstrap value"
     );
     assert_eq!(next_use_quiet(&context), Some(3000), "the default applies again");
-    assert_eq!(file_quiet(&root), Some(3000), "a release without the store reads the default too");
+    assert_eq!(file_quiet(&root), Some(3000), "the file also resolves to the default");
     let (entries, _) = history_page(&context, "");
     assert_eq!((entries[0]["old"].clone(), entries[0]["new"].clone()), (json!(4500), Value::Null));
     // The next change continues after both recorded changes.
@@ -420,7 +422,7 @@ fn settings_undo_of_a_migration_entry_is_refused_and_revisions_continue_after_th
     assert_eq!(audit_rows(&root).len(), 2, "a refused undo writes nothing");
     assert_eq!(quiet_view(&context)["stored"], 9000);
     assert_eq!(file_quiet(&root), Some(9000), "config.json keeps the owner's value");
-    // A change after the seed: undoing it restores the seeded value, in the store and in config.json.
+    // A change after the seed: undo restores the seeded value in SQLite.
     let (status, body) = set_quiet(&context, json!(4500));
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["revision"], 2, "the seeded value is revision 1");
@@ -429,7 +431,7 @@ fn settings_undo_of_a_migration_entry_is_refused_and_revisions_continue_after_th
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, json!({"ok": true, "entry": entries[0]["entry"], "setting": QUIET_KEY, "stored": 9000}));
     assert_eq!(next_use_quiet(&context), Some(9000));
-    assert_eq!(file_quiet(&root), Some(9000), "config.json holds the restored value");
+    assert_eq!(file_quiet(&root), Some(9000), "the legacy file is unchanged");
     let (status, body) = set_quiet(&context, json!(5000));
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["revision"], 4, "the seed, the change and the undo each took a revision");

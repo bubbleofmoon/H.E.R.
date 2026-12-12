@@ -342,7 +342,7 @@ fn relay(replies: Vec<(u16, String, u64)>) -> (String, Arc<Mutex<Vec<String>>>) 
 }
 
 fn completion(content: &str, finish: &str) -> String {
-    json!({"id":"fixture","object":"chat.completion","created":1,"model":"digest-unit-model",
+    json!({"id":"fixture","object":"chat.completion","created":1,"model":"synthetic-recall-model",
         "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":finish}],
         "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}).to_string()
 }
@@ -356,7 +356,7 @@ fn relay_model_answers_and_classifies_failures_without_provider_text() {
         (200, completion("", "content_filter"), 0),
         (200, completion("[]", "stop"), 3000),
     ]);
-    let (root, context) = fixture(None, json!({"consoleToken":"digest-unit","harness":{"model":"digest-unit-model"},"memory":{"digest":{"timeoutSecs":1}}}), &url);
+    let (root, context) = fixture(None, json!({"consoleToken":"digest-unit","harness":{"model":"synthetic-recall-model"},"memory":{"digest":{"timeoutSecs":1}}}), &url);
     std::fs::write(root.0.join("config/harness-api-key"), "digest-unit-key").unwrap();
     let cfg = context.load_config().unwrap();
     let model = digest_relay_model(&context, &cfg).unwrap();
@@ -724,7 +724,7 @@ fn completion_with_usage(content: &str, prompt_tokens: u32, completion_tokens: u
         "id": "fixture",
         "object": "chat.completion",
         "created": 1,
-        "model": "digest-unit-model",
+        "model": "synthetic-recall-model",
         "choices": [{
             "index": 0,
             "message": {"role": "assistant", "content": content},
@@ -780,7 +780,7 @@ fn seam2_digest_with_fake_relay_writes_inference_cards_with_verbatim_evidence_an
         json!({
             "consoleToken": "digest-unit",
             "ownerQQ": 9001,
-            "harness": {"model": "digest-unit-model"},
+            "harness": {"model": "synthetic-recall-model"},
             "memory": {"cards": {"maxTokens": 50}}
         }),
         &url,
@@ -864,7 +864,7 @@ fn seam2_digest_daily_token_cap_stops_mid_batch_and_resumes_next_day() {
             "consoleToken": "digest-unit",
             "ownerQQ": 9001,
             "time": {"zone": "UTC"},
-            "harness": {"model": "digest-unit-model"},
+            "harness": {"model": "synthetic-recall-model"},
             "memory": {"digest": {"dailyTokenCap": 100}}
         }),
         &url,
@@ -1060,7 +1060,7 @@ fn seam2_digest_writes_dated_events_with_occurred_at_participants_and_source_lin
         json!({
             "consoleToken": "digest-unit",
             "ownerQQ": 9001,
-            "harness": {"model": "digest-unit-model"}
+            "harness": {"model": "synthetic-recall-model"}
         }),
         &url,
     );

@@ -103,7 +103,7 @@ fn ticket219_core_set_reset_and_validation_disclose_no_value() {
 }
 
 #[test]
-fn ticket219_core_overlay_and_mirror_exclude_credentials() {
+fn ticket219_core_overlay_and_bootstrap_exclude_credentials() {
     let (root, context) = settings_fixture("credential projection");
     write_config(&root, |config| config["webSearch"]["apiKey"] = json!("legacy-search-fixture"));
     assert_eq!(put(&context, HARNESS, HARNESS_KEY).0, 200);
@@ -111,12 +111,12 @@ fn ticket219_core_overlay_and_mirror_exclude_credentials() {
     assert_eq!(set_quiet(&context, json!(4510)).0, 200);
     let effective = context.load_config_document().unwrap();
     let mut pending_write = stored_config(&root);
-    crate::settings::mirror_into(&context, &mut pending_write).unwrap();
+    crate::settings::scrub_config_endpoint(&context, &mut pending_write).unwrap();
     let clean = [effective, pending_write, stored_config(&root)].iter().all(|document| {
         document.pointer("/webSearch/apiKey") == Some(&json!("legacy-search-fixture"))
             && document.pointer("/harness/apiKey").is_none()
     });
-    assert!(clean, "credential crossed the configuration overlay or mirror");
+    assert!(clean, "credential crossed the configuration overlay or bootstrap edit");
 }
 
 #[test]
@@ -697,7 +697,7 @@ fn ticket443_r5_scrub_tombstones_leaked_url_after_secret_reset_or_rotation() {
     assert_eq!(url_view["stored"], json!("(hidden)"), "stored must stay hidden tombstone: {url_view}");
     assert!(
         !stored_config(&root).to_string().contains(leaked_tok),
-        "config.json mirror must omit scrubbed /harness/apiBaseUrl"
+        "config.json must omit scrubbed /harness/apiBaseUrl"
     );
     let (entries, _) = history_page(&context, "?setting=harness.apiBaseUrl");
     assert!(!entries.is_empty());
@@ -709,8 +709,8 @@ fn ticket443_r5_scrub_tombstones_leaked_url_after_secret_reset_or_rotation() {
 
 #[test]
 fn ticket443_r6_malformed_config_scrub_never_writes_hidden_and_consecutive_url_undo_is_400() {
-    // 1. Malformed secret-bearing /harness/apiBaseUrl in config.json is scrubbed on write-back,
-    // and write_back never persists "(hidden)" or secret-bearing harness.apiBaseUrl into config.json.
+    // 1. Malformed secret-bearing /harness/apiBaseUrl in config.json is scrubbed on write,
+    // and endpoint scrub never persists "(hidden)" or secret-bearing harness.apiBaseUrl into config.json.
     let (root, context) = settings_fixture("ticket443 r6 malformed config scrub");
     let tok = "fixture-r6-malformed-tok";
     write_config(&root, |cfg| {
@@ -720,23 +720,23 @@ fn ticket443_r6_malformed_config_scrub_never_writes_hidden_and_consecutive_url_u
     let after_secret = stored_config(&root);
     assert!(
         after_secret.pointer("/harness/apiBaseUrl").is_none(),
-        "write-back must scrub malformed secret-bearing /harness/apiBaseUrl: {after_secret}"
+        "startup must scrub malformed secret-bearing /harness/apiBaseUrl: {after_secret}"
     );
     assert!(
         !after_secret.to_string().contains(tok) && !after_secret.to_string().contains("(hidden)"),
         "config.json must never retain secret or (hidden): {after_secret}"
     );
 
-    // Even if a stored row somehow holds "(hidden)" (or a leaked URL), write_back removes /harness/apiBaseUrl.
+    // Even if a stored row somehow holds "(hidden)" (or a leaked URL), endpoint scrub removes /harness/apiBaseUrl.
     write_config(&root, |cfg| {
         cfg["harness"] = json!({"apiBaseUrl": "https://stale.example.test/v1"});
     });
     StoreProbe::at(&root.0).insert_value("harness.apiBaseUrl", &json!("(hidden)").to_string());
-    crate::settings::write_back(&context).unwrap();
+    context.migrate_settings_from_config_json().unwrap();
     let after_wb = stored_config(&root);
     assert!(
         after_wb.pointer("/harness/apiBaseUrl").is_none() && !after_wb.to_string().contains("(hidden)"),
-        "write_back must never write (hidden) into config.json: {after_wb}"
+        "endpoint scrub must never write (hidden) into config.json: {after_wb}"
     );
 
     // 2. Two consecutive credential-bearing URLs followed by saving the secret: undo of latest entry returns 400, not 409.
@@ -757,8 +757,8 @@ fn ticket443_r6_malformed_config_scrub_never_writes_hidden_and_consecutive_url_u
 }
 
 #[test]
-fn ticket443_r7_mirror_into_and_write_back_scrub_trailing_slash_secret_raw_url() {
-    let (root, context) = settings_fixture("ticket443 r7 raw trailing slash mirror scrub");
+fn ticket443_r7_migration_and_bootstrap_edits_scrub_trailing_slash_secret_raw_url() {
+    let (root, context) = settings_fixture("ticket443 r7 raw trailing slash endpoint scrub");
     let slash_key = "fixture-r7-slash/";
     let raw_leaked = format!("https://api.example.com/{slash_key}");
     assert_eq!(set_quiet(&context, json!(4500)).0, 200);
@@ -768,28 +768,28 @@ fn ticket443_r7_mirror_into_and_write_back_scrub_trailing_slash_secret_raw_url()
         cfg["harness"] = json!({"apiBaseUrl": raw_leaked});
     });
 
-    crate::settings::write_back(&context).unwrap();
+    context.migrate_settings_from_config_json().unwrap();
     let after_wb = stored_config(&root);
     assert!(
         after_wb.pointer("/harness/apiBaseUrl").is_none() && !after_wb.to_string().contains(slash_key),
-        "write_back must not mirror or retain raw trailing-slash secret url: {after_wb}"
+        "endpoint scrub must not retain raw trailing-slash secret url: {after_wb}"
     );
 
     let mut candidate_doc = stored_config(&root);
     candidate_doc["harness"] = json!({"apiBaseUrl": raw_leaked});
-    crate::settings::mirror_into(&context, &mut candidate_doc).unwrap();
+    crate::settings::scrub_config_endpoint(&context, &mut candidate_doc).unwrap();
     assert!(
         candidate_doc.pointer("/harness/apiBaseUrl").is_none()
             && !candidate_doc.to_string().contains(slash_key),
-        "mirror_into must scrub raw trailing-slash secret url from document: {candidate_doc}"
+        "scrub_config_endpoint must scrub raw trailing-slash secret url from document: {candidate_doc}"
     );
 
     let mut clean_doc = stored_config(&root);
-    crate::settings::mirror_into(&context, &mut clean_doc).unwrap();
+    crate::settings::scrub_config_endpoint(&context, &mut clean_doc).unwrap();
     assert!(
         clean_doc.pointer("/harness/apiBaseUrl").is_none()
             && !clean_doc.to_string().contains(slash_key),
-        "mirror_into must not re-insert suppressed raw trailing-slash url: {clean_doc}"
+        "scrub_config_endpoint must not re-insert suppressed raw trailing-slash url: {clean_doc}"
     );
 }
 
@@ -838,8 +838,8 @@ fn ticket443_r8_seed_trailing_slash_secret_scrubs_row_and_migration() {
 }
 
 #[test]
-fn ticket443_r8_mirror_into_fails_closed_on_malformed_stored_endpoint() {
-    let (root, context) = settings_fixture("ticket443 r8 mirror_into fail closed");
+fn ticket443_r8_scrub_config_endpoint_fails_closed_on_malformed_stored_endpoint() {
+    let (root, context) = settings_fixture("ticket443 r8 scrub_config_endpoint fail closed");
     assert_eq!(set_quiet(&context, json!(4500)).0, 200);
     assert_eq!(put(&context, HARNESS, "fixture-r8-db-secret").0, 200);
     // Corrupt stored harness.apiBaseUrl row to non-string JSON so EndpointWriteGuard errors.
@@ -847,8 +847,8 @@ fn ticket443_r8_mirror_into_fails_closed_on_malformed_stored_endpoint() {
     let mut doc = stored_config(&root);
     doc["notes"] = json!("benign-edit");
     assert!(
-        crate::settings::mirror_into(&context, &mut doc).is_err(),
-        "mirror_into must fail closed instead of returning Ok(false) on errored EndpointWriteGuard"
+        crate::settings::scrub_config_endpoint(&context, &mut doc).is_err(),
+        "scrub_config_endpoint must fail closed instead of returning Ok(false) on errored EndpointWriteGuard"
     );
     assert!(
         crate::config_tx::write_selected_config_text(&context, &doc.to_string()).is_err(),
@@ -949,12 +949,12 @@ fn ticket443_r9_trailing_slash_secret_matches_embedded_path_segment() {
     assert_eq!(set_quiet(&context, json!(4600)).0, 200);
     assert!(
         stored_config(&root).pointer("/harness/apiBaseUrl").is_none(),
-        "write_back must scrub embedded stripped trailing-slash secret url from config.json"
+        "endpoint scrub must scrub embedded stripped trailing-slash secret url from config.json"
     );
 }
 
 #[test]
-fn ticket443_r9_non_string_malformed_config_endpoint_scrubbed_by_write_back_and_mirror_into() {
+fn ticket443_r9_non_string_malformed_config_endpoint_scrubbed_by_migration_and_bootstrap_edits() {
     let (root, context) = settings_fixture("ticket443 r9 non-string config endpoint");
     let tok = "fixture-r9-arr-tok";
     assert_eq!(put(&context, HARNESS, tok).0, 200);
@@ -964,15 +964,15 @@ fn ticket443_r9_non_string_malformed_config_endpoint_scrubbed_by_write_back_and_
     assert_eq!(set_quiet(&context, json!(4700)).0, 200);
     assert!(
         stored_config(&root).pointer("/harness/apiBaseUrl").is_none(),
-        "write_back must scrub non-string credential-bearing /harness/apiBaseUrl"
+        "endpoint scrub must scrub non-string credential-bearing /harness/apiBaseUrl"
     );
 
     let mut doc = stored_config(&root);
     doc["harness"] = json!({"apiBaseUrl": {"nested": tok}});
-    assert!(crate::settings::mirror_into(&context, &mut doc).unwrap());
+    assert!(crate::settings::scrub_config_endpoint(&context, &mut doc).unwrap());
     assert!(
         doc.pointer("/harness/apiBaseUrl").is_none(),
-        "mirror_into must scrub non-string object credential-bearing /harness/apiBaseUrl"
+        "scrub_config_endpoint must scrub non-string object credential-bearing /harness/apiBaseUrl"
     );
 }
 
@@ -1037,20 +1037,20 @@ fn ticket443_r10_legacy_trailing_slash_scrub_records_canonical_hash() {
 }
 
 #[test]
-fn ticket443_r10_json_escape_bypass_and_undo_scrubs_config_when_write_back_blocked() {
+fn ticket443_r10_json_escape_bypass_and_undo_scrubs_config_when_unrelated_parent_blocked() {
     let (root, context) = settings_fixture("ticket443 r10 json escape and undo");
     let esc_tok = "fixture-r10-esc\"tok";
     assert_eq!(put(&context, HARNESS, esc_tok).0, 200);
     // (a) JSON escape inside non-string object/array must still be scrubbed.
     let mut doc = stored_config(&root);
     doc["harness"] = json!({"apiBaseUrl": {"nested": [esc_tok]}});
-    assert!(crate::settings::mirror_into(&context, &mut doc).unwrap());
+    assert!(crate::settings::scrub_config_endpoint(&context, &mut doc).unwrap());
     assert!(
         doc.pointer("/harness/apiBaseUrl").is_none(),
-        "mirror_into must scrub non-string object/array containing escaped secret"
+        "scrub_config_endpoint must scrub non-string object/array containing escaped secret"
     );
 
-    // (b) When write_back_values fails (blocked parent), undo() restoring None on another setting
+    // (b) When an unrelated parent is blocked, undo() restoring None on another setting
     // still scrubs leaked /harness/apiBaseUrl from config.json via remove_from_config.
     assert_eq!(set_quiet(&context, json!(4500)).0, 200);
     assert_eq!(
@@ -1064,11 +1064,11 @@ fn ticket443_r10_json_escape_bypass_and_undo_scrubs_config_when_write_back_block
         cfg["harness"] = json!({"apiBaseUrl": format!("https://api.example.com/{esc_tok}")});
     });
     let (st, reply) = post(&context, "/api/settings/undo", json!({"entry": max_steps_entry}));
-    assert_eq!(st, 200, "undo must succeed with mirrorError warning: {reply}");
-    assert!(reply["mirrorError"].as_str().is_some());
+    assert_eq!(st, 200, "{reply}");
+    assert!(reply.get("mirrorError").is_none());
     assert!(
         stored_config(&root).pointer("/harness/apiBaseUrl").is_none(),
-        "remove_from_config inside undo must scrub leaked /harness/apiBaseUrl even when post-commit write_back is blocked"
+        "remove_from_config inside undo must scrub leaked /harness/apiBaseUrl even when an unrelated parent is blocked"
     );
 }
 
@@ -1304,7 +1304,7 @@ fn ticket443_r12_rotating_or_resetting_secret_scrubs_outgoing_leaked_endpoint() 
 }
 
 #[test]
-fn ticket443_r12_pinned_ro_503_mirrors_config_and_retry_completes_physical_cleanup() {
+fn ticket443_r12_pinned_ro_503_scrubs_config_and_retry_completes_physical_cleanup() {
     let (root, context) = settings_fixture("ticket443 r12 pinned ro 503");
     let tok = "fixture-r12-pin-tok";
     let wal_host = "ro-503-r12.example.test";
@@ -1313,7 +1313,8 @@ fn ticket443_r12_pinned_ro_503_mirrors_config_and_retry_completes_physical_clean
         post(&context, "/api/settings/set", json!({"setting": "harness.apiBaseUrl", "value": leaked_url})).0,
         200
     );
-    assert_eq!(stored_config(&root).pointer("/harness/apiBaseUrl"), Some(&json!(leaked_url)));
+    // Simulate a legacy file left behind by an interrupted startup migration.
+    write_config(&root, |cfg| cfg["harness"]["apiBaseUrl"] = json!(leaked_url));
 
     let db_path = root.0.join("data/settings.db");
     let ro = rusqlite::Connection::open_with_flags(
@@ -1324,12 +1325,12 @@ fn ticket443_r12_pinned_ro_503_mirrors_config_and_retry_completes_physical_clean
     let ro_tx = ro.unchecked_transaction().unwrap();
     let _: i64 = ro_tx.query_row("SELECT count(*) FROM settings", [], |r| r.get(0)).unwrap();
 
-    // While RO transaction pins WAL, put must return 503 AFTER mirroring scrubbed config.json.
+    // While RO transaction pins WAL, put must return 503 after scrubbing config.json.
     let (st1, _) = put(&context, HARNESS, tok);
     assert_eq!(st1, 503, "pinned RO snapshot must cause 503 when physical cleanup cannot truncate WAL");
     assert!(
         stored_config(&root).pointer("/harness/apiBaseUrl").is_none(),
-        "503 from failed physical cleanup must still mirror scrubbed config.json"
+        "503 from failed physical cleanup must still scrub config.json"
     );
 
     // Release RO snapshot and retry exact same save: durable pending marker completes VACUUM + TRUNCATE.
@@ -1372,7 +1373,7 @@ fn ticket443_r12_remove_from_config_always_scrubs_leaked_endpoint() {
         cfg["harness"]["apiBaseUrl"] = json!(leaked_cfg);
     });
 
-    // Abort right after remove_from_config runs (before commit/mirror_after_commit) to verify remove_from_config itself scrubbed config.json.
+    // Abort right after remove_from_config runs (before commit) to verify remove_from_config itself scrubbed config.json.
     crate::settings::PANIC_BEFORE_COMMIT.with(|p| p.set(true));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::settings::undo(&context, entry, "fixture-admin", &|_| Ok(()))
@@ -1471,7 +1472,8 @@ fn ticket443_r14_guarded_409_commits_leaked_endpoint_scrub() {
         post(&context, "/api/settings/set", json!({"setting": "harness.apiBaseUrl", "value": leaked_url})).0,
         200
     );
-    assert_eq!(stored_config(&root).pointer("/harness/apiBaseUrl"), Some(&json!(leaked_url)));
+    // Simulate a legacy file left behind by an interrupted startup migration.
+    write_config(&root, |cfg| cfg["harness"]["apiBaseUrl"] = json!(leaked_url));
 
     // Guarded save with mismatched expectedEndpoint must return 409 without saving harness.apiKey,
     // yet MUST commit the scrub, scrub config.json, purge raw settings.db bytes, and block repost.

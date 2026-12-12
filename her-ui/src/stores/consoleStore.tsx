@@ -847,14 +847,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const res = await saveSettingValue(setting, value, confirm, expectedEndpoint);
       await refreshLiveData();
       setSettingsMutationSeq((s) => s + 1);
-      const mirrorErr = typeof res.mirrorError === 'string' && res.mirrorError ? res.mirrorError : null;
-      const wakeErr =
-        typeof res.wakeRefreshError === 'string' && res.wakeRefreshError
-          ? res.wakeRefreshError
-          : null;
-      const warn = [mirrorErr, wakeErr].filter(Boolean).join('；');
-      if (warn) {
-        pushToast(`已保存设置 ${setting}（写回警告：${warn}）`, 'warn');
+      if (typeof res.wakeRefreshError === 'string' && res.wakeRefreshError) {
+        pushToast(`已保存设置 ${setting}（唤醒计划刷新失败：${res.wakeRefreshError}）`, 'warn');
       } else {
         pushToast(`已保存设置 ${setting}`, 'success');
       }
@@ -867,14 +861,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const res = await resetSettingValue(setting, confirm);
       await refreshLiveData();
       setSettingsMutationSeq((s) => s + 1);
-      const mirrorErr = typeof res.mirrorError === 'string' && res.mirrorError ? res.mirrorError : null;
-      const wakeErr =
-        typeof res.wakeRefreshError === 'string' && res.wakeRefreshError
-          ? res.wakeRefreshError
-          : null;
-      const warn = [mirrorErr, wakeErr].filter(Boolean).join('；');
-      if (warn) {
-        pushToast(`已恢复默认设置 ${setting}（写回警告：${warn}）`, 'warn');
+      if (typeof res.wakeRefreshError === 'string' && res.wakeRefreshError) {
+        pushToast(`已恢复默认设置 ${setting}（唤醒计划刷新失败：${res.wakeRefreshError}）`, 'warn');
       } else {
         pushToast(`已恢复默认设置 ${setting}`, 'success');
       }

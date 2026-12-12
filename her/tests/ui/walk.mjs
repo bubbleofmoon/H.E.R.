@@ -1297,21 +1297,51 @@ export const walks = {
     },
     older: async ({ page, api }) => {
       for (let i = 0; i < 55; i++) {
-        await api('/api/socialV2/config', { autoReplyCheckMs: 4000 + i });
+        await api('/api/socialV2/config', { initialPromptMaxChars: 4000 + i });
       }
       await click(page, page.getByRole('button', { name: '刷新视图' }), 'GET', '/api/audit/recent');
       await usable(page.locator('table tbody tr').first());
       await click(page, page.getByRole('button', { name: /加载更多历史记录/ }), 'GET', /^\/api\/audit\/recent\?limit=100$/);
     },
-    undo: async ({ page }) => {
-      const inspectBtn = page.getByRole('button', { name: '检视 / 撤销' }).first();
-      await usable(inspectBtn, true);
-      await inspectBtn.click();
+    undo: async ({ page, api }) => {
       const drawer = inspectorDrawer(page);
-      await usable(drawer);
-      await clickConfirm(page, drawer.getByRole('button', { name: '撤销该变更' }), 'POST', '/api/audit/undo', 200, /确认撤销/);
-      await drawer.getByRole('button', { name: '关闭抽屉' }).click().catch(() => {});
-      await drawer.waitFor({ state: 'hidden', timeout: 5000 });
+      const undo = drawer.getByRole('button', { name: '撤销该变更' });
+      const closeAfterUndo = async () => {
+        await usable(drawer.getByText('撤销已执行'));
+        await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+        await drawer.waitFor({ state: 'hidden', timeout: 5000 });
+      };
+
+      const fileRow = page.locator('table tbody tr').filter({ hasText: '/api/socialV2/config' }).first();
+      await fileRow.getByRole('button', { name: '检视 / 撤销' }).click();
+      const fileUndo = await clickConfirm(page, undo, 'POST', '/api/audit/undo', 200, /确认撤销/);
+      assert.deepEqual(fileUndo.restored, ['config/config.json']);
+      await closeAfterUndo();
+
+      const key = 'security.interceptNotify';
+      const currentValue = async () => (await api('/api/settings')).settings.find(s => s.key === key).value;
+      const before = await currentValue();
+      assert.equal(typeof before, 'boolean');
+      await api('/api/security', { interceptNotify: !before, confirm: true });
+      assert.equal(await currentValue(), !before);
+      const recent = await click(page, page.getByRole('button', { name: '刷新视图' }), 'GET', '/api/audit/recent');
+      const entry = recent.entries.find(e => e.path === '/api/security' && e.method === 'POST');
+      assert.equal(entry.version, 2);
+      assert.deepEqual(entry.files, []);
+      assert.deepEqual(entry.settingsChanges.map(change => change.key), [key]);
+
+      await page.getByPlaceholder('搜索路径、ID、对象或报错…').fill(entry.id);
+      await page.getByRole('button', { name: '可撤销', exact: true }).click();
+      await page.getByRole('button', { name: '检视 / 撤销' }).click();
+      await usable(drawer.getByText(key, { exact: true }));
+      await allowHttpErrors(page, [409], () => clickConfirm(page, undo, 'POST', '/api/audit/undo', 409,
+        /确认撤销/, request => assert.deepEqual(request.postDataJSON(), { id: entry.id })), '/api/audit/undo');
+      assert.equal(await currentValue(), !before);
+      const policyUndo = await observe(page, 'POST', '/api/audit/undo', () => confirmDialog(page, /强制确认撤销/),
+        200, true, request => assert.deepEqual(request.postDataJSON(), { id: entry.id, confirm: true }));
+      assert.deepEqual(policyUndo.restored, []);
+      await closeAfterUndo();
+      assert.equal(await currentValue(), before);
     },
     'turns-stuck': async ({ page }) => {
       await switchTab(page, '恢复与中断记录');

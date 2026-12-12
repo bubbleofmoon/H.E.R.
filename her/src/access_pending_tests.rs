@@ -1,4 +1,4 @@
-// #192 console tests: an access change records its revocation before it writes `config.json`; a revocation cut off by
+// #192 console tests: an access change records its revocation before its store commit; a revocation cut off by
 // a crash (or a failed step) is finished at console start or before the next access change, by its recorded policies.
 use super::*;
 
@@ -70,7 +70,8 @@ fn t192_a_crash_between_the_write_and_the_revocation_is_finished_at_console_star
         "a runtime without the record has nothing pending"
     );
     assert!(crash_after_write(&context, || conversation_scope_change(&context, GROUP, "remove")), "the change stopped after its write");
-    assert_eq!(file(&root)["allow"]["groups"], json!([]), "the configuration write happened");
+    assert_eq!(context.load_config().unwrap()["allow"]["groups"], json!([]), "the policy commit happened");
+    assert_eq!(file(&root)["allow"]["groups"], json!([420042]), "the file stayed intact");
     assert_eq!(conversation_token(&context, GROUP).unwrap().as_deref(), Some(OLD_TOKEN), "the crash came before the revocation");
     let recorded = pending(&root);
     assert_eq!(recorded.len(), 1, "the revocation was recorded before the write: {recorded:?}");
@@ -104,7 +105,7 @@ fn t192_a_whitelist_write_and_an_audit_undo_cut_off_after_their_write_are_finish
     crate::settings::reset(&context, "rollout.rustGroups", "administrator").unwrap();
     let body = json!({"allow": {"groups": [], "private": []}, "confirm": true}).to_string();
     assert!(crash_after_write(&context, || access::whitelist_post(&context, &body)), "the whitelist write stopped after its write");
-    assert_eq!(file(&root)["allow"]["groups"], json!([]));
+    assert_eq!(context.load_config().unwrap()["allow"]["groups"], json!([]));
     assert_eq!(conversation_token(&context, GROUP).unwrap().as_deref(), Some(OLD_TOKEN));
     assert_eq!(pending(&root).len(), 1, "the whitelist write recorded its revocation first");
     // The next access change finishes it before its own write.
@@ -135,7 +136,7 @@ fn t192_a_whitelist_write_and_an_audit_undo_cut_off_after_their_write_are_finish
         .to_string();
     let undo = json!({"id": id, "confirm": true}).to_string();
     assert!(crash_after_write(&context, || audit_undo(&context, &undo)), "the undo stopped after its write");
-    assert!(!file(&root)["allow"]["groups"].as_array().unwrap().contains(&json!(420044)), "the undo wrote the restored configuration");
+    assert!(!crate::social_state::inbound_admitted(&context.load_config().unwrap(), "group:420044"), "the undo restored the policy");
     let recorded = pending(&root);
     assert_eq!(recorded.len(), 1, "{recorded:?}");
     assert_eq!(recorded[0]["why"], "audit-undo");
@@ -236,55 +237,18 @@ fn t192_console_start_keeps_the_record_while_the_interaction_gate_is_busy() {
     assert!(pending(&root).is_empty());
 }
 
-/// Fail the `nth` guarded-write step named `failing` on this thread. A first change of the allow list writes, in
-/// order: the pending record, the settings store's `config.json.pre-settings` copy, the store's write-back of
-/// `config.json` and the change's own `config.json` (#154).
-fn fail_config_write_at(failing: &'static str, nth: u32) {
-    let mut seen = 0u32;
-    crate::guarded_file::STEP_HOOK.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(move |step: &'static str| -> std::io::Result<()> {
-            if step == failing {
-                seen += 1;
-                if seen == nth {
-                    return Err(std::io::Error::other("t192: injected write failure"));
-                }
-            }
-            Ok(())
-        }))
-    });
-}
-
-fn clear_write_failures() {
-    crate::guarded_file::STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
-}
-
 #[test]
-fn t192_a_failed_config_write_keeps_its_revocation_unless_nothing_was_published() {
-    let (root, context) = admitted("t192 failed write");
-    let config = root.0.join("config/config.json");
-    let before = std::fs::read(&config).unwrap();
-    // Before the store takes the change (the pre-settings copy's temporary file sync): nothing changed, so nothing stays
-    // pending.
-    fail_config_write_at("temp/sync", 2);
+fn t192_a_refused_store_commit_clears_the_pending_revocation() {
+    let (root, context) = admitted("t192 failed policy write");
+    let before = file(&root);
+    crate::settings::FAIL_BEFORE_AUDIT.with(|fail| fail.set(true));
     let refused = conversation_scope_change(&context, GROUP, "remove");
-    clear_write_failures();
-    assert!(refused.is_err(), "{refused:?}");
-    assert_eq!(std::fs::read(&config).unwrap(), before, "nothing was published");
-    assert!(pending(&root).is_empty(), "a write that never landed leaves nothing pending");
-    // After the store committed the change (the change's own `config.json` folder sync): the new policy is in force, so
-    // its revocation stays pending.
-    fail_config_write_at("dir/sync", 4);
-    let failed = conversation_scope_change(&context, GROUP, "remove");
-    clear_write_failures();
-    let error = failed.unwrap_err();
-    assert!(error.1.contains("revocation stays pending"), "{error:?}");
-    assert_eq!(file(&root)["allow"]["groups"], json!([]), "the configuration was published");
+    crate::settings::FAIL_BEFORE_AUDIT.with(|fail| fail.set(false));
+    assert_eq!(refused.unwrap_err().0, 503);
+    assert_eq!(file(&root), before);
+    assert!(crate::social_state::inbound_admitted(&context.load_config().unwrap(), GROUP));
     assert_eq!(conversation_token(&context, GROUP).unwrap().as_deref(), Some(OLD_TOKEN));
-    assert_eq!(pending(&root).len(), 1, "the published change keeps its pending revocation");
-    let (revoked, failures) = crate::social_state::finish_pending_revocations(&context).unwrap();
-    assert_eq!((revoked, failures), (vec![GROUP.to_string()], Vec::<String>::new()));
-    assert_ne!(conversation_token(&context, GROUP).unwrap().as_deref(), Some(OLD_TOKEN));
-    assert!(pending(&root).is_empty());
+    assert!(pending(&root).is_empty(), "a write that never landed leaves nothing pending");
 }
 
 #[test]

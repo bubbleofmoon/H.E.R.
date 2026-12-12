@@ -141,7 +141,7 @@ fn toggle(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
             let last_audit = crate::settings::history(context, Some(entry.id), None, None)
                 .ok()
                 .and_then(|h| h["entries"].as_array().and_then(|a| a.first().cloned()));
-            let mut reply = json!({
+            let reply = json!({
                 "ok": true,
                 "id": entry.id,
                 "enabled": enabled,
@@ -149,9 +149,6 @@ fn toggle(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
                 "revision": applied.revision,
                 "rule": rule_view(entry, &cfg, last_audit.as_ref()),
             });
-            if let Some(error) = applied.mirror_error {
-                reply["mirrorError"] = json!(error);
-            }
             Ok(reply)
         })
     })

@@ -753,18 +753,15 @@ impl ModelRoute {
             .to_string();
         let endpoint = crate::runtime::model_openai_endpoint(origin);
         let credentials = snapshot.all_secrets;
-        if order.iter().any(|spec| {
-            credentials
-                .iter()
-                .any(|secret| !secret.is_empty() && spec.model.contains(secret))
-        }) {
+        let shown = |text: &str| redact_credentials_and_hashes(text, &credentials, &snapshot.known_secret_hashes);
+        if order.iter().any(|spec| shown(&spec.model) != spec.model) {
             return Err("harness route model contains a credential".into());
         }
         let routes = order
             .into_iter()
             .map(|spec| Route {
-                id: redact_credentials(&spec.id, &credentials),
-                model: redact_credentials(&spec.model, &credentials),
+                id: shown(&spec.id),
+                model: spec.model.clone(),
                 target: ServiceTarget {
                     model: ModelIden::new(AdapterKind::OpenAI, spec.model.clone()),
                     endpoint: Endpoint::from_owned(endpoint.clone()),

@@ -818,10 +818,6 @@ pub fn run_cli(args: &[String]) -> i32 {
         Ok(context) => context,
         Err(error) => { eprintln!("[supervisor] {error}"); return 2; }
     };
-    let cfg = match context.load_config() {
-        Ok(cfg) => cfg,
-        Err(error) => { eprintln!("[supervisor] {error}"); return 2; }
-    };
     let gate = match owner_gate(&context, OwnerRole::Supervisor.lock_file()) {
         Ok(gate) => gate,
         Err(error) => { eprintln!("[supervisor] {error}"); return 3; }
@@ -835,6 +831,13 @@ pub fn run_cli(args: &[String]) -> i32 {
         other => { eprintln!("[supervisor] ownership unavailable: {other:?}"); return 3; }
     };
     crate::runtime::sweep_stale_temps(&context);
+    let cfg = match context
+        .migrate_settings_from_config_json()
+        .and_then(|_| context.load_config_requiring_settings())
+    {
+        Ok(cfg) => cfg,
+        Err(error) => { eprintln!("[supervisor] {error}"); return 2; }
+    };
     crate::backup::sweep_stale_scratch(&context, &cfg);
     if let Err((_, error)) = crate::evolution_store::import_legacy_if_present(&context) {
         eprintln!("[supervisor] {error}");

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { InspectorTarget } from '../catalog/navigation';
 import { ConsoleProvider, useConsole } from '../stores/consoleStore';
 import { InspectorDrawer } from './InspectorDrawer';
-import { ConfirmModal } from './Primitives';
+import { ConfirmModal, ToastHost } from './Primitives';
 
 const InspectorProbe: React.FC<{ target: InspectorTarget }> = ({ target }) => {
   const { setInspector } = useConsole();
@@ -26,6 +26,46 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('reports a wake plan refresh failure after a successful save or reset', async () => {
+    const key = 'wake.batchWindowMs';
+    let value = 8000;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/api/auth/status') {
+        return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
+      }
+      if (input === '/api/settings') {
+        return Response.json({
+          ok: true,
+          settings: [{
+            key, label: '批处理窗口', hint: '', group: 'wake', applies: 'next wake',
+            value, default: 8000, kind: { type: 'integer', min: 1000, max: 120_000 },
+          }],
+        });
+      }
+      if (input === '/api/settings/set' || input === '/api/settings/reset') {
+        value = input === '/api/settings/reset' ? 8000 : JSON.parse(String(init?.body)).value;
+        return Response.json({ ok: true, value, wakeRefreshError: 'wake plan unavailable' });
+      }
+      return Response.json({ ok: true });
+    });
+    render(
+      <ConsoleProvider>
+        <InspectorProbe target={{ kind: 'setting', key }} />
+        <ToastHost />
+      </ConsoleProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'open' }));
+    const field = await screen.findByRole('spinbutton');
+    fireEvent.change(field, { target: { value: '9000' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText(/已保存设置.*唤醒计划刷新失败.*wake plan unavailable/)).toBeInTheDocument();
+    expect(field).toHaveValue(9000);
+    fireEvent.click(screen.getByRole('button', { name: '恢复默认' }));
+    expect(await screen.findByText(/已恢复默认设置.*唤醒计划刷新失败.*wake plan unavailable/)).toBeInTheDocument();
+    expect(field).toHaveValue(8000);
   });
 
   it('saves a dirty setting inspector on Ctrl+S', async () => {

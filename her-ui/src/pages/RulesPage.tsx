@@ -150,11 +150,7 @@ export const RulesPage: React.FC = () => {
         setRules((prev) => prev.map((item) => (item.id === rule.id ? res.rule : item)));
         await loadRules();
         await refreshLiveData();
-        if (res.mirrorError) {
-          pushToast(`已写入规则开关，但同步主配置失败：${res.mirrorError}`, 'warn');
-        } else {
-          pushToast(`${rule.label} 已${nextEnabled ? '开启' : '关闭'}`, 'success');
-        }
+        pushToast(`${rule.label} 已${nextEnabled ? '开启' : '关闭'}`, 'success');
       } catch (err) {
         const msg = formatErrorMessage(err, `切换规则「${rule.label}」失败`);
         if (rethrow) {

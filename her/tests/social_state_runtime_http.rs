@@ -1371,14 +1371,17 @@ fn t198_console_serve_repairs_pending_revocation_in_background() {
     let old_agent_token = "synthetic-t198-old-agent-token-abcdefghij";
     let profile_root = prepare_root(&root, "T198", console_token, old_agent_token, false);
     let (port, _) = reserve_ports();
-    let mut console = ConsoleProcess::start(&root, port, &profile_root);
-
-    // While the console keeps running, simulate a crashed CLI access removal:
-    // config.json already dropped KEY from allow.groups, and data/access-revocations-pending.json
-    // records the unfinished revocation.
+    // Seed the committed policy at startup, with the old token still present.
     let mut cfg = read_json_file(&root.join("config/config.json"));
     cfg["allow"]["groups"] = json!([]);
     write_json_file(&root.join("config/config.json"), &cfg);
+    let mut console = ConsoleProcess::start(&root, port, &profile_root);
+
+    // Publish the unfinished revocation only after startup to exercise the background repair.
+    assert_eq!(
+        read_json_file(&root.join("data/social-v2.json"))["conversations"][KEY]["agentToken"],
+        old_agent_token
+    );
     write_json_file(
         &root.join("data/access-revocations-pending.json"),
         &json!({

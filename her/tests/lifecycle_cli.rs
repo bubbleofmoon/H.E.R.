@@ -1,5 +1,8 @@
 //! Ticket 27: `her lifecycle` and `her tasks` through the real binary on a synthetic root.
 
+#[path = "../src/settings/probe.rs"]
+#[allow(dead_code)]
+mod probe;
 use support::install_root;
 mod support;
 
@@ -722,9 +725,9 @@ fn t186_conversation_admit_and_remove_through_her_cli() {
     )
     .unwrap();
     let cli = env!("CARGO_BIN_EXE_her-cli");
-    let config = || -> Value {
-        serde_json::from_slice(&std::fs::read(dir.join("config/config.json")).unwrap()).unwrap()
-    };
+    let store = probe::StoreProbe::at(&dir);
+    let setting =
+        |key: &str| -> Value { serde_json::from_str(&store.value(key).unwrap()).unwrap() };
     let before = std::fs::read(dir.join("config/config.json")).unwrap();
     assert_eq!(
         run_image(cli, &["conversation", "admit", "group:420043"], &dir).0,
@@ -771,12 +774,9 @@ fn t186_conversation_admit_and_remove_through_her_cli() {
         reply["liveRestart"]["state"], "none",
         "no live process runs: {reply}"
     );
+    assert_eq!(setting("allow.groups"), serde_json::json!([420042, 420043]));
     assert_eq!(
-        config()["allow"]["groups"],
-        serde_json::json!([420042, 420043])
-    );
-    assert_eq!(
-        config()["rollout"]["rustGroups"],
+        setting("rollout.rustGroups"),
         serde_json::json!(["group:420042", "group:420043"])
     );
     let (code, reply, error) = run_image(
@@ -790,10 +790,14 @@ fn t186_conversation_admit_and_remove_through_her_cli() {
         serde_json::json!(["group:420042"]),
         "{reply}"
     );
-    assert_eq!(config()["allow"]["groups"], serde_json::json!([420043]));
+    assert_eq!(setting("allow.groups"), serde_json::json!([420043]));
     assert_eq!(
-        config()["rollout"]["rustGroups"],
+        setting("rollout.rustGroups"),
         serde_json::json!(["group:420043"])
+    );
+    assert_eq!(
+        std::fs::read(dir.join("config/config.json")).unwrap(),
+        before
     );
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -810,7 +814,10 @@ fn supervisor_startup_sweeps_stale_backup_scratch_dirs_without_creating_missing_
         }
     }
 
-    let wait_supervisor_held = |dir: &Path| -> KillOnDrop {
+    let wait_for_startup_sweep = |dir: &Path| -> KillOnDrop {
+        // Ownership precedes migration and the sweep. The task store opens after both.
+        let tasks = dir.join("data/tasks");
+        assert!(!tasks.exists());
         let child = hidden_command(env!("CARGO_BIN_EXE_her"))
             .args(["supervise", "--runtime-root"])
             .arg(dir)
@@ -823,15 +830,15 @@ fn supervisor_startup_sweeps_stale_backup_scratch_dirs_without_creating_missing_
         loop {
             assert!(
                 supervisor.0.try_wait().unwrap().is_none(),
-                "supervisor exited before taking ownership"
+                "supervisor exited during startup"
             );
             let (_, status, _) = run(&["lifecycle", "status"], dir);
-            if status["owners"]["supervisor"]["state"] == "held" {
+            if status["owners"]["supervisor"]["state"] == "held" && tasks.is_dir() {
                 return supervisor;
             }
             assert!(
                 Instant::now() < deadline,
-                "supervisor did not take ownership: {status}"
+                "supervisor did not finish the startup sweep: {status}"
             );
             std::thread::sleep(Duration::from_millis(30));
         }
@@ -867,7 +874,7 @@ fn supervisor_startup_sweeps_stale_backup_scratch_dirs_without_creating_missing_
     std::fs::write(full_dest.join("keep.txt"), b"keep-full").unwrap();
     std::fs::write(mem_dest.join("keep-mem.txt"), b"keep-mem").unwrap();
 
-    let supervisor = wait_supervisor_held(&dir);
+    let supervisor = wait_for_startup_sweep(&dir);
     assert!(
         !stale_full.exists(),
         "supervisor startup must sweep full-backup scratch dir"
@@ -906,7 +913,7 @@ fn supervisor_startup_sweeps_stale_backup_scratch_dirs_without_creating_missing_
         0
     );
 
-    let supervisor = wait_supervisor_held(&empty);
+    let supervisor = wait_for_startup_sweep(&empty);
     assert!(
         !empty.join("backups").exists(),
         "startup sweep must not create missing backup directories"

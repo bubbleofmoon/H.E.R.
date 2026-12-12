@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Eye, History } from 'lucide-react';
-import { AuditEntry, isRestoreAuditEntry } from '../../api/security';
+import { AuditEntry, auditSettingChanges, canUndoAuditEntry, isRestoreAuditEntry } from '../../api/security';
 import { auditEntryKey } from '../../components/AuditInspector';
 import { EmptyState, SearchInput, SegmentedControl, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card } from '../../components/Primitives';
@@ -38,12 +38,7 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
     const q = search.trim().toLowerCase();
     return entries.filter((entry) => {
       if (filterKind === 'restore' && !isRestoreAuditEntry(entry)) return false;
-      if (
-        filterKind === 'undoable' &&
-        (isRestoreAuditEntry(entry) ||
-          entry.path === '/api/console/token' ||
-          entry.files.length === 0)
-      ) {
+      if (filterKind === 'undoable' && (isRestoreAuditEntry(entry) || !canUndoAuditEntry(entry))) {
         return false;
       }
       if (filterKind === 'error') {
@@ -151,7 +146,7 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
                   <th className="px-4 py-2 font-medium">时间</th>
                   <th className="px-3 py-2 font-medium">动作 / 路径</th>
                   <th className="px-3 py-2 font-medium">结果</th>
-                  <th className="px-3 py-2 font-medium">文件摘要 / 说明</th>
+                  <th className="px-3 py-2 font-medium">变更摘要 / 说明</th>
                   <th className="px-4 py-2 text-right font-medium">检视</th>
                 </tr>
               </thead>
@@ -208,7 +203,7 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
                     );
                   }
 
-                  const tokenRotate = entry.path === '/api/console/token';
+                  const settingsCount = auditSettingChanges(entry).length;
                   const okStatus = entry.status < 400 && entry.ok !== false;
                   return (
                     <tr
@@ -239,9 +234,11 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
                           <span className="text-danger-fg">{entry.error}</span>
                         ) : (
                           <span>
-                            {entry.files.length} 个文件快照
+                            {settingsCount > 0 && `${settingsCount} 项设置变更`}
+                            {settingsCount > 0 && entry.files.length > 0 && ' · '}
+                            {(settingsCount === 0 || entry.files.length > 0) && `${entry.files.length} 个文件快照`}
                             {entry.key ? ` · ${entry.key}` : ''}
-                            {tokenRotate ? '（不可撤销）' : ''}
+                            {entry.path === '/api/console/token' ? '（不可撤销）' : ''}
                           </span>
                         )}
                       </td>
@@ -255,7 +252,7 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
                           }}
                         >
                           <Eye className="h-3.5 w-3.5" />
-                          {entry.files.length > 0 && !tokenRotate ? '检视 / 撤销' : '详情'}
+                          {canUndoAuditEntry(entry) ? '检视 / 撤销' : '详情'}
                         </Button>
                       </td>
                     </tr>

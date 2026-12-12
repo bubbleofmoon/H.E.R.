@@ -1523,6 +1523,7 @@ fn update_command_casing_and_alias_policies_never_bypass_the_interceptor() {
         fs::write(deps, endpoints.to_string()).unwrap();
         let path = fixture.runtime().join("config/config.json");
         let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        cfg["consoleToken"] = "fixture-release-token".into();
         cfg["ownerQQ"] = 8808.into();
         cfg["allowAllWhenEmpty"] = false.into();
         cfg["allow"] =
@@ -1552,9 +1553,16 @@ fn update_command_casing_and_alias_policies_never_bypass_the_interceptor() {
         "deny aliases beat allow aliases"
     );
     let path = fixture.runtime().join("config/config.json");
-    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    cfg["deny"] = json!({});
-    fs::write(path, cfg.to_string()).unwrap();
+    let cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let (status, result) = http(
+        cfg["consolePort"].as_u64().unwrap() as u16,
+        "POST",
+        "/api/whitelist",
+        r#"{"deny":{"groups":[],"private":[]},"confirm":true}"#,
+        true,
+        false,
+    );
+    assert_eq!(status, 200, "{result}");
     gateway.say(404, true, 7707, "/UPDATE");
     gateway.say(405, false, 7707, "/uPdAtE DePs");
     gateway.say(406, false, 8808, "/UPDATE");

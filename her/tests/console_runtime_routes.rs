@@ -3245,7 +3245,28 @@ fn backup_console_settings_preserve_raw_config_and_apply_to_the_next_run() {
         .file_names()
         .any(|name| name.unwrap().starts_with("state/")));
     let archived: Value = serde_json::from_reader(zip.by_name("config.json").unwrap()).unwrap();
-    assert_eq!(archived["backup"]["time"], "06:30");
+    assert!(archived.pointer("/backup/time").is_none());
+    let mut store = Vec::new();
+    zip.by_name("settings.db")
+        .unwrap()
+        .read_to_end(&mut store)
+        .unwrap();
+    let copy_path = workspace.root("archived-settings.db");
+    fs::write(&copy_path, store).unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        copy_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let time: String = db
+        .query_row(
+            "SELECT value FROM settings WHERE key='backup.time'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&time).unwrap(), "06:30");
+    drop(db);
     assert_eq!(archived["backup"]["keepDays"], 2);
     assert!(archived["backup"].get("keep").is_none());
     assert!(
@@ -3987,6 +4008,8 @@ fn backup_job_through_real_console_preserves_selected_wal_contents_settings_and_
     }
     drop(archive);
     let relative = root.join("backup's relative destination");
+    // Preserve the binding installed at startup when editing the bootstrap destination.
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
     config["backup"] =
         json!({"dir":"backup's relative destination", "keepDays":1, "includeState":false});
     fs::write(&config_file, serde_json::to_vec(&config).unwrap()).unwrap();
@@ -6252,6 +6275,9 @@ fn tool_log_management_rejects_agent_credentials_without_mutating_selected_data(
     let state_b = root_b.join("data/social-v2.json");
     let config_a = root_a.join("config/config.json");
     let config_b = root_b.join("config/config.json");
+    let (port_a, port_b) = reserve_distinct_ports();
+    let console_a = ConsoleProcess::start(&root_a, port_a, &dsh_home_a);
+    let console_b = ConsoleProcess::start(&root_b, port_b, &dsh_home_b);
     let original_a = [
         fs::read(&log_a).expect("snapshot selected A tool log"),
         fs::read(&state_a).expect("snapshot selected A social state"),
@@ -6262,10 +6288,6 @@ fn tool_log_management_rejects_agent_credentials_without_mutating_selected_data(
         fs::read(&state_b).expect("snapshot selected B social state"),
         fs::read(&config_b).expect("snapshot selected B config"),
     ];
-
-    let (port_a, port_b) = reserve_distinct_ports();
-    let console_a = ConsoleProcess::start(&root_a, port_a, &dsh_home_a);
-    let console_b = ConsoleProcess::start(&root_b, port_b, &dsh_home_b);
     assert_ne!(console_a.port, console_b.port);
 
     // Legacy console authentication runs before agent-token policy. A valid or empty
@@ -7267,6 +7289,9 @@ fn sticker_list_public_http_uses_selected_roots_and_js_console_auth() {
     let state_b = root_b.join("data/social-v2.json");
     let config_a = root_a.join("config/config.json");
     let config_b = root_b.join("config/config.json");
+    let (port_a, port_b) = reserve_distinct_ports();
+    let console_a = ConsoleProcess::start(&root_a, port_a, &dsh_home_a);
+    let console_b = ConsoleProcess::start(&root_b, port_b, &dsh_home_b);
     let original_denial_files_a = [
         fs::read(&stickers_a).expect("snapshot A stickers before auth denials"),
         fs::read(&state_a).expect("snapshot A state before auth denials"),
@@ -7277,10 +7302,6 @@ fn sticker_list_public_http_uses_selected_roots_and_js_console_auth() {
         fs::read(&state_b).expect("snapshot B state before auth denials"),
         fs::read(&config_b).expect("snapshot B config before auth denials"),
     ];
-
-    let (port_a, port_b) = reserve_distinct_ports();
-    let console_a = ConsoleProcess::start(&root_a, port_a, &dsh_home_a);
-    let console_b = ConsoleProcess::start(&root_b, port_b, &dsh_home_b);
 
     let missing_key = http_request(
         console_a.port,

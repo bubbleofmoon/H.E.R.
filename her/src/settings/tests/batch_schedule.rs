@@ -143,18 +143,20 @@ fn three_way_schedule_collision_is_repaired_atomically_without_409() {
         json!({"settings": {"memory.digest.time": "03:00", "memory.digest.checkMinute": 21}}),
     );
     assert_eq!(status, 200, "{body}");
-    assert_eq!(stored_config(&root2)["memory"]["digest"]["time"], "03:00");
-    assert_eq!(stored_config(&root2)["memory"]["digest"]["checkMinute"], 21);
+    let cfg = ctx2.load_config().unwrap();
+    assert_eq!(cfg["memory"]["digest"]["time"], "03:00");
+    assert_eq!(cfg["memory"]["digest"]["checkMinute"], 21);
+    assert_eq!(stored_config(&root2)["memory"]["digest"]["time"], "04:00");
+    assert_eq!(stored_config(&root2)["memory"]["digest"]["checkMinute"], 0);
     assert_eq!(stored_config(&root2)["backup"]["time"], "04:00");
 }
 
 #[test]
 fn backup_settings_post_surfaces_committed_backup_time_when_config_write_fails() {
-    let (root, context) = settings_fixture("backup post mirror fail");
+    let (root, context) = settings_fixture("backup bootstrap write failure");
     let config_path = root.0.join("config/config.json");
     let original_bytes = std::fs::read(&config_path).unwrap();
 
-    crate::settings::FAIL_WRITE_BACK.with(|fail| fail.set(true));
     let hook_path = config_path.clone();
     crate::runtime::AUTHORITY_WRITE_TEST_HOOK.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || {
@@ -170,7 +172,6 @@ fn backup_settings_post_surfaces_committed_backup_time_when_config_write_fails()
         json!({"time": "05:00", "keepDays": 12}),
     );
     crate::runtime::AUTHORITY_WRITE_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
-    crate::settings::FAIL_WRITE_BACK.with(|fail| fail.set(false));
     if config_path.is_dir() {
         std::fs::remove_dir(&config_path).unwrap();
         std::fs::write(&config_path, &original_bytes).unwrap();

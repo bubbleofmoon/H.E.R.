@@ -117,26 +117,27 @@ pub(crate) fn model_text(context: &crate::runtime::RuntimeContext, cfg: &Value, 
     let Some(default) = setting.kind.text_default() else {
         return String::new();
     };
-    let mut credentials = match crate::settings::stored_secrets(context) {
+    let mut bootstrap = crate::settings::bootstrap_credentials(cfg);
+    let (mut credentials, hashes) = match crate::settings::route_redaction_material(context) {
         Ok(credentials) => {
             clear_secret_read_error(setting.key);
             credentials
         }
         Err(error) => {
             report_secret_read_error(setting.key, &error);
-            let mut file_credentials = Vec::new();
-            file_credentials.extend(crate::settings::harness_credential(context));
-            return visible_text(default, &file_credentials).unwrap_or_default();
+            bootstrap.extend(crate::settings::harness_credential(context));
+            return visible_text(default, &bootstrap).unwrap_or_default();
         }
     };
-    credentials.extend(crate::settings::harness_credential(context));
-    visible_text(&text(cfg, key), &credentials)
-        .or_else(|| {
-            crate::settings::last_good_text(context, key, |candidate| {
-                visible_text(candidate, &credentials).is_some()
-            })
-            .and_then(|candidate| visible_text(&candidate, &credentials))
-        })
+    credentials.extend(bootstrap);
+    let permitted = |candidate: &str| {
+        if candidate == default {
+            return visible_text(default, &credentials).is_some();
+        }
+        crate::harness::routes::redact_credentials_and_hashes(candidate, &credentials, &hashes) == candidate
+    };
+    Some(text(cfg, key)).filter(|candidate| permitted(candidate))
+        .or_else(|| crate::settings::last_good_text(context, key, permitted))
         .or_else(|| visible_text(default, &credentials))
         .unwrap_or_default()
 }

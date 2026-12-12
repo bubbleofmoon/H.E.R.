@@ -39,11 +39,6 @@ impl SettingKind for LoopbackOrigin {
         "此项只可在控制台设置".to_string()
     }
 
-    /// Treat null and empty string in `config.json` identically to stored `null`.
-    fn file_holds(&self, found: &Value, stored: &Value) -> bool {
-        found == stored || self.normalize(found).as_ref() == Some(stored)
-    }
-
     #[cfg(test)]
     fn check_entry(&self, setting: &crate::settings::Setting) {
         assert!(!setting.chat, "{}: loopback origin is never chat-writable", setting.key);

@@ -1335,6 +1335,7 @@ pub(crate) async fn run(
     );
     dependency_watch::install_crash_marker(runtime_context);
     runtime::sweep_stale_temps(runtime_context);
+    runtime_context.migrate_settings_from_config_json()?;
     crate::evolution_store::import_legacy_if_present(runtime_context)
         .map_err(|(_, error)| error)?;
     // The marker is diagnostic; only the held OS gate decides ownership.
@@ -1347,7 +1348,7 @@ pub(crate) async fn run(
         );
         crate::safe_eprintln!("[her] ⚠️ SnowLuma settings mirror reconciliation deferred: {safe_error}");
     }
-    let mut cfg_raw = runtime_context.load_config().map_err(|e| e.to_string())?;
+    let mut cfg_raw = runtime_context.load_config_requiring_settings()?;
     crate::backup::sweep_stale_scratch(runtime_context, &cfg_raw);
     gateway_health::with(|h| h.configure(&cfg_raw));
     gateway_health::publish(runtime_context);

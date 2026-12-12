@@ -1182,16 +1182,12 @@ pub(crate) fn authorize_read(
 // ── Selected config writes & engine-choice import ────────────────────────────────────────────────
 
 pub(crate) fn raw_config_for_write(context: &RuntimeContext) -> Result<Value, SocialError> {
-    let text = context
-        .read_text(RuntimeArea::Config, "config.json")
-        .map_err(|_| SocialError::Unavailable("runtime config is unavailable".to_string()))?;
-    let value: Value = serde_json::from_str(&text)
+    let value = raw_config_object(context)?;
+    let effective = context
+        .overlay_config_checked(value.clone())
+        .map_err(SocialError::Unavailable)?;
+    crate::config::canonical_config(&effective)
         .map_err(|_| SocialError::Unavailable("runtime config is invalid".to_string()))?;
-    if !value.is_object() || crate::config::canonical_config(&value).is_err() {
-        return Err(SocialError::Unavailable(
-            "runtime config is invalid".to_string(),
-        ));
-    }
     Ok(value)
 }
 
@@ -1199,7 +1195,7 @@ pub(crate) fn raw_config_object(context: &RuntimeContext) -> Result<Value, Socia
     let text = context
         .read_text(RuntimeArea::Config, "config.json")
         .map_err(|_| SocialError::Unavailable("runtime config is unavailable".to_string()))?;
-    let value: Value = serde_json::from_str(&text)
+    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|_| SocialError::Unavailable("runtime config is invalid".to_string()))?;
     if !value.is_object() {
         return Err(SocialError::Unavailable(
@@ -3162,7 +3158,7 @@ fn finish_pending_revocations_locked(
         }
         write_pending_revocations(context, &pending)?;
     }
-    let current = context.load_config().unwrap_or_else(|_| json!({}));
+    let current = context.load_config_requiring_settings()?;
     let ro_states = if db_exists {
         read_affinity_generation_states_ro(context)
     } else {
@@ -3354,7 +3350,9 @@ pub(crate) fn finish_pending_revocations_with(
                 None => false,
                 Some(states) if states.is_empty() => false,
                 Some(states) => {
-                    let current = context.load_config().unwrap_or_else(|_| json!({}));
+                    let current = context
+                        .load_config_requiring_settings()
+                        .map_err(SocialError::Unavailable)?;
                     if !current.is_object()
                         || current.as_object().is_none_or(serde_json::Map::is_empty)
                     {

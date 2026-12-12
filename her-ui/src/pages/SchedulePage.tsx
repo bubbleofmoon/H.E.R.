@@ -420,15 +420,8 @@ export const SchedulePage: React.FC = () => {
           beginScheduleWrite();
           if (touchesBackupTime) beginExternalBackupTimeSave();
           try {
-            const res = await resetSettingValue(setting.key, Boolean(setting.confirm));
-            if (typeof res.mirrorError === 'string' && res.mirrorError) {
-              pushToast(
-                `已恢复默认：${setting.key}，但写回配置文件失败：${res.mirrorError}`,
-                'warn',
-              );
-            } else {
-              pushToast(`已恢复默认：${setting.key}`, 'success');
-            }
+            await resetSettingValue(setting.key, Boolean(setting.confirm));
+            pushToast(`已恢复默认：${setting.key}`, 'success');
             if (mountedRef.current && (settingEditGenRef.current[setting.key] ?? 0) === startGen) {
               setDirtyDrafts((prev) => {
                 if (!Object.prototype.hasOwnProperty.call(prev, setting.key)) return prev;
@@ -478,7 +471,6 @@ export const SchedulePage: React.FC = () => {
     setBusy(true);
 
     const errors: string[] = [];
-    const mirrorWarnings: string[] = [];
     const savedKeys: { key: string; startGen: number }[] = [];
     let anyWriteDispatched = false;
 
@@ -499,12 +491,8 @@ export const SchedulePage: React.FC = () => {
         committedValues[s.key] = s.value;
       }
 
-      const writeSingleSetting = async (setting: SettingItemView, value: unknown) => {
-        const res = await saveSettingValue(setting.key, value, Boolean(setting.confirm));
-        if (typeof res.mirrorError === 'string' && res.mirrorError) {
-          mirrorWarnings.push(`${setting.key}: ${res.mirrorError}`);
-        }
-      };
+      const writeSingleSetting = (setting: SettingItemView, value: unknown) =>
+        saveSettingValue(setting.key, value, Boolean(setting.confirm));
 
       let pending = dirtySettings
         .map((s) => ({
@@ -693,14 +681,7 @@ export const SchedulePage: React.FC = () => {
               const tryRevert = async (setting: SettingItemView | undefined, value: unknown) => {
                 if (!setting) return;
                 try {
-                  const revertRes = await saveSettingValue(
-                    setting.key,
-                    value,
-                    Boolean(setting.confirm),
-                  );
-                  if (typeof revertRes.mirrorError === 'string' && revertRes.mirrorError) {
-                    mirrorWarnings.push(`${setting.key} (回滚): ${revertRes.mirrorError}`);
-                  }
+                  await writeSingleSetting(setting, value);
                 } catch {
                   revertFailures.push(`${setting.key} -> ${String(value)}`);
                 }
@@ -765,12 +746,6 @@ export const SchedulePage: React.FC = () => {
         pushToast(`部分日程设置保存失败：${errors.join('；')}`, 'danger');
       } else if (savedKeys.length > 0) {
         pushToast(`已保存 ${savedKeys.length} 项日程设置`, 'success');
-      }
-      if (mirrorWarnings.length > 0) {
-        pushToast(
-          `部分日程设置已写入，但写回配置文件失败：${mirrorWarnings.join('；')}`,
-          'warn',
-        );
       }
     } finally {
       inFlightWritesRef.current = Math.max(0, inFlightWritesRef.current - 1);

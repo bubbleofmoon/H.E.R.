@@ -9,12 +9,13 @@
 //! 4. `config_gate` (`locks/social-v2.lock`, via `conversation_state::acquire_config_gate` or
 //!    `social_state::acquire_gate`)
 //! 5. `locks/authority.lock` (`RuntimeContext::authority_gate`, held across `store_gate` during
-//!    `settings::undo` and around `config.json` / authority file writes)
+//!    policy publication, undo, and `config.json` / authority file writes)
 //! 6. `store_gate` (`locks/settings-store.lock`, acquired inside `settings::*` writes and released
-//!    before post-commit `config.json` publication or `social-v2.json` wake reconciliation)
+//!    before post-commit `social-v2.json` wake reconciliation)
 
 use crate::conversation_state::{ConversationState, Gate};
 use crate::runtime::{RuntimeArea, RuntimeContext};
+use crate::settings::{self, PolicyChange, PolicyReceipt, Setting};
 use crate::social_state::{
     self, begin_access_change, canonical_key, config_write_error, default_stopper,
     finish_access_change, finish_access_change_with, finish_pending_before_change,
@@ -26,22 +27,32 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Committed `config.json` before/after snapshots returned directly for request audit recording.
+/// A request’s file snapshots and committed policy revisions, captured under the config gate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConfigDiff {
     pub(crate) before: String,
     pub(crate) after: String,
+    pub(crate) settings_changes: Vec<PolicyChange>,
 }
 
 impl ConfigDiff {
-    pub(crate) fn merge(existing: Option<Self>, next: Self) -> Self {
-        match existing {
-            Some(mut prev) => {
-                prev.after = next.after;
-                prev
-            }
-            None => next,
+    fn policy(changes: Vec<PolicyChange>) -> Option<Self> {
+        (!changes.is_empty()).then_some(Self {
+            before: String::new(),
+            after: String::new(),
+            settings_changes: changes,
+        })
+    }
+
+    fn merge(mut self, next: Self) -> Self {
+        if self.before == self.after {
+            self.before = next.before;
+            self.after = next.after;
+        } else if next.before != next.after {
+            self.after = next.after;
         }
+        self.settings_changes.extend(next.settings_changes);
+        self
     }
 }
 
@@ -52,7 +63,7 @@ pub(crate) fn merge_diffs(
     match (first, second) {
         (None, other) => other,
         (other, None) => other,
-        (Some(first), Some(second)) => Some(ConfigDiff::merge(Some(first), second)),
+        (Some(first), Some(second)) => Some(first.merge(second)),
     }
 }
 
@@ -96,25 +107,14 @@ impl CommitError {
         }
     }
 
-    pub(crate) fn with_committed(
-        mut self,
-        committed: serde_json::Map<String, Value>,
-        mirror_error: Option<&str>,
-    ) -> Self {
+    pub(crate) fn with_committed(mut self, committed: serde_json::Map<String, Value>) -> Self {
         if !committed.is_empty() {
             let summary = committed
                 .iter()
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            if let Some(mirror) = mirror_error.filter(|m| !m.is_empty() && *m != self.message) {
-                self.message = format!(
-                    "{}; mirror: {mirror}; committed in settings store: {summary}",
-                    self.message
-                );
-            } else {
-                self.message = format!("{}; committed in settings store: {summary}", self.message);
-            }
+            self.message = format!("{}; committed in settings store: {summary}", self.message);
             self.committed = Some(Box::new(committed));
         }
         self
@@ -200,29 +200,38 @@ pub(crate) fn write_selected_config_text_with_authority(
 ) -> Result<ConfigDiff, String> {
     let mut doc: Value = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|_| "runtime config is invalid".to_string())?;
-    let current = context
-        .read_optional_text(RuntimeArea::Config, "config.json")
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or(Value::Null);
-    let kept = crate::settings::keep_file_members(&current, &mut doc)
-        .map_err(crate::settings::direct_change_error)?;
-    let mirrored = crate::settings::mirror_into(context, &mut doc)?;
-    let backup = doc.get("backup").is_some();
-    if backup {
-        doc["backup"] = crate::config::backup_config(&doc)?;
+    if !doc.is_object() {
+        return Err("runtime config is invalid".to_string());
     }
-    let normalized = if backup || mirrored || kept {
-        Some(serde_json::to_string_pretty(&doc).map_err(|error| error.to_string())?)
-    } else {
-        None
-    };
-    let text = normalized.as_deref().unwrap_or(text);
     let before = context
         .read_optional_text(RuntimeArea::Config, "config.json")
-        .map(Option::unwrap_or_default)
         .map_err(|e| format!("cannot read config.json before the write: {e}"))?;
+    let current: Value = match before.as_deref() {
+        Some(raw) => serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            .map_err(|_| "runtime config is invalid".to_string())?,
+        None => json!({}),
+    };
+    let kept =
+        settings::keep_file_members(&current, &mut doc).map_err(settings::direct_change_error)?;
+    let scrubbed = settings::scrub_config_endpoint(context, &mut doc)?;
+    // A bootstrap edit must still leave a usable policy, including database-only settings.
+    let effective = context.overlay_config_checked(doc.clone())?;
+    let backup = doc.get("backup").is_some();
+    if backup {
+        // Validate the effective schedule, preserving only the time already in the file.
+        let mut normalized = crate::config::backup_config(&effective)?;
+        if let Some(time) = doc.pointer("/backup/time") {
+            normalized["time"] = time.clone();
+        } else if let Some(fields) = normalized.as_object_mut() {
+            fields.remove("time");
+        }
+        doc["backup"] = normalized;
+    }
+    let normalized = (backup || scrubbed || kept)
+        .then(|| serde_json::to_string_pretty(&doc))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let text = normalized.as_deref().unwrap_or(text);
     context.write_atomic_from(
         RuntimeArea::Config,
         "config.json",
@@ -230,8 +239,9 @@ pub(crate) fn write_selected_config_text_with_authority(
         authority,
     )?;
     Ok(ConfigDiff {
-        before,
+        before: before.unwrap_or_default(),
         after: text.to_string(),
+        settings_changes: Vec::new(),
     })
 }
 
@@ -241,13 +251,6 @@ pub(crate) fn write_config_json(
 ) -> Result<Option<ConfigDiff>, String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| format!("序列化失败：{e}"))?;
     write_selected_config_text(context, &text).map(Some)
-}
-
-fn write_config_social_error(
-    context: &RuntimeContext,
-    value: &Value,
-) -> Result<Option<ConfigDiff>, SocialError> {
-    write_config_json(context, value).map_err(|_| config_write_error())
 }
 
 pub(crate) fn commit_config_edit<T>(
@@ -287,9 +290,14 @@ pub(crate) fn commit_page_config<T>(
     let pre_store_before = read_config_before(context)?;
     let mut plan = prepare(context)?;
     let changes = crate::settings::console_changes(context, &plan.base_for_changes, &plan.carried)?;
-    let changed: Vec<&crate::settings::Setting> =
-        changes.iter().map(|(setting, _)| *setting).collect();
-    crate::settings::check_confirmation(plan.confirm, &changed)?;
+    confirm_changes(plan.confirm, &changes)?;
+    // A scalar in the page edit could hide an existing database-only value. Check the
+    // proposed shape before committing any sibling edits, without copying values into it.
+    let effective = context
+        .overlay_config_checked(plan.base_for_changes.clone())
+        .map_err(|e| (503, e))?;
+    settings::keep_registry_values(&effective, &mut plan.file.clone())
+        .map_err(plan.keep_error_fmt)?;
     let has_changes = !changes.is_empty();
     if has_changes && plan.check_canonical_before_store {
         raw_config_for_write(context)?;
@@ -299,16 +307,12 @@ pub(crate) fn commit_page_config<T>(
         .filter(|(s, _)| !s.secret)
         .map(|(s, v)| (s.key.to_string(), v.clone()))
         .collect();
-    let mirror_error =
-        crate::settings::apply_changes(context, changes, "administrator", "console")?;
-    let mirror_ref = mirror_error.as_deref();
+    settings::apply_changes(context, changes, "administrator", "console")?;
     if has_changes || plan.keep_stored_always {
-        let latest = raw_config_object(context).map_err(|err| {
-            CommitError::from(err).with_committed(committed_settings.clone(), mirror_ref)
-        })?;
+        let latest = raw_config_object(context)
+            .map_err(|err| CommitError::from(err).with_committed(committed_settings.clone()))?;
         crate::settings::keep_registry_values(&latest, &mut plan.file).map_err(|key| {
-            CommitError::from((plan.keep_error_fmt)(key))
-                .with_committed(committed_settings.clone(), mirror_ref)
+            CommitError::from((plan.keep_error_fmt)(key)).with_committed(committed_settings.clone())
         })?;
     }
     let mut config_diff = write_config_json(context, &plan.file).map_err(|error| {
@@ -317,7 +321,7 @@ pub(crate) fn commit_page_config<T>(
         } else {
             CommitError::plain(500, error)
         };
-        base.with_committed(committed_settings.clone(), mirror_ref)
+        base.with_committed(committed_settings.clone())
     })?;
     if let Some(diff) = &mut config_diff {
         diff.before = pre_store_before;
@@ -330,12 +334,12 @@ pub(crate) fn commit_page_config<T>(
                 format!("{}{message}", plan.wake_error_prefix),
                 config_diff.clone(),
             )
-            .with_committed(committed_settings.clone(), mirror_ref)
+            .with_committed(committed_settings.clone())
         })?;
     }
     let value = (plan.finish)(context, &plan.file).map_err(|(status, message)| {
         CommitError::with_diff(status, message, config_diff.clone())
-            .with_committed(committed_settings, mirror_ref)
+            .with_committed(committed_settings)
     })?;
     Ok(CommitOutcome { value, config_diff })
 }
@@ -353,28 +357,6 @@ pub(crate) fn refresh_default_wake_configs(context: &RuntimeContext) -> Result<(
     }
     let _gate = acquire_config_gate(context).map_err(SocialError::from_http)?;
     reconcile_default_wake_configs(context, None)
-}
-
-pub(crate) fn finish_startup_write_back(context: &RuntimeContext) {
-    if crate::settings::has_stored_values(context) {
-        let result = acquire_config_gate(context)
-            .and_then(|_gate| crate::settings::write_back(context).map_err(|e| (503, e)));
-        match result {
-            Ok(blocked) if blocked.is_empty() => {}
-            Ok(blocked) => crate::safe_println!(
-                "[console] ⚠️ config.json cannot hold the stored settings {} \
-                 (a non-object is on the way)",
-                blocked.join(", ")
-            ),
-            Err((_, error)) => crate::safe_println!(
-                "[console] ⚠️ stored settings were not written back into config.json \
-                 (the next settings change retries): {error}"
-            ),
-        }
-    }
-    if let Err(error) = refresh_default_wake_configs(context) {
-        crate::safe_println!("[console] inherited wake plans could not be refreshed: {error}");
-    }
 }
 
 fn scrub_snowluma_error(
@@ -513,7 +495,8 @@ pub(crate) fn persist_snowluma_endpoint(
             return Ok(Vec::new());
         }
     };
-    if let Err(error) = write_selected_config_text_with_authority(context, &text, Some(&authority)) {
+    if let Err(error) = write_selected_config_text_with_authority(context, &text, Some(&authority))
+    {
         let scrubbed = scrub_snowluma_error(context, &doc, &extra_secrets, &error);
         crate::safe_eprintln!(
             "[snowluma] ⚠️ settings.db committed, but config.json mirror write failed: {scrubbed}"
@@ -544,7 +527,9 @@ pub(crate) fn reconcile_snowluma_mirror(context: &RuntimeContext) -> Result<bool
         return Ok(false);
     }
     let mut doc = raw_config_for_write(context).map_err(|e| e.message().to_string())?;
-    if !crate::onebot::GatewayKind::from_config(&doc).is_snowluma() {
+    if !crate::onebot::GatewayKind::from_config(&context.load_config_requiring_settings()?)
+        .is_snowluma()
+    {
         return Ok(false);
     }
     let mut changed = false;
@@ -606,69 +591,49 @@ pub(crate) fn rotate_console_token(
     crate::console_auth::rotate_console_token(context, token, configured)
 }
 
-fn config_snapshot(context: &RuntimeContext) -> Value {
-    raw_config_object(context).unwrap_or(Value::Null)
+/// Never restore credentials or the separately managed SnowLuma bootstrap from an audit blob.
+pub(crate) fn audit_credential_pointers() -> impl Iterator<Item = &'static str> {
+    settings::bootstrap_credential_pointers().chain(["/snowluma/wsUrl", "/snowluma/httpUrl"])
 }
 
-fn settle_failed_write(
+pub(crate) fn commit_security(
     context: &RuntimeContext,
-    unchanged: &Value,
-    pending: &Option<String>,
-) -> String {
-    if pending.is_none() {
-        return String::new();
-    }
-    let published = raw_config_object(context).map_or(true, |current| &current != unchanged);
-    if published {
-        return concat!(
-            "; the configuration may have been written, so its revocation stays pending ",
-            "and is finished at the next console start or access change"
-        )
-        .to_string();
-    }
-    match forget_access_change(context, pending) {
-        Ok(()) => String::new(),
-        Err(cleanup) => format!("; the recorded revocation stays pending: {cleanup}"),
-    }
-}
-
-fn write_config_or_forget(
-    context: &RuntimeContext,
-    file: &Value,
-    unchanged: &Value,
-    pending: &Option<String>,
-) -> Result<Option<ConfigDiff>, SocialError> {
-    match write_config_social_error(context, file) {
-        Ok(diff) => Ok(diff),
-        Err(error) => {
-            let status = error.http_status();
-            let msg = format!(
-                "{error}{}",
-                settle_failed_write(context, unchanged, pending)
-            );
-            Err(SocialError::from_http((status, msg)))
+    body: &Value,
+    confirm: bool,
+    finish: impl FnOnce(&Value) -> Result<Value, (u16, String)>,
+) -> Result<CommitOutcome<Value>, CommitError> {
+    let _gate = acquire_gate(context)?;
+    let raw = raw_config_object(context)?;
+    let changes = settings::console_changes(context, &raw, &json!({"security": body}))?;
+    confirm_changes(confirm, &changes)?;
+    let config_diff = if changes.is_empty() {
+        None
+    } else {
+        let authority = context.authority_gate().map_err(SocialError::Unavailable)?;
+        let receipt = settings::apply_policy_changes(
+            context,
+            changes,
+            "administrator",
+            "console",
+            &authority,
+        )?;
+        let diff = ConfigDiff::policy(receipt.changes);
+        if let Some(error) = receipt.cleanup_error {
+            return Err(CommitError::with_diff(503, error, diff));
         }
-    }
+        diff
+    };
+    let value = context
+        .load_config_requiring_settings()
+        .map_err(|error| (503, error))
+        .and_then(|effective| finish(&effective))
+        .map_err(|(status, error)| CommitError::with_diff(status, error, config_diff.clone()))?;
+    Ok(CommitOutcome { value, config_diff })
 }
 
-fn store_access_changes(
-    context: &RuntimeContext,
-    changes: Vec<(&'static crate::settings::Setting, Value)>,
-    previewed: &[(&'static crate::settings::Setting, Option<Value>)],
-    pending: &Option<String>,
-    source: &str,
-) -> Result<Option<String>, SocialError> {
-    crate::settings::apply_changes(context, changes, "administrator", source).map_err(
-        |(status, error)| {
-            SocialError::from_http((
-                status,
-                format!(
-                    "{error}{}",
-                    settle_failed_store_write(context, previewed, pending)
-                ),
-            ))
-        },
-    )
+fn confirm_changes<T>(confirm: bool, changes: &[(&Setting, T)]) -> Result<(), (u16, String)> {
+    let settings: Vec<_> = changes.iter().map(|(setting, _)| *setting).collect();
+    settings::check_confirmation(confirm, &settings)
 }
 
 fn collect_scope_candidates(
@@ -790,40 +755,84 @@ impl AffinityScopeSync {
     }
 }
 
-fn settle_failed_store_write(
-    context: &RuntimeContext,
-    previewed: &[(&'static crate::settings::Setting, Option<Value>)],
-    pending: &Option<String>,
-) -> String {
-    if pending.is_none() {
-        return String::new();
-    }
-    if crate::settings::holds_any(context, previewed).unwrap_or(true) {
-        return concat!(
-            "; the change may have been stored, so its revocation stays pending ",
-            "and is finished at the next console start or access change"
-        )
-        .to_string();
-    }
-    match forget_access_change(context, pending) {
-        Ok(()) => String::new(),
-        Err(cleanup) => format!("; the recorded revocation stays pending: {cleanup}"),
-    }
+/// Record revocation intent and fence stale affinity writers before publishing an access change.
+/// The config gate protects this sequence. Session retirement runs after it is released.
+struct PendingAccess {
+    record: Option<String>,
+    affinity: Option<AffinityScopeSync>,
 }
 
-fn keep_stored_members(context: &RuntimeContext, file: &mut Value) -> Result<(), SocialError> {
-    let current = raw_config_object(context)?;
-    crate::settings::keep_registry_values(&current, file)
-        .map(|_| ())
-        .map_err(|key| {
-            SocialError::Storage(format!(
-                concat!(
-                    "config.json cannot hold {}: a member on its path is not an object; ",
-                    "stored settings stand"
-                ),
-                key
-            ))
-        })
+impl PendingAccess {
+    fn prepare(
+        context: &RuntimeContext,
+        before: &Value,
+        after: &Value,
+        reason: &str,
+        extra: &[&str],
+    ) -> Result<Self, CommitError> {
+        let mode = social_state::mode_checked(context)?;
+        let affinity = AffinityScopeSync::prepare(context, before, mode, before, after, extra)
+            .map_err(SocialError::Unavailable)?;
+        let record = begin_access_change(context, before, after, reason)?;
+        if let Some(sync) = &affinity {
+            sync.mark_revoking_before_publish().map_err(|mut error| {
+                if let Err(cleanup) = forget_access_change(context, &record) {
+                    error.push_str(&format!(
+                        "; the recorded revocation stays pending: {cleanup}"
+                    ));
+                }
+                CommitError::plain(503, error)
+            })?;
+        }
+        Ok(Self { record, affinity })
+    }
+
+    fn abort(
+        &self,
+        context: &RuntimeContext,
+        mut error: CommitError,
+        published: bool,
+    ) -> CommitError {
+        if published {
+            error
+                .message
+                .push_str("; publication is uncertain, so its revocation stays pending");
+            return error;
+        }
+        if let Some(sync) = &self.affinity {
+            if let Err(rollback) = sync.rollback_revoking() {
+                error
+                    .message
+                    .push_str(&format!("; {rollback}; revocation stays pending"));
+                return error;
+            }
+        }
+        if let Err(cleanup) = forget_access_change(context, &self.record) {
+            error.message.push_str(&format!(
+                "; the recorded revocation stays pending: {cleanup}"
+            ));
+        }
+        error
+    }
+
+    fn store_failed(
+        &self,
+        context: &RuntimeContext,
+        error: (u16, String),
+        changes: &[(&'static Setting, Option<Value>)],
+    ) -> CommitError {
+        // A failed COMMIT can be ambiguous. Retain the recorded fence if the store is unreadable.
+        let published = settings::holds_any(context, changes).unwrap_or(true);
+        self.abort(context, error.into(), published)
+    }
+
+    fn published(self, diff: &Option<ConfigDiff>) -> Result<Option<String>, CommitError> {
+        if let Some(sync) = &self.affinity {
+            sync.mark_readmitted_after_publish()
+                .map_err(|error| CommitError::with_diff(503, error, diff.clone()))?;
+        }
+        Ok(self.record)
+    }
 }
 
 pub(crate) fn commit_setting_write(
@@ -862,64 +871,25 @@ pub(crate) fn commit_access_setting_change(
     finish_pending_before_change(context, &interaction).map_err(SocialError::into_http)?;
     let (before, after, mut reply, pending) = {
         let _gate = authority()?;
-        let mode = social_state::mode_checked(context).map_err(SocialError::into_http)?;
-        let effective_before = context.load_config().map_err(|e| (503, e.to_string()))?;
+        let effective_before = context
+            .load_config_requiring_settings()
+            .map_err(|e| (503, e))?;
         let raw = raw_config_object(context).map_err(SocialError::into_http)?;
-        let previewed = crate::settings::preview(context, change)?;
+        let previewed = settings::preview(context, change)?;
         let effective_after = context
             .effective_config_with(&raw, &previewed)
-            .unwrap_or_else(|_| json!({}));
-        let pending = begin_access_change(
+            .map_err(|e| (503, e.to_string()))?;
+        let access = PendingAccess::prepare(
             context,
             &effective_before,
             &effective_after,
             "access-revoked",
-        )
-        .map_err(SocialError::into_http)?;
-        let affinity_sync = AffinityScopeSync::prepare(
-            context,
-            &effective_before,
-            mode,
-            &effective_before,
-            &effective_after,
             &[],
         )
-        .and_then(|sync| {
-            if let Some(sync) = &sync {
-                sync.mark_revoking_before_publish()?;
-            }
-            Ok(sync)
-        })
-        .map_err(|e| {
-            let _ = forget_access_change(context, &pending);
-            (503, e)
-        })?;
-        let reply = commit().map_err(|(status, error)| {
-            let mut rb_note = String::new();
-            let can_forget = if let Some(sync) = &affinity_sync {
-                if !crate::settings::holds_any(context, &previewed).unwrap_or(true) {
-                    if let Err(rb_err) = sync.rollback_revoking() {
-                        rb_note = format!(" ({rb_err})");
-                        false
-                    } else {
-                        true
-                    }
-                } else {
-                    true
-                }
-            } else {
-                true
-            };
-            let settled = if can_forget {
-                settle_failed_store_write(context, &previewed, &pending)
-            } else {
-                String::new()
-            };
-            (status, format!("{error}{rb_note}{settled}"))
-        })?;
-        if let Some(sync) = &affinity_sync {
-            sync.mark_readmitted_after_publish().map_err(|e| (503, e))?;
-        }
+        .map_err(CommitError::into_http)?;
+        let reply = commit()
+            .map_err(|error| access.store_failed(context, error, &previewed).into_http())?;
+        let pending = access.published(&None).map_err(CommitError::into_http)?;
         (effective_before, effective_after, reply, pending)
     };
     let (revoked, failures) = finish_access_change(
@@ -944,6 +914,120 @@ pub(crate) fn commit_access_setting_change(
     Ok(reply)
 }
 
+struct AccessResult {
+    document: Value,
+    effective: Value,
+    changed: Vec<&'static str>,
+    revoked: Vec<String>,
+}
+
+fn commit_access_lists(
+    context: &RuntimeContext,
+    confirm: bool,
+    scope: Option<&str>,
+    tracker: &Arc<StopTracker>,
+    stopper: &Arc<dyn SessionStopper>,
+    prepare: impl FnOnce(&Value) -> Result<Value, CommitError>,
+) -> Result<CommitOutcome<AccessResult>, CommitError> {
+    let _restore = crate::restore::writer_gate_shared(context).map_err(SocialError::Unavailable)?;
+    let interaction = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
+    let mut repair = context.clone();
+    repair.console_authority = None;
+    finish_pending_before_change_with(&repair, &interaction, tracker, stopper)?;
+    let (before, mut value, pending, config_diff, cleanup_error) = {
+        let _gate = acquire_gate(context)?;
+        let raw = raw_config_object(context)?;
+        let mut document = context
+            .overlay_config_checked(raw.clone())
+            .map_err(SocialError::Unavailable)?;
+        let before = context
+            .normalized_config(&document)
+            .map_err(|e| CommitError::plain(503, e))?;
+        // Only submit named fields. In particular, a list edit cannot copy a closed-agent owner
+        // override or replace an unmentioned list that is still using a legacy spelling.
+        let carried = prepare(&document)?;
+        let mut changes = settings::console_changes(context, &raw, &carried)?;
+        if carried.get("ownerQQ").is_some_and(Value::is_null)
+            && !settings::OWNER.read(&document).is_null()
+        {
+            changes.push((&settings::OWNER, Value::Null));
+        }
+        confirm_changes(confirm, &changes)?;
+        let changed = changes.iter().map(|(setting, _)| setting.key).collect();
+        if changes.is_empty() {
+            return Ok(CommitOutcome {
+                value: AccessResult {
+                    document,
+                    effective: before,
+                    changed,
+                    revoked: Vec::new(),
+                },
+                config_diff: None,
+            });
+        }
+        let previewed: Vec<_> = changes
+            .iter()
+            .map(|(setting, value)| (*setting, Some(value.clone())))
+            .collect();
+        settings::place_changes(&mut document, &previewed);
+        let effective = context
+            .normalized_config(&document)
+            .map_err(|e| CommitError::plain(503, e))?;
+        let access = PendingAccess::prepare(
+            context,
+            &before,
+            &effective,
+            "access-revoked",
+            scope.as_slice(),
+        )?;
+        #[cfg(test)]
+        fire_before_access_publish(scope.unwrap_or("whitelist"));
+        let receipt = {
+            let authority = context
+                .authority_gate()
+                .map_err(|error| access.abort(context, CommitError::plain(503, error), false))?;
+            settings::apply_policy_changes(context, changes, "administrator", "console", &authority)
+        }
+        .map_err(|error| access.store_failed(context, error, &previewed))?;
+        let config_diff = ConfigDiff::policy(receipt.changes);
+        let pending = access.published(&config_diff)?;
+        let value = AccessResult {
+            document,
+            effective,
+            changed,
+            revoked: Vec::new(),
+        };
+        (before, value, pending, config_diff, receipt.cleanup_error)
+    };
+    let (revoked, failures) = finish_access_change_with(
+        context,
+        &interaction,
+        &before,
+        &value.effective,
+        "access-revoked",
+        pending,
+        tracker,
+        stopper,
+    );
+    drop(interaction);
+    if !failures.is_empty() {
+        let message = if scope.is_some() {
+            format!(
+                "conversation scope saved, but the immediate revocation did not finish: {}",
+                failures.join("; ")
+            )
+        } else {
+            format!("白名单已保存，但立即撤销未完成：{}", failures.join("；"))
+        };
+        return Err(CommitError::with_diff(500, message, config_diff));
+    }
+    if let Some(error) = cleanup_error {
+        return Err(CommitError::with_diff(503, error, config_diff));
+    }
+    value.revoked = revoked;
+    Ok(CommitOutcome { value, config_diff })
+}
+
 pub(crate) fn commit_whitelist(
     context: &RuntimeContext,
     body: &Value,
@@ -957,176 +1041,31 @@ pub(crate) fn commit_whitelist_with(
     tracker: &Arc<StopTracker>,
     stopper: &Arc<dyn SessionStopper>,
 ) -> Result<CommitOutcome<Value>, CommitError> {
-    let confirm = crate::settings::confirm_field(body)?;
-    let _restore_gate =
-        crate::restore::writer_gate_shared(context).map_err(SocialError::Unavailable)?;
-    let interaction = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
-    let mut repair = context.clone();
-    repair.console_authority = None;
-    finish_pending_before_change_with(&repair, &interaction, tracker, stopper)?;
-    let (before, after, file, pending, config_diff) = {
-        let _gate = acquire_gate(context)?;
-        let mode = social_state::mode_checked(context)?;
-        let pre_store_before = read_config_before(context)?;
-        let effective_before = context
-            .load_config()
-            .map_err(|e| SocialError::Unavailable(e.to_string()))?;
-        let unchanged = raw_config_object(context)?;
-        let mut file = unchanged.clone();
-        crate::settings::mirror_into(context, &mut file).map_err(SocialError::Unavailable)?;
-        let before = file.clone();
-        let list = |root: &str, kind: &str| -> Value {
-            js_id_list(body.get(root).and_then(|v| v.get(kind))).unwrap_or_else(|| {
-                match before.get(root).and_then(|v| v.get(kind)) {
-                    None | Some(Value::Null) => json!([]),
-                    Some(value) => value.clone(),
+    let confirm = settings::confirm_field(body)?;
+    let CommitOutcome { value, config_diff } =
+        commit_access_lists(context, confirm, None, tracker, stopper, |_| {
+            let mut carried = json!({});
+            for root in ["allow", "deny"] {
+                for kind in ["private", "groups"] {
+                    if let Some(ids) =
+                        js_id_list(body.get(root).and_then(|section| section.get(kind)))
+                    {
+                        carried[root][kind] = ids;
+                    }
                 }
-            })
-        };
-        let root_value = |root: &str| -> Value {
-            let named = ["private", "groups"]
-                .iter()
-                .any(|kind| js_id_list(body.get(root).and_then(|v| v.get(*kind))).is_some());
-            match before.get(root) {
-                Some(configured) if !named && !configured.is_null() => configured.clone(),
-                _ => json!({
-                    "private": list(root, "private"),
-                    "groups": list(root, "groups"),
-                }),
             }
-        };
-        let allow = root_value("allow");
-        let deny = root_value("deny");
-        let object = file.as_object_mut().expect("config checked above");
-        object.insert("allow".into(), allow);
-        object.insert("deny".into(), deny);
-        if let Some(value) = body.get("ownerQQ") {
-            object.insert("ownerQQ".into(), normalize_owner(Some(value))?);
-        }
-        let mut changes = crate::settings::console_changes(context, &unchanged, &file)?;
-        if body.get("ownerQQ").is_some() && file["ownerQQ"].is_null() {
-            let owner = crate::settings::find("ownerQQ").expect("the registry holds the owner");
-            if !owner
-                .read(&crate::settings::overlay(context, unchanged.clone()))
-                .is_null()
-            {
-                changes.push((owner, Value::Null));
+            if let Some(owner) = body.get("ownerQQ") {
+                carried["ownerQQ"] = normalize_owner(Some(owner))?;
             }
-        }
-        let changed: Vec<&crate::settings::Setting> =
-            changes.iter().map(|(setting, _)| *setting).collect();
-        crate::settings::check_confirmation(confirm, &changed)?;
-        let previewed: Vec<_> = changes
-            .iter()
-            .map(|(setting, value)| (*setting, Some(value.clone())))
-            .collect();
-        let effective_after = context
-            .effective_config_with(&file, &previewed)
-            .unwrap_or_else(|_| json!({}));
-        let stored = !changes.is_empty();
-        if stored {
-            raw_config_for_write(context)?;
-        }
-        let pending = begin_access_change(
-            context,
-            &effective_before,
-            &effective_after,
-            "access-revoked",
-        )?;
-        let affinity_sync = AffinityScopeSync::prepare(
-            context,
-            &effective_before,
-            mode,
-            &effective_before,
-            &effective_after,
-            &[],
-        )
-        .and_then(|sync| {
-            if let Some(sync) = &sync {
-                sync.mark_revoking_before_publish()?;
-            }
-            Ok(sync)
-        })
-        .map_err(|e| {
-            let _ = forget_access_change(context, &pending);
-            SocialError::Unavailable(e)
+            Ok(carried)
         })?;
-        #[cfg(test)]
-        fire_before_access_publish("whitelist");
-        if let Err(err) = store_access_changes(context, changes, &previewed, &pending, "console") {
-            let mut commit_err: CommitError = err.into();
-            if let Some(sync) = &affinity_sync {
-                if !crate::settings::holds_any(context, &previewed).unwrap_or(true) {
-                    if let Err(rb_err) = sync.rollback_revoking() {
-                        commit_err.message.push_str(&format!(" ({rb_err})"));
-                    }
-                }
-            }
-            return Err(commit_err);
+    let mut file = value.document;
+    for root in ["allow", "deny"] {
+        if file[root].is_null() {
+            file[root] = json!({"private": [], "groups": []});
         }
-        if let Err(err) = keep_stored_members(context, &mut file) {
-            let mut commit_err: CommitError = err.into();
-            if !stored {
-                let mut rolled_back = true;
-                if let Some(sync) = &affinity_sync {
-                    if let Err(rb_err) = sync.rollback_revoking() {
-                        commit_err.message.push_str(&format!(" ({rb_err})"));
-                        rolled_back = false;
-                    }
-                }
-                if rolled_back {
-                    let _ = forget_access_change(context, &pending);
-                }
-            }
-            return Err(commit_err);
-        }
-        let mirror_unchanged = if stored { &Value::Null } else { &unchanged };
-        let mut diff = match write_config_or_forget(context, &file, mirror_unchanged, &pending) {
-            Ok(diff) => diff,
-            Err(err) => {
-                let mut commit_err: CommitError = err.into();
-                if !stored && raw_config_object(context).is_ok_and(|cur| cur == unchanged) {
-                    if let Some(sync) = &affinity_sync {
-                        if let Err(rb_err) = sync.rollback_revoking() {
-                            commit_err.message.push_str(&format!(" ({rb_err})"));
-                        }
-                    }
-                }
-                return Err(commit_err);
-            }
-        };
-        if let Some(sync) = &affinity_sync {
-            sync.mark_readmitted_after_publish()
-                .map_err(SocialError::Unavailable)?;
-        }
-        if let Some(diff) = &mut diff {
-            diff.before = pre_store_before;
-        }
-        let shown = context
-            .load_config_document()
-            .ok()
-            .filter(Value::is_object)
-            .unwrap_or(file);
-        (effective_before, effective_after, shown, pending, diff)
-    };
-    let (retired, failures) = finish_access_change_with(
-        context,
-        &interaction,
-        &before,
-        &after,
-        "access-revoked",
-        pending,
-        tracker,
-        stopper,
-    );
-    drop(interaction);
-    if !failures.is_empty() {
-        return Err(CommitError::with_diff(
-            500,
-            format!("白名单已保存，但立即撤销未完成：{}", failures.join("；")),
-            config_diff,
-        ));
     }
+    let retired = value.revoked;
     let ids = |kind: &str| {
         policy_list(&file, "allow", kind)
             .unwrap_or_default()
@@ -1183,11 +1122,7 @@ pub(crate) fn commit_conversation_scope_with(
         }
     };
     let (kind, id) = key.split_once(':').expect("canonical keys carry a colon");
-    let (field, alias) = if kind == "group" {
-        ("groups", "group")
-    } else {
-        ("private", "privates")
-    };
+    let field = if kind == "group" { "groups" } else { "private" };
     let listed_same = |value: &Value| {
         normalized_id(value)
             .and_then(|listed| canonical_key(&format!("{kind}:{listed}")))
@@ -1199,239 +1134,74 @@ pub(crate) fn commit_conversation_scope_with(
             .and_then(canonical_key)
             .is_some_and(|served| served == key)
     };
-    let interaction_restore =
-        crate::restore::writer_gate_shared(context).map_err(SocialError::Unavailable)?;
-    let _restore_gate = interaction_restore;
-    let interaction = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
-    finish_pending_before_change_with(context, &interaction, tracker, stopper)?;
-    let (before, after, changed, pending, mirror_error, config_diff) = {
-        let _gate = acquire_gate(context)?;
-        let mode = social_state::mode_checked(context)?;
-        let pre_store_before = read_config_before(context)?;
-        let effective_before = context
-            .load_config()
-            .map_err(|e| SocialError::Unavailable(e.to_string()))?;
-        let unchanged = raw_config_object(context)?;
-        let mut file = unchanged.clone();
-        crate::settings::mirror_into(context, &mut file).map_err(SocialError::Unavailable)?;
-        #[cfg(test)]
-        {
-            let hook = social_state::SCOPE_AFTER_READ
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            if let Some(hook) = hook {
-                hook(&key);
-            }
-        }
-        let Some(mut served) = file
-            .pointer("/rollout/rustGroups")
-            .and_then(Value::as_array)
-            .cloned()
-        else {
-            return Err(SocialError::Conflict(
-                concat!(
-                    "rollout.rustGroups is not configured: ",
-                    "the supervisor serves only that explicit list"
-                )
-                .to_string(),
-            )
-            .into());
-        };
-        let deny_list = crate::settings::find(&format!("deny.{field}"))
-            .expect("the registry holds the deny lists");
-        let denied_ids = deny_list.read(&file);
-        let wanted = id.parse::<u64>().ok();
-        if admit
-            && denied_ids.as_array().is_some_and(|ids| {
-                ids.iter()
-                    .any(|denied| denied.as_u64().is_some_and(|denied| Some(denied) == wanted))
-            })
-        {
-            return Err(SocialError::Conflict(format!(
-                "{key} is in deny.{field}; remove it from the deny list first"
-            ))
-            .into());
-        }
-        let allow_list = crate::settings::find(&format!("allow.{field}"))
-            .expect("the registry holds the allow lists");
-        let mut listed = allow_list
-            .read(&file)
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let mut changed: Vec<String> = Vec::new();
-        if admit != listed.iter().any(&listed_same) {
-            listed.retain(|value| !listed_same(value));
-            if admit {
-                listed.push(json!(id
-                    .parse::<i64>()
-                    .expect("canonical ids are safe integers")));
-            }
-            if !file["allow"].is_object() {
-                file["allow"] = json!({});
-            }
-            let allow = file["allow"].as_object_mut().expect("allow is an object");
-            allow.remove(alias);
-            allow.insert(field.to_string(), Value::Array(listed));
-            changed.push(format!("allow.{field}"));
-        }
-        if admit != served.iter().any(&served_same) {
-            served.retain(|value| !served_same(value));
-            if admit {
-                served.push(json!(key));
-            }
-            file["rollout"]["rustGroups"] = Value::Array(served);
-            changed.push("rollout.rustGroups".to_string());
-        }
-        if changed.is_empty() {
-            (
-                effective_before.clone(),
-                effective_before,
-                changed,
-                None,
-                None,
-                None,
-            )
-        } else {
-            let changes = crate::settings::console_changes(context, &unchanged, &file)?;
-            let settings: Vec<&crate::settings::Setting> =
-                changes.iter().map(|(setting, _)| *setting).collect();
-            crate::settings::check_confirmation(confirm, &settings)?;
-            let previewed: Vec<_> = changes
-                .iter()
-                .map(|(setting, value)| (*setting, Some(value.clone())))
-                .collect();
-            let effective_after = context
-                .effective_config_with(&file, &previewed)
-                .unwrap_or_else(|_| json!({}));
-            let stored = !changes.is_empty();
-            if stored {
-                raw_config_for_write(context)?;
-            }
-            let pending = begin_access_change(
-                context,
-                &effective_before,
-                &effective_after,
-                "access-revoked",
-            )?;
-            let affinity_sync = AffinityScopeSync::prepare(
-                context,
-                &effective_before,
-                mode,
-                &effective_before,
-                &effective_after,
-                &[&key],
-            )
-            .and_then(|sync| {
-                if let Some(sync) = &sync {
-                    sync.mark_revoking_before_publish()?;
-                }
-                Ok(sync)
-            })
-            .map_err(|e| {
-                let _ = forget_access_change(context, &pending);
-                SocialError::Unavailable(e)
-            })?;
+    let CommitOutcome { value, config_diff } =
+        commit_access_lists(context, confirm, Some(&key), tracker, stopper, |file| {
             #[cfg(test)]
-            fire_before_access_publish(&key);
-            let mirror_error =
-                match store_access_changes(context, changes, &previewed, &pending, "console") {
-                    Ok(mirror_error) => mirror_error,
-                    Err(err) => {
-                        let mut commit_err: CommitError = err.into();
-                        if let Some(sync) = &affinity_sync {
-                            if !crate::settings::holds_any(context, &previewed).unwrap_or(true) {
-                                if let Err(rb_err) = sync.rollback_revoking() {
-                                    commit_err.message.push_str(&format!(" ({rb_err})"));
-                                }
-                            }
-                        }
-                        return Err(commit_err);
-                    }
-                };
-            let diff = if mirror_error.is_none() {
-                if let Err(err) = keep_stored_members(context, &mut file) {
-                    let mut commit_err: CommitError = err.into();
-                    if !stored {
-                        let mut rolled_back = true;
-                        if let Some(sync) = &affinity_sync {
-                            if let Err(rb_err) = sync.rollback_revoking() {
-                                commit_err.message.push_str(&format!(" ({rb_err})"));
-                                rolled_back = false;
-                            }
-                        }
-                        if rolled_back {
-                            let _ = forget_access_change(context, &pending);
-                        }
-                    }
-                    return Err(commit_err);
+            {
+                let hook = social_state::SCOPE_AFTER_READ
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if let Some(hook) = hook {
+                    hook(&key);
                 }
-                let mirror_unchanged = if stored { &Value::Null } else { &unchanged };
-                let mut diff =
-                    match write_config_or_forget(context, &file, mirror_unchanged, &pending) {
-                        Ok(diff) => diff,
-                        Err(err) => {
-                            let mut commit_err: CommitError = err.into();
-                            if !stored
-                                && raw_config_object(context).is_ok_and(|cur| cur == unchanged)
-                            {
-                                if let Some(sync) = &affinity_sync {
-                                    if let Err(rb_err) = sync.rollback_revoking() {
-                                        commit_err.message.push_str(&format!(" ({rb_err})"));
-                                    }
-                                }
-                            }
-                            return Err(commit_err);
-                        }
-                    };
-                if let Some(diff) = &mut diff {
-                    diff.before = pre_store_before;
-                }
-                diff
-            } else {
-                None
-            };
-            if let Some(sync) = &affinity_sync {
-                sync.mark_readmitted_after_publish()
-                    .map_err(SocialError::Unavailable)?;
             }
-            let effective_after = context.load_config().unwrap_or(effective_after);
-            (
-                effective_before,
-                effective_after,
-                changed,
-                pending,
-                mirror_error,
-                diff,
-            )
-        }
-    };
-    let (retired, failures) = if changed.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        finish_access_change_with(
-            context,
-            &interaction,
-            &before,
-            &after,
-            "access-revoked",
-            pending,
-            tracker,
-            stopper,
-        )
-    };
-    drop(interaction);
-    if !failures.is_empty() {
-        return Err(CommitError::with_diff(
-            500,
-            format!(
-                "conversation scope saved, but the immediate revocation did not finish: {}",
-                failures.join("; ")
-            ),
-            config_diff,
-        ));
-    }
+            let Some(mut served) = file
+                .pointer("/rollout/rustGroups")
+                .and_then(Value::as_array)
+                .cloned()
+            else {
+                return Err(SocialError::Conflict(
+                    concat!(
+                        "rollout.rustGroups is not configured: ",
+                        "the supervisor serves only that explicit list"
+                    )
+                    .to_string(),
+                )
+                .into());
+            };
+            let deny_list = crate::settings::find(&format!("deny.{field}"))
+                .expect("the registry holds the deny lists");
+            let denied_ids = deny_list.read(file);
+            let wanted = id.parse::<u64>().ok();
+            if admit
+                && denied_ids.as_array().is_some_and(|ids| {
+                    ids.iter()
+                        .any(|denied| denied.as_u64().is_some_and(|denied| Some(denied) == wanted))
+                })
+            {
+                return Err(SocialError::Conflict(format!(
+                    "{key} is in deny.{field}; remove it from the deny list first"
+                ))
+                .into());
+            }
+            let allow_list = crate::settings::find(&format!("allow.{field}"))
+                .expect("the registry holds the allow lists");
+            let mut listed = allow_list
+                .read(file)
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let mut carried = json!({});
+            if admit != listed.iter().any(&listed_same) {
+                listed.retain(|value| !listed_same(value));
+                if admit {
+                    listed.push(json!(id
+                        .parse::<i64>()
+                        .expect("canonical ids are safe integers")));
+                }
+                carried["allow"][field] = Value::Array(listed);
+            }
+            if admit != served.iter().any(&served_same) {
+                served.retain(|value| !served_same(value));
+                if admit {
+                    served.push(json!(key));
+                }
+                carried["rollout"]["rustGroups"] = Value::Array(served);
+            }
+            Ok(carried)
+        })?;
+    let after = value.effective;
     let target: Vec<String> = after
         .pointer("/rollout/rustGroups")
         .and_then(Value::as_array)
@@ -1445,18 +1215,15 @@ pub(crate) fn commit_conversation_scope_with(
         .unwrap_or_default();
     let restart = live_restart(context, &target);
     let gaps = crate::watchdog::rollout_scope_gaps(&after);
-    let mut reply = json!({
+    let reply = json!({
         "ok": true,
         "conversation": key,
         "action": if admit { "admit" } else { "remove" },
-        "changed": changed,
-        "revoked": retired,
+        "changed": value.changed,
+        "revoked": value.revoked,
         "liveRestart": restart,
         "scope": { "notAllowed": gaps.not_allowed, "notServed": gaps.not_served },
     });
-    if let Some(error) = mirror_error {
-        reply["mirrorError"] = json!(error);
-    }
     Ok(CommitOutcome {
         value: reply,
         config_diff,
@@ -1537,91 +1304,52 @@ fn take_undo_write_error(
     })
 }
 
-struct UndoWriteFailure {
-    message: String,
-    rolled_back_files: Vec<String>,
-}
-
-fn write_undo_targets<T>(
-    prepared: Vec<T>,
-    file_of: impl Fn(&T) -> &str,
-    mut write_one: impl FnMut(&T) -> Result<(), String>,
-    mut rollback_one: impl FnMut(&T) -> Result<(), String>,
-) -> Result<Vec<String>, UndoWriteFailure> {
-    let mut restored = Vec::with_capacity(prepared.len());
-    let mut written: Vec<T> = Vec::with_capacity(prepared.len());
-    for target in prepared {
-        if let Err(error) = write_one(&target) {
-            let mut message = format!("写回失败 {}: {error}", file_of(&target));
-            let mut rolled_back_files = Vec::new();
-            let mut rollback_errors = Vec::new();
-            for prev in written.into_iter().rev() {
-                let file = file_of(&prev).to_string();
-                match rollback_one(&prev) {
-                    Ok(()) => rolled_back_files.push(file),
-                    Err(rb_err) => rollback_errors.push(format!("{file} ({rb_err})")),
-                }
-            }
-            if !rollback_errors.is_empty() {
-                message.push_str(&format!(
-                    "；回滚已写文件失败：{}",
-                    rollback_errors.join("、")
-                ));
-            }
-            return Err(UndoWriteFailure {
-                message,
-                rolled_back_files,
-            });
-        }
-        restored.push(file_of(&target).to_string());
-        written.push(target);
-    }
-    Ok(restored)
-}
-
 struct PreparedIsolatedUndo {
     file: String,
     area: RuntimeArea,
     relative: &'static str,
-    snapshot: Option<Vec<u8>>,
+    snapshot: Option<String>,
     text: String,
 }
 
-struct PreparedConfigUndo {
-    text: String,
-    settings_kept: Vec<&'static str>,
-    wake_changed: bool,
-    unchanged_config: Value,
-    planned: (Value, Option<String>, Option<String>),
-    affinity_sync: Option<AffinityScopeSync>,
-}
-
-struct PreparedIsolatedUndoBatch {
-    targets: Vec<PreparedIsolatedUndo>,
-    settings_kept: Vec<&'static str>,
-    wake_changed: bool,
-    unchanged_config: Value,
-    planned: Option<(Value, Option<String>, Option<String>)>,
-    affinity_sync: Option<AffinityScopeSync>,
-}
-
-fn write_isolated_undo_target(
-    context: &RuntimeContext,
-    target: &PreparedIsolatedUndo,
-    pre_store_before: &str,
-    published_diff: &mut Option<ConfigDiff>,
-) -> Result<(), String> {
-    #[cfg(test)]
-    if let Some(error) = take_undo_write_error(&ISOLATED_UNDO_WRITE_FAIL, &target.file) {
-        return Err(error);
+impl PreparedIsolatedUndo {
+    fn write(
+        &self,
+        context: &RuntimeContext,
+        authority: &crate::runtime::AuthorityGuard<'_>,
+    ) -> Result<Option<ConfigDiff>, String> {
+        #[cfg(test)]
+        if let Some(error) = take_undo_write_error(&ISOLATED_UNDO_WRITE_FAIL, &self.file) {
+            return Err(error);
+        }
+        if self.file == "config/config.json" {
+            write_selected_config_text_with_authority(context, &self.text, Some(authority))
+                .map(Some)
+        } else {
+            context.write_atomic(self.area, self.relative, self.text.as_bytes())?;
+            Ok(None)
+        }
     }
-    if target.file == "config/config.json" {
-        write_selected_config_text(context, &target.text).map(|mut diff| {
-            diff.before = pre_store_before.to_string();
-            *published_diff = Some(diff);
-        })
-    } else {
-        context.write_atomic(target.area, target.relative, target.text.as_bytes())
+
+    fn rollback(
+        &self,
+        context: &RuntimeContext,
+        authority: &crate::runtime::AuthorityGuard<'_>,
+    ) -> Result<(), String> {
+        // A failed sync may have happened after the atomic replacement. Include the last
+        // attempted target, leaving a file alone if its original bytes are still there.
+        if context.read_optional_text(self.area, self.relative)? == self.snapshot {
+            return Ok(());
+        }
+        match &self.snapshot {
+            Some(snapshot) => context.write_atomic_from(
+                self.area,
+                self.relative,
+                &mut snapshot.as_bytes(),
+                Some(authority),
+            ),
+            None => context.remove_file(self.area, self.relative),
+        }
     }
 }
 
@@ -1642,30 +1370,46 @@ pub(crate) fn commit_audit_undo(
         .ok_or_else(|| CommitError::plain(404, format!("找不到审计记录 {id}")))?;
     let files = entry
         .get("files")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    commit_isolated_audit_undo(context, id, &entry, confirm, files)
-}
-
-fn validate_isolated_audit_backups(
-    context: &RuntimeContext,
-    id: &str,
-    entry: &Value,
-    files: &[Value],
-) -> Result<Vec<(String, String)>, CommitError> {
+        .and_then(Value::as_array)
+        .ok_or_else(|| CommitError::plain(400, "invalid audit file list"))?;
+    // V1 inferred security changes from two complete config documents. A v2 bootstrap
+    // backup cannot supply policy defaults, even if the receipt is empty.
+    let policy = match entry.get("version") {
+        None if entry.get("settingsChanges").is_none() => None,
+        Some(version) if version == 1 && entry.get("settingsChanges").is_none() => None,
+        Some(version) if version == 2 => {
+            let rows = entry["settingsChanges"]
+                .as_array()
+                .filter(|rows| rows.iter().all(|row| row.get("priorRevision").is_some()))
+                .ok_or_else(|| CommitError::plain(400, "invalid audit settings changes"))?;
+            Some(
+                rows.iter()
+                    .map(|row| serde_json::from_value::<PolicyChange>(row.clone()))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| CommitError::plain(400, "invalid audit settings changes"))?,
+            )
+        }
+        _ => return Err(CommitError::plain(409, "unsupported audit format")),
+    };
     if entry.get("path").and_then(Value::as_str) == Some("/api/console/token") {
         return Err(CommitError::plain(
             409,
             "控制台访问令牌的修改不能撤销（会恢复被替换的旧令牌）；如需更换请重新设置令牌",
         ));
     }
-    if files.is_empty() {
+    if files.is_empty() && policy.as_ref().is_none_or(Vec::is_empty) {
         return Err(CommitError::plain(
             409,
-            format!("审计记录 {id} 没有改动文件，没有可恢复的内容"),
+            format!("审计记录 {id} 没有改动文件或设置，没有可恢复的内容"),
         ));
     }
+    commit_isolated_audit_undo(context, id, confirm, files, policy)
+}
+
+fn validate_isolated_audit_backups(
+    context: &RuntimeContext,
+    files: &[Value],
+) -> Result<Vec<(String, String)>, CommitError> {
     let mut pending: Vec<(String, String)> = Vec::with_capacity(files.len());
     for f in files {
         let file = f.get("file").and_then(|v| v.as_str()).unwrap_or("");
@@ -1691,12 +1435,13 @@ fn validate_isolated_audit_backups(
         let old = context
             .read_text(RuntimeArea::Data, backup)
             .map_err(|e| CommitError::plain(500, format!("读备份失败 {backup}: {e}")))?;
-        let parsed = serde_json::from_str::<Value>(&old).map_err(|_| {
-            CommitError::plain(500, format!("备份内容不是合法 JSON，拒绝写入：{backup}"))
-        })?;
-        if file == "config/config.json"
-            && (!parsed.is_object() || crate::config::canonical_config(&parsed).is_err())
-        {
+        let parsed =
+            serde_json::from_str::<Value>(old.trim_start_matches('\u{feff}')).map_err(|_| {
+                CommitError::plain(500, format!("备份内容不是合法 JSON，拒绝写入：{backup}"))
+            })?;
+        // Canonical validation belongs to effective_config_with under the gate. Stored
+        // values can legitimately supersede an obsolete file value in a legacy backup.
+        if file == "config/config.json" && !parsed.is_object() {
             return Err(CommitError::plain(
                 500,
                 format!("备份不是可加载的运行配置，拒绝写入：{backup}"),
@@ -1821,25 +1566,86 @@ fn config_matches_audit_digest(f: &Value, current: &str) -> bool {
         || matches_legacy_registry_free(current, expected)
 }
 
+fn same_legacy_policy(recorded: &Value, effective: &Value) -> bool {
+    // An unusable but nonempty allow list must never compare equal to an unrestricted empty list.
+    for root in ["allow", "deny"] {
+        for kind in ["group", "private"] {
+            if policy_list(recorded, root, kind).unwrap_or_default()
+                != policy_list(effective, root, kind).unwrap_or_default()
+            {
+                return false;
+            }
+        }
+    }
+    settings::registry()
+        .filter(|setting| setting.confirmed())
+        .all(|setting| {
+            if setting.key == "rollout.rustGroups" {
+                setting.found_in(recorded) == setting.found_in(effective)
+            } else {
+                setting.read(recorded) == setting.read(effective)
+            }
+        })
+}
+
+fn matches_config_after(
+    context: &RuntimeContext,
+    target: &Value,
+    current: &str,
+    effective: &Value,
+    legacy: bool,
+) -> Result<bool, CommitError> {
+    let parse = |text: &str| {
+        serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+            .map_err(|_| CommitError::plain(503, "runtime config is invalid"))
+    };
+    let raw = parse(current)?;
+    let policy_matches = |doc: &Value| !legacy || same_legacy_policy(doc, effective);
+    if config_matches_audit_digest(target, current) && policy_matches(&raw) {
+        return Ok(true);
+    }
+
+    // Migration can remove both policy pointers and their original aliases. Authenticate the
+    // pre-strip bytes with the old digest, then independently compare today's bootstrap and
+    // effective policy. Never publish the private copy or use it as a source of restored values.
+    let Some(original) =
+        settings::original_settings_config(context).map_err(SocialError::Unavailable)?
+    else {
+        return Ok(false);
+    };
+    if !config_matches_audit_digest(target, &original) {
+        return Ok(false);
+    }
+    let original = parse(&original)?;
+    let bootstrap = |doc: &Value| {
+        let pointers = settings::registry()
+            .filter(|setting| !setting.secret)
+            .flat_map(|setting| std::iter::once(setting.pointer).chain(setting.kind.alias()));
+        settings::registry_free_for(doc, pointers)
+    };
+    Ok(bootstrap(&raw) == bootstrap(&original) && policy_matches(&original))
+}
+
 fn snapshot_isolated_undo_targets(
     context: &RuntimeContext,
     files: &[Value],
-    pending: &[(String, String)],
-) -> Result<Vec<(RuntimeArea, &'static str, Option<Vec<u8>>)>, CommitError> {
-    let mut snapshots = Vec::with_capacity(pending.len());
-    for (f, (file, _)) in files.iter().zip(pending) {
+    pending: Vec<(String, String)>,
+    effective: &Value,
+    legacy: bool,
+) -> Result<Vec<PreparedIsolatedUndo>, CommitError> {
+    let mut targets = Vec::with_capacity(pending.len());
+    for (f, (file, text)) in files.iter().zip(pending) {
         let (area, relative) =
-            crate::console::isolated_audit_file(file).expect("declared file checked above");
-        let current_opt = context
+            crate::console::isolated_audit_file(&file).expect("declared file checked above");
+        let snapshot = context
             .read_optional_text(area, relative)
             .map_err(|_| CommitError::plain(503, "selected runtime audit target is unavailable"))?;
-        let snapshot = current_opt.as_ref().map(|text| text.as_bytes().to_vec());
-        let current = current_opt.unwrap_or_default();
+        let current = snapshot.as_deref().unwrap_or_default();
         let unchanged = if file == "config/config.json" {
-            config_matches_audit_digest(f, &current)
+            matches_config_after(context, f, current, effective, legacy)?
         } else {
             f.get("afterSha").and_then(Value::as_str)
-                == Some(crate::console::sha256_hex(&current).as_str())
+                == Some(crate::console::sha256_hex(current).as_str())
         };
         if !unchanged {
             return Err(CommitError::plain(
@@ -1849,156 +1655,6 @@ fn snapshot_isolated_undo_targets(
                 ),
             ));
         }
-        snapshots.push((area, relative, snapshot));
-    }
-    Ok(snapshots)
-}
-
-fn prepare_isolated_config_undo(
-    context: &RuntimeContext,
-    old: &str,
-    confirm: bool,
-    config_before: &Value,
-) -> Result<PreparedConfigUndo, CommitError> {
-    let current = raw_config_for_write(context).map_err(|err| {
-        CommitError::plain(503, format!("读取当前配置失败，未撤销：{}", err.message()))
-    })?;
-    let mut restored_config: Value =
-        serde_json::from_str(old).map_err(|_| CommitError::plain(500, "备份内容不是合法 JSON"))?;
-    match (current.get("consoleToken"), restored_config.as_object_mut()) {
-        (Some(token), Some(object)) => {
-            object.insert("consoleToken".into(), token.clone());
-        }
-        (None, Some(object)) => {
-            object.remove("consoleToken");
-        }
-        _ => {}
-    }
-    let security = crate::settings::security_restore(context, &current, &restored_config)?;
-    let restoring: Vec<&crate::settings::Setting> =
-        security.iter().map(|(setting, _)| *setting).collect();
-    crate::settings::check_confirmation(confirm, &restoring)?;
-    let previewed: Vec<_> = security
-        .iter()
-        .map(|(setting, value)| (*setting, Some(value.clone())))
-        .collect();
-    let mut settings_kept = crate::settings::keep_registry_values(&current, &mut restored_config)
-        .map_err(|key| {
-        CommitError::plain(
-            409,
-            format!("the backup cannot keep the current value of {key}; nothing was undone"),
-        )
-    })?;
-    settings_kept
-        .retain(|key| !crate::settings::find(key).is_some_and(|setting| setting.confirmed()));
-    let (after, load_error) = match context.effective_config_with(&restored_config, &previewed) {
-        Ok(after) => (after, None),
-        Err(error) => (json!({}), Some(format!("读取恢复后的配置失败：{error}"))),
-    };
-    let stored = !security.is_empty();
-    let mode = social_state::mode_checked(context).map_err(CommitError::from_social)?;
-    let change = begin_access_change(context, config_before, &after, "audit-undo")?;
-    let affinity_sync =
-        AffinityScopeSync::prepare(context, config_before, mode, config_before, &after, &[])
-            .and_then(|sync| {
-                if let Some(sync) = &sync {
-                    sync.mark_revoking_before_publish()?;
-                }
-                Ok(sync)
-            })
-            .map_err(|e| {
-                let _ = forget_access_change(context, &change);
-                CommitError::plain(503, e)
-            })?;
-    if let Err(err) = store_access_changes(context, security, &previewed, &change, "audit-undo") {
-        let mut commit_err: CommitError = err.into();
-        if let Some(sync) = &affinity_sync {
-            if !crate::settings::holds_any(context, &previewed).unwrap_or(true) {
-                if let Err(rb_err) = sync.rollback_revoking() {
-                    commit_err.message.push_str(&format!(" ({rb_err})"));
-                }
-            }
-        }
-        return Err(commit_err);
-    }
-    let unchanged_config = if stored {
-        Value::Null
-    } else {
-        config_snapshot(context)
-    };
-    if let Err(err) = keep_stored_members(context, &mut restored_config) {
-        let mut commit_err = CommitError::from_social(err);
-        let mut rolled_back = true;
-        if !stored && raw_config_object(context).is_ok_and(|cur| cur == unchanged_config) {
-            if let Some(sync) = &affinity_sync {
-                if let Err(rb_err) = sync.rollback_revoking() {
-                    commit_err.message.push_str(&format!(" ({rb_err})"));
-                    rolled_back = false;
-                }
-            }
-        }
-        if rolled_back {
-            let settled = settle_failed_write(context, &unchanged_config, &change);
-            commit_err.message.push_str(&settled);
-        }
-        return Err(commit_err);
-    }
-    let wake_changed = current["socialV2"]["wake"] != restored_config["socialV2"]["wake"];
-    let text = match serde_json::to_string_pretty(&restored_config) {
-        Ok(text) => text,
-        Err(e) => {
-            let mut msg = e.to_string();
-            let mut rolled_back = true;
-            if !stored && raw_config_object(context).is_ok_and(|cur| cur == unchanged_config) {
-                if let Some(sync) = &affinity_sync {
-                    if let Err(rb_err) = sync.rollback_revoking() {
-                        msg.push_str(&format!(" ({rb_err})"));
-                        rolled_back = false;
-                    }
-                }
-            }
-            if rolled_back {
-                let settled = settle_failed_write(context, &unchanged_config, &change);
-                msg.push_str(&settled);
-            }
-            return Err(CommitError::plain(500, msg));
-        }
-    };
-    Ok(PreparedConfigUndo {
-        text,
-        settings_kept,
-        wake_changed,
-        unchanged_config,
-        planned: (after, load_error, change),
-        affinity_sync,
-    })
-}
-
-fn prepare_isolated_undo_targets(
-    context: &RuntimeContext,
-    pending: Vec<(String, String)>,
-    snapshots: Vec<(RuntimeArea, &'static str, Option<Vec<u8>>)>,
-    confirm: bool,
-    config_before: &Value,
-) -> Result<PreparedIsolatedUndoBatch, CommitError> {
-    let mut targets = Vec::with_capacity(pending.len());
-    let mut settings_kept: Vec<&'static str> = Vec::new();
-    let mut wake_changed = false;
-    let mut unchanged_config = Value::Null;
-    let mut planned = None;
-    let mut affinity_sync = None;
-    for ((file, old), (area, relative, snapshot)) in pending.into_iter().zip(snapshots) {
-        let text = if file == "config/config.json" {
-            let cfg = prepare_isolated_config_undo(context, &old, confirm, config_before)?;
-            settings_kept = cfg.settings_kept;
-            wake_changed = cfg.wake_changed;
-            unchanged_config = cfg.unchanged_config;
-            planned = Some(cfg.planned);
-            affinity_sync = cfg.affinity_sync;
-            cfg.text
-        } else {
-            old
-        };
         targets.push(PreparedIsolatedUndo {
             file,
             area,
@@ -2007,144 +1663,253 @@ fn prepare_isolated_undo_targets(
             text,
         });
     }
-    Ok(PreparedIsolatedUndoBatch {
-        targets,
-        settings_kept,
-        wake_changed,
-        unchanged_config,
-        planned,
-        affinity_sync,
-    })
+    Ok(targets)
 }
 
-fn execute_isolated_undo_writes(
-    context: &RuntimeContext,
-    prepared: Vec<PreparedIsolatedUndo>,
-    pre_store_before: &str,
-    planned: &Option<(Value, Option<String>, Option<String>)>,
-    unchanged_config: &Value,
-    affinity_sync: Option<&AffinityScopeSync>,
-    published_diff: &mut Option<ConfigDiff>,
-) -> Result<Vec<String>, CommitError> {
-    let write_result = write_undo_targets(
-        prepared,
-        |target| &target.file,
-        |target| write_isolated_undo_target(context, target, pre_store_before, published_diff),
-        |prev| match prev.snapshot.as_deref() {
-            Some(bytes) => context.write_atomic(prev.area, prev.relative, bytes),
-            None => context.remove_file(prev.area, prev.relative),
-        },
-    );
-    match write_result {
-        Ok(restored) => {
-            if let Some(sync) = affinity_sync {
-                sync.mark_readmitted_after_publish()
-                    .map_err(|e| CommitError::with_diff(503, e, published_diff.take()))?;
-            }
-            Ok(restored)
+fn keep_audit_members(
+    current: &Value,
+    effective: &Value,
+    restored: &mut Value,
+) -> Result<Vec<&'static str>, CommitError> {
+    let blocked = |key: &str| {
+        CommitError::plain(
+            409,
+            format!("the backup cannot keep the current value of {key}; nothing was undone"),
+        )
+    };
+    // Catch scalar parent collisions for database-only settings without copying them into the file.
+    settings::keep_registry_values(effective, &mut restored.clone()).map_err(blocked)?;
+    let mut kept = settings::keep_registry_values(current, restored).map_err(blocked)?;
+    kept.retain(|key| !settings::find(key).is_some_and(|setting| setting.confirmed()));
+    for pointer in audit_credential_pointers() {
+        if !settings::keep_pointer(current, restored, pointer) {
+            return Err(blocked(pointer));
         }
-        Err(mut failure) => {
-            if failure
-                .rolled_back_files
+    }
+    Ok(kept)
+}
+
+enum PolicyUndo {
+    Legacy(Vec<(&'static Setting, Value)>),
+    Revisions(Vec<PolicyChange>),
+}
+
+impl PolicyUndo {
+    fn preview(
+        &self,
+        context: &RuntimeContext,
+    ) -> Result<Vec<(&'static Setting, Option<Value>)>, CommitError> {
+        match self {
+            Self::Legacy(changes) => Ok(changes
                 .iter()
-                .any(|file| file == "config/config.json")
-            {
-                *published_diff = None;
+                .map(|(setting, value)| (*setting, Some(value.clone())))
+                .collect()),
+            Self::Revisions(changes) if changes.is_empty() => Ok(Vec::new()),
+            Self::Revisions(changes) => Ok(settings::policy_undo_changes(context, changes)?),
+        }
+    }
+
+    fn apply(
+        self,
+        context: &RuntimeContext,
+        authority: &crate::runtime::AuthorityGuard<'_>,
+    ) -> Result<PolicyReceipt, (u16, String)> {
+        match self {
+            Self::Legacy(changes) => settings::apply_policy_changes(
+                context,
+                changes,
+                "administrator",
+                "audit-undo",
+                authority,
+            ),
+            Self::Revisions(changes) => {
+                settings::apply_policy_undo(context, &changes, "administrator", authority)
             }
-            if let Some((_, _, change)) = planned.as_ref() {
-                let mut rolled_back = true;
-                if unchanged_config != &Value::Null
-                    && raw_config_object(context).is_ok_and(|cur| &cur == unchanged_config)
-                {
-                    if let Some(sync) = affinity_sync {
-                        if let Err(rb_err) = sync.rollback_revoking() {
-                            failure.message.push_str(&format!(" ({rb_err})"));
-                            rolled_back = false;
+        }
+    }
+}
+
+struct UndoPublication {
+    config_diff: Option<ConfigDiff>,
+    pending: Option<String>,
+    cleanup_error: Option<String>,
+}
+
+/// File writes are reversible until the single policy transaction commits. Hold transport
+/// authority through both publications and rollback so no send observes a transient policy.
+fn publish_audit_undo(
+    context: &RuntimeContext,
+    targets: &[PreparedIsolatedUndo],
+    policy: PolicyUndo,
+    previewed: &[(&'static Setting, Option<Value>)],
+    access: PendingAccess,
+) -> Result<UndoPublication, CommitError> {
+    let authority = context
+        .authority_gate()
+        .map_err(|error| access.abort(context, CommitError::plain(503, error), false))?;
+    let mut config_diff = None;
+    let mut attempted = 0;
+    let mut store_attempted = false;
+    let result = (|| -> Result<Option<PolicyReceipt>, CommitError> {
+        for target in targets {
+            attempted += 1;
+            let diff = target.write(context, &authority).map_err(|error| {
+                CommitError::plain(500, format!("写回失败 {}: {error}", target.file))
+            })?;
+            config_diff = merge_diffs(config_diff.take(), diff);
+        }
+        if previewed.is_empty() {
+            return Ok(None);
+        }
+        store_attempted = true;
+        Ok(Some(policy.apply(context, &authority)?))
+    })();
+    let receipt = match result {
+        Ok(receipt) => receipt,
+        Err(mut error) => {
+            let mut uncertain =
+                store_attempted && settings::holds_any(context, previewed).unwrap_or(true);
+            if !uncertain {
+                for target in targets[..attempted].iter().rev() {
+                    match target.rollback(context, &authority) {
+                        Ok(()) if target.file == "config/config.json" => config_diff = None,
+                        Ok(()) => {}
+                        Err(rollback) => {
+                            error.message.push_str(&format!(
+                                "；回滚已写文件失败：{} ({rollback})",
+                                target.file
+                            ));
+                            uncertain = true;
                         }
                     }
                 }
-                if rolled_back {
-                    let settled = settle_failed_write(context, unchanged_config, change);
-                    failure.message.push_str(&settled);
-                }
             }
-            Err(CommitError::with_diff(
-                500,
-                failure.message,
-                published_diff.take(),
-            ))
+            drop(authority);
+            error.config_diff = config_diff;
+            return Err(access.abort(context, error, uncertain));
         }
-    }
+    };
+    drop(authority);
+    let cleanup_error = receipt.and_then(|receipt| {
+        config_diff = merge_diffs(config_diff.take(), ConfigDiff::policy(receipt.changes));
+        receipt.cleanup_error
+    });
+    let pending = access.published(&config_diff)?;
+    Ok(UndoPublication {
+        config_diff,
+        pending,
+        cleanup_error,
+    })
 }
 
 fn commit_isolated_audit_undo(
     context: &RuntimeContext,
     id: &str,
-    entry: &Value,
     confirm: bool,
-    files: Vec<Value>,
+    files: &[Value],
+    changes: Option<Vec<PolicyChange>>,
 ) -> Result<CommitOutcome<Value>, CommitError> {
-    let pending = validate_isolated_audit_backups(context, id, entry, &files)?;
+    let backups = validate_isolated_audit_backups(context, files)?;
     let _restore_gate =
-        crate::restore::writer_gate_shared(context).map_err(|e| CommitError::plain(503, e))?;
-    let interaction = crate::closed_agent::lock(context).map_err(|e| CommitError::plain(503, e))?;
+        crate::restore::writer_gate_shared(context).map_err(SocialError::Unavailable)?;
+    let interaction = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
     finish_pending_before_change(context, &interaction)?;
-    let mut wake_error = None;
-    let mut published_diff: Option<ConfigDiff> = None;
-    let (config_before, restored, planned, settings_kept) = {
+    let (before, after, restored, settings_kept, publication, wake_error) = {
         let _gate = acquire_gate(context)?;
-        let pre_store_before = read_config_before(context)?;
-        let snapshots = snapshot_isolated_undo_targets(context, &files, &pending)?;
-        let config_before = context
-            .load_config()
-            .map_err(|e| CommitError::plain(503, format!("读取当前配置失败，未撤销：{e}")))?;
-        let batch =
-            prepare_isolated_undo_targets(context, pending, snapshots, confirm, &config_before)?;
-        let restored = execute_isolated_undo_writes(
+        let current = raw_config_object(context)?;
+        let effective = context
+            .overlay_config_checked(current.clone())
+            .map_err(SocialError::Unavailable)?;
+        let before = context
+            .normalized_config(&effective)
+            .map_err(|e| CommitError::plain(503, e))?;
+        let mut targets =
+            snapshot_isolated_undo_targets(context, files, backups, &effective, changes.is_none())?;
+        let config = targets
+            .iter_mut()
+            .find(|target| target.file == "config/config.json");
+        let mut restored_config = match &config {
+            Some(target) => serde_json::from_str(target.text.trim_start_matches('\u{feff}'))
+                .map_err(|_| CommitError::plain(500, "备份内容不是合法 JSON"))?,
+            None => current.clone(),
+        };
+        let policy = match changes {
+            Some(changes) => PolicyUndo::Revisions(changes),
+            None if config.is_some() => PolicyUndo::Legacy(settings::security_restore(
+                context,
+                &current,
+                &restored_config,
+            )?),
+            None => PolicyUndo::Legacy(Vec::new()),
+        };
+        let previewed = policy.preview(context)?;
+        confirm_changes(confirm, &previewed)?;
+        let has_config = config.is_some();
+        let settings_kept = if let Some(target) = config {
+            let kept = keep_audit_members(&current, &effective, &mut restored_config)?;
+            target.text = serde_json::to_string_pretty(&restored_config)
+                .map_err(|e| CommitError::plain(500, e.to_string()))?;
+            kept
+        } else {
+            Vec::new()
+        };
+        let after = context
+            .effective_config_with(&restored_config, &previewed)
+            .map_err(|e| CommitError::plain(503, format!("读取恢复后的配置失败：{e}")))?;
+        let access = if has_config || !previewed.is_empty() {
+            PendingAccess::prepare(context, &before, &after, "audit-undo", &[])?
+        } else {
+            PendingAccess {
+                record: None,
+                affinity: None,
+            }
+        };
+        let publication = publish_audit_undo(context, &targets, policy, &previewed, access)?;
+        let wake_error = if before["socialV2"]["wake"] != after["socialV2"]["wake"] {
+            reconcile_default_wake_configs(context, Some(&before)).err()
+        } else {
+            None
+        };
+        let restored: Vec<_> = targets.into_iter().map(|target| target.file).collect();
+        (
+            before,
+            after,
+            restored,
+            settings_kept,
+            publication,
+            wake_error,
+        )
+    };
+    let UndoPublication {
+        config_diff,
+        pending,
+        cleanup_error,
+    } = publication;
+    let (revoked, failures) = if pending.is_some() {
+        finish_access_change(
             context,
-            batch.targets,
-            &pre_store_before,
-            &batch.planned,
-            &batch.unchanged_config,
-            batch.affinity_sync.as_ref(),
-            &mut published_diff,
-        )?;
-        if batch.wake_changed {
-            wake_error = reconcile_default_wake_configs(context, Some(&config_before)).err();
-        }
-        (config_before, restored, batch.planned, batch.settings_kept)
+            &interaction,
+            &before,
+            &after,
+            "audit-undo",
+            pending,
+        )
+    } else {
+        (Vec::new(), Vec::new())
     };
-    let (after, load_error, change) = match planned {
-        Some(planned) => planned,
-        None => match context.load_config() {
-            Ok(after) => (after, None, None),
-            Err(error) => (
-                json!({}),
-                Some(format!("读取恢复后的配置失败：{error}")),
-                None,
-            ),
-        },
-    };
-    let (revoked, mut failures) = finish_access_change(
-        context,
-        &interaction,
-        &config_before,
-        &after,
-        "audit-undo",
-        change,
-    );
     drop(interaction);
-    failures.extend(load_error);
     if !failures.is_empty() {
         return Err(CommitError::with_diff(
             500,
             format!(
-                "已恢复 {}，但立即撤销未完成：{}",
-                restored.join("、"),
+                "已撤销修改，但立即撤销访问权限未完成：{}",
                 failures.join("；")
             ),
-            published_diff,
+            config_diff,
         ));
+    }
+    if let Some(error) = cleanup_error {
+        return Err(CommitError::with_diff(503, error, config_diff));
     }
     if let Some(error) = wake_error {
         let (status, error) = error.into_http();
@@ -2153,7 +1918,7 @@ fn commit_isolated_audit_undo(
             format!(
                 "configuration restored but inherited wake plans could not be refreshed: {error}"
             ),
-            published_diff,
+            config_diff,
         ));
     }
     Ok(CommitOutcome {
@@ -2164,7 +1929,7 @@ fn commit_isolated_audit_undo(
             "revoked": revoked,
             "settingsKept": settings_kept,
         }),
-        config_diff: published_diff,
+        config_diff,
     })
 }
 
@@ -2183,10 +1948,7 @@ const SETTINGS_SECRET_MARKER: &str = "(已隐藏)";
 pub(crate) const SETTINGS_READ_REFUSED: &str =
     "当前工具只准查阅允许借对话修改的配置项；若要查看清单请不传项名调用读取接口";
 
-const SETTINGS_STORE_UNAVAILABLE: &str = "设置存储暂时不可用，这次没有改动";
-
-pub(crate) const SETTINGS_MIRROR_UNFINISHED: &str =
-    "配置文件这次没有同步，下次改设置或控制台重启时会补上";
+pub(crate) const SETTINGS_STORE_UNAVAILABLE: &str = "设置存储暂时不可用，这次没有改动";
 
 fn settings_applies_note(applies: &str) -> &'static str {
     match applies {
@@ -2415,7 +2177,7 @@ pub(crate) fn settings_action(
                     (503, SETTINGS_STORE_UNAVAILABLE.to_string())
                 }
             })?;
-        let mut reply = json!({
+        let reply = json!({
             "ok": true,
             "key": path,
             "value": applied.value,
@@ -2423,13 +2185,6 @@ pub(crate) fn settings_action(
             "hot": setting.applies != "restart",
             "note": settings_applies_note(setting.applies),
         });
-        if applied.mirror_error.is_some() {
-            reply["mirrorError"] = json!(SETTINGS_MIRROR_UNFINISHED);
-            reply["note"] = json!(format!(
-                "{}；{SETTINGS_MIRROR_UNFINISHED}",
-                settings_applies_note(setting.applies)
-            ));
-        }
         return Ok(reply);
     }
     if !is_setting_writable(&path) {
@@ -2473,7 +2228,11 @@ pub(crate) fn commit_chat_settings(
     let config_diff = match before_text {
         Some(before) => {
             let after = read_config_before(context)?;
-            (after != before).then_some(ConfigDiff { before, after })
+            (after != before).then_some(ConfigDiff {
+                before,
+                after,
+                settings_changes: Vec::new(),
+            })
         }
         None => None,
     };
@@ -2583,7 +2342,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_page_config_captures_pre_store_before_across_settings_mirror() {
+    fn commit_page_config_records_only_the_bootstrap_edit() {
         let (root, context) = fixture(
             "page-diff-pre-store",
             json!({
@@ -2616,19 +2375,17 @@ mod tests {
         .unwrap();
 
         let diff = outcome.config_diff.expect("page commit returns diff");
-        assert_eq!(
-            diff.before, initial,
-            "before snapshot must precede settings.db write-back"
-        );
+        assert_eq!(diff.before, initial);
         let after_json: Value = serde_json::from_str(&diff.after).unwrap();
         assert_eq!(after_json["socialV2"]["initialPromptMaxChars"], 5000);
-        assert_eq!(after_json["socialV2"]["reply"]["wakeQuietMs"], 4500);
+        assert!(after_json.pointer("/socialV2/reply/wakeQuietMs").is_none());
+        assert_eq!(
+            context.load_config_document().unwrap()["socialV2"]["reply"]["wakeQuietMs"],
+            4500
+        );
         assert!(
-            serde_json::from_str::<Value>(&diff.before)
-                .unwrap()
-                .pointer("/socialV2/reply/wakeQuietMs")
-                .is_none(),
-            "pre-store diff.before must not contain the mirrored setting"
+            diff.settings_changes.is_empty(),
+            "ordinary settings use settings history"
         );
     }
 
@@ -2711,8 +2468,10 @@ mod tests {
             })
         })
         .unwrap();
-        let before_with_mirror = std::fs::read(root.0.join("config/config.json")).unwrap();
-        assert_ne!(before_with_mirror, before);
+        assert_eq!(
+            std::fs::read(root.0.join("config/config.json")).unwrap(),
+            before
+        );
 
         crate::settings::FAIL_BEFORE_AUDIT.with(|fail| fail.set(true));
         let failed = commit_conversation_scope(
@@ -2724,7 +2483,7 @@ mod tests {
         assert_eq!(failed.unwrap_err().status, 503);
         assert_eq!(
             std::fs::read(root.0.join("config/config.json")).unwrap(),
-            before_with_mirror,
+            before,
             "failed store commit must leave config.json unchanged"
         );
         let pending_file = root.0.join("data").join(social_state::PENDING_REVOCATIONS);
@@ -2779,11 +2538,14 @@ mod tests {
         .unwrap();
         drop(gate);
         assert_eq!(outcome.value["changed"], true);
-        let chat_diff = outcome
-            .config_diff
-            .expect("chat settings write returns diff");
-        assert_ne!(chat_diff.before, chat_diff.after);
-        assert!(chat_diff.after.contains("4500"));
+        assert!(
+            outcome.config_diff.is_none(),
+            "the chat setting did not edit config.json"
+        );
+        assert_eq!(
+            context.load_config_document().unwrap()["socialV2"]["wake"]["batchWindowMs"],
+            4500
+        );
         let state = context.read_social_state().unwrap();
         assert_eq!(
             state["conversations"]["group:101"]["wakeConfig"]["batchWindowMs"],
@@ -3619,6 +3381,43 @@ mod tests {
     }
 
     #[test]
+    fn t570_reconcile_respects_the_stored_gateway_selection_after_migration() {
+        let (root, context) = fixture("gateway-selection", json!({"gateway":{"kind":"onebot11"}}));
+        persist_snowluma_endpoint(&context, "fixture-snow-token", None, None, None).unwrap();
+        context.migrate_settings_from_config_json().unwrap();
+        let path = root.0.join("config/config.json");
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(doc.pointer("/gateway/kind").is_none());
+        doc["snowluma"]["accessToken"] = json!("fixture-stale-bootstrap-token");
+        std::fs::write(&path, doc.to_string()).unwrap();
+        assert!(
+            !reconcile_snowluma_mirror(&context).unwrap(),
+            "onebot11 must skip SnowLuma reconciliation"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), doc.to_string());
+    }
+
+    #[test]
+    fn t570_bootstrap_persistence_keeps_a_seeded_rollout_recoverable() {
+        let (root, context) = fixture(
+            "gateway-rollout",
+            json!({
+                "allow":{"groups":[42]}, "rollout":{"rustGroups":["group:42"]}
+            }),
+        );
+        persist_snowluma_endpoint(&context, "fixture-snow-token", None, None, None).unwrap();
+        let db = crate::settings::StoreProbe::at(&root.0);
+        assert!(db.value("rollout.rustGroups").is_some());
+        assert!(
+            root.0
+                .join("data")
+                .join(crate::settings::POLICY_BINDING)
+                .is_file(),
+            "rollout policy must be bound"
+        );
+    }
+
+    #[test]
     fn t570_snowluma_endpoint_persists_authoritatively_to_settings_db_with_redacted_audit() {
         let (_root, context) = fixture(
             "snowluma-settings-db",
@@ -3654,7 +3453,10 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("settings row for snowluma.accessToken");
-        assert_eq!(serde_json::from_str::<Value>(&stored_token).unwrap(), json!(healed_token));
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored_token).unwrap(),
+            json!(healed_token)
+        );
 
         let stored_ws: String = conn
             .query_row(
@@ -3688,7 +3490,9 @@ mod tests {
             )
             .expect("audit row for snowluma.accessToken");
         assert!(
-            audit_old.as_deref().is_none_or(|v| !v.contains(healed_token) && !v.contains("stale-token-570")),
+            audit_old
+                .as_deref()
+                .is_none_or(|v| !v.contains(healed_token) && !v.contains("stale-token-570")),
             "audit old_value must not leak raw token: {audit_old:?}"
         );
         assert_eq!(
@@ -3704,7 +3508,10 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("secret hash metadata recorded in settings.db");
-        assert!(hashes.contains(&format!("{}", healed_token.len())), "{hashes}");
+        assert!(
+            hashes.contains(&format!("{}", healed_token.len())),
+            "{hashes}"
+        );
         let has_ws_row: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM settings WHERE key='snowluma.wsAccessToken')",
@@ -3712,7 +3519,10 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("query snowluma.wsAccessToken");
-        assert!(!has_ws_row, "single-token persist must not write snowluma.wsAccessToken");
+        assert!(
+            !has_ws_row,
+            "single-token persist must not write snowluma.wsAccessToken"
+        );
     }
 
     #[test]
@@ -3759,7 +3569,10 @@ mod tests {
                     row.get(0)
                 })
                 .expect("settings row");
-            assert_eq!(serde_json::from_str::<Value>(&stored).unwrap(), json!(expected));
+            assert_eq!(
+                serde_json::from_str::<Value>(&stored).unwrap(),
+                json!(expected)
+            );
 
             let (audit_old, audit_new): (Option<String>, Option<String>) = conn
                 .query_row(
@@ -3798,7 +3611,10 @@ mod tests {
             &format!("http={healed_http} ws={healed_ws}"),
             &collected,
         );
-        assert!(!scrubbed.contains(healed_http) && !scrubbed.contains(healed_ws), "{scrubbed}");
+        assert!(
+            !scrubbed.contains(healed_http) && !scrubbed.contains(healed_ws),
+            "{scrubbed}"
+        );
 
         let settings_view = crate::settings::view(&context).unwrap().to_string();
         assert!(!settings_view.contains(healed_http) && !settings_view.contains(healed_ws));
@@ -3824,7 +3640,10 @@ mod tests {
 
         assert!(reconcile_snowluma_mirror(&context).expect("reconcile_snowluma_mirror"));
         let repaired = context.load_config().unwrap();
-        assert_eq!(crate::onebot::access_token_from_config(&repaired), healed_http);
+        assert_eq!(
+            crate::onebot::access_token_from_config(&repaired),
+            healed_http
+        );
         assert_eq!(crate::onebot::ws_token_from_config(&repaired), healed_ws);
     }
 }

@@ -11,15 +11,15 @@
 //! transaction (`store::migrate`). Only admitted conversations (`conversation_admitted`) get a value, and a write that
 //! changes an access setting clears the values of every conversation it leaves unadmitted (`clear_unadmitted`), in its
 //! own transaction. Writers hold the configuration gate (the console route's authority) and take the store gate inside
-//! it (`write_store_with`), as every settings writer does.
+//! it (`write_conversation`), as every settings writer does.
 
 use super::{
-    now_ms, raw_config, read_store, read_stored_values_checked, request_id, schema_version,
-    schema_version_checked, write_store_with, Applied, InspectError, Undone, CHANGED_SINCE_ERROR,
+    now_ms, read_store, read_stored_values_checked, request_id, schema_version,
+    schema_version_checked, write_conversation, Applied, InspectError, Undone, CHANGED_SINCE_ERROR,
     CONFIG_ERROR, NOT_UNDOABLE_ERROR, OLD_VALUE_REFUSED_ERROR, SEED_ACTOR, STORAGE_ERROR,
 };
 use crate::runtime::RuntimeContext;
-use crate::settings::{conversation_registry, find_conversation, ConversationSetting, Setting, OWNER};
+use crate::settings::{conversation_registry, find_conversation, ConversationSetting, OWNER};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 
@@ -224,7 +224,7 @@ fn conversation_setting(
 }
 
 /// Sets `conversation`'s value of the conversation setting `key`: validated against its global setting's kind (400
-/// with the refusal), then written with one audit row (actor, source) through `write_store_with`, which migrates a
+/// with the refusal), then written with one audit row (actor, source) through `write_conversation`, which migrates a
 /// version-1 store first. The same value again writes no value and no audit row (a migration still commits). Nothing
 /// is written into `config.json`. The caller holds the configuration gate and has checked that the conversation is
 /// admitted (`conversation_admitted`); the store does not check it again.
@@ -256,14 +256,13 @@ pub(crate) fn reset_conversation(
     if default.is_null() {
         return store(context, setting, conversation, default, actor, "reset");
     }
-    let (applied, mirror_error) = write_store_with(context, false, &[], true, |conn, _| {
+    write_conversation(context, |conn| {
         let old = stored_row(conn, conversation, setting.key)?;
         if old.is_none() {
             return Ok(Applied {
                 value: Value::Null,
                 revision: 0,
                 changed: false,
-                mirror_error: None,
                 removed_decision_route: None,
             });
         }
@@ -272,11 +271,9 @@ pub(crate) fn reset_conversation(
             value: Value::Null,
             revision,
             changed: true,
-            mirror_error: None,
             removed_decision_route: None,
         })
-    })?;
-    Ok(Applied { mirror_error, ..applied })
+    })
 }
 
 /// Writes one valid value for one conversation with its audit row (`apply_conversation`, `reset_conversation`).
@@ -289,7 +286,7 @@ fn store(
     source: &str,
 ) -> Result<Applied, (u16, String)> {
     let text = value.to_string();
-    let (applied, mirror_error) = write_store_with(context, false, &[], true, |conn, _| {
+    write_conversation(context, |conn| {
         let old = stored_row(conn, conversation, setting.key)?;
         if let Some((old_text, revision)) = &old {
             if *old_text == text {
@@ -297,7 +294,6 @@ fn store(
                     value,
                     revision: *revision,
                     changed: false,
-                    mirror_error: None,
                     removed_decision_route: None,
                 });
             }
@@ -307,11 +303,9 @@ fn store(
             value,
             revision,
             changed: true,
-            mirror_error: None,
             removed_decision_route: None,
         })
-    })?;
-    Ok(Applied { mirror_error, ..applied })
+    })
 }
 
 /// Undoes a conversation's history entry for `store::undo`, in its transaction, with the global rules for that
@@ -326,6 +320,7 @@ fn store(
 pub(super) fn undo_entry(
     conn: &Connection,
     context: &RuntimeContext,
+    file: &Value,
     entry: i64,
     row: (String, String, String, Option<String>, Option<String>),
     actor: &str,
@@ -362,61 +357,49 @@ pub(super) fn undo_entry(
         // `conversation_admitted` on `load_config` (the caller holds the configuration gate), returning 503 when the
         // runtime configuration cannot be loaded or normalized, as a set or reset does; one that removes a value stays
         // allowed.
-        let cfg = context.load_config().map_err(|_| (503, CONFIG_ERROR.to_string()))?;
+        let (cfg, _) = held_configuration(conn, context, file)?
+            .ok_or_else(|| (503, CONFIG_ERROR.to_string()))?;
         if !conversation_admitted(&cfg, &conversation) {
             return Err((409, NOT_ADMITTED_ERROR.to_string()));
         }
     }
     let restored_text = restored.as_ref().map(Value::to_string);
     record_change(conn, setting, &conversation, current, restored_text.as_deref(), actor, "undo")?;
-    Ok(Undone { key: setting.key, conversation: Some(conversation), stored: restored, mirror_error: None })
+    Ok(Undone { key: setting.key, conversation: Some(conversation), stored: restored })
 }
 
-/// The configuration the write in `conn`'s transaction leaves, for admission: `config.json` as it is now with the access
-/// settings the transaction holds (each one's stored value, else the file's as the setting reads it), normalized as
-/// `load_config` does (`RuntimeContext::effective_config_with`), and the configured owner's setting alone
-/// (`{"ownerQQ": ...}`). `None` when the runtime cannot normalize that configuration; a `config.json` that cannot be read
-/// is 503. It never reads the store through the overlay, so it is safe inside the store transaction.
-fn held_configuration(conn: &Connection, context: &RuntimeContext) -> Result<Option<(Value, Value)>, (u16, String)> {
-    let file = raw_config(context).map_err(|_| (503, CONFIG_ERROR.to_string()))?;
-    let held = read_stored_values_checked(conn)
-        .map_err(|error| (503, error.into_message()))?;
-    let access: Vec<(&'static Setting, Option<Value>)> = crate::settings::registry()
-        .filter(|setting| setting.access())
-        .map(|setting| {
-            let value = held
-                .iter()
-                .find(|(stored, _)| stored.key == setting.key)
-                .map(|(_, value)| value.clone())
-                .unwrap_or_else(|| setting.read(&file));
-            (setting, Some(value))
-        })
-        .collect();
-    let Ok(effective) = context.effective_config_with(&file, &access) else { return Ok(None) };
-    let owner = access.iter().find(|(setting, _)| setting.key == OWNER.key).and_then(|(_, value)| value.clone());
-    Ok(Some((effective, json!({"ownerQQ": owner}))))
+/// Read the transaction's own policy without opening a second connection under the store gate.
+fn held_configuration(
+    conn: &Connection, context: &RuntimeContext, file: &Value,
+) -> Result<Option<(Value, Value)>, (u16, String)> {
+    let held = read_stored_values_checked(conn).map_err(|e| (503, e.into_message()))?;
+    let mut document = file.clone();
+    super::overlay_values(&mut document, &held);
+    super::check_policy_parents(file).and_then(|()| super::check_policy_fields(&document))
+        .map_err(|error| (503, error))?;
+    let Ok(effective) = context.normalized_config(&document) else { return Ok(None) };
+    Ok(Some((effective, json!({"ownerQQ": OWNER.read(&document)}))))
 }
 
-/// Whether `conversation` is admitted on a `held_configuration`: the inbound gate admits it, or it is the configured
+/// Whether `conversation` is admitted in the held transaction: the inbound gate admits it, or it is the configured
 /// owner's private chat (so the admin agent mode's owner never takes the configured owner's chat away).
 fn admitted_held(effective: &Value, configured: &Value, conversation: &str) -> bool {
     conversation_admitted(effective, conversation) || crate::chat::is_owner_key(configured, conversation)
 }
 
-/// Clears, in the caller's transaction (a write that changed an access setting, `write_store_with`), the stored value of
+/// Clears, in the caller's transaction (a write that changed an access setting, `write_conversation`), the stored value of
 /// every conversation that is no longer admitted: the row is removed with one audit row each (actor `system`, source
 /// `access`, scope the conversation; never undone). Admission is decided on the configuration that write leaves:
-/// `config.json` as it is now with the access settings this transaction holds (each access setting's stored value,
-/// else the file's as the setting reads it), normalized as `load_config` does (`RuntimeContext::effective_config_with`);
+/// the bootstrap document with this transaction's overlay, normalized as `load_config` does;
 /// the owner's private chat counts by the owner setting too, so the admin agent mode's owner never clears the
 /// configured owner's chat. A configuration the runtime cannot normalize clears nothing (the next access change looks
 /// again); a `config.json` that cannot be read refuses the write (503).
-pub(super) fn clear_unadmitted(conn: &Connection, context: &RuntimeContext) -> Result<(), (u16, String)> {
+pub(super) fn clear_unadmitted(conn: &Connection, context: &RuntimeContext, file: &Value) -> Result<(), (u16, String)> {
     let values = read_values(conn).map_err(|error| (503, error))?;
     if values.is_empty() {
         return Ok(());
     }
-    let Some((effective, configured)) = held_configuration(conn, context)? else { return Ok(()) };
+    let Some((effective, configured)) = held_configuration(conn, context, file)? else { return Ok(()) };
     for stored in values {
         if admitted_held(&effective, &configured, &stored.conversation) {
             continue;

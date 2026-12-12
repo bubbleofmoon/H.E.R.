@@ -68,9 +68,7 @@ fn hf119_mcp_private_hold_returns_new_messages_clears_typing_and_tolerates_statu
                 "firstGapPerCharMs":0,"burstIntervalMinMs":0,"maxGapMs":1000,"duplicateWindowMs":0}}),
         );
         let key = "private:7707";
-        let mut cfg = f.root.config();
-        cfg["allow"]["private"] = json!([8808, 7707]);
-        f.root.write_config(&cfg);
+        f.set_allow(json!({"private":[8808, 7707]}));
         let mut state = f.root.state();
         state["conversations"][key] = json!({"agentToken":OWNER_TOKEN,"lastIncomingAt":now_ms(),"lastUnreadSeq":0,
             "unread":[],"recentMessages":[],"wakeConfig":{"mode":"diving","infinite":true,"triggers":{"atMention":true}}});
@@ -779,6 +777,20 @@ struct Fixture {
     onebot: OneBot,
     root: Root,
     console_port: u16,
+}
+
+impl Fixture {
+    fn set_allow(&self, allow: Value) {
+        let (status, result) = http(
+            self.console_port,
+            "POST",
+            "/api/whitelist",
+            &[("x-console-token", CONSOLE_TOKEN)],
+            Some(&json!({"allow":allow,"confirm":true})),
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{result}");
+    }
 }
 
 fn fixture(label: &str, extra_config: Value) -> Fixture {
@@ -2606,14 +2618,16 @@ fn a_quoted_direct_send_is_cancelled_when_the_allow_list_changes_during_the_quot
         .onebot
         .actions("get_msg")
         .is_empty()));
-    let mut config = f.root.config();
-    config["allow"]["groups"] = json!([420043]);
-    f.root.write_config(&config);
+    f.set_allow(json!({"groups":[420043]}));
+    assert_ne!(
+        f.root.state()["conversations"][GROUP_KEY]["agentToken"],
+        GROUP_TOKEN
+    );
     release.send(()).expect("release the held OneBot response");
     let answer = f.mcp.finish(pending);
     assert!(is_error(&answer), "{answer}");
     assert!(
-        text_of(&answer).contains("发送中止"),
+        text_of(&answer).contains("agent token 无效"),
         "{}",
         text_of(&answer)
     );
@@ -2643,9 +2657,7 @@ fn revoking_a_target_keeps_the_confirmed_quoted_item_and_cancels_the_rest_of_the
         .onebot
         .actions("send_group_msg")
         .is_empty()));
-    let mut config = f.root.config();
-    config["allow"]["groups"] = json!([420043]);
-    f.root.write_config(&config);
+    f.set_allow(json!({"groups":[420043]}));
     release.send(()).expect("release the held OneBot response");
     let answer = f.mcp.finish(pending);
     assert!(is_error(&answer), "{answer}");

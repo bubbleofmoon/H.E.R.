@@ -80,7 +80,7 @@ fn t186_admit_writes_both_keys_once_and_reports_the_live_restart() {
     let (status, reply) = scope(&context, "group:420043", "admit");
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["changed"], json!(["allow.groups", "rollout.rustGroups"]), "{reply}");
-    let config = file(&root);
+    let config = context.load_config_document().unwrap();
     assert_eq!(config["allow"]["groups"], json!([420042, 420043]));
     assert_eq!(config["rollout"]["rustGroups"], json!([GROUP, "group:420043"]));
     assert_eq!(reply["liveRestart"]["state"], "required", "{reply}");
@@ -118,18 +118,15 @@ fn t186_admit_writes_both_keys_once_and_reports_the_live_restart() {
 }
 
 #[test]
-fn scope_commits_both_keys_for_the_watchdog_even_if_the_mirror_fails() {
+fn scope_commits_both_keys_for_the_watchdog_without_changing_bootstrap() {
     let (root, context) = scoped(
         "scope settings transaction",
         json!({"allow": {"groups": [420042], "private": []}, "backends": {"mcpRustBridge": true},
             "rollout": {"rustGroups": [GROUP]}}),
     );
     let before = file(&root);
-    crate::settings::FAIL_WRITE_BACK.with(|fail| fail.set(true));
     let (status, reply) = scope(&context, "group:420043", "admit");
-    crate::settings::FAIL_WRITE_BACK.with(|fail| fail.set(false));
     assert_eq!(status, 200, "{reply}");
-    assert!(reply["mirrorError"].is_string(), "{reply}");
     let history = crate::settings::history(&context, None, None, None).unwrap();
     let changes: Vec<_> = history["entries"].as_array().unwrap().iter()
         .filter(|entry| entry["source"] == "console")
@@ -140,7 +137,7 @@ fn scope_commits_both_keys_for_the_watchdog_even_if_the_mirror_fails() {
         [(json!("rollout.rustGroups"), json!([GROUP, "group:420043"])), (json!("allow.groups"), json!([420042, 420043]))],
         "scope records both settings changes"
     );
-    assert_eq!(file(&root)["rollout"], before["rollout"], "the forced mirror failure leaves the old target on disk");
+    assert_eq!(file(&root), before, "neither list is written back to the bootstrap file");
     let effective = context.load_config().unwrap();
     assert!(crate::social_state::inbound_admitted(&effective, "group:420043"));
     let target = crate::watchdog::live_target_from_config(&effective).unwrap();
@@ -180,7 +177,7 @@ fn t186_remove_revokes_at_once_and_refused_requests_change_nothing() {
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["changed"], json!(["allow.groups", "rollout.rustGroups"]));
     assert_eq!(reply["revoked"], json!([GROUP]), "the removed conversation is revoked before the reply");
-    let config = file(&root);
+    let config = context.load_config_document().unwrap();
     assert_eq!(config["allow"]["groups"], json!([]));
     assert_eq!(config["rollout"]["rustGroups"], json!([]));
     assert_ne!(
@@ -224,7 +221,8 @@ fn t186_cli_entry_uses_the_same_write_and_revocation() {
         !root.0.join("data/audit/audit.jsonl").exists(),
         "CLI scope change does not write an HTTP audit record"
     );
-    assert_eq!(file(&root)["allow"]["groups"], json!([]));
+    assert_eq!(context.load_config_document().unwrap()["allow"]["groups"], json!([]));
+    assert_eq!(file(&root)["allow"]["groups"], json!([420042]));
     assert_eq!(conversation_scope_change(&context, "group:abc", "admit").unwrap_err().0, 400);
 }
 
@@ -325,12 +323,12 @@ fn t186_concurrent_admits_lose_no_update() {
     assert_eq!(second.unwrap_err().0, 503, "a busy gate refuses with 503");
     assert_eq!(during, before, "the refused second admit wrote nothing");
     assert_eq!(first.expect("the first admit applies")["changed"], json!(["allow.groups", "rollout.rustGroups"]));
-    let config = file(&root);
+    let config = context.load_config_document().unwrap();
     assert_eq!(config["allow"]["groups"], json!([420051]), "only the first admit was written");
     assert_eq!(config["rollout"]["rustGroups"], json!(["group:420051"]));
     let retry = conversation_scope_change(&context, "group:420052", "admit").expect("the retried second admit applies");
     assert_eq!(retry["changed"], json!(["allow.groups", "rollout.rustGroups"]));
-    let config = file(&root);
+    let config = context.load_config_document().unwrap();
     assert_eq!(config["allow"]["groups"], json!([420051, 420052]), "no update was lost");
     assert_eq!(config["rollout"]["rustGroups"], json!(["group:420051", "group:420052"]));
     assert!(crate::social_state::inbound_admitted(&context.load_config().unwrap(), "group:420052"));
@@ -374,7 +372,7 @@ fn t186_rerun_completes_a_half_applied_change() {
     assert_eq!(crate::watchdog::rollout_scope_gaps(&context.load_config().unwrap()).not_allowed, ["group:420043"]);
     let (status, reply) = scope(&context, "group:420043", "remove");
     assert_eq!((status, reply["changed"].clone()), (200, json!(["rollout.rustGroups"])), "{reply}");
-    assert_eq!(file(&root)["rollout"]["rustGroups"], json!([GROUP]));
+    assert_eq!(context.load_config_document().unwrap()["rollout"]["rustGroups"], json!([GROUP]));
 }
 
 #[test]
@@ -394,17 +392,17 @@ fn t186_old_spellings_and_large_lists_keep_their_meaning() {
     // Removal can match the old spelling and leave a valid list for the next launch.
     let (status, reply) = scope(&context, "group:100001", "remove");
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(file(&root)["rollout"]["rustGroups"], json!(["group:100000"]));
+    assert_eq!(context.load_config_document().unwrap()["rollout"]["rustGroups"], json!(["group:100000"]));
     // The changed allow list moves to its canonical name and admission appends the new id.
     let (status, reply) = scope(&context, GROUP, "admit");
     assert_eq!(status, 200, "{reply}");
-    let config = file(&root);
+    let config = context.load_config_document().unwrap();
     let groups = config["allow"]["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 1000);
     assert_eq!(groups[0], json!(100000));
     assert_eq!(groups[1], json!(100002));
     assert_eq!(groups[999], json!(420042));
-    assert!(config["allow"].get("group").is_none(), "the alias spelling is folded into allow.groups");
+    assert_eq!(file(&root), original, "the legacy spellings stay in the untouched source file");
     assert_eq!(config["allow"]["privates"], json!(["7001"]), "the other kind keeps its spelling");
     assert_eq!(config["rollout"]["rustGroups"], json!(["group:100000", GROUP]));
     let effective = context.load_config().unwrap();

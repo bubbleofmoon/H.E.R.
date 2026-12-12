@@ -85,7 +85,7 @@ fn settings_security_change_needs_confirmation() {
     assert_eq!(status, 200, "{body}");
     assert!(body.get("revoked").is_none(), "a switch is no access change: {body}");
     assert!(!crate::pipeline::outbound_guard_enabled(&context.load_config().unwrap()), "the next reply reads it");
-    assert_eq!(stored_config(&root)["security"]["outboundGuard"], false, "written back");
+    assert_eq!(std::fs::read(root.0.join("config/config.json")).unwrap(), before, "a switch is stored only in SQLite");
     // A setting outside the security group takes `confirm` and needs none.
     let (status, body) = set_quiet(&context, json!(4500));
     assert_eq!(status, 200, "{body}");
@@ -104,7 +104,7 @@ fn settings_access_change_revokes_like_a_whitelist_write_and_can_be_undone() {
     assert!(!inbound_admitted(&context.load_config().unwrap(), LOST), "the next event is refused");
     assert!(inbound_admitted(&context.load_config().unwrap(), KEPT));
     assert!(pending_revocations(&root).is_empty(), "no revocation is left pending");
-    assert_eq!(stored_config(&root)["allow"]["groups"], json!([7001]), "written back");
+    assert_eq!(stored_config(&root)["allow"]["groups"], json!([7001, 7002]), "the file remains unchanged");
     // The undo needs confirmation too, and restores the list without bringing the old token back.
     let (entries, _) = history_page(&context, "?setting=allow.groups");
     let entry = entries[0]["entry"].clone();
@@ -161,9 +161,7 @@ fn settings_old_access_routes_need_confirmation_and_store_their_change() {
     assert_eq!(setting_view(&context, "security.interceptNotify")["stored"], false);
     let (status, body) = post(&context, "/api/security", json!({"outboundGuard": "off", "confirm": true}));
     assert_eq!((status, body["error"].clone()), (400, json!("security.outboundGuard must be true or false")), "{body}");
-    let file = stored_config(&root);
-    assert_eq!(file["allow"]["groups"], json!([7001]), "written back");
-    assert_eq!(file["security"], json!({"interceptNotify": false}), "written back, and confirm is not written");
+    assert_eq!(std::fs::read(root.0.join("config/config.json")).unwrap(), before, "both edits are store-only");
     // The command line confirms with its own `--confirm`.
     let reply = conversation_scope_change(&context, KEPT, "remove").expect("the command line confirms");
     assert_eq!(reply["changed"], json!(["allow.groups", "rollout.rustGroups"]), "{reply}");
@@ -187,7 +185,8 @@ fn settings_owner_yields_to_the_admin_agent_owner_while_that_mode_is_on() {
     // A list-only whitelist write never copies that owner into the setting.
     let (status, body) = post(&context, "/api/whitelist", json!({"allow": {"groups": [7001]}, "confirm": true}));
     assert_eq!(status, 200, "{body}");
-    assert_eq!(stored_config(&root)["ownerQQ"], 424242);
+    assert_eq!(stored_config(&root)["ownerQQ"], 7001);
+    assert_eq!(setting_view(&context, "ownerQQ")["stored"], 424242);
     let (status, body) = post(&context, "/api/settings/reset", json!({"setting": "ownerQQ", "confirm": true}));
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["value"], Value::Null, "a reset is no owner");
@@ -265,6 +264,165 @@ fn settings_first_change_seeds_the_list_from_its_alias_spelling_and_undoes_to_it
 }
 
 #[test]
+fn settings_explicit_policy_protects_a_bootstrap_only_install_after_store_loss() {
+    let (root, context) = settings_fixture("policy without migrated keys");
+    write_config(&root, |cfg| *cfg = json!({"consoleToken":"fixture-settings-token-abcdefghij"}));
+    let path = root.0.join("config/config.json");
+    let before = std::fs::read(&path).unwrap();
+    context.migrate_settings_from_config_json().unwrap();
+    assert!(!settings_db(&root).exists());
+    let (status, reply) = set(&context, json!({"setting":"security.requirePasswordLocally","value":true,"confirm":true}));
+    assert_eq!(status, 200, "{reply}");
+    assert!(crate::console_auth::require_password_locally(&context.load_config().unwrap()));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_file(settings_db(&root)).unwrap();
+    assert!(context.load_config().is_err(), "a lost policy database must block local sign-in");
+    assert!(matches!(crate::console_auth::auth_local_browser_auto_sign_in(&context, 3999), Err((503, _))));
+    assert!(crate::settings::apply(&context, QUIET_KEY, &json!(4500), "owner", "console").is_err());
+    assert!(!settings_db(&root).exists());
+}
+
+#[test]
+fn settings_policy_receipt_rejects_a_reused_revision_after_restore() {
+    let (root, context) = security_fixture("policy revision after restore");
+    assert_eq!(set_quiet(&context, json!(4500)).0, 200);
+    let prior = std::fs::read(settings_db(&root)).unwrap();
+    let change = json!({"allow": {"groups": [7001]}, "confirm": true});
+    assert_eq!(post(&context, "/api/whitelist", change.clone()).0, 200);
+    let id = audit_id(&context, "/api/whitelist");
+    std::fs::write(settings_db(&root), prior).unwrap();
+    assert_eq!(post(&context, "/api/whitelist", change).0, 200);
+    let history = history_page(&context, "").0;
+    let (status, reply) = post(&context, "/api/audit/undo", json!({"id": id, "confirm": true}));
+    assert_eq!(status, 409, "an unrelated request reused the revision: {reply}");
+    assert_eq!(history_page(&context, "").0, history);
+    assert!(!inbound_admitted(&context.load_config().unwrap(), LOST));
+}
+
+#[test]
+fn settings_access_audit_undo_without_config_file_changes() {
+    let (root, context) = security_fixture("settings policy audit");
+    let path = root.0.join("config/config.json");
+    let before = std::fs::read(&path).unwrap();
+    let (status, reply) = post(&context, "/api/whitelist", json!({"allow": {"groups": [7001]}, "confirm": true}));
+    assert_eq!(status, 200, "{reply}");
+    assert!(!inbound_admitted(&context.load_config().unwrap(), LOST));
+    assert!(std::fs::read(&path).unwrap() == before, "a whitelist change must leave config.json untouched");
+    let (status, recent) = admin_request(&context, "GET", "/api/audit/recent?limit=10", None);
+    assert_eq!(status, 200, "{recent}");
+    let entry = recent["entries"].as_array().unwrap().iter().find(|entry| entry["path"] == "/api/whitelist").unwrap();
+    assert_eq!(entry["files"], json!([]), "{entry}");
+    let changes = entry["settingsChanges"].as_array().expect("policy audit receipt");
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["key"], "allow.groups");
+    assert!(changes[0]["revision"].as_i64().unwrap() > changes[0]["priorRevision"].as_i64().unwrap());
+    let id = &entry["id"];
+    assert_eq!(post(&context, "/api/audit/undo", json!({"id": id})).0, 409);
+    let (status, reply) = post(&context, "/api/audit/undo", json!({"id": id, "confirm": true}));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["restored"], json!([]), "no file was restored");
+    assert!(inbound_admitted(&context.load_config().unwrap(), LOST));
+    assert!(std::fs::read(&path).unwrap() == before, "policy undo must leave config.json untouched");
+}
+
+#[test]
+fn settings_migration_audit_refuses_a_scope_change_superseded_by_the_same_value() {
+    let (root, context) = security_fixture("settings audit superseded scope");
+    let (status, reply) = post(&context, "/api/conversations/scope", json!({"conversation": EXTRA, "action": "admit", "confirm": true}));
+    assert_eq!(status, 200, "{reply}");
+    let id = audit_id(&context, "/api/conversations/scope");
+    for groups in [json!([7001, 7003]), json!([7001, 7002, 7003])] {
+        let (status, reply) = set(&context, json!({"setting": "allow.groups", "value": groups, "confirm": true}));
+        assert_eq!(status, 200, "{reply}");
+    }
+    let history = history_page(&context, "").0;
+    let (status, reply) = post(&context, "/api/audit/undo", json!({"id": id, "confirm": true}));
+    assert_eq!(status, 409, "a superseded revision must refuse the whole batch: {reply}");
+    assert_eq!(history_page(&context, "").0, history);
+    assert!(pending_revocations(&root).is_empty());
+    assert_eq!(setting_view(&context, "rollout.rustGroups")["stored"], json!([KEPT, EXTRA]));
+}
+
+#[test]
+fn settings_migration_file_only_audit_never_restores_missing_policy_as_defaults() {
+    let (root, context) = security_fixture("settings audit bootstrap only");
+    let (status, reply) = post(&context, "/api/socialV2/config", json!({"initialPromptMaxChars": 4500}));
+    assert_eq!(status, 200, "{reply}");
+    let id = audit_id(&context, "/api/socialV2/config");
+    let path = root.0.join("config/config.json");
+    let bootstrap = std::fs::read(&path).unwrap();
+    let (status, reply) = set(&context, json!({"setting": "security.outboundGuard", "value": false, "confirm": true}));
+    assert_eq!(status, 200, "{reply}");
+    std::fs::write(path, bootstrap).unwrap();
+    let (status, reply) = post(&context, "/api/audit/undo", json!({"id": id}));
+    assert_eq!(status, 200, "an unrelated policy edit must survive a file-only undo: {reply}");
+    assert_eq!(setting_view(&context, "security.outboundGuard")["value"], false);
+    assert_ne!(stored_config(&root)["socialV2"]["initialPromptMaxChars"], 4500);
+}
+
+#[test]
+fn settings_migration_legacy_audit_checks_policy_even_if_the_file_digest_still_matches() {
+    let (root, context) = security_fixture("settings legacy policy digest");
+    let path = root.0.join("config/config.json");
+    let after = std::fs::read_to_string(&path).unwrap();
+    let mut backup = stored_config(&root);
+    backup["allow"]["groups"] = json!([7001]);
+    let blobs = root.0.join("data/audit/blobs/legacy-policy");
+    std::fs::create_dir_all(&blobs).unwrap();
+    std::fs::write(blobs.join("config.json"), backup.to_string()).unwrap();
+    let entry = json!({
+        "id": "legacy-policy",
+        "path": "/api/whitelist",
+        "files": [{
+            "file": "config/config.json",
+            "backup": "audit/blobs/legacy-policy/config.json",
+            "afterSha": crate::console::sha256_hex(&after),
+            "afterRegistryFreeSha": crate::console::config_registry_free_sha(&after),
+        }]
+    });
+    std::fs::write(root.0.join("data/audit/audit.jsonl"), format!("{entry}\n")).unwrap();
+    let (status, reply) = set(&context, json!({"setting": "allow.groups", "value": [7001, 7003], "confirm": true}));
+    assert_eq!(status, 200, "{reply}");
+    std::fs::write(path, after).unwrap();
+    let (status, reply) = post(&context, "/api/audit/undo", json!({"id": "legacy-policy", "confirm": true}));
+    assert_eq!(status, 409, "the store has a newer policy than the file: {reply}");
+    assert_eq!(setting_view(&context, "allow.groups")["value"], json!([7001, 7003]));
+    assert!(pending_revocations(&root).is_empty());
+}
+
+#[test]
+fn settings_migration_legacy_whitelist_undo_survives_alias_stripping() {
+    let (root, context) = security_fixture("settings legacy policy undo");
+    write_config(&root, |cfg| cfg["allow"] = json!({"group":["7001", "7002"], "private":["7001"]}));
+    let after = std::fs::read_to_string(root.0.join("config/config.json")).unwrap();
+    let mut backup = stored_config(&root);
+    backup["allow"]["group"] = json!(["7001"]);
+    let blobs = root.0.join("data/audit/blobs/legacy-alias");
+    std::fs::create_dir_all(&blobs).unwrap();
+    std::fs::write(blobs.join("config.json"), backup.to_string()).unwrap();
+    let entry = json!({
+        "id": "legacy-alias",
+        "path": "/api/whitelist",
+        "files": [{
+            "file": "config/config.json",
+            "backup": "audit/blobs/legacy-alias/config.json",
+            "afterSha": crate::console::sha256_hex(&after),
+            "afterRegistryFreeSha": crate::console::config_registry_free_sha(&after),
+        }]
+    });
+    std::fs::write(root.0.join("data/audit/audit.jsonl"), format!("{entry}\n")).unwrap();
+    assert!(context.migrate_settings_from_config_json().unwrap());
+    assert!(stored_config(&root).get("allow").is_none(), "migration strips the historical aliases");
+    let (status, reply) = post(&context, "/api/audit/undo", json!({"id": "legacy-alias"}));
+    assert_eq!((status, reply["error"].clone()), (409, confirmation_error("allow.groups")), "{reply}");
+    let (status, reply) = post(&context, "/api/audit/undo", json!({"id": "legacy-alias", "confirm": true}));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(setting_view(&context, "allow.groups")["stored"], json!([7001]));
+    assert_eq!(reply["revoked"], json!([LOST]));
+    assert!(stored_config(&root).get("allow").is_none());
+}
+
+#[test]
 fn settings_audit_undo_restores_security_settings_through_the_store_and_needs_confirmation() {
     let (_root, context) = security_fixture("settings audit undo security");
     let (status, body) = post(&context, "/api/whitelist", json!({"allow": {"groups": [7001]}, "confirm": true}));
@@ -295,11 +453,11 @@ fn settings_access_change_takes_the_configuration_gate_before_the_store_gate() {
     let before = std::fs::read(&config).unwrap();
     let config_gate = acquire_social_state_gate(&context).unwrap();
     let (status, body) = std::thread::scope(|scope| {
-        let running = scope.spawn(|| set(&context, json!({"setting": "allow.groups", "value": [7001], "confirm": true})));
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        let running = blocked_writer(scope, || {
+            set(&context, json!({"setting": "allow.groups", "value": [7001], "confirm": true}))
+        });
         assert!(!running.is_finished(), "the access change went ahead while another writer held the configuration gate");
-        // The write-back of the store's commit is the change's own configuration write: none may happen under another
-        // writer's gate. (The revocation after the commit also waits for that gate, so `is_finished` alone cannot see it.)
+        assert!(!settings_db(&root).exists(), "the access change created the store before acquiring the configuration gate");
         assert_eq!(std::fs::read(&config).unwrap(), before, "the access change wrote config.json while another writer held the configuration gate");
         let store_gate = context.open_locked_file(RuntimeArea::Data, "locks/settings-store.lock");
         assert!(store_gate.is_ok(), "the access change holds the store gate while it waits for the configuration gate");
@@ -381,7 +539,7 @@ fn settings_whitelist_write_that_names_the_owner_null_or_blank_clears_it_under_c
         let (status, body) = post(&context, "/api/whitelist", json!({"ownerQQ": owner, "confirm": true}));
         assert_eq!(status, 200, "{label}: {body}");
         assert_eq!(body["ownerQQ"], Value::Null, "{label}: {body}");
-        assert_eq!(stored_config(&root)["ownerQQ"], Value::Null, "{label}: the file is cleared");
+        assert_eq!(std::fs::read(root.0.join("config/config.json")).unwrap(), before, "{label}: the stored null overrides the original owner");
         assert_eq!(context.load_config().unwrap().get("ownerQQ").cloned().unwrap_or(Value::Null), Value::Null, "{label}: no owner is in effect");
         let rows: Vec<Value> = audit_rows(&root).into_iter().filter(|row| row["key"] == "ownerQQ" && row["source"] == "console").collect();
         assert_eq!(rows.len(), 1, "{label}: {rows:?}");
@@ -404,11 +562,11 @@ fn settings_id_lists_compare_ids_as_the_runtime_does() {
     let (status, body) = set(&context, json!({"setting": "deny.private", "value": ["07001"], "confirm": true}));
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["error"], "deny.private must be a list of at most 10000 QQ ids (positive integers)");
-    // Denying 7001 changes the list from what it reads, and the file then holds 7001.
+    // Denying 7001 changes the effective list and preserves the legacy spelling on disk.
     let (status, body) = post(&context, "/api/whitelist", json!({"deny": {"private": [7001]}, "confirm": true}));
     assert_eq!(status, 200, "{body}");
     assert_eq!(setting_view(&context, "deny.private")["stored"], json!([7001]));
-    assert_eq!(stored_config(&root)["deny"]["private"], json!([7001]), "written back");
+    assert_eq!(stored_config(&root)["deny"]["private"], json!(["07001"]));
     assert!(!inbound_admitted(&context.load_config().unwrap(), "private:7001"), "7001 is denied");
 }
 
@@ -423,7 +581,7 @@ fn settings_scope_change_works_on_an_allow_list_with_unusable_items() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["revoked"], json!([LOST]), "{body}");
     assert_eq!(setting_view(&context, "allow.groups")["stored"], json!([7001]));
-    assert_eq!(stored_config(&root)["allow"]["groups"], json!([7001]), "the unusable items are dropped");
+    assert_eq!(stored_config(&root)["allow"]["groups"][2], "7003a", "the source list stays intact");
     assert_ne!(conversation_token(&context, LOST).unwrap().as_deref(), Some(LOST_TOKEN), "the lost conversation's token is rotated");
     assert!(!inbound_admitted(&context.load_config().unwrap(), LOST));
     let (status, body) = post(&context, "/api/conversations/scope", json!({"conversation": LOST, "action": "admit", "confirm": true}));
@@ -525,14 +683,15 @@ fn rollout_subset_refusals_keep_values_history_and_revocations_unchanged() {
         assert_eq!(status, 409, "a scope write must refuse a rollout outside its matching allow list: {path}: {reply}");
         assert!(reply["error"].as_str().unwrap().contains(allow), "{reply}");
         assert_eq!(history_page(&context, "").0, history, "a refusal rolls the seed and audit back");
-        assert_eq!(stored_config(&root), file, "a refused proposal is never mirrored");
+        assert_eq!(stored_config(&root), file, "a refused proposal leaves the file alone");
         assert_eq!(context.load_config().unwrap(), effective, "both effective lists stand");
         assert!(pending_revocations(&root).is_empty());
     }
 
     let (status, reply) = post(&context, "/api/settings/reset", json!({"setting": "rollout.rustGroups", "confirm": true}));
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(stored_config(&root)["rollout"]["rustGroups"], json!([]), "reset mirrors an explicit empty list");
+    assert_eq!(context.load_config().unwrap()["rollout"]["rustGroups"], json!([]));
+    assert_eq!(stored_config(&root), file, "reset leaves the file alone");
     let (entries, _) = history_page(&context, "?setting=rollout.rustGroups");
     let reset = &entries[0]["entry"];
     let (status, reply) = set(&context, json!({"setting": "allow.groups", "value": [], "confirm": true}));
@@ -557,7 +716,7 @@ fn rollout_undo_refuses_to_remove_the_first_stored_list() {
     let (status, reply) = post(&context, "/api/settings/undo", json!({"entry": entries[0]["entry"], "confirm": true}));
     assert_eq!(status, 409, "undo must keep the explicit rollout list: {reply}");
     assert!(reply["error"].as_str().unwrap().contains("previous rollout list"), "{reply}");
-    assert_eq!(stored_config(&root)["rollout"]["rustGroups"], json!([KEPT]));
+    assert_eq!(stored_config(&root)["rollout"]["rustGroups"], json!([KEPT, "group:7003"]));
     assert_eq!(context.load_config().unwrap()["rollout"]["rustGroups"], json!([KEPT]));
     assert_eq!(history_page(&context, "?setting=rollout.rustGroups").0, entries);
 }

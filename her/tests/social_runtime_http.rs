@@ -1,5 +1,8 @@
 #[path = "../src/install_root.rs"]
 mod install_root;
+#[path = "../src/settings/probe.rs"]
+#[allow(dead_code)]
+mod probe;
 
 use serde_json::{json, Value};
 use std::fs;
@@ -413,13 +416,12 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
     let mode_a_initial = fs::read(&mode_a_path).expect("snapshot selected A mode");
     let state_a_initial = fs::read(&state_a_path).expect("snapshot selected A social state");
     let state_b_initial = fs::read(&state_b_path).expect("snapshot selected B social state");
-    let config_a_initial = fs::read(&config_a_path).expect("snapshot selected A config");
-    let config_b_initial = fs::read(&config_b_path).expect("snapshot selected B config");
-
     let (port_a, port_b) = reserve_distinct_ports();
     let mut console_a = ConsoleProcess::start(&root_a, port_a, &dsh_home_a);
     let mut console_b = ConsoleProcess::start(&root_b, port_b, &dsh_home_b);
     assert_ne!(console_a.port, console_b.port);
+    let config_a_initial = fs::read(&config_a_path).expect("snapshot selected A config");
+    let config_b_initial = fs::read(&config_b_path).expect("snapshot selected B config");
 
     // A console token from another root must not read or mutate this root.
     let wrong_console_read = http_request(
@@ -552,14 +554,11 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
     assert_eq!(fs::read(&state_b_path).unwrap(), state_b_initial);
 
     // A valid agent token is still bound to the selected config allow-list.
-    let denied_allow_config: Value = serde_json::from_slice(&config_b_initial)
-        .expect("parse selected B config for allow-list rejection");
-    let mut denied_allow_config = denied_allow_config;
-    denied_allow_config["allow"]["private"] = json!([]);
-    let denied_allow_config_bytes = serde_json::to_vec_pretty(&denied_allow_config)
-        .expect("serialize selected B deny-list fixture");
-    fs::write(&config_b_path, &denied_allow_config_bytes)
-        .expect("write selected B deny-list fixture");
+    // Change the authoritative row directly to exercise admission with the original
+    // session token still present. A console revocation would rotate the token first.
+    let store_b = probe::StoreProbe::at(&root_b);
+    let original_allow = store_b.value("allow.private").unwrap();
+    store_b.set_value("allow.private", "[]");
     let disallowed_agent_read = http_request(
         port_b,
         "GET",
@@ -577,18 +576,13 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
     );
     assert_eq!(fs::read(&state_a_path).unwrap(), state_a_initial);
     assert_eq!(fs::read(&state_b_path).unwrap(), state_b_initial);
-    assert_eq!(fs::read(&config_b_path).unwrap(), denied_allow_config_bytes);
-    fs::write(&config_b_path, &config_b_initial)
-        .expect("restore selected B config after allow-list fixture");
+    assert_eq!(fs::read(&config_b_path).unwrap(), config_b_initial);
+    store_b.set_value("allow.private", &original_allow);
 
     // A valid, allowed A agent token cannot append when the selected tool flag is false.
-    let mut disabled_memory_config: Value = serde_json::from_slice(&config_a_initial)
-        .expect("parse selected A config for tool-disabled fixture");
-    disabled_memory_config["socialV2"]["tools"]["memory"] = json!(false);
-    let disabled_memory_config_bytes = serde_json::to_vec_pretty(&disabled_memory_config)
-        .expect("serialize selected A tool-disabled config");
-    fs::write(&config_a_path, &disabled_memory_config_bytes)
-        .expect("write selected A tool-disabled fixture");
+    let store_a = probe::StoreProbe::at(&root_a);
+    let original_tool = store_a.value("socialV2.tools.memory").unwrap();
+    store_a.set_value("socialV2.tools.memory", "false");
     let disabled_tool_append = http_request(
         port_a,
         "POST",
@@ -613,13 +607,9 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
     );
     assert_eq!(fs::read(&state_a_path).unwrap(), state_a_initial);
     assert_eq!(fs::read(&state_b_path).unwrap(), state_b_initial);
-    assert_eq!(
-        fs::read(&config_a_path).unwrap(),
-        disabled_memory_config_bytes
-    );
+    assert_eq!(fs::read(&config_a_path).unwrap(), config_a_initial);
     assert_eq!(fs::read(&config_b_path).unwrap(), config_b_initial);
-    fs::write(&config_a_path, &config_a_initial)
-        .expect("restore selected A config after tool-disabled fixture");
+    store_a.set_value("socialV2.tools.memory", &original_tool);
 
     // Invalid category is a real handler error and must not persist partial state.
     let invalid_append = post_json(

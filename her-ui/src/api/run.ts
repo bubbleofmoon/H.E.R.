@@ -163,7 +163,6 @@ export interface ScopeChangeResponse {
     notAllowed: string[];
     notServed: string[];
   };
-  mirrorError?: string;
 }
 
 export interface WakeConfigSnapshot {
@@ -641,7 +640,7 @@ export async function fetchConversationSettingsHistory(
 
 export async function undoSetting(
   entry: number | string,
-): Promise<{ ok: boolean; mirrorError?: string }> {
+): Promise<{ ok: boolean }> {
   return apiRequest('/api/settings/undo', {
     method: 'POST',
     body: { entry },
@@ -668,7 +667,7 @@ export async function setConversationSetting(
   conversation: string,
   setting: ConversationSettingKey,
   value: unknown,
-): Promise<{ ok: boolean; mirrorError?: string }> {
+): Promise<{ ok: boolean }> {
   return apiRequest('/api/settings/conversation/set', {
     method: 'POST',
     body: { conversation, setting, value },
@@ -678,7 +677,7 @@ export async function setConversationSetting(
 export async function resetConversationSetting(
   conversation: string,
   setting: ConversationSettingKey,
-): Promise<{ ok: boolean; mirrorError?: string }> {
+): Promise<{ ok: boolean }> {
   return apiRequest('/api/settings/conversation/reset', {
     method: 'POST',
     body: { conversation, setting },

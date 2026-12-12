@@ -30,11 +30,6 @@ impl SettingKind for OwnerId {
         format!("{name} 只能在控制台修改")
     }
 
-    /// A file owner spelled as a digit string is left as it is.
-    fn file_holds(&self, found: &Value, stored: &Value) -> bool {
-        found == stored || self.normalize(found).as_ref() == Some(stored)
-    }
-
     /// A `null` or blank owner is no owner (`config::canonical_config`), which the store keeps as `null`.
     fn seed(&self, found: &Value) -> Option<Value> {
         if found.is_null() || found.as_str().is_some_and(|text| text.trim().is_empty()) {

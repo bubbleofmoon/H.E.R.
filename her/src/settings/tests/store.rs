@@ -1,7 +1,7 @@
 // The store: set through the console route, the overlay, the store files, its schema and its gate.
 use super::*;
 
-const LEFTOVER_JOURNAL_ERROR: &str = "settings storage has a leftover journal; remove settings.db and settings.db-journal";
+const LEFTOVER_JOURNAL_ERROR: &str = "settings storage has a leftover journal. Preserve settings.db and settings.db-journal for recovery";
 
 #[test]
 fn settings_set_is_live_on_the_next_use_with_one_audit_row_per_change() {
@@ -26,10 +26,8 @@ fn settings_set_is_live_on_the_next_use_with_one_audit_row_per_change() {
     assert_eq!(context.load_config_document().unwrap()["socialV2"]["reply"]["wakeQuietMs"], 4500);
     assert_eq!(quiet_view(&context)["stored"], 4500);
     assert_eq!(quiet_view(&context)["value"], 4500);
-    let mut mirrored: Value = serde_json::from_slice(&stored_file).unwrap();
-    mirrored["socialV2"] = json!({"reply": {"wakeQuietMs": 4500}});
-    assert_eq!(stored_config(&root), mirrored, "the change is written back into config.json and nothing else changes");
-    assert_eq!(std::fs::read(pre_settings_copy(&root)).unwrap(), stored_file, "config.json from before the first write is kept");
+    assert_eq!(std::fs::read(&config_path).unwrap(), stored_file, "settings stay in SQLite");
+    assert!(!pre_settings_copy(&root).exists());
     let rows = audit_rows(&root);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["actor"], "administrator");
@@ -148,7 +146,7 @@ fn settings_source_list_names_every_product_file() {
 }
 
 #[test]
-fn settings_store_refuses_a_newer_schema_and_reads_the_file() {
+fn settings_store_refuses_a_newer_schema_and_reports_it_to_the_operator() {
     // A newer release's WAL store, closed cleanly: everything is in the file and no sidecar is left.
     let (root, context) = settings_fixture("settings newer schema");
     StoreProbe::at(&root.0).build_wal("CREATE TABLE later (x INTEGER); PRAGMA user_version=4;", false);
@@ -159,8 +157,8 @@ fn settings_store_refuses_a_newer_schema_and_reads_the_file() {
     let (status, body) = set_quiet(&context, json!(4500));
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"], crate::settings::NEWER_SCHEMA_ERROR);
-    assert!(context.load_config_document().unwrap().get("socialV2").is_none(), "the loader reads the file");
-    assert_eq!(next_use_quiet(&context), Some(3000));
+    assert!(context.load_config_document().is_err());
+    assert!(context.load_config().is_err(), "an unreadable store cannot supply policy defaults");
     let (status, body) = admin_request(&context, "GET", "/api/settings", None);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["storeError"], crate::settings::NEWER_SCHEMA_ERROR);
@@ -194,10 +192,8 @@ fn settings_store_rolls_back_a_change_cut_off_before_its_audit_row() {
 #[test]
 fn settings_store_serializes_concurrent_writers() {
     let (root, context) = settings_fixture("settings concurrent");
-    // The store and the pre-settings copy exist already, so these writers, which hold no configuration gate here,
-    // race only in the store.
+    // Without a configuration gate the writers race only in the store.
     crate::settings::create_store(&context).unwrap();
-    std::fs::copy(root.0.join("config/config.json"), pre_settings_copy(&root)).unwrap();
     let (first, second) = std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
             for _ in 0..20 {
@@ -231,7 +227,7 @@ fn settings_overlay_ignores_rows_it_cannot_use() {
     let store = StoreProbe::at(&root.0);
     store.set_value("reply.wakeQuietMs", "50000");
     store.insert_value("reply.retired", "1");
-    assert_eq!(next_use_quiet(&context), Some(4500), "an out-of-range stored value is not applied; the written-back file value is read");
+    assert_eq!(next_use_quiet(&context), Some(3000), "an out-of-range value leaves the default");
     assert!(context.load_config_document().unwrap().get("reply").is_none(), "an unknown key is not applied");
     assert_eq!(quiet_view(&context)["stored"], Value::Null);
     let (status, body) = set_quiet(&context, json!(4500));
@@ -262,11 +258,11 @@ fn settings_overlay_creates_missing_objects_and_keeps_other_members() {
 }
 
 #[test]
-fn settings_trouble_never_breaks_the_configuration() {
+fn settings_trouble_blocks_policy_reads_and_preserves_diagnostics() {
     let (root, context) = settings_fixture("settings corrupt store");
     let garbage = vec![b'x'; 4096];
     std::fs::write(settings_db(&root), &garbage).unwrap();
-    assert_eq!(next_use_quiet(&context), Some(3000), "the loader still reads the file");
+    assert!(context.load_config().is_err(), "an unreadable store cannot supply policy defaults");
     let (status, body) = set_quiet(&context, json!(4500));
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"], "settings storage is unavailable");
@@ -305,7 +301,7 @@ fn settings_store_refuses_a_linked_database() {
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"], "settings storage is unavailable");
     assert_eq!(std::fs::read(&target).unwrap(), b"", "the link target is never written");
-    assert_eq!(next_use_quiet(&context), Some(3000), "the loader still reads the file");
+    assert!(context.load_config().is_err(), "an unreadable store cannot supply policy defaults");
     let (status, body) = admin_request(&context, "GET", "/api/settings", None);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["storeError"], "settings storage is unavailable");
@@ -427,7 +423,7 @@ fn settings_store_refuses_a_hard_linked_database_and_never_touches_the_other_fil
     let (status, body) = set_quiet(&context, json!(4500));
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"], "settings storage is unavailable");
-    assert_eq!(next_use_quiet(&context), Some(3000));
+    assert!(context.load_config().is_err(), "an unreadable store cannot supply policy defaults");
     let (status, body) = admin_request(&context, "GET", "/api/settings", None);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["storeError"], "settings storage is unavailable");
@@ -489,7 +485,7 @@ fn settings_store_refusal_leaves_uncheckpointed_frames_alone() {
     let (status, body) = set_quiet(&context, json!(4500));
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"], crate::settings::NEWER_SCHEMA_ERROR);
-    assert_eq!(next_use_quiet(&context), Some(3000));
+    assert!(context.load_config().is_err(), "an unreadable store cannot supply policy defaults");
     let (status, body) = admin_request(&context, "GET", "/api/settings", None);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["storeError"], crate::settings::NEWER_SCHEMA_ERROR);
@@ -509,7 +505,7 @@ fn settings_store_refuses_a_newer_store_with_a_journal_and_leaves_both() {
     let (status, body) = set_quiet(&context, json!(4500));
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"], crate::settings::NEWER_SCHEMA_ERROR);
-    assert_eq!(next_use_quiet(&context), Some(3000));
+    assert!(context.load_config().is_err(), "an unreadable store cannot supply policy defaults");
     assert_eq!(std::fs::read(&journal).ok(), Some(vec![0xff_u8; 512]), "the journal is never rolled back or removed");
     assert_eq!(std::fs::read(settings_db(&root)).ok(), Some(db_before), "the database keeps every byte");
 }
@@ -523,7 +519,7 @@ fn settings_store_refuses_its_own_store_left_with_a_journal() {
     StoreProbe::at(&root.0).build("CREATE TABLE scratch (x INTEGER); DROP TABLE scratch;");
     std::fs::write(&journal, vec![0xff_u8; 512]).unwrap();
     let db_before = std::fs::read(settings_db(&root)).unwrap();
-    assert_eq!(next_use_quiet(&context), Some(3000));
+    assert!(context.load_config().is_err(), "an unreadable store cannot supply policy defaults");
     let (status, body) = admin_request(&context, "GET", "/api/settings", None);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["storeError"], LEFTOVER_JOURNAL_ERROR);
@@ -533,7 +529,7 @@ fn settings_store_refuses_its_own_store_left_with_a_journal() {
     assert_eq!(body["error"], LEFTOVER_JOURNAL_ERROR);
     assert_eq!(std::fs::read(&journal).unwrap(), vec![0xff_u8; 512], "the journal keeps every byte");
     assert_eq!(std::fs::read(settings_db(&root)).unwrap(), db_before, "the store keeps every byte");
-    assert_eq!(next_use_quiet(&context), Some(3000), "a leftover journal applies nothing");
+    assert!(context.load_config().is_err(), "an unreadable store cannot supply policy defaults");
 }
 
 #[test]
@@ -661,7 +657,7 @@ fn settings_store_refuses_its_schema_with_an_extra_object() {
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"], "settings storage is unavailable");
     assert_eq!(std::fs::read(settings_db(&root)).unwrap(), before, "a refused store is never touched");
-    assert_eq!(next_use_quiet(&context), Some(4500), "a store that is not exactly this release's applies nothing; the file holds the last written-back value");
+    assert!(context.load_config().is_err(), "an unreadable store cannot supply policy defaults");
     let (status, body) = admin_request(&context, "GET", "/api/settings", None);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["storeError"], "settings storage is unavailable");

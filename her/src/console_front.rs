@@ -1461,12 +1461,34 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn load_front_config(context: &RuntimeContext) -> Result<Value, &'static str> {
+fn load_front_config(context: &RuntimeContext, req: &Request) -> Result<Value, (u16, String)> {
+    let unavailable = || (503, "runtime config is unavailable".to_string());
     #[cfg(test)]
     if FRONT_READ_HOOK.with(|hook| hook.borrow_mut().as_mut().is_some_and(|hook| hook())) {
-        return Err("runtime config is unavailable");
+        return Err(unavailable());
     }
-    context.load_config()
+    match context.load_config_requiring_settings() {
+        Ok(cfg) => Ok(cfg),
+        Err(error) => {
+            // Only a machine token may inspect a broken store. Never use bootstrap defaults
+            // to admit a browser, a desktop grant, a model tool or a policy mutation.
+            let Some(token) = presented_console_token(req).filter(|token| {
+                !token.is_empty() && !has_agent_marker(req) && !has_fetch_metadata(req)
+                    && crate::console_settings::is_route(&req.path)
+            }) else {
+                return Err(unavailable());
+            };
+            let raw = crate::console_auth::raw_token_config(context).map_err(|_| unavailable())?;
+            let expected = crate::console_auth::checked_console_token(context, &raw)?;
+            if !credential_eq(&expected, token) {
+                return Err(unavailable());
+            }
+            if req.method == "GET" && req.path == "/api/settings" {
+                return Ok(raw);
+            }
+            Err((503, error))
+        }
+    }
 }
 
 struct FrontAdmission {
@@ -1483,8 +1505,7 @@ fn admit_selected_request(
     port: u16,
 ) -> Result<FrontAdmission, (u16, String)> {
     use crate::memory_actions::ConsoleCapability;
-    let config = load_front_config(context)
-        .map_err(|_| (503, "runtime config is unavailable".to_string()))?;
+    let config = load_front_config(context, req)?;
     crate::console_auth::ensure_credentials_ready(context)?;
     let agent_call = has_agent_marker(req);
     let explicit = presented_console_token(req);
@@ -1501,8 +1522,7 @@ fn admit_selected_request(
     };
     let config = if browser_auth {
         crate::console_auth::ensure_credentials_ready(context)?;
-        load_front_config(context)
-            .map_err(|_| (503, "runtime config is unavailable".to_string()))?
+        load_front_config(context, req)?
     } else {
         config
     };
