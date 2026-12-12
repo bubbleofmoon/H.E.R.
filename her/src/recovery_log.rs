@@ -71,20 +71,28 @@ pub fn writer(context: &RuntimeContext) -> Option<Arc<RunRecordWriter>> {
     if !enabled(context) {
         return None;
     }
+    if let Some(binding) = &context.scenario {
+        let scenario = binding.upgrade()?;
+        return Some(scenario.writer.get_or_init(|| new_writer(context)).clone());
+    }
     let root = context.runtime_root().to_path_buf();
     let mut all = writers().lock().unwrap_or_else(|p| p.into_inner());
     if let Some((_, w)) = all.iter().find(|(r, _)| *r == root) {
         return Some(w.clone());
     }
+    let w = new_writer(context);
+    all.push((root, w.clone()));
+    Some(w)
+}
+
+fn new_writer(context: &RuntimeContext) -> Arc<RunRecordWriter> {
     let redact_context = context.clone();
-    let w = Arc::new(RunRecordWriter::new(
+    Arc::new(RunRecordWriter::new(
         Box::new(ContextIo { context: context.clone() }),
         Box::new(SystemClock),
         Box::new(move |text| crate::activity::redact(&redact_context, text)),
         RecordLimits::default(),
-    ));
-    all.push((root, w.clone()));
-    Some(w)
+    ))
 }
 
 /// Remember the process's selected runtime so call sites without a context at hand (a low-level RPC call, a panic

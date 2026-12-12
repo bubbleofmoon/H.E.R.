@@ -96,6 +96,8 @@ pub struct RuntimeContext {
     config: Option<Value>,
     pub(crate) browser_anchors: std::sync::Arc<crate::console_auth::BrowserAnchors>,
     pub(crate) console_authority: Option<crate::console_auth::ConsoleAuthority>,
+    /// Only an offline persona evaluator can attach a disposable scenario.
+    pub(crate) scenario: Option<std::sync::Weak<crate::faithfulness::ScenarioContext>>,
     #[cfg(test)]
     pub(crate) test_one_shots: TestOneShots,
 }
@@ -368,6 +370,7 @@ impl RuntimeContext {
             config: None,
             browser_anchors: Default::default(),
             console_authority: None,
+            scenario: None,
             #[cfg(test)]
             test_one_shots: Default::default(),
         };
@@ -454,6 +457,7 @@ impl RuntimeContext {
     pub(crate) fn refreshed(&self) -> Result<Self, &'static str> {
         let mut next = Self::from_root(self.runtime_root())?;
         next.console_port = self.console_port;
+        next.scenario = self.scenario.clone();
         #[cfg(test)]
         {
             next.test_one_shots = self.test_one_shots.clone();
@@ -1179,7 +1183,14 @@ impl RuntimeContext {
     }
 
     pub fn dependency_url(&self, name: &str) -> Option<&str> {
-        self.dependencies.get(name).map(String::as_str)
+        let url = self.dependencies.get(name)?.as_str();
+        if let Some(binding) = &self.scenario {
+            // A refresh must not redirect an offline turn or a queued notice.
+            if !binding.upgrade()?.owns_dependency(name, url) {
+                return None;
+            }
+        }
+        Some(url)
     }
 
     /// The console credential this runtime authorizes with (JS `startConsoleServer` and
