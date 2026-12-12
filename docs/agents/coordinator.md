@@ -14,9 +14,10 @@ Binding for the single Windows coordinator (`C:/her`, 48 GB, 10 cores / 20 threa
 
 ## Review and planning gates
 
-- **Two-axis diff gate:** run parallel fresh reviewers for Standards (`CODING_STANDARDS.md`) and Spec/Rust-contract on every diff before opening or merging a PR (stage new files with `git add -N` or commit first so `git diff origin/main` includes them).
-- **Independent second opinion:** ask a fresh reviewer outside the implementation and two-axis review to challenge assumptions and identify failure modes for risk-area plans or PRs (auth, tokens, ACLs, crypto, migrations/backups/restore, production ops, vendored C/FFI, new HTTP server parsers), cross-cutting/multi-module red-teaming, greenfield/architecture forks, or hard bugs.
-- **Review cap:** verify findings in code before requiring fixes; file non-blocking medium/low items as follow-up issues (new tickets).
+- Before opening a PR, have two fresh reviewers check the full diff in parallel. One checks `CODING_STANDARDS.md` and the other checks the issue, spec and Rust contracts. Include new files with `git add -N` or commit them first.
+- Before merging, have reviewers verify subsequent changes and affected paths, including tests. Repeat the full review if scope changes.
+- For high-risk plans and changes, ask a third independent reviewer to challenge assumptions and look for failure modes. This covers auth, tokens, ACLs, crypto, migrations, backups, restore, production ops, vendored C/FFI, new HTTP parsers and cross-module design changes with significant risk.
+- Verify findings in code and file follow-up issues for non-blocking items.
 
 ## Staged tracks (`implement-spec`)
 

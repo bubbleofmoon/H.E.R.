@@ -3,16 +3,19 @@
 #   <name>.report.md (last message), <name>.out.log, <name>.err.log, <name>.exit.txt (numeric code, "timeout",
 # or "no-report" / "quota" when no report was written; the latter two exit non-zero).
 # usage: scripts/codex-task.sh <name> <workdir> <prompt-file> [model] [effort] [sandbox] [timeout-minutes] [add-dir...]
-# Defaults: gpt-6.2-sol, high, read-only, 360. The sandbox is read-only, workspace-write or bypass.
+# Omit the model or pass an empty argument to use the configured Codex model.
+# Effort defaults to high, sandbox to read-only and timeout to 360 minutes. The sandbox accepts read-only, workspace-write or bypass.
 # workspace-write writes only <workdir> and the add-dirs (neither /tmp nor $TMPDIR: the caller points TMPDIR at a
 # writable add-dir) and gets loopback/network access.
 set -uo pipefail
-name=$1 workdir=$2 prompt=$(realpath -- "$3") model=${4:-gpt-6.2-sol} effort=${5:-high} sandbox=${6:-read-only} minutes=${7:-360}
+name=$1 workdir=$2 prompt=$(realpath -- "$3") model=${4:-} effort=${5:-high} sandbox=${6:-read-only} minutes=${7:-360}
 case "$sandbox" in read-only|workspace-write|bypass) ;; *) echo "codex-task: sandbox must be read-only, workspace-write or bypass: $sandbox" >&2; exit 64 ;; esac
 shift $(( $# < 7 ? $# : 7 ))
 out=$(dirname -- "$prompt")
 rm -f -- "$out/$name.report.md" "$out/$name.exit.txt"
-args=(exec --skip-git-repo-check -m "$model" -c "model_reasoning_effort=\"$effort\"" -C "$workdir" --color never -o "$out/$name.report.md")
+args=(exec --skip-git-repo-check)
+if [ -n "$model" ]; then args+=(-m "$model"); fi
+args+=(-c "model_reasoning_effort=\"$effort\"" -C "$workdir" --color never -o "$out/$name.report.md")
 if [ "$sandbox" = bypass ]; then
   args+=(--dangerously-bypass-approvals-and-sandbox)
 else
@@ -45,7 +48,7 @@ if [ -f "$usage_script" ] && command -v python3 >/dev/null 2>&1; then
   python3 -I "$usage_script" record-codex \
     --host linux \
     --name "$name" \
-    --model "$model" \
+    --model "${model:-configured}" \
     --effort "$effort" \
     --outcome "$outcome" \
     --start "$start_iso" \
