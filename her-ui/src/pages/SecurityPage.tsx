@@ -1117,7 +1117,7 @@ export const SecurityPage: React.FC = () => {
                     </p>
                   )}
                   {securityState?.stateDir.manualCommand && (
-                    <pre className="mt-2 overflow-x-auto rounded-sm border border-hairline bg-surface p-2 font-mono text-micro text-fg-secondary">
+                    <pre className="mt-2 whitespace-pre-wrap wrap-anywhere rounded-sm border border-hairline bg-surface p-2 font-mono text-micro text-fg-secondary">
                       {securityState.stateDir.manualCommand}
                     </pre>
                   )}

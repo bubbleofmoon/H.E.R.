@@ -226,6 +226,32 @@ export async function runFaultSuite({
           }
         });
 
+      await runCheck(results, page, watcher, 'security-manual-command',
+        'Long Windows permission instructions fit the panel and preserve the copyable command', async () => {
+          const path = 'C:\\' + 'directory'.repeat(19) + '\\data';
+          const manualCommand = `icacls "${path}" /inheritance:r\n  icacls "${path}"`;
+          const handler = route => route.fulfill({
+            json: {
+              security: { interceptNotify: true, outboundGuard: true },
+              stateDir: { hardened: true, path, manualCommand },
+            },
+          });
+          await page.route('**/api/security', handler);
+          try {
+            await openPage(page, canonical, '/security', pages.security);
+            const command = page.locator('pre').filter({ hasText: 'icacls' });
+            await command.waitFor({ state: 'visible' });
+            assert.equal(await command.innerText(), manualCommand);
+            for (const element of [page.getByText(path, { exact: true }), command]) {
+              const fits = await element.evaluate(el =>
+                el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= window.innerWidth);
+              assert(fits, 'The permission instructions extend outside their visible area');
+            }
+          } finally {
+            await page.unroute('**/api/security', handler);
+          }
+        });
+
       await openPage(page, canonical, '/conversations', pages.conversations);
 
       await runCheck(results, page, watcher, 'keyboard-row-activation',
