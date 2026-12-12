@@ -641,6 +641,17 @@ impl Fixture {
             1
         );
     }
+    // Backoff can still carry the previous helper's ready flag. Observe the replacement's
+    // identity, state and successful probe in one published snapshot.
+    fn wait_started(&self, name: &str, previous: &Value) {
+        self.wait(|| {
+            let current = &self.states()[name];
+            current["state"] == "started"
+                && current["ready"] == true
+                && current["identity"].is_object()
+                && current["identity"] != *previous
+        });
+    }
     fn crash_dependency(&self, name: &str) -> Value {
         let identity_value = self.states()[name]["identity"].clone();
         let instance =
@@ -771,8 +782,8 @@ fn restored_hang_timer_keeps_observed_refusal_duration_across_clock_corrections(
         fixture.clock(now);
         fixture.start();
         fixture.wait(|| {
-            fixture.states()["snowluma"]["state"] == "adopted"
-                && fixture.states()["snowluma"]["timerAt"] == now
+            let snow = &fixture.states()["snowluma"];
+            snow["state"] == "adopted" && snow["timerAt"] == now
         });
         fixture.clock(now + 59_999);
         std::thread::sleep(Duration::from_millis(500));
@@ -807,8 +818,8 @@ fn restored_healthy_timer_keeps_observed_recovery_duration_across_clock_correcti
         fixture.clock(now);
         fixture.start();
         fixture.wait(|| {
-            fixture.states()["snowluma"]["state"] == "adopted"
-                && fixture.states()["snowluma"]["timerAt"] == now
+            let snow = &fixture.states()["snowluma"];
+            snow["state"] == "adopted" && snow["timerAt"] == now
         });
         assert_eq!(fixture.states()["snowluma"]["restartStep"], 1);
         fixture.clock(now + 299_999);
@@ -869,10 +880,7 @@ fn dependency_failure_alert_is_once_per_outage_even_after_supervisor_replacement
     fixture.clock(now);
     fixture.start();
     fixture.healthy();
-    fixture.wait(|| {
-        fixture.states()["relay"]["ready"] == true
-            && fixture.states()["relay"]["state"] == "started"
-    });
+    fixture.wait_started("relay", &Value::Null);
     for (index, delay) in [5_000, 30_000, 60_000, 60_000, 60_000]
         .into_iter()
         .enumerate()
@@ -893,11 +901,7 @@ fn dependency_failure_alert_is_once_per_outage_even_after_supervisor_replacement
         fixture.clock(now);
         fixture.wait(|| count_lines(&folder.join("attempts")) == index + 2);
         fixture.healthy();
-        fixture.wait(|| {
-            fixture.states()["relay"]["ready"] == true
-                && fixture.states()["relay"]["state"] == "started"
-                && fixture.states()["relay"]["identity"] != prev_identity
-        });
+        fixture.wait_started("relay", &prev_identity);
     }
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(fixture.alerts(), 1);
@@ -916,11 +920,7 @@ fn dependency_failure_alert_is_once_per_outage_even_after_supervisor_replacement
         fixture.clock(now);
         fixture.wait(|| count_lines(&folder.join("attempts")) == index + 7);
         fixture.healthy();
-        fixture.wait(|| {
-            fixture.states()["relay"]["ready"] == true
-                && fixture.states()["relay"]["state"] == "started"
-                && fixture.states()["relay"]["identity"] != prev_identity
-        });
+        fixture.wait_started("relay", &prev_identity);
     }
 }
 
@@ -1025,10 +1025,7 @@ fn outage_notice_after_send_failure(unknown: bool) {
     fixture.clock(now);
     fixture.start();
     fixture.healthy();
-    fixture.wait(|| {
-        fixture.states()["relay"]["ready"] == true
-            && fixture.states()["relay"]["state"] == "started"
-    });
+    fixture.wait_started("relay", &Value::Null);
     let control = fixture.root.join(if unknown {
         "snow/lose-alert-reply"
     } else {
@@ -1045,11 +1042,7 @@ fn outage_notice_after_send_failure(unknown: bool) {
         fixture.clock(now);
         fixture.wait(|| count_lines(&folder.join("attempts")) == index + 2);
         fixture.healthy();
-        fixture.wait(|| {
-            fixture.states()["relay"]["ready"] == true
-                && fixture.states()["relay"]["state"] == "started"
-                && fixture.states()["relay"]["identity"] != prev_identity
-        });
+        fixture.wait_started("relay", &prev_identity);
     }
     if unknown {
         fixture.wait(|| fixture.states()["relay"]["outageNotice"]["status"] == "unknown");
@@ -1077,11 +1070,7 @@ fn outage_notice_after_send_failure(unknown: bool) {
     now += 60_000;
     fixture.clock(now);
     fixture.healthy();
-    fixture.wait(|| {
-        fixture.states()["relay"]["ready"] == true
-            && fixture.states()["relay"]["state"] == "started"
-            && fixture.states()["relay"]["identity"] != prev_identity
-    });
+    fixture.wait_started("relay", &prev_identity);
     fixture.supervisor.take();
     fixture.start();
     fixture.healthy();
@@ -1307,7 +1296,8 @@ fn initial_failure_is_retried(name: &str, folder: &str) {
     #[cfg(feature = "parity-clock")]
     fixture.clock(1_800_000_005_000);
     fixture.wait_for(Duration::from_secs(80), || {
-        fixture.states()[name]["state"] == "started" && fixture.states()[name]["identity"] != failed
+        let current = &fixture.states()[name];
+        current["state"] == "started" && current["identity"] != failed
     });
     fixture.healthy();
     std::thread::sleep(Duration::from_secs(2));
@@ -2954,16 +2944,10 @@ fn relay_crashes_share_backoff_and_one_outage_notice_across_supervisor_replaceme
     fixture.clock(now);
     fixture.start();
     fixture.healthy();
-    fixture.wait(|| fixture.states()["relay"]["ready"] == true);
+    fixture.wait_started("relay", &Value::Null);
     let snow = fixture.states()["snowluma"]["identity"].clone();
     for (index, delay) in [5_000, 30_000, 60_000, 60_000].into_iter().enumerate() {
-        let identity =
-            serde_json::from_value(fixture.states()["relay"]["identity"].clone()).unwrap();
-        assert_eq!(
-            process_identity::kill_verified(&identity),
-            process_identity::KillOutcome::Killed
-        );
-        fixture.wait(|| fixture.states()["relay"]["state"] == "backoff");
+        let prev_identity = fixture.crash_dependency("relay");
         assert_eq!(fixture.states()["relay"]["restartAt"], now + delay);
         if index == 1 {
             fixture.supervisor.take();
@@ -2981,10 +2965,8 @@ fn relay_crashes_share_backoff_and_one_outage_notice_across_supervisor_replaceme
         );
         now += delay;
         fixture.clock(now);
-        fixture.wait(|| {
-            fixture.states()["relay"]["ready"] == true
-                && fixture.states()["relay"]["state"] == "started"
-        });
+        fixture.wait_started("relay", &prev_identity);
+        assert_eq!(count_lines(&folder.join("attempts")), index + 2);
         fixture.healthy();
         assert_eq!(
             fixture.states()["snowluma"]["identity"],
@@ -3151,8 +3133,8 @@ fn relay_refuses_configuration_arguments_outside_its_pinned_folder() {
     .unwrap();
     fixture.start();
     fixture.wait(|| {
-        fixture.states()["relay"]["state"] == "refused"
-            || fixture.states()["relay"]["ready"] == true
+        let relay = &fixture.states()["relay"];
+        relay["state"] == "refused" || relay["ready"] == true
     });
     assert_eq!(
         fixture.states()["relay"]["state"],
@@ -3263,17 +3245,11 @@ fn voice_crashes_share_backoff_and_one_outage_notice_across_supervisor_replaceme
     fixture.clock(now);
     fixture.start();
     fixture.healthy();
-    fixture.wait(|| fixture.states()["voice"]["ready"] == true);
+    fixture.wait_started("voice", &Value::Null);
     let snow = fixture.states()["snowluma"]["identity"].clone();
 
     for (index, delay) in [5_000, 30_000, 60_000, 60_000].into_iter().enumerate() {
-        let identity =
-            serde_json::from_value(fixture.states()["voice"]["identity"].clone()).unwrap();
-        assert_eq!(
-            process_identity::kill_verified(&identity),
-            process_identity::KillOutcome::Killed
-        );
-        fixture.wait(|| fixture.states()["voice"]["state"] == "backoff");
+        let prev_identity = fixture.crash_dependency("voice");
         assert_eq!(fixture.states()["voice"]["restartAt"], now + delay);
         if index == 1 {
             fixture.supervisor.take();
@@ -3285,10 +3261,8 @@ fn voice_crashes_share_backoff_and_one_outage_notice_across_supervisor_replaceme
         assert_eq!(count_lines(&folder.join("attempts")), index + 1);
         now += delay;
         fixture.clock(now);
-        fixture.wait(|| {
-            fixture.states()["voice"]["ready"] == true
-                && fixture.states()["voice"]["state"] == "started"
-        });
+        fixture.wait_started("voice", &prev_identity);
+        assert_eq!(count_lines(&folder.join("attempts")), index + 2);
         fixture.healthy();
         assert_eq!(
             fixture.states()["snowluma"]["identity"],
