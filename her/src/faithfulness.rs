@@ -16,13 +16,16 @@ use crate::runtime::RuntimeContext;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-static EVAL_SEQ: AtomicU64 = AtomicU64::new(1);
+const PARALLEL_CASES: usize = 4;
+// Acquire before spawning a blocking worker, outside all turn and store gates.
+// Keep capacity for the nested work of every suite on the shared route runtime.
+static CASE_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES)));
 const EVAL_CONSOLE_TOKEN: &str = "eval-console-token-30";
 const EVAL_API_KEY: &str = "eval-api-key-30";
 const EVAL_BOT_NICKNAME: &str = "小鲸鱼";
@@ -38,16 +41,14 @@ struct EvalRootGuard {
 
 impl EvalRootGuard {
     fn create() -> Result<Self, String> {
-        let seq = EVAL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "her-faithfulness-eval-{}-{seq}",
-            std::process::id()
-        ));
-        if let Ok(install) = crate::install_root::InstallRoot::configured() {
-            install.check_development(&root)?;
-        }
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root)
+        Self::claim(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-faithfulness-eval-")),
+        )
+    }
+
+    fn claim(root: PathBuf) -> Result<Self, String> {
+        crate::install_root::check_development_path(&root)?;
+        std::fs::create_dir(&root)
             .map_err(|e| format!("failed to create faithfulness eval root: {e}"))?;
         Ok(Self { path: root })
     }
@@ -55,7 +56,9 @@ impl EvalRootGuard {
 
 impl Drop for EvalRootGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            eprintln!("[faithfulness] failed to remove the scenario directory: {error}");
+        }
     }
 }
 
@@ -80,13 +83,20 @@ struct EvalOneBotState {
 /// Shared only by clones of one disposable runtime. Log writers themselves hold
 /// runtime contexts, so the link from a context back to its scenario must be weak.
 pub(crate) struct ScenarioContext {
+    model_url: String,
     pub(crate) alerts: crate::admin_alert::ScenarioAlerts,
     pub(crate) writer: std::sync::OnceLock<Arc<crate::run_record::RunRecordWriter>>,
 }
 
+impl ScenarioContext {
+    pub(crate) fn owns_model(&self, url: &str) -> bool {
+        url.strip_prefix(&self.model_url)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+    }
+}
+
 struct EvalServers {
     scenario: Arc<ScenarioContext>,
-    model_url: String,
     onebot_url: String,
     model_state: Arc<Mutex<EvalModelState>>,
     onebot_state: Arc<Mutex<EvalOneBotState>>,
@@ -245,11 +255,15 @@ async fn serve_fixture<F: std::future::Future<Output = ()>>(
     let mut requests = FuturesUnordered::new();
     loop {
         tokio::select! {
-            connection = listener.accept() => {
+            connection = listener.accept(), if requests.len() < 4 => {
                 let (socket, _) = connection.map_err(|e| format!("eval accept failed: {e}"))?;
-                requests.push(respond(socket));
+                requests.push(tokio::time::timeout(Duration::from_secs(10), respond(socket)));
             }
-            _ = requests.next(), if !requests.is_empty() => {}
+            result = requests.next(), if !requests.is_empty() => {
+                if let Some(Err(_)) = result {
+                    return Err("eval fixture connection timed out".into());
+                }
+            }
         }
     }
 }
@@ -353,8 +367,8 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
         scenario: Arc::new(ScenarioContext {
             alerts,
             writer: Default::default(),
+            model_url: format!("http://127.0.0.1:{model_port}"),
         }),
-        model_url: format!("http://127.0.0.1:{model_port}"),
         onebot_url: format!("http://127.0.0.1:{onebot_port}"),
         model_state,
         onebot_state,
@@ -633,7 +647,7 @@ fn setup_scenario_runtime(
     std::fs::write(
         scenario_dir.join("dependencies.json"),
         json!({
-            "model": servers.model_url,
+            "model": servers.scenario.model_url,
             "onebot": servers.onebot_url
         })
         .to_string(),
@@ -1249,9 +1263,12 @@ struct Suite {
 }
 
 impl Suite {
-    async fn run(&self, idx: usize) -> Result<ScenarioObservation, String> {
-        let servers = start_eval_servers().await?;
-        let result = run_single_scenario(
+    async fn run(&self, idx: usize, servers: EvalServers) -> Result<ScenarioObservation, String> {
+        use futures_util::FutureExt;
+
+        // Keep ownership of the listeners outside the unwind boundary. An accepted
+        // notice must finish before a failed scenario can release its directory.
+        let result = std::panic::AssertUnwindSafe(run_single_scenario(
             &self.root.path,
             idx,
             &self.corpus,
@@ -1260,23 +1277,31 @@ impl Suite {
             &self.core,
             self.compact.as_deref(),
             &self.names,
-        )
+        ))
+        .catch_unwind()
         .await;
         servers.finish().await?;
-        result
+        result.map_err(|_| "persona scenario worker failed")?
     }
 }
 
-async fn collect_evaluations<T>(
-    cases: impl Iterator<Item = impl std::future::Future<Output = Result<T, String>>>,
+async fn collect_evaluations<T, F: std::future::Future<Output = Result<T, String>>>(
+    slots: &Arc<tokio::sync::Semaphore>,
+    cases: impl Iterator<Item = impl FnOnce(tokio::sync::OwnedSemaphorePermit) -> F>,
 ) -> Result<Vec<T>, String> {
     use futures_util::{stream, StreamExt};
 
     // Keep all four slots useful even when an earlier scenario takes longer. Drain
     // every case before dropping the root or returning the first error in corpus order.
     let mut results = stream::iter(cases.enumerate())
-        .map(|(index, case)| async move { (index, case.await) })
-        .buffer_unordered(4)
+        .map(|(index, case)| async move {
+            let result = match slots.clone().acquire_owned().await {
+                Ok(permit) => case(permit).await,
+                Err(_) => Err("persona evaluator unavailable".to_owned()),
+            };
+            (index, result)
+        })
+        .buffer_unordered(PARALLEL_CASES)
         .collect::<Vec<_>>()
         .await;
     results.sort_unstable_by_key(|(index, _)| *index);
@@ -1324,17 +1349,21 @@ pub(crate) fn evaluate_persona_with_fixtures(
     let observations = crate::harness::routes::block_on_shared(async move {
         let cases = (0..suite.corpus.scenarios.len()).map(|idx| {
             let suite = suite.clone();
-            async move {
+            move |permit: tokio::sync::OwnedSemaphorePermit| async move {
                 // Each case does synchronous setup and SQLite work. Leave the shared
                 // runtime's two async workers available for the loopback endpoints.
                 tokio::task::spawn_blocking(move || {
-                    tokio::runtime::Handle::current().block_on(suite.run(idx))
+                    let _slot = permit;
+                    tokio::runtime::Handle::current().block_on(async {
+                        let servers = start_eval_servers().await?;
+                        suite.run(idx, servers).await
+                    })
                 })
                 .await
                 .map_err(|_| "persona scenario worker failed")?
             }
         });
-        collect_evaluations(cases).await
+        collect_evaluations(&CASE_SLOTS, cases).await
     })
     .map_err(|e| e.to_string())??;
 
@@ -1364,13 +1393,101 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
+    #[test]
+    fn scenario_batch_cannot_reuse_or_delete_an_existing_root() {
+        let existing = tempfile::tempdir().unwrap();
+        let marker = existing.path().join("settings.db");
+        std::fs::write(&marker, b"unrelated").unwrap();
+        let claim = EvalRootGuard::claim(existing.path().to_path_buf());
+        assert!(claim.is_err(), "an existing root must be refused");
+        assert_eq!(std::fs::read(marker).unwrap(), b"unrelated");
+    }
+
+    #[tokio::test]
+    async fn scenario_batch_shares_worker_capacity_between_suites() {
+        let started = &std::cell::Cell::new(0);
+        let release = &tokio::sync::Notify::new();
+        let slots = &Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
+        let batch = || {
+            collect_evaluations(
+                slots,
+                (0..4).map(|i| {
+                    move |permit| async move {
+                        let _slot = permit;
+                        started.set(started.get() + 1);
+                        release.notified().await;
+                        Ok(i)
+                    }
+                }),
+            )
+        };
+        let mut first = std::pin::pin!(batch());
+        let mut second = std::pin::pin!(batch());
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(
+            started.get(),
+            4,
+            "nested work needs capacity in the blocking pool"
+        );
+        release.notify_waiters();
+        assert_eq!(first.await.unwrap(), [0, 1, 2, 3]);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(started.get(), 8);
+        release.notify_waiters();
+        assert_eq!(second.await.unwrap(), [0, 1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn scenario_batch_contains_worker_panic_while_servers_are_owned() {
+        let (name, core, compact, names) = load_xiaojingyu_fixture();
+        let suite = Suite {
+            root: EvalRootGuard::create().unwrap(),
+            corpus: load_default_corpus().unwrap(),
+            name,
+            core,
+            compact,
+            names,
+        };
+        let servers = start_eval_servers().await.unwrap();
+        let (ctx, cfg, _) = setup_scenario_runtime(
+            &suite.root.path.join("panic"),
+            &suite.corpus,
+            &suite.corpus.scenarios[0],
+            &servers,
+            &suite.name,
+            &suite.core,
+            suite.compact.as_deref(),
+            &suite.names,
+        )
+        .unwrap();
+        let onebot = servers.onebot_state.clone();
+        assert!(crate::admin_alert::notify_memory(
+            &ctx,
+            &cfg,
+            "synthetic",
+            "panic"
+        ));
+        assert!(onebot.lock().unwrap().private_sends.is_empty());
+
+        // An invalid index forces an unwind before this current-thread runtime
+        // can deliver the already accepted notice.
+        let error = suite.run(usize::MAX, servers).await.err().unwrap();
+        assert_eq!(error, "persona scenario worker failed");
+        assert_eq!(onebot.lock().unwrap().private_sends.len(), 1);
+        assert!(!crate::admin_alert::notify_memory(
+            &ctx, &cfg, "late", "late"
+        ));
+    }
+
     #[tokio::test]
     async fn scenario_batch_overlaps_independent_cases_and_keeps_corpus_order() {
         let ready = &tokio::sync::Notify::new();
         let running = &std::cell::Cell::new(0);
         let finished = &std::cell::Cell::new(0);
         let release = &tokio::sync::Notify::new();
-        let cases = (0..12).map(|index| async move {
+        let cases = (0..12).map(|index| move |permit| async move {
+            let _slot = permit;
             running.set(running.get() + 1);
             assert!(running.get() <= 4, "exceeded the four-case limit");
             if index == 0 {
@@ -1382,7 +1499,8 @@ mod tests {
             finished.set(finished.get() + 1);
             Ok(index)
         });
-        let mut results = std::pin::pin!(collect_evaluations(cases));
+        let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
+        let mut results = std::pin::pin!(collect_evaluations(&slots, cases));
         assert!(futures_util::poll!(&mut results).is_pending());
         assert_eq!(running.get(), 4);
         ready.notify_waiters();
@@ -1400,15 +1518,17 @@ mod tests {
     async fn scenario_batch_drains_work_before_returning_the_first_error() {
         let release = &tokio::sync::Notify::new();
         let finished = &std::cell::Cell::new(false);
-        let cases = (0..2).map(|index| async move {
+        let cases = (0..2).map(|index| move |permit| async move {
+            let _slot = permit;
             if index == 0 {
+                release.notified().await;
+                finished.set(true);
                 return Err("first".to_owned());
             }
-            release.notified().await;
-            finished.set(true);
             Err::<(), _>("second".to_owned())
         });
-        let mut results = std::pin::pin!(collect_evaluations(cases));
+        let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
+        let mut results = std::pin::pin!(collect_evaluations(&slots, cases));
         assert!(
             futures_util::poll!(&mut results).is_pending(),
             "do not drop the fixture root while other work can use it"
@@ -1421,7 +1541,10 @@ mod tests {
     #[tokio::test]
     async fn scenario_batch_releases_both_listeners_before_return() {
         let servers = start_eval_servers().await.unwrap();
-        let endpoints = [servers.model_url.clone(), servers.onebot_url.clone()];
+        let endpoints = [
+            servers.scenario.model_url.clone(),
+            servers.onebot_url.clone(),
+        ];
         servers.finish().await.unwrap();
         for url in endpoints {
             let address = url.strip_prefix("http://").unwrap();
@@ -1462,6 +1585,18 @@ mod tests {
                 "a previous evaluator must not spend this scenario's allowance"
             );
             let refreshed = ctx.refreshed().unwrap();
+            let endpoint = format!("{}/v1/", servers.scenario.model_url);
+            assert!(crate::harness::routes::local_model_allowed(
+                &refreshed, &endpoint
+            ));
+            assert!(!crate::harness::routes::local_model_allowed(
+                &ctx,
+                &servers.onebot_url
+            ));
+            assert!(!crate::harness::routes::local_model_allowed(
+                &ctx,
+                &format!("{}1/v1/", servers.scenario.model_url)
+            ));
             assert_eq!(
                 admit_notice(&refreshed, &cfg, scope, "second", now),
                 AlertVerdict::SkipHourlyCap,
@@ -1490,6 +1625,9 @@ mod tests {
                 "a finished fixture retained its writer"
             );
             assert!(crate::recovery_log::writer(&refreshed).is_none());
+            assert!(!crate::harness::routes::local_model_allowed(
+                &refreshed, &endpoint
+            ));
             assert_eq!(onebot.lock().unwrap().private_sends.len(), 1);
             assert_eq!(
                 admit_notice(&refreshed, &cfg, scope, "late", now),
@@ -1517,12 +1655,9 @@ mod tests {
     }
 
     fn test_context() -> (crate::runtime::tests::FixtureRoot, RuntimeContext) {
-        let path = crate::install_root::development_root(std::env::temp_dir().join(format!(
-            "her-faithfulness-test-{}-{}",
-            std::process::id(),
-            EVAL_SEQ.fetch_add(1, Ordering::Relaxed)
-        )));
-        let _ = std::fs::remove_dir_all(&path);
+        let path = crate::install_root::development_root(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-faithfulness-test-")),
+        );
         let fix = crate::runtime::tests::runtime_fixture(
             path.clone(),
             &serde_json::json!({"consoleToken": "fixture-token", "ownerQQ": 8808}),

@@ -523,6 +523,8 @@ const ALERT_QUEUE_CAPACITY: usize = 32;
 /// Only the evaluator owns the sender. Closing it drains accepted jobs while the
 /// scenario is still available to the delivery worker.
 pub(crate) struct ScenarioAlerts {
+    // Leaf locks below the turn gates. Take only one, after reading the policy,
+    // and release it before redaction, logging, queueing or delivery.
     limits: [Mutex<AlertLimiter>; 3],
     tx: tokio::sync::mpsc::WeakSender<PrivateJob>,
 }
