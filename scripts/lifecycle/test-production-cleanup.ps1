@@ -243,6 +243,7 @@ try {
   [void](New-Item -ItemType Junction -Path (Join-Path $dshHome 'plugins\qq-mode-console') -Target (Join-Path $root 'qq-bridge\plugins\qq-mode-console'))
   Write-Fixture (Join-Path $dshHome 'secret.json') '{"token":"fixture"}'
   Write-Fixture (Join-Path $root 'SnowLuma\config\snowluma.json') '{"legacy":true}'
+  Write-Fixture (Join-Path $root ' legacy') 'leading-space'
   Write-Fixture (Join-Path $root 'profile-dsh\root-item.txt') 'root-profile-dsh-collision-check'
   Write-Fixture (Join-Path $root 'move-67-attempt-1\runtime\data\memory.db') 'attempt-unique-memory-db'
   Write-Fixture (Join-Path $root 'move-67-attempt-1\runtime\data\memory.db-wal') 'attempt-unique-memory-wal'
@@ -296,6 +297,11 @@ try {
   $s1LegacyCfg = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory')) 'S1-legacy-config'
   Assert-Run $s1LegacyCfg 1 'runtime\config\config.json still references a legacy path' 'S1-legacy-config'
   Write-FixtureJson (Join-Path $root 'runtime\config\config.json') ([ordered]@{ consolePort = 39001; backup = [ordered]@{ dir = (Join-Path $root 'backups') } })
+
+  [void][IO.Directory]::CreateDirectory((Join-Path $root 'data\backups'))
+  Write-FixtureJson (Join-Path $root 'runtime\config\config.json') ([ordered]@{ consolePort = 39001; backup = [ordered]@{ dir = 'data\backups' } })
+  $s1BackupData = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory')) 'S1-backup-data'
+  Assert-Run $s1BackupData 1 'backup destination overlaps required move' 'S1-backup-data'
 
   # Relative custom backup.dir inside root must stay in keep set and not be quarantined
   [void][IO.Directory]::CreateDirectory((Join-Path $root 'custom-backups'))
@@ -427,15 +433,21 @@ try {
   Assert-Run $s1EnabledTask 1 ('legacy task ' + $legacyTask2 + ' is still enabled') 'S1-enabled-task'
 
   # Start sleeper task, wait deterministically for Running state, disable while running, and assert refusal
-  $sleepAction = New-ScheduledTaskAction -Execute $powershell -Argument '-NoProfile -WindowStyle Hidden -Command Start-Sleep -Seconds 20'
+  $releaseTask = Join-Path $fixtureRootPath 'release-task'
+  $waitScript = '$end = [DateTime]::UtcNow.AddMinutes(2); while (-not [IO.File]::Exists(''' + $releaseTask.Replace("'", "''") + ''') -and [DateTime]::UtcNow -lt $end) { Start-Sleep -Milliseconds 100 }'
+  $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($waitScript))
+  $sleepAction = New-ScheduledTaskAction -Execute $powershell -Argument ('-NoProfile -WindowStyle Hidden -EncodedCommand ' + $encoded)
   [void](Register-ScheduledTask -TaskName $legacyTask2 -TaskPath '\' -Action $sleepAction -Settings $settingsEnabled -Force)
-  Start-ScheduledTask -TaskName $legacyTask2 -TaskPath '\'
-  Wait-For { (Get-ScheduledTask -TaskName $legacyTask2 -TaskPath '\').State -eq 'Running' } 'legacyTask2 entering Running state'
-  Disable-ScheduledTask -TaskName $legacyTask2 -TaskPath '\' | Out-Null
-  $s1RunningDisabled = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory', '-BundleDispositionsFile', $dispFile, '-LegacyTaskNames', $legacyArg)) 'S1-disabled-running-task'
-  Assert-Run $s1RunningDisabled 1 'is still enabled or running' 'S1-disabled-running-task'
-  Stop-ScheduledTask -TaskName $legacyTask2 -TaskPath '\' -ErrorAction SilentlyContinue
-  Wait-For { (Get-ScheduledTask -TaskName $legacyTask2 -TaskPath '\').State -ne 'Running' } 'legacyTask2 stopping'
+  try {
+    Start-ScheduledTask -TaskName $legacyTask2 -TaskPath '\'
+    Wait-For { (Get-ScheduledTask -TaskName $legacyTask2 -TaskPath '\').State -eq 'Running' } 'legacyTask2 entering Running state'
+    Disable-ScheduledTask -TaskName $legacyTask2 -TaskPath '\' | Out-Null
+    $s1RunningDisabled = Invoke-Cleanup ($baseArgs + @('-Mode', 'Inventory', '-BundleDispositionsFile', $dispFile, '-LegacyTaskNames', $legacyArg)) 'S1-disabled-running-task'
+    Assert-Run $s1RunningDisabled 1 'is still enabled or running' 'S1-disabled-running-task'
+  } finally {
+    Write-Fixture $releaseTask 'done'
+    Wait-For { (Get-ScheduledTask -TaskName $legacyTask2 -TaskPath '\').State -ne 'Running' } 'legacyTask2 stopping'
+  }
   [void](Register-ScheduledTask -TaskName $legacyTask2 -TaskPath '\' -Action $action -Settings $settingsDisabled -Force)
 
   # S2: Mid-quarantine interruption (AfterQqBridgeMove) -> partial Delete refused -> resume Quarantine with -StateFile
@@ -450,6 +462,13 @@ try {
   $partialState = @(Get-ChildItem -LiteralPath $evidence -Recurse -Filter 'state.json' | Sort-Object -Property FullName -Descending)[0].FullName
   $s2DelPartial = Invoke-Cleanup ($baseArgs + @('-Mode', 'Delete', '-StateFile', $partialState, '-LegacyTaskNames', $legacyArg)) 'S2-delete-partial'
   Assert-Run $s2DelPartial 1 'QuarantineComplete is false' 'S2-delete-partial'
+
+  $otherProfile = Join-Path $fixtureRootPath 'other-profile'
+  [void][IO.Directory]::CreateDirectory($otherProfile)
+  $wrongProfileArgs = @($baseArgs | ForEach-Object { if ($_ -eq $profileFolder) { $otherProfile } else { $_ } })
+  $s2WrongProfile = Invoke-Cleanup ($wrongProfileArgs + @('-Mode', 'Quarantine', '-StateFile', $partialState, '-BundleDispositionsFile', $dispFile)) 'S2-wrong-profile'
+  Assert-Run $s2WrongProfile 1 'does not match these roots' 'S2-wrong-profile'
+  Assert-True (Test-Path -LiteralPath $dshHome) 'S2-wrong-profile: original profile was moved'
 
   # Fresh Quarantine without -StateFile refuses non-empty QuarantineRoot
   $goNoResume = Write-GoFile 'QUARANTINE'
@@ -481,6 +500,7 @@ try {
   Assert-True ([IO.File]::ReadAllText((Join-Path $quarantine 'root\profile-dsh\root-item.txt')) -ceq 'root-profile-dsh-collision-check') 'S3: <root>\profile-dsh must quarantine under root\profile-dsh'
   Assert-True (Test-Path -LiteralPath (Join-Path $quarantine 'profile-dsh\secret.json')) 'S3: profile .dsh must quarantine under profile-dsh'
 
+  Assert-True ([IO.File]::ReadAllText((Join-Path $quarantine 'root\ legacy')) -ceq 'leading-space') 'S3: leading-space name lost'
   # Forged traversal Label/To in state.json must fail resume BEFORE hardening any outside directory ACL
   $outsideDir = Join-Path $fixtureRootPath 'outside-escape-target'
   $outsideFile = Join-Path $outsideDir 'keep-acl.txt'
@@ -491,7 +511,7 @@ try {
   $badTravState = Join-Path $fixtureRootPath 'tampered-traversal-state.json'
   $travObj = [IO.File]::ReadAllText($completedState) | ConvertFrom-Json
   $travObj.Moves = @($travObj.Moves) + @([pscustomobject]@{
-    Label = '..\outside-escape-target'
+    Label = '..\..\outside-escape-target'
     From = (Join-Path $root 'outside-escape-target')
     To = $outsideDir
     Kind = 'quarantine'
@@ -499,7 +519,7 @@ try {
   Write-FixtureJson $badTravState $travObj
   $goTrav = Write-GoFile 'QUARANTINE'
   $s3Trav = Invoke-Cleanup ($baseArgs + @('-Mode', 'Quarantine', '-StateFile', $badTravState, '-OwnerGoFile', $goTrav)) 'S3-traversal-label-refused'
-  Assert-Run $s3Trav 2 'invalid label component' 'S3-traversal-label-refused'
+  Assert-Run $s3Trav 1 'invalid label component' 'S3-traversal-label-refused'
   $outAclAfter = Get-Acl -LiteralPath $outsideFile
   $outForeignAfter = @($outAclAfter.Access | Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-545' })
   Assert-True ($outForeignAfter.Count -gt 0) 'S3-traversal-label-refused: outside directory ACL was modified!'
@@ -507,16 +527,23 @@ try {
   # Even though live runtime\data\memory.db matched attempt-1 memory.db bytes, legacy attempt-1 DB was still preserved!
   Assert-True ((Get-FileSha (Join-Path $archive 'preserved\move-67-attempt-1\runtime\data\memory.db')) -ceq $attMemSha) 'S3: attempt memory.db skipped (must not rely on live runtime)'
 
-  # Test non-overwriting preservation when an earlier preserved path exists with different bytes
-  Write-Fixture (Join-Path $quarantine 'root\move-67-attempt-1\runtime\data\memory.db') 'second-distinct-memory-db'
-  $distinctSha = Get-FileSha (Join-Path $quarantine 'root\move-67-attempt-1\runtime\data\memory.db')
   # Inject an unrecorded unrelated file inside QuarantineRoot -> Delete must refuse!
   Write-Fixture (Join-Path $quarantine 'unrelated-owner-note.txt') 'keep-me'
+  $badRootState = Join-Path $fixtureRootPath 'bad-root.json'
+  $badRoot = [IO.File]::ReadAllText($completedState) | ConvertFrom-Json
+  $badRoot.Moves += [pscustomobject]@{ Kind = 'quarantine'; From = (Join-Path $root 'legacy'); To = $quarantine; Label = 'legacy' }
+  Write-FixtureJson $badRootState $badRoot
+  $s3Root = Invoke-Cleanup ($baseArgs + @('-Mode', 'Delete', '-StateFile', $badRootState, '-LegacyTaskNames', $legacyArg)) 'S3-root-as-target'
+  Assert-Run $s3Root 1 'outside QuarantineRoot' 'S3-root-as-target'
+  Assert-True ([IO.File]::ReadAllText((Join-Path $quarantine 'unrelated-owner-note.txt')) -ceq 'keep-me') 'S3: unrelated file changed'
   $goDelUnrelated = Write-GoFile 'DELETE'
   $s3Unrelated = Invoke-Cleanup ($baseArgs + @('-Mode', 'Delete', '-StateFile', $completedState, '-OwnerGoFile', $goDelUnrelated, '-LegacyTaskNames', $legacyArg)) 'S3-unrelated-quarantine-file'
   Assert-Run $s3Unrelated 1 'QuarantineRoot holds an unrecorded file' 'S3-unrelated-quarantine-file'
   Remove-Item -LiteralPath (Join-Path $quarantine 'unrelated-owner-note.txt') -Force
 
+  # Test non-overwriting preservation when an earlier preserved path exists with different bytes
+  Write-Fixture (Join-Path $quarantine 'root\move-67-attempt-1\runtime\data\memory.db') 'second-distinct-memory-db'
+  $distinctSha = Get-FileSha (Join-Path $quarantine 'root\move-67-attempt-1\runtime\data\memory.db')
   # Inject an unarchived memory DB inside recorded quarantine subfolder -> Delete refuses -> Quarantine -StateFile preserves as .v2 without overwriting!
   $retryDb = Join-Path $quarantine 'root\move-67-attempt-1\runtime\data\memory-retry.db'
   Write-Fixture $retryDb 'retry-unique-payload-v1'
@@ -584,6 +611,12 @@ try {
   Write-Host 'scenario S4 Reparse-safe Delete & legacy task unregister'
   $sentinelDir = Join-Path $fixtureRootPath 'external-sentinel-dir'
   Write-Fixture (Join-Path $sentinelDir 'keep.txt') 'sentinel-dir-content'
+  $unrecordedLink = Join-Path $quarantine 'unrecorded-junction'
+  [void](New-Item -ItemType Junction -Path $unrecordedLink -Target $sentinelDir)
+  try {
+    $s4Unknown = Invoke-Cleanup ($baseArgs + @('-Mode', 'Delete', '-StateFile', $completedState, '-LegacyTaskNames', $legacyArg)) 'S4-unrecorded-link'
+    Assert-Run $s4Unknown 1 'QuarantineRoot holds an unrecorded' 'S4-unrecorded-link'
+  } finally { if (Test-Path -LiteralPath $unrecordedLink) { [IO.Directory]::Delete($unrecordedLink) } }
   $qNestedJunction = Join-Path $quarantine 'root\move-67-attempt-1\nested\dir-junction'
   [void][IO.Directory]::CreateDirectory((Split-Path -Parent $qNestedJunction))
   [void](New-Item -ItemType Junction -Path $qNestedJunction -Target $sentinelDir)
@@ -637,7 +670,7 @@ try {
   Assert-True (Test-Path -LiteralPath (Join-Path $root 'current\her-cli.exe')) 'S4: current\her-cli.exe lost'
 
   foreach ($tName in @($legacyTask1, $legacyTask2)) {
-    $still = @(Get-ScheduledTask -TaskPath '\' -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -ceq $tName })
+    $still = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object { $_.TaskName -ceq $tName })
     Assert-True ($still.Count -eq 0) ('S5: legacy task was not unregistered: ' + $tName)
   }
   $registeredTasks = @()
