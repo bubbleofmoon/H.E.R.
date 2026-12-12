@@ -1,20 +1,27 @@
 # HER
 
-HER bridge and desktop app (binary-only crate). `her` uses the Windows GUI subsystem; `her-cli` uses the console subsystem. Both include `src/entry.rs` as the thin CLI/app router (service modes accept `--runtime-root` or `HER_RUNTIME_ROOT`, runtime subcommands such as `backup` (including `backup restore`), `console`, `conversation`, and local-only `eval` (`src/eval/`) require `--runtime-root`, and `install-root layout` runs without selecting a runtime directory); `src/live_bridge.rs` (owning `src/reserved2.rs`) runs the `--live` gateway bridge and Second-generation simulation wake drivers; `src/turn_engine.rs` (`TurnEngine`/`TurnRequest`/`TurnControl`/`TurnOutcome`) is the sole turn-execution seam beneath `chat.rs` and `reserved2.rs`; no arguments select the WebView2 console window and tray, and `supervise` requires an explicit runtime root. `herupdate` is a short-lived GUI-subsystem helper with its own entry point, installed at the fixed install-root path. Development app launches require an explicit runtime; installed app launches select the install root's runtime and register desktop startup in the selected Run store. Package all three images together: launchers and desktop health checks require the console twin for CLI capture and the GUI image for resident startup. Use the test targets in `docs/agents/rust-validation.md`.
+Binary-only Rust crate. Package all three executables together.
+
+- `her` (Windows GUI) runs the resident app. With no arguments it opens the WebView2 console and tray. Launchers and health checks use `her-cli` (console) to capture output.
+- Both share `src/entry.rs`. Service modes accept `--runtime-root` or `HER_RUNTIME_ROOT`. Runtime commands including `backup restore`, `console`, `conversation`, local-only `eval` and `supervise` require `--runtime-root`. `install-root layout` needs no runtime.
+- Development launches require an explicit runtime. Installed launches use the install root's runtime and register desktop startup in the selected Run store.
+- `herupdate` is a short-lived GUI helper with a separate entry point and fixed install-root path.
+
+`src/live_bridge.rs` owns `src/reserved2.rs` and runs the `--live` gateway and Second-generation simulation wake drivers. Only `src/turn_engine.rs` executes turns beneath `chat.rs` and `reserved2.rs`.
 
 Read the topic doc before changing its implementation:
 
-- Runtime selection, install-root and development guards, configuration, containment, ACLs, process boundaries and fixture sockets: `docs/agents/runtime-paths.md`.
-- Console authorization, desktop sign-in, social state, quotas, send order, audit and feedback: `docs/agents/social-state.md`.
-- Desktop window, tray and Windows launchers: `docs/agents/windows-lifecycle.md`.
-- Inbound journaling, owner-private gap/interrupted-event notices, delivery confirmation, queued-crash recovery, unknown sends, opening/recovery notice claims, sessions, turn recovery, completion and cancellation arbitration, usage and the chat history log: `docs/agents/sessions-recovery.md`.
-- Harness admission, streamed tool execution, handler settlement after cancellation, uncertain-effect pauses, model image content, model routes and failover, one-shot model jobs, usage facts, route health, history budget and checkpoints, engine selection, canonical conversation storage, reset and administrator resolution: `docs/agents/harness.md`.
-- Personas, prompt delivery, participation modes, interactions, slang learning, readiness probes and Track 11 `Playbook` / `Evolution ledger` / `Regression gate` / `Eval set` / `Hand` `Skill` contracts: `docs/agents/prompts-modes.md`.
-- MCP protocol, QQ send confirmation, auxiliary servers and the shared memory library: `docs/agents/mcp-memory.md`.
-- Media acquisition, normalization, stickers, required voice duration validation (SILK uses a 100 ms per-packet upper bound), delivery, inbound voice transcription and the shared `guarded_fetch.rs` HTTP/DNS guard (`safe_fetch.rs`/`aux_fetch.rs`/`release.rs` share `DnsResolver`/`HttpTransfer` and hardened `curl`): `docs/agents/media-transport.md`.
-- Cancellable RPC, retry/failover, relay/gateway health and alerts: `docs/agents/dependency-recovery.md`.
-- Releases and installs, dependency startup, ownership, recovery and stop; supervisor lifecycle, health checks, scheduled tasks, digest, backups, the Schedule store and page and task storage: `docs/agents/lifecycle-tasks.md`.
-- Process group liveness for `task_runs.rs` (`process_group_alive`) and `#[cfg(test)]` child-tree containment (`ProcessTree` with Windows jobs and Unix process groups): `src/process_tree.rs`, `docs/agents/lifecycle-tasks.md`.
-- Build slots, isolated targets, fixture clocks, independent QQ login retry-spacing assertions, pending-interaction publication waits and verification evidence: `docs/agents/rust-validation.md`.
-- Public production rules and the `her-cli report` contract (procedures live in the vault): `docs/agents/production-ops.md`.
+- Runtime selection, configuration, containment, ACLs and fixture sockets: `docs/agents/runtime-paths.md`.
+- Console authorization, social state, quotas, send order and audit: `docs/agents/social-state.md`.
+- Desktop, tray and Windows launchers: `docs/agents/windows-lifecycle.md`.
+- Inbound journaling, sessions, delivery, crash recovery, cancellation and history: `docs/agents/sessions-recovery.md`.
+- Tool execution, model routing, failover, usage, checkpoints and conversation storage: `docs/agents/harness.md`.
+- Personas, participation, interactions, slang learning and Track 11 evaluations: `docs/agents/prompts-modes.md`.
+- MCP, QQ send confirmation and shared memory: `docs/agents/mcp-memory.md`.
+- Media, stickers, voice, transcription and shared HTTP/DNS guards (`guarded_fetch.rs`): `docs/agents/media-transport.md`.
+- Cancellable RPC, retries, relay health and alerts: `docs/agents/dependency-recovery.md`.
+- Installs, supervisor, scheduled tasks, digest and backups: `docs/agents/lifecycle-tasks.md`.
+- Process group liveness and test child containment: `src/process_tree.rs`, `docs/agents/lifecycle-tasks.md`.
+- Use these test targets, build slots and validation rules: `docs/agents/rust-validation.md`.
+- Production rules and `her-cli report`: `docs/agents/production-ops.md`.
 - Third-party dependency notices: `THIRD_PARTY_NOTICES.md`.
