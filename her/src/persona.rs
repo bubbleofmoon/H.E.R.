@@ -1006,13 +1006,13 @@ pub(crate) fn active_neediness(context: &RuntimeContext, _cfg: &Value, key: &str
 /// or with a damaged library. Cached per runtime keyed by `personas.json` stamp (`len`, `modified`)
 /// and invalidated on library writes.
 pub(crate) fn wake_names(context: &RuntimeContext, key: &str) -> Vec<String> {
+    if !applies(context) {
+        return Vec::new();
+    }
     if context.scenario.is_some() {
         return load(context)
             .map(|doc| WakeNamesIndex::from_doc(&doc).for_key(key))
             .unwrap_or_default();
-    }
-    if !applies(context) {
-        return Vec::new();
     }
     let Ok(Some(stamp)) = library_stamp(context) else {
         invalidate_wake_names_cache(context);

@@ -1813,14 +1813,24 @@ mod tests {
             assert!(claim(&ctx, &key));
             assert!(!claim(&refreshed, &key));
             assert!(!crate::persona::wake_names(&ctx, &key).is_empty());
+            let mode_path = ctx.data_dir().join("mode.json");
+            let mode = std::fs::read(&mode_path).unwrap();
+            for invalid in [r#"{"mode":"closed-agent"}"#, "{"] {
+                std::fs::write(&mode_path, invalid).unwrap();
+                assert!(crate::persona::wake_names(&refreshed, &key).is_empty());
+            }
+            std::fs::write(&mode_path, mode).unwrap();
+            assert!(crate::activity::known_session_tokens(&refreshed).contains(&token));
             assert!(!crate::activity::redact(&refreshed, &token).contains(&token));
-            crate::model_view::with_blacklist(&ctx, &cfg);
+            crate::model_view::check_scenario_warnings(&ctx, &refreshed, &cfg);
             let alert = crate::rules::CrisisMatch {
                 seq: 1,
                 sender: "test".to_owned(),
                 message: "synthetic".to_owned(),
             };
-            crate::rules::maybe_notify_crisis_alert(&ctx, &cfg, &key, "first", &alert);
+            assert!(crate::rules::maybe_notify_crisis_alert(
+                &ctx, &cfg, &key, "first", &alert,
+            ));
             assert!(!crate::rules::maybe_notify_crisis_alert(
                 &refreshed, &cfg, &key, "first", &alert
             ));
@@ -1842,6 +1852,7 @@ mod tests {
             assert!(!claim(ctx, "late"));
             crate::model_view::with_blacklist(ctx, &cfg);
             let _ = crate::persona::wake_names(ctx, &key);
+            assert!(crate::activity::known_session_tokens(ctx).contains(&token));
             assert!(!crate::activity::redact(ctx, &token).contains(&token));
             for (label, held) in [
                 ("routes", routes::retains_runtime_for_test(ctx)),
@@ -1866,6 +1877,59 @@ mod tests {
             leaks.is_empty(),
             "process retained disposable state: {leaks:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn scenario_keeps_sparse_recall_without_using_the_live_embedding_runner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_fixture, ordinary) = test_context();
+        let cfg = ordinary.load_config().unwrap();
+        let key = "group:101";
+        let query = "周末登山看日出以后我们去公园野餐和一起欣赏美丽的夕阳";
+        let id = {
+            let db = crate::memory::open_ready_for_runtime(&ordinary).unwrap();
+            crate::memory::write_memory(
+                &db,
+                &crate::memory::MemoryInput {
+                    owner_type: "session",
+                    owner_id: key,
+                    scope: "group",
+                    kind: "fact",
+                    subject: None,
+                    content: query,
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.5,
+                },
+            )
+            .unwrap()
+        };
+        let loads = Arc::new(AtomicUsize::new(0));
+        let counter = loads.clone();
+        let _probe = crate::memory::install_fixture_embedding_loader(&ordinary, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        let check = |ctx: &RuntimeContext| {
+            let store = crate::memory::open_store(ctx, &cfg).unwrap();
+            let reader = store.for_reader(key);
+            let hits = crate::memory::recall(&reader, query, Some((ctx, query)), 5, &[]).unwrap();
+            assert!(hits.iter().any(|hit| hit.id == id));
+        };
+        let servers = start_eval_servers().await.unwrap();
+        let mut local = ordinary.clone();
+        local.scenario = Some(Arc::downgrade(&servers.scenario));
+        check(&local);
+        check(&local.refreshed().unwrap());
+        servers.finish().await.unwrap();
+        check(&local);
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            0,
+            "evaluation loaded a process model"
+        );
+        check(&ordinary);
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

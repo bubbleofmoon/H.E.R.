@@ -49,6 +49,9 @@ pub fn recall(
     limit: usize,
     exclude: &[i64],
 ) -> rusqlite::Result<Vec<Hit>> {
+    // Offline evaluations use disposable resources and sparse recall. Even
+    // an unavailable model would register the temporary path in the shared runner.
+    let semantic = semantic.filter(|(context, _)| context.scenario.is_none());
     #[cfg(test)]
     let fixture_model = semantic.and_then(|(context, _)| fixture::model(context));
     #[cfg(not(test))]

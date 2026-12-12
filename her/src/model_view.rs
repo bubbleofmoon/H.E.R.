@@ -167,6 +167,35 @@ fn take_warnings() -> Vec<&'static str> {
     TEST_WARNINGS.with(|warnings| std::mem::take(&mut *warnings.borrow_mut()))
 }
 
+#[cfg(test)]
+pub(crate) fn check_scenario_warnings(
+    context: &crate::runtime::RuntimeContext,
+    refreshed: &crate::runtime::RuntimeContext,
+    cfg: &Value,
+) {
+    // A directory in place of the shared marker forces per-case deduplication.
+    let state = context.data_dir().join(STATE_FILE);
+    if state.is_file() {
+        std::fs::remove_file(&state).unwrap();
+    }
+    std::fs::create_dir(state).unwrap();
+    let path = context
+        .runtime_root()
+        .join("config/model-text-blacklist.json");
+    let _ = take_warnings();
+    std::fs::write(&path, "{").unwrap();
+    with_blacklist(context, cfg);
+    with_blacklist(refreshed, cfg);
+    assert_eq!(take_warnings(), ["invalid"]);
+    std::fs::write(&path, r#"{"strip":["local-word"]}"#).unwrap();
+    let view = with_blacklist(refreshed, cfg);
+    assert!(!strip_text("local-word", &view).contains("local-word"));
+    assert!(take_warnings().is_empty());
+    std::fs::write(&path, "{").unwrap();
+    with_blacklist(context, cfg);
+    assert_eq!(take_warnings(), ["invalid"]);
+}
+
 /// The runtime's last reported state, shared by every process that uses the runtime.
 const STATE_FILE: &str = "model-text-blacklist.state";
 /// Serializes the read and write of `STATE_FILE`. Never replaced or unlinked.
