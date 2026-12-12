@@ -4,13 +4,13 @@ Binding for the single Windows coordinator (`C:/her`, 48 GB, 10 cores / 20 threa
 
 ## Role and flow
 
-1. Pick ready open issues (`docs/agents/issue-tracker.md`), claim `in-progress`, cut `her/<n>-<slug>` from `origin/main` in `C:/her-wt/<n>`.
+1. Pick ready open issues (`docs/agents/issue-tracker.md`), claim `in-progress` and cut `her/<n>-<slug>` in `C:/her-wt/<n>` from `origin/main` or the staged integration branch below.
 2. Implement directly or via subagents (`docs/agents/implementer-protocol.md`), test-first (`tdd` / `diagnosing-bugs`).
 3. Apply the review and planning gates below.
 4. For `her-ui/` edits, run the `her-ui/AGENTS.md` ("Local checks") suite (persisting `ui-build.log`), `python -I scripts/check-repo.py --eol-base origin/main`, and `python -I scripts/scan-public.py --root .`.
 5. Merge `origin/main` (`python -I scripts/merge-check.py` with no flags during an active `MERGE_HEAD` merge; `--ours`/`--theirs`/`--base` only post-merge), push cleanly, open PR via `scripts/gh-public.ps1` from the branch worktree (no `--base`/`--head`), and wait via `scripts/ci-wait.py`.
 6. Run required native/elevated checks via `scripts/cargo-slot.ps1`, and dispatch Windows `quick.yml` batches pre-merge via `python -I scripts/ci/dispatch-windows-quick.py --ref <branch> [--include-console-ui]` (which runs `scripts/ci/affected-targets.py --base origin/main --windows-only --batch-minutes 18 --max-targets 7`) whenever a PR edits `#[cfg(windows)]` code, subprocess/CLI spawn fixtures, wake/settings defaults, or poll-timing tests.
-7. Merge on green gates, remove both `C:/her-wt/<n>` and `C:/her-targets/<n>`, close the issue, and verify the `main` push `checks.yml` run via `scripts/ci-wait.py --workflow checks.yml --event push --sha <merge sha>`.
+7. Merge on green gates and verify the `main` push via `scripts/ci-wait.py --workflow checks.yml --event push --sha <merge sha>`. For ordinary tickets, remove `C:/her-wt/<n>` and `C:/her-targets/<n>` and close the resolved issue. For staged tracks, follow the cleanup and closure order below.
 
 ## Review and planning gates
 
@@ -21,8 +21,11 @@ Binding for the single Windows coordinator (`C:/her`, 48 GB, 10 cores / 20 threa
 
 ## Staged tracks (`implement-spec`)
 
-- Staged multi-ticket track specs and the index live at `C:/her-vault/.scratch/tracks/INDEX.md` (`<NN>-<slug>/spec.md`).
-- When picking up a track with `implement-spec`: cut integration branch `her/<track-slug>` from `origin/main` in `C:/her-wt/<track-slug>`, run per-ticket implementer subagents in sibling worktrees (`tdd`; pin shared wire/JSON schemas explicitly across sibling prompts before dispatching a parallel wave; parallel wave implementers can commit on their ticket branches and leave merging into the moving integration branch to the coordinator's ordered merge sequence to avoid redundant rebuilds), immediately remove each wave's ticket worktrees, local branches (running `git branch -d` from `C:/her-wt/<track-slug>` so branch ancestry resolves against the integration branch), and `C:/her-targets/<ticket>` directories after merging that wave, gate the combined diff with two-axis `code-review`, open PR via `scripts/gh-public.ps1` (`Refs #...`), wait via `scripts/ci-wait.py`, merge on green `checks.yml` (then verify the `main` push run), clean remaining worktrees/targets plus `git fetch --prune origin`, and close each resolved issue via `scripts/gh-public.ps1` + `gh issue close`.
+1. Use `C:/her-vault/.scratch/tracks/INDEX.md` and the track's `spec.md` to identify tickets and waves. Cut `her/<track-slug>` from `origin/main` in `C:/her-wt/<track-slug>`.
+2. Before claiming a dependent ticket, check every open blocker. It must belong to the same track, be merged into this integration branch and have passing focused tests on the integrated code. Record the tested commit and evidence path in the track report. Blockers outside the track must be closed.
+3. Cut ticket branches from the integration branch. Run per-ticket implementer subagents in sibling worktrees using `tdd`. Pin shared wire and JSON schemas in each parallel prompt. Workers commit on ticket branches. The coordinator merges them in order.
+4. After integrating each wave, run the focused tests and remove its ticket worktrees, local branches and `C:/her-targets/<ticket>` directories. Run `git branch -d` from the integration worktree to check ancestry.
+5. Apply the review and merge gates above to the combined PR (`Refs #...`). Keep dependency links intact and all staged tickets open until the reviewed PR merges and the `main` push checks pass. Clean remaining worktrees and targets, run `git fetch --prune origin` and close each resolved issue per `docs/agents/issue-tracker.md`.
 
 ## Native checks
 
