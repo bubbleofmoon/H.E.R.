@@ -228,22 +228,24 @@ export async function runFaultSuite({
 
       await runCheck(results, page, watcher, 'security-manual-command',
         'Long Windows permission instructions fit the panel and preserve the copyable command', async () => {
-          const payload = await fixture.api('/api/security');
-          const path = 'C:\\' + 'very-long-directory-name\\'.repeat(7) + 'data';
+          const path = 'C:\\' + 'directory'.repeat(19) + '\\data';
           const manualCommand = `icacls "${path}" /inheritance:r\n  icacls "${path}"`;
           const handler = route => route.fulfill({
-            json: { ...payload, stateDir: { ...payload.stateDir, path, manualCommand } },
+            json: {
+              security: { interceptNotify: true, outboundGuard: true },
+              stateDir: { hardened: true, path, manualCommand },
+            },
           });
           await page.route('**/api/security', handler);
           try {
             await openPage(page, canonical, '/security', pages.security);
             const command = page.locator('pre').filter({ hasText: 'icacls' });
             await command.waitFor({ state: 'visible' });
-            assert.equal(await command.textContent(), manualCommand);
+            assert.equal(await command.innerText(), manualCommand);
             for (const element of [page.getByText(path, { exact: true }), command]) {
-              assert(await element.evaluate(el =>
-                el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= window.innerWidth),
-              'The permission instructions extend outside their visible area');
+              const fits = await element.evaluate(el =>
+                el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= window.innerWidth);
+              assert(fits, 'The permission instructions extend outside their visible area');
             }
           } finally {
             await page.unroute('**/api/security', handler);
