@@ -527,6 +527,17 @@ pub(crate) fn ensure_endpoint_allowed(base_url: &str) -> Result<(), &'static str
     }
 }
 
+/// Offline evaluations never inherit a proxy. A disposable persona scenario may
+/// use only its own model listener and loses that authority on teardown.
+pub(crate) fn local_model_allowed(context: &RuntimeContext, base_url: &str) -> bool {
+    crate::local_egress::ensure_loopback_only_endpoint(base_url).is_ok()
+        && context.scenario.as_ref().is_none_or(|binding| {
+            binding
+                .upgrade()
+                .is_some_and(|scenario| scenario.owns_model(base_url))
+        })
+}
+
 /// Process-wide shared `genai::Client` (HTTP connection pool) reused by streaming turns and one-shot jobs.
 pub(crate) fn shared_client() -> Result<Client, &'static str> {
     static CLIENT: OnceLock<Client> = OnceLock::new();
@@ -1197,11 +1208,9 @@ impl RouteStep for OneShotStep {
             crate::upstream_capture::offer(&self.context, crate::upstream_capture::Route::Harness, || {
                 ctx.capture_request(&request, ctx.max_tokens)
             });
-            if self.loopback_only
-                && crate::local_egress::ensure_loopback_only_endpoint(
-                    ctx.route.target.endpoint.base_url(),
-                )
-                .is_err()
+            let loopback_only = self.loopback_only || self.context.scenario.is_some();
+            if loopback_only
+                && !local_model_allowed(&self.context, ctx.route.target.endpoint.base_url())
             {
                 return StepResult::Missed {
                     miss: Miss::Failed { class: "egress-blocked" },
@@ -1218,7 +1227,7 @@ impl RouteStep for OneShotStep {
                     quota_signal: None,
                 };
             }
-            let client = if self.loopback_only {
+            let client = if loopback_only {
                 crate::local_egress::loopback_genai_client()
             } else {
                 shared_client()
@@ -1238,7 +1247,7 @@ impl RouteStep for OneShotStep {
                     };
                 }
             };
-            if !self.loopback_only
+            if !loopback_only
                 && ensure_endpoint_allowed(ctx.route.target.endpoint.base_url()).is_err()
             {
                 return StepResult::Missed {

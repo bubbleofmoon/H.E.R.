@@ -456,7 +456,12 @@ impl Harness {
         Ok(Self {
             context: context.clone(),
             store: Arc::new(store::Store::open(context)?),
-            client: routes::shared_client().map_err(str::to_string)?,
+            client: if context.scenario.is_some() {
+                crate::local_egress::loopback_genai_client()
+            } else {
+                routes::shared_client()
+            }
+            .map_err(str::to_string)?,
         })
     }
 
@@ -1506,6 +1511,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 }
             }
             let outcome = model_step(
+                self.context,
                 self.client,
                 ctx.route,
                 ctx.credentials,
@@ -1716,6 +1722,7 @@ fn take_stream_quota(end: &mut StreamEnd) -> Option<crate::quota_backoff::QuotaS
 
 /// One model request on `route`; `max_tokens` is already capped by the route's limit.
 async fn model_step(
+    context: &RuntimeContext,
     client: &Client,
     route: &routes::Route,
     credentials: &[String],
@@ -1756,7 +1763,13 @@ async fn model_step(
     if let Some(effort) = route.spec.effort.as_deref().and_then(ReasoningEffort::from_keyword) {
         options = options.with_reasoning_effort(effort);
     }
-    if routes::ensure_endpoint_allowed(route.target.endpoint.base_url()).is_err() {
+    let base_url = route.target.endpoint.base_url();
+    let allowed = if context.scenario.is_some() {
+        routes::local_model_allowed(context, base_url)
+    } else {
+        routes::ensure_endpoint_allowed(base_url).is_ok()
+    };
+    if !allowed {
         return Err(ModelFailure::Terminal {
             reason: crate::model_failure::Failure::new("network", "MODEL_CONNECTION_ERROR").summary(),
             quota_signal: None,
