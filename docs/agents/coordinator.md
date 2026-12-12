@@ -1,12 +1,12 @@
 # Coordinator
 
-Binding for the single Windows Antigravity coordinator (`C:/her`, 48 GB, 10 cores / 20 threads, also hosts production). Core safety rules live in `AGENTS.md` and `docs/agents/production-ops.md`.
+Binding for the single Windows coordinator (`C:/her`, 48 GB, 10 cores / 20 threads, also hosts production). Core safety rules live in `AGENTS.md` and `docs/agents/production-ops.md`.
 
 ## Role and flow
 
 1. Pick ready open issues (`docs/agents/issue-tracker.md`), claim `in-progress`, cut `her/<n>-<slug>` from `origin/main` in `C:/her-wt/<n>`.
-2. Implement directly or via Antigravity subagents (`docs/agents/implementer-protocol.md`), test-first (`tdd` / `diagnosing-bugs`).
-3. Gate every diff with two-axis `code-review` (Standards against `CODING_STANDARDS.md` + Spec/Rust-contract in fresh independent subagents), and use the `second-opinion` skill for risk-area plans/PRs, architecture forks, or hard bugs.
+2. Implement directly or via subagents (`docs/agents/implementer-protocol.md`), test-first (`tdd` / `diagnosing-bugs`).
+3. Apply the review and planning gates below.
 4. For `her-ui/` edits, run the `her-ui/AGENTS.md` ("Local checks") suite (persisting `ui-build.log`), `python -I scripts/check-repo.py --eol-base origin/main`, and `python -I scripts/scan-public.py --root .`.
 5. Merge `origin/main` (`python -I scripts/merge-check.py` with no flags during an active `MERGE_HEAD` merge; `--ours`/`--theirs`/`--base` only post-merge), push cleanly, open PR via `scripts/gh-public.ps1` from the branch worktree (no `--base`/`--head`), and wait via `scripts/ci-wait.py`.
 6. Run required native/elevated checks via `scripts/cargo-slot.ps1`, and dispatch Windows `quick.yml` batches pre-merge via `python -I scripts/ci/dispatch-windows-quick.py --ref <branch> [--include-console-ui]` (which runs `scripts/ci/affected-targets.py --base origin/main --windows-only --batch-minutes 18 --max-targets 7`) whenever a PR edits `#[cfg(windows)]` code, subprocess/CLI spawn fixtures, wake/settings defaults, or poll-timing tests.
@@ -15,7 +15,7 @@ Binding for the single Windows Antigravity coordinator (`C:/her`, 48 GB, 10 core
 ## Review and planning gates
 
 - **Two-axis diff gate:** run parallel fresh reviewers for Standards (`CODING_STANDARDS.md`) and Spec/Rust-contract on every diff before opening or merging a PR (stage new files with `git add -N` or commit first so `git diff origin/main` includes them).
-- **Independent second opinion:** use the `second-opinion` skill for risk-area plans or PRs (auth, tokens, ACLs, crypto, migrations/backups/restore, production ops, vendored C/FFI, new HTTP server parsers), cross-cutting/multi-module red-teaming, greenfield/architecture forks, or hard bugs.
+- **Independent second opinion:** ask a fresh reviewer outside the implementation and two-axis review to challenge assumptions and identify failure modes for risk-area plans or PRs (auth, tokens, ACLs, crypto, migrations/backups/restore, production ops, vendored C/FFI, new HTTP server parsers), cross-cutting/multi-module red-teaming, greenfield/architecture forks, or hard bugs.
 - **Review cap:** verify findings in code before requiring fixes; file non-blocking medium/low items as follow-up issues (new tickets).
 
 ## Staged tracks (`implement-spec`)
