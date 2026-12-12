@@ -1051,7 +1051,26 @@ fn run_e2e_scenario(
             rig.wait_turns(1, 1);
             rig.kill_candidate();
 
+            let db = rig.root.join("data/conversations.db");
+            let last_profile = || -> String {
+                rusqlite::Connection::open(&db)
+                    .unwrap()
+                    .query_row(
+                        "SELECT json_extract(payload,'$.profile') FROM events WHERE kind='turn_admitted' ORDER BY seq DESC LIMIT 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(
+                last_profile(),
+                "reserved2",
+                "the persisted harness profile remains stable"
+            );
             inject_compaction_drop_in_db(&rig);
+            // The saved profile label collides with a fixture secret and will be redacted.
+            // Compaction must still check identity using the admitted participation mode.
+            fs::write(rig.root.join("config/harness-api-key"), "reserved2").unwrap();
             rig.model.clear_with_failures(Vec::new());
             lock(&rig.gateway).private_sends.clear();
 
@@ -1065,6 +1084,10 @@ fn run_e2e_scenario(
                 &second.text,
             ));
             rig.wait_turns(1, 2);
+            assert!(
+                !last_profile().contains("reserved2"),
+                "a credential collision must redact the stored profile"
+            );
 
             assert_eventually(
                 Duration::from_secs(5),

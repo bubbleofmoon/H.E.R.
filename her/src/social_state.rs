@@ -733,18 +733,34 @@ pub(crate) fn js_number_coercion(value: &Value) -> f64 {
 
 // ── Mode & role-state authority ──────────────────────────────────────────────────────────────────
 
-/// Raw `data/mode.json` snapshot text (empty string when absent).
-pub(crate) fn mode_stamp(context: &RuntimeContext) -> Result<String, String> {
-    context
-        .read_optional_text(RuntimeArea::Data, "mode.json")
-        .map_err(|e| e.to_string())
-        .map(|s| s.unwrap_or_default())
+/// One validated mode document. Companion modes keep the saved preset for the
+/// console, but only a closed-agent turn depends on it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ModeStamp {
+    pub(crate) mode: Mode,
+    pub(crate) closed_agent_preset: String,
+    revision: String,
 }
 
-/// Validate the JSON text of a runtime's `mode.json` snapshot.
-pub(crate) fn validate_mode_text(raw: Option<&str>) -> Result<Mode, SocialError> {
+impl PartialEq for ModeStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.mode == other.mode
+            && self.revision == other.revision
+            && (self.mode != Mode::ClosedAgent || self.closed_agent_preset == other.closed_agent_preset)
+    }
+}
+
+fn validate_mode_text(raw: Option<&str>) -> Result<ModeStamp, SocialError> {
+    let (mode, closed_agent_preset, revision) = stored_selection(raw)?;
+    let mode = mode.ok_or_else(|| SocialError::Storage(crate::mode::RETIRED_RESERVED_MESSAGE.to_string()))?;
+    Ok(ModeStamp { mode, closed_agent_preset, revision })
+}
+
+/// Only the retired top-level selection has no active mode. A deliberate switch
+/// can replace it, but cannot skip validation of the other stored fields.
+fn stored_selection(raw: Option<&str>) -> Result<(Option<Mode>, String, String), SocialError> {
     let Some(text) = raw else {
-        return Ok(Mode::Reserved2);
+        return Ok((Some(Mode::default()), String::new(), String::new()));
     };
     let value: Value = serde_json::from_str(text)
         .map_err(|_| SocialError::Storage("runtime mode is invalid".to_string()))?;
@@ -763,29 +779,45 @@ pub(crate) fn validate_mode_text(raw: Option<&str>) -> Result<Mode, SocialError>
             }
         }
     }
-    match object.get("mode") {
-        Some(Value::String(raw)) if crate::mode::is_retired_reserved(raw) => Err(
-            SocialError::Storage(crate::mode::RETIRED_RESERVED_MESSAGE.to_string()),
-        ),
-        Some(Value::String(raw)) => Mode::parse(raw)
-            .ok_or_else(|| SocialError::Storage("runtime mode is invalid".to_string())),
-        None => Ok(Mode::Reserved2),
+    let mode = match object.get("mode") {
+        Some(Value::String(raw)) if crate::mode::is_retired_reserved(raw) => None,
+        Some(Value::String(raw)) => Some(Mode::parse(raw)
+            .ok_or_else(|| SocialError::Storage("runtime mode is invalid".to_string()))?),
+        None => Some(Mode::default()),
+        Some(_) => return Err(SocialError::Storage("runtime mode is invalid".to_string())),
+    };
+    let field = |key: &str| match object.get(key) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(value)) => Ok(value.clone()),
         Some(_) => Err(SocialError::Storage("runtime mode is invalid".to_string())),
-    }
+    };
+    Ok((mode, field("closedAgentPreset")?, field("revision")?))
 }
 
-/// Active mode, failing explicitly when the selected runtime's `mode.json` is unreadable, invalid,
-/// or specifies retired `"reserved"`.
-pub(crate) fn mode_checked(context: &RuntimeContext) -> Result<Mode, SocialError> {
+pub(crate) fn mode_stamp(context: &RuntimeContext) -> Result<ModeStamp, SocialError> {
+    read_mode_stamp(context, std::time::Duration::from_secs(1))
+}
+
+/// A store writer cannot wait on a mode file sharing conflict. Leave the work
+/// unclaimed so the next tick can check it against a fresh snapshot.
+pub(crate) fn mode_stamp_now(context: &RuntimeContext) -> Result<ModeStamp, SocialError> {
+    read_mode_stamp(context, std::time::Duration::ZERO)
+}
+
+fn read_mode_stamp(context: &RuntimeContext, wait: std::time::Duration) -> Result<ModeStamp, SocialError> {
     let text = context
         .read_optional_text_for_wait(
             RuntimeArea::Data,
             "mode.json",
-            std::time::Duration::from_secs(1),
+            wait,
             std::time::Duration::from_millis(10),
         )
         .map_err(|_| SocialError::Storage("runtime mode is unavailable".to_string()))?;
     validate_mode_text(text.as_deref())
+}
+
+pub(crate) fn mode_checked(context: &RuntimeContext) -> Result<Mode, SocialError> {
+    Ok(mode_stamp(context)?.mode)
 }
 
 pub(crate) fn set_mode(
@@ -804,13 +836,13 @@ pub(crate) fn set_mode_with(
 ) -> Result<Value, SocialError> {
     if crate::mode::is_retired_reserved(raw_mode) {
         return Err(SocialError::BadInput(
-            "一代仿真模式 \"reserved\" 已停用并移除，请迁移至 \"reserved2\" 或 \"chat\""
+            "一代仿真模式 \"reserved\" 已停用并移除，请迁移至 \"mimic\" 或 \"chatonly\""
                 .to_string(),
         ));
     }
-    let Some(mode) = Mode::parse(raw_mode.trim()) else {
+    let Some(mode) = Mode::parse(raw_mode) else {
         return Err(SocialError::BadInput(
-            "无效的运行模式：mode 仅允许设为 chat、reserved2 或 closed-agent 之一（若传入 simulation 则等效于二代模式）"
+            "无效的运行模式：mode 仅允许设为 chatonly、mimic 或 closed-agent"
                 .to_string(),
         ));
     };
@@ -826,14 +858,10 @@ fn set_mode_isolated_locked(
     preset: Option<&Value>,
     stopper: &dyn SessionStopper,
 ) -> Result<Value, SocialError> {
-    let existing = match context
+    let existing = context
         .read_optional_text(RuntimeArea::Data, "mode.json")
-        .map_err(|_| SocialError::Unavailable("runtime mode is unavailable".to_string()))?
-    {
-        Some(text) => serde_json::from_str::<Value>(&text)
-            .map_err(|_| SocialError::Unavailable("runtime mode is invalid".to_string()))?,
-        None => json!({}),
-    };
+        .map_err(|_| SocialError::Unavailable("runtime mode is unavailable".to_string()))?;
+    let (existing_mode, existing_preset, mut revision) = stored_selection(existing.as_deref())?;
     let preset_str = match preset {
         Some(v) => match v {
             Value::Null => String::new(),
@@ -842,28 +870,13 @@ fn set_mode_isolated_locked(
             Value::String(s) => s.clone(),
             _ => String::new(),
         },
-        None => existing
-            .get("closedAgentPreset")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+        None => existing_preset.clone(),
     };
-    let existing_mode = existing
-        .get("mode")
-        .and_then(Value::as_str)
-        .and_then(Mode::parse);
     let changed = existing_mode != Some(mode)
-        || (mode == Mode::ClosedAgent
-            && existing
-                .get("closedAgentPreset")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                != preset_str);
-    let revision = if changed {
-        crate::turn_ledger::mint_id("mode-")
-    } else {
-        existing["revision"].as_str().unwrap_or("").to_string()
-    };
+        || (mode == Mode::ClosedAgent && existing_preset != preset_str);
+    if changed {
+        revision = crate::turn_ledger::mint_id("mode-");
+    }
     let cfg = context
         .load_config()
         .map_err(|e| SocialError::Unavailable(e.to_string()))?;
@@ -876,7 +889,7 @@ fn set_mode_isolated_locked(
         let sync = crate::config_tx::AffinityScopeSync::prepare_for_modes(
             context,
             &cfg,
-            existing_mode.unwrap_or(Mode::Reserved2),
+            existing_mode.unwrap_or(Mode::Mimic),
             mode,
             &cfg,
             &cfg,
@@ -1497,7 +1510,7 @@ pub(crate) fn rearm_interrupted_reserved2_wake_for_token(
     expected_token: Option<&str>,
 ) -> Result<(), String> {
     if !inbound_admitted(cfg, key)
-        || mode_checked(context).map_err(String::from)? != Mode::Reserved2
+        || mode_checked(context).map_err(String::from)? != Mode::Mimic
     {
         return Ok(());
     }
@@ -1517,15 +1530,34 @@ pub(crate) fn rearm_interrupted_reserved2_wake_for_token(
 
 // ── Conversation lifecycle, wake bookkeeping & resets ────────────────────────────────────────────
 
+#[cfg(test)]
 pub(crate) fn record_reserved2_incoming(
     context: &RuntimeContext,
     cfg: &Value,
     key: &str,
     event_key: &str,
-    mut message: Value,
+    message: Value,
 ) -> Result<i64, SocialError> {
+    record_mimic_incoming(context, cfg, &mode_stamp(context)?, key, event_key, message)?
+        .ok_or_else(|| SocialError::Conflict("fixture mode changed".to_string()))
+}
+
+/// A mode switch rotates tokens and publishes the new selection under the
+/// social gate. Refuse stale ingress before creating even an empty record.
+pub(crate) fn record_mimic_incoming(
+    context: &RuntimeContext,
+    cfg: &Value,
+    expected: &ModeStamp,
+    key: &str,
+    event_key: &str,
+    mut message: Value,
+) -> Result<Option<i64>, SocialError> {
+    let gate = acquire_gate(context)?;
+    if expected.mode != Mode::Mimic || &mode_stamp_now(context)? != expected {
+        return Ok(None);
+    }
     ConversationState::for_runtime(context)
-        .update_or_init(key, |conv| {
+        .update_or_init_locked(&gate, cfg, key, |conv| {
             if let Some(seq) = conv
                 .field("recentMessages")
                 .and_then(Value::as_array)
@@ -1620,6 +1652,7 @@ pub(crate) fn record_reserved2_incoming(
             conv.push_unread(unread_msg, unread_limit);
             Ok(seq)
         })
+        .map(Some)
         .map_err(SocialError::from_http)
 }
 
@@ -1804,6 +1837,7 @@ pub(crate) const WAKE_SUSPENDED: &str = crate::wake_sm::WAKE_SUSPENDED;
 pub(crate) const WAKE_TIMEOUT_STALE: &str = crate::wake_sm::WAKE_TIMEOUT_STALE;
 pub(crate) const WAKE_PROACTIVE_SKIPPED: &str = crate::wake_sm::WAKE_PROACTIVE_SKIPPED;
 
+#[cfg(test)]
 pub(crate) fn claim_reserved2_wake(
     context: &RuntimeContext,
     key: &str,
@@ -1815,6 +1849,7 @@ pub(crate) fn claim_reserved2_wake(
     crate::wake_sm::claim_wake(&store, key, reason, now, expected)
 }
 
+#[cfg(test)]
 pub(crate) fn claim_reserved2_wake_for_deadline(
     context: &RuntimeContext,
     key: &str,
@@ -1914,7 +1949,7 @@ pub(crate) fn claim_first_wake(
     if !crate::config::social_v2_enabled(cfg) {
         return Ok(false);
     }
-    if mode_checked(context)? != Mode::Reserved2 {
+    if mode_checked(context)? != Mode::Mimic {
         return Ok(false);
     }
     let pending = |doc: &crate::conversation_state::SocialDocument| -> bool {
@@ -1962,9 +1997,9 @@ pub(crate) fn queue_admin_wake(
         return Err(SocialError::BadInput("key 不能为空".to_string()));
     }
     let current_mode = mode_checked(context)?;
-    if current_mode != Mode::Reserved2 {
+    if current_mode != Mode::Mimic {
         return Err(SocialError::Forbidden(
-            "当前接口仅限 reserved2 模式调用".to_string(),
+            "当前接口仅限 mimic 模式调用".to_string(),
         ));
     }
     let Some((_, id)) = key_parts(&key) else {
@@ -1978,19 +2013,21 @@ pub(crate) fn queue_admin_wake(
     let canonical = canonical_key(&key)
         .ok_or_else(|| SocialError::BadInput(format!("无效的会话 key：{key}")))?;
     let at = now_ms();
+    let gate = acquire_gate(context)?;
+    let current_mode = mode_stamp_now(context)?.mode;
+    if current_mode != Mode::Mimic {
+        return Err(SocialError::Forbidden("当前接口仅限 mimic 模式调用".to_string()));
+    }
+    let fresh = context.load_config_in_mode(Some(current_mode))
+        .map_err(|e| SocialError::Unavailable(e.to_string()))?;
+    if !still_authorized(&fresh) {
+        return Err(SocialError::Unauthorized("console credential was revoked".to_string()));
+    }
+    if !access_allowed(&fresh, current_mode, &key) {
+        return Err(SocialError::Forbidden("目标会话未被当前运行模式放行".to_string()));
+    }
     let (first, effective) = ConversationState::for_runtime(context)
-        .update_or_init(&canonical, |conversation| {
-            let current_mode = mode_checked(context).map_err(SocialError::into_http)?;
-            if current_mode != Mode::Reserved2 {
-                return Err((403, "当前接口仅限 reserved2 模式调用".to_string()));
-            }
-            let fresh = context.load_config().map_err(|e| (503, e.to_string()))?;
-            if !still_authorized(&fresh) {
-                return Err((401, "console credential was revoked".to_string()));
-            }
-            if !access_allowed(&fresh, current_mode, &key) {
-                return Err((403, "目标会话未被当前运行模式放行".to_string()));
-            }
+        .update_or_init_locked(&gate, &fresh, &canonical, |conversation| {
             let first = !conversation.wake_lifecycle().bootstrap_sent();
             if first {
                 conversation.wake_lifecycle_mut().set_bootstrap_sent(true);
@@ -2014,6 +2051,7 @@ pub(crate) fn queue_admin_wake(
             Ok((first, effective))
         })
         .map_err(SocialError::from_http)?;
+    drop(gate);
     crate::safe_println!(
         "[console] 控制台：手动唤醒 {key}（{effective}{}）",
         if first && reason != effective {
@@ -2034,9 +2072,13 @@ pub(crate) fn queue_admin_wake(
 pub(crate) fn take_admin_wake(
     context: &RuntimeContext,
     key: &str,
+    expected: &ModeStamp,
 ) -> Result<Option<String>, SocialError> {
     ConversationState::for_runtime(context)
         .update_existing(key, |conversation| {
+            if &mode_stamp_now(context).map_err(SocialError::into_http)? != expected {
+                return Ok(None);
+            }
             let Some(mut queue) = conversation
                 .field("adminWakes")
                 .and_then(Value::as_array)
@@ -2102,7 +2144,7 @@ fn reset_selected_session_record(
                 .unwrap_or(Value::Null);
             if let Some(expected) = guard {
                 let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
-                if mode_checked(context).map_err(|e| e.into_http())? != Mode::Reserved2
+                if mode_checked(context).map_err(|e| e.into_http())? != Mode::Mimic
                     || doc.paused()
                     || !inbound_admitted(&cfg, key)
                     || !crate::config::social_v2_enabled(&cfg)
@@ -3633,6 +3675,98 @@ mod tests {
     }
 
     #[test]
+    fn canonical_mode_rewrites_preserve_revision_tokens_and_stored_bytes_until_write() {
+        for (old, canonical) in [("chat", "chatonly"), ("reserved2", "mimic")] {
+            let root = TestDir::new(canonical);
+            let context = test_context(&root, json!({"allow":{"groups":[42]}}));
+            let path = root.0.join("data/mode.json");
+            let original = format!(r#"{{ "extra": true, "revision":"original", "mode":"{old}" }}"#);
+            std::fs::write(&path, &original).unwrap();
+            let key = "group:42";
+            let tok = ensure_or_rotate(&context, key, false).unwrap();
+            std::fs::write(
+                root.0.join("data/sessions.json"),
+                json!({"sessions": {key: "dsh-mode-sess"}}).to_string(),
+            )
+            .unwrap();
+            let before = mode_stamp(&context).unwrap();
+            assert_eq!(mode_checked(&context).unwrap().as_str(), canonical);
+            assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+            let stopper = FakeStopper::new(true);
+            for input in [old, canonical] {
+                let reply = set_mode_with(&context, input, Some(&json!("unused")), &*stopper).unwrap();
+                assert_eq!(reply["mode"], canonical);
+                let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(stored["mode"], canonical);
+                assert_eq!(stored["revision"], "original");
+                assert_eq!(mode_stamp(&context).unwrap(), before);
+                assert_eq!(token(&context, key).unwrap().as_deref(), Some(tok.as_str()));
+                assert_eq!(
+                    crate::session_map::lookup(&context, key).unwrap().as_deref(),
+                    Some("dsh-mode-sess")
+                );
+            }
+            assert!(stopper.recorded_stops().is_empty());
+        }
+    }
+
+    #[test]
+    fn mode_defaults_and_optional_nulls_preserve_a_live_generation() {
+        let root = TestDir::new("mode-defaults");
+        let context = test_context(&root, json!({"allow":{"groups":[42]}}));
+        let key = "group:42";
+        let token_before = ensure_or_rotate(&context, key, false).unwrap();
+        let path = root.0.join("data/mode.json");
+        let stopper = FakeStopper::new(true);
+        let before = mode_stamp(&context).unwrap();
+        for doc in [None, Some("{}"), Some(r#"{"mode":"reserved2","closedAgentPreset":null,"revision":null}"#)] {
+            if let Some(text) = doc {
+                std::fs::write(&path, text).unwrap();
+            }
+            assert_eq!(mode_stamp(&context).unwrap(), before);
+            set_mode_with(&context, "mimic", None, &*stopper).unwrap();
+            assert_eq!(mode_stamp(&context).unwrap(), before);
+            assert_eq!(token(&context, key).unwrap().as_deref(), Some(token_before.as_str()));
+        }
+        for invalid in [r#"{"mode":"mimic","revision":false}"#, r#"{"conversations":{"group:42":"reserved"}}"#] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(set_mode_with(&context, "mimic", None, &*stopper).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+            assert_eq!(token(&context, key).unwrap().as_deref(), Some(token_before.as_str()));
+        }
+        std::fs::write(&path, r#"{"mode":"reserved"}"#).unwrap();
+        assert!(mode_checked(&context).is_err());
+        set_mode_with(&context, "chatonly", None, &*stopper).unwrap();
+        assert_eq!(mode_checked(&context).unwrap(), Mode::ChatOnly);
+        assert_ne!(token(&context, key).unwrap().as_deref(), Some(token_before.as_str()));
+    }
+
+    #[test]
+    fn mode_stamp_uses_effective_preset_and_revision_and_rejects_invalid_data() {
+        let root = TestDir::new("mode-stamp");
+        let context = test_context(&root, json!({}));
+        let path = root.0.join("data/mode.json");
+        let snapshot = |doc: &str| {
+            std::fs::write(&path, doc).unwrap();
+            mode_stamp(&context)
+        };
+        let default = mode_stamp(&context).unwrap();
+        assert_eq!(snapshot(r#"{"mode":"reserved2","revision":""}"#).unwrap(), default);
+        assert_eq!(snapshot(r#"{"mode":"simulation","closedAgentPreset":"x"}"#).unwrap(), default);
+        let closed = snapshot(r#"{"mode":"closed-agent","closedAgentPreset":"a"}"#).unwrap();
+        assert_ne!(closed, default);
+        assert_eq!(
+            snapshot(r#"{"mode":"closed-agent","closedAgentPreset":null,"revision":null}"#).unwrap(),
+            snapshot(r#"{"mode":"closed-agent","closedAgentPreset":"","revision":""}"#).unwrap()
+        );
+        assert_ne!(snapshot(r#"{"mode":"closed-agent","closedAgentPreset":"b"}"#).unwrap(), closed);
+        assert_ne!(snapshot(r#"{"mode":"closed-agent","closedAgentPreset":"a","revision":"r"}"#).unwrap(), closed);
+        for invalid in [r#"{"mode":"chat","revision":false}"#, r#"{"mode":"reserved"}"#, "{"] {
+            assert!(snapshot(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn mode_transitions_normalize_aliases_reject_invalid_files_and_retire_sessions_via_stopper() {
         let root = TestDir::new("mode");
         let cfg = json!({
@@ -3656,8 +3790,8 @@ mod tests {
 
         let stopper = FakeStopper::new(true);
         let reply = set_mode_with(&context, "simulation", None, &*stopper).unwrap();
-        assert_eq!(reply["mode"], "reserved2");
-        assert_eq!(mode_checked(&context).unwrap(), Mode::Reserved2);
+        assert_eq!(reply["mode"], "mimic");
+        assert_eq!(mode_checked(&context).unwrap(), Mode::Mimic);
 
         let reply = set_mode_with(&context, "closed-agent", Some(&json!("p1")), &*stopper).unwrap();
         assert_eq!(reply["mode"], "closed-agent");
@@ -3731,11 +3865,14 @@ mod tests {
         store.set_item_paused(&owner_paused.id, true).unwrap();
 
         let stopper = FakeStopper::new(true);
+        set_mode_with(&context, "mimic", None, &*stopper).unwrap();
+        assert_eq!(store.item(&active.id).unwrap().unwrap().status, ItemStatus::Active);
+        assert_eq!(store.item(&owner_paused.id).unwrap().unwrap().status, ItemStatus::Paused);
         set_mode_with(&context, "chat", None, &*stopper).unwrap();
         assert_eq!(
             store.item(&active.id).unwrap().unwrap().status,
             ItemStatus::Paused,
-            "switching away from reserved2 must pause active reminders"
+            "switching away from mimic must pause active reminders"
         );
         assert_eq!(
             store.item(&owner_paused.id).unwrap().unwrap().status,
@@ -3746,7 +3883,7 @@ mod tests {
         assert_eq!(
             store.item(&active.id).unwrap().unwrap().status,
             ItemStatus::Active,
-            "returning to reserved2 must resume mode-paused reminders"
+            "returning to mimic must resume mode-paused reminders"
         );
         assert_eq!(
             store.item(&owner_paused.id).unwrap().unwrap().status,
@@ -3770,7 +3907,7 @@ mod tests {
         std::fs::write(&mode_path, r#"{"mode":"chat"}"#).unwrap();
 
         // Hold beyond READ_CONFLICT_WAIT (500 ms) so mode_checked must retry up to 1 s
-        // rather than letting social_state::mode() fall back to Mode::Reserved2.
+        // rather than letting social_state::mode() fall back to Mode::Mimic.
         let holder = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
@@ -3783,7 +3920,7 @@ mod tests {
             drop(holder);
         });
         rx.recv().unwrap();
-        assert_eq!(mode_checked(&context).unwrap(), Mode::Chat);
+        assert_eq!(mode_checked(&context).unwrap(), Mode::ChatOnly);
         join.join().unwrap();
 
         // Mandatory whole-file lock (ERROR_LOCK_VIOLATION, os=33) held for 650 ms.
@@ -3800,7 +3937,7 @@ mod tests {
             drop(lock_holder);
         });
         rx.recv().unwrap();
-        assert_eq!(mode_checked(&context).unwrap(), Mode::Chat);
+        assert_eq!(mode_checked(&context).unwrap(), Mode::ChatOnly);
         join.join().unwrap();
     }
 
@@ -4086,7 +4223,7 @@ mod tests {
         let gen_after = store
             .current_admission_generation("group:42")
             .unwrap()
-            .expect("returning to reserved2 must mark group scope active");
+            .expect("returning to mimic must mark group scope active");
         assert!(
             gen_after > gen_before,
             "mode switch revoke+readmit must advance generation ({gen_before} -> {gen_after})"
@@ -4138,17 +4275,18 @@ mod tests {
         let old_tok = ensure_or_rotate(&context, "group:42", false).unwrap();
         let wake = queue_admin_wake(&context, &cfg, "group:42", "manual", &|_| true).unwrap();
         assert_eq!(wake["reason"], "manual");
+        let stamp = mode_stamp(&context).unwrap();
         assert_eq!(
-            take_admin_wake(&context, "group:42").unwrap().as_deref(),
+            take_admin_wake(&context, "group:42", &stamp).unwrap().as_deref(),
             Some("manual")
         );
-        assert_eq!(take_admin_wake(&context, "group:42").unwrap(), None);
+        assert_eq!(take_admin_wake(&context, "group:42", &stamp).unwrap(), None);
 
         // Stale token epoch queued wake is dropped cleanly.
         let _ = queue_admin_wake(&context, &cfg, "group:42", "stale", &|_| true).unwrap();
         let new_tok = ensure_or_rotate(&context, "group:42", true).unwrap();
         assert_ne!(old_tok, new_tok);
-        assert_eq!(take_admin_wake(&context, "group:42").unwrap(), None);
+        assert_eq!(take_admin_wake(&context, "group:42", &stamp).unwrap(), None);
 
         let (prev, claimed_tok) =
             claim_reserved2_wake(&context, "group:42", "manual", 2000, Some(&new_tok)).unwrap();
@@ -4640,8 +4778,8 @@ mod tests {
             let err = validate_mode_text(Some(doc)).expect_err(label);
             assert_eq!(err.http_status(), 500, "{label}: {err:?}");
             assert!(
-                err.message().contains("reserved") && err.message().contains("reserved2"),
-                "{label} must explain migration to reserved2/chat: {}",
+                err.message().contains("reserved") && err.message().contains("mimic") && err.message().contains("chatonly"),
+                "{label} must explain migration to mimic/chatonly: {}",
                 err.message()
             );
         }
@@ -4652,17 +4790,17 @@ mod tests {
         let err = set_mode_with(&context, "reserved", None, &*FakeStopper::new(true)).unwrap_err();
         assert_eq!(err.http_status(), 400);
         assert!(
-            err.message().contains("reserved") && err.message().contains("reserved2"),
+            err.message().contains("reserved") && err.message().contains("mimic") && err.message().contains("chatonly"),
             "POST /api/mode refusal must explain migration: {}",
             err.message()
         );
-        assert_eq!(mode_checked(&context).unwrap(), Mode::Reserved2);
+        assert_eq!(mode_checked(&context).unwrap(), Mode::Mimic);
 
         std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved"}"#).unwrap();
         let err = mode_checked(&context).unwrap_err();
         assert_eq!(err.http_status(), 500);
         assert!(
-            err.message().contains("reserved") && err.message().contains("reserved2"),
+            err.message().contains("reserved") && err.message().contains("mimic") && err.message().contains("chatonly"),
             "mode_checked must fail closed with migration diagnostic: {}",
             err.message()
         );

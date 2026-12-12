@@ -151,7 +151,7 @@ fn seam3_red_lines_enforce_and_change_behavior_when_switched_off() {
         "group admin tool must be refused when noGroupAdmin=true"
     );
     assert!(
-        !crate::mcp::discovered_tools(&no_leaks_off_cfg, Some(crate::config::Mode::Reserved2), Some("group:101"))
+        !crate::mcp::discovered_tools(&no_leaks_off_cfg, Some(crate::config::Mode::Mimic), Some("group:101"))
             .iter()
             .any(|t| t["name"] == "settings_set"),
         "group menu must exclude admin tools when noGroupAdmin=true"
@@ -169,7 +169,7 @@ fn seam3_red_lines_enforce_and_change_behavior_when_switched_off() {
         "switching noGroupAdmin off must change group tool authority"
     );
     assert!(
-        crate::mcp::discovered_tools(&group_admin_off_cfg, Some(crate::config::Mode::Reserved2), Some("group:101"))
+        crate::mcp::discovered_tools(&group_admin_off_cfg, Some(crate::config::Mode::Mimic), Some("group:101"))
             .iter()
             .any(|t| t["name"] == "settings_set"),
         "switching noGroupAdmin off must reflect in discovered group tools"

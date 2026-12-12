@@ -62,10 +62,8 @@ UPWARD_CONSOLE_RESTRICTED_FILES = frozenset({
 UPWARD_CONSOLE_RESTRICTED_PREFIX = "her/src/eval/"
 REGRESSION_GATE_PREFIX = "her/src/regression_gate/"
 
-MODE_EQ_RE = re.compile(
-    r'(?:==|!=)\s*"(?:chat|reserved|reserved2|closed-agent)"'
-    r'|"(?:chat|reserved|reserved2|closed-agent)"\s*(?:==|!=)'
-)
+MODE_STRING = r'"(?:chatonly|chat|mimic|reserved2|simulation|reserved|closed-agent)"'
+MODE_EQ_RE = re.compile(rf'(?:==|!=)\s*{MODE_STRING}|{MODE_STRING}\s*(?:==|!=)')
 OWNER_QQ_READ_RE = re.compile(
     r'(?:\.get\(\s*"ownerQQ"\s*\)|\[\s*"ownerQQ"\s*\]|\.pointer\(\s*"/ownerQQ"\s*\))'
 )

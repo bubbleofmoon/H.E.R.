@@ -993,7 +993,7 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
     assert_http_error(
         mode_rejected_agent_read,
         403,
-        "当前接口仅限 reserved2 模式调用",
+        "当前接口仅限 mimic 模式调用",
         "agent memory request while selected mode is chat",
     );
     assert_eq!(fs::read(&state_a_path).unwrap(), state_a_before_mode_probe);

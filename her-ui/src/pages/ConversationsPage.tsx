@@ -19,6 +19,7 @@ import { EmptyState, SkeletonRows } from '../components/ConsoleWidgets';
 import { Badge, Button, Callout, Card, PageHeader, Select, TextInput } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
 import { handleInteractiveRowKeyDown } from '../utils/herHelpers';
+import { MODE_OPTIONS } from '../utils/participationMode';
 import { validateAddConversationId } from '../utils/settingValidation';
 
 interface MergedConversationRow {
@@ -41,12 +42,6 @@ interface MergedConversationRow {
 }
 
 const SCOPE_EVENT = 'her-scope-updated';
-
-const PARTICIPATE_MODE_SHORT: Record<string, string> = {
-  reserved2: '二代仿真',
-  chat: '普通聊天',
-  'closed-agent': '管理员代理',
-};
 
 export const ConversationsPage: React.FC = () => {
   const { conversations: bootstrapConversations, globalMode, setInspector, openConfirm, pushToast, refreshLiveData } =
@@ -366,7 +361,7 @@ export const ConversationsPage: React.FC = () => {
     });
   }, [rows, search, filterKind]);
 
-  const modeLabel = PARTICIPATE_MODE_SHORT[globalMode] || globalMode || '—';
+  const modeLabel = MODE_OPTIONS.find((option) => option.value === globalMode)?.name || globalMode || '—';
 
   return (
     <div className="space-y-4">

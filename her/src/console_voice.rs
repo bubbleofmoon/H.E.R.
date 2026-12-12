@@ -525,7 +525,7 @@ mod tests {
         let mcp_off = crate::mcp::discovered_tools_for_runtime(
             Some(&context),
             &cfg,
-            Some(crate::config::Mode::Reserved2),
+            Some(crate::config::Mode::Mimic),
             Some("private:7001"),
         );
         assert!(!mcp_off.iter().any(|t| t["name"] == "qq_say_voice"));
@@ -540,7 +540,7 @@ mod tests {
         let mcp_on = crate::mcp::discovered_tools_for_runtime(
             Some(&context),
             &cfg,
-            Some(crate::config::Mode::Reserved2),
+            Some(crate::config::Mode::Mimic),
             Some("private:7001"),
         );
         assert!(mcp_on.iter().any(|t| t["name"] == "qq_say_voice"));
@@ -556,7 +556,7 @@ mod tests {
         let mcp_override_off = crate::mcp::discovered_tools_for_runtime(
             Some(&context),
             &cfg2,
-            Some(crate::config::Mode::Reserved2),
+            Some(crate::config::Mode::Mimic),
             Some("private:7001"),
         );
         assert!(!mcp_override_off.iter().any(|t| t["name"] == "qq_say_voice"));

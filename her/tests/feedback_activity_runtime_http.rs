@@ -862,11 +862,11 @@ fn sends_feedback_and_pokes_leave_activity_lines_the_status_shows_to_the_operato
     assert_eq!(
         texts,
         vec![
-            "group:70001 [reserved2] 对话端发来运行情况反馈记录，记录级别为 [info]，简要说明如下：hello there",
-            "group:70001 [reserved2] 工具通道已把本批消息合为一条并投递完毕，总计成功发出 1 条（计划共 1 条）",
-            "group:70001 [reserved2] 工具通道已把本批消息拆为逐条气泡投递完毕，总计成功发出 1 条（计划共 1 条）",
+            "group:70001 [mimic] 对话端发来运行情况反馈记录，记录级别为 [info]，简要说明如下：hello there",
+            "group:70001 [mimic] 工具通道已把本批消息合为一条并投递完毕，总计成功发出 1 条（计划共 1 条）",
+            "group:70001 [mimic] 工具通道已把本批消息拆为逐条气泡投递完毕，总计成功发出 1 条（计划共 1 条）",
             "group:70001 [send] 成功 1/1 条：gamma",
-            "private:9002 [reserved2] 工具拍一拍",
+            "private:9002 [mimic] 工具拍一拍",
         ]
     );
     assert_eq!(
@@ -909,7 +909,7 @@ fn activity_text_is_redacted_and_the_log_rotates_at_five_hundred_lines() {
     let backup = root.text("data/qq-activity.log.1");
     assert_eq!(backup.lines().count(), 501);
     let last = backup.lines().last().unwrap();
-    assert_eq!(unclocked(last), "group:70001 [reserved2] 对话端发来运行情况反馈记录，记录级别为 [info]，简要说明如下：see *** and ***");
+    assert_eq!(unclocked(last), "group:70001 [mimic] 对话端发来运行情况反馈记录，记录级别为 [info]，简要说明如下：see *** and ***");
     assert_eq!(status_activity(&console), Vec::<String>::new());
     drop(console);
 }

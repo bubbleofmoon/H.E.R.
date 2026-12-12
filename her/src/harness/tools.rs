@@ -100,7 +100,7 @@ impl From<CheckError> for String {
 }
 
 impl Tools {
-    /// Match console authority, including its reserved2 default for an absent mode.
+    /// Match console authority, including its mimic default for an absent mode.
     pub(crate) fn current_mode(context: &RuntimeContext) -> Result<crate::config::Mode, String> {
         crate::social_state::mode_checked(context).map_err(|e| e.to_string())
     }
@@ -223,6 +223,11 @@ impl Tools {
                 .unknown(reason, detail)?;
         }
         revoked.map(|_| ())
+    }
+
+    /// The captured mode survives profile redaction and cannot be selected by a preset name.
+    pub(super) fn admitted_mode(&self) -> Option<crate::config::Mode> {
+        self.authority.as_ref().map(|a| a.mode)
     }
 
     pub(super) fn matches(&self, conversation: &str, generation: &str) -> bool {
@@ -427,7 +432,7 @@ impl Authority {
             .load_config()
             .map_err(|reason| CheckError::Unavailable(reason.into()))?;
         let mode = Tools::current_mode(&self.context).map_err(CheckError::Unavailable)?;
-        let allowed = if mode == crate::config::Mode::Reserved2 {
+        let allowed = if mode == crate::config::Mode::Mimic {
             crate::social_state::inbound_admitted(&cfg, &self.conversation)
                 && crate::config::social_v2_enabled(&cfg)
                 && self.context.read_social_state().map_err(CheckError::Unavailable)?["paused"] != true
@@ -625,7 +630,7 @@ mod tests {
     fn reminder_tools_manage_the_admitted_private_conversation() {
         let fixture = Fixture::new("reminder-tools", "reserved2");
         fixture.edit_config(|cfg| cfg["time"] = json!({"zone": "Asia/Shanghai"}));
-        let tools = fixture.capture(crate::config::Mode::Reserved2, OWNER_KEY).unwrap();
+        let tools = fixture.capture(crate::config::Mode::Mimic, OWNER_KEY).unwrap();
         let next_day = crate::parity_clock::now_ms() + 86_400_000;
         let local =
             crate::local_time::at(next_day, &jiff::tz::TimeZone::get("Asia/Shanghai").unwrap());
@@ -666,7 +671,7 @@ mod tests {
     #[test]
     fn reminder_tools_persist_and_render_target_member_fields() {
         let fixture = Fixture::new("reminder-target-member", "reserved2");
-        let tools = fixture.capture(crate::config::Mode::Reserved2, OWNER_KEY).unwrap();
+        let tools = fixture.capture(crate::config::Mode::Mimic, OWNER_KEY).unwrap();
         let at = crate::parity_clock::now_ms() + 3_600_000;
         let created = reminder_payload(reminder_call(
             &tools,
@@ -692,7 +697,7 @@ mod tests {
 
         let fixture = Fixture::new("group-reminders", "reserved2");
         fixture.edit_config(|cfg| cfg["reminders"] = json!({"maxPerConversation": 2}));
-        let tools = fixture.capture(crate::config::Mode::Reserved2, GROUP_KEY).unwrap();
+        let tools = fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
         let now = crate::parity_clock::now_ms();
         let at = now + 3_600_000;
         let existing = ScheduleStore::new(&fixture.context)
@@ -1058,14 +1063,14 @@ mod tests {
         use crate::config::Mode;
         let cfg = json!({"ownerQQ": 8808});
         for (mode, conversation, expected) in [
-            (Mode::Chat, GROUP_KEY, Some(Profile::Chat)),
-            (Mode::Chat, "private:7707", Some(Profile::Chat)),
-            (Mode::Chat, OWNER_KEY, Some(Profile::OwnerPrivate)),
+            (Mode::ChatOnly, GROUP_KEY, Some(Profile::Chat)),
+            (Mode::ChatOnly, "private:7707", Some(Profile::Chat)),
+            (Mode::ChatOnly, OWNER_KEY, Some(Profile::OwnerPrivate)),
             (Mode::ClosedAgent, OWNER_KEY, Some(Profile::ClosedAgent)),
             (Mode::ClosedAgent, GROUP_KEY, None),
             (Mode::ClosedAgent, "private:7707", None),
-            (Mode::Reserved2, GROUP_KEY, Some(Profile::Reserved2)),
-            (Mode::Reserved2, OWNER_KEY, Some(Profile::Reserved2Owner)),
+            (Mode::Mimic, GROUP_KEY, Some(Profile::Reserved2)),
+            (Mode::Mimic, OWNER_KEY, Some(Profile::Reserved2Owner)),
         ] {
             assert_eq!(
                 Profile::of_conversation(&cfg, mode, conversation),
@@ -1074,7 +1079,7 @@ mod tests {
             );
         }
         assert_eq!(
-            Profile::of_conversation(&json!({}), Mode::Chat, OWNER_KEY),
+            Profile::of_conversation(&json!({}), Mode::ChatOnly, OWNER_KEY),
             Some(Profile::Chat),
             "without a configured owner nobody gets an owner menu"
         );
@@ -1091,7 +1096,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{mode} {conversation} was captured"))
         };
         assert_eq!(
-            refused(Mode::Chat, OWNER_KEY),
+            refused(Mode::ChatOnly, OWNER_KEY),
             "harness conversation authority changed",
             "admitted as chat while the runtime is in closed-agent"
         );
@@ -1100,21 +1105,21 @@ mod tests {
             "harness has no tool menu for this conversation in this mode"
         );
         fixture.set_mode("reserved2");
-        assert!(fixture.capture(Mode::Reserved2, GROUP_KEY).is_ok());
+        assert!(fixture.capture(Mode::Mimic, GROUP_KEY).is_ok());
         std::fs::write(fixture.root.join("data/mode.json"), "not json").unwrap();
         assert_eq!(
-            refused(Mode::Chat, GROUP_KEY),
+            refused(Mode::ChatOnly, GROUP_KEY),
             "runtime mode is invalid",
             "an unreadable mode never widens the menu"
         );
         std::fs::remove_file(fixture.root.join("data/mode.json")).unwrap();
         assert_eq!(
-            refused(Mode::Chat, GROUP_KEY),
+            refused(Mode::ChatOnly, GROUP_KEY),
             "harness conversation authority changed",
             "the missing-file default does not admit a chat turn"
         );
         fixture.set_mode("chat");
-        let chat = fixture.capture(Mode::Chat, GROUP_KEY).unwrap();
+        let chat = fixture.capture(Mode::ChatOnly, GROUP_KEY).unwrap();
         assert_eq!(names(chat.definitions()), Profile::Chat.menu());
     }
 
@@ -1122,14 +1127,14 @@ mod tests {
     fn ticket159_reserved2_harness_uses_the_console_missing_mode_default() {
         let fixture = Fixture::new("missing-mode", "chat");
         std::fs::remove_file(fixture.root.join("data/mode.json")).unwrap();
-        assert!(fixture.capture(crate::config::Mode::Reserved2, GROUP_KEY).is_ok(),
-            "harness tools must admit the console's reserved2 missing-mode default");
+        assert!(fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).is_ok(),
+            "harness tools must admit the console's mimic missing-mode default");
     }
 
     #[test]
     fn menu_off_menu_and_dsh_tool_names_are_refused_before_any_effect() {
         let fixture = Fixture::new("off-menu", "chat");
-        let tools = fixture.capture(crate::config::Mode::Chat, GROUP_KEY).unwrap();
+        let tools = fixture.capture(crate::config::Mode::ChatOnly, GROUP_KEY).unwrap();
         for name in [
             "qq_send_group_message",
             "qq_reply",
@@ -1170,7 +1175,7 @@ mod tests {
     fn menu_a_mode_transition_revokes_the_admitted_tools_and_the_next_turn_gets_the_new_menu() {
         use crate::config::Mode;
         let fixture = Fixture::new("transition", "chat");
-        let chat = fixture.capture(Mode::Chat, OWNER_KEY).unwrap();
+        let chat = fixture.capture(Mode::ChatOnly, OWNER_KEY).unwrap();
         assert_eq!(names(chat.definitions()), Profile::OwnerPrivate.menu());
         // Written directly, without the console's token rotation: the mode check alone revokes.
         fixture.set_mode("closed-agent");
@@ -1195,14 +1200,14 @@ mod tests {
             refusal_text(&admin.prepare(&send).unwrap_err()),
             "tool authority changed"
         );
-        let next = fixture.capture(Mode::Chat, OWNER_KEY).unwrap();
+        let next = fixture.capture(Mode::ChatOnly, OWNER_KEY).unwrap();
         assert_eq!(names(next.definitions()), Profile::OwnerPrivate.menu());
     }
 
     #[test]
     fn menu_an_owner_change_mid_turn_revokes_the_owner_menu() {
         let fixture = Fixture::new("owner-change", "chat");
-        let owner = fixture.capture(crate::config::Mode::Chat, OWNER_KEY).unwrap();
+        let owner = fixture.capture(crate::config::Mode::ChatOnly, OWNER_KEY).unwrap();
         let settings = call("settings_get", json!({"key": OWNER_KEY, "token": ""}));
         assert!(owner.prepare(&settings).is_ok());
         fixture.edit_config(|cfg| cfg["ownerQQ"] = json!(7707));
@@ -1211,7 +1216,7 @@ mod tests {
             refusal_text(&owner.prepare(&settings).unwrap_err()),
             "tool authority changed"
         );
-        let demoted = fixture.capture(crate::config::Mode::Chat, OWNER_KEY).unwrap();
+        let demoted = fixture.capture(crate::config::Mode::ChatOnly, OWNER_KEY).unwrap();
         assert_eq!(names(demoted.definitions()), Profile::Chat.menu());
     }
 
@@ -1243,7 +1248,7 @@ mod tests {
             [GROUP_KEY, OWNER_KEY].map(|conversation| (conversation, fixture.generation(conversation)));
         let captures = generations.map(|(conversation, generation)| {
             let (context, cfg) = (fixture.context.clone(), cfg.clone());
-            std::thread::spawn(move || Tools::capture(&context, &cfg, crate::config::Mode::Chat, conversation, &generation))
+            std::thread::spawn(move || Tools::capture(&context, &cfg, crate::config::Mode::ChatOnly, conversation, &generation))
         });
         let [group, owner] = captures.map(|capture| capture.join().unwrap().unwrap());
         assert_eq!(names(group.definitions()), Profile::Chat.menu());
@@ -1343,7 +1348,7 @@ mod tests {
             crate::settings::apply(&fixture.context, key, &json!(text), "administrator", "console")
         };
         assert_eq!(
-            instruction(Mode::Chat, GROUP_KEY),
+            instruction(Mode::ChatOnly, GROUP_KEY),
             session_instruction(GROUP_KEY),
             "no saved mode prompt: the session line alone, as before"
         );
@@ -1351,11 +1356,11 @@ mod tests {
         save("prompt.mode.ownerPrivate", "这是你和管理员的私聊。140").unwrap();
         save("prompt.mode.closedAgent", "封闭模式说明 140").unwrap();
         assert_eq!(
-            instruction(Mode::Chat, GROUP_KEY),
+            instruction(Mode::ChatOnly, GROUP_KEY),
             format!("群聊模式说明 140\n\n{}", session_instruction(GROUP_KEY))
         );
         assert_eq!(
-            instruction(Mode::Chat, OWNER_KEY),
+            instruction(Mode::ChatOnly, OWNER_KEY),
             format!("这是你和管理员的私聊。140\n\n{}", session_instruction(OWNER_KEY))
         );
         fixture.set_mode("closed-agent");
@@ -1405,7 +1410,7 @@ mod tests {
     #[test]
     fn unreadable_mode_returns_unavailable_instead_of_revoked() {
         let fixture = Fixture::new("mode-unavailable", "reserved2");
-        let tools = fixture.capture(crate::config::Mode::Reserved2, GROUP_KEY).unwrap();
+        let tools = fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
         std::fs::write(fixture.root.join("data/mode.json"), "{corrupt").unwrap();
         assert!(
             matches!(tools.check(), Err(CheckError::Unavailable(_))),
@@ -1532,7 +1537,7 @@ mod tests {
             });
         });
 
-        let tools = fixture.capture(crate::config::Mode::Reserved2, GROUP_KEY).unwrap();
+        let tools = fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
         let tool_call = call("qq_say_voice", json!({"key": GROUP_KEY, "text": "你好世界", "token": ""}));
         let prepared = tools.prepare(&tool_call).unwrap();
         let outcome = tools.dispatch(&tool_call, &prepared);
@@ -1711,7 +1716,7 @@ mod tests {
             });
         });
 
-        let tools = fixture.capture(crate::config::Mode::Reserved2, GROUP_KEY).unwrap();
+        let tools = fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
         let dispatch_say = |text: &str| {
             let c = call("qq_say_voice", json!({"key": GROUP_KEY, "text": text, "verify": false, "token": ""}));
             let prep = tools.prepare(&c).unwrap();
@@ -1949,7 +1954,7 @@ mod tests {
             });
         });
 
-        let tools = fixture.capture(crate::config::Mode::Reserved2, GROUP_KEY).unwrap();
+        let tools = fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
         let say_def = tools
             .definitions()
             .iter()

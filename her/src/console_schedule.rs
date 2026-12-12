@@ -356,10 +356,11 @@ fn approval_action(caller: front::AdminCaller<'_>, id: &str, action: &str) -> Re
     let _authority = caller.gate()?;
     let store = ScheduleStore::new(context);
     let now = crate::parity_clock::now_ms();
+    let selection = crate::social_state::mode_stamp_now(context).map_err(|error| error.into_http())?;
     if action == "approve" {
-        let paused_by_mode = crate::schedule::reminders_paused_by_mode(context);
+        let cfg = context.load_config_in_mode(Some(selection.mode)).map_err(|error| (503, error.to_string()))?;
         let (approval, item) = store
-            .approve_group_approval(id, paused_by_mode, now)
+            .approve_group_approval(id, selection.mode, &cfg, now)
             .map_err(store_error)?;
         Ok((200, json!({
             "ok": true,
@@ -791,6 +792,29 @@ mod tests {
             self.release();
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn mode_console_reminder_approval_uses_one_immediate_selection() {
+        use crate::schedule::{Creator, NewItem, PendingApprovalRequest, Repeat};
+        let fixture = Fixture::new("approval");
+        let store = ScheduleStore::new(&fixture.context);
+        let now = crate::parity_clock::now_ms();
+        let pending = store.request_group_approval(PendingApprovalRequest::Create(NewItem {
+            creator: Creator::Her, conversation: "group:420042".into(), text: "fixture".into(),
+            at: now + 3_600_000, repeat: Repeat::Once, target_user_id: None, target_name: None,
+        }), now).unwrap();
+        let caller = front::AdminCaller::new(&fixture.context);
+        let waits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = waits.clone();
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |wait| seen.borrow_mut().push(wait)));
+        });
+        let result = approval_action(caller, &pending.id, "approve");
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(result.unwrap().0, 200);
+        assert_eq!(*waits.borrow(), [Duration::ZERO]);
+        assert!(store.pending_approvals().unwrap().is_empty());
     }
 
     #[test]

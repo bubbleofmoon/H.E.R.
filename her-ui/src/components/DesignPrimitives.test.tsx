@@ -188,11 +188,11 @@ describe('Select', () => {
           id="mode-select"
           ref={ref}
           controlSize="sm"
-          defaultValue="chat"
+          defaultValue="chatonly"
           onChange={onChange}
         >
-          <option value="chat">普通聊天</option>
-          <option value="reserved2">二代仿真</option>
+          <option value="chatonly">普通聊天</option>
+          <option value="mimic">二代仿真</option>
         </Select>
       </div>,
     );
@@ -204,9 +204,9 @@ describe('Select', () => {
     expect(select.className).not.toContain('focus:outline-none');
     expect(select).not.toHaveAttribute('style');
 
-    await user.selectOptions(select, 'reserved2');
+    await user.selectOptions(select, 'mimic');
     expect(onChange).toHaveBeenCalledTimes(1);
-    expect(select).toHaveValue('reserved2');
+    expect(select).toHaveValue('mimic');
 
     rerender(
       <Select aria-label="日志级别" controlSize="md" invalid disabled defaultValue="info">

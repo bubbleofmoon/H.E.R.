@@ -890,7 +890,7 @@ fn handle_status_with_state(cfg: &Value, state: Value) -> Value {
     let allow_groups = ids(cfg.get("allow").and_then(|a| a.get("groups")).cloned());
     let allow_private = ids(cfg.get("allow").and_then(|a| a.get("private")).cloned());
     json!({
-        "mode": "reserved2",
+        "mode": crate::config::Mode::default(),
         "closedAgentPreset": "",
         "role": Value::Null,
         "roleMode": "active",
@@ -2304,8 +2304,8 @@ fn social_projection_write_denial_doc(
         ));
     }
     match current_mode_for(context) {
-        Ok(crate::config::Mode::Reserved2) => {}
-        Ok(_) => return Err((403, "当前接口仅限 reserved2 模式调用".to_string())),
+        Ok(crate::config::Mode::Mimic) => {}
+        Ok(_) => return Err((403, "当前接口仅限 mimic 模式调用".to_string())),
         Err(error) => return Err(error),
     }
     if let Some(denial) = social_projection_agent_denial_doc(
@@ -2355,8 +2355,8 @@ where
                 return Err((403, "二代社交功能已停用，禁止调用 v2 工具".to_string()));
             }
             match current_mode_for(context) {
-                Ok(crate::config::Mode::Reserved2) => {}
-                Ok(_) => return Err((403, "当前接口仅限 reserved2 模式调用".to_string())),
+                Ok(crate::config::Mode::Mimic) => {}
+                Ok(_) => return Err((403, "当前接口仅限 mimic 模式调用".to_string())),
                 Err(error) => return Err(error),
             }
             if let Some(denial) = agent_memory_denial_doc(doc, &fresh_cfg, &key, token, tool_name) {
@@ -4364,8 +4364,8 @@ fn handle_forward_message(
     if id.is_empty() {
         return Err((400, "id 不能为空".to_string()));
     }
-    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
-        return Err((403, "查看合并转发仅对 reserved2 模式开放".to_string()));
+    if current_mode_for(context)? != crate::config::Mode::Mimic {
+        return Err((403, "查看合并转发仅对 mimic 模式开放".to_string()));
     }
     if token.is_empty() {
         return Err((403, "处于二代仿真态调用该动作时，必须附带对应会话口令".to_string()));
@@ -4477,8 +4477,8 @@ fn handle_forward_media(
     if !token.is_empty() && !tool_enabled(cfg, "getForwardMsg") {
         return Err((403, "工具未启用：qq_get_forward_msg".to_string()));
     }
-    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
-        return Err((403, "按需读取媒体仅对 reserved2 模式开放".to_string()));
+    if current_mode_for(context)? != crate::config::Mode::Mimic {
+        return Err((403, "按需读取媒体仅对 mimic 模式开放".to_string()));
     }
     if media.is_empty() {
         return Ok(json!({ "ok": true, "key": key, "media": [], "images": [] }));
@@ -4503,13 +4503,13 @@ fn handle_images_message(
     }
     let mode = current_mode_for(context)?;
     let token = headers.get("x-agent-token").cloned().unwrap_or_default();
-    if mode == crate::config::Mode::Reserved2 && token.is_empty() {
+    if mode == crate::config::Mode::Mimic && token.is_empty() {
         return Err((403, "处于二代仿真态调用该动作时，必须附带对应会话口令".to_string()));
     }
-    if mode == crate::config::Mode::Chat {
+    if mode == crate::config::Mode::ChatOnly {
         return Err((
             403,
-            "普通聊天模式消息已默认内联图片，按需取图接口仅对 reserved2 模式开放".to_string(),
+            "普通聊天模式消息已默认内联图片，按需取图接口仅对 mimic 模式开放".to_string(),
         ));
     }
     if !token.is_empty() && !agent_token_ok_for(context, &key, &token)? {
@@ -5043,16 +5043,9 @@ fn handle_mode_post_for(context: &RuntimeContext, body: &str) -> Result<Value, (
 /// `GET /api/status` of a selected runtime reports what is stored there: the mode, the closed-agent
 /// preset, the active role and its role mode.
 fn overlay_runtime_status(context: &RuntimeContext, payload: &mut Value) -> Result<(), (u16, String)> {
-    let mode = current_mode_for(context)?;
-    payload["mode"] = json!(mode);
-    if let Ok(Some(text)) = context.read_optional_text(RuntimeArea::Data, "mode.json") {
-        if let Some(preset) = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v.get("closedAgentPreset").and_then(|p| p.as_str()).map(str::to_string))
-        {
-            payload["closedAgentPreset"] = json!(preset);
-        }
-    }
+    let snapshot = social_state::mode_stamp(context).map_err(SocialError::into_http)?;
+    payload["mode"] = json!(snapshot.mode);
+    payload["closedAgentPreset"] = json!(snapshot.closed_agent_preset);
     if let Ok(state) = read_role_state(context) {
         payload["role"] = state.get("role").cloned().unwrap_or(Value::Null);
         payload["roleMode"] = json!(state.get("mode").and_then(|m| m.as_str()).unwrap_or("active"));
@@ -5364,8 +5357,8 @@ where
     let token = headers.get("x-agent-token").map(String::as_str).unwrap_or("");
     let _is_agent = sticker_agent_allowed(context, cfg, &key, headers, "sendSticker", "qq_send_sticker")?;
     let mode = current_mode_for(context)?;
-    if mode != crate::config::Mode::Reserved2 {
-        return Err((403, "当前接口仅限 reserved2 模式调用".to_string()));
+    if mode != crate::config::Mode::Mimic {
+        return Err((403, "当前接口仅限 mimic 模式调用".to_string()));
     }
     if token.is_empty() {
         return Err((403, "处于二代仿真态调用该动作时，必须附带对应会话口令".to_string()));
@@ -6136,7 +6129,7 @@ fn collect_sticker_guard(context: &RuntimeContext, _cfg: &Value, key: &str, toke
     if let Some(token) = token {
         if doc.paused()
             || !crate::config::social_v2_enabled(&cfg)
-            || current_mode_for(context).map_err(|_| cancelled())? != crate::config::Mode::Reserved2 { return Err(cancelled()); }
+            || current_mode_for(context).map_err(|_| cancelled())? != crate::config::Mode::Mimic { return Err(cancelled()); }
         if social_projection_agent_denial_doc(&doc, &cfg, key, token, "collectSticker", "qq_collect_sticker").is_some() { return Err(cancelled()); }
     }
     Ok(())
@@ -6329,7 +6322,7 @@ fn finish_send_batch(
     full_success: bool,
     targeting: Option<&Value>,
 ) -> Result<(), (u16, String)> {
-    let timed_reply = current_mode_for(context).is_ok_and(|mode| mode == crate::config::Mode::Reserved2);
+    let timed_reply = current_mode_for(context).is_ok_and(|mode| mode == crate::config::Mode::Mimic);
     let sent_at = if timed_reply { now_ms() } else { now };
     let recent_limit = crate::config::social_v2(cfg).context.recent_limit;
     let console_token = context.effective_console_token(cfg);
@@ -6436,7 +6429,7 @@ fn send_guard_for(context: &RuntimeContext, _cfg: &Value, key: &str, epoch: &str
                 && crate::social_state::inbound_admitted(cfg, key)
                 && authorized()
         }
-        _ => (mode == crate::config::Mode::Reserved2
+        _ => (mode == crate::config::Mode::Mimic
             || (matches!(policy, GuardPolicy::Reserved2OrClosedAgent) && mode == crate::config::Mode::ClosedAgent))
             && agent::mode_allowed(cfg, mode, key),
     };
@@ -6893,8 +6886,8 @@ fn send_message_inner(
     if !token.is_empty() && !tool_enabled(cfg, "sendMessage") {
         return Err((403, "工具未启用：qq_send_message".to_string()));
     }
-    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
-        return Err((403, "当前接口仅限 reserved2 模式调用".to_string()));
+    if current_mode_for(context)? != crate::config::Mode::Mimic {
+        return Err((403, "当前接口仅限 mimic 模式调用".to_string()));
     }
     if token.is_empty() {
         return Err((403, "处于二代仿真态调用该动作时，必须附带对应会话口令".to_string()));
@@ -7499,7 +7492,7 @@ fn slang_submit(
         let suffix = if evidence_text.is_empty() { "" } else { "（附语境）" };
         crate::activity::append(
             context,
-            &format!("{key} [reserved2] 对话过程新提交一条群聊候选黑话词条，现已记录在案以待管理员查核确认：{content}{suffix}"),
+            &format!("{key} [mimic] 对话过程新提交一条群聊候选黑话词条，现已记录在案以待管理员查核确认：{content}{suffix}"),
         );
         Ok(json!({"ok": true, "entry": crate::slang::public_entry(&entry)}))
     } else {
@@ -17084,7 +17077,7 @@ pub(super) mod tests {
         std::fs::write(root_a.0.join("data/mode.json"), br#"{"mode":"chat"}"#).unwrap();
         assert_eq!(
             social_agent_policy_denial(&request, &cfg_a, &context_a),
-            Some((403, "当前接口仅限 reserved2 模式调用".to_string()))
+            Some((403, "当前接口仅限 mimic 模式调用".to_string()))
         );
         std::fs::remove_file(root_a.0.join("data/mode.json")).unwrap();
 
@@ -19147,6 +19140,41 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn mode_and_preset_in_status_come_from_a_single_document() {
+        let (root, context) = fixture_runtime("status-mode", "fixture-status-mode-tok");
+        // Isolate the status response from admission's own configuration reads.
+        let cfg = context.load_config().unwrap();
+        let token = context.effective_console_token(&cfg);
+        let request = req("GET", "/api/status", Some(&token));
+        let mut caller = front::VerifiedCaller {
+            context: context.clone(),
+            config: cfg,
+            kind: front::CallerKind::Administrator,
+            memory: crate::memory_actions::ConsoleCapability::Conversation,
+            browser_acl: None,
+            config_diff: None,
+        };
+        let path = root.0.join("data/mode.json");
+        std::fs::write(&path, r#"{"mode":"chat","closedAgentPreset":"before"}"#).unwrap();
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                std::fs::write(&path, r#"{"mode":"closed-agent","closedAgentPreset":"after"}"#).unwrap();
+            }));
+        });
+        let (code, _, body) = route_with_caller(&mut caller, &request);
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(code, 200);
+        let status: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(status["mode"], "chatonly");
+        assert_eq!(status["closedAgentPreset"], "before");
+        let (code, _, body) = route_with_caller(&mut caller, &request);
+        assert_eq!(code, 200);
+        let status: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(status["mode"], "closed-agent");
+        assert_eq!(status["closedAgentPreset"], "after");
+    }
+
+    #[test]
     fn status_shape_matches_js() {
         let (root, context) = fixture_runtime("status-shape", "fixture-status-shape-tok");
         let cfg_path = root.0.join("config/config.json");
@@ -19159,7 +19187,7 @@ pub(super) mod tests {
         assert_eq!(status, 200);
         let v: Value = serde_json::from_str(&body).unwrap();
         // 这几个字段必须和 JS 同名同型
-        assert_eq!(v["mode"], "reserved2");
+        assert_eq!(v["mode"], "mimic");
         assert_eq!(v["ownerQQ"], 7001);
         assert_eq!(v["allowGroups"][0], "7002");
         assert_eq!(v["socialV2Paused"], false);
@@ -19341,7 +19369,7 @@ pub(super) mod tests {
         cfg["socialV2"]["enabled"] = json!(true);
         assert_eq!(
             send_message_global_agent_denial(&request, &cfg, &context),
-            Some((403, "当前接口仅限 reserved2 模式调用".to_string()))
+            Some((403, "当前接口仅限 mimic 模式调用".to_string()))
         );
         std::fs::write(&mode_path, br#"{"mode":"reserved2"}"#).unwrap();
         assert_eq!(send_message_global_agent_denial(&request, &cfg, &context), None);
@@ -20559,7 +20587,7 @@ pub(super) mod tests {
             ),
             (
                 "mode",
-                (403, "当前接口仅限 reserved2 模式调用".to_string()),
+                (403, "当前接口仅限 mimic 模式调用".to_string()),
             ),
         ];
 
@@ -20861,7 +20889,7 @@ pub(super) mod tests {
             ("token", "agent token 无效"),
             ("paused", "当前已暂停，不允许执行 v2 工具"),
             ("enabled", "二代社交功能已停用，禁止调用 v2 工具"),
-            ("mode", "当前接口仅限 reserved2 模式调用"),
+            ("mode", "当前接口仅限 mimic 模式调用"),
             ("tool", "工具未启用：qq_memory_append"),
         ];
         for (case, expected_error) in cases {
@@ -21708,18 +21736,18 @@ pub(super) mod tests {
             !mode_a.exists(),
             "fixture A starts with a missing selected mode file"
         );
-        assert_eq!(current_mode_for(&context_a), Ok(crate::config::Mode::Reserved2));
-        assert_eq!(current_mode_for(&context_b), Ok(crate::config::Mode::Chat));
+        assert_eq!(current_mode_for(&context_a), Ok(crate::config::Mode::Mimic));
+        assert_eq!(current_mode_for(&context_b), Ok(crate::config::Mode::ChatOnly));
 
         std::fs::write(&mode_a, b"{}").unwrap();
         assert_eq!(
             current_mode_for(&context_a),
-            Ok(crate::config::Mode::Reserved2),
+            Ok(crate::config::Mode::Mimic),
             "a missing mode member retains the legacy Rust default"
         );
         let valid_documents: &[(&[u8], crate::config::Mode)] = &[
-            (br#"{"mode":"reserved2"}"#, crate::config::Mode::Reserved2),
-            (br#"{"mode":"chat"}"#, crate::config::Mode::Chat),
+            (br#"{"mode":"reserved2"}"#, crate::config::Mode::Mimic),
+            (br#"{"mode":"chat"}"#, crate::config::Mode::ChatOnly),
             (br#"{"mode":"closed-agent"}"#, crate::config::Mode::ClosedAgent),
         ];
         for (document, expected) in valid_documents {
@@ -21944,7 +21972,7 @@ pub(super) mod tests {
         std::fs::write(&mode_path, br#"{"mode":"chat"}"#).unwrap();
         assert_eq!(
             social_agent_policy_denial(&request, &cfg, &context),
-            Some((403, "当前接口仅限 reserved2 模式调用".to_string()))
+            Some((403, "当前接口仅限 mimic 模式调用".to_string()))
         );
         assert_eq!(std::fs::read(&state_path).unwrap(), unpaused);
 
@@ -22224,7 +22252,7 @@ pub(super) mod tests {
         std::fs::write(&mode_path, br#"{"mode":"chat"}"#).unwrap();
         assert_eq!(
             social_agent_policy_denial(&request, &cfg, &context),
-            Some((403, "当前接口仅限 reserved2 模式调用".to_string()))
+            Some((403, "当前接口仅限 mimic 模式调用".to_string()))
         );
         assert_eq!(std::fs::read(&path).unwrap(), unpaused_state);
         std::fs::write(&mode_path, br#"{"mode":"reserved2"}"#).unwrap();
@@ -22916,7 +22944,7 @@ pub(super) mod tests {
 
         let (status, body) = admin_request(&context, "GET", "/api/status", None);
         assert_eq!(status, 200, "dormant config.social and stale social-v1.json must not fail status: {body}");
-        assert_eq!(body["mode"], json!("reserved2"));
+        assert_eq!(body["mode"], json!("mimic"));
 
         for (method, path, payload) in [
             ("GET", "/api/social", None),
@@ -22934,7 +22962,7 @@ pub(super) mod tests {
         assert_eq!(st, 400, "POST /api/mode reserved must fail closed: {resp}");
         let err = resp["error"].as_str().unwrap_or("");
         assert!(
-            err.contains("reserved") && err.contains("reserved2"),
+            err.contains("reserved") && err.contains("mimic") && err.contains("chatonly"),
             "POST /api/mode must return migration diagnostic: {resp}"
         );
         assert_eq!(
@@ -22947,7 +22975,7 @@ pub(super) mod tests {
         assert_eq!(st, 500, "GET /api/status with retired mode.json must fail closed: {resp}");
         let err = resp["error"].as_str().unwrap_or("");
         assert!(
-            err.contains("reserved") && err.contains("reserved2"),
+            err.contains("reserved") && err.contains("mimic") && err.contains("chatonly"),
             "GET /api/status must return migration diagnostic: {resp}"
         );
 
@@ -22958,7 +22986,7 @@ pub(super) mod tests {
         );
         let err = resp["error"].as_str().unwrap_or("");
         assert!(
-            err.contains("reserved") && err.contains("reserved2"),
+            err.contains("reserved") && err.contains("mimic") && err.contains("chatonly"),
             "GET /api/socialV2/prompt must return migration diagnostic: {resp}"
         );
     }

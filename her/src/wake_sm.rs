@@ -396,11 +396,17 @@ pub(crate) trait WakeStateStore {
 /// Production store backed by `ConversationState` (`social-v2.json` under `locks/social-v2.lock`).
 pub(crate) struct RuntimeWakeStore<'a> {
     context: &'a RuntimeContext,
+    expected_mode: Option<&'a social_state::ModeStamp>,
 }
 
 impl<'a> RuntimeWakeStore<'a> {
     pub(crate) fn new(context: &'a RuntimeContext) -> Self {
-        Self { context }
+        Self { context, expected_mode: None }
+    }
+
+    /// Check the dispatch epoch under the same gate as the durable wake claim.
+    pub(crate) fn for_mode(context: &'a RuntimeContext, mode: &'a social_state::ModeStamp) -> Self {
+        Self { context, expected_mode: Some(mode) }
     }
 }
 
@@ -438,14 +444,15 @@ impl WakeStateStore for RuntimeWakeStore<'_> {
     ) -> Result<T, SocialError> {
         ConversationState::for_runtime(self.context)
             .update_document(|doc| {
+                let current = social_state::mode_stamp_now(self.context).map_err(SocialError::into_http)?;
                 let cfg = self
                     .context
-                    .load_config()
+                    .load_config_in_mode(Some(current.mode))
                     .map_err(|e| (503, e.to_string()))?;
                 let env = ClaimEnvironment {
                     admitted: social_state::inbound_admitted(&cfg, key),
-                    reserved2_mode: social_state::mode_checked(self.context)
-                        == Ok(crate::config::Mode::Reserved2),
+                    reserved2_mode: current.mode == crate::config::Mode::Mimic
+                        && self.expected_mode.is_none_or(|expected| expected == &current),
                     paused: doc.paused(),
                     social_v2_enabled: crate::config::social_v2_enabled(&cfg),
                 };
@@ -650,7 +657,7 @@ impl WakeCoordinator {
                     self.pending_rollbacks.remove(&key);
                 }
                 Err(error) => {
-                    println!("[reserved2] {key} deferred wake rollback failed: {error}");
+                    println!("[mimic] {key} deferred wake rollback failed: {error}");
                 }
             }
         }
@@ -669,7 +676,7 @@ impl WakeCoordinator {
                             pending.retire_token.as_deref(),
                         ) {
                             println!(
-                                "[reserved2] {key} durable pending wake rollback failed: {error}"
+                                "[mimic] {key} durable pending wake rollback failed: {error}"
                             );
                         }
                     }

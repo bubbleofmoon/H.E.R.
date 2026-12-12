@@ -210,7 +210,7 @@ const CASES = {
     push(side, groupMessage('cap one'));
     await until('message one walked two failovers and gave up', () => promptsWith(side, 'cap one').length >= 3);
     await until('message one ended', async () => (await turns(side)).some((t) => t.state === 'failed'));
-    await until('the failed turn finished its wake closure', () => side.stdout().includes(`[reserved2] ${GROUP_KEY} turn ended:`)
+    await until('the failed turn finished its wake closure', () => side.stdout().includes(`[mimic] ${GROUP_KEY} turn ended:`)
       && readState(side)?.conversations?.[GROUP_KEY]?.wakeConfig?.mode === 'diving'
       && readState(side)?.conversations?.[GROUP_KEY]?.wakeConfig?.triggers?.anyMessage === false);
     assert.deepEqual(chatPromptModels(), ['ma', 'mb', 'mc'], 'two failovers spent, the third candidate is where it stopped (md never tried)');

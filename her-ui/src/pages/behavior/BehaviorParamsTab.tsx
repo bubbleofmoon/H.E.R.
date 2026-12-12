@@ -30,19 +30,7 @@ import {
   settingValuesEqual,
   useSettingsDrafts,
 } from '../../utils/herHelpers';
-
-const MODE_OPTIONS: { value: string; label: string }[] = [
-  { value: 'reserved2', label: '二代仿真 (reserved2 / simulation)' },
-  { value: 'chat', label: '普通聊天 (chat)' },
-  { value: 'closed-agent', label: '管理员代理 (closed-agent)' },
-];
-
-function normalizeModeValue(raw?: string | null): string {
-  if (!raw) return 'reserved2';
-  const trimmed = raw.trim();
-  if (trimmed === 'simulation') return 'reserved2';
-  return trimmed;
-}
+import { MODE_OPTIONS } from '../../utils/participationMode';
 
 function isAdvancedBehaviorSetting(item: SettingItemView): boolean {
   if (item.group === 'turn engine' || item.group === 'alerts') return true;
@@ -58,7 +46,7 @@ export const BehaviorParamsTab: React.FC = () => {
   const [loadingRuntime, setLoadingRuntime] = useState(true);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
 
-  const [modeDraft, setModeDraft] = useState<string>('reserved2');
+  const [modeDraft, setModeDraft] = useState<string>('mimic');
   const [presetDraft, setPresetDraft] = useState<string>('');
   const [savingMode, setSavingMode] = useState(false);
   const [togglingRoleMode, setTogglingRoleMode] = useState(false);
@@ -95,16 +83,15 @@ export const BehaviorParamsTab: React.FC = () => {
         if (statusRes.status === 'fulfilled') {
           const s = statusRes.value;
           const prevStatus = statusDetailRef.current;
-          const prevNormalized = prevStatus ? normalizeModeValue(prevStatus.mode) : null;
           const wasModeDirty =
             prevStatus !== null &&
-            (modeDraftRef.current !== prevNormalized ||
+            (modeDraftRef.current !== prevStatus.mode ||
               (modeDraftRef.current === 'closed-agent' &&
                 presetDraftRef.current !== (prevStatus.closedAgentPreset || '')));
 
           setStatusDetail(s);
           if (!opts?.preserveDrafts || !wasModeDirty) {
-            setModeDraft(normalizeModeValue(s.mode));
+            setModeDraft(s.mode);
             setPresetDraft(s.closedAgentPreset || '');
           }
           if (activityRes.status !== 'fulfilled') {
@@ -152,7 +139,7 @@ export const BehaviorParamsTab: React.FC = () => {
 
   const modeDirty =
     statusDetail !== null &&
-    (modeDraft !== normalizeModeValue(statusDetail.mode) ||
+    (modeDraft !== statusDetail.mode ||
       (modeDraft === 'closed-agent' && presetDraft !== (statusDetail.closedAgentPreset || '')));
 
   const handleSaveMode = useCallback(async () => {
@@ -177,7 +164,7 @@ export const BehaviorParamsTab: React.FC = () => {
 
   const discardModeDraft = useCallback(() => {
     if (!statusDetailRef.current) return;
-    setModeDraft(normalizeModeValue(statusDetailRef.current.mode));
+    setModeDraft(statusDetailRef.current.mode);
     setPresetDraft(statusDetailRef.current.closedAgentPreset || '');
   }, []);
 
@@ -351,7 +338,6 @@ export const BehaviorParamsTab: React.FC = () => {
   );
 
   const currentRoleMode = statusDetail?.roleMode === 'silent' ? 'silent' : 'active';
-  const displayedModeNormalized = statusDetail ? normalizeModeValue(statusDetail.mode) : null;
   const hasKnownModeOption = MODE_OPTIONS.some((opt) => opt.value === modeDraft);
 
   return (
@@ -384,7 +370,7 @@ export const BehaviorParamsTab: React.FC = () => {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-compact font-semibold text-fg">运行模式</span>
               <div className="flex items-center gap-1.5">
-                <Badge tone="accent">{displayedModeNormalized || '—'}</Badge>
+                <Badge tone="accent">{statusDetail?.mode || '—'}</Badge>
               </div>
             </div>
 

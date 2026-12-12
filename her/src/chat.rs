@@ -110,17 +110,17 @@ pub fn allowed_in_mode(cfg: &Value, mode: crate::config::Mode, key: &str) -> boo
 }
 
 /// Admitted numeric group IDs for `mode` when statically listed (`Some(ids)`), or `None` when
-/// `chat` mode uses `allowAllWhenEmpty` with an empty allow list (requiring gateway discovery).
+/// `chatonly` mode uses `allowAllWhenEmpty` with an empty allow list (requiring gateway discovery).
 pub(crate) fn admitted_group_ids_or_all(cfg: &Value, mode: crate::config::Mode) -> Option<Vec<i64>> {
     match mode {
         crate::config::Mode::ClosedAgent => Some(Vec::new()),
-        crate::config::Mode::Reserved2 => Some(
+        crate::config::Mode::Mimic => Some(
             crate::social_state::admitted_ids(cfg, "group")
                 .into_iter()
                 .filter_map(|id| id.parse::<i64>().ok())
                 .collect(),
         ),
-        crate::config::Mode::Chat => {
+        crate::config::Mode::ChatOnly => {
             let allow = policy_list(cfg, "allow", "group");
             if !allow.is_empty() {
                 Some(
@@ -171,9 +171,29 @@ pub fn is_update_command(plain: &str) -> bool {
         }
 }
 
+fn approval_reply_guard(
+    context: &RuntimeContext,
+    admitted: &crate::social_state::ModeStamp,
+    key: &str,
+    uid_str: &str,
+) -> Result<(), String> {
+    if crate::social_state::mode_stamp(context).as_ref() != Ok(admitted) {
+        return Err("模式已变化".to_string());
+    }
+    let latest = context.load_config_in_mode(Some(admitted.mode)).map_err(str::to_string)?;
+    if crate::config::owner_id(&latest)
+        .is_some_and(|owner| owner.matches_conversation(key) && owner.matches_sender(uid_str))
+    {
+        Ok(())
+    } else {
+        Err("administrator changed".into())
+    }
+}
+
 pub(crate) fn send_owner_approval_reply(
     context: &RuntimeContext,
     cfg: &Value,
+    admitted: &crate::social_state::ModeStamp,
     key: &str,
     uid_str: &str,
     reply: &str,
@@ -181,16 +201,7 @@ pub(crate) fn send_owner_approval_reply(
     let Ok(ob) = onebot_of(context, cfg) else {
         return;
     };
-    let guard = || {
-        let latest = context.load_config().map_err(str::to_string)?;
-        if crate::config::owner_id(&latest)
-            .is_some_and(|owner| owner.matches_conversation(key) && owner.matches_sender(uid_str))
-        {
-            Ok(())
-        } else {
-            Err("administrator changed".into())
-        }
-    };
+    let guard = || approval_reply_guard(context, admitted, key, uid_str);
     let report = send_recorded(
         context,
         &ob,
@@ -1223,6 +1234,8 @@ impl Resolver for GroupResolver<'_> {
 
 /// One inbound chat message in the shape the hub needs.
 pub struct Inbound {
+    /// The selection that routed this message, before any asynchronous preparation.
+    pub mode_stamp: crate::social_state::ModeStamp,
     pub kind: &'static str,
     pub id: i64,
     pub user_id: i64,
@@ -1245,13 +1258,12 @@ struct Job {
     media: Vec<Value>,
     ack: Option<String>,
     inbound: Vec<String>,
-    mode: crate::config::Mode,
     /// The owner sent the message that started this job.
     owner: bool,
     /// Resets of the conversation seen at dispatch; a later reset discards this queued job.
     resets: Option<usize>,
     /// `mode.json` as seen at dispatch: a mode transition (even away and back) discards the job.
-    mode_stamp: Option<String>,
+    mode_stamp: crate::social_state::ModeStamp,
     admission_retries: u8,
 }
 
@@ -1289,21 +1301,15 @@ impl Hub {
         self.voice_stt = voice_stt;
     }
 
-    fn say(&self, cfg: &Value, key: &str, text: &str) {
+    fn say(&self, cfg: &Value, key: &str, stamp: &crate::social_state::ModeStamp, text: &str) {
         let context = self.context.clone();
         let guard_cfg = cfg.clone();
         let guard_key = key.to_string();
-        let Ok(mode) = crate::social_state::mode_checked(&self.context) else {
-            println!("[chat] {key} 读取运行模式失败，拒绝发送命令回复");
-            return;
-        };
         let guard = move || -> Result<(), String> {
-            if crate::social_state::mode_checked(&context).ok() != Some(mode)
-                || !matches!(mode, crate::config::Mode::Chat | crate::config::Mode::ClosedAgent)
-            {
+            if crate::social_state::mode_stamp(&context).as_ref() != Ok(stamp) {
                 return Err("模式已变化".to_string());
             }
-            if !allowed_in_mode(&guard_cfg, mode, &guard_key) {
+            if !allowed_in_mode(&guard_cfg, stamp.mode, &guard_key) {
                 return Err("会话或白名单已变化".to_string());
             }
             Ok(())
@@ -1356,6 +1362,12 @@ impl Hub {
                 }
             }
         }
+        if inb.mode_stamp.mode == crate::config::Mode::Mimic
+            || crate::social_state::mode_stamp(&self.context)? != inb.mode_stamp
+        {
+            self.settle(inbound_key).await?;
+            return Ok(Outcome::Done);
+        }
         let sender_str = inb.user_id.to_string();
         let is_owner = crate::config::owner_id(cfg).is_some_and(|id| id.matches_sender(&sender_str));
         if is_owner && inb.kind == "private" && crate::schedule::is_approval_command(&plain) {
@@ -1364,22 +1376,28 @@ impl Hub {
             let key_copy = key.clone();
             let sender_copy = sender_str.clone();
             let plain_copy = plain.clone();
+            let admitted = inb.mode_stamp.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 crate::schedule::resolve_owner_approval_command(
-                    &ctx, &cfg_copy, &key_copy, &sender_copy, &plain_copy,
+                    &ctx, &cfg_copy, &admitted, &key_copy, &sender_copy, &plain_copy,
                 )
             })
             .await
             .map_err(|e| e.to_string())?;
             if let crate::schedule::OwnerApprovalOutcome::Reply(reply) = outcome {
-                self.say(cfg, &key, &reply);
+                let context = self.context.clone();
+                let cfg = cfg.clone();
+                let stamp = inb.mode_stamp.clone();
+                tokio::task::spawn_blocking(move || {
+                    send_owner_approval_reply(&context, &cfg, &stamp, &key, &sender_str, &reply);
+                }).await.map_err(|error| error.to_string())?;
                 self.settle(inbound_key).await?;
                 return Ok(Outcome::Done);
             }
         }
         if is_owner
             && !plain.is_empty()
-            && crate::social_state::mode_checked(&self.context) == Ok(crate::config::Mode::ClosedAgent)
+            && inb.mode_stamp.mode == crate::config::Mode::ClosedAgent
         {
             if let Some(interactions) = &self.interactions {
                 let reset = matches!(plain.to_ascii_lowercase().as_str(), "/reset" | "/new");
@@ -1392,15 +1410,15 @@ impl Hub {
                 let handled = match answer {
                     Answer::Accepted => true,
                     Answer::Notice(text) => {
-                        self.say(cfg, &key, &text);
+                        self.say(cfg, &key, &inb.mode_stamp, &text);
                         true
                     }
                     Answer::NoticeAndForward(text) => {
-                        self.say(cfg, &key, &text);
+                        self.say(cfg, &key, &inb.mode_stamp, &text);
                         false
                     }
                     Answer::NoticeIfNoLegacy(text) => {
-                        self.say(cfg, &key, &text);
+                        self.say(cfg, &key, &inb.mode_stamp, &text);
                         true
                     }
                     Answer::Forward => false,
@@ -1431,23 +1449,23 @@ impl Hub {
                 Ok(Outcome::Done)
             }
             Decision::Say(text) => {
-                self.say(cfg, &key, &text);
+                self.say(cfg, &key, &inb.mode_stamp, &text);
                 self.settle(inbound_key).await?;
                 Ok(Outcome::Done)
             }
             Decision::SetRoleMode { mode, say } => {
                 crate::social_state::write_role_state(&self.context, role.as_deref(), mode)?;
-                self.say(cfg, &key, say);
+                self.say(cfg, &key, &inb.mode_stamp, say);
                 self.settle(inbound_key).await?;
                 Ok(Outcome::Done)
             }
             Decision::Reset => {
                 match crate::social_state::reset_conversation(&self.context, &key) {
-                    Ok(_) => self.say(cfg, &key, "会话已清理，下一条消息起将开启全新上下文"),
+                    Ok(_) => self.say(cfg, &key, &inb.mode_stamp, "会话已清理，下一条消息起将开启全新上下文"),
                     Err(crate::social_state::SocialError::NotFound(_)) => {}
                     Err(error) => {
                         println!("[chat] {key} 重置失败：{error}");
-                        self.say(cfg, &key, &format!("重置失败：{error}"));
+                        self.say(cfg, &key, &inb.mode_stamp, &format!("重置失败：{error}"));
                     }
                 }
                 self.settle(inbound_key).await?;
@@ -1501,18 +1519,26 @@ impl Hub {
                     &text,
                     &media_hint(&message_ref, media_count(&inb.message)),
                 );
-                let mode = crate::social_state::mode_checked(&self.context)
-                    .map_err(|error| error.into_http().1)?;
-                self.dispatch(cfg, &key, Job { prompt, media: crate::forward_fmt::collect_segment_meta(inb.message.as_array().map(Vec::as_slice).unwrap_or(&[])).0, ack: ack_message(cfg), inbound: vec![inbound_key.to_string()], mode, owner: is_owner, resets: None, mode_stamp: None, admission_retries: 0 });
+                if crate::social_state::mode_stamp(&self.context)? != inb.mode_stamp {
+                    self.settle(inbound_key).await?;
+                    return Ok(Outcome::Done);
+                }
+                self.dispatch(&key, Job {
+                    prompt,
+                    media: crate::forward_fmt::collect_segment_meta(inb.message.as_array().map(Vec::as_slice).unwrap_or(&[])).0,
+                    ack: ack_message(cfg),
+                    inbound: vec![inbound_key.to_string()],
+                    owner: is_owner,
+                    resets: crate::turn_ledger::reset_count(&self.context, &key).ok(),
+                    mode_stamp: inb.mode_stamp.clone(),
+                    admission_retries: 0,
+                });
                 Ok(Outcome::Dispatched { plain, sender })
             }
         }
     }
 
-    fn dispatch(&mut self, cfg: &Value, key: &str, mut job: Job) {
-        let _ = cfg;
-        job.resets = crate::turn_ledger::reset_count(&self.context, key).ok();
-        job.mode_stamp = crate::social_state::mode_stamp(&self.context).ok();
+    fn dispatch(&mut self, key: &str, job: Job) {
         let sender = self
             .workers
             .entry(key.to_string())
@@ -1531,10 +1557,14 @@ impl Hub {
 
 /// Why a queued job must not run any more (its epoch ended), or `None` when it is still current.
 fn stale_job(context: &RuntimeContext, cfg: &Value, key: &str, job: &Job) -> Option<&'static str> {
-    if crate::social_state::mode_checked(context).ok() != Some(job.mode)
-        || !allowed_in_mode(cfg, job.mode, key)
-    {
+    let Ok(current) = crate::social_state::mode_stamp(context) else {
+        return Some("读取模式记录失败，丢弃排队的指令");
+    };
+    if current.mode != job.mode_stamp.mode || !allowed_in_mode(cfg, current.mode, key) {
         return Some("");
+    }
+    if current != job.mode_stamp {
+        return Some("模式已切换，丢弃排队的指令");
     }
     if key.starts_with("group:") && crate::group_mute::active(context, key).is_some() {
         return Some("群聊当前处于禁言状态，丢弃排队的指令");
@@ -1549,14 +1579,7 @@ fn stale_job(context: &RuntimeContext, cfg: &Value, key: &str, job: &Job) -> Opt
         Ok(_) => return Some("会话已被重置或授权变更，丢弃排队的指令"),
         Err(_) => return Some("读取会话重置记录失败，丢弃排队的指令"),
     }
-    let Some(seen) = &job.mode_stamp else {
-        return Some("排队时未能读取模式记录，丢弃排队的指令");
-    };
-    match crate::social_state::mode_stamp(context) {
-        Ok(now) if &now == seen => None,
-        Ok(_) => Some("模式已切换，丢弃排队的指令"),
-        Err(_) => Some("读取模式记录失败，丢弃排队的指令"),
-    }
+    None
 }
 
 /// One conversation's turns, strictly one after the other (a reply never overtakes the next
@@ -1647,7 +1670,7 @@ async fn worker(
         let (check_context, check_key) = (context.clone(), key.clone());
         let epoch = Job {
             prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(),
-            mode: job.mode, owner: job.owner, resets: job.resets, mode_stamp: job.mode_stamp.clone(),
+            owner: job.owner, resets: job.resets, mode_stamp: job.mode_stamp.clone(),
             admission_retries: 0,
         };
         let before_turn: Box<dyn FnOnce() -> Option<String> + Send> = Box::new(move || {
@@ -1668,7 +1691,7 @@ async fn worker(
                 control: TurnControl::default_harness(),
                 payload: TurnPayload::Chat {
                     prompt: job.prompt.clone(),
-                    mode: job.mode,
+                    mode: job.mode_stamp.mode,
                     media: job.media.clone(),
                     ack: job.ack.clone(),
                     before_turn: Some(before_turn),
@@ -1797,15 +1820,35 @@ mod tests {
         let context = RuntimeContext::from_root(&root).unwrap();
         let cfg = context.load_config().unwrap();
         let key = "group:42";
-        let job = |resets: Option<usize>, mode_stamp: Option<String>| Job {
-            prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), mode: crate::config::Mode::Chat, owner: false, resets, mode_stamp,
+        let job = |resets: Option<usize>, mode_stamp| Job {
+            prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), owner: false, resets, mode_stamp,
             admission_retries: 0,
         };
-        let stamp = crate::social_state::mode_stamp(&context).ok();
+        let stamp = crate::social_state::mode_stamp(&context).unwrap();
         assert_eq!(stale_job(&context, &cfg, key, &job(Some(0), stamp.clone())), None, "a current job runs");
+        let queued = job(Some(0), stamp.clone());
+        let mode_file = root.join("data/mode.json");
+        std::fs::write(&mode_file, r#"{ "closedAgentPreset": "other", "mode": "chatonly", "revision": "" }"#).unwrap();
+        assert_eq!(stale_job(&context, &cfg, key, &queued), None, "alias-only writes preserve queued work");
+        let target = mode_file.clone();
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                std::fs::write(&target, r#"{"mode":"chat","revision":"after-switch"}"#).unwrap();
+            }));
+        });
+        let verdict = stale_job(&context, &cfg, key, &queued);
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(verdict, None, "one decision uses a single validated document");
+        assert!(stale_job(&context, &cfg, key, &queued).is_some(), "a switch back ends the queued epoch");
+        std::fs::write(&mode_file, r#"{"mode":"chat"}"#).unwrap();
         let unproven = [
             ("no reset count at dispatch", stale_job(&context, &cfg, key, &job(None, stamp.clone()))),
-            ("no mode stamp at dispatch", stale_job(&context, &cfg, key, &job(Some(0), None))),
+            ("unreadable mode", {
+                std::fs::write(&mode_file, "{").unwrap();
+                let verdict = stale_job(&context, &cfg, key, &queued);
+                std::fs::write(&mode_file, r#"{"mode":"chat"}"#).unwrap();
+                verdict
+            }),
         ];
         std::fs::create_dir_all(root.join("data/conversations.db")).unwrap();
         let unreadable = stale_job(&context, &cfg, key, &job(Some(0), stamp));
@@ -1832,12 +1875,12 @@ mod tests {
         let context = RuntimeContext::from_root(&root).unwrap();
         let key = "group:77";
         let cfg = context.load_config().unwrap();
-        assert!(allowed_in_mode(&cfg, crate::config::Mode::Chat, key), "allow-all admits the first contact");
+        assert!(allowed_in_mode(&cfg, crate::config::Mode::ChatOnly, key), "allow-all admits the first contact");
         // Dispatch captures the epoch exactly as `Hub::dispatch` does.
         let job = Job {
-            prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), mode: crate::config::Mode::Chat, owner: false,
+            prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), owner: false,
             resets: crate::turn_ledger::reset_count(&context, key).ok(),
-            mode_stamp: crate::social_state::mode_stamp(&context).ok(),
+            mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
             admission_retries: 0,
         };
         let (status, reply) = crate::console::admin_request(&context, "POST", "/api/whitelist", Some(&serde_json::json!({"allow": {"groups": [42]}, "confirm": true})));
@@ -1847,7 +1890,7 @@ mod tests {
         let (status, reply) = crate::console::admin_request(&context, "POST", "/api/audit/undo", Some(&serde_json::json!({"id": id, "confirm": true})));
         assert_eq!(status, 200, "{reply}");
         let cfg = context.load_config().unwrap();
-        let regranted = allowed_in_mode(&cfg, crate::config::Mode::Chat, key);
+        let regranted = allowed_in_mode(&cfg, crate::config::Mode::ChatOnly, key);
         let verdict = stale_job(&context, &cfg, key, &job);
         std::fs::remove_dir_all(&root).unwrap();
         assert!(regranted, "the undo restores allow-all");
@@ -2288,7 +2331,8 @@ mod tests {
         )
         .unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
-        let cfg = context.load_config().unwrap();
+        let admitted = crate::social_state::mode_stamp(&context).unwrap();
+        let cfg = context.load_config_in_mode(Some(admitted.mode)).unwrap();
         let store = ScheduleStore::new(&context);
         let now = crate::parity_clock::now_ms();
         let req_a = store
@@ -2322,31 +2366,58 @@ mod tests {
 
         assert!(is_approval_command(&format!("/approve {}", req_a.id)));
         assert_eq!(
-            resolve_owner_approval_command(&context, &cfg, "group:42", "8808", &format!("/approve {}", req_a.id)),
+            resolve_owner_approval_command(&context, &cfg, &admitted, "group:42", "8808", &format!("/approve {}", req_a.id)),
             OwnerApprovalOutcome::NotCommand,
             "group conversation must not resolve owner approval command"
         );
         assert_eq!(
-            resolve_owner_approval_command(&context, &cfg, "private:8808", "9999", &format!("/approve {}", req_a.id)),
+            resolve_owner_approval_command(&context, &cfg, &admitted, "private:8808", "9999", &format!("/approve {}", req_a.id)),
             OwnerApprovalOutcome::NotCommand,
             "non-owner sender must not resolve owner approval command"
         );
-        let stray = resolve_owner_approval_command(&context, &cfg, "private:8808", "8808", "/approve remapp-missing");
+        let stray = resolve_owner_approval_command(&context, &cfg, &admitted, "private:8808", "8808", "/approve remapp-missing");
         assert!(matches!(stray, OwnerApprovalOutcome::Reply(ref msg) if msg.contains("没有待处理的请求")), "{stray:?}");
 
+        assert!(approval_reply_guard(&context, &admitted, "private:8808", "8808").is_ok());
+        let path = root.join("config/config.json");
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, r#"{"ownerQQ":7001,"consoleToken":"fixture-token"}"#).unwrap();
+        assert!(approval_reply_guard(&context, &admitted, "private:8808", "8808").is_err());
+        std::fs::write(&path, original).unwrap();
+        for invalid in [r#"{"mode":"reserved"}"#, "{bad", r#"{"mode":"closed-agent","revision":"new"}"#] {
+            std::fs::write(root.join("data/mode.json"), invalid).unwrap();
+            let outcome = resolve_owner_approval_command(
+                &context, &cfg, &admitted, "private:8808", "8808", &format!("/approve {}", req_a.id),
+            );
+            assert_eq!(outcome, OwnerApprovalOutcome::NotCommand);
+            assert!(approval_reply_guard(&context, &admitted, "private:8808", "8808").is_err());
+            assert!(store.items().unwrap().is_empty());
+            assert_eq!(store.pending_approvals().unwrap().len(), 2);
+        }
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"chatonly"}"#).unwrap();
+
+        let waits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = waits.clone();
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |wait| seen.borrow_mut().push(wait)));
+        });
         let approved = resolve_owner_approval_command(
             &context,
             &cfg,
+            &admitted,
             "private:8808",
             "8808",
             &format!("/approve {}", req_a.id),
         );
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(*waits.borrow(), [std::time::Duration::ZERO]);
         assert!(matches!(approved, OwnerApprovalOutcome::Reply(ref msg) if msg.contains("已批准群聊提醒")), "{approved:?}");
         assert_eq!(store.items().unwrap().len(), 1);
 
         let denied = resolve_owner_approval_command(
             &context,
             &cfg,
+            &admitted,
             "private:8808",
             "8808",
             &format!("/deny {}", req_b.id),
@@ -2623,6 +2694,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_ingress_cannot_adopt_a_new_mode_or_revision_during_handling() {
+        let (root, context, journal) = t249_setup_runtime(
+            "route-flip", "chat", json!({}), "http://127.0.0.1:1",
+        );
+        let cfg = context.load_config().unwrap();
+        let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        for next in ["mimic", "chatonly"] {
+            let key = format!("group:420042|message:{next}");
+            journal.record_received(key.clone(), "group:420042".into(), "{}".into(), now_ms()).await.unwrap();
+            let path = root.join("data/mode.json");
+            std::fs::write(&path, r#"{"mode":"chat"}"#).unwrap();
+            let routed = crate::social_state::mode_stamp(&context).unwrap();
+            assert_eq!(routed.mode, crate::config::Mode::ChatOnly);
+            let inb = Inbound {
+                mode_stamp: routed,
+                kind: "group", id: 420042, user_id: 1001, self_id: 9001,
+                card: String::new(), nickname: "tester".into(), message_id: Some(next.into()),
+                message: json!([{"type":"text","data":{"text":"hello"}}]),
+            };
+            std::fs::write(&path, json!({"mode":next,"revision":"new"}).to_string()).unwrap();
+            let outcome = hub.handle(&cfg, &inb, &key).await.unwrap();
+            assert!(matches!(outcome, Outcome::Done), "a stale message entered {next}");
+            assert!(hub.workers.is_empty());
+            assert!(journal.run(|j| j.replayable()).await.unwrap().is_empty());
+        }
+        drop(hub);
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn t249_opted_in_chat_voice_reaches_harness_prompt_with_model_view_and_keeps_activity_label() {
         use crate::loopback_http::test_support::{ScriptedStreamConfig, Step};
 
@@ -2679,6 +2781,7 @@ mod tests {
         let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
         hub.set_voice_transcriber(vt);
         let inb = Inbound {
+            mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
             kind: "group",
             id: 420042,
             user_id: 1001,
@@ -2758,6 +2861,7 @@ mod tests {
         let mut hub = Hub::new(&context, journal.clone(), &cfg, Some(interactions)).unwrap();
         hub.set_voice_transcriber(vt);
         let inb = Inbound {
+            mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
             kind: "private",
             id: 8808,
             user_id: 8808,
@@ -2817,6 +2921,7 @@ mod tests {
         let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
         hub.set_voice_transcriber(vt);
         let inb = Inbound {
+            mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
             kind: "group",
             id: 420042,
             user_id: 1001,
@@ -2898,6 +3003,7 @@ mod tests {
             let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
             hub.set_voice_transcriber(vt);
             let inb = Inbound {
+                mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
                 kind: "group",
                 id: 420042,
                 user_id: 1001,
@@ -2965,6 +3071,7 @@ mod tests {
             .await
             .unwrap();
         let inb = Inbound {
+            mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
             kind: "group",
             id: 420042,
             user_id: 1001,
@@ -3042,6 +3149,7 @@ mod tests {
         let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
         hub.set_voice_transcriber(vt);
         let inb = Inbound {
+            mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
             kind: "group",
             id: 420042,
             user_id: 1001,
@@ -3122,6 +3230,7 @@ mod tests {
         let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
         hub.set_voice_transcriber(vt);
         let inb = Inbound {
+            mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
             kind: "private",
             id: 8808,
             user_id: 8808,
@@ -3178,10 +3287,9 @@ mod tests {
             media: Vec::new(),
             ack: None,
             inbound: Vec::new(),
-            mode: crate::config::Mode::Chat,
             owner: false,
             resets: crate::turn_ledger::reset_count(&context, key).ok(),
-            mode_stamp: crate::social_state::mode_stamp(&context).ok(),
+            mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
             admission_retries: 0,
         };
         assert_eq!(stale_job(&context, &cfg, key, &job), None);

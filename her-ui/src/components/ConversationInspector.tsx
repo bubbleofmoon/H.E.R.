@@ -78,7 +78,7 @@ const VOICE_TOGGLE_CONFIG: Record<
     onOptionLabel: '开启（仅本会话转写）',
     offOptionLabel: '关闭（本会话不转写）',
     description:
-      '默认关闭；对二代仿真（reserved2）、chat 和 closed-agent 会话的入站 QQ 语音生效，在本地转写为文本。',
+      '默认关闭；对二代仿真（mimic）、chatonly 和 closed-agent 会话的入站 QQ 语音生效，在本地转写为文本。',
   },
   voiceTts: {
     settingKey: 'conversation.voiceTts',
@@ -88,7 +88,7 @@ const VOICE_TOGGLE_CONFIG: Record<
     onOptionLabel: '开启（允许本会话合成语音）',
     offOptionLabel: '关闭（本会话禁用语音合成）',
     description:
-      '默认关闭；仅对二代仿真（reserved2）会话生效，允许通过本地语音合成工具说出语音，失败时自动退回文本。',
+      '默认关闭；仅对二代仿真（mimic）会话生效，允许通过本地语音合成工具说出语音，失败时自动退回文本。',
   },
 };
 

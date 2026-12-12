@@ -185,7 +185,7 @@ fn apply_json_record_in_tx(tx: &Transaction<'_>, record: &Value) -> Result<(), S
             record["mode"]
                 .as_str()
                 .and_then(crate::config::Mode::parse)
-                == Some(crate::config::Mode::Reserved2),
+                == Some(crate::config::Mode::Mimic),
         );
         let epoch = text(record, "epoch");
         let epochs = json!([epoch]).to_string();
@@ -2240,7 +2240,7 @@ pub fn fold(records: &[Value]) -> (Vec<Turn>, Vec<Replacement>) {
                 reserved2: record["mode"]
                     .as_str()
                     .and_then(crate::config::Mode::parse)
-                    == Some(crate::config::Mode::Reserved2),
+                    == Some(crate::config::Mode::Mimic),
                 reason: text(record, "reason"),
                 wake_claim: None,
                 budget: None,
@@ -2431,7 +2431,7 @@ impl Recorder {
             key,
             json!({
                 "backend": backend, "reason": reason, "epoch": epoch, "inbound": inbound,
-                "resumedFrom": null, "mode": "reserved2",
+                "resumedFrom": null, "mode": crate::config::Mode::Mimic,
             }),
         )
     }

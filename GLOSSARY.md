@@ -13,13 +13,13 @@ A session whose counterpart is one QQ group; it can contain messages from many g
 **Private session (私聊会话)**:
 A one-to-one session with a single QQ user.
 
-**Normal chat (普通聊天, `chat`)**:
-The participation mode that provides ordinary chat in allowed group and private sessions.
+**Normal chat (普通聊天, `chatonly`)**:
+The participation mode that handles one incoming message at a time with a direct reply in allowed groups and private sessions. It does not schedule wakes.
 
 **Admin agent (管理员代理, `closed-agent`)**:
 The participation mode for the administrator's private session. The Admin agent can pause a tool call to ask the owner a question or request approval of a specific group send.
 
-**Second-generation simulation (二代仿真, `reserved2`)**:
+**Second-generation simulation (二代仿真, `mimic`)**:
 The second-generation participation mode in which the agent itself reads messages, speaks, waits, and sets wake-ups or lurks. The turn engine runs the model and tools within the same wake and reply timing rules.
 
 **Wake (唤醒)**:

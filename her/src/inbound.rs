@@ -564,6 +564,24 @@ impl SharedJournal {
         self.run_retryable(|j| j.replayable_with_seq_inner()).await
     }
 
+    /// A saved row may already have been settled or claimed after queue hydration.
+    pub async fn replay_pending(&self, event_key: String) -> Result<bool, String> {
+        self.run_retryable(move |j| {
+            j.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM inbound_events
+                 WHERE event_key = ?1 AND stage = 'received' AND origin = 'live')",
+                params![event_key],
+                |row| row.get(0),
+            ).map_err(JournalError::from_sqlite)
+        }).await
+    }
+
+    pub async fn retire_replay(&self, event_key: String, now: i64) -> Result<(), String> {
+        self.run_retryable(move |j| {
+            j.transition_inner(std::slice::from_ref(&event_key), now, "received", "handled")
+        }).await
+    }
+
     pub async fn set_voice_transcript(&self, event_key: String, transcript: String) -> Result<(), String> {
         self.run_retryable(move |j| {
             j.set_voice_transcript_record_inner(&event_key, &transcript, None, &[])

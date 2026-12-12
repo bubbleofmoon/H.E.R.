@@ -521,16 +521,6 @@ fn hand_back(journal: &Journal, keys: &[String]) {
     }
 }
 
-fn allowed(context: &RuntimeContext, cfg: &Value, event: &Replayable) -> bool {
-    match crate::social_state::mode_checked(context) {
-        Ok(crate::config::Mode::Reserved2) => {
-            crate::social_state::inbound_admitted(cfg, &event.conversation)
-        }
-        Ok(mode) => crate::chat::allowed_in_mode(cfg, mode, &event.conversation),
-        Err(_) => false,
-    }
-}
-
 fn close_interrupted_harness(
     context: &RuntimeContext,
     turn: &Turn,
@@ -863,8 +853,8 @@ impl Pass<'_> {
                     Verdict::Cancel("turnTimeout".into())
                 } else {
                     match validity(self.context, self.cfg, turn) {
-                        Ok(()) => Verdict::Resume("Harness reserved2 wake interrupted before admission; resuming".into()),
-                        Err(why) => Verdict::Abandon(format!("Harness reserved2 wake interrupted and no longer valid: {why}")),
+                        Ok(()) => Verdict::Resume("Harness mimic wake interrupted before admission; resuming".into()),
+                        Err(why) => Verdict::Abandon(format!("Harness mimic wake interrupted and no longer valid: {why}")),
                     }
                 };
                 return preserve_finalization_claim(turn, decided);
@@ -883,22 +873,22 @@ impl Pass<'_> {
         }
         let decided = match status {
             crate::harness::Status::Completed(_) => {
-                Verdict::Complete("Harness reserved2 wake completed before restart".into())
+                Verdict::Complete("Harness mimic wake completed before restart".into())
             }
             crate::harness::Status::ObservationSleep => {
                 Verdict::Complete("observationSleep".into())
             }
             crate::harness::Status::Cancelled => {
-                Verdict::Cancel("Harness reserved2 wake cancelled before restart".into())
+                Verdict::Cancel("Harness mimic wake cancelled before restart".into())
             }
             crate::harness::Status::Running | crate::harness::Status::Failed(_) => {
                 if !has_tools && matches!(sends, SendState::None) {
                     match validity(self.context, self.cfg, turn) {
-                        Ok(()) => Verdict::Resume("Harness reserved2 wake interrupted before tool calls or sends; resuming".into()),
-                        Err(why) => Verdict::Abandon(format!("Harness reserved2 wake interrupted and no longer valid: {why}")),
+                        Ok(()) => Verdict::Resume("Harness mimic wake interrupted before tool calls or sends; resuming".into()),
+                        Err(why) => Verdict::Abandon(format!("Harness mimic wake interrupted and no longer valid: {why}")),
                     }
                 } else {
-                    Verdict::Fail("Harness reserved2 wake interrupted after tool or send effects; keeping confirmed sends without replay".into())
+                    Verdict::Fail("Harness mimic wake interrupted after tool or send effects; keeping confirmed sends without replay".into())
                 }
             }
             crate::harness::Status::Paused { .. } => unreachable!(),
@@ -1034,7 +1024,11 @@ impl Pass<'_> {
             if !turn_ledger::ledger_covers_at(self.context, at).unwrap_or(false) {
                 continue;
             }
-            if allowed(self.context, self.cfg, &event) {
+            // An unverifiable selection is not a denial. Keep the interrupted
+            // receipt for a later pass and use one selection for the owner overlay.
+            let Ok(stamp) = crate::social_state::mode_stamp(self.context) else { continue };
+            let Ok(cfg) = self.context.load_config_in_mode(Some(stamp.mode)) else { continue };
+            if crate::live_bridge::replay_admitted(stamp.mode, &cfg, &event.conversation) {
                 println!("[recovery] 事件 {} 没有对应回合，未执行，交回重处理", event.event_key);
                 hand_back(journal, std::slice::from_ref(&event.event_key));
             } else {
@@ -1858,7 +1852,7 @@ mod tests {
             profile: "reserved2".into(),
             route: crate::harness::ModelRoute::from_runtime(&fx.context, &fx.cfg).unwrap(),
             deadline: Duration::from_secs(10),
-            tools: crate::harness::Tools::capture(&fx.context, &fx.cfg, crate::config::Mode::Reserved2, "group:1", &generation).unwrap(),
+            tools: crate::harness::Tools::capture(&fx.context, &fx.cfg, crate::config::Mode::Mimic, "group:1", &generation).unwrap(),
             limits: crate::harness::Limits::from_config(&fx.cfg),
         };
         fx.store.admit(&request).map(|_| ())
@@ -3787,6 +3781,11 @@ mod tests {
         }
         fx_chat.journal.recover_interrupted(now()).unwrap();
         let chat_turns = turn_ledger::read_turns(&fx_chat.context).unwrap();
+        let path = fx_chat.context.runtime_root().join("data/mode.json");
+        std::fs::write(&path, "{bad").unwrap();
+        Pass { context: &fx_chat.context, cfg: &allow_empty_cfg }.orphans(&fx_chat.journal, &chat_turns);
+        assert_eq!(fx_chat.journal.stage_of(orphan_ok).unwrap().as_deref(), Some("interrupted"));
+        std::fs::write(&path, r#"{"mode":"chatonly"}"#).unwrap();
         Pass { context: &fx_chat.context, cfg: &allow_empty_cfg }.orphans(&fx_chat.journal, &chat_turns);
         assert_eq!(fx_chat.journal.stage_of(orphan_ok).unwrap().as_deref(), Some("received"));
         assert_eq!(fx_chat.journal.stage_of(orphan_deny).unwrap().as_deref(), Some("handled"));

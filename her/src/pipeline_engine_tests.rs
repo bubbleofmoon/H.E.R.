@@ -102,7 +102,7 @@ async fn seam_chat_turn_runs_on_the_scripted_adapter() {
             control: crate::turn_engine::TurnControl::default_harness(),
             payload: crate::turn_engine::TurnPayload::Chat {
                 prompt: crate::chat::Prompt::from("hello seam chat"),
-                mode: crate::config::Mode::Chat,
+                mode: crate::config::Mode::ChatOnly,
                 media: vec![],
                 ack: None,
                 before_turn: None,

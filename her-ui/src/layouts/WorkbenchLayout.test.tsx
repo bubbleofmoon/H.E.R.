@@ -14,7 +14,7 @@ function stubConsoleFetch() {
       if (url.startsWith('/api/auth/status')) {
         body = { ok: true, passwordSet: true, authenticated: true, authKind: 'browser' };
       } else if (url.startsWith('/api/status')) {
-        body = { ok: true, mode: 'reserved2', socialV2Paused: false };
+        body = { ok: true, mode: 'mimic', socialV2Paused: false };
       } else if (url.startsWith('/api/pending')) {
         body = { ok: true, pending: [] };
       } else if (url.startsWith('/api/settings')) {

@@ -79,7 +79,7 @@ const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
   },
   'voiceTranscription.enabled': {
     label: '全局入站语音转文字（voiceTranscription.enabled）',
-    hint: '默认对所有未单独覆盖的 reserved2、chat 和 closed-agent 会话启用本地入站 QQ 语音转文字（默认关闭）。',
+    hint: '默认对所有未单独覆盖的 mimic、chatonly 和 closed-agent 会话启用本地入站 QQ 语音转文字（默认关闭）。',
   },
   'voiceTranscription.emotionEnabled': {
     label: '入站语音情绪与事件提示（voiceTranscription.emotionEnabled）',

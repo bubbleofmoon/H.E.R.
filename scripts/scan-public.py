@@ -95,7 +95,8 @@ CHAT_PATTERNS = (
     ('timestamped record line', re.compile(r'^\s*[">]?\s*\[?\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}')),
     ('chat log prefix', re.compile(r'^\s*[">]?\s*\[(?:recv|send|私聊|群聊|QQ)\]')),
     ('prompt chat history', re.compile(r'最近的聊天记录')),
-    ('live out-log line', re.compile(r'\[reserved2\]\s+(?:group|private):\d')),
+    ('live out-log line', re.compile(r'\[(?:reserved2|mimic)\]\s+(?:AI 反馈\s+\()?(?:group|private):\d')),
+    ('activity line', re.compile(r'\b(?:group|private):\d+\s+\[(?:reserved2|mimic)\]')),
 )
 
 

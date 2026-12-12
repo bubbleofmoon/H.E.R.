@@ -145,6 +145,23 @@ class TextMode(unittest.TestCase):
         self.assertIn('chat-record', out)
 
     @REQUIRES_SCANNER
+    def test_live_mode_prefixes_refused(self):
+        for mode in ('mimic', 'reserved2'):
+            for key in ('group:1', 'private:2'):
+                lines = [
+                    f'[{mode}] {key} sample',
+                    f'{key} [{mode}] sample',
+                    f'[12:34:56] {key} [{mode}] sample',
+                    f'[{mode}] AI 反馈 ({key}) sample',
+                ]
+                with self.subTest(mode=mode, key=key):
+                    code, out = run(['--stdin'], '\n'.join(lines) + '\n')
+                    self.assertEqual(code, 1, out)
+                    self.assertEqual(self.kind_lines(out), [
+                        f'chat-record <stdin>:{i}' for i in range(1, len(lines) + 1)
+                    ], out)
+
+    @REQUIRES_SCANNER
     def test_finding_names_kind_and_line_only(self):
         code, out = run(['--stdin'], 'x\n' + FAKE_LEDGER + '\n')
         self.assertEqual(code, 1, out)

@@ -908,14 +908,22 @@ fn switching_to_chat_in_the_console_is_stored_reported_and_changes_the_running_b
             ..Seed::default()
         },
     );
+    let mode_path = rig.root.join("data/mode.json");
+    let legacy = br#"{ "mode": "reserved2", "revision": "legacy-epoch" }"#;
+    fs::write(&mode_path, legacy).unwrap();
     rig.start();
     let (status, body) = rig.console("GET", "/api/status", None);
     assert_eq!(
         (status, body["mode"].clone()),
-        (200, json!("reserved2")),
+        (200, json!("mimic")),
         "{body}"
     );
 
+    assert_eq!(
+        fs::read(&mode_path).unwrap(),
+        legacy,
+        "startup and status must be read-only"
+    );
     let (status, body) = rig.console("POST", "/api/mode", Some(&json!({"mode": "bogus"})));
     assert_eq!(status, 400, "{body}");
     assert_eq!(
@@ -927,29 +935,36 @@ fn switching_to_chat_in_the_console_is_stored_reported_and_changes_the_running_b
     let (status, body) = rig.console("POST", "/api/mode", Some(&json!({"mode": "chat"})));
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["ok"], json!(true));
-    assert_eq!(body["mode"], json!("chat"));
+    assert_eq!(body["mode"], json!("chatonly"));
     assert_eq!(
         rig.data_json("mode.json")["mode"],
-        json!("chat"),
+        json!("chatonly"),
         "the selected runtime's own mode file"
     );
     let (_, status_body) = rig.console("GET", "/api/status", None);
-    assert_eq!(status_body["mode"], json!("chat"));
+    assert_eq!(status_body["mode"], json!("chatonly"));
     assert_eq!(status_body["roleMode"], json!("active"));
 
-    // The bridge process that was started in reserved2 now serves chat: ack and plain reply.
+    // The same process now serves chatonly with an acknowledgement and a plain reply.
     says(&rig, GROUP_KEY, 1001, "tester", "切过来了吗");
     let t = rig.wait_texts(GROUP_KEY, 2);
     assert_eq!(t, vec![ACK.to_string(), "synthetic reply".to_string()]);
 
-    // `simulation` is the canonical name of reserved2 and is stored under the internal spelling.
+    // The public simulation alias writes and returns the canonical spelling.
     let (status, body) = rig.console("POST", "/api/mode", Some(&json!({"mode": "simulation"})));
     assert_eq!(
         (status, body["mode"].clone()),
-        (200, json!("reserved2")),
+        (200, json!("mimic")),
         "{body}"
     );
-    assert_eq!(rig.data_json("mode.json")["mode"], json!("reserved2"));
+    assert_eq!(rig.data_json("mode.json")["mode"], json!("mimic"));
+    for mode in ["chatonly", "mimic"] {
+        let (status, body) = rig.console("POST", "/api/mode", Some(&json!({"mode":mode})));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["mode"], mode);
+        assert_eq!(rig.data_json("mode.json")["mode"], mode);
+        assert_eq!(rig.console("GET", "/api/status", None).1["mode"], mode);
+    }
 }
 
 #[test]
@@ -964,7 +979,7 @@ fn status_reports_the_stored_role_and_role_mode() {
     );
     let (status, body) = rig.console("GET", "/api/status", None);
     assert_eq!(status, 200);
-    assert_eq!(body["mode"], json!("chat"));
+    assert_eq!(body["mode"], json!("chatonly"));
     assert_eq!(body["role"], json!("小鲸鱼"));
     assert_eq!(body["roleMode"], json!("silent"));
 }
@@ -1129,6 +1144,30 @@ fn no_prompt_contains(rig: &Rig, marker: &str) -> bool {
     rig.model.prompts().iter().all(|p| !p.text.contains(marker))
 }
 
+// The slow turn occupies the worker. The bridge settles the next empty
+// frame inline, after it has dispatched the preceding job to that worker.
+fn queue_behind_slow_turn(rig: &Rig, text: &str) {
+    rig.push(group_event(2401, 1001, "tester", "", vec![text_seg(text)]));
+    rig.push(group_event(2402, 1001, "tester", "", vec![]));
+    let db = rusqlite::Connection::open_with_flags(
+        rig.root.join("data/inbound.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert!(
+        wait_for(LONG, || {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM inbound_events WHERE event_key=?1 AND stage='received')
+                    AND EXISTS(SELECT 1 FROM inbound_events WHERE event_key=?2 AND stage='handled')",
+                [format!("{GROUP_KEY}|message:2401"), format!("{GROUP_KEY}|message:2402")],
+                |row| row.get::<_, bool>(0),
+            )
+            .is_ok_and(|queued| queued)
+        }),
+        "the bridge never queued the job behind the slow turn"
+    );
+}
+
 #[test]
 fn ticket24_chat_revoke_and_undo_drop_the_queued_job_and_the_late_reply() {
     let mut rig = Rig::new("t24-chat-revoke-undo", Seed::default());
@@ -1136,15 +1175,7 @@ fn ticket24_chat_revoke_and_undo_drop_the_queued_job_and_the_late_reply() {
     says(&rig, GROUP_KEY, 1001, "tester", "#SLOW# first");
     rig.wait_texts(GROUP_KEY, 1);
     rig.wait_prompts(1);
-    // Queued behind the running turn under the current authority.
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "queued-under-old-authority",
-    );
-    thread::sleep(Duration::from_millis(800));
+    queue_behind_slow_turn(&rig, "queued-under-old-authority");
     let (status, reply) = rig.console(
         "POST",
         "/api/whitelist",
@@ -1195,8 +1226,7 @@ fn ticket24_chat_mode_round_trip_drops_the_queued_job() {
     says(&rig, GROUP_KEY, 1001, "tester", "#SLOW# first");
     rig.wait_texts(GROUP_KEY, 1);
     rig.wait_prompts(1);
-    says(&rig, GROUP_KEY, 1001, "tester", "queued-before-mode-change");
-    thread::sleep(Duration::from_millis(800));
+    queue_behind_slow_turn(&rig, "queued-before-mode-change");
     assert_eq!(
         rig.console("POST", "/api/mode", Some(&json!({"mode": "reserved2"})))
             .0,
@@ -1227,8 +1257,7 @@ fn ticket24_social_v2_reset_drops_queued_chat_jobs() {
     says(&rig, GROUP_KEY, 1001, "tester", "#SLOW# first");
     rig.wait_texts(GROUP_KEY, 1);
     rig.wait_prompts(1);
-    says(&rig, GROUP_KEY, 1001, "tester", "queued-before-reset");
-    thread::sleep(Duration::from_millis(800));
+    queue_behind_slow_turn(&rig, "queued-before-reset");
     assert_eq!(
         rig.console("POST", "/api/socialV2/reset", Some(&json!({}))),
         (200, json!({"ok": true}))

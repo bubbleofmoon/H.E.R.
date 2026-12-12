@@ -74,7 +74,7 @@ pub(crate) const SOCIAL_STATE_GATE: &str = "locks/social-v2.lock";
 ///    receipt/grant mutexes (`receipt_store`, `snapshot_grants`, `urgent_delivery_store`).
 ///
 /// Work performed under `SOCIAL_STATE_GATE`: `acquire_social_state_lock` reads runtime config
-/// (`load_config`) and rechecks `console_authority`; document updates perform `social-v2.json`
+/// (`load_console_proof_config`) and rechecks `console_authority`; document updates perform `social-v2.json`
 /// read/atomic-replace and lower-ranked selected store reads/writes (such as session/turn-ledger
 /// cleanup on reset). Nothing acquires an outer lock, sleeps, waits on channels, or performs
 /// network/gateway I/O while holding `SOCIAL_STATE_GATE`.
@@ -1127,11 +1127,15 @@ impl Conversation {
     /// new agent token.
     pub(crate) fn new_default(context: &RuntimeContext) -> Self {
         let cfg = context.load_config().unwrap_or_else(|_| json!({}));
+        Self::new_with_config(&cfg)
+    }
+
+    fn new_with_config(cfg: &Value) -> Self {
         let random = u64::from_str_radix(&crate::turn_ledger::mint_id("")[..8], 16).unwrap_or(0)
             as f64
             / 4_294_967_296.0;
         let wake_config = WakeConfigRecord::from_value(&crate::wake::default_wake_config(
-            &cfg,
+            cfg,
             crate::turn_ledger::now_ms(),
             random,
         ));
@@ -1582,7 +1586,7 @@ impl<'a> ConversationState<'a> {
         key: &str,
         f: impl FnOnce(&mut Conversation) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        self.update_inner(key, false, f)
+        self.update_inner(&acquire(self.context)?, key, Conversation::default, f)
     }
 
     /// Update `key` (initializing with `Conversation::new_default` if absent) atomically under the
@@ -1592,24 +1596,29 @@ impl<'a> ConversationState<'a> {
         key: &str,
         f: impl FnOnce(&mut Conversation) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        self.update_inner(key, true, f)
+        self.update_inner(&acquire(self.context)?, key, || Conversation::new_default(self.context), f)
+    }
+
+    pub(crate) fn update_or_init_locked<T>(
+        &self,
+        gate: &Gate,
+        cfg: &Value,
+        key: &str,
+        f: impl FnOnce(&mut Conversation) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        self.update_inner(gate, key, || Conversation::new_with_config(cfg), f)
     }
 
     fn update_inner<T>(
         &self,
+        gate: &Gate,
         key: &str,
-        init_full: bool,
+        init: impl FnOnce() -> Conversation,
         f: impl FnOnce(&mut Conversation) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        self.update_document(|doc| {
+        self.update_document_locked(gate, |doc| {
             let mut conv = match doc.conversations.get(key) {
-                None | Some(Value::Null) => {
-                    if init_full {
-                        Conversation::new_default(self.context)
-                    } else {
-                        Conversation::default()
-                    }
-                }
+                None | Some(Value::Null) => init(),
                 Some(existing) => Conversation::from_value(existing)
                     .ok_or_else(|| (500, "runtime data is invalid".to_string()))?,
             };
@@ -1864,7 +1873,7 @@ fn acquire_social_state_lock(context: &RuntimeContext) -> Result<File, Failure> 
     )?;
     if let Some(proof) = &context.console_authority {
         let cfg = context
-            .load_config()
+            .load_console_proof_config()
             .map_err(|_| (503, "runtime config is unavailable".to_string()))?;
         proof.recheck(context, &cfg)?;
     }

@@ -37,12 +37,7 @@ import {
   TextInput,
 } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
-
-const MODE_LABELS: Record<string, string> = {
-  reserved2: '二代仿真 (reserved2)',
-  chat: '普通聊天 (chat)',
-  'closed-agent': '管理员代理 (closed-agent)',
-};
+import { MODE_OPTIONS } from '../utils/participationMode';
 
 function formatCost(symbol: string | undefined, cost: number | undefined): string {
   if (typeof cost !== 'number' || Number.isNaN(cost)) return '—';
@@ -69,7 +64,7 @@ export const OverviewPage: React.FC = () => {
   const [pausedTurnCount, setPausedTurnCount] = useState(0);
   const [unresolvedGapCount, setUnresolvedGapCount] = useState(0);
 
-  const [modeDraft, setModeDraft] = useState('reserved2');
+  const [modeDraft, setModeDraft] = useState('mimic');
   const [presetDraft, setPresetDraft] = useState('');
   const [busyAction, setBusyAction] = useState(false);
   const [customReplies, setCustomReplies] = useState<Record<string, string>>({});
@@ -107,7 +102,7 @@ export const OverviewPage: React.FC = () => {
       const s = statusRes.value;
       setStatus(s);
       if (resetModeDraft || !modeTouchedRef.current) {
-        setModeDraft(s.mode || 'reserved2');
+        setModeDraft(s.mode);
         setPresetDraft(s.closedAgentPreset || '');
         modeTouchedRef.current = false;
       }
@@ -193,13 +188,15 @@ export const OverviewPage: React.FC = () => {
     };
   }, [loadAll]);
 
+  const selectedMode = MODE_OPTIONS.find((option) => option.value === modeDraft);
+
   const handleSaveMode = async () => {
     if (busyAction) return;
     setBusyAction(true);
     try {
       await saveMode(modeDraft, modeDraft === 'closed-agent' ? presetDraft : undefined);
       modeTouchedRef.current = false;
-      pushToast(`参与模式已切换为 ${MODE_LABELS[modeDraft] || modeDraft}`, 'success');
+      pushToast(`参与模式已切换为 ${selectedMode?.label || modeDraft}`, 'success');
       await refreshAll(true, true);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '切换参与模式失败', 'danger');
@@ -625,8 +622,11 @@ export const OverviewPage: React.FC = () => {
                     setModeDraft(e.target.value);
                   }}
                 >
-                  {Object.entries(MODE_LABELS).map(([val, label]) => (
-                    <option key={val} value={val}>
+                  {!selectedMode && (
+                    <option value={modeDraft}>{modeDraft}</option>
+                  )}
+                  {MODE_OPTIONS.map(({ value, label }) => (
+                    <option key={value} value={value}>
                       {label}
                     </option>
                   ))}
@@ -685,7 +685,7 @@ export const OverviewPage: React.FC = () => {
                   )}
                   <div>
                     <div className="font-medium text-fg">暂停二代仿真调度</div>
-                    <div className="text-micro text-fg-muted">仅冻结 reserved2 唤醒与代理派发</div>
+                    <div className="text-micro text-fg-muted">仅冻结 mimic 唤醒与代理派发</div>
                   </div>
                 </div>
                 <Switch

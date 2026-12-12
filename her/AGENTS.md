@@ -7,7 +7,7 @@ Binary-only Rust crate. Package all three executables together.
 - Development launches require an explicit runtime. Installed launches use the install root's runtime and register desktop startup in the selected Run store.
 - `herupdate` is a short-lived GUI helper with a separate entry point and fixed install-root path.
 
-`src/live_bridge.rs` owns `src/reserved2.rs` and runs the `--live` gateway and Second-generation simulation wake drivers. Only `src/turn_engine.rs` executes turns beneath `chat.rs` and `reserved2.rs`.
+`src/live_bridge.rs` owns `src/reserved2.rs` and runs the `--live` gateway and the `mimic` wake drivers. `src/mode.rs` owns participation names and input aliases. Only `src/turn_engine.rs` executes turns beneath `chat.rs` and `reserved2.rs`.
 
 Read the topic doc before changing its implementation:
 

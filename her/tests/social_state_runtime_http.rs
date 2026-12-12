@@ -1064,7 +1064,7 @@ fn social_state_routes_use_each_selected_runtime_root() {
     assert_error(
         mode_agent,
         403,
-        "当前接口仅限 reserved2 模式调用",
+        "当前接口仅限 mimic 模式调用",
         "agent request outside reserved2 mode",
     );
     fs::write(&mode_path_b, mode_b_before).expect("restore B selected mode fixture");

@@ -20,6 +20,7 @@ import {
   setUnauthorizedHandler,
   submitLogout,
 } from '../api/client';
+import { canonicalMode } from '../utils/participationMode';
 import {
   InspectorTarget,
   LEGACY_REDIRECTS,
@@ -391,7 +392,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const stopped = s.socialV2Paused === true || s.stopped === true || s.paused === true;
       setRunState(stopped ? '已暂停' : '运行中');
       if (typeof s.mode === 'string' && s.mode) {
-        setGlobalMode(s.mode);
+        setGlobalMode(canonicalMode(s.mode));
       }
       if (typeof s.updateAvailable === 'string' && s.updateAvailable) {
         fallbackUpdate = s.updateAvailable;

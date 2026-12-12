@@ -74,7 +74,7 @@ export async function runFaultSuite({
       await runCheck(results, page, watcher, 'delayed-out-of-order',
         'Delayed earlier /api/status response is discarded when newer response arrives first', async () => {
           const modeSelect = page.getByLabel('全局参与模式');
-          await page.waitForFunction(el => el.value === 'reserved2', await modeSelect.elementHandle());
+          await page.waitForFunction(el => el.value === 'mimic', await modeSelect.elementHandle());
 
           let reqCount = 0;
           const wave1Gate = deferred();
@@ -117,7 +117,7 @@ export async function runFaultSuite({
                 contentType: 'application/json',
                 body: JSON.stringify({
                   ok: true,
-                  mode: 'chat',
+                  mode: 'chatonly',
                   role: null,
                   roleMode: 'active',
                   socialV2Paused: false,
@@ -134,22 +134,22 @@ export async function runFaultSuite({
             await page.getByRole('button', { name: '立即刷新' }).click();
             await wave1Ready.promise;
             await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-            await page.waitForFunction(el => el.value === 'chat', await modeSelect.elementHandle(), { timeout: 8000 });
-            await page.locator('header').getByText('chat', { exact: true }).waitFor({ state: 'visible', timeout: 8000 });
+            await page.waitForFunction(el => el.value === 'chatonly', await modeSelect.elementHandle(), { timeout: 8000 });
+            await page.locator('header').getByText('chatonly', { exact: true }).waitFor({ state: 'visible', timeout: 8000 });
 
             wave1Gate.resolve();
             await wave1ResponsesDone.promise;
             await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
 
-            assert.equal(await modeSelect.inputValue(), 'chat', 'Stale delayed /api/status overwrote newer modeDraft');
-            assert.equal(await page.locator('header').getByText('chat', { exact: true }).isVisible(), true);
+            assert.equal(await modeSelect.inputValue(), 'chatonly', 'Stale delayed /api/status overwrote newer modeDraft');
+            assert.equal(await page.locator('header').getByText('chatonly', { exact: true }).isVisible(), true);
             assert.equal(await page.locator('header').getByText('已暂停').count(), 0);
           } finally {
             page.off('response', onWave1Response);
             await page.unroute('**/api/status', handler);
           }
           await page.getByRole('button', { name: '立即刷新' }).click();
-          await page.waitForFunction(el => el.value === 'reserved2', await modeSelect.elementHandle(), { timeout: 8000 });
+          await page.waitForFunction(el => el.value === 'mimic', await modeSelect.elementHandle(), { timeout: 8000 });
         });
 
       await runCheck(results, page, watcher, 'partial-500-malformed-json',

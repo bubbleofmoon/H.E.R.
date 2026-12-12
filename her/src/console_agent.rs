@@ -28,7 +28,7 @@ pub(super) fn wake_snapshot(context: &RuntimeContext, cfg: &Value, body: &str) -
         .transpose()?
         .flatten();
     let doc = ConversationState::for_runtime(context).read_document()?;
-    if current_mode_for(context)? != crate::config::Mode::Reserved2
+    if current_mode_for(context)? != crate::config::Mode::Mimic
         || doc.paused()
         || !crate::config::social_v2_enabled(cfg)
         || !crate::social_state::inbound_admitted(cfg, &key)
@@ -131,8 +131,8 @@ pub(super) fn agent_global_denial(req: &Request, cfg: &Value, context: &RuntimeC
     }
     if path.starts_with("/api/socialV2/") {
         match current_mode_for(context) {
-            Ok(crate::config::Mode::Reserved2) => {}
-            Ok(_) => return Some((403, "当前接口仅限 reserved2 模式调用".to_string())),
+            Ok(crate::config::Mode::Mimic) => {}
+            Ok(_) => return Some((403, "当前接口仅限 mimic 模式调用".to_string())),
             Err(error) => return Some(error),
         }
     }
@@ -234,8 +234,8 @@ fn send_poke_inner(
     if key.is_empty() {
         return Err((400, "key 不能为空".to_string()));
     }
-    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
-        return Err((403, "当前接口仅限 reserved2 模式调用".to_string()));
+    if current_mode_for(context)? != crate::config::Mode::Mimic {
+        return Err((403, "当前接口仅限 mimic 模式调用".to_string()));
     }
     let token = headers.get("x-agent-token").cloned().unwrap_or_default();
     if token.is_empty() {
@@ -256,7 +256,7 @@ fn send_poke_inner(
     let Some((kind, id_s, id)) = parse_key(&key) else {
         return Err((400, KEY_FORMAT_ERROR.to_string()));
     };
-    if !mode_allowed(cfg, crate::config::Mode::Reserved2, &key) {
+    if !mode_allowed(cfg, crate::config::Mode::Mimic, &key) {
         return Err((403, "当前运行模式无权改动此会话".to_string()));
     }
     if silent_blocks_send(context, cfg, &key)? {
@@ -345,7 +345,7 @@ fn send_poke_inner(
             crate::safe_println!("[console] send-poke {key} 成功");
             crate::activity::append(
                 context,
-                &format!("{key} [reserved2] 工具拍一拍{}", if kind == "group" { format!(" -> {target}") } else { String::new() }),
+                &format!("{key} [mimic] 工具拍一拍{}", if kind == "group" { format!(" -> {target}") } else { String::new() }),
             );
             Ok((200, json!({ "ok": true, "key": key, "kind": kind, "targetUserId": if target.is_empty() { id_s.to_string() } else { target } })))
         }
@@ -854,7 +854,7 @@ fn try_forward_send(
             crate::activity::append(
                 context,
                 &format!(
-                    "{key} [reserved2] 已以合并转发发出长回复（{} 节点）",
+                    "{key} [mimic] 已以合并转发发出长回复（{} 节点）",
                     nodes.len()
                 ),
             );
@@ -1261,8 +1261,8 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
     crate::activity::append(
         context,
         &match flavor {
-            SendFlavor::Message => format!("{key} [reserved2] 工具通道已把本批消息合为一条并投递完毕，总计成功发出 {sent} 条（计划共 {count} 条）"),
-            SendFlavor::Burst => format!("{key} [reserved2] 工具通道已把本批消息拆为逐条气泡投递完毕，总计成功发出 {sent} 条（计划共 {count} 条）"),
+            SendFlavor::Message => format!("{key} [mimic] 工具通道已把本批消息合为一条并投递完毕，总计成功发出 {sent} 条（计划共 {count} 条）"),
+            SendFlavor::Burst => format!("{key} [mimic] 工具通道已把本批消息拆为逐条气泡投递完毕，总计成功发出 {sent} 条（计划共 {count} 条）"),
             SendFlavor::Direct => format!("{key} [send] 成功 {sent}/1 条：{}", crate::activity::slice(&messages[0], 80)),
         },
     );
@@ -1384,8 +1384,8 @@ fn burst_inner(context: &RuntimeContext, cfg: &Value, headers: &HashMap<String, 
             return Err((403, "工具未启用：qq_send_burst".to_string()));
         }
     }
-    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
-        return Err((403, "当前接口仅限 reserved2 模式调用".to_string()));
+    if current_mode_for(context)? != crate::config::Mode::Mimic {
+        return Err((403, "当前接口仅限 mimic 模式调用".to_string()));
     }
     if token.is_empty() {
         return Err((403, "处于二代仿真态调用该动作时，必须附带对应会话口令".to_string()));
@@ -1393,7 +1393,7 @@ fn burst_inner(context: &RuntimeContext, cfg: &Value, headers: &HashMap<String, 
     let Some((kind, id_s, _)) = parse_key(&key) else {
         return Err((400, KEY_FORMAT_ERROR.to_string()));
     };
-    if !mode_allowed(cfg, crate::config::Mode::Reserved2, &key) {
+    if !mode_allowed(cfg, crate::config::Mode::Mimic, &key) {
         return Err((403, "目标会话未被当前运行模式放行".to_string()));
     }
     if silent_blocks_send(context, cfg, &key)? {
@@ -1463,7 +1463,7 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
         .map(|n| n as i64);
     let key = format!("{}:{}", if is_private { "private" } else { "group" }, target_id);
     let mode = current_mode_for(context)?;
-    if mode == crate::config::Mode::Chat {
+    if mode == crate::config::Mode::ChatOnly {
         return Err((403, "该发件接口只在受控直连或二代仿真模式下开放使用".to_string()));
     }
     let doc = ConversationState::for_runtime(context).read_document()?;
@@ -1479,7 +1479,7 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
     if is_reply && !reply_present {
         return Err((400, "replyToMessageId 不能为空".to_string()));
     }
-    if mode == crate::config::Mode::Reserved2 && token.is_empty() {
+    if mode == crate::config::Mode::Mimic && token.is_empty() {
         return Err((403, "处于二代仿真态调用该动作时，必须附带对应会话口令".to_string()));
     }
     if !token.is_empty() && !agent_token_ok_for(context, &key, &token)? {
@@ -1930,19 +1930,14 @@ pub(super) fn route(caller: &front::VerifiedCaller, req: &Request) -> Option<(u1
 /// administrator fields (owner, allow-lists, activity).
 pub(super) fn finish_status(caller: &front::VerifiedCaller, cfg: &Value, mut payload: Value) -> Value {
     let context = &caller.context;
-    let mode = current_mode_for(context).unwrap_or_default();
-    let role = read_role_state(context).unwrap_or_else(|_| json!({}));
-    let role_name = role.get("role").cloned().unwrap_or(Value::Null);
-    let role_mode = role.get("mode").cloned().unwrap_or_else(|| json!("active"));
     if caller.is_agent() {
         return json!({
-            "mode": mode, "role": role_name, "roleMode": role_mode,
-            "socialV2Paused": payload.get("socialV2Paused").cloned().unwrap_or(json!(false)),
+            "mode": payload["mode"],
+            "role": payload["role"],
+            "roleMode": payload["roleMode"],
+            "socialV2Paused": payload["socialV2Paused"],
         });
     }
-    payload["mode"] = json!(mode);
-    payload["role"] = role_name;
-    payload["roleMode"] = role_mode;
     // Administrator-only: the summary carries other conversations' text.
     payload["activity"] = json!(crate::activity::tail(context, 100));
     let gateway = crate::gateway_health::published_status_for(context, cfg);
