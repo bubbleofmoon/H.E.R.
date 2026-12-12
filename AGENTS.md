@@ -6,7 +6,7 @@ Keep files used by the Rust runtime, build, tests, CI or agent workflow; memory 
 
 ## Public and vault
 
-- This repository, `bubbleofmoon/H.E.R.`, is where development happens: code, docs, agent docs, CI and issues. Every ticket merges through a pull request gated by the hosted checks workflow (CI first: `docs/agents/issue-tracker.md` "Pull requests and merging").
+- Develop in `bubbleofmoon/H.E.R.`. GitHub Issues tracks tickets and blockers (`#N` = ticket N). See `docs/agents/issue-tracker.md` for claims and merging.
 - `bubbleofmoon/H.E.R.-vault`, checked out at `C:/her-vault` (Linux `/root/her-vault`), is the vault: specs, raw validation evidence, `.scratch/`, bot memory, chat and session samples, the patched copy of SnowLuma's non-commercial code and production incident detail stay there. No vault material moves into this repository or its history, except the owner-approved default persona text (ADR 0002). Coordinators commit to the vault with the repository-level git identity set in the vault checkout by the owner, on both hosts: user name `bubbleofmoon` and the owner's GitHub noreply address.
 - A public ticket, comment or commit names vault files by path only. Post every issue, comment or pull-request body through `scripts/gh-public.sh` / `.ps1`, never a bare `gh` write (`docs/agents/issue-tracker.md`); `.githooks/pre-push` scans everything a push publishes.
 - The scan refuses secrets, digit runs of 7 or more without a reviewed exception, account-home paths and lines that look like quoted chat or session records. It prints a finding's kind and position, never the matched text. Fix the text; do not widen a rule.
@@ -23,18 +23,14 @@ Keep files used by the Rust runtime, build, tests, CI or agent workflow; memory 
 
 ## Agent workflow
 
-- Coordinator workflow, two-axis review, merge flow and GitHub API budget (`scripts/ci-wait.py`; never poll GitHub): `docs/agents/coordinator.md`.
-- Ticket work runs on `her/<n>-<slug>` branches cut from `origin/main` in `C:/her-wt/<ticket>` (never push directly to `main`, never force-push) and merges through CI-gated PRs (`checks.yml`).
+- Follow `docs/agents/coordinator.md` for two-axis review, merges and the GitHub API budget. Wait via `scripts/ci-wait.py`. Never poll GitHub.
+- Ticket work runs on `her/<n>-<slug>` branches cut from `origin/main` in `C:/her-wt/<ticket>` (never push directly to `main`, never force-push) and merges only through CI-gated PRs (`checks.yml`).
 - Hosted CI compiles, lints, formats and tests Rust; native build/test rules, `fmt-patch`/`clippy` handling and Windows shell notes live in `docs/agents/rust-validation.md`.
 - A case called "bounded" or "unlikely" is a finding: fix it or name a follow-up.
 - Stop only processes you started, by recorded PID and creation time, never by name or pattern. Replace scripts atomically via a temporary sibling move.
 - Keep ticket run artifacts under `C:/her-orch/<ticket>/`, never in the checkout.
-
-## Agent skills
-
-- Issues: GitHub Issues on the public repo `bubbleofmoon/H.E.R.` (issue `#N` = ticket `N`), see `docs/agents/issue-tracker.md`. GitHub owns ticket state and blockers.
 - Domain docs: single-context, `GLOSSARY.md` + `docs/adr/`, see `docs/agents/domain.md`.
-- Staged tracks (`implement-spec`): specs and task-graph indexes live in the vault at `C:/her-vault/.scratch/tracks/INDEX.md`; each track executes open GitHub issues on a CI-gated branch (`docs/agents/coordinator.md`).
+- Staged tracks (`implement-spec`): specs and task-graph indexes live in the vault at `C:/her-vault/.scratch/tracks/INDEX.md`; follow `docs/agents/coordinator.md` for integration branches.
 
 ## Child DOX Index
 
