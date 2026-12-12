@@ -28,6 +28,8 @@ pub enum AlertVerdict {
     SkipKeyWindow,
     /// The current hourly budget has been spent.
     SkipHourlyCap,
+    /// A retained fixture context cannot use the live notifier after its scenario ends.
+    ScenarioEnded,
 }
 
 impl AlertVerdict {
@@ -40,6 +42,7 @@ impl AlertVerdict {
             Self::Send => "send",
             Self::SkipKeyWindow => "key-window",
             Self::SkipHourlyCap => "hourly-cap",
+            Self::ScenarioEnded => "scenario-ended",
         }
     }
 }
@@ -177,7 +180,23 @@ fn admit(js: &mut AlertLimiter, notice: &mut AlertLimiter, memory: &mut AlertLim
     }
 }
 
-fn admit_global(budget: Budget, scope: &str, key: &str, now_ms: i64, limits: Limits) -> AlertVerdict {
+fn admit_with_limits(
+    context: &RuntimeContext,
+    budget: Budget,
+    scope: &str,
+    key: &str,
+    now_ms: i64,
+    limits: Limits,
+) -> AlertVerdict {
+    if let Some(binding) = &context.scenario {
+        let Some(scenario) = binding.upgrade() else {
+            return AlertVerdict::ScenarioEnded;
+        };
+        return scenario.alerts.limits[budget as usize]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .check_with(scope, key, now_ms, limits);
+    }
     let mut limiter = match budget {
         Budget::Js => shared_limiter(),
         Budget::Notice => notice_limiter(),
@@ -196,7 +215,7 @@ pub(crate) fn admit_notice(
     now_ms: i64,
 ) -> AlertVerdict {
     let limits = Limits::current(context, cfg);
-    admit_global(Budget::Notice, scope, key, now_ms, limits)
+    admit_with_limits(context, Budget::Notice, scope, key, now_ms, limits)
 }
 
 /// The dedupe key of an administrator message kind (`turn-error`, `not-accepted`, `blocked-reply`). It never equals the
@@ -499,6 +518,49 @@ fn deliver_private_with(
     }
 }
 
+const ALERT_QUEUE_CAPACITY: usize = 32;
+
+/// Only the evaluator owns the sender. Closing it drains accepted jobs while the
+/// scenario is still available to the delivery worker.
+pub(crate) struct ScenarioAlerts {
+    limits: [Mutex<AlertLimiter>; 3],
+    tx: tokio::sync::mpsc::WeakSender<PrivateJob>,
+}
+
+pub(crate) struct ScenarioOutbox {
+    tx: tokio::sync::mpsc::Sender<PrivateJob>,
+    worker: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+impl ScenarioOutbox {
+    pub(crate) fn start() -> (ScenarioAlerts, Self) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(ALERT_QUEUE_CAPACITY);
+        let alerts = ScenarioAlerts {
+            limits: Default::default(),
+            tx: tx.downgrade(),
+        };
+        let worker = tokio::spawn(async move {
+            let mut result = Ok(());
+            while let Some(job) = rx.recv().await {
+                match tokio::task::spawn_blocking(move || deliver_private(job)).await {
+                    Ok(true) => {}
+                    Ok(false) => result = Err("scenario alert delivery failed".to_owned()),
+                    Err(_) => result = Err("scenario alert delivery worker failed".to_owned()),
+                }
+            }
+            result
+        });
+        (alerts, Self { tx, worker })
+    }
+
+    pub(crate) async fn drain(self) -> Result<(), String> {
+        drop(self.tx);
+        self.worker
+            .await
+            .map_err(|_| "scenario alert queue failed")?
+    }
+}
+
 static OUTBOX: OnceLock<Outbox<PrivateJob>> = OnceLock::new();
 
 #[cfg(test)]
@@ -515,14 +577,28 @@ fn send_private_job(
     key: String,
     target: AlertTarget,
 ) -> bool {
-    let outbox = OUTBOX.get_or_init(|| Outbox::start(32, |job| { deliver_private(job); }));
-    let accepted = outbox.submit(PrivateJob {
+    let job = PrivateJob {
         context: context.clone(),
         owner,
         body,
         key: key.clone(),
         target,
-    });
+    };
+    let accepted = match &context.scenario {
+        Some(binding) => {
+            let Some(tx) = binding.upgrade().and_then(|s| s.alerts.tx.upgrade()) else {
+                return false;
+            };
+            tx.try_send(job).is_ok()
+        }
+        None => OUTBOX
+            .get_or_init(|| {
+                Outbox::start(ALERT_QUEUE_CAPACITY, |job| {
+                    deliver_private(job);
+                })
+            })
+            .submit(job),
+    };
     if !accepted {
         crate::safe_println!("[notify] 管理员通知队列已满，丢弃：{key}");
         note(context, &key, Outcome::Failed, "the alert queue is full; the message was dropped");
@@ -546,7 +622,8 @@ fn notify_with(
     };
     let now = crate::parity_clock::now_ms();
     let limits = Limits::current(context, cfg);
-    match admit_global(budget, &scope_of(context), dedupe_key, now, limits) {
+    match admit_with_limits(context, budget, &scope_of(context), dedupe_key, now, limits) {
+        AlertVerdict::ScenarioEnded => return false,
         AlertVerdict::Send => {}
         AlertVerdict::SkipKeyWindow => {
             crate::safe_println!("[notify] 跳过（{dedupe_key} {} 秒内已发过）", limits.window_secs);

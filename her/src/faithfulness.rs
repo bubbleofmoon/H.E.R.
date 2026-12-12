@@ -16,7 +16,7 @@ use crate::runtime::RuntimeContext;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -77,12 +77,21 @@ struct EvalOneBotState {
     private_sends: Vec<Value>,
 }
 
+/// Shared only by clones of one disposable runtime. Log writers themselves hold
+/// runtime contexts, so the link from a context back to its scenario must be weak.
+pub(crate) struct ScenarioContext {
+    pub(crate) alerts: crate::admin_alert::ScenarioAlerts,
+    pub(crate) writer: std::sync::OnceLock<Arc<crate::run_record::RunRecordWriter>>,
+}
+
 struct EvalServers {
+    scenario: Arc<ScenarioContext>,
     model_url: String,
     onebot_url: String,
     model_state: Arc<Mutex<EvalModelState>>,
     onebot_state: Arc<Mutex<EvalOneBotState>>,
-    stop: Arc<AtomicBool>,
+    listeners: tokio::task::JoinSet<Result<(), String>>,
+    alerts: crate::admin_alert::ScenarioOutbox,
 }
 
 impl EvalServers {
@@ -102,11 +111,19 @@ impl EvalServers {
         }
         self.lock_onebot().private_sends.clear();
     }
-}
 
-impl Drop for EvalServers {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+
+    async fn finish(mut self) -> Result<(), String> {
+        let mut result = self.alerts.drain().await;
+        self.listeners.abort_all();
+        while let Some(exit) = self.listeners.join_next().await {
+            match exit {
+                Err(e) if e.is_cancelled() => {}
+                Err(_) => result = result.and(Err("eval listener task failed".to_owned())),
+                Ok(status) => result = result.and(status),
+            }
+        }
+        result
     }
 }
 
@@ -218,6 +235,25 @@ fn extract_messages_joined_text(body: &Value) -> (String, bool) {
     (parts.join("\n"), is_summary)
 }
 
+// Own the connections in the listener future, so closing it drops even partial requests.
+async fn serve_fixture<F: std::future::Future<Output = ()>>(
+    listener: TcpListener,
+    respond: impl Fn(TcpStream) -> F,
+) -> Result<(), String> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+
+    let mut requests = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            connection = listener.accept() => {
+                let (socket, _) = connection.map_err(|e| format!("eval accept failed: {e}"))?;
+                requests.push(respond(socket));
+            }
+            _ = requests.next(), if !requests.is_empty() => {}
+        }
+    }
+}
+
 async fn start_eval_servers() -> Result<EvalServers, String> {
     let model_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -237,110 +273,93 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
 
     let model_state = Arc::new(Mutex::new(EvalModelState::default()));
     let onebot_state = Arc::new(Mutex::new(EvalOneBotState::default()));
-    let stop = Arc::new(AtomicBool::new(false));
+    let mut listeners = tokio::task::JoinSet::new();
 
     {
         let state = model_state.clone();
-        let stop_flag = stop.clone();
-        tokio::spawn(async move {
-            loop {
-                if stop_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                let accepted =
-                    tokio::time::timeout(Duration::from_millis(50), model_listener.accept()).await;
-                let Ok(Ok((mut socket, _))) = accepted else {
-                    continue;
+        listeners.spawn(serve_fixture(model_listener, move |mut socket| {
+            let state = state.clone();
+            async move {
+                let Some((_, raw_body)) = read_http_request(&mut socket).await else {
+                    return;
                 };
-                let state = state.clone();
-                tokio::spawn(async move {
-                    let Some((_, raw_body)) = read_http_request(&mut socket).await else {
-                        return;
-                    };
-                    let body: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
-                    let model = body
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or("eval-model")
-                        .to_string();
-                    let (joined_text, is_summary) = extract_messages_joined_text(&body);
-                    let failure_status = {
-                        let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.requests.push(CapturedModelRequest {
-                            model: model.clone(),
-                            joined_text,
-                            is_summary,
-                        });
-                        if let Some(pos) = guard.next_failures.iter().position(|(m, _)| m == &model)
-                        {
-                            guard.next_failures.remove(pos).map(|(_, code)| code)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(code) = failure_status {
-                        let err_body =
-                            json!({"error": {"message": "eval route failover", "type": "fixture"}})
-                                .to_string();
-                        write_http_json(&mut socket, code, &err_body).await;
-                        return;
-                    }
-                    if is_summary {
-                        write_model_sse(
-                            &mut socket,
-                            &model,
-                            "阿青和小夏在聊天，大家约好周末聚会和各自喜欢的饮品。",
-                            200,
-                        )
-                        .await;
+                let body: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+                let model = body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("eval-model")
+                    .to_string();
+                let (joined_text, is_summary) = extract_messages_joined_text(&body);
+                let failure_status = {
+                    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.requests.push(CapturedModelRequest {
+                        model: model.clone(),
+                        joined_text,
+                        is_summary,
+                    });
+                    if let Some(pos) = guard.next_failures.iter().position(|(m, _)| m == &model) {
+                        guard.next_failures.remove(pos).map(|(_, code)| code)
                     } else {
-                        write_model_sse(&mut socket, &model, "[SILENT]", 2500).await;
+                        None
                     }
-                });
+                };
+                if let Some(code) = failure_status {
+                    let err_body =
+                        json!({"error": {"message": "eval route failover", "type": "fixture"}})
+                            .to_string();
+                    write_http_json(&mut socket, code, &err_body).await;
+                    return;
+                }
+                if is_summary {
+                    write_model_sse(
+                        &mut socket,
+                        &model,
+                        "阿青和小夏在聊天，大家约好周末聚会和各自喜欢的饮品。",
+                        200,
+                    )
+                    .await;
+                } else {
+                    write_model_sse(&mut socket, &model, "[SILENT]", 2500).await;
+                }
             }
-        });
+        }));
     }
 
     {
         let state = onebot_state.clone();
-        let stop_flag = stop.clone();
-        tokio::spawn(async move {
-            loop {
-                if stop_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                let accepted =
-                    tokio::time::timeout(Duration::from_millis(50), onebot_listener.accept()).await;
-                let Ok(Ok((mut socket, _))) = accepted else {
-                    continue;
+        listeners.spawn(serve_fixture(onebot_listener, move |mut socket| {
+            let state = state.clone();
+            async move {
+                let Some((path, raw_body)) = read_http_request(&mut socket).await else {
+                    return;
                 };
-                let state = state.clone();
-                tokio::spawn(async move {
-                    let Some((path, raw_body)) = read_http_request(&mut socket).await else {
-                        return;
-                    };
-                    let body: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
-                    if path == "/send_private_msg" {
-                        state
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .private_sends
-                            .push(body);
-                    }
-                    let reply = json!({"status": "ok", "retcode": 0, "data": {"message_id": 9100}})
-                        .to_string();
-                    write_http_json(&mut socket, 200, &reply).await;
-                });
+                let body: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+                if path == "/send_private_msg" {
+                    state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .private_sends
+                        .push(body);
+                }
+                let reply =
+                    json!({"status": "ok", "retcode": 0, "data": {"message_id": 9100}}).to_string();
+                write_http_json(&mut socket, 200, &reply).await;
             }
-        });
+        }));
     }
 
+    let (alerts, outbox) = crate::admin_alert::ScenarioOutbox::start();
     Ok(EvalServers {
+        scenario: Arc::new(ScenarioContext {
+            alerts,
+            writer: Default::default(),
+        }),
         model_url: format!("http://127.0.0.1:{model_port}"),
         onebot_url: format!("http://127.0.0.1:{onebot_port}"),
         model_state,
         onebot_state,
-        stop,
+        listeners,
+        alerts: outbox,
     })
 }
 
@@ -674,7 +693,8 @@ fn setup_scenario_runtime(
     )
     .map_err(|e| e.to_string())?;
 
-    let ctx = RuntimeContext::from_root(scenario_dir).map_err(|e| e.to_string())?;
+    let mut ctx = RuntimeContext::from_root(scenario_dir).map_err(|e| e.to_string())?;
+    ctx.scenario = Some(Arc::downgrade(&servers.scenario));
 
     let created = crate::persona::create(
         &ctx,
@@ -754,11 +774,14 @@ fn seed_completed_rounds_for_compaction(
     key: &str,
     rounds: usize,
 ) -> Result<(), String> {
-    let db = rusqlite::Connection::open(ctx.data_dir().join("conversations.db"))
+    let mut db = rusqlite::Connection::open(ctx.data_dir().join("conversations.db"))
         .map_err(|e| e.to_string())?;
     db.busy_timeout(Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
-    let (session_id, template_turn_id): (String, String) = db
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let (session_id, template_turn_id): (String, String) = tx
         .query_row(
             "SELECT session_id, turn_id FROM events WHERE kind = 'user' ORDER BY seq DESC LIMIT 1",
             [],
@@ -769,7 +792,7 @@ fn seed_completed_rounds_for_compaction(
     let now = crate::turn_ledger::now_ms();
     for i in 0..rounds {
         let turn_id = format!("eval-seed-round-{i}-{template_turn_id}");
-        db.execute(
+        tx.execute(
             "INSERT INTO turns(id, session_id, conversation, profile, state, begun_ms, ended_ms)
              VALUES(?1, ?2, ?3, ?4, 'completed', ?5, ?6)",
             rusqlite::params![
@@ -790,18 +813,18 @@ fn seed_completed_rounds_for_compaction(
             "text": format!("收到第 {} 轮", i + 1)
         })
         .to_string();
-        db.execute(
+        tx.execute(
             "INSERT INTO events(session_id, turn_id, kind, payload, created_ms) VALUES(?1, ?2, 'user', ?3, ?4)",
             rusqlite::params![session_id, turn_id, user_payload, now - 9_000],
         )
         .map_err(|e| e.to_string())?;
-        db.execute(
+        tx.execute(
             "INSERT INTO events(session_id, turn_id, kind, payload, created_ms) VALUES(?1, ?2, 'assistant', ?3, ?4)",
             rusqlite::params![session_id, turn_id, asst_payload, now - 8_000],
         )
         .map_err(|e| e.to_string())?;
     }
-    Ok(())
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn simulate_compaction_drop(ctx: &RuntimeContext) -> Result<(), String> {
@@ -884,13 +907,13 @@ async fn run_single_scenario(
     eval_root: &Path,
     idx: usize,
     corpus: &FaithfulnessCorpus,
-    scenario: &CorpusScenario,
     servers: &EvalServers,
     persona_name: &str,
     core: &str,
     compact: Option<&str>,
     names: &[String],
 ) -> Result<ScenarioObservation, String> {
+    let scenario = &corpus.scenarios[idx];
     let scenario_dir = eval_root.join(format!("s-{idx}-{}", scenario.id));
     let (ctx, cfg, persona_id) = setup_scenario_runtime(
         &scenario_dir,
@@ -1216,6 +1239,50 @@ async fn run_single_scenario(
     Ok(obs)
 }
 
+struct Suite {
+    root: EvalRootGuard,
+    corpus: FaithfulnessCorpus,
+    name: String,
+    core: String,
+    compact: Option<String>,
+    names: Vec<String>,
+}
+
+impl Suite {
+    async fn run(&self, idx: usize) -> Result<ScenarioObservation, String> {
+        let servers = start_eval_servers().await?;
+        let result = run_single_scenario(
+            &self.root.path,
+            idx,
+            &self.corpus,
+            &servers,
+            &self.name,
+            &self.core,
+            self.compact.as_deref(),
+            &self.names,
+        )
+        .await;
+        servers.finish().await?;
+        result
+    }
+}
+
+async fn collect_evaluations<T>(
+    cases: impl Iterator<Item = impl std::future::Future<Output = Result<T, String>>>,
+) -> Result<Vec<T>, String> {
+    use futures_util::{stream, StreamExt};
+
+    // Keep all four slots useful even when an earlier scenario takes longer. Drain
+    // every case before dropping the root or returning the first error in corpus order.
+    let mut results = stream::iter(cases.enumerate())
+        .map(|(index, case)| async move { (index, case.await) })
+        .buffer_unordered(4)
+        .collect::<Vec<_>>()
+        .await;
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
 /// Evaluates a candidate persona version against a provided corpus and thresholds in a
 /// disposable isolated runtime root.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1246,33 +1313,28 @@ pub(crate) fn evaluate_persona_with_fixtures(
         return Ok(score_observations(thresholds, observations));
     }
 
-    let root_guard = EvalRootGuard::create()?;
-    let eval_root = root_guard.path.clone();
-    let corpus_owned = corpus.clone();
-    let name_owned = persona_name.to_string();
-    let core_owned = core.to_string();
-    let compact_owned = compact.map(str::to_string);
-    let names_owned = names.to_vec();
-
+    let suite = Arc::new(Suite {
+        root: EvalRootGuard::create()?,
+        corpus: corpus.clone(),
+        name: persona_name.to_owned(),
+        core: core.to_owned(),
+        compact: compact.map(str::to_owned),
+        names: names.to_vec(),
+    });
     let observations = crate::harness::routes::block_on_shared(async move {
-        let servers = start_eval_servers().await?;
-        let mut out = Vec::with_capacity(corpus_owned.scenarios.len());
-        for (idx, scenario) in corpus_owned.scenarios.iter().enumerate() {
-            let obs = run_single_scenario(
-                &eval_root,
-                idx,
-                &corpus_owned,
-                scenario,
-                &servers,
-                &name_owned,
-                &core_owned,
-                compact_owned.as_deref(),
-                &names_owned,
-            )
-            .await?;
-            out.push(obs);
-        }
-        Ok::<Vec<ScenarioObservation>, String>(out)
+        let cases = (0..suite.corpus.scenarios.len()).map(|idx| {
+            let suite = suite.clone();
+            async move {
+                // Each case does synchronous setup and SQLite work. Leave the shared
+                // runtime's two async workers available for the loopback endpoints.
+                tokio::task::spawn_blocking(move || {
+                    tokio::runtime::Handle::current().block_on(suite.run(idx))
+                })
+                .await
+                .map_err(|_| "persona scenario worker failed")?
+            }
+        });
+        collect_evaluations(cases).await
     })
     .map_err(|e| e.to_string())??;
 
@@ -1301,6 +1363,143 @@ pub(crate) fn verify_persona_version(
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[tokio::test]
+    async fn scenario_batch_overlaps_independent_cases_and_keeps_corpus_order() {
+        let ready = &tokio::sync::Notify::new();
+        let running = &std::cell::Cell::new(0);
+        let finished = &std::cell::Cell::new(0);
+        let release = &tokio::sync::Notify::new();
+        let cases = (0..12).map(|index| async move {
+            running.set(running.get() + 1);
+            assert!(running.get() <= 4, "exceeded the four-case limit");
+            if index == 0 {
+                release.notified().await;
+            } else if index < 4 {
+                ready.notified().await;
+            }
+            running.set(running.get() - 1);
+            finished.set(finished.get() + 1);
+            Ok(index)
+        });
+        let mut results = std::pin::pin!(collect_evaluations(cases));
+        assert!(futures_util::poll!(&mut results).is_pending());
+        assert_eq!(running.get(), 4);
+        ready.notify_waiters();
+        assert!(futures_util::poll!(&mut results).is_pending());
+        assert_eq!(
+            finished.get(),
+            11,
+            "a long first case must not waste the other three slots"
+        );
+        release.notify_one();
+        assert_eq!(results.await.unwrap(), (0..12).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn scenario_batch_drains_work_before_returning_the_first_error() {
+        let release = &tokio::sync::Notify::new();
+        let finished = &std::cell::Cell::new(false);
+        let cases = (0..2).map(|index| async move {
+            if index == 0 {
+                return Err("first".to_owned());
+            }
+            release.notified().await;
+            finished.set(true);
+            Err::<(), _>("second".to_owned())
+        });
+        let mut results = std::pin::pin!(collect_evaluations(cases));
+        assert!(
+            futures_util::poll!(&mut results).is_pending(),
+            "do not drop the fixture root while other work can use it"
+        );
+        release.notify_one();
+        assert_eq!(results.await.unwrap_err(), "first");
+        assert!(finished.get());
+    }
+
+    #[tokio::test]
+    async fn scenario_batch_releases_both_listeners_before_return() {
+        let servers = start_eval_servers().await.unwrap();
+        let endpoints = [servers.model_url.clone(), servers.onebot_url.clone()];
+        servers.finish().await.unwrap();
+        for url in endpoints {
+            let address = url.strip_prefix("http://").unwrap();
+            assert!(
+                TcpStream::connect(address).await.is_err(),
+                "loopback fixture still accepting after a scenario"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scenario_batch_keeps_alert_allowances_local_across_context_refresh() {
+        use crate::admin_alert::{admit_notice, AlertVerdict};
+        let root = EvalRootGuard::create().unwrap();
+        let corpus = load_default_corpus().unwrap();
+        let (name, core, compact, names) = load_xiaojingyu_fixture();
+        let now = crate::parity_clock::now_ms();
+        for index in 0..2 {
+            let servers = start_eval_servers().await.unwrap();
+            let dir = root.path.join(format!("case-{index}"));
+            let (ctx, mut cfg, _) = setup_scenario_runtime(
+                &dir,
+                &corpus,
+                &corpus.scenarios[0],
+                &servers,
+                &name,
+                &core,
+                compact.as_deref(),
+                &names,
+            )
+            .unwrap();
+            cfg["alerts"]["hourlyCap"] = json!(1);
+            std::fs::write(dir.join("config/config.json"), cfg.to_string()).unwrap();
+            let scope = dir.to_str().unwrap();
+            assert_eq!(
+                admit_notice(&ctx, &cfg, scope, "first", now),
+                AlertVerdict::Send,
+                "a previous evaluator must not spend this scenario's allowance"
+            );
+            let refreshed = ctx.refreshed().unwrap();
+            assert_eq!(
+                admit_notice(&refreshed, &cfg, scope, "second", now),
+                AlertVerdict::SkipHourlyCap,
+                "refresh must preserve the scenario's own hourly cap"
+            );
+            assert!(crate::admin_alert::notify_memory(
+                &ctx,
+                &cfg,
+                "synthetic",
+                "case"
+            ));
+            assert!(!crate::admin_alert::notify_memory(
+                &refreshed, &cfg, "other", "second"
+            ));
+            let writer = crate::recovery_log::writer(&ctx).unwrap();
+            assert!(Arc::ptr_eq(
+                &writer,
+                &crate::recovery_log::writer(&refreshed).unwrap()
+            ));
+            let record = Arc::downgrade(&writer);
+            drop(writer);
+            let onebot = servers.onebot_state.clone();
+            servers.finish().await.unwrap();
+            assert!(
+                record.upgrade().is_none(),
+                "a finished fixture retained its writer"
+            );
+            assert!(crate::recovery_log::writer(&refreshed).is_none());
+            assert_eq!(onebot.lock().unwrap().private_sends.len(), 1);
+            assert_eq!(
+                admit_notice(&refreshed, &cfg, scope, "late", now),
+                AlertVerdict::ScenarioEnded,
+            );
+            assert!(!crate::admin_alert::notify_memory(
+                &ctx, &cfg, "late", "late"
+            ));
+        }
+    }
 
     fn load_xiaojingyu_fixture() -> (String, String, Option<String>, Vec<String>) {
         let raw = include_str!("../tests/fixtures/persona/xiaojingyu-v1.json");
@@ -1490,8 +1689,7 @@ mod tests {
                 &names,
             )
             .unwrap();
-            let _ = ctx;
-            let ctx_without_console = RuntimeContext::from_root(&scenario_dir).unwrap();
+            let ctx_without_console = ctx.refreshed().unwrap();
             assert_eq!(ctx_without_console.console_port(), None);
             let key = scenario_conversation_key(&scenario);
             let token = crate::social_state::ensure_or_rotate(&ctx_without_console, &key, false)
@@ -1503,12 +1701,35 @@ mod tests {
             let turn = run_reserved2_turn(&ctx_without_console, &cfg, &key, &token, reason)
                 .await
                 .unwrap();
+            let db =
+                rusqlite::Connection::open(ctx_without_console.data_dir().join("conversations.db"))
+                    .unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER interrupt_seed BEFORE INSERT ON events
+                 WHEN NEW.kind='assistant' BEGIN SELECT RAISE(ABORT,'fixture interruption'); END;",
+            )
+            .unwrap();
+            let error =
+                seed_completed_rounds_for_compaction(&ctx_without_console, &key, 1).unwrap_err();
+            assert!(error.contains("fixture interruption"), "{error}");
+            let left: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM turns WHERE id LIKE 'eval-seed-%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                left, 0,
+                "an interrupted fixture must roll back the entire seed"
+            );
+            db.execute_batch("DROP TRIGGER interrupt_seed").unwrap();
             seed_completed_rounds_for_compaction(&ctx_without_console, &key, 1).unwrap();
-            let db = rusqlite::Connection::open(ctx_without_console.data_dir().join("conversations.db")).unwrap();
             let matches: i64 = db
                 .query_row("SELECT COUNT(*) FROM turns WHERE profile='reserved2'", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(matches, 2, "seed and admission must use the same durable harness profile");
+            servers.finish().await.unwrap();
             turn
         })
         .unwrap();
