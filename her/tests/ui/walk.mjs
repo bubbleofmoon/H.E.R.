@@ -466,7 +466,9 @@ export const walks = {
       const drawer = inspectorDrawer(page);
       await drawer.getByRole('button', { name: '复制人设' }).click();
       await drawer.getByPlaceholder('输入新人设名称…').fill('Fixture copy');
-      const dup = await click(page, drawer.getByRole('button', { name: '确定复制' }), 'POST', '/api/personas/duplicate');
+      const dup = await click(page, drawer.getByRole('button', { name: '确定复制' }),
+        'POST', '/api/personas/duplicate', 200, true,
+        req => assert.equal(req.postDataJSON().name, 'Fixture copy'));
       state.copy = dup.id;
       await drawer.getByRole('button', { name: '确定复制' }).waitFor({ state: 'hidden', timeout: 5000 });
       await drawer.getByRole('button', { name: '关闭抽屉' }).click();

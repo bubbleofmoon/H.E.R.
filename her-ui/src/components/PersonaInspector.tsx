@@ -116,8 +116,7 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
   const [savedDraft, setSavedDraft] = useState<PersonaDraft | null>(null);
   const [draft, setDraft] = useState<PersonaDraft | null>(null);
   const [aliasInput, setAliasInput] = useState('');
-  const [dupName, setDupName] = useState('');
-  const [dupOpen, setDupOpen] = useState(false);
+  const [dupName, setDupName] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
   const loadGenRef = useRef(0);
@@ -155,7 +154,6 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
           if (!preserveDraftIfDirty || !dirtyRef.current) {
             setDraft(nextSaved);
           }
-          setDupName(`${latest.name} 副本`);
         }
       } catch (err) {
         if (!mountedRef.current || gen !== loadGenRef.current) return;
@@ -357,7 +355,7 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
       const res = await duplicatePersona(personaId, targetName);
       if (!mountedRef.current) return;
       pushToast(`已复制人设「${targetName}」`, 'success');
-      setDupOpen(false);
+      setDupName(null);
       dirtyRef.current = false;
       setInspectorDirty(false);
       emitPersonaUpdated();
@@ -371,7 +369,7 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
 
   const handleDuplicate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const targetName = dupName.trim();
+    const targetName = dupName?.trim();
     if (!targetName || !isSingleLineWithin(targetName, 40)) {
       pushToast('副本名称不能为空，需为单行且不超过 40 个 UTF-16 字符', 'warn');
       return;
@@ -452,7 +450,7 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
     return <div className="p-4 text-compact text-fg-muted">正在加载人设详情…</div>;
   }
 
-  if (error || !detail || !draft) {
+  if (error || !detail || !savedDraft || !draft) {
     return (
       <div className="space-y-3 p-4 text-compact">
         <Callout tone="danger" role="alert">
@@ -506,7 +504,12 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
                 <Star className="h-3.5 w-3.5" />
                 {isDefault ? '取消全局默认' : '设为全局默认'}
               </Button>
-              <Button size="sm" variant="secondary" disabled={busy} onClick={() => setDupOpen((v) => !v)}>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busy}
+                onClick={() => setDupName(dupName === null ? `${savedDraft.name.trim()} 副本` : null)}
+              >
                 <Copy className="h-3.5 w-3.5" />
                 复制人设
               </Button>
@@ -516,7 +519,7 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
               </Button>
             </div>
 
-            {dupOpen && (
+            {dupName !== null && (
               <Card className="p-3">
                 <form className="flex items-center gap-2" onSubmit={(e) => void handleDuplicate(e)}>
                   <div className="min-w-0 flex-1">
