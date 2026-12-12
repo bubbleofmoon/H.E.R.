@@ -1881,37 +1881,30 @@ mod tests {
 
     #[tokio::test]
     async fn scenario_keeps_sparse_recall_without_using_the_live_embedding_runner() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let (_fixture, ordinary) = test_context();
-        let cfg = ordinary.load_config().unwrap();
         let key = "group:101";
         let query = "周末登山看日出以后我们去公园野餐和一起欣赏美丽的夕阳";
-        let id = {
-            let db = crate::memory::open_ready_for_runtime(&ordinary).unwrap();
-            crate::memory::write_memory(
-                &db,
-                &crate::memory::MemoryInput {
-                    owner_type: "session",
-                    owner_id: key,
-                    scope: "group",
-                    kind: "fact",
-                    subject: None,
-                    content: query,
-                    tags: None,
-                    source: "fixture",
-                    importance: 0.5,
-                },
-            )
-            .unwrap()
-        };
-        let loads = Arc::new(AtomicUsize::new(0));
-        let counter = loads.clone();
-        let _probe = crate::memory::install_fixture_embedding_loader(&ordinary, move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-            None
-        });
+        let db = crate::memory::open_ready_for_runtime(&ordinary).unwrap();
+        let id = crate::memory::write_memory(
+            &db,
+            &crate::memory::MemoryInput {
+                owner_type: "session",
+                owner_id: key,
+                scope: "group",
+                kind: "fact",
+                subject: None,
+                content: query,
+                tags: None,
+                source: "fixture",
+                importance: 0.5,
+            },
+        )
+        .unwrap();
+        // Reuse the prepared fixture without a restore guard during inference.
+        // Count synchronous selection, independent of worker scheduling.
+        let store = crate::memory::MemoryStore::from_connection(db, None);
+        let probe = crate::memory::install_fixture_embedding_loader(&ordinary, || None);
         let check = |ctx: &RuntimeContext| {
-            let store = crate::memory::open_store(ctx, &cfg).unwrap();
             let reader = store.for_reader(key);
             let hits = crate::memory::recall(&reader, query, Some((ctx, query)), 5, &[]).unwrap();
             assert!(hits.iter().any(|hit| hit.id == id));
@@ -1923,13 +1916,9 @@ mod tests {
         check(&local.refreshed().unwrap());
         servers.finish().await.unwrap();
         check(&local);
-        assert_eq!(
-            loads.load(Ordering::SeqCst),
-            0,
-            "evaluation loaded a process model"
-        );
+        assert_eq!(probe.lookups(), 0, "evaluation selected a process model");
         check(&ordinary);
-        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.lookups(), 1);
     }
 
     #[tokio::test]

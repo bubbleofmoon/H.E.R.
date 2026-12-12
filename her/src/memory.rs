@@ -495,7 +495,12 @@ mod fixture {
     use crate::runtime::RuntimeContext;
 
     type Encoder = fn(&[String]) -> Option<Vec<Vec<f32>>>;
-    static RUNNERS: LazyLock<Mutex<HashMap<PathBuf, DenseModel>>> =
+    struct FixtureModel {
+        model: DenseModel,
+        lookups: usize,
+    }
+
+    static RUNNERS: LazyLock<Mutex<HashMap<PathBuf, FixtureModel>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     static OPEN_COUNTS: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -532,6 +537,12 @@ mod fixture {
     }
 
     pub(crate) struct FixtureEncoder(PathBuf);
+
+    impl FixtureEncoder {
+        pub(crate) fn lookups(&self) -> usize {
+            RUNNERS.lock().unwrap()[&self.0].lookups
+        }
+    }
 
     impl Drop for FixtureEncoder {
         fn drop(&mut self) {
@@ -571,13 +582,16 @@ mod fixture {
         assert!(RUNNERS
             .lock()
             .unwrap()
-            .insert(path.clone(), model)
+            .insert(path.clone(), FixtureModel { model, lookups: 0 })
             .is_none());
         FixtureEncoder(path)
     }
 
     pub(super) fn model(context: &RuntimeContext) -> Option<DenseModel> {
-        RUNNERS.lock().unwrap().get(context.runtime_root()).cloned()
+        let mut runners = RUNNERS.lock().unwrap();
+        let fixture = runners.get_mut(context.runtime_root())?;
+        fixture.lookups += 1;
+        Some(fixture.model.clone())
     }
 }
 
