@@ -132,6 +132,13 @@ export async function openPage(page, origin, route, spec, token) {
   await page.waitForLoadState('networkidle').catch(() => {});
 }
 
+async function selectSlangBatch(page) {
+  const entry = page.getByRole('checkbox', { name: '选择黑话 reject-fixture', exact: true });
+  await usable(entry);
+  await page.getByRole('button', { name: '全选 / 取消 (0/1)', exact: true }).click();
+  assert(await entry.isChecked(), 'The batch must contain the restored fixture entry');
+}
+
 const tomorrow = () => {
   const d = new Date(Date.now() + 24 * 60 * 60 * 1000);
   const pad = n => String(n).padStart(2, '0');
@@ -140,6 +147,7 @@ const tomorrow = () => {
 
 const convRow = page => page.locator('table tbody tr').filter({ hasText: GROUP_KEY }).first();
 const inspectorDrawer = page => page.getByRole('complementary', { name: '右侧详情检视抽屉' });
+const personaCore = page => inspectorDrawer(page).getByLabel(/^人设核心 /);
 const settingCard = (page, key) => page.locator('main div.rounded-md, main div.rounded-lg')
   .filter({ has: page.locator('code, .font-mono', { hasText: key }) }).first();
 
@@ -428,14 +436,15 @@ export const walks = {
       await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     'edit-load': async ({ page }) => {
-      const row = page.getByText('Fixture persona').first();
+      const row = page.getByRole('cell', { name: 'Fixture persona', exact: true });
       await usable(row, true);
       await observe(page, 'GET', '/api/personas/item', () => row.click());
-      await usable(inspectorDrawer(page));
+      // The creation drawer may still have a read in flight when the row reopens.
+      await usable(personaCore(page), true);
     },
     'save-version': async ({ page }) => {
       const drawer = inspectorDrawer(page);
-      await drawer.locator('textarea').first().fill('Fixture persona (also known as Fixture persona v2): updated core persona for V3 UI walk with enough descriptive context so the compact form is strictly shorter.');
+      await personaCore(page).fill('Fixture persona (also known as Fixture persona v2): updated core persona for V3 UI walk with enough descriptive context so the compact form is strictly shorter.');
       await click(page, drawer.getByRole('button', { name: '保存为新版本' }), 'POST', '/api/personas/update');
     },
     versions: async ({ page }) => {
@@ -475,7 +484,7 @@ export const walks = {
       await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     delete: async ({ page }) => {
-      const copyRow = page.getByText('Fixture copy').first();
+      const copyRow = page.getByRole('cell', { name: 'Fixture copy', exact: true });
       await usable(copyRow, true);
       await observe(page, 'GET', '/api/personas/item', () => copyRow.click());
       const drawer = inspectorDrawer(page);
@@ -521,6 +530,8 @@ export const walks = {
     'suggestions-rules': async ({ page }) => {
       await page.getByLabel('每周自动次数上限').fill('4');
       await click(page, page.getByRole('button', { name: '恢复自动' }), 'POST', '/api/personas/auto-rules');
+      await usable(page.getByText('运行正常', { exact: true }));
+      await usable(page.getByText(/^本周自动：\d+ \/ 4$/));
     },
     'suggestions-approve': async ({ page }) => {
       const btn = page.getByRole('button', { name: '批准', exact: true }).first();
@@ -634,7 +645,7 @@ export const walks = {
     },
     'slang-batch-research': async ({ page }) => {
       await switchTab(page, '候选词');
-      await page.getByRole('button', { name: /全选 \/ 取消/ }).click();
+      await selectSlangBatch(page);
       // slang.enabled is false in fixture, so research cleanly returns 400.
       await allowHttpErrors(page, [400], () =>
         click(page, page.getByRole('button', { name: /研究已选|研究全部候选/ }).first(),
@@ -642,7 +653,7 @@ export const walks = {
     },
     'slang-batch-reject': async ({ page }) => {
       await switchTab(page, '候选词');
-      await page.getByRole('button', { name: /全选 \/ 取消/ }).click();
+      await selectSlangBatch(page);
       await click(page, page.getByRole('button', { name: '批量拒绝' }), 'POST', '/api/slang/batch-reject');
     },
     'slang-batch-confirm': async ({ page }) => {
@@ -650,7 +661,7 @@ export const walks = {
       const card = page.locator('div.rounded-md').filter({ hasText: 'reject-fixture' }).first();
       await click(page, card.getByRole('button', { name: /恢复为候选/ }).first(), 'PATCH', /^\/api\/slang\/[^/]+$/);
       await switchTab(page, '候选词');
-      await page.getByRole('button', { name: /全选 \/ 取消/ }).click();
+      await selectSlangBatch(page);
       await click(page, page.getByRole('button', { name: '批量确认' }), 'POST', '/api/slang/batch-confirm');
     },
     'slang-delete': async ({ page }) => {
@@ -660,7 +671,7 @@ export const walks = {
     },
     'slang-batch-delete': async ({ page }) => {
       await switchTab(page, '已确认');
-      await page.getByRole('button', { name: /全选 \/ 取消/ }).click();
+      await selectSlangBatch(page);
       await clickConfirm(page, page.getByRole('button', { name: '批量删除' }), 'POST', '/api/slang/batch-delete', 200, /删除|确认/);
     },
     'slang-extract': async ({ page }) => {
@@ -857,13 +868,15 @@ export const walks = {
     'v2-config': async ({ page }) => {
       const card = settingCard(page, 'reply.wakeQuietMs');
       const input = card.locator('input[type="number"]').first();
-      const saveBtn = page.getByRole('button', { name: '保存', exact: true });
-      await input.fill('3001');
-      await click(page, saveBtn, 'POST', '/api/settings/set');
-      await saveBtn.waitFor({ state: 'hidden', timeout: 8000 });
-      await input.fill('3000');
-      await click(page, saveBtn, 'POST', '/api/settings/set');
-      await saveBtn.waitFor({ state: 'hidden', timeout: 8000 });
+      // The caption changes while the setting and its refreshed baseline are still pending.
+      const saveBtn = page.getByRole('button', { name: /^保存(?:中…)?$/ });
+      for (const value of ['3001', '3000']) {
+        await input.fill(value);
+        await click(page, saveBtn, 'POST', '/api/settings/set');
+        await saveBtn.waitFor({ state: 'hidden' });
+        // A newer dashboard refresh can supersede the post-save read.
+        await page.waitForFunction(([el, saved]) => el.value === saved, [await input.elementHandle(), value]);
+      }
     },
     feedback: async ({ page }) => {
       await switchTab(page, '诊断日志');
