@@ -24,13 +24,13 @@ Keep files used by the Rust runtime, build, tests, CI or agent workflow; memory 
 ## Agent workflow
 
 - Follow `docs/agents/coordinator.md` for two-axis review, merges and the GitHub API budget. Wait via `scripts/ci-wait.py`. Never poll GitHub.
-- Ticket work runs on `her/<n>-<slug>` branches cut from `origin/main` in `C:/her-wt/<ticket>` (never push directly to `main`, never force-push) and merges only through CI-gated PRs (`checks.yml`).
+- Ordinary ticket branches (`her/<n>-<slug>` in `C:/her-wt/<ticket>`) start at `origin/main`. Merge all work through CI-gated PRs (`checks.yml`). Never push directly to `main` or force-push.
 - Hosted CI compiles, lints, formats and tests Rust; native build/test rules, `fmt-patch`/`clippy` handling and Windows shell notes live in `docs/agents/rust-validation.md`.
 - A case called "bounded" or "unlikely" is a finding: fix it or name a follow-up.
 - Stop only processes you started, by recorded PID and creation time, never by name or pattern. Replace scripts atomically via a temporary sibling move.
 - Keep ticket run artifacts under `C:/her-orch/<ticket>/`, never in the checkout.
 - Domain docs: single-context, `GLOSSARY.md` + `docs/adr/`, see `docs/agents/domain.md`.
-- Staged tracks (`implement-spec`): specs and task-graph indexes live in the vault at `C:/her-vault/.scratch/tracks/INDEX.md`; follow `docs/agents/coordinator.md` for integration branches.
+- Staged tracks (`implement-spec`): specs and task-graph indexes live in the vault at `C:/her-vault/.scratch/tracks/INDEX.md`; follow `docs/agents/coordinator.md` for integration branches and ticket readiness.
 
 ## Child DOX Index
 

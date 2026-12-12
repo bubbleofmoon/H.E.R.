@@ -2,13 +2,14 @@
 
 - **Source of truth:** `bubbleofmoon/H.E.R.` GitHub Issues (`#N` = ticket `N`; `gh issue view <n> --comments -R bubbleofmoon/H.E.R.`). Read newest comments and linked vault spec (`C:/her-vault/.scratch/...`) before claiming.
 - **Public-text rule:** every issue/PR/comment body, title, or non-vocabulary label goes through `scripts/gh-public.ps1` / `scripts/gh-public.sh` (`scan-public.py` + `gitleaks`). Never run bare `gh issue create|comment|edit --body/--body-file`, `gh pr create|comment|edit --body/--body-file`, or `gh api -f body=...`. Never `@`-mention usernames in GitHub comments. Refusals print `KIND path:line` only; fix text instead of widening exceptions (for reviewed `Cargo.lock` or `package-lock.json` checksum updates, use `python -I scripts/lockfile-exceptions.py <lockfile>`). Avoid full 40-char commit SHAs in public prose — hex SHAs can contain 7+ consecutive digits and trigger `gh-public` (use short SHAs or `<commit>` placeholders). Name vault/orchestration paths (`C:/her-vault/.scratch/...`, `C:/her-orch/<ticket>/`) by path only; never quote logs, chats, session ids, tokens or account numbers.
-- **Claiming & closing:** ready = open, no `in-progress`, all native `blocked_by` dependencies closed. Claim via `gh issue edit <n> -R bubbleofmoon/H.E.R. --add-label in-progress` and keep through merge (release if pausing idle). Done = PR merged + scanned closing comment linking PR and its `/checks` tab (never raw numeric Actions run IDs, which trigger the 7+ digit scan), `KNOWN RED` lines and evidence paths, removing `in-progress` (partial merge keeps issue open noting remainder).
+- **Readiness** requires an open ticket without `in-progress` and all native `blocked_by` dependencies closed. For staged tracks, check the [same-track exception](coordinator.md#staged-tracks-implement-spec) against the integration branch before claiming.
+- **Claim** with `gh issue edit <n> -R bubbleofmoon/H.E.R. --add-label in-progress`. Keep the label through merge or release it when pausing. Post a scanned closing comment with the PR and its `/checks` link, `KNOWN RED` lines and evidence paths. Omit numeric run IDs. Remove the label and close the resolved issue. Leave partial work open with the remainder noted.
 - **CI:** hosted `.github/workflows/checks.yml` gates merges (`docs/agents/rust-validation.md`); local gates own native/elevated/production checks. Fork PRs need maintainer approval; never attach self-hosted runners.
 
 ## Pull requests and merging
 
 Coordinator only:
-1. Branch `her/<n>-<slug>` from `origin/main` in `C:/her-wt/<n>`. Pre-PR: `git fetch origin`, run `python -I scripts/merge-check.py`, merge `origin/main`.
+1. Use the branch base in `docs/agents/coordinator.md`. Before opening the PR, fetch and merge `origin/main` and run `python -I scripts/merge-check.py` per that guide.
 2. Push via hooks only if remote branch lacks exact head; create PR via `scripts/gh-public.ps1 --body-file <body.md> pr create --repo bubbleofmoon/H.E.R. --title "<n>: <summary>"` (body uses `Refs #<n>`, not `Closes`, lists plan/report paths and any added known-red).
 3. Gate on two-axis `code-review` + hosted `checks` on head commit + required native checks.
 4. Merge only when head contains current `origin/main` and all non-skipped `checks` jobs (`changes`, `scans`, `checks-gate`, plus `lint` when `code=true`) are `SUCCESS` (`tests-windows` skips on PRs and runs on `main` pushes; ignore `quick`; docs-only PRs matching Markdown outside `her/src/`, `her/tests/`, `her-memory/src/`, `her-memory/tests/`, `her-ui/` set `code=false` and still require `changes`/`scans`/`checks-gate` `SUCCESS`). Unlisted failures must be fixed or proven flake via 1 `gh run rerun <run-id> --failed -R bubbleofmoon/H.E.R.` (keep both links).
@@ -17,7 +18,7 @@ Coordinator only:
 
 ## Ready queries
 
-Read-only helper (Git Bash / POSIX Bash; stops on API error):
+This read-only Git Bash / POSIX helper lists ordinary ready issues and stops on API errors. It cannot check a local integration branch.
 
 ```bash
 ready_issues() {
