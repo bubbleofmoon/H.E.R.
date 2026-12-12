@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { emitPersonaUpdated } from '../api/her';
 import { InspectorTarget } from '../catalog/navigation';
 import { ConsoleProvider, useConsole } from '../stores/consoleStore';
 import { InspectorDrawer } from './InspectorDrawer';
@@ -18,6 +19,122 @@ const InspectorProbe: React.FC<{ target: InspectorTarget }> = ({ target }) => {
     </div>
   );
 };
+
+describe('Persona copy name', () => {
+  let savedName: string;
+  let afterSave: Promise<void> | undefined;
+  const copies: unknown[] = [];
+
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/');
+    afterSave = undefined;
+    savedName = 'Original';
+    copies.length = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname === '/api/auth/status') {
+        return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
+      }
+      if (url.pathname === '/api/personas/update') {
+        savedName = JSON.parse(String(init?.body)).name;
+        return Response.json({ ok: true, id: 'p1', version: 2, activeVersion: 2 });
+      }
+      if (url.pathname === '/api/personas/item') {
+        await afterSave;
+        const id = url.searchParams.get('id');
+        const name = id === 'p1' ? savedName : 'Other';
+        return Response.json({
+          ok: true,
+          budgets: { coreTokens: 2000, compactTokens: 500 },
+          persona: { id, activeVersion: 1, versions: [{ name, version: 1, core: 'Core' }] },
+        });
+      }
+      if (url.pathname === '/api/personas/duplicate') {
+        copies.push(JSON.parse(String(init?.body)));
+        return Response.json({ ok: true, id: 'copy' });
+      }
+      return Response.json({ ok: true, personas: [], overrides: {} });
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function drawer(id: string) {
+    return (
+      <ConsoleProvider>
+        <InspectorProbe target={{ kind: 'persona', id }} />
+      </ConsoleProvider>
+    );
+  }
+
+  const toggle = () => fireEvent.click(screen.getByRole('button', { name: '复制人设' }));
+  const submit = () => fireEvent.click(screen.getByRole('button', { name: '确定复制' }));
+
+  it.each(['My copy', ''])('keeps a pending edit of "%s" when a refresh completes', async (name) => {
+    render(drawer('p1'));
+    fireEvent.click(screen.getByText('open'));
+    await screen.findByDisplayValue('Original');
+    toggle();
+    const field = screen.getByLabelText('副本名称');
+    expect(field).toHaveValue('Original 副本');
+
+    savedName = 'Renamed';
+    act(() => emitPersonaUpdated());
+    fireEvent.change(field, { target: { value: name } });
+    await screen.findByDisplayValue('Renamed');
+    expect(field).toHaveValue(name);
+    submit();
+    if (name) {
+      await screen.findByDisplayValue('Other');
+      expect(copies).toEqual([{ id: 'p1', name }]);
+    } else {
+      expect(copies).toEqual([]);
+      expect(screen.getByLabelText('副本名称')).toHaveValue('');
+    }
+  });
+
+  it('suggests the saved name before its refresh arrives', async () => {
+    render(drawer('p1'));
+    fireEvent.click(screen.getByText('open'));
+    const original = await screen.findByDisplayValue('Original');
+    fireEvent.change(original, { target: { value: 'Saved  ' } });
+    let finish!: () => void;
+    afterSave = new Promise<void>((resolve) => { finish = resolve; });
+    fireEvent.click(screen.getByRole('button', { name: '保存为新版本' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '复制人设' })).toBeEnabled());
+    expect(savedName).toBe('Saved');
+    toggle();
+    expect(screen.getByLabelText('副本名称')).toHaveValue('Saved 副本');
+    await act(async () => finish());
+    await screen.findByDisplayValue('Saved');
+  });
+
+  it('resets a canceled name on reopen and switch, and confirms a dirty switch to the copy', async () => {
+    const view = render(drawer('p1'));
+    fireEvent.click(screen.getByText('open'));
+    await screen.findByDisplayValue('Original');
+    toggle();
+    fireEvent.change(screen.getByLabelText('副本名称'), { target: { value: 'Discard' } });
+    toggle();
+    expect(screen.queryByLabelText('副本名称')).toBeNull();
+    toggle();
+    expect(screen.getByLabelText('副本名称')).toHaveValue('Original 副本');
+    view.rerender(drawer('p2'));
+    fireEvent.click(screen.getByText('open'));
+    const other = await screen.findByDisplayValue('Other');
+    expect(screen.queryByLabelText('副本名称')).toBeNull();
+    fireEvent.change(other, { target: { value: 'Unsaved' } });
+    toggle();
+    expect(screen.getByLabelText('副本名称')).toHaveValue('Other 副本');
+    submit();
+    const confirm = await screen.findByRole('button', { name: '复制并切换' });
+    expect(copies).toEqual([]);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(copies).toEqual([{ id: 'p2', name: 'Other 副本' }]));
+  });
+});
 
 describe('InspectorDrawer Ctrl+S save integration', () => {
   beforeEach(() => {
