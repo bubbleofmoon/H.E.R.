@@ -413,7 +413,7 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
     expect(ttsSelect).toBeDisabled();
     expect(ttsSelect.options[0].text).toContain('当前开启');
     expect(screen.getAllByText(/需先接入会话才可修改此项/).length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText(/reserved2）、chat 和 closed-agent 会话/)).toBeInTheDocument();
+    expect(screen.getByText(/mimic）、chatonly 和 closed-agent 会话/)).toBeInTheDocument();
   });
 
   it('displays out-of-chain stored route in the selector and distinguishes storedNone from global firstRoute', async () => {

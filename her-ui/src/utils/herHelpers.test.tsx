@@ -76,8 +76,8 @@ describe('parseSettingDraftForSave & settingValuesEqual & isSettingDraftDirty', 
     const sttLocalized = localizeSettingItem(
       makeSetting({ key: 'voiceTranscription.enabled', label: 'EN', hint: 'EN hint', kind: { type: 'switch' } }),
     );
-    expect(sttLocalized.hint).toContain('reserved2');
-    expect(sttLocalized.hint).toContain('chat');
+    expect(sttLocalized.hint).toContain('mimic');
+    expect(sttLocalized.hint).toContain('chatonly');
     expect(sttLocalized.hint).toContain('closed-agent');
 
     const idListItem = makeSetting({ key: 'allow.groups', kind: { type: 'id list' } });

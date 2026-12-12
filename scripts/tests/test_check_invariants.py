@@ -56,6 +56,18 @@ class InvariantCheckTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("Invariant scan: 0 findings", done.stdout)
 
+    def test_flags_canonical_and_legacy_mode_comparisons_in_both_directions(self):
+        mod = load_module()
+        for mode in ("chatonly", "chat", "mimic", "reserved2", "simulation", "closed-agent", "reserved"):
+            with self.subTest(mode=mode):
+                self.write_src(
+                    "her/src/handler.rs",
+                    f'fn a(m: &str) -> bool {{ m == "{mode}" }}\n'
+                    f'fn b(m: &str) -> bool {{ "{mode}" != m }}\n',
+                )
+                findings = mod.scan_repository(self.tmp)
+                self.assertEqual(sum("mode-string-comparison:" in f for f in findings), 2, findings)
+
     def test_flags_violations_outside_allowlists(self):
         mod = load_module()
         self.write_src(

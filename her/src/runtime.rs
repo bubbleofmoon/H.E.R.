@@ -111,7 +111,7 @@ pub(crate) struct AuthorityGuard<'a> {
 thread_local! {
     pub(crate) static APPEND_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str, &[u8]) -> Result<(), String>>>> = std::cell::RefCell::new(None);
     pub(crate) static APPEND_IO_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str) -> std::io::Result<()>>>> = std::cell::RefCell::new(None);
-    pub(crate) static MODE_READ_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::new(None);
+    pub(crate) static MODE_READ_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(std::time::Duration)>>> = std::cell::RefCell::new(None);
 }
 
 #[cfg(test)]
@@ -648,7 +648,7 @@ impl RuntimeContext {
         if relative == "mode.json" {
             MODE_READ_TEST_HOOK.with(|hook| {
                 if let Some(cb) = hook.borrow_mut().as_mut() {
-                    cb();
+                    cb(wait);
                 }
             });
         }
@@ -1253,12 +1253,26 @@ impl RuntimeContext {
     }
 
     pub fn load_config(&self) -> Result<Value, &'static str> {
-        let raw = match self.load_config_document() {
-            Ok(raw) => raw,
-            Err(ConfigReadError::Invalid) => return Err("runtime config is invalid"),
-            Err(ConfigReadError::Unavailable(message)) => return Err(message),
-        };
-        self.normalized_config(&raw)
+        self.load_config_in_mode(None)
+    }
+
+    /// Store writers that already checked the mode use that same snapshot for
+    /// the owner override. Reading it again can wait under the writer gate.
+    pub(crate) fn load_config_in_mode(&self, selected: Option<crate::config::Mode>) -> Result<Value, &'static str> {
+        self.normalized_in_mode(&self.config_for_normalization()?, selected)
+    }
+
+    fn config_for_normalization(&self) -> Result<Value, &'static str> {
+        self.load_config_document().map_err(|error| match error {
+            ConfigReadError::Invalid => "runtime config is invalid",
+            ConfigReadError::Unavailable(message) => message,
+        })
+    }
+
+    /// Console credentials are independent of the live owner override. Verify
+    /// the stored configuration and settings without waiting on a mode switch.
+    pub(crate) fn load_console_proof_config(&self) -> Result<Value, &'static str> {
+        self.validated_config(&self.config_for_normalization()?)
     }
 
     /// Load the effective view with the detailed store error for the local operator.
@@ -1289,6 +1303,10 @@ impl RuntimeContext {
 
     /// The normalization `load_config` applies to the overlaid configuration document of a selected runtime.
     pub(crate) fn normalized_config(&self, raw: &Value) -> Result<Value, &'static str> {
+        self.normalized_in_mode(raw, None)
+    }
+
+    fn validated_config(&self, raw: &Value) -> Result<Value, &'static str> {
         if !raw.is_object() {
             return Err("runtime config is invalid");
         }
@@ -1299,14 +1317,21 @@ impl RuntimeContext {
         crate::settings::resolve_config(&mut config);
         crate::backup::Settings::from_config(self.runtime_root(), &config)
             .map_err(|_| "backup destination is invalid or inside install-root releases, deps or runtime")?;
+        Ok(config)
+    }
+
+    fn normalized_in_mode(&self, raw: &Value, selected: Option<crate::config::Mode>) -> Result<Value, &'static str> {
+        let mut config = self.validated_config(raw)?;
         // The live closed-agent process mirrors DSH's qq-mode owner override here so the
         // console and the turn worker enforce the same current administrator policy.
-        let closed = self
-            .read_optional_text(RuntimeArea::Data, "mode.json")?
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.get("mode").and_then(Value::as_str).and_then(crate::config::Mode::parse))
-            == Some(crate::config::Mode::ClosedAgent);
-        if closed {
+        let mode = match selected {
+            Some(mode) => Some(mode),
+            None => self
+                .read_optional_text(RuntimeArea::Data, "mode.json")?
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get("mode").and_then(Value::as_str).and_then(crate::config::Mode::parse)),
+        };
+        if mode == Some(crate::config::Mode::ClosedAgent) {
             if let Some(doc) = self
                 .read_optional_text(RuntimeArea::Data, "closed-agent-owner.json")?
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())

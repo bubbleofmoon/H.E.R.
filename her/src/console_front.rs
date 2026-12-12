@@ -2181,8 +2181,8 @@ fn v2_agent_global_gates(
         return Some((403, "二代社交功能已停用，禁止调用 v2 工具".to_string()));
     }
     match current_mode_for(context) {
-        Ok(crate::config::Mode::Reserved2) => None,
-        Ok(_) => Some((403, "当前接口仅限 reserved2 模式调用".to_string())),
+        Ok(crate::config::Mode::Mimic) => None,
+        Ok(_) => Some((403, "当前接口仅限 mimic 模式调用".to_string())),
         Err((status, message)) => Some((status, message)),
     }
 }

@@ -836,10 +836,15 @@ export const walks = {
 
   behavior: {
     mode: async ({ page }) => {
-      await page.getByLabel('选择运行模式').selectOption('chat');
-      await click(page, page.getByRole('button', { name: '应用运行模式' }), 'POST', '/api/mode');
-      await page.getByLabel('选择运行模式').selectOption('reserved2');
-      await click(page, page.getByRole('button', { name: '应用运行模式' }), 'POST', '/api/mode');
+      const select = page.getByLabel('选择运行模式');
+      for (const mode of ['chatonly', 'mimic']) {
+        await select.selectOption(mode);
+        await click(page, page.getByRole('button', { name: '应用运行模式' }), 'POST', '/api/mode',
+          200, true, req => assert.equal(req.postDataJSON().mode, mode));
+        await page.locator('header').getByText(mode, { exact: true }).waitFor({ state: 'visible' });
+        await page.waitForFunction(el => !el.disabled, await select.elementHandle());
+        assert.equal(await select.inputValue(), mode);
+      }
     },
     silent: async ({ page }) => {
       await click(page, page.getByRole('button', { name: /silent · 静默观察/ }), 'POST', '/api/role-mode');

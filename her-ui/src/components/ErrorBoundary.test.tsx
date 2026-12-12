@@ -37,7 +37,7 @@ function stubAuthenticatedConsoleFetch() {
         });
       }
       if (url.startsWith('/api/status')) {
-        return jsonResponse({ ok: true, mode: 'reserved2', socialV2Paused: false });
+        return jsonResponse({ ok: true, mode: 'mimic', socialV2Paused: false });
       }
       if (url.startsWith('/api/pending')) {
         return jsonResponse({ ok: true, pending: [] });

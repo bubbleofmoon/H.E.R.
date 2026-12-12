@@ -505,7 +505,7 @@ describe('ConsoleProvider signOut live-poll guard', () => {
         }
         if (url === '/api/status') {
           if (logoutStarted) statusCallsAfterLogoutStart += 1;
-          return new Response(JSON.stringify({ ok: true, mode: 'reserved2', socialV2Paused: false }), {
+          return new Response(JSON.stringify({ ok: true, mode: 'mimic', socialV2Paused: false }), {
             status: 200,
             headers: { 'content-type': 'application/json' },
           });

@@ -166,7 +166,7 @@ async fn reserved2_response_after_cap(response: String, recall: bool) -> (Rig, R
         media: Vec::new(), profile: "reserved2".into(),
         route: ModelRoute::for_conversation(&rig.context, &rig.cfg, key).unwrap(),
         deadline: Duration::from_secs(10),
-        tools: Tools::capture(&rig.context, &rig.cfg, crate::config::Mode::Reserved2, key, &rig.generation).unwrap(),
+        tools: Tools::capture(&rig.context, &rig.cfg, crate::config::Mode::Mimic, key, &rig.generation).unwrap(),
         limits: rig.limits(),
     }, TurnDelivery { reserved2_budget: Some(budget), recalled, ..Default::default() }).unwrap();
     let (_, result) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, turn.wait()) })

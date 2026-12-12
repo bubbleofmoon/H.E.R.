@@ -1,4 +1,5 @@
 import { apiRequest } from './client';
+import { canonicalMode } from '../utils/participationMode';
 
 export interface SnowlumaHealth {
   connected: boolean;
@@ -369,13 +370,15 @@ export interface ModelRoutesResponse {
 }
 
 export async function fetchStatusDetail(): Promise<StatusDetail> {
-  return apiRequest<StatusDetail>('/api/status', { method: 'GET' });
+  const status = await apiRequest<StatusDetail>('/api/status', { method: 'GET' });
+  return { ...status, mode: canonicalMode(status.mode || 'mimic') };
 }
 
 export async function saveMode(
-  mode: string,
+  selected: string,
   closedAgentPreset?: string,
 ): Promise<{ ok: boolean; mode: string; closedAgentPreset?: string }> {
+  const mode = canonicalMode(selected);
   const body =
     mode === 'closed-agent'
       ? { mode, closedAgentPreset: closedAgentPreset ?? '' }

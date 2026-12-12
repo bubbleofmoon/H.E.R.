@@ -707,6 +707,29 @@ async fn handover_prepare_excludes_system_instructions_and_protected_briefing_se
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn chatonly_preset_named_mimic_does_not_start_a_wake_after_compaction() {
+    let mut rig = rig("chatonly-profile", rotating(json!({})), |_| Ok("聊天摘要".into())).await;
+    rig.seed(1..=5, long_prompt, json!({"captured_usage":{"prompt_tokens":30_000}}));
+    rig.sleep(10);
+    rig.turn("checkpoint", "现在回复", answer("好的", 30_000)).await;
+    assert_eq!(rig.events("checkpoint").len(), 1);
+    let mut request = rig.request("chat-only", "普通聊天");
+    rig.cfg["allow"] = json!({"private":[8808]});
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    std::fs::write(rig.root.join("data/mode.json"), r#"{"mode":"chatonly"}"#).unwrap();
+    // A wake identity audit would detect a damaged library and try to rebuild the briefing.
+    std::fs::write(rig.root.join("data/personas.json"), "{bad").unwrap();
+    request.profile = "mimic".into();
+    request.tools = Tools::capture(&rig.context, &rig.cfg, crate::config::Mode::ChatOnly, OWNER, &rig.generation).unwrap();
+    let server = serve(rig.model.clone(), vec![answer("收到", 100)]);
+    let mut turn = Harness::open(&rig.context).unwrap().admit(request).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), turn.wait()).await.unwrap();
+    assert!(rig.events("wake_briefing").is_empty(), "a chat preset cannot select wake behavior");
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn seam2_compaction_and_idle_rotation_record_dated_events() {
     let rig = rig("compaction-events", rotating(json!({})), |_| {
         Ok(concat!(

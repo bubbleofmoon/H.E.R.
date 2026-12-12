@@ -165,7 +165,7 @@ pub(super) fn hold(
     baseline: &Value,
     previous_sent: Option<i64>,
 ) -> Result<Option<Value>, (u16, String)> {
-    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
+    if current_mode_for(context)? != crate::config::Mode::Mimic {
         return Ok(None);
     }
     send_guard_for(context, cfg, key, epoch, policy, tool)?;

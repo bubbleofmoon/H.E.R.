@@ -14,15 +14,15 @@ use serde_json::Value;
 /// One row of the mode-profile table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Profile {
-    /// `chat` mode: groups and every private chat but the owner's.
+    /// `chatonly` mode: groups and every private chat but the owner's.
     Chat,
-    /// `chat` mode: the owner's private chat.
+    /// `chatonly` mode: the owner's private chat.
     OwnerPrivate,
     /// `closed-agent` mode (the Admin agent): only the owner's private chat.
     ClosedAgent,
-    /// `reserved2` mode: groups and every private chat but the owner's.
+    /// `mimic` mode: groups and every private chat but the owner's.
     Reserved2,
-    /// `reserved2` mode: the owner's private chat.
+    /// `mimic` mode: the owner's private chat.
     Reserved2Owner,
     /// The nightly digest's menu. The digest runs as a tool-less one-shot job (`harness/one_shot.rs`), so this row
     /// is not used yet.
@@ -34,7 +34,7 @@ pub(crate) enum Profile {
     SlangLearner,
 }
 
-/// `chat` mode offers no QQ tool but the status read: the bridge relays replies, and the console
+/// `chatonly` mode offers no QQ tool but the status read: the bridge relays replies, and the console
 /// refuses the direct sends, the legacy reads, the image lookup and the reserved2 tools there.
 const CHAT: &[&str] = &[
     "qq_status",
@@ -213,12 +213,12 @@ impl Profile {
         use crate::config::Mode;
         let owner = crate::chat::is_owner_key(cfg, conversation);
         match mode {
-            Mode::Chat if owner => Some(Self::OwnerPrivate),
-            Mode::Chat => Some(Self::Chat),
+            Mode::ChatOnly if owner => Some(Self::OwnerPrivate),
+            Mode::ChatOnly => Some(Self::Chat),
             Mode::ClosedAgent if owner => Some(Self::ClosedAgent),
             Mode::ClosedAgent => None,
-            Mode::Reserved2 if owner => Some(Self::Reserved2Owner),
-            Mode::Reserved2 => Some(Self::Reserved2),
+            Mode::Mimic if owner => Some(Self::Reserved2Owner),
+            Mode::Mimic => Some(Self::Reserved2),
         }
     }
 

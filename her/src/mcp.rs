@@ -211,11 +211,11 @@ pub(crate) fn discovered_tools_for_runtime(
     } else {
         let has_owner = crate::config::owner_id(cfg).is_some();
         match mode {
-            Mode::Chat if has_owner => Some(Profile::OwnerPrivate),
-            Mode::Chat => Some(Profile::Chat),
+            Mode::ChatOnly if has_owner => Some(Profile::OwnerPrivate),
+            Mode::ChatOnly => Some(Profile::Chat),
             Mode::ClosedAgent if has_owner => Some(Profile::ClosedAgent),
-            Mode::Reserved2 if has_owner => Some(Profile::Reserved2Owner),
-            Mode::Reserved2 => Some(Profile::Reserved2),
+            Mode::Mimic if has_owner => Some(Profile::Reserved2Owner),
+            Mode::Mimic => Some(Profile::Reserved2),
             Mode::ClosedAgent => None,
         }
     };

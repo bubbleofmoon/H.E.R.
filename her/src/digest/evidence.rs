@@ -46,7 +46,7 @@ pub(super) struct Batch {
 
 pub(super) fn space(context: &RuntimeContext) -> Result<&'static str, String> {
     match crate::social_state::mode_checked(context) {
-        Ok(crate::config::Mode::Reserved2) => Ok("msg"),
+        Ok(crate::config::Mode::Mimic) => Ok("msg"),
         Ok(_) => Ok("inbound"),
         Err(error) => Err(error.into_http().1),
     }

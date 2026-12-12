@@ -47,7 +47,7 @@ fn wake_budget_batch_checks_ceiling_and_wait_before_committing() {
     assert_eq!(status, 400, "a wait-only write must preserve an explicit cap: {reply}");
     assert_eq!(
         reply["error"],
-        "reserved2 turn budget is invalid: turnHardCapMs must be an integer at least the pre-sleep observation plus the wait's quiet extension plus 30000 ms"
+        "mimic turn budget is invalid: turnHardCapMs must be an integer at least the pre-sleep observation plus the wait's quiet extension plus 30000 ms"
     );
     assert_eq!(audit_rows(&root), rows);
     assert_eq!(stored_config(&root), before);

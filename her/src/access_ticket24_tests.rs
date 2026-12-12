@@ -285,7 +285,7 @@ fn ticket24_revoking_a_conversation_without_records_ends_its_epoch() {
     std::fs::write(root.0.join("config/config.json"), serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     assert!(crate::social_state::access_allowed(
         &context.load_config().unwrap(),
-        crate::config::Mode::Reserved2,
+        crate::config::Mode::Mimic,
         unknown
     ));
     let before = crate::turn_ledger::reset_count(&context, unknown).unwrap();
@@ -294,7 +294,7 @@ fn ticket24_revoking_a_conversation_without_records_ends_its_epoch() {
     assert_eq!(status, 200, "{reply}");
     assert!(!crate::social_state::access_allowed(
         &context.load_config().unwrap(),
-        crate::config::Mode::Reserved2,
+        crate::config::Mode::Mimic,
         unknown
     ));
     assert!(crate::turn_ledger::reset_count(&context, unknown).unwrap() > before, "a queued job of {unknown} (allow-all, no records) would survive the narrowing");

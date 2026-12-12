@@ -567,7 +567,7 @@ pub(crate) fn is_decision_route_throttled(
 }
 
 fn decision_mode_eligible(context: &RuntimeContext, cfg: &Value) -> bool {
-    crate::social_state::mode_checked(context) == Ok(crate::config::Mode::Reserved2)
+    crate::social_state::mode_checked(context) == Ok(crate::config::Mode::Mimic)
         && crate::config::social_v2_enabled(cfg)
 }
 

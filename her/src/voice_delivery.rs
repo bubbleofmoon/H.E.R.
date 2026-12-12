@@ -870,9 +870,9 @@ pub(crate) fn list_voices(
         if !crate::config::social_v2_enabled(cfg) {
             return Err((403, "二代社交功能已停用，禁止调用 v2 工具".to_string()));
         }
-        if mode_checked(context).map_err(SocialError::into_http)? != crate::config::Mode::Reserved2
+        if mode_checked(context).map_err(SocialError::into_http)? != crate::config::Mode::Mimic
         {
-            return Err((403, "当前接口仅限 reserved2 模式调用".to_string()));
+            return Err((403, "当前接口仅限 mimic 模式调用".to_string()));
         }
         if !token_ok(context, key, token).map_err(SocialError::into_http)? {
             return Err((403, "agent token 无效".to_string()));
@@ -1051,7 +1051,7 @@ fn reserved2_voice_guard(
         return Err(cancelled());
     }
     let mode = mode_checked(context).map_err(|_| cancelled())?;
-    if mode != crate::config::Mode::Reserved2 || !access_allowed(cfg, mode, key) {
+    if mode != crate::config::Mode::Mimic || !access_allowed(cfg, mode, key) {
         return Err(cancelled());
     }
     if silent_blocks_send(context, cfg, key).map_err(|_| cancelled())? {
@@ -1516,8 +1516,8 @@ fn admit_ai_voice(
         return Err(err(403, "二代社交功能已停用，禁止调用 v2 工具"));
     }
     match mode_checked(context).map_err(SocialError::into_http) {
-        Ok(crate::config::Mode::Reserved2) => {}
-        Ok(_) => return Err(err(403, "仅在 reserved2 模式下开放此端点")),
+        Ok(crate::config::Mode::Mimic) => {}
+        Ok(_) => return Err(err(403, "仅在 mimic 模式下开放此端点")),
         Err((status, message)) => return Err(err(status, message)),
     }
     if token.is_empty() {
@@ -1548,7 +1548,7 @@ fn admit_ai_voice(
             "会话标识格式有误，群聊需写 group:<群ID>，单聊需写 private:<账号>",
         ));
     };
-    if id <= 0 || !access_allowed(cfg, crate::config::Mode::Reserved2, &key) {
+    if id <= 0 || !access_allowed(cfg, crate::config::Mode::Mimic, &key) {
         return Err(err(403, "目标会话未被当前运行模式放行"));
     }
     let storage_key = match canonical_key(&key) {

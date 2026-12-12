@@ -231,12 +231,12 @@ fn isolated_console_preserves_config_aliases() {
 }
 
 #[test]
-fn simulation_alias_is_the_reserved2_gate() {
+fn simulation_alias_is_the_mimic_gate() {
     let target = unique_dir("runtime-config");
     write_runtime(&target);
     let body = json!({ "key": format!("group:{GROUP}"), "messages": ["synthetic"] });
 
-    // data/mode.json says "simulation": the reserved2 gate passes, so the next check is the agent token.
+    // data/mode.json says "simulation": the mimic gate passes, so the next check is the agent token.
     {
         let console = Console::start(&target);
         let (status, text) = http(
@@ -254,7 +254,7 @@ fn simulation_alias_is_the_reserved2_gate() {
         );
     }
 
-    // A chat mode is still rejected by the reserved2 gate.
+    // A chat mode is still rejected by the mimic gate.
     fs::write(target.join("data/mode.json"), r#"{"mode":"chat"}"#).unwrap();
     let console = Console::start(&target);
     let (status, text) = http(
@@ -267,7 +267,7 @@ fn simulation_alias_is_the_reserved2_gate() {
     .unwrap();
     assert_eq!(status, 403);
     assert!(
-        text.contains("当前接口仅限 reserved2 模式调用"),
+        text.contains("当前接口仅限 mimic 模式调用"),
         "chat must fail the gate: {text}"
     );
 }

@@ -1,9 +1,11 @@
 //! Live selected-runtime owner of the existing wake driver. Turns run independently of ingress.
 use crate::{
     chat, inbound, inbound_text,
-    runtime::{RuntimeArea, RuntimeContext},
+    runtime::RuntimeContext,
     session, social_state, turn_engine, wake_sm,
 };
+#[cfg(test)]
+use crate::runtime::RuntimeArea;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -89,7 +91,7 @@ struct Active {
     previous: Value,
     at: i64,
     token: String,
-    mode_stamp: String,
+    mode_stamp: Option<social_state::ModeStamp>,
     control: turn_engine::TurnControl,
 }
 
@@ -359,7 +361,7 @@ pub struct Hub {
     /// Batches whose claim detected suspension after the tick read its settings.
     suspended_claims: HashSet<String>,
     groups: Vec<String>,
-    mode_stamp: String,
+    mode_stamp: Option<social_state::ModeStamp>,
     /// `social-v2.json` `resetEpoch`: a console whole reset (`POST /api/socialV2/reset`).
     reset_stamp: Value,
     held: HashMap<String, String>,
@@ -404,11 +406,8 @@ impl Hub {
         journal: inbound::SharedJournal,
         groups: Vec<String>,
     ) -> Self {
-        let mode_stamp = context
-            .read_optional_text(RuntimeArea::Data, "mode.json")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        // Without an initial stamp, the first successful adoption invalidates any old work.
+        let mode_stamp = social_state::mode_stamp(context).ok();
         let slang = crate::slang_learn::SlangLearning::new(context);
         #[cfg(test)]
         let slang_catch_up = slang.start_catch_up();
@@ -486,7 +485,7 @@ impl Hub {
         if self.lookups.is_none() {
             match chat::onebot_of(&self.context, cfg) {
                 Ok(ob) => self.lookups = Some(chat::Lookups::new(ob)),
-                Err(error) => println!("[reserved2] OneBot lookups unavailable: {error}"),
+                Err(error) => println!("[mimic] OneBot lookups unavailable: {error}"),
             }
         }
         let (kind, conv) = key.split_once(':').unwrap_or(("", key));
@@ -603,7 +602,7 @@ impl Hub {
                     self.rearm_pending.remove(&key);
                 }
                 Err(error) => {
-                    println!("[reserved2] {key} provisional sleep rearm failed: {error}");
+                    println!("[mimic] {key} provisional sleep rearm failed: {error}");
                 }
             }
         }
@@ -649,7 +648,7 @@ impl Hub {
                 self.tokens.insert(key.to_string(), token);
             }
             Ok(None) => {}
-            Err(error) => println!("[reserved2] {key} turn cap cancellation failed: {error}"),
+            Err(error) => println!("[mimic] {key} turn cap cancellation failed: {error}"),
         }
     }
 
@@ -829,7 +828,7 @@ impl Hub {
             }
             let key = outcome.canonical_scope.clone();
             let pre_ok = social_state::mode_checked(&self.context)
-                == Ok(crate::config::Mode::Reserved2)
+                == Ok(crate::config::Mode::Mimic)
                 && crate::config::social_v2_enabled(cfg)
                 && crate::harness::decision::active_route_id(cfg).as_deref()
                     == Some(outcome.route_id.as_str())
@@ -1027,7 +1026,7 @@ impl Hub {
     fn log_schedule_error(&mut self, what: &str, error: &crate::schedule::StoreError, now: i64) {
         if now.saturating_sub(self.schedule_log_at) >= 60_000 {
             self.schedule_log_at = now;
-            println!("[reserved2] schedule {what}: {}", error.message());
+            println!("[mimic] schedule {what}: {}", error.message());
         }
     }
 
@@ -1140,10 +1139,19 @@ impl Hub {
             .map(|(key, _)| key.clone())
             .collect();
         let zone = crate::local_time::configured_zone(cfg);
-        match store.claim_due(now, &zone, |key| idle.contains(key)) {
+        // Claiming a one-shot also marks it done. Check the revision inside the
+        // schedule update, before this tick can consume work for another mode.
+        let eligible = std::cell::OnceCell::new();
+        match store.claim_due(now, &zone, |key| {
+            idle.contains(key) && *eligible.get_or_init(|| {
+                social_state::mode_stamp_now(&self.context).is_ok_and(|current| {
+                    current.mode == crate::config::Mode::Mimic && self.mode_stamp.as_ref() == Some(&current)
+                })
+            })
+        }) {
             Ok(items) => {
                 for item in items {
-                    println!("[reserved2] {} 日程提醒到期（{}）", item.conversation, item.id);
+                    println!("[mimic] {} 日程提醒到期（{}）", item.conversation, item.id);
                     let reason = format!("{}{}", crate::schedule::REMINDER_REASON, item.id);
                     self.ready.push((item.conversation, reason));
                 }
@@ -1156,13 +1164,8 @@ impl Hub {
         crate::append_runtime_json_line(&self.context, name, value).map_err(|e| e.to_string())
     }
 
-    async fn adopt_mode(&mut self, _cfg: &Value, now: i64) -> Result<(), String> {
-        let raw = self
-            .context
-            .read_optional_text(RuntimeArea::Data, "mode.json")
-            .map_err(|e| e.to_string())?;
-        social_state::validate_mode_text(raw.as_deref()).map_err(|e| e.to_string())?;
-        let stamp = raw.unwrap_or_default();
+    async fn adopt_mode(&mut self, _cfg: &Value, now: i64) -> Result<social_state::ModeStamp, String> {
+        let stamp = social_state::mode_stamp(&self.context)?;
         let reset = self.state()?["resetEpoch"].clone();
         if reset != self.reset_stamp {
             self.drop_everything(now).await?;
@@ -1173,9 +1176,14 @@ impl Hub {
                 &json!({"ts":now,"reason":"socialV2-reset","action":"invalidated"}),
             )?;
         }
-        if stamp != self.mode_stamp {
+        self.adopt_selection(&stamp, now).await?;
+        Ok(stamp)
+    }
+
+    async fn adopt_selection(&mut self, stamp: &social_state::ModeStamp, now: i64) -> Result<(), String> {
+        if self.mode_stamp.as_ref() != Some(stamp) {
             self.drop_everything(now).await?;
-            self.mode_stamp = stamp;
+            self.mode_stamp = Some(stamp.clone());
             self.record(
                 "logs/rbridge-live.jsonl",
                 &json!({"ts":now,"reason":"mode-changed","action":"invalidated"}),
@@ -1184,7 +1192,8 @@ impl Hub {
         Ok(())
     }
 
-    pub async fn handle(
+    #[cfg(test)]
+    async fn handle(
         &mut self,
         ev: &crate::Event,
         raw: &str,
@@ -1193,8 +1202,9 @@ impl Hub {
         nick: &str,
         cards: &HashMap<i64, String>,
     ) -> Result<(), String> {
-        let cfg = self.context.load_config().map_err(|e| e.to_string())?;
-        self.handle_with_config(cfg, ev, raw, replayed, self_id, nick, cards).await
+        let routed = social_state::mode_stamp(&self.context)?;
+        let cfg = self.context.load_config_in_mode(Some(routed.mode)).map_err(|e| e.to_string())?;
+        self.handle_with_config(cfg, &routed, ev, raw, replayed, self_id, nick, cards).await
     }
 
     /// #192 (F3): `handle` with the configuration the caller read for this event: the main loop reads it once, holds
@@ -1203,6 +1213,7 @@ impl Hub {
     pub async fn handle_with_config(
         &mut self,
         cfg: Value,
+        routed: &social_state::ModeStamp,
         ev: &crate::Event,
         raw: &str,
         replayed: bool,
@@ -1210,7 +1221,7 @@ impl Hub {
         nick: &str,
         cards: &HashMap<i64, String>,
     ) -> Result<(), String> {
-        self.adopt_mode(&cfg, crate::now_ms() as i64).await?;
+        let adopted = self.adopt_mode(&cfg, crate::now_ms() as i64).await?;
         self.refresh_recovered(&cfg, crate::now_ms() as i64).await?;
         let key = match (ev.post_type.as_str(), ev.message_type.as_str()) {
             ("message", "group") => ev.group_id.map(|id| format!("group:{id}")),
@@ -1256,9 +1267,12 @@ impl Hub {
         {
             return Ok(());
         }
-        // Messages with no words of their own that do not quote the bot (e.g. quoting someone else or whitespace)
-        // are settled without storage.
-        if !is_poke && plain.is_empty() && !quote_self {
+        // Settle stale receipts before handling owner commands or starting voice preflight.
+        // A message without words or a quote of the bot is also settled without storage.
+        if adopted.mode != crate::config::Mode::Mimic || &adopted != routed
+            || (!is_poke && plain.is_empty() && !quote_self)
+            || &social_state::mode_stamp(&self.context)? != routed
+        {
             self.journal.mark_handled(vec![inbound_key], now).await?;
             return Ok(());
         }
@@ -1272,9 +1286,10 @@ impl Hub {
                 let key_copy = key.clone();
                 let user_copy = uid_str.clone();
                 let plain_copy = plain.clone();
+                let admitted = routed.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
                     crate::schedule::resolve_owner_approval_command(
-                        &ctx, &cfg_copy, &key_copy, &user_copy, &plain_copy,
+                        &ctx, &cfg_copy, &admitted, &key_copy, &user_copy, &plain_copy,
                     )
                 })
                 .await
@@ -1283,9 +1298,10 @@ impl Hub {
                     self.journal.mark_handled(vec![inbound_key], now).await?;
                     let ctx = self.context.clone();
                     let reply_key = key.clone();
+                    let admitted = routed.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         crate::chat::send_owner_approval_reply(
-                            &ctx, &cfg, &reply_key, &uid_str, &reply,
+                            &ctx, &cfg, &admitted, &reply_key, &uid_str, &reply,
                         );
                     })
                     .await;
@@ -1354,7 +1370,7 @@ impl Hub {
         let full = if is_poke { None } else { inbound_text::stored_full_text(&text, inbound_text::full_text_cap(&cfg)) };
         let (media, forward_ids) = crate::forward_fmt::collect_segment_meta(ev.message.as_array().map(Vec::as_slice).unwrap_or(&[]));
         // Private messages store sender as `'私聊'` (display names apply only to groups);
-        // `record_reserved2_incoming` adds `ownerLabel` for the owner (`String(cfg.ownerQQ ?? '')`).
+        // `record_mimic_incoming` stores `ownerLabel` for the owner (`String(cfg.ownerQQ ?? '')`).
         let stored_sender = if !is_poke && key.starts_with("private:") { "私聊".to_string() } else { sender.clone() };
         let owner_id = crate::config::owner_id(&cfg);
         let is_owner = owner_id.is_some_and(|id| ev.user_id.is_some_and(|u| u == id.as_i64()));
@@ -1367,7 +1383,7 @@ impl Hub {
         // Bridge hint for the model, classified against the conversation before this message.
         // An unreadable state only loses the exchange evidence; the message is still recorded.
         let before = self.state().unwrap_or_else(|error| {
-            println!("[reserved2] {key} 来信归类读取会话失败（按无交流记录处理）：{error}");
+            println!("[mimic] {key} 来信归类读取会话失败（按无交流记录处理）：{error}");
             Value::Null
         });
         let poke = is_poke.then(|| ev.target_id == Some(self_id));
@@ -1384,8 +1400,12 @@ impl Hub {
         if let Some(ref record) = immediate_record {
             message["voiceTranscript"] = crate::voice_stt::transcript_record_to_json(record);
         }
-        let seq =
-            social_state::record_reserved2_incoming(&self.context, &cfg, &key, &inbound_key, message)?;
+        let Some(seq) = social_state::record_mimic_incoming(
+            &self.context, &cfg, routed, &key, &inbound_key, message,
+        )? else {
+            self.journal.mark_handled(vec![inbound_key], now).await?;
+            return Ok(());
+        };
         if !stt_pending
             && ev.post_type == "message"
             && ev.message_type == "group"
@@ -1407,11 +1427,11 @@ impl Hub {
                 crate::activity::append(
                     &self.context,
                     &if muted {
-                        format!("{key} [reserved2] 当前所在群聊正处于禁言阶段，消息已记入待阅档案而暂不唤起：{preview}")
+                        format!("{key} [mimic] 当前所在群聊正处于禁言阶段，消息已记入待阅档案而暂不唤起：{preview}")
                     } else if state["paused"] == true {
-                        format!("{key} [reserved2] 当前会话的自动处理处于暂停状态，来信仅作留存记档而暂不唤起：{preview}")
+                        format!("{key} [mimic] 当前会话的自动处理处于暂停状态，来信仅作留存记档而暂不唤起：{preview}")
                     } else {
-                        format!("{key} [reserved2] 收到一则新的会话来信，已经顺手记入未读待办列表以便稍后处理：{preview}")
+                        format!("{key} [mimic] 收到一则新的会话来信，已经顺手记入未读待办列表以便稍后处理：{preview}")
                     },
                 );
             }
@@ -1461,7 +1481,7 @@ impl Hub {
                 self.ensure_driver_with_store(&cfg, &key, conv, now, init_cfg, &mut mem);
             }
             if !is_poke && !replayed {
-                crate::activity::append(&self.context, &format!("{key} [reserved2] 收到一则新的会话来信，已经顺手记入未读待办列表以便稍后处理：{preview}"));
+                crate::activity::append(&self.context, &format!("{key} [mimic] 收到一则新的会话来信，已经顺手记入未读待办列表以便稍后处理：{preview}"));
             }
             let replace_stale = self.stt_holds.get(&key).is_some_and(|hold| hold.token != token);
             if replace_stale {
@@ -1488,7 +1508,7 @@ impl Hub {
         self.evaluate_inbound_wake(&cfg, conv, in_turn, &inbound, now).await?;
 
         if !is_poke && !replayed {
-            crate::activity::append(&self.context, &format!("{key} [reserved2] 收到一则新的会话来信，已经顺手记入未读待办列表以便稍后处理：{preview}"));
+            crate::activity::append(&self.context, &format!("{key} [mimic] 收到一则新的会话来信，已经顺手记入未读待办列表以便稍后处理：{preview}"));
         }
         Ok(())
     }
@@ -1847,7 +1867,7 @@ impl Hub {
                     &active.admitted_token(),
                 ) {
                     println!(
-                        "[reserved2] {} preemption revocation failed: {error}",
+                        "[mimic] {} preemption revocation failed: {error}",
                         inbound.key
                     );
                 }
@@ -1863,7 +1883,7 @@ impl Hub {
                     Ok(None) => {}
                     Err(error) => {
                         println!(
-                            "[reserved2] {} preemption cancellation failed: {error}",
+                            "[mimic] {} preemption cancellation failed: {error}",
                             inbound.key
                         )
                     }
@@ -2013,7 +2033,7 @@ impl Hub {
         // An unreadable ledger cannot prove that an attached turn ended.
         let Ok(turns) = crate::turn_ledger::read_turns(&self.context) else { return Ok(()) };
         let mut running = HashMap::new();
-        if social_state::mode_checked(&self.context) == Ok(crate::config::Mode::Reserved2)
+        if social_state::mode_checked(&self.context) == Ok(crate::config::Mode::Mimic)
             && !doc.paused()
         {
             for turn in turns.iter().filter(|t| t.reattaching && t.state.is_open()) {
@@ -2082,13 +2102,13 @@ impl Hub {
     pub async fn tick(&mut self, nick: &str, self_id: i64) -> Result<(), String> {
         let now = crate::now_ms() as i64;
         let cfg = self.context.load_config().map_err(|e| e.to_string())?;
-        self.adopt_mode(&cfg, now).await?;
+        let tick_stamp = self.adopt_mode(&cfg, now).await?;
         self.refresh_recovered(&cfg, now).await?;
         self.drain_rollback_pending();
         self.drain_rearm_pending(&cfg);
         let mut state = self.state()?;
         let suspended = social_state::mode_checked(&self.context)
-            != Ok(crate::config::Mode::Reserved2)
+            != Ok(crate::config::Mode::Mimic)
             || state["paused"] == true
             || !crate::config::social_v2_enabled(&cfg);
         #[cfg(test)]
@@ -2125,7 +2145,7 @@ impl Hub {
         }
         self.drain_stt(&cfg, now).await?;
         state = self.state()?;
-        if social_state::mode_checked(&self.context) == Ok(crate::config::Mode::Reserved2)
+        if social_state::mode_checked(&self.context) == Ok(crate::config::Mode::Mimic)
             && state["paused"] != true
             && crate::config::social_v2_enabled(&cfg)
         {
@@ -2333,12 +2353,21 @@ impl Hub {
             .map(|(k, _)| k.clone())
             .collect();
         for key in ended {
+            // The mode may have changed while this tick was processing ingress. Retire
+            // old drivers before consuming a timer or replaying any of their work.
+            let mode_res = social_state::mode_stamp(&self.context);
+            if let Ok(current) = &mode_res {
+                self.adopt_selection(current, now).await?;
+            }
             // Observe publication again before releasing the wake or replaying queued work.
             let (state, owned) = self.observe_turn_epoch(&key)?;
             let active = &self.active[&key];
-            if owned && active.route() == turn_engine::TurnRoute::ExpiredBeforeAdmission
+            if owned && active.mode_stamp == self.mode_stamp
+                && active.route() == turn_engine::TurnRoute::ExpiredBeforeAdmission
                 && active.reason == "timeout" && active.previous["wakeConfig"]["sleepUntil"].is_string()
             {
+                // Leave this finished task collectable if the current mode cannot be verified.
+                mode_res.as_ref().map_err(|error| error.message().to_string())?;
                 // A wake refused at the gate never got to consume its durable timer claim.
                 let token = crate::conversation_state::SocialDocument::from_value(state.clone())
                     .ok()
@@ -2354,7 +2383,11 @@ impl Hub {
                 Ok(ended) => ended,
                 Err(error) => return Err(error.to_string()),
             };
-            println!("[reserved2] {key} turn ended: {:?}", outcome.disposition);
+            if self.mode_stamp != active.mode_stamp {
+                self.journal.mark_handled(active.inbound, now).await?;
+                continue;
+            }
+            println!("[mimic] {key} turn ended: {:?}", outcome.disposition);
             // TurnEngine already wrote the turn-error line and notified the administrator when ending in a model error.
             let model_error = outcome.is_model_error();
             let is_ok = outcome.is_completed();
@@ -2367,16 +2400,14 @@ impl Hub {
                 .map(str::to_string);
             let unsubmitted = outcome.is_unsubmitted();
             let token_res = social_state::token(&self.context, &key);
-            let mode_res = social_state::mode_checked(&self.context);
             let current_token = token_res
                 .as_ref()
                 .ok()
                 .and_then(|t| t.as_deref())
                 .unwrap_or("")
                 .to_string();
-            let in_scope = mode_res.as_ref().is_ok_and(|m| *m == crate::config::Mode::Reserved2)
-                && social_state::inbound_admitted(&cfg, &key)
-                && self.mode_stamp == active.mode_stamp;
+            let in_scope = mode_res.as_ref().is_ok_and(|current| current.mode == crate::config::Mode::Mimic)
+                && social_state::inbound_admitted(&cfg, &key);
             let still_valid = in_scope && current_token == admitted_token;
             let owned_token = current_token == admitted_token
                 || active.control.minted_token().as_deref() == Some(current_token.as_str());
@@ -2387,7 +2418,7 @@ impl Hub {
                 if completed_in_scope {
                     social_state::rearm_observation_sleep(&self.context, &cfg, &key, &current_token, now)?;
                 }
-                println!("[reserved2] observation budget ended; keeping wake config");
+                println!("[mimic] observation budget ended; keeping wake config");
             }
             let mut completed_turn_ended_at = None;
             if completed_in_scope {
@@ -2431,7 +2462,6 @@ impl Hub {
                 || retry_exhausted
                 || (held && had_inbound);
             let transient_read_drop = (token_res.is_err() || mode_res.is_err())
-                && self.mode_stamp == active.mode_stamp
                 && social_state::inbound_admitted(&cfg, &key)
                 && !is_ok
                 && unsubmitted;
@@ -2470,7 +2500,7 @@ impl Hub {
                     &active.previous,
                     retire_token.as_deref(),
                 ) {
-                    println!("[reserved2] {key} turn rollback failed: {error}");
+                    println!("[mimic] {key} turn rollback failed: {error}");
                 }
                 if held && !had_inbound {
                     self.remember_timeout_deadline(&key, &active.reason, &active.previous);
@@ -2480,6 +2510,11 @@ impl Hub {
             self.journal
                 .mark_handled(active.inbound.clone(), now)
                 .await?;
+            if let Err(error) = mode_res {
+                // Provisional claims remain in rearm_pending until a valid mode is published.
+                println!("[mimic] {key} deferring wake scheduling: {}", error.message());
+                return Ok(());
+            }
             if retry {
                 let attempt = {
                     let failures = self.failures.entry(key.clone()).or_default();
@@ -2610,6 +2645,11 @@ impl Hub {
                 }
             }
         }
+        // A finished turn may have forced us to adopt a new revision. Its
+        // drivers and pending requests need a fresh state snapshot.
+        if self.mode_stamp.as_ref() != Some(&tick_stamp) {
+            return Ok(());
+        }
         if !self.held.is_empty() {
             let turns = crate::turn_ledger::read_turns(&self.context)?;
             let released: Vec<String> = self
@@ -2644,12 +2684,12 @@ impl Hub {
             if !self.taken(&key) {
                 continue;
             }
-            let Some(reason) = social_state::take_admin_wake(&self.context, &key)? else {
-                println!("[reserved2] {key} 手动唤醒已失效（令牌代际已变），丢弃");
+            let Some(reason) = social_state::take_admin_wake(&self.context, &key, &tick_stamp)? else {
+                println!("[mimic] {key} 本次未领取手动唤醒（模式或令牌代际已变）");
                 continue;
             };
             if suspended || !social_state::inbound_admitted(&cfg, &key) || !self.drivers.contains_key(&key) {
-                println!("[reserved2] {key} 手动唤醒未执行：当前不允许唤醒（{reason}）");
+                println!("[mimic] {key} 手动唤醒未执行：当前不允许唤醒（{reason}）");
                 continue;
             }
             let running = self.active.contains_key(&key) || self.recovered.contains_key(&key);
@@ -2660,7 +2700,7 @@ impl Hub {
             if let crate::wake::Outcome::Armed = d.sched.schedule_wake(&reason, now) {
                 d.sched.pending_wake_at = Some(now);
             }
-            println!("[reserved2] 收到后台操作指令，主动唤醒会话 {key}，原因说明：{reason}");
+            println!("[mimic] 收到后台操作指令，主动唤醒会话 {key}，原因说明：{reason}");
         }
         self.drain_decision_outcomes(&cfg, now).await?;
         if !suspended {
@@ -2670,6 +2710,10 @@ impl Hub {
         if suspended {
             self.ready.retain(|(key, _)| self.suspended_claims.contains(key));
             return Ok(());
+        }
+        if !self.ready.is_empty() {
+            let current = social_state::mode_stamp(&self.context)?;
+            self.adopt_selection(&current, now).await?;
         }
         for (key, reason) in std::mem::take(&mut self.ready) {
             if self.stt_holds.contains_key(&key) {
@@ -2695,7 +2739,7 @@ impl Hub {
             }
             if crate::group_mute::active(&self.context, &key).is_some() {
                 // #46: no wake while muted; its messages stay unread for the first wake after the mute.
-                println!("{key} [reserved2] 该群当前依然处在管理员禁言期间之内，所以这次唤醒调度已自动跳过（触发原因为 {reason}）");
+                println!("{key} [mimic] 该群当前依然处在管理员禁言期间之内，所以这次唤醒调度已自动跳过（触发原因为 {reason}）");
                 self.timeout_deadlines.remove(&key);
                 continue;
             }
@@ -2763,12 +2807,17 @@ impl Hub {
                     if expected.as_ref().is_some_and(|t| *t != token) {
                         return Err(STALE_WAKE.to_string());
                     }
+                    if self.mode_stamp.as_ref() != Some(&social_state::mode_stamp(&self.context)?) {
+                        return Err(social_state::WAKE_SUSPENDED.to_string());
+                    }
                     (conv, token)
                 } else {
                     crate::turn_recovery::retire_pending_startup_timeout(&self.context, &key)?;
+                    let stamp = self.mode_stamp.as_ref().ok_or(social_state::WAKE_SUSPENDED)?;
+                    let store = wake_sm::RuntimeWakeStore::for_mode(&self.context, stamp);
                     let claim = if reason == "timeout" {
-                        social_state::claim_reserved2_wake_for_deadline(
-                            &self.context,
+                        wake_sm::claim_wake_for_deadline(
+                            &store,
                             &key,
                             &reason,
                             now,
@@ -2776,8 +2825,8 @@ impl Hub {
                             expected_sleep.as_deref(),
                         )?
                     } else {
-                        social_state::claim_reserved2_wake(
-                            &self.context,
+                        wake_sm::claim_wake(
+                            &store,
                             &key,
                             &reason,
                             now,
@@ -2808,7 +2857,7 @@ impl Hub {
                     if !keys.is_empty() {
                         self.awaiting.insert(key.clone(), keys.clone());
                         if let Err(error) = self.journal.requeue_unsubmitted(keys, now).await {
-                            println!("[reserved2] {key} proactive-skip journal rollback failed: {error}");
+                            println!("[mimic] {key} proactive-skip journal rollback failed: {error}");
                         }
                     }
                     if let Some(d) = self.drivers.get_mut(&key) {
@@ -2830,7 +2879,7 @@ impl Hub {
                     if !keys.is_empty() {
                         self.awaiting.insert(key.clone(), keys.clone());
                         if let Err(error) = self.journal.requeue_unsubmitted(keys, now).await {
-                            println!("[reserved2] {key} stale timeout journal rollback failed: {error}");
+                            println!("[mimic] {key} stale timeout journal rollback failed: {error}");
                         }
                     }
                     if let Some(d) = self.drivers.get_mut(&key) {
@@ -2864,7 +2913,7 @@ impl Hub {
                     continue;
                 }
                 Err(error) => {
-                    println!("[reserved2] {key} dispatch preparation failed: {error}");
+                    println!("[mimic] {key} dispatch preparation failed: {error}");
                     let prep_retry_exhausted = error != social_state::WAKE_SUSPENDED
                         && self.failures.get(&key).copied().unwrap_or(0) + 1 > MAX_WAKE_RETRIES;
                     if let Some((previous, dispatch_token)) = claimed.as_ref() {
@@ -2880,13 +2929,13 @@ impl Hub {
                             previous,
                             retire_token.as_deref(),
                         ) {
-                            println!("[reserved2] {key} dispatch rollback failed: {error}");
+                            println!("[mimic] {key} dispatch rollback failed: {error}");
                         }
                     }
                     // A failed journal transition may have left the original entry in place.
                     if !keys.is_empty() { self.awaiting.insert(key.clone(), keys.clone()); }
                     if let Err(error) = self.journal.requeue_unsubmitted(keys, now).await {
-                        println!("[reserved2] {key} dispatch journal rollback failed: {error}");
+                        println!("[mimic] {key} dispatch journal rollback failed: {error}");
                     }
                     if let Some(d) = self.drivers.get_mut(&key) {
                         d.sched.prompt_running = false;
@@ -3424,7 +3473,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         let heard = crate::voice_stt::label("今天吃什么");
         assert!(
-            activity.contains("group:420042 [reserved2] 收到一则新的会话来信，已经顺手记入未读待办列表以便稍后处理：[语音]"),
+            activity.contains("group:420042 [mimic] 收到一则新的会话来信，已经顺手记入未读待办列表以便稍后处理：[语音]"),
             "the activity log keeps the voice label: {activity}"
         );
         assert!(!activity.contains("今天吃什么"), "the transcript never reaches the activity log: {activity}");
@@ -4514,6 +4563,305 @@ mod tests {
         .expect("the retry exhaustion fixture must settle");
     }
 
+    async fn tick_after_mode_write(hub: &mut Hub, root: &std::path::Path, doc: &str) {
+        let (snapshot, observed) = tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<()>>();
+        let (finished, observed_finish) = tokio::sync::oneshot::channel();
+        hub.tick_snapshot_hook = Some(snapshot);
+        hub.collector_finished_hook = Some(observed_finish);
+        let change = async {
+            let resume = observed.await.unwrap();
+            resume.send(()).unwrap();
+            std::fs::write(root.join("data/mode.json"), doc).unwrap();
+            finished.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(hub.tick("bot", 9001), change);
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mimic_ingress_settles_a_stale_receipt_before_recording_in_the_new_revision() {
+        for (doc, expected) in [
+            (r#"{"mode":"closed-agent"}"#, false),
+            (r#"{"mode":"mimic","revision":"after"}"#, false),
+            (r#"{"mode":"mimic","revision":""}"#, true),
+        ] {
+            let (root, mut hub, _console) = harness_cap_fixture("mode-ingress", None).await;
+            let key = HARNESS_CAP_KEY;
+            let mut cfg = hub.context.load_config().unwrap();
+            cfg["slang"] = json!({"enabled":false});
+            let frame = json!({"post_type":"message","message_type":"group","group_id":420042,"user_id":1001,
+                "message_id":29103,"message":[{"type":"text","data":{"text":"fixture"}}]});
+            let raw = frame.to_string();
+            let ev = serde_json::from_value(frame).unwrap();
+            let event = inbound::event_key(key, "message", Some("29103"), &raw);
+            let before = hub.state().unwrap();
+            let path = root.0.join("data/mode.json");
+            let routed = social_state::mode_stamp(&hub.context).unwrap();
+            crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |_| std::fs::write(&path, doc).unwrap()));
+            });
+            let result = hub.handle_with_config(cfg, &routed, &ev, &raw, false, 9001, "bot", &HashMap::new()).await;
+            crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+            result.unwrap();
+            let after = hub.state().unwrap();
+            if expected {
+                assert_eq!(after["conversations"][key]["recentMessages"][0]["inboundKey"], event);
+            } else {
+                assert_eq!(after, before, "a stale ingress reached the new conversation");
+                let journal = inbound::Journal::open(&hub.context).unwrap();
+                assert_eq!(journal.stage_of(&event).unwrap().as_deref(), Some("handled"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mimic_first_ingress_uses_the_admitted_wake_defaults_under_the_store_gate() {
+        let (_root, hub, _console) = harness_cap_fixture("mode-new", None).await;
+        let cfg = hub.context.load_config().unwrap();
+        let stamp = hub.mode_stamp.as_ref().unwrap();
+        let waits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = waits.clone();
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |wait| seen.borrow_mut().push(wait)));
+        });
+        let stored = social_state::record_mimic_incoming(&hub.context, &cfg, stamp, "group:420044", "incoming", json!({}));
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(stored.unwrap(), Some(1));
+        assert_eq!(*waits.borrow(), [std::time::Duration::ZERO]);
+        assert!(hub.state().unwrap()["conversations"]["group:420044"]["wakeConfig"].is_object());
+    }
+
+    #[tokio::test]
+    async fn mimic_first_console_wake_rechecks_credentials_without_retrying_mode_under_the_gate() {
+        let (_root, hub, _console) = harness_cap_fixture("mode-console-auth", None).await;
+        let mut context = hub.context.clone();
+        let cfg = context.load_config().unwrap();
+        let key = "group:420043";
+        conversation_state::update_raw(&context, |state| {
+            state["conversations"].as_object_mut().unwrap().remove(key);
+            Ok(())
+        }).unwrap();
+        context.console_authority = Some(crate::console_auth::ConsoleAuthority::Machine {
+            token_digest: crate::console_auth::credential_digest(&context.effective_console_token(&cfg)),
+        });
+        let waits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = waits.clone();
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |wait| seen.borrow_mut().push(wait)));
+        });
+        let queued = social_state::queue_admin_wake(&context, &cfg, key, "fixture", &|_| true);
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(queued.unwrap()["reason"], "bootstrap");
+        assert_eq!(*waits.borrow(), [std::time::Duration::from_secs(1), std::time::Duration::ZERO]);
+        context.console_authority = Some(crate::console_auth::ConsoleAuthority::Machine { token_digest: [0; 32] });
+        let rejected = social_state::queue_admin_wake(&context, &cfg, key, "fixture", &|_| true);
+        assert_eq!(rejected.unwrap_err().http_status(), 401);
+        assert_eq!(hub.state().unwrap()["conversations"][key]["adminWakes"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mimic_storage_refuses_an_old_revision_even_for_a_new_conversation() {
+        let (root, hub, _console) = harness_cap_fixture("mode-store", None).await;
+        let cfg = hub.context.load_config().unwrap();
+        let stamp = hub.mode_stamp.as_ref().unwrap();
+        let key = "group:420044";
+        let before = hub.state().unwrap();
+        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"mimic","revision":"after"}"#).unwrap();
+        let stored = social_state::record_mimic_incoming(&hub.context, &cfg, stamp, key, "incoming", json!({})).unwrap();
+        assert!(stored.is_none());
+        assert_eq!(hub.state().unwrap(), before);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn mimic_sharing_conflict_leaves_manual_and_scheduled_requests_pending() {
+        use crate::schedule::{Creator, ItemStatus, NewItem, Repeat, ScheduleStore};
+        use std::os::windows::fs::OpenOptionsExt;
+        let (root, mut hub, _console) = harness_cap_fixture("mode-share", None).await;
+        let cfg = hub.context.load_config().unwrap();
+        let key = HARNESS_CAP_KEY;
+        let now = crate::now_ms() as i64;
+        let store = ScheduleStore::new(&hub.context);
+        let item = store.create(NewItem {
+            creator: Creator::Owner, conversation: key.into(), text: "fixture".into(),
+            at: now - 60_000, repeat: Repeat::Once, target_user_id: None, target_name: None,
+        }, now - 120_000).unwrap();
+        social_state::queue_admin_wake(&hub.context, &cfg, key, "fixture", &|_| true).unwrap();
+        let stamp = hub.mode_stamp.clone().unwrap();
+        let locked = std::fs::OpenOptions::new().read(true).share_mode(0)
+            .open(root.0.join("data/mode.json")).unwrap();
+        assert!(social_state::take_admin_wake(&hub.context, key, &stamp).is_err());
+        hub.sync_schedule(&cfg, false, now);
+        assert!(store.history(10).unwrap().is_empty());
+        assert_eq!(store.item(&item.id).unwrap().unwrap().status, ItemStatus::Active);
+        drop(locked);
+        assert_eq!(social_state::take_admin_wake(&hub.context, key, &stamp).unwrap().as_deref(), Some("fixture"));
+        hub.sync_schedule(&cfg, false, now);
+        assert_eq!(store.history(10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mimic_manual_and_scheduled_wakes_check_once_without_retry_under_each_gate() {
+        use crate::schedule::{Creator, NewItem, Repeat, ScheduleStore};
+        let (_root, mut hub, _console) = harness_cap_fixture("mode-claim-wait", None).await;
+        let cfg = hub.context.load_config().unwrap();
+        let key = HARNESS_CAP_KEY;
+        let store = ScheduleStore::new(&hub.context);
+        let now = crate::now_ms() as i64;
+        for conversation in [key, "group:420043"] {
+            store.create(NewItem {
+                creator: Creator::Owner, conversation: conversation.into(), text: "fixture".into(),
+                at: now - 60_000, repeat: Repeat::Once, target_user_id: None, target_name: None,
+            }, now - 120_000).unwrap();
+        }
+        social_state::queue_admin_wake(&hub.context, &cfg, key, "fixture", &|_| true).unwrap();
+        let waits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = waits.clone();
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |wait| seen.borrow_mut().push(wait)));
+        });
+        let stamp = hub.mode_stamp.clone().unwrap();
+        let reason = social_state::take_admin_wake(&hub.context, key, &stamp).unwrap();
+        hub.sync_schedule(&cfg, false, now);
+        let wakes = wake_sm::RuntimeWakeStore::for_mode(&hub.context, &stamp);
+        wake_sm::claim_wake(&wakes, key, "atMention", now, None).unwrap();
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(reason.as_deref(), Some("fixture"));
+        assert_eq!(store.history(10).unwrap().len(), 2);
+        assert_eq!(*waits.borrow(), [std::time::Duration::ZERO; 3]);
+    }
+
+    #[tokio::test]
+    async fn mimic_stale_tick_leaves_due_reminders_for_the_next_revision() {
+        use crate::schedule::{Creator, ItemStatus, NewItem, Repeat, ScheduleStore};
+        let (root, mut hub, _console) = harness_cap_fixture("mode-reminder", None).await;
+        let key = HARNESS_CAP_KEY;
+        let store = ScheduleStore::new(&hub.context);
+        let now = crate::now_ms() as i64;
+        let item = store.create(NewItem {
+            creator: Creator::Owner, conversation: key.into(), text: "fixture".into(),
+            at: now - 60_000, repeat: Repeat::Once, target_user_id: None, target_name: None,
+        }, now - 120_000).unwrap();
+        tick_after_mode_write(&mut hub, &root.0, r#"{"mode":"mimic","revision":"after"}"#).await;
+        assert!(store.history(10).unwrap().is_empty());
+        assert_eq!(store.item(&item.id).unwrap().unwrap().status, ItemStatus::Active);
+        let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
+        hub.tick("bot", 9001).await.unwrap();
+        assert_eq!(store.history(10).unwrap().len(), 1);
+        let active = hub.active.remove(key).unwrap();
+        assert_eq!(active.reason, format!("reminder:{}", item.id));
+        active.task.abort();
+        let _ = active.task.await;
+        drop(gate);
+    }
+
+    #[tokio::test]
+    async fn mimic_stale_tick_leaves_manual_wakes_for_the_next_revision() {
+        let (root, mut hub, _console) = harness_cap_fixture("mode-manual", None).await;
+        let key = HARNESS_CAP_KEY;
+        let cfg = hub.context.load_config().unwrap();
+        social_state::queue_admin_wake(&hub.context, &cfg, key, "fixture", &|_| true).unwrap();
+        tick_after_mode_write(&mut hub, &root.0, r#"{"mode":"mimic","revision":"after"}"#).await;
+        assert_eq!(hub.state().unwrap()["conversations"][key]["adminWakes"][0]["reason"], "fixture");
+        let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
+        hub.tick("bot", 9001).await.unwrap();
+        assert!(hub.state().unwrap()["conversations"][key]["adminWakes"].is_null());
+        let active = hub.active.remove(key).unwrap();
+        assert_eq!(active.reason, "fixture");
+        active.task.abort();
+        let _ = active.task.await;
+        drop(gate);
+    }
+
+    #[tokio::test]
+    async fn mimic_durable_claim_checks_the_adopted_revision_under_the_store_gate() {
+        let (root, hub, _console) = harness_cap_fixture("mode-claim", None).await;
+        let key = HARNESS_CAP_KEY;
+        let store = wake_sm::RuntimeWakeStore::for_mode(&hub.context, hub.mode_stamp.as_ref().unwrap());
+        let before = hub.state().unwrap();
+        let path = root.0.join("data/mode.json");
+        std::fs::write(&path, r#"{"mode":"mimic","revision":"after"}"#).unwrap();
+        let err = wake_sm::claim_wake(&store, key, "atMention", 100, None).unwrap_err();
+        assert_eq!(err.message(), social_state::WAKE_SUSPENDED);
+        assert_eq!(hub.state().unwrap(), before);
+        std::fs::write(&path, r#"{"mode":"mimic","revision":""}"#).unwrap();
+        wake_sm::claim_wake(&store, key, "atMention", 100, None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mimic_queued_wake_requires_the_original_revision_at_dispatch() {
+        for (doc, dispatch) in [
+            (r#"{"mode":"mimic","revision":""}"#, true),
+            (r#"{"mode":"mimic","revision":"after"}"#, false),
+        ] {
+            let (root, mut hub, _console) = harness_cap_fixture("mode-dispatch", None).await;
+            let key = HARNESS_CAP_KEY;
+            let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
+            hub.ready.push((key.into(), "atMention".into()));
+            tick_after_mode_write(&mut hub, &root.0, doc).await;
+            let started = hub.active.contains_key(key);
+            if let Some(active) = hub.active.remove(key) {
+                active.task.abort();
+                let _ = active.task.await;
+            }
+            drop(gate);
+            assert_eq!(started, dispatch, "queued work must belong to the current mode epoch");
+            if !dispatch {
+                assert!(hub.ready.is_empty() && !hub.drivers.contains_key(key));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mimic_collector_cannot_retire_or_replay_a_stale_revision() {
+        let (root, mut hub, _console) = harness_cap_fixture("mode-collector", None).await;
+        let key = HARNESS_CAP_KEY;
+        let now = crate::turn_ledger::now_ms();
+        let due = crate::sticker::iso_at(now - 1000);
+        conversation_state::update_raw(&hub.context, |state| {
+            let wc = &mut state["conversations"][key]["wakeConfig"];
+            wc["confirmedAt"] = json!(2);
+            wc["infinite"] = json!(false);
+            wc["sleepUntil"] = json!(due);
+            Ok(())
+        }).unwrap();
+        let (previous, token) = social_state::claim_reserved2_wake(&hub.context, key, "timeout", now, None).unwrap();
+        let control = turn_engine::TurnControl::default_harness();
+        control.set_route(turn_engine::TurnRoute::ExpiredBeforeAdmission);
+        hub.active.insert(key.into(), Active {
+            task: tokio::spawn(async { turn_engine::TurnOutcome::test_cancelled("expired") }),
+            inbound: Vec::new(), reason: "timeout".into(), previous, at: now, token,
+            mode_stamp: hub.mode_stamp.clone(), control,
+        });
+        wait_for_harness_cap_wake(&hub).await;
+        let driver = hub.drivers.get_mut(key).unwrap();
+        driver.sched.prompt_running = true;
+        driver.sched.turn_started_at = Some(now);
+        driver.apply(session::Input::Message { reason: "nameMention".into(), seq: 2, at_ms: now });
+        tick_after_mode_write(&mut hub, &root.0, r#"{"mode":"reserved2","revision":"after"}"#).await;
+        let state = hub.state().unwrap();
+        let wc = &state["conversations"][key]["wakeConfig"];
+        assert_eq!(wc["sleepUntil"], due, "a stale collector cannot retire the current deadline");
+        assert_ne!(wc["sleepRetired"], true);
+        assert!(!hub.drivers.contains_key(key) && hub.ready.is_empty());
+        assert!(!hub.active.contains_key(key), "buffered traffic must not be replayed");
+    }
+
+    #[tokio::test]
+    async fn mimic_alias_preserves_the_live_driver_until_revision_changes() {
+        let (root, mut hub, _console) = harness_cap_fixture("mode-alias", None).await;
+        let cfg = hub.context.load_config().unwrap();
+        let path = root.0.join("data/mode.json");
+        let key = HARNESS_CAP_KEY;
+        assert!(hub.drivers.contains_key(key));
+        std::fs::write(&path, r#"{ "mode":"mimic", "closedAgentPreset":"unused", "revision":"" }"#).unwrap();
+        hub.adopt_mode(&cfg, 9001).await.unwrap();
+        assert!(hub.drivers.contains_key(key), "canonicalizing an alias interrupted the driver");
+        std::fs::write(&path, r#"{"mode":"reserved2","revision":"changed"}"#).unwrap();
+        hub.adopt_mode(&cfg, 9002).await.unwrap();
+        assert!(!hub.drivers.contains_key(key), "a changed revision must retire the driver");
+    }
+
     #[tokio::test]
     async fn ticket297_adopt_mode_uses_single_snapshot() {
         struct ClearModeHook;
@@ -4543,7 +4891,7 @@ mod tests {
         let mut flipped = false;
         let _clear = ClearModeHook;
         crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
                 if !flipped {
                     flipped = true;
                     std::fs::write(&mode_path_hook, "{bad").unwrap();
@@ -7180,7 +7528,7 @@ mod tests {
         // After a restart the journal hands the same event back with `replayed` set.
         hub.handle(&ev, &frame.to_string(), true, 9001, "bot", &HashMap::new()).await.unwrap();
         let log = std::fs::read_to_string(root.join("data/qq-activity.log")).unwrap_or_default();
-        assert_eq!(log.matches("[reserved2] 收到一则新的会话来信，已经顺手记入未读待办列表以便稍后处理：logged once").count(), 1, "{log}");
+        assert_eq!(log.matches("[mimic] 收到一则新的会话来信，已经顺手记入未读待办列表以便稍后处理：logged once").count(), 1, "{log}");
         drop(hub);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -7238,7 +7586,7 @@ mod tests {
                 "message_id":id,"message":[{"type":"text","data":{"text":"fixture wake"}}]});
             let raw = frame.to_string();
             let ev = serde_json::from_value(frame).unwrap();
-            hub.handle_with_config(cfg, &ev, &raw, false, 9001, "bot", &HashMap::new()).await.unwrap();
+            hub.handle_with_config(cfg, &social_state::mode_stamp(&hub.context).unwrap(), &ev, &raw, false, 9001, "bot", &HashMap::new()).await.unwrap();
             let event_key = inbound::event_key(key, "message", Some(&id.to_string()), &raw);
             assert_eq!(hub.journal.run(move |j| j.stage_of(&event_key)).await.unwrap(), None,
                 "refused ingress must never enter wake evaluation");
@@ -7322,7 +7670,7 @@ mod tests {
         );
         let second = frame(19202);
         let ev: crate::Event = serde_json::from_value(second.clone()).unwrap();
-        hub.handle_with_config(read, &ev, &second.to_string(), false, 9001, "bot", &HashMap::new())
+        hub.handle_with_config(read, &social_state::mode_stamp(&hub.context).unwrap(), &ev, &second.to_string(), false, 9001, "bot", &HashMap::new())
             .await
             .expect("the caller's read decides the event");
         let event = inbound::event_key("group:420042", "message", Some("19202"), &second.to_string());
@@ -10553,7 +10901,7 @@ mod tests {
 
         // Second adopt_mode retries drop_everything, clears state, and advances mode_stamp.
         hub.adopt_mode(&cfg, now).await.unwrap();
-        assert_eq!(hub.mode_stamp, r#"{"mode":"chat"}"#);
+        assert_eq!(hub.mode_stamp.as_ref().unwrap().mode, crate::config::Mode::ChatOnly);
         assert!(hub.decision_pending.is_empty());
         assert!(hub.decision_outcomes.is_empty());
         let replayable = hub.journal.replayable_with_seq().await.unwrap();

@@ -222,10 +222,10 @@ fn report_rollout_scope(context: &runtime::RuntimeContext, cfg: &Value) -> Vec<S
 /// #186: the saved inbound events replayed at a (re)connect, split by the configuration read for that connection:
 /// admitted conversations replay, the other events are settled. Without a readable configuration nothing is decided
 /// and every event stays saved for the next connection.
-fn replay_admitted(mode: crate::config::Mode, cfg: &Value, key: &str) -> bool {
+pub(crate) fn replay_admitted(mode: crate::config::Mode, cfg: &Value, key: &str) -> bool {
     match mode {
-        crate::config::Mode::Reserved2 => social_state::inbound_admitted(cfg, key),
-        crate::config::Mode::Chat | crate::config::Mode::ClosedAgent => {
+        crate::config::Mode::Mimic => social_state::inbound_admitted(cfg, key),
+        crate::config::Mode::ChatOnly | crate::config::Mode::ClosedAgent => {
             crate::chat::allowed_in_mode(cfg, mode, key)
         }
     }
@@ -312,6 +312,8 @@ struct QueuedReplay {
 struct HoldState {
     limit: usize,
     held: Vec<String>,
+    returned: std::collections::HashSet<String>,
+    parked: std::collections::HashMap<String, social_state::ModeStamp>,
     overflow_convs: std::collections::HashSet<String>,
     overflow_all: bool,
     overflow_cursor_seq: Option<i64>,
@@ -326,6 +328,8 @@ impl HoldState {
         Self {
             limit,
             held: Vec::new(),
+            returned: std::collections::HashSet::new(),
+            parked: std::collections::HashMap::new(),
             overflow_convs: std::collections::HashSet::new(),
             overflow_all: false,
             overflow_cursor_seq: None,
@@ -334,6 +338,8 @@ impl HoldState {
 
     fn clear(&mut self) {
         self.held.clear();
+        self.returned.clear();
+        self.parked.clear();
         self.overflow_convs.clear();
         self.overflow_all = false;
         self.overflow_cursor_seq = None;
@@ -344,7 +350,7 @@ impl HoldState {
     }
 
     fn has_pending(&self) -> bool {
-        !self.held.is_empty() || self.has_overflow()
+        !self.returned.is_empty() || !self.held.is_empty() || self.has_overflow()
     }
 
     fn overflows(&self, conv: &str) -> bool {
@@ -352,7 +358,7 @@ impl HoldState {
     }
 
     fn blocks_ingress(&self, conv: &str) -> bool {
-        !self.held.is_empty() || self.overflows(conv)
+        !self.returned.is_empty() || !self.held.is_empty() || self.overflows(conv)
     }
 
     fn mark_overflow(&mut self, conv: &str) {
@@ -391,10 +397,82 @@ impl HoldState {
         HoldOutcome::Overflowed
     }
 
-    fn hold_reconnect_saved(&mut self, saved: &[(i64, inbound::Replayable)]) {
+    fn reconnect(
+        &mut self,
+        queue: &mut ReplayQueue,
+        stamp: Option<&social_state::ModeStamp>,
+        cfg: Option<&Value>,
+        saved: Vec<(i64, inbound::Replayable)>,
+    ) -> Vec<String> {
+        // Only the journal knows which rows are still pending and in which
+        // order. A reconnect must never grant a pending row a new revision.
+        let mut parked = std::mem::take(&mut self.parked);
+        parked.extend(queue.drain(..).map(|(stamp, entry)| (entry.item.event_key, stamp)));
         self.clear();
-        for (_, item) in saved {
-            self.record_hold(&item.conversation, item.event_key.clone(), None);
+        let (Some(current), Some(config)) = (stamp, cfg) else {
+            // An earlier row can return from processing while the socket is
+            // down. Hold all keys together so recovery sees journal order.
+            for (_, item) in saved {
+                if let Some(previous) = parked.remove(&item.event_key) {
+                    self.parked.insert(item.event_key.clone(), previous);
+                }
+                self.record_hold(&item.conversation, item.event_key, None);
+            }
+            return Vec::new();
+        };
+        let (ready, settle) = split_replayable_in_mode(
+            Some(current.mode), Some(config), saved.into_iter().map(|(_, item)| item).collect(),
+        );
+        for item in ready {
+            let admitted = parked.remove(&item.event_key).unwrap_or_else(|| current.clone());
+            queue.push_back((admitted, QueuedReplay { seq: None, item }));
+        }
+        settle
+    }
+
+    fn resume(
+        &mut self,
+        queue: &mut ReplayQueue,
+        stamp: Option<&social_state::ModeStamp>,
+        cfg: Option<&Value>,
+        mut saved: Vec<(i64, inbound::Replayable)>,
+    ) -> Vec<String> {
+        // Repacking an unreadable backlog would move its overflow boundary
+        // across unrelated live rows. Keep only the returned keys until repair.
+        if stamp.is_none() || cfg.is_none() {
+            return Vec::new();
+        }
+        // A returned receipt can precede the entire buffered batch. Merge in
+        // journal order without adopting other live deliveries still in use.
+        let mut pending: std::collections::HashSet<_> = self.held.iter().map(String::as_str).collect();
+        let cursor = self.overflow_cursor_seq.or_else(|| {
+            self.has_overflow().then(|| {
+                saved.iter().rev()
+                    .find(|(_, item)| pending.contains(item.event_key.as_str()))
+                    .map_or(0, |(seq, _)| *seq)
+            })
+        });
+        pending.extend(queue.iter().map(|(_, row)| row.item.event_key.as_str()));
+        pending.extend(self.returned.iter().map(String::as_str));
+        saved.retain(|(seq, item)| {
+            pending.contains(item.event_key.as_str())
+                || cursor.is_some_and(|after| *seq > after && self.overflows(&item.conversation))
+        });
+        self.reconnect(queue, stamp, cfg, saved)
+    }
+
+    fn enqueue_recovered(
+        &mut self,
+        queue: &mut ReplayQueue,
+        stamp: &social_state::ModeStamp,
+        ready: Vec<QueuedReplay>,
+    ) {
+        for item in ready {
+            let admitted = self.parked.remove(&item.item.event_key).unwrap_or_else(|| stamp.clone());
+            queue.push_back((admitted, item));
+        }
+        if !self.has_pending() {
+            self.parked.clear();
         }
     }
 
@@ -472,8 +550,8 @@ fn mode_serves(mode: crate::config::Mode, live_groups: &[String], key: &str) -> 
         return false;
     }
     match mode {
-        crate::config::Mode::Reserved2 => reserved2_serves(live_groups, key),
-        crate::config::Mode::Chat | crate::config::Mode::ClosedAgent => {
+        crate::config::Mode::Mimic => reserved2_serves(live_groups, key),
+        crate::config::Mode::ChatOnly | crate::config::Mode::ClosedAgent => {
             live_groups.is_empty() || reserved2_serves(live_groups, key)
         }
     }
@@ -509,13 +587,54 @@ fn reserved2_serves(live_groups: &[String], key: &str) -> bool {
     !key.is_empty() && live_groups.iter().any(|g| g == key)
 }
 
+type ReplayQueue = std::collections::VecDeque<(social_state::ModeStamp, QueuedReplay)>;
+
+async fn next_replay(
+    context: &runtime::RuntimeContext,
+    journal: &inbound::SharedJournal,
+    queue: &mut ReplayQueue,
+) -> Result<Option<(QueuedReplay, social_state::ModeStamp, Value)>, String> {
+    // Keep admitted items in order, with their revision, through temporary
+    // read failures. Only unadmitted events belong in the key-only hold list.
+    while !queue.is_empty() {
+        let (Ok(current), Ok(cfg)) = event_snapshot(context) else { return Ok(None) };
+        let Some((admitted, queued)) = queue.pop_front() else { break };
+        if replay_current(journal, &queued.item.event_key, &admitted, &current).await? {
+            return Ok(Some((queued, current, cfg)));
+        }
+    }
+    Ok(None)
+}
+
+async fn replay_current(
+    journal: &inbound::SharedJournal,
+    event_key: &str,
+    admitted: &social_state::ModeStamp,
+    current: &social_state::ModeStamp,
+) -> Result<bool, String> {
+    if admitted != current {
+        journal.retire_replay(event_key.to_string(), crate::now_ms() as i64).await?;
+        return Ok(false);
+    }
+    journal.replay_pending(event_key.to_string()).await
+}
+
+fn event_snapshot(context: &runtime::RuntimeContext) -> (
+    Result<social_state::ModeStamp, social_state::SocialError>,
+    Result<Value, &'static str>,
+) {
+    let mode = social_state::mode_stamp(context);
+    let read = context.load_config_in_mode(mode.as_ref().ok().map(|stamp| stamp.mode));
+    (mode, read)
+}
+
 fn is_reserved2_mode(context: &runtime::RuntimeContext) -> bool {
-    social_state::mode_checked(context) == Ok(crate::config::Mode::Reserved2)
+    social_state::mode_checked(context) == Ok(crate::config::Mode::Mimic)
 }
 
 fn mute_group_admitted(context: &runtime::RuntimeContext, cfg: &Value, key: &str) -> bool {
     match social_state::mode_checked(context) {
-        Ok(crate::config::Mode::Reserved2) => social_state::inbound_admitted(cfg, key),
+        Ok(crate::config::Mode::Mimic) => social_state::inbound_admitted(cfg, key),
         Ok(mode) => crate::chat::allowed_in_mode(cfg, mode, key),
         Err(_) => false,
     }
@@ -1222,7 +1341,7 @@ impl SimulationBridge {
 
     async fn tick(&mut self, self_nick: &str, self_id: i64) -> Result<(), Box<dyn std::error::Error>> {
         if let Err(error) = self.hub.tick(self_nick, self_id).await {
-            println!("[reserved2] scheduler error: {error}");
+            println!("[mimic] scheduler error: {error}");
         }
         Ok(())
     }
@@ -1238,8 +1357,8 @@ impl SimulationBridge {
     #[allow(clippy::too_many_arguments)]
     async fn handle_event(
         &mut self,
-        context: &runtime::RuntimeContext,
-        event_cfg: Option<Value>,
+        routed: &social_state::ModeStamp,
+        event_cfg: Value,
         ev: &Event,
         text: &str,
         replayed: bool,
@@ -1247,21 +1366,12 @@ impl SimulationBridge {
         self_nick: &str,
         self_cards: &HashMap<i64, String>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if is_reserved2_mode(context) {
-            let handled = match event_cfg {
-                Some(cfg) => {
-                    self.hub
-                        .handle_with_config(cfg, ev, text, replayed, self_id, self_nick, self_cards)
-                        .await
-                }
-                None => {
-                    self.hub
-                        .handle(ev, text, replayed, self_id, self_nick, self_cards)
-                        .await
-                }
-            };
-            if let Err(error) = handled {
-                println!("[reserved2] ingress error: {error}");
+        if routed.mode == crate::config::Mode::Mimic {
+            if let Err(error) = self.hub
+                .handle_with_config(event_cfg, routed, ev, text, replayed, self_id, self_nick, self_cards)
+                .await
+            {
+                println!("[mimic] ingress error: {error}");
             }
         }
         Ok(())
@@ -1438,6 +1548,7 @@ pub(crate) async fn run(
     // #192 (F3) / #198: saved events held while the configuration cannot be read (plus bounded overflow tracking
     // and pending mute events), kept across reconnects, and the refusals not recorded yet.
     let mut hold_state = HoldState::new();
+    let mut replay_queue = ReplayQueue::new();
     let mut refusals = UnreadableRefusals::default();
     let mut pending_mute_events: std::collections::VecDeque<PendingMuteEvent> =
         std::collections::VecDeque::new();
@@ -1668,25 +1779,14 @@ pub(crate) async fn run(
         let mut last_mute_recheck = std::time::Instant::now();
         let mut last_prune = std::time::Instant::now();
         let mut active_prune: Option<tokio::task::JoinHandle<()>> = None;
-        let mut replay_queue: std::collections::VecDeque<QueuedReplay> =
-            std::collections::VecDeque::new();
-        let replay_cfg = runtime_context.load_config();
+        let (selection, replay_cfg) = event_snapshot(runtime_context);
         if let Err(error) = &replay_cfg {
             println!("[her] ❌ 读取配置失败，已保存的入站事件留待下次连接重放：{error}");
         }
         let saved = journal.replayable_with_seq().await?;
-        if replay_cfg.is_err() {
-            hold_state.hold_reconnect_saved(&saved);
-        } else {
-            hold_state.clear();
-        }
-        let replay_mode = social_state::mode_checked(runtime_context).ok();
-        let (replay, settle) = split_replayable_in_mode(
-            replay_mode,
-            replay_cfg.as_ref().ok(),
-            saved.into_iter().map(|(_, item)| item).collect(),
+        let settle = hold_state.reconnect(
+            &mut replay_queue, selection.as_ref().ok(), replay_cfg.as_ref().ok(), saved,
         );
-        replay_queue.extend(replay.into_iter().map(|item| QueuedReplay { seq: None, item }));
         if !settle.is_empty() {
             journal.mark_handled(settle, now_ms() as i64).await?;
         }
@@ -1771,11 +1871,7 @@ pub(crate) async fn run(
                     }
                 }));
             }
-            replay_queue.extend(
-                turn_recovery::take_resumable()
-                    .into_iter()
-                    .map(|item| QueuedReplay { seq: None, item }),
-            );
+            hold_state.returned.extend(turn_recovery::take_resumable().into_iter().map(|item| item.event_key));
             let needs_recovery = hold_state.has_pending()
                 || refusals.count > 0
                 || !pending_mute_events.is_empty()
@@ -1785,7 +1881,8 @@ pub(crate) async fn run(
                         || group_cards_pending
                         || group_mute::needs_connect_discovery_retry(runtime_context, false)));
             if needs_recovery {
-                if let Ok(now_cfg) = runtime_context.load_config() {
+                let (selection, cfg) = event_snapshot(runtime_context);
+                if let Ok(now_cfg) = cfg {
                     unreadable_mute_warned = false;
                     unreadable_card_warned = false;
                     if !pending_mute_events.is_empty() && self_id > 0 {
@@ -1865,10 +1962,22 @@ pub(crate) async fn run(
                     if let Some(count) = refusals.flush(std::time::Instant::now()) {
                         record_unreadable_refusals(runtime_context, count);
                     }
+                    if !hold_state.returned.is_empty() && selection.is_ok() {
+                        let settle = hold_state.resume(
+                            &mut replay_queue,
+                            selection.as_ref().ok(),
+                            Some(&now_cfg),
+                            journal.replayable_with_seq().await?,
+                        );
+                        if !settle.is_empty() {
+                            journal.mark_handled(settle, now_ms() as i64).await?;
+                        }
+                    }
                     while replay_queue.is_empty() && hold_state.has_pending() {
-                        let Ok(mode) = social_state::mode_checked(runtime_context) else {
+                        let Ok(stamp) = &selection else {
                             break;
                         };
+                        let mode = stamp.mode;
                         let had_held = !hold_state.held.is_empty();
                         let (replay, settle) = hold_state.drain_next_batch(
                             mode,
@@ -1879,14 +1988,12 @@ pub(crate) async fn run(
                         if !settle.is_empty() {
                             journal.mark_handled(settle, now_ms() as i64).await?;
                         }
-                        if !replay.is_empty() {
+                        hold_state.enqueue_recovered(&mut replay_queue, stamp, replay);
+                        if !replay_queue.is_empty() {
                             println!(
                                 "[her] the configuration reads again: replaying {} held inbound events",
-                                replay.len()
+                                replay_queue.len()
                             );
-                            for item in replay.into_iter().rev() {
-                                replay_queue.push_front(item);
-                            }
                             break;
                         }
                         if !had_held && !hold_state.has_pending() {
@@ -1895,14 +2002,14 @@ pub(crate) async fn run(
                     }
                 }
             }
-            let (text, replayed, replayed_event_key, replayed_seq) =
-                if let Some(queued) = replay_queue.pop_front() {
-                    (
-                        queued.item.raw,
-                        true,
-                        Some(queued.item.event_key),
-                        queued.seq,
-                    )
+            let replay = if hold_state.returned.is_empty() {
+                next_replay(runtime_context, &journal, &mut replay_queue).await?
+            } else {
+                None
+            };
+            let (text, replay_origin, replayed_seq) =
+                if let Some((queued, stamp, cfg)) = replay {
+                    (queued.item.raw, Some((queued.item.event_key, stamp, cfg)), queued.seq)
                 } else {
                     let msg = tokio::select! {
                         m = stream.next() => match m {
@@ -1942,8 +2049,10 @@ pub(crate) async fn run(
                         Message::Close(_) => break,
                         _ => continue,
                     };
-                    (text, false, None, None)
+                    (text, None, None)
                 };
+            let replayed = replay_origin.is_some();
+            let replayed_event_key = replay_origin.as_ref().map(|(key, _, _)| key.clone());
             // Unpaired UTF-16 surrogate escapes (\uD800-\uDFFF) cannot be represented in UTF-8 `String`;
             // replace them with U+FFFD and log rather than dropping the frame.
             let (ev, text) = match crate::aux_text::parse_json_replacing_lone_surrogates::<Event>(&text)
@@ -2245,13 +2354,16 @@ pub(crate) async fn run(
 
             // #192 (F3) / #198: read config once here; while unreadable, reserved2, chat, and closed-agent hold
             // served events in order, and overflowed conversations block newer frames until replay catches up.
+            let (selection, read) = match replay_origin {
+                Some((_, stamp, cfg)) => (Ok(stamp), Ok(cfg)),
+                None => event_snapshot(runtime_context),
+            };
             let event_cfg = {
-                let read = runtime_context.load_config();
-                let mode_res = social_state::mode_checked(runtime_context);
+                let mode_res = selection.as_ref().map(|stamp| stamp.mode);
                 let key = held_conversation(&ev).unwrap_or_default();
                 let holds = match mode_res {
-                    Ok(crate::config::Mode::Reserved2) => reserved2_serves(&live_groups, &key),
-                    Ok(mode @ (crate::config::Mode::Chat | crate::config::Mode::ClosedAgent)) => {
+                    Ok(crate::config::Mode::Mimic) => reserved2_serves(&live_groups, &key),
+                    Ok(mode @ (crate::config::Mode::ChatOnly | crate::config::Mode::ClosedAgent)) => {
                         is_message && mode_serves(mode, &live_groups, &key)
                     }
                     Err(_) => false,
@@ -2262,10 +2374,10 @@ pub(crate) async fn run(
                 match ingress_for(
                     read.is_ok(),
                     holds,
-                    hold_state.blocks_ingress(&key),
+                    !replayed && (!replay_queue.is_empty() || hold_state.blocks_ingress(&key)),
                     refusable,
                 ) {
-                    Ingress::Handle => read.ok(),
+                    Ingress::Handle => read?,
                     Ingress::Hold => {
                         let inbound_key = inbound::event_key(
                             &key,
@@ -2385,72 +2497,72 @@ pub(crate) async fn run(
                 continue;
             }
 
+            let routed = match selection {
+                Ok(mode) => mode,
+                Err(error) => {
+                    println!("[her] ❌ 模式无效，拒绝处理入站消息：{}", error.message());
+                    continue;
+                }
+            };
             if is_message && ev.message_type == "private" {
                 let (plain, _, _) = plain_text(&ev.message, self_id);
                 if crate::schedule::is_approval_command(&plain) {
-                    if let Ok(cmd_cfg) = runtime_context.load_config() {
-                        let uid = sender.unwrap_or(0);
-                        let key = format!("private:{uid}");
-                        let uid_str = uid.to_string();
-                        if crate::config::owner_id(&cmd_cfg)
-                            .is_some_and(|owner| owner.matches_conversation(&key) && owner.matches_sender(&uid_str))
-                        {
-                            let ctx = runtime_context.clone();
-                            let cfg_copy = cmd_cfg.clone();
-                            let key_copy = key.clone();
-                            let user_copy = uid_str.clone();
-                            let plain_copy = plain.clone();
-                            let outcome = tokio::task::spawn_blocking(move || {
-                                crate::schedule::resolve_owner_approval_command(
-                                    &ctx, &cfg_copy, &key_copy, &user_copy, &plain_copy,
-                                )
-                            })
-                            .await
-                            .map_err(|e| e.to_string())?;
-                            if let crate::schedule::OwnerApprovalOutcome::Reply(reply) = outcome {
-                                let inbound_key = inbound::event_key(
-                                    &key,
-                                    &ev.post_type,
-                                    event_message_id(&ev).as_deref(),
-                                    &text,
-                                );
-                                if !replayed
-                                    && journal
-                                        .record_received(
-                                            inbound_key.clone(),
-                                            key.clone(),
-                                            text.clone(),
-                                            now_ms() as i64,
-                                        )
-                                        .await?
-                                        == inbound::Receipt::Duplicate
-                                {
-                                    continue;
-                                }
-                                journal.mark_handled(vec![inbound_key], now_ms() as i64).await?;
-                                let ctx = runtime_context.clone();
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    chat::send_owner_approval_reply(
-                                        &ctx, &cmd_cfg, &key, &uid_str, &reply,
-                                    );
-                                })
-                                .await;
+                    let cmd_cfg = &event_cfg;
+                    let uid = sender.unwrap_or(0);
+                    let key = format!("private:{uid}");
+                    let uid_str = uid.to_string();
+                    if crate::config::owner_id(cmd_cfg)
+                        .is_some_and(|owner| owner.matches_conversation(&key) && owner.matches_sender(&uid_str))
+                    {
+                        let ctx = runtime_context.clone();
+                        let cfg_copy = cmd_cfg.clone();
+                        let admitted = routed.clone();
+                        let key_copy = key.clone();
+                        let user_copy = uid_str.clone();
+                        let plain_copy = plain.clone();
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            crate::schedule::resolve_owner_approval_command(
+                                &ctx, &cfg_copy, &admitted, &key_copy, &user_copy, &plain_copy,
+                            )
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        if let crate::schedule::OwnerApprovalOutcome::Reply(reply) = outcome {
+                            let inbound_key = inbound::event_key(
+                                &key,
+                                &ev.post_type,
+                                event_message_id(&ev).as_deref(),
+                                &text,
+                            );
+                            if !replayed
+                                && journal
+                                    .record_received(
+                                        inbound_key.clone(),
+                                        key.clone(),
+                                        text.clone(),
+                                        now_ms() as i64,
+                                    )
+                                    .await?
+                                    == inbound::Receipt::Duplicate
+                            {
                                 continue;
                             }
+                            journal.mark_handled(vec![inbound_key], now_ms() as i64).await?;
+                            let ctx = runtime_context.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                chat::send_owner_approval_reply(
+                                    &ctx, &event_cfg, &routed, &key, &uid_str, &reply,
+                                );
+                            })
+                            .await;
+                            continue;
                         }
                     }
                 }
             }
 
             if let Some(hub) = chat_hub.as_mut() {
-                let current_mode = match social_state::mode_checked(runtime_context) {
-                    Ok(mode) => mode,
-                    Err(error) => {
-                        println!("[her] ❌ 模式无效，拒绝处理入站消息：{}", error.message());
-                        continue;
-                    }
-                };
-                if current_mode != crate::config::Mode::Reserved2 {
+                if routed.mode != crate::config::Mode::Mimic {
                     if !is_message {
                         if let Some(ek) = replayed_event_key {
                             journal.mark_handled(vec![ek], now_ms() as i64).await?;
@@ -2475,17 +2587,8 @@ pub(crate) async fn run(
                     if !(live_groups.is_empty() || live_groups.iter().any(|g| g == &key)) {
                         continue;
                     }
-                    let chat_cfg = match event_cfg {
-                        Some(chat_cfg) => chat_cfg,
-                        None => match runtime_context.load_config() {
-                            Ok(chat_cfg) => chat_cfg,
-                            Err(error) => {
-                                println!("[her] ❌ chat 读取配置失败：{error}");
-                                continue;
-                            }
-                        },
-                    };
-                    if !chat::allowed_in_mode(&chat_cfg, current_mode, &key) {
+                    let chat_cfg = event_cfg;
+                    if !chat::allowed_in_mode(&chat_cfg, routed.mode, &key) {
                         if let Some(ek) = replayed_event_key {
                             journal.mark_handled(vec![ek], now_ms() as i64).await?;
                         }
@@ -2518,6 +2621,7 @@ pub(crate) async fn run(
                     }
                     simulation.note_event();
                     let inb = chat::Inbound {
+                        mode_stamp: routed,
                         kind,
                         id,
                         user_id: ev.user_id.unwrap_or(0),
@@ -2562,7 +2666,7 @@ pub(crate) async fn run(
 
             simulation
                 .handle_event(
-                    runtime_context,
+                    &routed,
                     event_cfg,
                     &ev,
                     &text,
@@ -2936,7 +3040,7 @@ mod tests {
         cfg: Option<&Value>,
         items: Vec<inbound::Replayable>,
     ) -> (Vec<inbound::Replayable>, Vec<String>) {
-        split_replayable_in_mode(Some(crate::config::Mode::Reserved2), cfg, items)
+        split_replayable_in_mode(Some(crate::config::Mode::Mimic), cfg, items)
     }
 
     fn hold(held: &mut Vec<String>, event_key: String) -> bool {
@@ -2961,6 +3065,254 @@ mod tests {
             .filter(|item| held.contains(item.event_key.as_str()))
             .collect();
         split_replayable(Some(cfg), items)
+    }
+
+    #[test]
+    fn mode_reconnect_holds_a_readable_config_until_the_selection_recovers() {
+        let saved = vec![(1, inbound::Replayable {
+            event_key: "first".into(), conversation: "group:42".into(), raw: "{}".into(),
+        })];
+        let cfg = json!({"allow":{"groups":[42]}});
+        let mut holds = HoldState::new();
+        let mut queue = ReplayQueue::new();
+        let settled = holds.reconnect(&mut queue, None, Some(&cfg), saved.clone());
+        assert!(queue.is_empty() && settled.is_empty());
+        assert!(holds.blocks_ingress("group:42"));
+        let (ready, settled) = holds.drain_next_batch(
+            crate::config::Mode::ChatOnly, &cfg, &["group:42".into()], saved,
+        );
+        assert_eq!(ready[0].item.event_key, "first");
+        assert!(settled.is_empty() && !holds.has_pending());
+    }
+
+    #[tokio::test]
+    async fn mode_replay_reconciles_parked_revisions_on_reconnect() {
+        let root = isolated_runtime_fixture("mode-reconnect");
+        let mode = root.join("data/mode.json");
+        std::fs::write(&mode, r#"{"mode":"chatonly","revision":"old"}"#).unwrap();
+        let context = runtime::RuntimeContext::from_root(&root).unwrap();
+        let journal = inbound::SharedJournal::new(inbound::Journal::open(&context).unwrap());
+        let mut holds = HoldState::new();
+        let mut queue = ReplayQueue::new();
+        let cfg = json!({"allow":{"groups":[42]}});
+        let old = social_state::mode_stamp(&context).unwrap();
+        for key in ["claimed", "parked"] {
+            journal.record_received(key.into(), "group:42".into(), "{}".into(), 1).await.unwrap();
+        }
+        let saved = journal.replayable_with_seq().await.unwrap();
+        assert!(holds.reconnect(&mut queue, Some(&old), Some(&cfg), saved).is_empty());
+        assert_eq!(queue.len(), 2);
+        journal.mark_handled(vec!["claimed".into()], 2).await.unwrap();
+        journal.record_received("new".into(), "group:42".into(), "{}".into(), 3).await.unwrap();
+        let saved = journal.replayable_with_seq().await.unwrap();
+        assert!(holds.reconnect(&mut queue, None, Some(&cfg), saved.clone()).is_empty());
+        assert!(holds.has_pending());
+        std::fs::write(&mode, r#"{"mode":"chatonly","revision":"new"}"#).unwrap();
+        let current = social_state::mode_stamp(&context).unwrap();
+        assert!(holds.reconnect(&mut queue, Some(&current), Some(&cfg), saved).is_empty());
+        assert_eq!(queue.len(), 2);
+        assert!(!holds.has_pending());
+        let next = next_replay(&context, &journal, &mut queue).await.unwrap().unwrap();
+        assert_eq!(next.0.item.event_key, "new");
+        assert!(queue.is_empty());
+        assert!(!journal.replay_pending("parked".into()).await.unwrap());
+        journal.drain().await;
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mode_replay_reunites_returned_and_parked_rows_when_this_socket_recovers() {
+        let root = isolated_runtime_fixture("mode-order");
+        let mode = root.join("data/mode.json");
+        std::fs::write(&mode, r#"{"mode":"chatonly"}"#).unwrap();
+        let context = runtime::RuntimeContext::from_root(&root).unwrap();
+        let journal = inbound::SharedJournal::new(inbound::Journal::open(&context).unwrap());
+        let mut holds = HoldState::new();
+        let mut queue = ReplayQueue::new();
+        let cfg = json!({"allow":{"groups":[42]}});
+        let old = social_state::mode_stamp(&context).unwrap();
+        for key in ["returned", "parked", "late"] {
+            journal.record_received(key.into(), "group:42".into(), "{}".into(), 1).await.unwrap();
+        }
+        journal.mark_processing(vec!["returned".into()], 2).await.unwrap();
+        let saved = journal.replayable_with_seq().await.unwrap();
+        assert!(holds.reconnect(&mut queue, Some(&old), Some(&cfg), saved).is_empty());
+        journal.requeue_unsubmitted(vec!["returned".into()], 3).await.unwrap();
+        let saved = journal.replayable_with_seq().await.unwrap();
+        assert!(holds.reconnect(&mut queue, Some(&old), None, saved.clone()).is_empty());
+        if queue.is_empty() && holds.has_pending() {
+            let (ready, settle) = holds.drain_next_batch(old.mode, &cfg, &["group:42".into()], saved);
+            assert!(settle.is_empty());
+            holds.enqueue_recovered(&mut queue, &old, ready);
+        }
+        for key in ["returned", "parked"] {
+            let next = next_replay(&context, &journal, &mut queue).await.unwrap().unwrap();
+            assert_eq!(next.0.item.event_key, key);
+            journal.mark_handled(vec![key.into()], 4).await.unwrap();
+        }
+        std::fs::write(&mode, r#"{"mode":"chatonly","revision":"new"}"#).unwrap();
+        let current = social_state::mode_stamp(&context).unwrap();
+        let saved = journal.replayable_with_seq().await.unwrap();
+        assert!(holds.reconnect(&mut queue, None, Some(&cfg), saved.clone()).is_empty());
+        let (ready, settle) = holds.drain_next_batch(current.mode, &cfg, &["group:42".into()], saved);
+        assert!(settle.is_empty());
+        holds.enqueue_recovered(&mut queue, &current, ready);
+        assert!(next_replay(&context, &journal, &mut queue).await.unwrap().is_none());
+        assert!(journal.replayable_with_seq().await.unwrap().is_empty());
+        journal.drain().await;
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn return_after_hydration(readable: bool, first: bool) -> Vec<String> {
+        let root = isolated_runtime_fixture("mode-return");
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"chatonly"}"#).unwrap();
+        let context = runtime::RuntimeContext::from_root(&root).unwrap();
+        let stamp = social_state::mode_stamp(&context).unwrap();
+        let cfg = json!({"allow":{"groups":[42]}});
+        let mut holds = HoldState::with_limit(1);
+        let mut queue = ReplayQueue::new();
+        let mut keys = ["active", "returned", "parked", "tail"];
+        if first {
+            keys.swap(0, 1);
+        }
+        let saved: Vec<_> = keys.into_iter()
+            .enumerate()
+            .map(|(i, key)| ((i + 1) as i64, inbound::Replayable {
+                event_key: key.into(), conversation: "group:42".into(), raw: "{}".into(),
+            }))
+            .collect();
+        let read = readable.then_some(&cfg);
+        assert!(holds.reconnect(&mut queue, Some(&stamp), read, saved[2..].to_vec()).is_empty());
+        holds.returned.insert("returned".into());
+        assert!(holds.resume(&mut queue, Some(&stamp), read, saved.clone()).is_empty());
+        if !holds.returned.is_empty() {
+            assert!(holds.resume(&mut queue, Some(&stamp), Some(&cfg), saved.clone()).is_empty());
+        }
+        let mut keys = Vec::new();
+        while holds.has_pending() || !queue.is_empty() {
+            if queue.is_empty() {
+                let (ready, settle) = holds.drain_next_batch(
+                    stamp.mode, &cfg, &["group:42".into()], saved.clone(),
+                );
+                assert!(settle.is_empty());
+                holds.enqueue_recovered(&mut queue, &stamp, ready);
+            }
+            keys.extend(queue.drain(..).map(|(_, row)| row.item.event_key));
+            assert!(keys.len() <= saved.len());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        keys
+    }
+
+    #[test]
+    fn mode_resume_reorders_only_pending_rows_on_a_readable_socket() {
+        for first in [false, true] {
+            assert_eq!(return_after_hydration(true, first), ["returned", "parked", "tail"]);
+        }
+    }
+
+    #[test]
+    fn mode_resume_rewinds_an_earlier_row_before_full_hold_and_overflow() {
+        for first in [false, true] {
+            assert_eq!(return_after_hydration(false, first), ["returned", "parked", "tail"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn mode_replay_keeps_its_original_revision_until_both_inputs_are_readable() {
+        let root = isolated_runtime_fixture("mode-held");
+        let mode = root.join("data/mode.json");
+        let config = root.join("config/config.json");
+        std::fs::write(&mode, r#"{"mode":"chat"}"#).unwrap();
+        let context = runtime::RuntimeContext::from_root(&root).unwrap();
+        let journal = inbound::SharedJournal::new(inbound::Journal::open(&context).unwrap());
+        let admitted = social_state::mode_stamp(&context).unwrap();
+        let mut queue = ReplayQueue::new();
+        for key in ["first", "second"] {
+            journal.record_received(key.into(), "group:42".into(), "{}".into(), 1).await.unwrap();
+        }
+        for (seq, item) in journal.replayable_with_seq().await.unwrap() {
+            queue.push_back((admitted.clone(), QueuedReplay { seq: Some(seq), item }));
+        }
+        std::fs::write(&mode, "{bad").unwrap();
+        assert!(next_replay(&context, &journal, &mut queue).await.unwrap().is_none());
+        assert_eq!(queue.len(), 2);
+        std::fs::write(&mode, r#"{"mode":"chatonly","revision":""}"#).unwrap();
+        let first = next_replay(&context, &journal, &mut queue).await.unwrap().unwrap();
+        assert_eq!(first.0.item.event_key, "first");
+        journal.mark_handled(vec!["first".into()], 2).await.unwrap();
+        let saved = std::fs::read(&config).unwrap();
+        std::fs::write(&config, "{bad").unwrap();
+        assert!(next_replay(&context, &journal, &mut queue).await.unwrap().is_none());
+        assert_eq!(queue.len(), 1);
+        std::fs::write(&mode, r#"{"mode":"chatonly","revision":"after"}"#).unwrap();
+        std::fs::write(&config, saved).unwrap();
+        assert!(next_replay(&context, &journal, &mut queue).await.unwrap().is_none());
+        assert!(queue.is_empty());
+        assert!(journal.replayable_with_seq().await.unwrap().is_empty());
+        journal.drain().await;
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mode_replay_rechecks_the_saved_revision_and_receipt_before_commands() {
+        let root = isolated_runtime_fixture("mode-replay");
+        let path = root.join("data/mode.json");
+        std::fs::write(&path, r#"{"mode":"chat"}"#).unwrap();
+        let context = runtime::RuntimeContext::from_root(&root).unwrap();
+        let journal = inbound::SharedJournal::new(inbound::Journal::open(&context).unwrap());
+        let admitted = social_state::mode_stamp(&context).unwrap();
+        for key in ["first", "second", "settled", "processing"] {
+            journal.record_received(key.into(), "group:42".into(), "{}".into(), 1).await.unwrap();
+        }
+        let saved = journal.replayable_with_seq().await.unwrap();
+        assert_eq!(saved.len(), 4);
+        std::fs::write(&path, r#"{"mode":"chatonly","revision":""}"#).unwrap();
+        let same = social_state::mode_stamp(&context).unwrap();
+        assert!(replay_current(&journal, &saved[0].1.event_key, &admitted, &same).await.unwrap());
+        journal.mark_handled(vec!["settled".into()], 2).await.unwrap();
+        journal.mark_processing(vec!["processing".into()], 2).await.unwrap();
+        assert!(!replay_current(&journal, &saved[2].1.event_key, &admitted, &same).await.unwrap());
+        std::fs::write(&path, r#"{"mode":"chatonly","revision":"new"}"#).unwrap();
+        let new = social_state::mode_stamp(&context).unwrap();
+        assert!(!replay_current(&journal, &saved[1].1.event_key, &admitted, &new).await.unwrap());
+        assert!(!replay_current(&journal, &saved[3].1.event_key, &admitted, &new).await.unwrap());
+        let check = inbound::Journal::open(&context).unwrap();
+        assert_eq!(check.stage_of("second").unwrap().as_deref(), Some("handled"));
+        assert_eq!(check.stage_of("processing").unwrap().as_deref(), Some("processing"));
+        journal.drain().await;
+        drop((check, journal));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mode_event_snapshot_pairs_the_owner_with_the_routed_selection() {
+        let root = isolated_runtime_fixture("mode-owner");
+        std::fs::write(root.join("config/config.json"), r#"{"ownerQQ":7001,"consoleToken":"fixture-token"}"#).unwrap();
+        std::fs::write(root.join("data/closed-agent-owner.json"), r#"{"ownerQQ":8808}"#).unwrap();
+        let path = root.join("data/mode.json");
+        std::fs::write(&path, r#"{"mode":"chat"}"#).unwrap();
+        let context = runtime::RuntimeContext::from_root(&root).unwrap();
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                std::fs::write(&path, r#"{"mode":"closed-agent","revision":"new"}"#).unwrap();
+            }));
+        });
+        let (mode, cfg) = event_snapshot(&context);
+        crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        let (next, fresh) = event_snapshot(&context);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(mode.unwrap().mode, crate::config::Mode::ChatOnly);
+        assert_eq!(cfg.unwrap()["ownerQQ"], 7001);
+        let mode = next.unwrap().mode;
+        assert_eq!(mode, crate::config::Mode::ClosedAgent);
+        let fresh = fresh.unwrap();
+        assert_eq!(fresh["ownerQQ"], 8808);
+        assert!(!crate::chat::allowed_in_mode(&fresh, mode, "private:7001"));
+        assert!(crate::chat::allowed_in_mode(&fresh, mode, "private:8808"));
     }
 
     fn isolated_runtime_fixture(tag: &str) -> std::path::PathBuf {
@@ -3218,7 +3570,7 @@ mod tests {
         let live_groups = vec!["group:420042".to_string(), "group:420043".to_string()];
         // First drain empties `held` (1 and 2), while 3 is still overflowed.
         let (batch1, settle1) = hold_state.drain_next_batch(
-            crate::config::Mode::Reserved2,
+            crate::config::Mode::Mimic,
             &cfg,
             &live_groups,
             saved.clone(),
@@ -3241,7 +3593,7 @@ mod tests {
         );
         // Second drain replays overflowed event 3.
         let (batch2, settle2) = hold_state.drain_next_batch(
-            crate::config::Mode::Reserved2,
+            crate::config::Mode::Mimic,
             &cfg,
             &live_groups,
             saved.clone(),
@@ -3253,7 +3605,7 @@ mod tests {
         );
         // Final drain sees no more overflowed rows in journal and clears the block.
         let (batch3, _) = hold_state.drain_next_batch(
-            crate::config::Mode::Reserved2,
+            crate::config::Mode::Mimic,
             &cfg,
             &live_groups,
             vec![],
@@ -3292,7 +3644,7 @@ mod tests {
 
         // Batch 1 drains held events 1 and 2; mark them handled as workers finish.
         let (b1, _) = hold_state.drain_next_batch(
-            crate::config::Mode::Reserved2,
+            crate::config::Mode::Mimic,
             &cfg,
             &live_groups,
             journal.replayable_with_seq().unwrap(),
@@ -3315,7 +3667,7 @@ mod tests {
 
         // Batch 2 replays 3 and 4 in strict seq order.
         let (b2, _) = hold_state.drain_next_batch(
-            crate::config::Mode::Reserved2,
+            crate::config::Mode::Mimic,
             &cfg,
             &live_groups,
             journal.replayable_with_seq().unwrap(),
@@ -3332,7 +3684,7 @@ mod tests {
             .unwrap();
 
         let (b3, _) = hold_state.drain_next_batch(
-            crate::config::Mode::Reserved2,
+            crate::config::Mode::Mimic,
             &cfg,
             &live_groups,
             journal.replayable_with_seq().unwrap(),
@@ -3375,7 +3727,7 @@ mod tests {
 
         // Drain held seq=1; overflow cursor starts at 1 for overflowed group:420042 seq=2.
         let (b1, _) = hold_state.drain_next_batch(
-            crate::config::Mode::Reserved2,
+            crate::config::Mode::Mimic,
             &cfg,
             &live_groups,
             saved.clone(),
@@ -3394,7 +3746,7 @@ mod tests {
 
         // Next drain delivers held group:420043 seq=3 first, preserving overflow cursor at 1.
         let (b2, _) = hold_state.drain_next_batch(
-            crate::config::Mode::Reserved2,
+            crate::config::Mode::Mimic,
             &cfg,
             &live_groups,
             saved.clone(),
@@ -3407,7 +3759,7 @@ mod tests {
 
         // Subsequent drain must still deliver overflowed group:420042 seq=2 rather than skipping it.
         let (b3, _) = hold_state.drain_next_batch(
-            crate::config::Mode::Reserved2,
+            crate::config::Mode::Mimic,
             &cfg,
             &live_groups,
             saved,
@@ -3439,7 +3791,7 @@ mod tests {
             "allowAllWhenEmpty": true
         });
         let (replay_chat, settle_chat) =
-            split_replayable_in_mode(Some(crate::config::Mode::Chat), Some(&chat_cfg), items.clone());
+            split_replayable_in_mode(Some(crate::config::Mode::ChatOnly), Some(&chat_cfg), items.clone());
         assert_eq!(
             replay_chat.iter().map(|r| r.conversation.as_str()).collect::<Vec<_>>(),
             ["group:420042", "private:8808", "private:9999"]
@@ -3467,7 +3819,7 @@ mod tests {
 
         // Reserved2 never uses allowAllWhenEmpty.
         let (replay_r2, settle_r2) = split_replayable_in_mode(
-            Some(crate::config::Mode::Reserved2),
+            Some(crate::config::Mode::Mimic),
             Some(&chat_cfg),
             items,
         );
@@ -3475,9 +3827,9 @@ mod tests {
         assert_eq!(settle_r2.len(), 4);
 
         // Mode serves check for chat/closed-agent holds message frames when config is unreadable.
-        assert!(mode_serves(crate::config::Mode::Chat, &["group:420042".into()], "group:420042"));
+        assert!(mode_serves(crate::config::Mode::ChatOnly, &["group:420042".into()], "group:420042"));
         assert!(mode_serves(crate::config::Mode::ClosedAgent, &[], "private:8808"));
-        assert!(!mode_serves(crate::config::Mode::Reserved2, &[], "group:420042"));
+        assert!(!mode_serves(crate::config::Mode::Mimic, &[], "group:420042"));
     }
 
     #[test]
@@ -4072,7 +4424,7 @@ mod tests {
         assert!(mute_group_admitted(&context, &cfg, "group:420042"));
         assert!(!mute_group_admitted(&context, &cfg, "group:999"));
         assert_eq!(
-            crate::chat::admitted_group_ids_or_all(&cfg, crate::config::Mode::Chat),
+            crate::chat::admitted_group_ids_or_all(&cfg, crate::config::Mode::ChatOnly),
             None,
             "chat mode with empty allow.groups + allowAllWhenEmpty uses gateway discovery"
         );
@@ -4087,7 +4439,7 @@ mod tests {
         assert!(mute_group_admitted(&context, &listed_cfg, "group:420042"));
         assert!(!mute_group_admitted(&context, &listed_cfg, "group:420043"));
         assert_eq!(
-            crate::chat::admitted_group_ids_or_all(&listed_cfg, crate::config::Mode::Chat),
+            crate::chat::admitted_group_ids_or_all(&listed_cfg, crate::config::Mode::ChatOnly),
             Some(vec![420042])
         );
 
@@ -4095,7 +4447,7 @@ mod tests {
         std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
         assert!(!mute_group_admitted(&context, &cfg, "group:420042"));
         assert_eq!(
-            crate::chat::admitted_group_ids_or_all(&cfg, crate::config::Mode::Reserved2),
+            crate::chat::admitted_group_ids_or_all(&cfg, crate::config::Mode::Mimic),
             Some(Vec::new())
         );
 

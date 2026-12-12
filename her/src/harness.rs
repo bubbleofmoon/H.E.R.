@@ -39,6 +39,9 @@ use tokio::sync::watch;
 /// The failure of a turn whose wall deadline (`socialV2.turnTimeoutSecs`) ran out.
 pub(crate) const DEADLINE_EXCEEDED: &str = "harness model deadline exceeded";
 
+/// Stored in conversation history independently of the current participation mode name.
+pub(crate) const MIMIC_PROFILE: &str = "reserved2";
+
 /// Default cap, in characters, on the model copy of one tool result (`harness.toolResultChars`).
 const TOOL_RESULT_CHARS: u64 = 8_000;
 
@@ -509,7 +512,7 @@ impl Harness {
             generation: generation.into(),
             prompt: prompt.into(),
             media: Vec::new(),
-            profile: "reserved2".into(),
+            profile: MIMIC_PROFILE.into(),
             route,
             deadline: Duration::from_secs(30),
             tools: Tools::empty(),
@@ -1312,7 +1315,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 Ok(finalized) => finalized,
                 Err(reason) => return abort(Failure::Failed(reason)),
             };
-            if crate::config::Mode::parse(&self.request.profile) == Some(crate::config::Mode::Reserved2)
+            if self.request.tools.admitted_mode() == Some(crate::config::Mode::Mimic)
                 && crate::persona::applies(self.context)
             {
                 let compacted = self.checkpoint_clipped

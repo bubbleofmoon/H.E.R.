@@ -582,7 +582,7 @@ fn refresh_batch(batch: &PendingBatch) {
     let mut groups = batch.groups.clone();
     if cfg_readable
         && batch.discover_chat_groups
-        && crate::social_state::mode_checked(&batch.context) == Ok(crate::config::Mode::Chat)
+        && crate::social_state::mode_checked(&batch.context) == Ok(crate::config::Mode::ChatOnly)
     {
         let list_reply = ob
             .request_with_deadline("get_group_list", json!({}), Instant::now() + QUERY_DEADLINE)
@@ -597,7 +597,7 @@ fn refresh_batch(batch: &PendingBatch) {
                     continue;
                 };
                 let key = format!("group:{gid}");
-                if !crate::chat::allowed_in_mode(&cfg, crate::config::Mode::Chat, &key) {
+                if !crate::chat::allowed_in_mode(&cfg, crate::config::Mode::ChatOnly, &key) {
                     continue;
                 }
                 if !groups.iter().any(|(existing, _)| *existing == gid) {

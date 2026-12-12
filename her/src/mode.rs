@@ -5,7 +5,7 @@ use std::fmt;
 
 /// Clear migration diagnostic returned when a legacy configuration still names `"reserved"`.
 pub const RETIRED_RESERVED_MESSAGE: &str =
-    "first-generation simulation mode \"reserved\" is retired; migrate to \"reserved2\" or \"chat\"";
+    "first-generation simulation mode \"reserved\" is retired; migrate to \"mimic\" or \"chatonly\"";
 
 /// Whether a raw mode string names the retired first-generation simulation (`"reserved"`).
 pub fn is_retired_reserved(raw: &str) -> bool {
@@ -15,19 +15,25 @@ pub fn is_retired_reserved(raw: &str) -> bool {
 /// Active bridge participation mode (`data/mode.json`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Mode {
-    Chat,
+    ChatOnly,
     #[default]
-    Reserved2,
+    Mimic,
     ClosedAgent,
 }
 
 impl Mode {
-    /// Parse a configured or user-supplied mode spelling (matching `config::normalize_mode`).
-    /// `"simulation"` is accepted as the public alias for `Mode::Reserved2`.
+    /// Public configuration accepts surrounding whitespace and the simulation alias.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
-            "chat" => Some(Self::Chat),
-            "reserved2" | "simulation" => Some(Self::Reserved2),
+            "simulation" => Some(Self::Mimic),
+            value => Self::from_wire(value),
+        }
+    }
+
+    fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "chatonly" | "chat" => Some(Self::ChatOnly),
+            "mimic" | "reserved2" => Some(Self::Mimic),
             "closed-agent" => Some(Self::ClosedAgent),
             _ => None,
         }
@@ -36,8 +42,8 @@ impl Mode {
     /// Canonical wire string for this mode.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Chat => "chat",
-            Self::Reserved2 => "reserved2",
+            Self::ChatOnly => "chatonly",
+            Self::Mimic => "mimic",
             Self::ClosedAgent => "closed-agent",
         }
     }
@@ -47,9 +53,9 @@ impl Mode {
         !matches!(self, Self::ClosedAgent)
     }
 
-    /// Whether this mode executes scheduled reminders (`reserved2` only).
+    /// Whether this mode executes scheduled reminders (`mimic` only).
     pub const fn supports_reminders(self) -> bool {
-        matches!(self, Self::Reserved2)
+        matches!(self, Self::Mimic)
     }
 }
 
@@ -73,16 +79,12 @@ impl<'de> Deserialize<'de> for Mode {
             type Value = Mode;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("one of \"chat\", \"reserved2\", or \"closed-agent\"")
+                formatter.write_str("a participation mode (chatonly, mimic or closed-agent)")
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                match value {
-                    "chat" => Ok(Mode::Chat),
-                    "reserved2" => Ok(Mode::Reserved2),
-                    "closed-agent" => Ok(Mode::ClosedAgent),
-                    other => Err(E::invalid_value(de::Unexpected::Str(other), &self)),
-                }
+                Mode::from_wire(value)
+                    .ok_or_else(|| E::invalid_value(de::Unexpected::Str(value), &self))
             }
         }
 
@@ -95,12 +97,29 @@ mod tests {
     use super::Mode;
 
     #[test]
+    fn canonical_mode_aliases_are_input_only() {
+        for (canonical, legacy) in [("chatonly", "chat"), ("mimic", "reserved2")] {
+            let mode = Mode::parse(legacy).unwrap();
+            assert_eq!(mode.as_str(), canonical);
+            assert_eq!(Mode::parse(&format!(" {canonical} ")), Some(mode));
+            for spelling in [legacy, canonical] {
+                let decoded: Mode = serde_json::from_value(serde_json::json!(spelling)).unwrap();
+                assert_eq!(decoded, mode);
+                assert_eq!(serde_json::to_value(decoded).unwrap(), canonical);
+            }
+        }
+        for invalid in ["simulation", " chat ", " reserved2 ", "MIMIC", "reserved"] {
+            assert!(serde_json::from_value::<Mode>(serde_json::json!(invalid)).is_err());
+        }
+    }
+
+    #[test]
     fn mode_parse_matches_canonical_and_simulation_alias() {
-        assert_eq!(Mode::parse("chat"), Some(Mode::Chat));
+        assert_eq!(Mode::parse("chat"), Some(Mode::ChatOnly));
         assert_eq!(Mode::parse(" reserved "), None);
         assert_eq!(Mode::parse("reserved"), None);
-        assert_eq!(Mode::parse("reserved2"), Some(Mode::Reserved2));
-        assert_eq!(Mode::parse("simulation"), Some(Mode::Reserved2));
+        assert_eq!(Mode::parse("reserved2"), Some(Mode::Mimic));
+        assert_eq!(Mode::parse("simulation"), Some(Mode::Mimic));
         assert_eq!(Mode::parse(" closed-agent\n"), Some(Mode::ClosedAgent));
         assert_eq!(Mode::parse(""), None);
         assert_eq!(Mode::parse("CHAT"), None);
@@ -109,16 +128,16 @@ mod tests {
 
     #[test]
     fn mode_wire_strings_companion_default_and_serde() {
-        assert_eq!(Mode::default(), Mode::Reserved2);
-        assert_eq!(Mode::Chat.as_str(), "chat");
-        assert_eq!(Mode::Reserved2.as_str(), "reserved2");
+        assert_eq!(Mode::default(), Mode::Mimic);
+        assert_eq!(Mode::ChatOnly.as_str(), "chatonly");
+        assert_eq!(Mode::Mimic.as_str(), "mimic");
         assert_eq!(Mode::ClosedAgent.as_str(), "closed-agent");
 
-        assert!(Mode::Chat.is_companion());
-        assert!(Mode::Reserved2.is_companion());
+        assert!(Mode::ChatOnly.is_companion());
+        assert!(Mode::Mimic.is_companion());
         assert!(!Mode::ClosedAgent.is_companion());
 
-        for mode in [Mode::Chat, Mode::Reserved2, Mode::ClosedAgent] {
+        for mode in [Mode::ChatOnly, Mode::Mimic, Mode::ClosedAgent] {
             assert_eq!(mode.to_string(), mode.as_str());
             let wire = serde_json::to_string(&mode).unwrap();
             assert_eq!(wire, format!("\"{}\"", mode.as_str()));

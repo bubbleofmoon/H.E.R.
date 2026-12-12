@@ -3,8 +3,9 @@ import { render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConsoleProvider } from '../stores/consoleStore';
 import { OverviewPage } from './OverviewPage';
+import { BehaviorParamsTab } from './behavior/BehaviorParamsTab';
 
-function installFetchMock(quotaBackoff: Record<string, unknown>) {
+function installFetchMock(quotaBackoff: Record<string, unknown>, mode = 'mimic') {
   vi.stubGlobal(
     'fetch',
     vi.fn<typeof fetch>(async (input) => {
@@ -15,7 +16,7 @@ function installFetchMock(quotaBackoff: Record<string, unknown>) {
       } else if (url === '/api/status') {
         payload = {
           ok: true,
-          mode: 'reserved2',
+          mode,
           role: '小鲸鱼',
           roleMode: 'active',
           socialV2Paused: false,
@@ -63,6 +64,33 @@ function installFetchMock(quotaBackoff: Record<string, unknown>) {
     }),
   );
 }
+
+describe('participation mode controls', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    ['chat', 'chatonly'],
+    ['reserved2', 'mimic'],
+    ['simulation', 'mimic'],
+    ['closed-agent', 'closed-agent'],
+  ])('shows %s status as %s in both selectors', async (incoming, canonical) => {
+    installFetchMock({ active: false }, incoming);
+    render(
+      <ConsoleProvider>
+        <OverviewPage />
+        <BehaviorParamsTab />
+      </ConsoleProvider>,
+    );
+    await waitFor(() => {
+      for (const label of ['全局参与模式', '选择运行模式']) {
+        const select = screen.getByLabelText<HTMLSelectElement>(label);
+        expect(select).toBeEnabled();
+        expect(select).toHaveValue(canonical);
+        expect(Array.from(select.options, (option) => option.value)).toEqual(['mimic', 'chatonly', 'closed-agent']);
+      }
+    });
+  });
+});
 
 describe('OverviewPage quota backoff surfacing', () => {
   beforeEach(() => {

@@ -1461,7 +1461,7 @@ fn send_message_rejects_oversized_chunked_body_after_auth_without_side_effects()
     )
     .expect("read the mode gate response before the body limit");
     assert_eq!(wrong_mode.status, 403, "mode gate must precede body limits");
-    assert_eq!(wrong_mode.body["error"], "当前接口仅限 reserved2 模式调用");
+    assert_eq!(wrong_mode.body["error"], "当前接口仅限 mimic 模式调用");
     assert_eq!(fs::read(&mode_a).unwrap(), mode_chat_before);
     fs::write(&mode_a, &mode_a_before).unwrap();
 

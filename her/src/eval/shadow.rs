@@ -689,7 +689,7 @@ fn stage_disposable_runtime(
     .map_err(|e| format!("failed to write shadow dependencies.json: {e}"))?;
     fs::write(
         dst_root.join("data/mode.json"),
-        json!({"mode": Mode::Reserved2.as_str()}).to_string(),
+        json!({"mode": Mode::Mimic.as_str()}).to_string(),
     )
     .map_err(|e| format!("failed to write shadow mode.json: {e}"))?;
 

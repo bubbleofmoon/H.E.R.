@@ -5341,7 +5341,7 @@ fn ticket159_reserved2_parity_first_delta_urgent_silence_and_sleep() {
     let second = reserved2_current_prompt(&requests[2]).to_owned();
     drop(requests);
     let prefix = format!(
-        "{GROUP_KEY} [reserved2] 对话端本回合直接输出的这段文本并未外发（仅作内部草稿归档备查）："
+        "{GROUP_KEY} [mimic] 对话端本回合直接输出的这段文本并未外发（仅作内部草稿归档备查）："
     );
     let read_internal = || {
         let activity =

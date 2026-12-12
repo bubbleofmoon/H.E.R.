@@ -54,12 +54,12 @@ describe('ReconnectBanner and ConsoleProvider live-poll lifecycle', () => {
         }
         if (liveMode === 'partial-ok') {
           if (url.startsWith('/api/status')) {
-            return jsonResponse({ ok: true, mode: 'reserved2', socialV2Paused: false });
+            return jsonResponse({ ok: true, mode: 'mimic', socialV2Paused: false });
           }
           throw new TypeError('Failed to fetch');
         }
         if (url.startsWith('/api/status')) {
-          return jsonResponse({ ok: true, mode: 'reserved2', socialV2Paused: false });
+          return jsonResponse({ ok: true, mode: 'mimic', socialV2Paused: false });
         }
         if (url.startsWith('/api/pending')) {
           return jsonResponse({ ok: true, pending: [] });

@@ -1727,7 +1727,7 @@ fn agent_status_reports_mode_and_role_without_dsh_ready() {
         assert_eq!(status, 200, "{body}");
         assert_eq!(
             body,
-            json!({"mode": "reserved2", "role": null, "roleMode": "active", "socialV2Paused": false})
+            json!({"mode": "mimic", "role": null, "roleMode": "active", "socialV2Paused": false})
         );
     }
 }

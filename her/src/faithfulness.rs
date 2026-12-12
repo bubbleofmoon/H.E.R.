@@ -622,7 +622,7 @@ fn setup_scenario_runtime(
     .map_err(|e| e.to_string())?;
     std::fs::write(
         scenario_dir.join("data/mode.json"),
-        json!({"mode": Mode::Reserved2.as_str()}).to_string(),
+        json!({"mode": Mode::Mimic.as_str()}).to_string(),
     )
     .map_err(|e| e.to_string())?;
     std::fs::write(
@@ -776,7 +776,7 @@ fn seed_completed_rounds_for_compaction(
                 turn_id,
                 session_id,
                 key,
-                Mode::Reserved2.as_str(),
+                crate::harness::MIMIC_PROFILE,
                 now - 10_000,
                 now - 5_000
             ],
@@ -1500,9 +1500,16 @@ mod tests {
                 ConversationKind::PrivateOwner => "private",
                 ConversationKind::Group => "atMention",
             };
-            run_reserved2_turn(&ctx_without_console, &cfg, &key, &token, reason)
+            let turn = run_reserved2_turn(&ctx_without_console, &cfg, &key, &token, reason)
                 .await
-                .unwrap()
+                .unwrap();
+            seed_completed_rounds_for_compaction(&ctx_without_console, &key, 1).unwrap();
+            let db = rusqlite::Connection::open(ctx_without_console.data_dir().join("conversations.db")).unwrap();
+            let matches: i64 = db
+                .query_row("SELECT COUNT(*) FROM turns WHERE profile='reserved2'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(matches, 2, "seed and admission must use the same durable harness profile");
+            turn
         })
         .unwrap();
 

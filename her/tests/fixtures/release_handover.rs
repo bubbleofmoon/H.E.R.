@@ -1310,6 +1310,7 @@ fn private_update_reports_versions_before_install_and_refuses_other_sessions_and
 
 #[test]
 fn update_reply_drains_before_console_handover_and_rollback_replay_is_inert() {
+    let legacy = br#"{ "mode" : "chat", "revision" : "trial-epoch" }"#;
     let gateway = UpdateGateway::new();
     let fixture = Portable::configured(|fixture| {
         let deps = fixture.runtime().join("dependencies.json");
@@ -1324,17 +1325,26 @@ fn update_reply_drains_before_console_handover_and_rollback_replay_is_inert() {
         cfg["rollout"]["rustGroups"] = json!(["private:8808"]);
         cfg["update"] = json!({"policy":"notify","feedUrl":format!("{}/feed",fixture.f.url)});
         fs::write(path, cfg.to_string()).unwrap();
-        fs::write(
-            fixture.runtime().join("data/mode.json"),
-            r#"{"mode":"chat"}"#,
-        )
-        .unwrap();
+        fs::write(fixture.runtime().join("data/mode.json"), legacy).unwrap();
     });
     fixture.wait(|| gateway.connected.load(Ordering::SeqCst));
     let cfg: Value =
         serde_json::from_slice(&fs::read(fixture.runtime().join("config/config.json")).unwrap())
             .unwrap();
     let port = cfg["consolePort"].as_u64().unwrap() as u16;
+    let mode_path = fixture.runtime().join("data/mode.json");
+    assert_eq!(fs::read(&mode_path).unwrap(), legacy);
+    let (status, body) = http(port, "GET", "/api/status", "", true, false);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["mode"],
+        "chatonly"
+    );
+    assert_eq!(
+        fs::read(&mode_path).unwrap(),
+        legacy,
+        "status rewrote the rollback input"
+    );
     fixture.wait(|| {
         http(port, "GET", "/api/releases", "", true, false)
             .1
@@ -1413,6 +1423,11 @@ fn update_reply_drains_before_console_handover_and_rollback_replay_is_inert() {
             "the command must not leave another approval for the failed candidate: {state}"
         );
         fixture.assert_link("current", "v0.0.0");
+        assert_eq!(
+            fs::read(&mode_path).unwrap(),
+            legacy,
+            "rollback changed the stored mode"
+        );
     });
 }
 

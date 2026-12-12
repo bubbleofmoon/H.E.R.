@@ -1026,7 +1026,7 @@ fn derived_turn_budget(cfg: &Value) -> TurnBudget {
 /// Strict budget check for a configuration save: `socialV2.wake.turnHardCapMs`, when present,
 /// must be an integer at least observation + quiet extension + 30000 ms.
 pub fn checked_turn_budget(cfg: &Value) -> Result<TurnBudget, &'static str> {
-    const INVALID: &str = "reserved2 turn budget is invalid: turnHardCapMs must be an integer at least the pre-sleep observation plus the wait's quiet extension plus 30000 ms";
+    const INVALID: &str = "mimic turn budget is invalid: turnHardCapMs must be an integer at least the pre-sleep observation plus the wait's quiet extension plus 30000 ms";
     let Some(value) = timing::HARD_CAP.found_in(cfg).filter(|value| !value.is_null()) else {
         return Ok(derived_turn_budget(cfg));
     };
@@ -1058,7 +1058,7 @@ pub fn turn_budget(cfg: &Value) -> TurnBudget {
 /// Strict check for a configuration save: `socialV2.wake.turnCeilingMs`, when present, must be
 /// an integer from 1 to the registry's ceiling limit.
 pub fn checked_turn_ceiling(cfg: &Value) -> Result<(), &'static str> {
-    const INVALID: &str = "reserved2 turn ceiling is invalid: turnCeilingMs must be an integer from 1 to 7200000 ms";
+    const INVALID: &str = "mimic turn ceiling is invalid: turnCeilingMs must be an integer from 1 to 7,200,000 ms";
     match timing::CEILING.found_in(cfg) {
         None => Ok(()),
         Some(value) => timing::CEILING.normalize(value).map(|_| ()).ok_or(INVALID),
