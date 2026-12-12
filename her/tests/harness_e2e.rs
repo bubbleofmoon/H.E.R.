@@ -433,10 +433,7 @@ fn revoking_a_harness_conversation_cancels_the_model_wait_and_fences_late_output
     ));
     assert!(wait_for(LONG, || lock(&model.requests).len() == 1));
     rig.wait_texts(GROUP_KEY, 1);
-    let path = rig.root.join("config/config.json");
-    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    cfg["allow"]["groups"] = json!([]);
-    fs::write(path, cfg.to_string()).unwrap();
+    rig.revoke_group();
     assert!(wait_for(LONG, || conversation_facts(&rig)["turns"][0]
         ["state"]
         == "cancelled"));
@@ -726,10 +723,7 @@ fn cancelling_a_harness_turn_during_an_active_sse_stream_never_sends_or_complete
             .load(std::sync::atomic::Ordering::SeqCst)),
         "fixture never sent headers and an SSE content delta before cancellation"
     );
-    let path = rig.root.join("config/config.json");
-    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    cfg["allow"]["groups"] = json!([]);
-    fs::write(path, cfg.to_string()).unwrap();
+    rig.revoke_group();
     assert!(wait_for(LONG, || conversation_facts(&rig)["turns"][0]
         ["state"]
         == "cancelled"));

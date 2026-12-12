@@ -502,7 +502,11 @@ impl Rig {
                 .spawn()
                 .unwrap()
         });
-        config["consolePort"] = port.into();
+        // Preserve the startup binding on later bootstrap edits.
+        config =
+            serde_json::from_slice(&std::fs::read(fixture.0.join("config/config.json")).unwrap())
+                .unwrap();
+        assert_eq!(config["consolePort"], port);
         let console = Some(OwnedChild(console_child));
         let supervisor = Some(spawn(&["supervise"]));
         let mut owners = Vec::new();
@@ -536,6 +540,26 @@ impl Rig {
             panic!("owners not ready: {last_status}");
         }
         rig
+    }
+    fn enable_live(&mut self) {
+        let output = hidden(env!("CARGO_BIN_EXE_her-cli"))
+            .args([
+                "conversation",
+                "admit",
+                "group:123456",
+                "--confirm",
+                "--runtime-root",
+            ])
+            .arg(&self.fixture.0)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        self.config["backends"]["mcpRustBridge"] = json!(true);
+        self.save_config();
     }
     fn save_config(&self) {
         std::fs::write(
@@ -1009,10 +1033,8 @@ fn restore_with_fake_peers(never_ready: bool) {
             json!(socket.url)
         };
         std::fs::write(deps, config.to_string()).unwrap();
-        rig.config["backends"]["mcpRustBridge"] = json!(true);
-        rig.config["rollout"]["rustGroups"] = json!(["group:123456"]);
         rig.config["tasks"]["watchdog"]["enabled"] = json!(true);
-        rig.save_config();
+        rig.enable_live();
         assert_eventually(
             Duration::from_secs(10),
             Duration::from_millis(20),
@@ -1046,12 +1068,22 @@ fn restore_with_fake_peers(never_ready: bool) {
         drop(copy);
         drop(source);
         std::fs::create_dir_all(root.join("backups")).unwrap();
+        // The version-one archive predates SQLite settings. Keep its policy in
+        // the archived document and the live database binding in the live one.
+        let mut legacy = rig.config.clone();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("settingsStoreRequired");
+        legacy["allow"] = json!({"groups":["123456"]});
+        legacy["rollout"] = json!({"rustGroups":["group:123456"]});
+        std::fs::write(root.join("archive-config.json"), legacy.to_string()).unwrap();
         let archive = root.join("backups/qqbot-2001-01-01T00-00-00.zip");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
         let mut files = serde_json::Map::new();
         for (name, source) in [
             ("memory.db", "archive-memory.db"),
-            ("config.json", "config/config.json"),
+            ("config.json", "archive-config.json"),
             ("docs/restore.md", "resources/docs/restore.md"),
             ("state/social-v2.json", "data/social-v2.json"),
         ] {
@@ -1243,9 +1275,7 @@ fn a_fresh_running_revision_reconciles_a_missing_console_without_a_state_change(
         || rig.fixture.0.join("data/backup-notices.json").exists(),
         || "supervisor did not complete its first poll".into(),
     );
-    rig.config["backends"]["mcpRustBridge"] = json!(true);
-    rig.config["rollout"]["rustGroups"] = json!(["group:123456"]);
-    rig.save_config();
+    rig.enable_live();
     drop(rig.console.take());
     let running = hidden(env!("CARGO_BIN_EXE_her-cli"))
         .args(["lifecycle", "set", "running", "--runtime-root"])
@@ -1272,9 +1302,7 @@ fn supervisor_started_console(rig: &mut Rig) -> ProcessIdentity {
         || "supervisor did not complete its first poll".into(),
     );
     let original = rig.console.as_ref().map(|console| console.id());
-    rig.config["backends"]["mcpRustBridge"] = json!(true);
-    rig.config["rollout"]["rustGroups"] = json!(["group:123456"]);
-    rig.save_config();
+    rig.enable_live();
     drop(rig.console.take());
     let mut set = hidden(env!("CARGO_BIN_EXE_her-cli"));
     set.args(["lifecycle", "set", "running", "--runtime-root"])
@@ -1514,10 +1542,8 @@ fn supervisor_starts_live_bridge_before_gateway_without_kill_and_connects_when_g
     )
     .unwrap();
 
-    rig.config["backends"]["mcpRustBridge"] = json!(true);
-    rig.config["rollout"]["rustGroups"] = json!(["group:123456"]);
     rig.config["tasks"]["watchdog"]["enabled"] = json!(true);
-    rig.save_config();
+    rig.enable_live();
 
     // Health check must never report a stale previous-owner heartbeat as running or ready.
     let (code, before) = rig.fixture.check(&[]);

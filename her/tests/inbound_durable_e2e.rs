@@ -21,6 +21,11 @@ use tokio_tungstenite::tungstenite::{accept, Message};
 
 const GROUP_ID: i64 = 420042;
 const SELF_ID: i64 = 9001;
+const WAKE_QUIET_MS: u64 = 6000;
+const QUIET_MAX_MS: u64 = 25000;
+// A nonurgent replay can wait for wake quiet, then a send hold. Allow five seconds
+// for scheduler ticks and fixture I/O after those two configured maxima.
+const REPLAY_BOUND: Duration = Duration::from_millis(WAKE_QUIET_MS + QUIET_MAX_MS + 5000);
 const OTHER_GROUP: i64 = 520052;
 const ONEBOT_TOKEN: &str = "ticket07-onebot-token-0001";
 const CONSOLE_TOKEN: &str = "ticket07-console-token-0001";
@@ -55,14 +60,13 @@ fn write_fixture_with_model(
             "socialV2": {
                 "wake": {"batchWindowMs": 1000, "maxWakeConfigReminders": 1},
                 // Keep saved work queued beyond the old redelivery + fixed-sleep bound.
-                "reply": {"wakeQuietMs": 6000, "quietMedianMs": 10000, "quietMinMs": 4000, "quietMaxMs": 25000},
+                "reply": {"wakeQuietMs": WAKE_QUIET_MS, "quietMedianMs": 10000, "quietMinMs": 4000, "quietMaxMs": QUIET_MAX_MS},
                 "send": {"maxMessageChars": 800, "gapBaseMs": 0, "gapPerCharMs": 0, "maxGapMs": 0}
             },
             "slang": {"enabled": false},
-            "harness": {
-                "model": "ticket07-model",
-                "apiBaseUrl": model_url
-            }
+            // The loopback listener changes on restart. Use the current dependency
+            // endpoint with the fixture's disk key, without a persisted override.
+            "harness": {"model": "ticket07-model"}
         })
         .to_string(),
     )
@@ -1179,16 +1183,8 @@ fn kill_then_restart(
         vec![vec![Step::Wait(1500), event, Step::Wait(60_000)]],
     );
     let restarted = Instant::now();
-    let config: Value =
-        serde_json::from_slice(&fs::read(root.path().join("config/config.json")).unwrap()).unwrap();
-    let reply = &config["socialV2"]["reply"];
-    // A nonurgent replay can wait for wake quiet, then for a send hold. Allow
-    // five seconds for scheduler ticks and fixture I/O after those configured maxima.
-    let replay_bound = Duration::from_millis(
-        reply["wakeQuietMs"].as_u64().unwrap() + reply["quietMaxMs"].as_u64().unwrap() + 5000,
-    );
     let port = harness.console_port;
-    let seen = wait_for(replay_bound, || {
+    let seen = wait_for(REPLAY_BOUND, || {
         admin(port)["duplicates"].as_i64().unwrap_or(0) >= 1
     });
     assert!(
@@ -1202,7 +1198,7 @@ fn kill_then_restart(
         admin(port)["stages"]
     );
     let mut settled_view = Value::Null;
-    let settled = wait_for(replay_bound.saturating_sub(restarted.elapsed()), || {
+    let settled = wait_for(REPLAY_BOUND.saturating_sub(restarted.elapsed()), || {
         settled_view = admin(port);
         let stages = &settled_view["stages"];
         stages["received"].as_u64().unwrap_or(0) == 0
@@ -1211,12 +1207,12 @@ fn kill_then_restart(
                 >= 1
             && turns_executed(root.path()) >= 1
     });
-    assert!(settled, "replay did not settle within {replay_bound:?}: turns={} view={settled_view} decisions={:?}",
+    assert!(settled, "replay did not settle within {REPLAY_BOUND:?}: turns={} view={settled_view} decisions={:?}",
         turns_executed(root.path()), decisions(root.path()));
     eprintln!(
         "ticket119 {name} settled: elapsedMs={} boundMs={} turns={} stages={}",
         restarted.elapsed().as_millis(),
-        replay_bound.as_millis(),
+        REPLAY_BOUND.as_millis(),
         turns_executed(root.path()),
         settled_view["stages"]
     );
@@ -1676,14 +1672,8 @@ fn replayed_saved_event_is_logged_once() {
         &[],
         history_on,
     );
-    let config: Value =
-        serde_json::from_slice(&fs::read(root.path().join("config/config.json")).unwrap()).unwrap();
-    let reply = &config["socialV2"]["reply"];
-    let replay_bound = Duration::from_millis(
-        reply["wakeQuietMs"].as_u64().unwrap() + reply["quietMaxMs"].as_u64().unwrap() + 5000,
-    );
     assert!(
-        wait_for(replay_bound, || turns_executed(root.path()) >= 1),
+        wait_for(REPLAY_BOUND, || turns_executed(root.path()) >= 1),
         "the saved event was not replayed after restart"
     );
     let logged: Vec<Value> = history_records(root.path())

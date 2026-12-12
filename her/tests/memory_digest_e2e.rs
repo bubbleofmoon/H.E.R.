@@ -578,10 +578,14 @@ fn each_job_reloads_the_selected_config_and_model_endpoint() {
         rig.run("memory-digest", "digest-reload-disabled")["state"],
         "succeeded"
     );
-    let path = rig.root.join("config/config.json");
-    let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    cfg["memory"]["autoFlush"]["enabled"] = json!(true);
-    std::fs::write(&path, cfg.to_string()).unwrap();
+    let (status, result) = rig
+        .http(
+            "POST",
+            "/api/settings/set",
+            Some(json!({"setting":"memory.autoFlush.enabled","value":true})),
+        )
+        .unwrap();
+    assert_eq!(status, 200, "{result}");
     std::fs::write(
         rig.root.join("dependencies.json"),
         json!({

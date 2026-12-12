@@ -13756,8 +13756,10 @@ pub(super) mod tests {
         assert_eq!(social_b["config"]["send"]["maxSendPerMinute"], json!(11));
         let stored_a: Value = serde_json::from_slice(&std::fs::read(root_a.0.join("config/config.json")).unwrap()).unwrap();
         let stored_b: Value = serde_json::from_slice(&std::fs::read(root_b.0.join("config/config.json")).unwrap()).unwrap();
-        assert_eq!(stored_a["socialV2"]["send"]["maxSendPerMinute"], json!(7));
-        assert_eq!(stored_b["socialV2"]["send"]["maxSendPerMinute"], json!(11));
+        assert!(stored_a.pointer("/socialV2/send/maxSendPerMinute").is_none());
+        assert!(stored_b.pointer("/socialV2/send/maxSendPerMinute").is_none());
+        assert_eq!(crate::settings::StoreProbe::at(&root_a.0).value("send.maxSendPerMinute").as_deref(), Some("7"));
+        assert_eq!(crate::settings::StoreProbe::at(&root_b.0).value("send.maxSendPerMinute").as_deref(), Some("11"));
 
         for (port, token, mode) in [
             (port_a, token_a, "silent"),
@@ -14195,8 +14197,9 @@ pub(super) mod tests {
         let (port_a, server_a) = start_http_fixture(context_a, 3);
         let (port_b, server_b) = start_http_fixture(context_b, 3);
 
-        let update_a = json!({ "send": { "maxSendPerMinute": 7 } }).to_string();
-        let update_b = json!({ "send": { "maxSendPerMinute": 11 } }).to_string();
+        // Only bootstrap edits produce file snapshots. Each runtime must restore its own.
+        let update_a = json!({ "initialPromptMaxChars": 4000 }).to_string();
+        let update_b = json!({ "initialPromptMaxChars": 5000 }).to_string();
         let (write_a_status, write_a) = http_json(
             port_a,
             "POST",
@@ -14250,8 +14253,10 @@ pub(super) mod tests {
             &std::fs::read(root_b.0.join("config/config.json")).unwrap(),
         )
         .unwrap();
-        assert!(config_a.get("sessions").is_none());
-        assert!(config_b.get("sessions").is_none());
+        assert!(config_a.pointer("/socialV2/initialPromptMaxChars").is_none());
+        assert!(config_b.pointer("/socialV2/initialPromptMaxChars").is_none());
+        assert_eq!(config_a["consoleToken"], token_a);
+        assert_eq!(config_b["consoleToken"], token_b);
         let log_a = std::fs::read_to_string(root_a.0.join("data/audit/audit.jsonl")).unwrap();
         let log_b = std::fs::read_to_string(root_b.0.join("data/audit/audit.jsonl")).unwrap();
         assert!(log_a.contains(id_a));
@@ -17370,7 +17375,9 @@ pub(super) mod tests {
             &std::fs::read(root_b.0.join("config/config.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(updated_a_config["socialV2"]["send"]["burstEnabled"], true);
+        assert_eq!(updated_a_config["socialV2"]["send"]["burstEnabled"], false, "the bootstrap remains unchanged");
+        assert_eq!(crate::settings::StoreProbe::at(&root_a.0).value("send.burstEnabled").as_deref(), Some("true"));
+        assert_eq!(context_a.load_config().unwrap()["socialV2"]["send"]["burstEnabled"], true);
         assert_eq!(updated_a_config["configMarker"], "settings-a");
         assert_eq!(unchanged_b_config["socialV2"]["send"]["burstEnabled"], true);
         assert_eq!(unchanged_b_config["configMarker"], "settings-b");
@@ -17378,7 +17385,7 @@ pub(super) mod tests {
             std::fs::read(root_b.0.join("config/config.json")).unwrap(),
             config_b_before
         );
-        assert_ne!(
+        assert_eq!(
             std::fs::read(root_a.0.join("config/config.json")).unwrap(),
             config_a_before
         );
@@ -17487,7 +17494,9 @@ pub(super) mod tests {
         assert_eq!(updated_b["value"], 41);
         let persisted_b: Value = serde_json::from_slice(&std::fs::read(&config_b_path).unwrap())
             .unwrap();
-        assert_eq!(persisted_b["sendDelayMs"], 41);
+        assert!(persisted_b.get("sendDelayMs").is_none());
+        assert_eq!(std::fs::read(&config_b_path).unwrap(), config_b_before);
+        assert_eq!(crate::settings::StoreProbe::at(&root_b.0).value("sendDelayMs").as_deref(), Some("41"));
         assert_eq!(
             std::fs::read(&config_a_path).unwrap(),
             b"\"root must remain untouched\"".to_vec()
@@ -18024,8 +18033,10 @@ pub(super) mod tests {
             &std::fs::read(root_b.0.join("config/config.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(config_a["socialV2"]["send"]["burstEnabled"], true);
-        assert_eq!(config_b["socialV2"]["send"]["burstEnabled"], false);
+        assert!(config_a.pointer("/socialV2/send/burstEnabled").is_none());
+        assert!(config_b.pointer("/socialV2/send/burstEnabled").is_none());
+        assert_eq!(crate::settings::StoreProbe::at(&root_a.0).value("send.burstEnabled").as_deref(), Some("true"));
+        assert_eq!(crate::settings::StoreProbe::at(&root_b.0).value("send.burstEnabled").as_deref(), Some("false"));
         let acl_a = crate::memory::open_for_runtime(&RuntimeContext::from_root(&root_a.0).unwrap())
             .unwrap();
         let acl_b = crate::memory::open_for_runtime(&RuntimeContext::from_root(&root_b.0).unwrap())
@@ -22670,8 +22681,9 @@ pub(super) mod tests {
         assert_eq!(config["enabled"], true);
         let file: Value = serde_json::from_slice(&std::fs::read(root.0.join("config/config.json")).unwrap()).unwrap();
         assert!(file["socialV2"]["tools"].get("setStickerRemark").is_none());
-        assert_eq!(file["socialV2"]["send"]["maxSendPerMinute"], 7);
-        // A later GET of the same file shows the same effective section.
+        assert!(file.pointer("/socialV2/send/maxSendPerMinute").is_none());
+        assert_eq!(crate::settings::StoreProbe::at(&root.0).value("send.maxSendPerMinute").as_deref(), Some("7"));
+        // A later GET overlays the same effective section.
         let read = handle_social_config(&context.load_config().unwrap());
         assert_eq!(read["config"]["send"]["maxSendPerMinute"], 7);
         assert_eq!(read["config"]["wake"]["defaultMode"], "diving");

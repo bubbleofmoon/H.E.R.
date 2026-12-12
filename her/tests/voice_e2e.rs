@@ -3,6 +3,9 @@
 //! server, ffprobe/ffmpeg are fake executables (generated wrappers around this test binary, so Unix and Windows). No real QQ,
 //! model, DSH or TTS service is contacted.
 use support::install_root;
+#[path = "../src/settings/probe.rs"]
+#[allow(dead_code)]
+mod probe;
 mod support;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -358,7 +361,6 @@ fn request(
 
 // ----- fake OneBot ------------------------------------------------------------------------------------
 
-#[derive(Clone)]
 enum Send {
     /// Deliver and answer with the next message id.
     Ok,
@@ -372,6 +374,7 @@ enum Send {
     LostButDelivered,
     /// Deliver and answer after this many milliseconds (the gateway lock is not held meanwhile).
     Slow(u64),
+    Hold(std::sync::mpsc::Receiver<()>),
 }
 
 #[derive(Default)]
@@ -478,9 +481,15 @@ fn handle(stream: TcpStream, script: Arc<Mutex<Script>>) {
         ),
         "send_group_msg" | "send_private_msg" => {
             let step = s.sends.pop_front().unwrap_or(Send::Ok);
-            if let Send::Slow(ms) = step {
+            if matches!(step, Send::Slow(_) | Send::Hold(_)) {
                 drop(s);
-                thread::sleep(Duration::from_millis(ms));
+                match step {
+                    Send::Slow(ms) => thread::sleep(Duration::from_millis(ms)),
+                    Send::Hold(release) => release
+                        .recv_timeout(Duration::from_secs(15))
+                        .expect("release held voice"),
+                    _ => unreachable!(),
+                }
                 let mut s = script.lock().unwrap();
                 s.next_id += 1;
                 let id = s.next_id;
@@ -513,7 +522,7 @@ fn handle(stream: TcpStream, script: Arc<Mutex<Script>>) {
                     json!({"status":"failed","retcode":100,"message":"sendMsg failed: result=120","wording":"muted","data":null}),
                 ),
                 Send::Lost => {}
-                Send::Slow(_) => unreachable!(),
+                Send::Slow(_) | Send::Hold(_) => unreachable!(),
                 Send::LostButDelivered => {
                     s.next_id += 1;
                     let id = s.next_id;
@@ -2032,33 +2041,73 @@ fn a_voice_send_occupies_the_shared_send_chain_so_a_later_text_send_waits_behind
 #[test]
 fn the_per_item_guard_treats_a_missing_send_voice_flag_as_off_after_a_config_reload() {
     let bot = FakeOneBot::start();
-    let fx = fixture("guard-reload", &bot.url, Options::default());
+    let fx = fixture(
+        "guard-reload",
+        &bot.url,
+        Options {
+            tools: json!({}),
+            ..Options::default()
+        },
+    );
     fx.audio("a.mp3", &bytes(64));
+    fx.audio("b.mp3", &bytes(64));
     let console = Console::start(&fx);
-    bot.script(vec![Send::Slow(1500)]);
+    let (status, result) = console.operator(
+        "POST",
+        "/api/settings/set",
+        json!({"setting":"socialV2.tools.sendVoice","value":true}),
+    );
+    assert_eq!(status, 200, "{result}");
+    let (status, history) = console.operator(
+        "GET",
+        "/api/settings/history?setting=socialV2.tools.sendVoice",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{history}");
+    let entry = history["entries"][0]["entry"].as_i64().unwrap();
+
+    let (release, held) = std::sync::mpsc::channel();
+    bot.script(vec![Send::Hold(held)]);
     let port = console.port;
-    let send = move || {
+    let send = move |voice: &str| {
         request(
             port,
             "POST",
             "/api/socialV2/send-voice",
             Some(CONSOLE),
             Some(AGENT),
-            &json!({"key": "group:111", "voice": "a.mp3", "verify": false}),
+            &json!({"key": "group:111", "voice": voice, "verify": false}),
         )
         .unwrap()
     };
-    let first = thread::spawn(send);
+    let first = thread::spawn(move || send("a.mp3"));
     wait_for_event(&bot, "request:voice");
-    let second = thread::spawn(send);
-    thread::sleep(Duration::from_millis(500));
-    // The second call passed admission and now waits for the chain; the reload drops the key.
-    let path = fx.root.join("config/config.json");
-    let mut config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    config["socialV2"]["tools"] = json!({});
-    fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    let second = thread::spawn(move || send("b.mp3"));
+    // The second probe runs after admission. The first request still owns the
+    // chain, so undoing the first set removes the switch before the per-item guard.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fx
+        .tool_log("ffprobe")
+        .iter()
+        .any(|line| line.contains("b.mp3"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "second voice never reached the probe"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let (status, result) = console.operator("POST", "/api/settings/undo", json!({"entry":entry}));
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["stored"], Value::Null);
+    release.send(()).unwrap();
     assert_eq!(first.join().unwrap().0, 200);
     let (s, b) = second.join().unwrap();
+    assert_eq!(
+        probe::StoreProbe::at(&fx.root).value("socialV2.tools.sendVoice"),
+        None,
+        "the setting must actually be absent"
+    );
     assert_eq!(
         (s, b["error"].as_str()),
         (500, Some("发送中止：会话状态、运行模式或访问名单已变动")),

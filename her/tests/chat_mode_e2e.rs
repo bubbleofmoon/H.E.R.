@@ -768,14 +768,15 @@ fn revoking_the_group_while_the_model_runs_stops_the_reply() {
     rig.wait_texts(GROUP_KEY, 1);
     rig.wait_prompts(1);
     // The operator removes the group from the allow-list while the turn is in flight, then the model finishes it.
-    let path = rig.root.join("config/config.json");
-    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    cfg["allow"]["groups"] = json!([]);
-    fs::write(&path, cfg.to_string()).unwrap();
+    rig.revoke_group();
     rig.model
         .release_slow
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    thread::sleep(Duration::from_secs(2));
+    assert!(
+        wait_for(LONG, || rig.ledger().iter().any(|r| r["k"] == "ended")),
+        "{:?}",
+        rig.ledger()
+    );
     assert_eq!(
         rig.texts_to(GROUP_KEY),
         vec![ACK.to_string()],
@@ -1667,6 +1668,15 @@ fn hf129_rig(label: &str) -> Rig {
     rig
 }
 
+fn set_wake_fixture_setting(rig: &Rig, setting: &str, value: Value) {
+    let (status, result) = rig.console(
+        "POST",
+        "/api/settings/set",
+        Some(&json!({"setting":setting,"value":value})),
+    );
+    assert_eq!(status, 200, "{result}");
+}
+
 fn hf129_decisions(rig: &Rig) -> Vec<Value> {
     rig.data_lines("logs/rbridge-live.jsonl")
         .into_iter()
@@ -1962,11 +1972,7 @@ fn hf129_idle_probability_and_hf130_question_switch_remain_independent() {
 fn hf130_a_confirmed_targeted_send_establishes_the_configured_exchange() {
     for window in [90_000, 1] {
         let mut rig = hf129_rig(&format!("hf130-send-{window}"));
-        let mut cfg: Value =
-            serde_json::from_slice(&fs::read(rig.root.join("config/config.json")).unwrap())
-                .unwrap();
-        cfg["socialV2"]["wake"]["questionExchangeWindowMs"] = json!(window);
-        fs::write(rig.root.join("config/config.json"), cfg.to_string()).unwrap();
+        set_wake_fixture_setting(&rig, "wake.questionExchangeWindowMs", json!(window));
         let mut state = rig.data_json("social-v2.json");
         state["conversations"][GROUP_KEY]["wakeConfig"]["triggers"] = json!({"question":true});
         fs::write(rig.root.join("data/social-v2.json"), state.to_string()).unwrap();
@@ -2096,10 +2102,7 @@ fn hf129_directed_questions_and_pokes_during_turn_do_not_queue() {
 #[test]
 fn hf129_a_reminder_that_reads_a_queued_urgent_message_drops_its_followup() {
     let mut rig = hf129_rig("hf129-reminder");
-    let mut cfg: Value =
-        serde_json::from_slice(&fs::read(rig.root.join("config/config.json")).unwrap()).unwrap();
-    cfg["socialV2"]["wake"]["maxWakeConfigReminders"] = json!(2);
-    fs::write(rig.root.join("config/config.json"), cfg.to_string()).unwrap();
+    set_wake_fixture_setting(&rig, "wake.maxWakeConfigReminders", json!(2));
     rig.start();
     rig.push(group_event(
         129040,
@@ -2389,13 +2392,14 @@ fn hf129_fix3_failed_turn_keeps_a_tool_delivered_urgent_followup() {
 #[test]
 fn hf129_fix1_successful_replacement_tool_read_covers_the_urgent_seq() {
     let mut rig = hf129_rig("hf129-fix1-replacement");
-    let mut cfg: Value =
-        serde_json::from_slice(&fs::read(rig.root.join("config/config.json")).unwrap()).unwrap();
-    cfg["harness"]["routes"] = json!([
-        {"id": "primary", "model": "ticket12-model"},
-        {"id": "fallback", "model": "fallback-model"}
-    ]);
-    fs::write(rig.root.join("config/config.json"), cfg.to_string()).unwrap();
+    set_wake_fixture_setting(
+        &rig,
+        "harness.routes",
+        json!([
+            {"id": "primary", "model": "ticket12-model"},
+            {"id": "fallback", "model": "fallback-model"}
+        ]),
+    );
     rig.start();
     rig.push(group_event(
         129160,
@@ -2436,10 +2440,7 @@ fn hf129_fix1_successful_replacement_tool_read_covers_the_urgent_seq() {
 #[test]
 fn hf129_fix1_console_mark_without_model_delivery_keeps_the_urgent_wake() {
     let mut rig = hf129_rig("hf129-fix1-console-mark");
-    let mut cfg: Value =
-        serde_json::from_slice(&fs::read(rig.root.join("config/config.json")).unwrap()).unwrap();
-    cfg["socialV2"]["wake"]["preSleepWaitEnabled"] = json!(false);
-    fs::write(rig.root.join("config/config.json"), cfg.to_string()).unwrap();
+    set_wake_fixture_setting(&rig, "wake.preSleepWaitEnabled", json!(false));
     rig.start();
     rig.push(group_event(
         129170,

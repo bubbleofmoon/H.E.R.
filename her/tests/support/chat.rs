@@ -905,6 +905,16 @@ impl Rig {
         http_call(self.console_port, method, path, &[("x-console-token", CONSOLE_TOKEN)], body).unwrap_or((0, Value::Null))
     }
 
+    fn revoke_group(&self) {
+        let (status, reply) = self.console(
+            "POST",
+            "/api/whitelist",
+            Some(&json!({"allow": {"groups": []}, "confirm": true})),
+        );
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(self.console("GET", "/api/whitelist", None).1["allow"]["groups"], json!([]));
+    }
+
     fn data_json(&self, name: &str) -> Value {
         serde_json::from_slice(&fs::read(self.root.join("data").join(name)).unwrap_or_default()).unwrap_or(Value::Null)
     }

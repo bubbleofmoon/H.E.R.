@@ -6275,6 +6275,9 @@ fn tool_log_management_rejects_agent_credentials_without_mutating_selected_data(
     let state_b = root_b.join("data/social-v2.json");
     let config_a = root_a.join("config/config.json");
     let config_b = root_b.join("config/config.json");
+    let (port_a, port_b) = reserve_distinct_ports();
+    let console_a = ConsoleProcess::start(&root_a, port_a, &dsh_home_a);
+    let console_b = ConsoleProcess::start(&root_b, port_b, &dsh_home_b);
     let original_a = [
         fs::read(&log_a).expect("snapshot selected A tool log"),
         fs::read(&state_a).expect("snapshot selected A social state"),
@@ -6285,10 +6288,6 @@ fn tool_log_management_rejects_agent_credentials_without_mutating_selected_data(
         fs::read(&state_b).expect("snapshot selected B social state"),
         fs::read(&config_b).expect("snapshot selected B config"),
     ];
-
-    let (port_a, port_b) = reserve_distinct_ports();
-    let console_a = ConsoleProcess::start(&root_a, port_a, &dsh_home_a);
-    let console_b = ConsoleProcess::start(&root_b, port_b, &dsh_home_b);
     assert_ne!(console_a.port, console_b.port);
 
     // Legacy console authentication runs before agent-token policy. A valid or empty
@@ -7290,6 +7289,9 @@ fn sticker_list_public_http_uses_selected_roots_and_js_console_auth() {
     let state_b = root_b.join("data/social-v2.json");
     let config_a = root_a.join("config/config.json");
     let config_b = root_b.join("config/config.json");
+    let (port_a, port_b) = reserve_distinct_ports();
+    let console_a = ConsoleProcess::start(&root_a, port_a, &dsh_home_a);
+    let console_b = ConsoleProcess::start(&root_b, port_b, &dsh_home_b);
     let original_denial_files_a = [
         fs::read(&stickers_a).expect("snapshot A stickers before auth denials"),
         fs::read(&state_a).expect("snapshot A state before auth denials"),
@@ -7300,10 +7302,6 @@ fn sticker_list_public_http_uses_selected_roots_and_js_console_auth() {
         fs::read(&state_b).expect("snapshot B state before auth denials"),
         fs::read(&config_b).expect("snapshot B config before auth denials"),
     ];
-
-    let (port_a, port_b) = reserve_distinct_ports();
-    let console_a = ConsoleProcess::start(&root_a, port_a, &dsh_home_a);
-    let console_b = ConsoleProcess::start(&root_b, port_b, &dsh_home_b);
 
     let missing_key = http_request(
         console_a.port,
