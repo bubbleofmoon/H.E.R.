@@ -5,7 +5,7 @@
 - **Quick commands:**
   - `python -I scripts/ci-wait.py --workflow checks.yml --event pull_request|push --sha <sha> --timeout 7200` (or `--branch <ref> --target <name> --os linux|windows --sha <sha>` for `quick.yml`).
   - `python -I scripts/ci/affected-targets.py --base origin/main --windows-only --batch-minutes 18 --max-targets 7` (packs touched Windows `quick.yml` targets under 18 weight-minutes and `<=7` targets per dispatch so compile + tests fit inside `quick.yml`'s 45-minute cap).
-  - `python -I scripts/ci/dispatch-windows-quick.py --ref <branch> [--include-console-ui]` (dispatches packed Windows `quick.yml` batches with valid labels and waits once via `scripts/ci-wait.py`).
+  - `python -I scripts/ci/dispatch-windows-quick.py --ref <branch> [--include-console-ui]` dispatches the Windows `quick.yml` batches and waits once via `scripts/ci-wait.py`. Read redirected stdout and stderr as UTF-8 and use the wait exit code for the result.
   - `python -I scripts/ci/summarize-failed-run.py <run-id>` (extracts per-job `UNLISTED FAILURES`, `test result: FAILED`, and `panicked at` assertions without runner/artifact upload noise).
   - `python -I scripts/ci/run-scans.py --repo-only` for non-script changes (`check-repo.py` + `check-invariants.py` + `test_affected_targets.py`), or `--only <suite,...>` (omit both for the full script-test gate).
   - Local `checks.yml` lint parity: `clippy --workspace --all-targets --features parity-clock,release-test-keys -- -D warnings` (plus `fmt --all --check`; run `her-memory` and `her-voice` separately if modified, without `--features`). Run `rustup update stable` to stay current with hosted CI whenever local clippy lints diverge.
