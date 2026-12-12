@@ -148,6 +148,7 @@ const tomorrow = () => {
 const convRow = page => page.locator('table tbody tr').filter({ hasText: GROUP_KEY }).first();
 const inspectorDrawer = page => page.getByRole('complementary', { name: '右侧详情检视抽屉' });
 const personaCore = page => inspectorDrawer(page).getByLabel(/^人设核心 /);
+const suggestionRow = (page, id) => page.getByRole('listitem').filter({ has: page.getByText(id, { exact: true }) });
 const settingCard = (page, key) => page.locator('main div.rounded-md, main div.rounded-lg')
   .filter({ has: page.locator('code, .font-mono', { hasText: key }) }).first();
 
@@ -534,16 +535,22 @@ export const walks = {
       await usable(page.getByText(/^本周自动：\d+ \/ 4$/));
     },
     'suggestions-approve': async ({ page }) => {
-      const btn = page.getByRole('button', { name: '批准', exact: true }).first();
+      const item = suggestionRow(page, 'ps1');
+      const btn = item.getByRole('button', { name: '批准', exact: true });
       await clickConfirm(page, btn, 'POST', '/api/personas/suggestions/approve', 200, /批准并应用/);
+      await usable(item.getByText('已应用', { exact: true }));
     },
     'suggestions-undo': async ({ page }) => {
-      const btn = page.getByRole('button', { name: '撤销', exact: true }).first();
+      const item = suggestionRow(page, 'ps1');
+      const btn = item.getByRole('button', { name: '撤销', exact: true });
       await clickConfirm(page, btn, 'POST', '/api/personas/suggestions/undo', 200, /一键撤销/);
+      await usable(item.getByText('已撤销', { exact: true }));
     },
     'suggestions-reject': async ({ page }) => {
-      const btn = page.getByRole('button', { name: '拒绝', exact: true }).first();
+      const item = suggestionRow(page, 'ps2');
+      const btn = item.getByRole('button', { name: '拒绝', exact: true });
       await clickConfirm(page, btn, 'POST', '/api/personas/suggestions/reject', 200, /确认拒绝/);
+      await usable(item.getByText('已拒绝', { exact: true }));
     },
     'effective-prompt': async ({ page }) => {
       await switchTab(page, '仿真提示词');
