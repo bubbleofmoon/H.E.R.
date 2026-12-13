@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 
 use super::super::{self as memory, Hit, MemoryInput, FUSION_DEPTH, RECALL_MAX_ITEMS};
 use super::{
-    encode_query, encode_vector, guarded, pending_rows, publish, rank_cached, register_sqlite_vec,
-    FileStamp, LocalModel, ModelResources, PendingRow, BACKFILL_BATCH, MODEL_DIR,
+    encode_one, encode_query, guarded, pending_rows, publish, rank_cached, register_sqlite_vec,
+    LocalModel, BACKFILL_BATCH, MULTILINGUAL_E5_SMALL,
 };
 
 const CEILINGS: [f64; 9] = [0.16, 0.18, 0.20, 0.22, 0.24, 0.26, 0.28, 0.30, 0.32];
@@ -90,12 +90,10 @@ impl Scores {
 
 #[derive(Default)]
 struct Comparison {
-    legacy: Scores,
-    legacy_fts: Scores,
     baseline: Scores,
     hybrid: [Scores; CEILINGS.len()],
     query_calls: usize,
-    embed_batches: usize,
+    embed_calls: usize,
 }
 
 impl Scores {
@@ -109,26 +107,22 @@ impl Scores {
 
 impl Comparison {
     fn merge(&mut self, other: &Self) {
-        self.legacy.merge(other.legacy);
-        self.legacy_fts.merge(other.legacy_fts);
         self.baseline.merge(other.baseline);
         for (dst, src) in self.hybrid.iter_mut().zip(other.hybrid.iter()) {
             dst.merge(*src);
         }
         self.query_calls += other.query_calls;
-        self.embed_batches += other.embed_batches;
+        self.embed_calls += other.embed_calls;
     }
 
     fn print_summary(&self, fold: &str) {
-        self.legacy.print(fold, "legacy");
-        self.legacy_fts.print(fold, "legacy-fts");
         self.baseline.print(fold, "slice-1");
         for (ceiling, score) in CEILINGS.iter().zip(self.hybrid) {
             score.print(fold, &format!("hybrid-{ceiling:.2}"));
         }
         println!(
-            "{fold} calls query_calls={} embed_batches={}",
-            self.query_calls, self.embed_batches
+            "{fold} calls query_calls={} embed_calls={}",
+            self.query_calls, self.embed_calls
         );
     }
 
@@ -181,16 +175,6 @@ impl Comparison {
         let reader = store.for_reader(CONVERSATION);
         let query: String = case.question.chars().take(200).collect();
         self.query_calls += 1;
-        let legacy_hits = match memory::legacy_search(&reader, &query, RECALL_MAX_ITEMS) {
-            Ok(hits) => hits,
-            Err(err) => panic!("run legacy baseline: {err}"),
-        };
-        self.legacy.observe(case, &legacy_hits);
-        let legacy_fts_hits = match memory::legacy_fts_search(&reader, &query, RECALL_MAX_ITEMS) {
-            Ok(hits) => hits,
-            Err(err) => panic!("run legacy-fts baseline: {err}"),
-        };
-        self.legacy_fts.observe(case, &legacy_fts_hits);
         let baseline = memory::recall(&reader, &query, None, RECALL_MAX_ITEMS, &[])
             .expect("run sparse baseline");
         self.baseline.observe(case, &baseline);
@@ -206,23 +190,36 @@ impl Comparison {
 
         register_sqlite_vec(reader.conn).expect("register sqlite-vec");
         for _ in case.haystack_sessions.chunks(BACKFILL_BATCH) {
-            let pending = pending_rows(&reader, model).expect("select benchmark sessions");
+            let pending = pending_rows(&reader, model, MULTILINGUAL_E5_SMALL.vector_bytes())
+                .expect("select benchmark sessions");
             if pending.is_empty() {
                 break;
             }
-            let texts: Vec<_> = pending.iter().map(PendingRow::text).collect();
-            self.embed_batches += 1;
-            let vectors = guarded(|| embed(&texts)).expect("embed benchmark sessions");
-            assert_eq!(vectors.len(), pending.len());
-            let vectors = vectors
-                .into_iter()
-                .map(|vector| encode_vector(vector).expect("valid benchmark session vector"))
+            self.embed_calls += pending.len();
+            let vectors = pending
+                .iter()
+                .map(|row| {
+                    encode_one(
+                        &MULTILINGUAL_E5_SMALL,
+                        embed,
+                        row.text(&MULTILINGUAL_E5_SMALL),
+                    )
+                    .expect("valid benchmark session vector")
+                })
                 .collect();
-            publish(&reader, model, &pending, vectors).expect("backfill benchmark session vectors");
+            publish(
+                &reader,
+                model,
+                MULTILINGUAL_E5_SMALL.vector_bytes(),
+                &pending,
+                vectors,
+            )
+            .expect("backfill benchmark session vectors");
         }
 
-        self.embed_batches += 1;
-        let vector = encode_query(embed, &query).expect("embed benchmark query");
+        self.embed_calls += 1;
+        let vector =
+            encode_query(&MULTILINGUAL_E5_SMALL, embed, &query).expect("embed benchmark query");
         let sparse = memory::sparse_recall(&reader, &query, "", FUSION_DEPTH)
             .expect("run sparse candidate search");
         for index in candidates {
@@ -271,33 +268,7 @@ fn public_file(dir: &Path, name: &str, sha256: &str) -> Vec<u8> {
     bytes
 }
 
-struct TempRoot(PathBuf);
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct DirResources(PathBuf);
-
-impl ModelResources for DirResources {
-    fn resources_dir(&self) -> &Path {
-        &self.0
-    }
-
-    fn read_model_file(&self, relative: &str) -> Option<Vec<u8>> {
-        fs::read(self.0.join(relative)).ok()
-    }
-
-    fn model_file_stamp(&self, relative: &str) -> Option<FileStamp> {
-        let metadata = fs::metadata(self.0.join(relative)).ok()?;
-        Some(FileStamp::from_metadata(&metadata))
-    }
-}
-
 struct PinnedInputs {
-    _root: TempRoot,
     strata: [Vec<Case>; 2],
     fingerprint: [u8; 32],
     embed: super::EmbeddingFn,
@@ -325,41 +296,11 @@ fn load_pinned_inputs() -> PinnedInputs {
     assert_eq!((answerable.len(), abstentions.len()), (470, 30));
     let strata = [answerable, abstentions];
 
-    let root =
-        TempRoot(std::env::temp_dir().join(format!("her-longmemeval-{}", std::process::id())));
-    let resources_dir = root.0.join("resources");
-    let model_dir = resources_dir.join(MODEL_DIR);
-    fs::create_dir_all(model_dir.join("onnx")).expect("create fixture model directory");
-    for (name, sha256) in [
-        (
-            "onnx/model.onnx",
-            "aaC4RvTxFrXmqr+VRupnVNAiZPMhGhOhvWmzG4BAdJo=",
-        ),
-        (
-            "tokenizer.json",
-            "SM6l1EQkkSpv0epke/T+ULVauLHlh5wydfgOM56PriY=",
-        ),
-        (
-            "config.json",
-            "1Bk+rTqBD9aU+oox1/xy+668Bmi2A+OYc0vy9lOP9C8=",
-        ),
-        (
-            "special_tokens_map.json",
-            "ttNGvjZqfR1IMy28n987+JYLXYeVIrd5ndulnnYjfuM=",
-        ),
-        (
-            "tokenizer_config.json",
-            "5vO5bbkmo31AOZlfv1rRfeFY37j2ND1gfk26rRjXX1o=",
-        ),
-    ] {
-        fs::write(model_dir.join(name), public_file(&inputs, name, sha256))
-            .expect("stage verified benchmark artifact");
-    }
-    let resources = DirResources(resources_dir);
+    let resources = super::tests::e5_bundle();
     let LocalModel { fingerprint, embed } =
-        guarded(|| LocalModel::load(&resources)).expect("load local CPU benchmark model");
+        guarded(|| LocalModel::load(&MULTILINGUAL_E5_SMALL, &resources))
+            .expect("load local CPU benchmark model");
     PinnedInputs {
-        _root: root,
         strata,
         fingerprint,
         embed,
@@ -370,7 +311,6 @@ fn load_pinned_inputs() -> PinnedInputs {
 #[ignore = "requires owner-approved thresholds and staged public benchmark inputs"]
 fn longmemeval_recall_calibration() {
     let PinnedInputs {
-        _root,
         strata,
         fingerprint,
         mut embed,
@@ -396,13 +336,11 @@ fn longmemeval_recall_calibration() {
             }
         }
     }
-    holdout.legacy.print("holdout", "legacy");
-    holdout.legacy_fts.print("holdout", "legacy-fts");
     holdout.baseline.print("holdout", "slice-1");
     holdout.hybrid[selected].print("holdout", &format!("hybrid-{ceiling:.2}"));
     println!(
-        "holdout calls query_calls={} embed_batches={}",
-        holdout.query_calls, holdout.embed_batches
+        "holdout calls query_calls={} embed_calls={}",
+        holdout.query_calls, holdout.embed_calls
     );
     assert!(
         holdout.hybrid[selected].passes(holdout.baseline),
@@ -414,7 +352,6 @@ fn longmemeval_recall_calibration() {
 #[ignore = "requires staged public benchmark inputs"]
 fn longmemeval_retrieval_comparison() {
     let PinnedInputs {
-        _root,
         strata,
         fingerprint,
         mut embed,
@@ -456,9 +393,43 @@ fn longmemeval_retrieval_comparison() {
 }
 
 #[test]
-fn recall_calibration_compares_sparse_with_the_cosine_sweep() {
-    use super::DIMENSIONS;
+fn calibration_uses_independent_prefixed_model_inputs() {
+    let case = Case {
+        question_id: "independent".into(),
+        question: "preferred fruit".into(),
+        haystack_session_ids: (0..6).map(|i| i.to_string()).collect(),
+        haystack_sessions: (0..6)
+            .map(|i| {
+                vec![Turn {
+                    content: format!("fruit {i}"),
+                }]
+            })
+            .collect(),
+        answer_session_ids: vec!["2".into()],
+    };
+    let mut calls = Vec::new();
+    Comparison::default().observe(
+        &case,
+        &[0; 32],
+        &mut |texts| {
+            calls.push(texts.to_vec());
+            Some(vec![vec![1.0; 384]; texts.len()])
+        },
+        0..1,
+    );
+    let mut expected: Vec<_> = (0..6)
+        .rev()
+        .map(|i| vec![format!("passage: \nfruit {i}")])
+        .collect();
+    expected.push(vec!["query: preferred fruit".to_string()]);
+    assert_eq!(
+        calls, expected,
+        "INT8 scales must not depend on other sessions"
+    );
+}
 
+#[test]
+fn recall_calibration_compares_sparse_with_the_cosine_sweep() {
     let case = Case {
         question_id: "synthetic".into(),
         question: "小孩害怕打雷该如何安抚".into(),
@@ -489,7 +460,7 @@ fn recall_calibration_compares_sparse_with_the_cosine_sweep() {
                         } else {
                             0.60
                         };
-                        let mut vector = vec![0.0; DIMENSIONS];
+                        let mut vector = vec![0.0; MULTILINGUAL_E5_SMALL.dimensions];
                         vector[0] = cosine;
                         vector[1] = (1.0 - cosine * cosine).sqrt();
                         vector
@@ -546,9 +517,7 @@ fn recall_calibration_requires_recall_gain_and_limits_abstention_noise() {
 }
 
 #[test]
-fn comparison_distinguishes_legacy_fallback_from_legacy_fts_and_slice_1() {
-    use super::DIMENSIONS;
-
+fn slice_1_matches_partial_terms_and_abstains_on_unrelated_queries() {
     let answerable = Case {
         question_id: "partial".into(),
         question: "阿青昨天买的白桃乌龙茶放哪里".into(),
@@ -578,7 +547,7 @@ fn comparison_distinguishes_legacy_fallback_from_legacy_fts_and_slice_1() {
             texts
                 .iter()
                 .map(|_| {
-                    let mut v = vec![0.0; DIMENSIONS];
+                    let mut v = vec![0.0; MULTILINGUAL_E5_SMALL.dimensions];
                     v[0] = 1.0;
                     v
                 })
@@ -588,13 +557,6 @@ fn comparison_distinguishes_legacy_fallback_from_legacy_fts_and_slice_1() {
     comparison.observe(&answerable, &[0; 32], &mut dummy_embed, 0..1);
     comparison.observe(&abstention, &[0; 32], &mut dummy_embed, 0..1);
 
-    // `legacy` falls back to recent rows on misses (so it retrieves on abstention too),
-    // whereas `legacy-fts` requires all terms and misses the partial match, and `slice-1`
-    // matches partial terms while abstaining cleanly on unrelated queries.
-    assert_eq!(comparison.legacy.recall(), 1.0);
-    assert_eq!(comparison.legacy.abstention_retrieved, 1);
-    assert_eq!(comparison.legacy_fts.recall(), 0.0);
-    assert_eq!(comparison.legacy_fts.abstention_retrieved, 0);
     assert_eq!(comparison.baseline.recall(), 1.0);
     assert_eq!(comparison.baseline.abstention_retrieved, 0);
     assert_eq!(comparison.query_calls, 2);

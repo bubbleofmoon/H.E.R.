@@ -136,14 +136,6 @@ fn recover_tx(tx: &Transaction<'_>, writer: &LibraryWriter<'_>) -> Result<Option
     }
 }
 
-fn rebrief(context: &RuntimeContext, item: &Value) {
-    if item["status"] == "approved" {
-        if let Some(id) = item["personaId"].as_str() {
-            persona::rebrief_persona_conversations(context, id);
-        }
-    }
-}
-
 /// The caller can distinguish completion of an interrupted approval from a
 /// new decision. Never run the check or append another version in that case.
 pub(super) fn read(
@@ -176,7 +168,6 @@ pub(super) fn read(
                         });
                     Ok((recovered, superseded))
                 })?;
-            rebrief(context, &recovered);
             if superseded {
                 return Err(fail(
                     409,
@@ -198,12 +189,9 @@ pub(super) fn recover_previous(
 ) -> Result<(), Failure> {
     let mut store = ManualDecisions::open(context)?;
     if store.has_publication()? {
-        let recovered = persona::with_library_writer(context, authority, |writer| {
+        let _ = persona::with_library_writer(context, authority, |writer| {
             recover(&mut store, writer, None)
         })?;
-        if let Some(item) = recovered {
-            rebrief(context, &item);
-        }
     }
     Ok(())
 }
@@ -357,12 +345,11 @@ pub(super) fn settle(
         Some(summary),
     );
     let mut store = ManualDecisions::open(context)?;
-    let mut earlier = None;
     let result = persona::with_library_writer(context, authority, |writer| {
         if persona::active_version_record(&writer.doc, &ledger.target_id).as_ref() != Some(base) {
             return Err(fail(409, "persona active version changed concurrently"));
         }
-        earlier = recover(&mut store, writer, None)?;
+        let _ = recover(&mut store, writer, None)?;
         let decided = now();
         item["resolvedAt"] = json!(decided);
         ledger.created_at_ms = Some(decided);
@@ -375,11 +362,7 @@ pub(super) fn settle(
         }
         publish(writer, &mut store, original, item, ledger, &gate.summary)
     });
-    if let Some(item) = earlier {
-        rebrief(context, &item);
-    }
     let item = result?;
-    rebrief(context, &item);
     Ok(response(item))
 }
 

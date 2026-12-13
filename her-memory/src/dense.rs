@@ -8,32 +8,20 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use fastembed::{
-    InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel,
-};
+use fastembed::{OutputKey, TextEmbedding};
 use rusqlite::{ffi, Connection, ToSql, Transaction, TransactionBehavior};
-use sha2::{Digest, Sha256};
 
 use super::{atomic, hit_from_row, read_row, visibility_filter, Hit, Reader};
 
 #[cfg(test)]
 #[path = "calibration.rs"]
 mod calibration;
+mod spec;
+#[cfg(test)]
+mod tests;
+pub use spec::{DenseModelSpec, MULTILINGUAL_E5_SMALL};
 
-const MODEL_DIR: &str = "recall/bge-small-zh-v1.5";
-const MODEL_FILES: [&str; 5] = [
-    "onnx/model.onnx",
-    "tokenizer.json",
-    "config.json",
-    "special_tokens_map.json",
-    "tokenizer_config.json",
-];
-const DIMENSIONS: usize = 512;
-const VECTOR_BYTES: usize = DIMENSIONS * std::mem::size_of::<f32>();
 const BACKFILL_BATCH: usize = 16;
-const INFERENCE_BUDGET: Duration = Duration::from_millis(250);
-// Provisional cosine distance ceiling. Calibration belongs to the public benchmark step.
-pub const MAX_DISTANCE: f64 = 0.22;
 
 pub(super) const CACHE_SCHEMA_V4: &str = "
     CREATE TABLE IF NOT EXISTS memory_embedding_cache (
@@ -50,7 +38,7 @@ pub(super) const CACHE_SCHEMA_V4: &str = "
     END;";
 
 pub type EmbeddingFn = Box<dyn FnMut(&[String]) -> Option<Vec<Vec<f32>>> + Send>;
-type LoadModel = dyn Fn(&dyn ModelResources) -> Option<LocalModel> + Send + Sync;
+type LoadModel = dyn Fn(&DenseModelSpec, &dyn ModelResources) -> Option<LocalModel> + Send + Sync;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct FileStamp {
@@ -78,12 +66,22 @@ pub trait ModelResources: Send + Sync {
 
 #[derive(Clone)]
 pub struct DenseModel {
+    pub(crate) spec: DenseModelSpec,
     runner: Arc<ModelRunner>,
 }
 
 impl DenseModel {
+    /// Select a model on the same single-worker inference runner.
+    pub fn with_spec(&self, spec: DenseModelSpec) -> Self {
+        Self {
+            spec,
+            runner: Arc::clone(&self.runner),
+        }
+    }
+
     pub fn shared() -> &'static Self {
         static SHARED: LazyLock<DenseModel> = LazyLock::new(|| DenseModel {
+            spec: MULTILINGUAL_E5_SMALL,
             runner: Arc::new(ModelRunner::new(LocalModel::load)),
         });
         &SHARED
@@ -93,9 +91,10 @@ impl DenseModel {
         load: impl Fn(&Path) -> Option<EmbeddingFn> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            runner: Arc::new(ModelRunner::new(move |resources| {
+            spec: MULTILINGUAL_E5_SMALL,
+            runner: Arc::new(ModelRunner::new(move |spec, resources| {
                 Some(LocalModel {
-                    fingerprint: [0; 32],
+                    fingerprint: spec.fingerprint(),
                     embed: load(resources.resources_dir())?,
                 })
             })),
@@ -131,11 +130,12 @@ impl DenseModel {
         let model = lease
             .state
             .as_mut()?
-            .model(resources, &*lease.runner.load)?;
+            .model(&self.spec, resources, &*lease.runner.load)?;
         let fingerprint = model.fingerprint;
         let mut vectors = Vec::with_capacity(texts.len());
         for text in texts {
-            vectors.push(encode_one(&mut model.embed, text.clone()).unwrap_or_default());
+            vectors
+                .push(encode_one(&self.spec, &mut model.embed, text.clone()).unwrap_or_default());
         }
         Some((fingerprint, vectors))
     }
@@ -153,7 +153,7 @@ struct LocalModel {
 }
 
 impl LocalModel {
-    fn load(resources: &dyn ModelResources) -> Option<Self> {
+    fn load(spec: &DenseModelSpec, resources: &dyn ModelResources) -> Option<Self> {
         // ort otherwise falls back to a DLL name resolved through the Windows search path.
         #[cfg(windows)]
         if !std::env::var("ORT_DYLIB_PATH")
@@ -162,74 +162,87 @@ impl LocalModel {
             return None;
         }
 
-        let read = |file| resources.read_model_file(&format!("{MODEL_DIR}/{file}"));
-        let [onnx, tokenizer_file, config_file, special_tokens_map_file, tokenizer_config_file] =
-            MODEL_FILES;
-        let onnx = read(onnx)?;
-        let tokenizer = TokenizerFiles {
-            tokenizer_file: read(tokenizer_file)?,
-            config_file: read(config_file)?,
-            special_tokens_map_file: read(special_tokens_map_file)?,
-            tokenizer_config_file: read(tokenizer_config_file)?,
-        };
-        let mut hash = Sha256::new();
-        hash.update(b"bge-small-zh-v1.5-cls-v1");
-        hash.update(1u32.to_ne_bytes());
-        for file in [
-            &onnx,
-            &tokenizer.tokenizer_file,
-            &tokenizer.config_file,
-            &tokenizer.special_tokens_map_file,
-            &tokenizer.tokenizer_config_file,
-        ] {
-            hash.update(Sha256::digest(file));
-        }
-        let model = UserDefinedEmbeddingModel::new(onnx, tokenizer).with_pooling(Pooling::Cls);
-        let options = InitOptionsUserDefined::new().with_intra_threads(2);
-        let mut encoder = TextEmbedding::try_new_from_user_defined(model, options).ok()?;
+        let model = spec.verified_model(resources)?;
+        let mut encoder = TextEmbedding::try_new_from_user_defined(model, spec.options()).ok()?;
+        let pooling = spec.pooling.clone();
         Some(Self {
-            fingerprint: hash.finalize().into(),
-            embed: Box::new(move |texts| encoder.embed(texts, Some(4)).ok()),
+            fingerprint: spec.fingerprint(),
+            embed: Box::new(move |texts| {
+                // Independent one-text inference keeps dynamic INT8 scales independent of neighbors.
+                let [text] = texts else { return None };
+                let output = encoder
+                    .transform(std::slice::from_ref(text), None)
+                    .ok()?
+                    .into_raw();
+                let [batch] = output.as_slice() else {
+                    return None;
+                };
+                let pooled = batch
+                    .select_and_pool_output(&&OutputKey::OnlyOne, Some(pooling.clone()))
+                    .ok()?;
+                (pooled.nrows() == 1).then(|| vec![pooled.row(0).to_vec()])
+            }),
         })
     }
 }
 
-type ModelFiles = [Option<FileStamp>; MODEL_FILES.len()];
+type ModelFiles = (Option<FileStamp>, [Option<FileStamp>; 5]);
 
-fn model_files(resources: &dyn ModelResources) -> ModelFiles {
-    MODEL_FILES.map(|file| resources.model_file_stamp(&format!("{MODEL_DIR}/{file}")))
+fn model_files(spec: &DenseModelSpec, resources: &dyn ModelResources) -> ModelFiles {
+    (
+        resources.model_file_stamp(&spec.path("revision")),
+        spec.artifacts
+            .map(|(file, _)| resources.model_file_stamp(&spec.path(file))),
+    )
 }
 
 fn guarded<T>(attempt: impl FnOnce() -> Option<T>) -> Option<T> {
     catch_unwind(AssertUnwindSafe(attempt)).ok().flatten()
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct ModelKey {
+    path: PathBuf,
+    fingerprint: [u8; 32],
+    threads: usize,
+}
+
 #[derive(Default)]
 struct ModelState {
-    active: Option<(PathBuf, LocalModel)>,
-    failed: HashMap<PathBuf, ModelFiles>,
+    active: Option<(ModelKey, ModelFiles, LocalModel)>,
+    failed: HashMap<ModelKey, ModelFiles>,
 }
 
 impl ModelState {
     fn model(
         &mut self,
+        spec: &DenseModelSpec,
         resources: &dyn ModelResources,
         load: &LoadModel,
     ) -> Option<&mut LocalModel> {
         let path = resources.resources_dir();
-        if self.active.as_ref().is_some_and(|(root, _)| root == path) {
-            return self.active.as_mut().map(|(_, model)| model);
+        let key = ModelKey {
+            path: path.join(spec.directory),
+            fingerprint: spec.fingerprint(),
+            threads: spec.intra_threads,
+        };
+        let files = model_files(spec, resources);
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|(loaded, stamps, _)| loaded == &key && stamps == &files)
+        {
+            return self.active.as_mut().map(|(_, _, model)| model);
         }
-        let files = model_files(resources);
-        if self.failed.get(path) == Some(&files) {
+        if self.failed.get(&key) == Some(&files) {
             return None;
         }
-        let Some(model) = guarded(|| load(resources)) else {
-            self.failed.insert(path.to_owned(), files);
+        let Some(model) = guarded(|| load(spec, resources)) else {
+            self.failed.insert(key, files);
             return None;
         };
-        self.failed.remove(path);
-        let (_, model) = self.active.insert((path.to_owned(), model));
+        self.failed.remove(&key);
+        let (_, _, model) = self.active.insert((key, files, model));
         Some(model)
     }
 }
@@ -269,7 +282,10 @@ fn receive_before<T>(receiver: &mpsc::Receiver<T>, deadline: Instant) -> Option<
 
 impl ModelRunner {
     fn new(
-        load: impl Fn(&dyn ModelResources) -> Option<LocalModel> + Send + Sync + 'static,
+        load: impl Fn(&DenseModelSpec, &dyn ModelResources) -> Option<LocalModel>
+            + Send
+            + Sync
+            + 'static,
     ) -> Self {
         Self {
             state: Mutex::new(Some(ModelState::default())),
@@ -279,6 +295,7 @@ impl ModelRunner {
 
     fn start(
         self: &Arc<Self>,
+        spec: DenseModelSpec,
         resources: Arc<dyn ModelResources>,
         query: String,
         deadline: Instant,
@@ -299,21 +316,22 @@ impl ModelRunner {
             .name("recall-inference".into())
             .spawn(move || {
                 let _ = (|| {
-                    let model = lease
-                        .state
-                        .as_mut()?
-                        .model(&*resources, &*lease.runner.load)?;
+                    let model =
+                        lease
+                            .state
+                            .as_mut()?
+                            .model(&spec, &*resources, &*lease.runner.load)?;
                     if Instant::now() >= deadline {
                         return None;
                     }
-                    let query_vector = encode_query(&mut model.embed, &query)?;
+                    let query_vector = encode_query(&spec, &mut model.embed, &query)?;
                     send_query.send((model.fingerprint, query_vector)).ok()?;
                     for text in receive_before(&receive_rows, deadline)? {
                         if Instant::now() >= deadline {
                             break;
                         }
                         // Empty blobs record failed rows for this model without entering ranking.
-                        let vector = encode_one(&mut model.embed, text).unwrap_or_default();
+                        let vector = encode_one(&spec, &mut model.embed, text).unwrap_or_default();
                         if Instant::now() >= deadline || send_vector.send(vector).is_err() {
                             break;
                         }
@@ -333,53 +351,84 @@ impl ModelRunner {
     }
 }
 
+/// An offline query vector carries the embedding contract that produced it.
+pub struct DenseProbe {
+    model: [u8; 32],
+    vector: Vec<u8>,
+}
+
+impl DenseProbe {
+    pub fn new(spec: &DenseModelSpec, vector: Vec<f32>) -> Option<Self> {
+        Some(Self {
+            model: spec.fingerprint(),
+            vector: encode_vector(spec, vector)?,
+        })
+    }
+}
+
+impl Reader<'_> {
+    /// Offline sweeps must scope both probe selection and ranked candidates to this reader.
+    pub fn cached_probes(
+        &self,
+        spec: &DenseModelSpec,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<DenseProbe>> {
+        let tx = Transaction::new_unchecked(self.conn, TransactionBehavior::Deferred)?;
+        // Older snapshots need to remain usable read-only, without migrating the source.
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_embedding_cache')",
+            [],
+            |r| r.get::<_, bool>(0)
+        )? {
+            return Ok(Vec::new());
+        }
+        let (visibility, args) = scope(&tx, self)?;
+        let sql = format!(
+            "SELECT e.embedding FROM memory_embedding_cache e
+             JOIN memory m ON m.id = e.memory_id
+             WHERE e.model = ?1 AND length(e.embedding) = ?2 AND {visibility}
+             ORDER BY m.id LIMIT {limit}"
+        );
+        let model = spec.fingerprint();
+        let width = spec.vector_bytes();
+        let mut refs: Vec<&dyn ToSql> = vec![&model, &width];
+        refs.extend(args.iter().map(|arg| arg as &dyn ToSql));
+        let mut stmt = tx.prepare(&sql)?;
+        let mut probes = Vec::new();
+        for row in stmt.query_map(refs.as_slice(), |r| r.get::<_, Vec<u8>>(0))? {
+            let raw = row?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| f32::from_ne_bytes(*v))
+                .collect();
+            if let Some(probe) = DenseProbe::new(spec, raw) {
+                probes.push(probe);
+            }
+        }
+        Ok(probes)
+    }
+}
+
 pub(super) fn rank_cached_probe(
     reader: &Reader<'_>,
-    probe: &[f32],
+    probe: &DenseProbe,
     excluded: &str,
     limit: usize,
     ceiling: f64,
 ) -> Option<Vec<Hit>> {
-    if !reader.conn.is_autocommit()
-        || probe.is_empty()
-        || probe.iter().any(|v| !v.is_finite())
-        || probe.iter().all(|v| *v == 0.0)
-    {
+    if !reader.conn.is_autocommit() {
         return None;
     }
-    let expected_bytes = std::mem::size_of_val(probe) as i64;
-    let query_vector: Vec<u8> = probe.iter().flat_map(|v| v.to_ne_bytes()).collect();
     register_sqlite_vec(reader.conn).ok()?;
-
-    let tx = Transaction::new_unchecked(reader.conn, TransactionBehavior::Deferred).ok()?;
-    let (visibility, args) = scope(&tx, reader).ok()?;
-    let sql = format!(
-        "WITH scoped AS MATERIALIZED (
-            SELECT m.id, vec_distance_cosine(e.embedding, ?1) AS distance
-            FROM memory m JOIN memory_embedding_cache e ON e.memory_id = m.id
-            WHERE length(e.embedding) = ?2 AND {visibility}{excluded}
-         )
-         SELECT m.id, m.owner_id, m.scope, m.kind, m.subject, m.content,
-                s.distance, m.pinned, m.importance, m.hits, m.created_at,
-                m.tags, m.source, m.last_used_at, m.owner_type, m.archived, m.expires_at
-         FROM scoped s JOIN memory m ON m.id = s.id
-         WHERE s.distance <= ?
-         ORDER BY s.distance, m.id LIMIT {limit}"
-    );
-    let mut refs: Vec<&dyn ToSql> = vec![&query_vector, &expected_bytes];
-    refs.extend(args.iter().map(|arg| arg as &dyn ToSql));
-    refs.push(&ceiling);
-    let mut stmt = tx.prepare(&sql).ok()?;
-    let hits = stmt
-        .query_map(refs.as_slice(), |row| {
-            let row = read_row(row)?;
-            let similarity = 1.0 - row.6;
-            Ok(hit_from_row(row, similarity))
-        })
-        .ok()?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .ok()?;
-    Some(hits)
+    rank_cached(
+        reader,
+        &probe.vector,
+        excluded,
+        limit,
+        &probe.model,
+        ceiling,
+    )
 }
 
 pub(super) fn rank_with_ceiling(
@@ -392,37 +441,41 @@ pub(super) fn rank_with_ceiling(
     if !reader.conn.is_autocommit() {
         return None;
     }
-    let runner = match semantic.model {
-        Some(model) => &model.runner,
-        None => &DenseModel::shared().runner,
-    };
-    let deadline = Instant::now() + INFERENCE_BUDGET;
+    let selected = semantic.model?;
+    let spec = &selected.spec;
+    let deadline = Instant::now().checked_add(spec.inference_budget)?;
     let Inference {
         query: result,
         rows,
         vectors,
-    } = runner.start(semantic.resources, semantic.query.to_owned(), deadline)?;
+    } = selected.runner.start(
+        spec.clone(),
+        semantic.resources,
+        semantic.query.to_owned(),
+        deadline,
+    )?;
     let (model, query_vector) = receive_before(&result, deadline)?;
     register_sqlite_vec(reader.conn).ok()?;
 
-    let pending = pending_rows(reader, &model).unwrap_or_default();
-    let _ = rows.send(pending.iter().map(PendingRow::text).collect());
+    let pending = pending_rows(reader, &model, spec.vector_bytes()).unwrap_or_default();
+    let _ = rows.send(pending.iter().map(|row| row.text(spec)).collect());
     let mut completed = Vec::new();
     while let Some(vector) = receive_before(&vectors, deadline) {
         completed.push(vector);
     }
     if !completed.is_empty() {
-        let _ = publish(reader, &model, &pending, completed);
+        let _ = publish(reader, &model, spec.vector_bytes(), &pending, completed);
     }
     rank_cached(reader, &query_vector, excluded, limit, &model, ceiling)
 }
 
 fn encode_query(
+    spec: &DenseModelSpec,
     embed: &mut impl FnMut(&[String]) -> Option<Vec<Vec<f32>>>,
     query: &str,
 ) -> Option<Vec<u8>> {
-    let query = format!("为这个句子生成表示以用于检索相关文章：{query}");
-    encode_one(embed, query)
+    let query = format!("{}{query}", spec.query_prefix);
+    encode_one(spec, embed, query)
 }
 
 fn rank_cached(
@@ -441,7 +494,7 @@ fn rank_cached(
         "WITH scoped AS MATERIALIZED (
             SELECT m.id, vec_distance_cosine(e.embedding, ?1) AS distance
             FROM memory m JOIN memory_embedding_cache e ON e.memory_id = m.id
-            WHERE e.model = ?2 AND length(e.embedding) = {VECTOR_BYTES} AND {visibility}{excluded}
+            WHERE e.model = ?2 AND length(e.embedding) = length(?1) AND {visibility}{excluded}
          )
          SELECT m.id, m.owner_id, m.scope, m.kind, m.subject, m.content,
                 s.distance, m.pinned, m.importance, m.hits, m.created_at,
@@ -476,34 +529,27 @@ struct PendingRow {
     content: String,
 }
 
-pub(crate) fn format_embedding_text(subject: Option<&str>, content: &str) -> String {
-    let subject = subject.unwrap_or("");
-    // The tokenizer also truncates to the model's input length.
-    subject
-        .chars()
-        .chain(['\n'])
-        .chain(content.chars())
-        .take(2_000)
-        .collect()
-}
-
 impl PendingRow {
-    fn text(&self) -> String {
-        format_embedding_text(self.subject.as_deref(), &self.content)
+    fn text(&self, spec: &DenseModelSpec) -> String {
+        spec.passage(self.subject.as_deref(), &self.content)
     }
 }
 
-fn pending_rows(reader: &Reader<'_>, model: &[u8]) -> rusqlite::Result<Vec<PendingRow>> {
+fn pending_rows(
+    reader: &Reader<'_>,
+    model: &[u8],
+    expected_bytes: i64,
+) -> rusqlite::Result<Vec<PendingRow>> {
     let tx = Transaction::new_unchecked(reader.conn, TransactionBehavior::Deferred)?;
     let (visibility, args) = scope(&tx, reader)?;
     let sql = format!(
         "SELECT m.id, m.subject, m.content
          FROM memory m LEFT JOIN memory_embedding_cache e
-           ON e.memory_id = m.id AND e.model = ?1
+           ON e.memory_id = m.id AND e.model = ?1 AND length(e.embedding) IN (0, ?2)
          WHERE e.memory_id IS NULL AND {visibility}
          ORDER BY m.created_at DESC, m.id DESC LIMIT {BACKFILL_BATCH}"
     );
-    let mut refs: Vec<&dyn ToSql> = vec![&model];
+    let mut refs: Vec<&dyn ToSql> = vec![&model, &expected_bytes];
     refs.extend(args.iter().map(|arg| arg as &dyn ToSql));
     let pending = {
         let mut stmt = tx.prepare(&sql)?;
@@ -523,6 +569,7 @@ fn pending_rows(reader: &Reader<'_>, model: &[u8]) -> rusqlite::Result<Vec<Pendi
 fn publish(
     reader: &Reader<'_>,
     model: &[u8],
+    expected_bytes: i64,
     pending: &[PendingRow],
     vectors: Vec<Vec<u8>>,
 ) -> rusqlite::Result<()> {
@@ -536,7 +583,7 @@ fn publish(
              WHERE m.id = ?3 AND m.subject IS ?4 AND m.content = ?5 AND {visibility}
              ON CONFLICT(memory_id) DO UPDATE SET model = excluded.model, embedding = excluded.embedding
              WHERE memory_embedding_cache.model <> excluded.model
-                OR length(memory_embedding_cache.embedding) = 0"
+                OR length(memory_embedding_cache.embedding) <> {expected_bytes}"
         );
         let mut stmt = conn.prepare(&sql)?;
         for (row, vector) in pending.iter().zip(vectors) {
@@ -550,6 +597,7 @@ fn publish(
 }
 
 fn encode_one(
+    spec: &DenseModelSpec,
     embed: &mut impl FnMut(&[String]) -> Option<Vec<Vec<f32>>>,
     text: String,
 ) -> Option<Vec<u8>> {
@@ -557,15 +605,25 @@ fn encode_one(
     if vectors.len() != 1 {
         return None;
     }
-    encode_vector(vectors.pop()?)
+    encode_vector(spec, vectors.pop()?)
 }
 
-fn encode_vector(vector: Vec<f32>) -> Option<Vec<u8>> {
-    if vector.len() != DIMENSIONS
-        || vector.iter().any(|v| !v.is_finite())
-        || vector.iter().all(|v| *v == 0.0)
-    {
+fn encode_vector(spec: &DenseModelSpec, mut vector: Vec<f32>) -> Option<Vec<u8>> {
+    if vector.len() != spec.dimensions {
         return None;
+    }
+    let norm = vector
+        .iter()
+        .map(|&v| f64::from(v).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if norm == 0.0 || !norm.is_finite() {
+        return None;
+    }
+    if spec.normalize {
+        for v in &mut vector {
+            *v = (f64::from(*v) / norm) as f32;
+        }
     }
     Some(vector.into_iter().flat_map(f32::to_ne_bytes).collect())
 }

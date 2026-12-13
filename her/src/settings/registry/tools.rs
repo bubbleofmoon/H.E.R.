@@ -35,7 +35,6 @@ pub(super) const SETTINGS: &[Setting] = &[
     tool!("getActiveMembers", true),
     tool!("setWakeConfig", true),
     tool!("markRead", true),
-    tool!("memory", true),
     tool!("slangQuery", true),
     tool!("slangSubmit", true),
     tool!("getImages", true),

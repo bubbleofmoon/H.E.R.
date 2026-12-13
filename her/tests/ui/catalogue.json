@@ -1,9 +1,9 @@
 {
   "inventory": {
     "overview": 5,
-    "conversations": 17,
+    "conversations": 12,
     "persona": 20,
-    "memory": 35,
+    "memory": 36,
     "rules": 3,
     "behavior": 11,
     "models": 12,
@@ -76,7 +76,7 @@
       ]
     },
     "session-reset": {
-      "label": "重置会话映射",
+      "label": "重置当前会话",
       "area": "conversations",
       "section": "mapping",
       "sources": [
@@ -265,44 +265,12 @@
         "persona.effective-prompt"
       ]
     },
-    "light-memory": {
-      "label": "读取轻量记忆",
-      "area": "conversations",
-      "section": "memory",
-      "sources": [
-        "conversations.memory-load"
-      ]
-    },
-    "light-memory-edit": {
-      "label": "编辑轻量记忆",
-      "area": "conversations",
-      "section": "memory",
-      "sources": [
-        "conversations.memory-add-edit"
-      ]
-    },
     "memory-forget": {
-      "label": "忘记记忆条目",
-      "area": "conversations",
+      "label": "永久遗忘长期记忆",
+      "area": "memory",
       "section": "memory",
       "sources": [
-        "conversations.memory-remove"
-      ]
-    },
-    "light-memory-clear-category": {
-      "label": "清空指定类别的记忆",
-      "area": "conversations",
-      "section": "memory",
-      "sources": [
-        "conversations.memory-clear-category"
-      ]
-    },
-    "light-memory-clear": {
-      "label": "清空会话轻量记忆",
-      "area": "conversations",
-      "section": "memory",
-      "sources": [
-        "conversations.memory-clear-all"
+        "memory.forget"
       ]
     },
     "memory-search": {

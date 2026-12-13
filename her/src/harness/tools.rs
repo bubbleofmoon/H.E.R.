@@ -371,6 +371,11 @@ impl Tools {
         } else {
             None
         };
+        if matches!(call.fn_name.as_str(), "history_lookup" | "qq_get_message_detail")
+            && (args["key"] != authority.conversation || args["token"] != authority.token)
+        {
+            return error("tool authority changed");
+        }
         if authority.check().is_err() {
             return error("tool authority changed");
         }
@@ -409,7 +414,7 @@ impl Tools {
             "web_search" | "web_fetch" | "snowluma_status" => {
                 crate::aux_mcp::call_tool(&call.fn_name, args, &authority.context)
             }
-            "memory_write" | "memory_search" | "memory_index" | "memory_forget" | "memory_acl" => {
+            "memory_write" | "memory_search" | "memory_forget" | "memory_acl" => {
                 crate::mcp::call_prepared_recorded_with_store(
                     &call.fn_name,
                     args,
@@ -423,25 +428,71 @@ impl Tools {
     }
 }
 
+/// Reads served by both the turn and MCP must pass exactly the admission
+/// checks of the selected companion profile, even after a blocking lookup.
+pub(super) fn read_authority(
+    context: &RuntimeContext,
+    key: &str,
+    token: &str,
+    name: &str,
+) -> Result<(Value, Profile), String> {
+    if crate::restore::recovery_pending(context) {
+        return Err(crate::restore::RECOVERY_REASON.into());
+    }
+    let denied = "tool authority changed";
+    if token.is_empty() || crate::social_state::canonical_key(key).as_deref() != Some(key) {
+        return Err(denied.into());
+    }
+    let cfg = context.load_config()?;
+    let mode = Tools::current_mode(context)?;
+    let profile = Profile::of_conversation(&cfg, mode, key).ok_or(denied)?;
+    if !profile.allows_tool_for_runtime(Some(context), &cfg, Some(key), name)
+        || (name.starts_with("qq_") && !crate::qq_tools::registered(name, &cfg))
+    {
+        return Err(denied.into());
+    }
+    Authority {
+        context: context.clone(),
+        conversation: key.to_owned(),
+        generation: crate::social_state::generation(token),
+        token: token.to_owned(),
+        mode,
+        profile,
+    }
+    .check_with(&cfg, mode)
+    .map_err(String::from)?;
+    Ok((cfg, profile))
+}
+
 impl Authority {
     /// The current mode, allow-list, owner (through the profile) and token must all still be the
     /// admitted ones.
     fn check(&self) -> Result<(), CheckError> {
+        if crate::restore::recovery_pending(&self.context) {
+            return Err(CheckError::Unavailable(crate::restore::RECOVERY_REASON.into()));
+        }
         let cfg = self
             .context
             .load_config()
             .map_err(|reason| CheckError::Unavailable(reason.into()))?;
         let mode = Tools::current_mode(&self.context).map_err(CheckError::Unavailable)?;
+        self.check_with(&cfg, mode)
+    }
+
+    fn check_with(&self, cfg: &Value, mode: crate::config::Mode) -> Result<(), CheckError> {
+        if crate::restore::recovery_pending(&self.context) {
+            return Err(CheckError::Unavailable(crate::restore::RECOVERY_REASON.into()));
+        }
         let allowed = if mode == crate::config::Mode::Mimic {
-            crate::social_state::inbound_admitted(&cfg, &self.conversation)
-                && crate::config::social_v2_enabled(&cfg)
+            crate::social_state::inbound_admitted(cfg, &self.conversation)
+                && crate::config::social_v2_enabled(cfg)
                 && self.context.read_social_state().map_err(CheckError::Unavailable)?["paused"] != true
         } else {
-            crate::chat::allowed_in_mode(&cfg, mode, &self.conversation)
+            crate::chat::allowed_in_mode(cfg, mode, &self.conversation)
         };
         if mode != self.mode
             || !allowed
-            || Profile::of_conversation(&cfg, mode, &self.conversation) != Some(self.profile)
+            || Profile::of_conversation(cfg, mode, &self.conversation) != Some(self.profile)
         {
             return Err(CheckError::Revoked(
                 "harness conversation authority changed",
@@ -779,7 +830,7 @@ mod tests {
                 "qq_status",
                 "memory_write",
                 "memory_search",
-                "memory_index",
+                "history_lookup",
                 "memory_forget",
                 "web_search",
                 "web_fetch",
@@ -797,7 +848,7 @@ mod tests {
                 "qq_status",
                 "memory_write",
                 "memory_search",
-                "memory_index",
+                "history_lookup",
                 "memory_forget",
                 "memory_acl",
                 "settings_get",
@@ -824,7 +875,6 @@ mod tests {
                 "qq_get_message_images",
                 "memory_write",
                 "memory_search",
-                "memory_index",
                 "memory_forget",
                 "memory_acl",
                 "settings_get",
@@ -860,10 +910,6 @@ mod tests {
                 "qq_get_my_recent_messages",
                 "qq_get_message_detail",
                 "qq_get_active_members",
-                "qq_memory_append",
-                "qq_memory_query",
-                "qq_memory_remove",
-                "qq_memory_clear",
                 "qq_slang_query",
                 "qq_slang_submit",
                 "qq_get_message_images",
@@ -880,7 +926,7 @@ mod tests {
                 "qq_get_forward_msg",
                 "memory_write",
                 "memory_search",
-                "memory_index",
+                "history_lookup",
                 "memory_forget",
                 "web_search",
                 "web_fetch",
@@ -917,10 +963,6 @@ mod tests {
                 "qq_get_my_recent_messages",
                 "qq_get_message_detail",
                 "qq_get_active_members",
-                "qq_memory_append",
-                "qq_memory_query",
-                "qq_memory_remove",
-                "qq_memory_clear",
                 "qq_slang_query",
                 "qq_slang_submit",
                 "qq_get_message_images",
@@ -937,7 +979,7 @@ mod tests {
                 "qq_get_forward_msg",
                 "memory_write",
                 "memory_search",
-                "memory_index",
+                "history_lookup",
                 "memory_forget",
                 "memory_acl",
                 "settings_get",
@@ -1018,7 +1060,7 @@ mod tests {
                                 | Profile::OwnerPrivate
                                 | Profile::Reserved2
                                 | Profile::Reserved2Owner
-                        ) && *name == PERSONA_SUGGEST_EDIT)
+                        ) && matches!(*name, PERSONA_SUGGEST_EDIT | "history_lookup"))
                         || ["web_search", "web_fetch", "snowluma_status"].contains(name),
                     "{profile:?} offers {name}"
                 );
@@ -1407,6 +1449,370 @@ mod tests {
         }
     }
 
+    fn history_fixture(label: &str) -> Fixture {
+        let fixture = Fixture::new(label, "mimic");
+        fixture.edit_config(|cfg| {
+            cfg["socialV2"] = json!({"context":{"stripFromModelText":["BLOCK"]}});
+            cfg["time"] = json!({"zone":"UTC"});
+        });
+        drop(crate::harness::store::Store::open(&fixture.context).unwrap());
+        fixture
+    }
+
+    fn history_row(f: &Fixture, key: &str, id: i64, sender: &str, day: i64, text: &str) {
+        crate::social_state::record_reserved2_incoming(
+            &f.context, &json!({}), key, &format!("receipt-{id}"),
+            json!({"messageId":id.to_string(),"sender":sender,"userId":if sender=="Elm" {"101"} else {"102"},
+                "text":text,"time":day*86_400_000}),
+        ).unwrap();
+    }
+
+    fn history_call(tools: &Tools, selector: Value) -> Value {
+        let request = call("history_lookup", selector);
+        let result = tools.dispatch(&request, &tools.prepare(&request).unwrap());
+        assert_ne!(result["isError"], true, "{result}");
+        result
+    }
+
+    fn history_payload(result: &Value) -> Value {
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn history_lookup_filters_the_visible_conversation_before_taking_the_limit() {
+        let f = history_fixture("history-visible");
+        let tools = f.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
+        history_row(&f, GROUP_KEY, 90, "Elm", 1, "river BLOCK bend");
+        history_row(&f, OWNER_KEY, 90, "Elm", 1, "river privateonly");
+        for i in 1..=21 {
+            history_row(&f, GROUP_KEY, 100 + i, "Elm", 2, "river later");
+            history_row(&f, GROUP_KEY, 200 + i, "Pine", 1, "river same day");
+            history_row(&f, GROUP_KEY, 300 + i, "BLOCK", 2, "BLOCK");
+        }
+        let query = |selector| {
+            let result = history_call(&tools, selector);
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(
+                !text.contains("privateonly") && !text.contains("BLOCK"),
+                "{text}"
+            );
+            history_payload(&result)
+        };
+        let first = query(
+            json!({"keyword":"RIVER","speaker":"101","fromDate":"1970-01-02","toDate":"1970-01-02","limit":1}),
+        );
+        assert_eq!(first["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(first["messages"][0]["text"], "river 【已隐藏】 bend");
+        assert_eq!(first["messages"][0]["seq"], 1);
+        assert_eq!(first["messages"][0]["messageId"], "90");
+        assert_eq!(query(json!({"keyword":"BLOCK"}))["messages"], json!([]));
+        assert_eq!(query(json!({"speaker":"BLOCK"}))["messages"], json!([]));
+        assert_eq!(query(json!({"speaker":"Elm","toDate":"1970-01-02"})), first);
+        assert_eq!(
+            query(json!({"fromDate":"1970-01-03","limit":1}))["messages"][0]["seq"],
+            64
+        );
+        assert_eq!(
+            query(json!({"speaker":"Pine"}))["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            20
+        );
+        assert_eq!(
+            query(json!({"fromSeq":2,"toSeq":3}))["messages"][1]["seq"],
+            3
+        );
+        assert_eq!(
+            query(json!({"aroundSeq":1,"radius":1}))["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(query(json!({"aroundSeq":65}))["messages"], json!([]));
+
+        let request = call("history_lookup", json!({"aroundSeq":1}));
+        let args = tools.prepare(&request).unwrap();
+        crate::social_state::ensure_or_rotate(&f.context, GROUP_KEY, true).unwrap();
+        assert_eq!(tools.dispatch(&request, &args)["isError"], true);
+        assert_eq!(
+            crate::mcp::call_prepared("history_lookup", &args, &f.context)["isError"],
+            true
+        );
+    }
+
+    #[test]
+    fn history_lookup_limits_the_serialized_packet_and_reports_pruned_gaps() {
+        let f = history_fixture("history-budget");
+        f.edit_config(|cfg| cfg["harness"] = json!({"toolResultChars":1_000}));
+        let tools = f.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
+        history_row(&f, GROUP_KEY, 1, "Elm", 1, "prune");
+        history_row(&f, GROUP_KEY, 2, "Elm", 1, "left");
+        history_row(&f, GROUP_KEY, 3, "Elm", 1, &"A\\\"🎏BLOCK\n".repeat(1_000));
+        history_row(&f, GROUP_KEY, 4, "Elm", 1, "right");
+        let db =
+            crate::harness::store::database_path(&f.context, crate::runtime::PathIntent::WriteFile)
+                .unwrap();
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute(
+            "DELETE FROM verbatim_messages WHERE conversation=?1 AND seq=1",
+            [GROUP_KEY],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE verbatim_state SET retained=3,pruned_through=1 WHERE conversation=?1",
+            [GROUP_KEY],
+        )
+        .unwrap();
+        for args in [json!({"aroundSeq":3}), json!({"keyword":"A"})] {
+            let result = history_call(&tools, args);
+            assert!(result.to_string().chars().count() <= 1_000);
+            let packet = history_payload(&result);
+            assert_eq!(packet["partial"], true);
+            assert_eq!(packet["earliestSeq"], 2);
+            assert_eq!(packet["messages"][0]["seq"], 3);
+            let text = packet["messages"][0]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with("A\\\"🎏【已隐藏】") && text.ends_with('…'),
+                "{text}"
+            );
+        }
+        let gap = history_payload(&history_call(&tools, json!({"fromSeq":1,"toSeq":2})));
+        assert_eq!(gap["partial"], true);
+        assert_eq!(gap["availability"]["pruned"], true);
+        assert_eq!(gap["messages"][0]["seq"], 2);
+        let gone = history_payload(&history_call(&tools, json!({"aroundSeq":1})));
+        assert_eq!(gone["messages"], json!([]));
+        assert_eq!(gone["unavailable"], true);
+    }
+
+    #[test]
+    fn history_lookup_replay_rechecks_scope_generation_source_and_visibility() {
+        let f = history_fixture("history-replay");
+        let tools = f.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
+        history_row(&f, GROUP_KEY, 80, "Elm", 1, "slope");
+        history_row(&f, GROUP_KEY, 81, "Pine", 1, "forest");
+        history_row(&f, OWNER_KEY, 80, "Elm", 1, "privateonly");
+        let render = |value: &Value| {
+            crate::harness::filter_tool_outcome_for_model(&f.context, "history_lookup", value).unwrap()
+        };
+        let saved = history_call(&tools, json!({"fromSeq":1,"toSeq":2}));
+        let first = render(&saved);
+        assert!(first.get("_meta").is_none());
+        assert_eq!(
+            history_payload(&first)["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // A receipt from another branch cannot identify a replacement at the same number.
+        let db =
+            crate::harness::store::database_path(&f.context, crate::runtime::PathIntent::WriteFile)
+                .unwrap();
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute("UPDATE verbatim_messages SET source='replacement',text='forkonly' WHERE conversation=?1 AND seq=1", [GROUP_KEY]).unwrap();
+        let partial = render(&saved);
+        assert!(!partial.to_string().contains("slope") && !partial.to_string().contains("forkonly"));
+        assert_eq!(history_payload(&partial)["partial"], true);
+        assert_eq!(history_payload(&partial)["messages"][0]["seq"], 2);
+
+        f.edit_config(|cfg| cfg["socialV2"]["context"]["stripFromModelText"] = json!(["forest"]));
+        assert!(!render(&saved).to_string().contains("forest"));
+        let mut legacy = saved.clone();
+        legacy.as_object_mut().unwrap().remove("_meta");
+        assert_eq!(render(&legacy)["isError"], true);
+        let request = call("history_lookup", json!({"aroundSeq":1}));
+        let mut prepared = tools.prepare(&request).unwrap();
+        prepared["key"] = json!(OWNER_KEY);
+        prepared["token"] =
+            json!(crate::social_state::ensure_or_rotate(&f.context, OWNER_KEY, false).unwrap());
+        assert_eq!(tools.dispatch(&request, &prepared)["isError"], true);
+        crate::social_state::ensure_or_rotate(&f.context, GROUP_KEY, true).unwrap();
+        assert_eq!(render(&saved)["isError"], true);
+    }
+
+    #[test]
+    fn history_lookup_and_message_detail_verify_the_local_private_peer_before_masking() {
+        let fixture = history_fixture("detail-peer");
+        let tools = fixture
+            .capture(crate::config::Mode::Mimic, OWNER_KEY)
+            .unwrap();
+        history_row(&fixture, OWNER_KEY, 79, "Elm", 1, "otherpeer");
+        crate::social_state::record_reserved2_incoming(
+            &fixture.context,
+            &json!({}),
+            OWNER_KEY,
+            "peer-receipt",
+            json!({"messageId":"80","sender":"Ash","userId":"8808","text":"goodpeer","time":3}),
+        )
+        .unwrap();
+        fixture.edit_config(|cfg| {
+            cfg["socialV2"]["context"]["stripFromModelText"] = json!(["101", "8808"])
+        });
+        let detail = |mut selector: Value| {
+            selector["key"] = json!(OWNER_KEY);
+            selector["token"] = json!("");
+            let request = call("qq_get_message_detail", selector);
+            let args = tools.prepare(&request).unwrap();
+            history_payload(&tools.dispatch(&request, &args))
+        };
+        assert_eq!(detail(json!({"seq":2}))["info"]["text"], "goodpeer");
+        assert_eq!(
+            detail(json!({"messageId":"80"}))["info"]["text"],
+            "goodpeer"
+        );
+        assert_eq!(detail(json!({"seq":1}))["info"], Value::Null);
+        assert_eq!(detail(json!({"messageId":"79"}))["info"], Value::Null);
+        let hits = history_payload(&history_call(&tools, json!({"fromSeq":1,"toSeq":2})));
+        assert_eq!(hits["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(hits["messages"][0]["text"], "goodpeer");
+        assert_eq!(hits["earliestSeq"], 2);
+        assert!(
+            history_payload(&history_call(&tools, json!({"keyword":"otherpeer"})))["messages"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn message_detail_replay_reauthorizes_the_original_record_without_remote_reads() {
+        let f = history_fixture("detail-replay");
+        let tools = f.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
+        history_row(&f, GROUP_KEY, 90, "Elm", 1, "cairn BLOCK");
+        let request = call(
+            "qq_get_message_detail",
+            json!({"seq":1,"key":GROUP_KEY,"token":""}),
+        );
+        let args = tools.prepare(&request).unwrap();
+        let saved = tools.dispatch(&request, &args);
+        let render = || {
+            crate::harness::filter_tool_outcome_for_model(&f.context, "qq_get_message_detail", &saved)
+                .unwrap()
+        };
+        assert_ne!(saved["isError"], true, "{saved}");
+        assert_eq!(
+            history_payload(&render())["info"]["text"],
+            "cairn 【已隐藏】"
+        );
+        assert!(render().get("_meta").is_none());
+        let direct = crate::qq_tools::call_tool("qq_get_message_detail", &args, &f.context);
+        assert!(!direct.is_error);
+        assert_eq!(direct.content, *render()["content"].as_array().unwrap());
+        f.edit_config(|cfg| cfg["socialV2"]["context"]["stripFromModelText"] = json!(["cairn"]));
+        assert!(!render().to_string().contains("cairn"));
+        f.edit_config(|cfg| cfg["socialV2"]["context"]["stripFromModelText"] = json!(["BLOCK"]));
+        assert_eq!(
+            history_payload(&render())["info"]["text"],
+            "cairn 【已隐藏】"
+        );
+        crate::social_state::clear_history(&f.context, GROUP_KEY).unwrap();
+        assert_eq!(render()["isError"], true);
+        assert_eq!(tools.dispatch(&request, &args)["isError"], true);
+    }
+
+    #[test]
+    fn history_lookup_requires_one_explicit_selector() {
+        let fixture = Fixture::new("history-selector", "mimic");
+        let group = fixture
+            .capture(crate::config::Mode::Mimic, GROUP_KEY)
+            .unwrap();
+        for bad in [
+            json!({}),
+            json!({"limit":1}),
+            json!({"radius":3}),
+            json!({"aroundSeq":0}),
+            json!({"aroundSeq":2,"radius":10}),
+            json!({"aroundSeq":1,"scope":"*"}),
+            json!({"aroundSeq":2,"keyword":"river"}),
+            json!({"aroundSeq":2,"fromSeq":1,"toSeq":5}),
+            json!({"fromSeq":2}),
+            json!({"fromSeq":3,"toSeq":2}),
+            json!({"fromSeq":-1,"toSeq":2}),
+            json!({"fromSeq":1,"toSeq":2,"speaker":"member"}),
+            json!({"keyword":"river","radius":1}),
+            json!({"keyword":" "}),
+            json!({"keyword":"!"}),
+            json!({"speaker":"  "}),
+            json!({"speaker":"member","limit":21}),
+            json!({"speaker":"member","limit":0}),
+            json!({"speaker":"member","limit":1.2}),
+            json!({"fromDate":"2024-02-30"}),
+            json!({"fromDate":"2024-02-29","toDate":"2024-02-28"}),
+            json!({"toDate":"2024-02-29T00:00"}),
+            json!({"aroundSeq":u64::MAX}),
+            json!({"key":OWNER_KEY,"aroundSeq":1}),
+            json!({"token":"stale","aroundSeq":1}),
+        ] {
+            assert!(
+                group.prepare(&call("history_lookup", bad.clone())).is_err(),
+                "{bad}"
+            );
+        }
+        for valid in [
+            json!({"aroundSeq":1,"radius":0}),
+            json!({"fromSeq":2,"toSeq":2,"limit":1}),
+            json!({"speaker":"member"}),
+            json!({"fromDate":"2024-02-29"}),
+            json!({"toDate":"2024-02-29"}),
+            json!({"keyword":"river","speaker":"member","fromDate":"2024-02-29","toDate":"2024-02-29"}),
+        ] {
+            let args = group.prepare(&call("history_lookup", valid)).unwrap();
+            assert_eq!(args["key"], GROUP_KEY);
+            assert!(!args["token"].as_str().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn memory_search_directory_is_scoped_filtered_and_rechecks_generation() {
+        let f = Fixture::new("memory-directory", "mimic");
+        f.edit_config(|cfg| {
+            cfg["socialV2"] = json!({"context":{"stripFromModelText":["BLOCK"]}});
+        });
+        let group = f.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
+        let owner = f.capture(crate::config::Mode::Mimic, OWNER_KEY).unwrap();
+        for (tools, key, subject) in [(&group, GROUP_KEY, "BLOCKtea"), (&owner, OWNER_KEY, "privateonly")] {
+            let write = call("memory_write", json!({"key":key, "token":"", "subject":subject, "content":"bodyonly"}));
+            let result = tools.dispatch(&write, &tools.prepare(&write).unwrap());
+            assert_ne!(result["isError"], true, "{result}");
+        }
+        let directory = |key| call("memory_search", json!({"key":key, "token":"", "directory":true}));
+        let request = directory(GROUP_KEY);
+        let args = group.prepare(&request).unwrap();
+        let result = group.dispatch(&request, &args);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("tea") && !text.contains("BLOCK"), "{text}");
+        assert!(!text.contains("privateonly") && !text.contains("bodyonly"), "{text}");
+        let own = directory(OWNER_KEY);
+        assert!(group.prepare(&own).is_err());
+        let result = owner.dispatch(&own, &owner.prepare(&own).unwrap());
+        assert!(result["content"][0]["text"].as_str().unwrap().contains("privateonly"), "{result}");
+        crate::social_state::ensure_or_rotate(&f.context, GROUP_KEY, true).unwrap();
+        assert_eq!(group.dispatch(&request, &args)["isError"], true);
+    }
+
+    #[test]
+    fn memory_search_requires_exactly_one_supported_selector() {
+        let f = Fixture::new("memory-selector", "mimic");
+        let group = f.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
+        for bad in [
+            json!({}), json!({"query":true}), json!({"directory":false}), json!({"directory":"true"}),
+            json!({"directory":true,"query":""}), json!({"directory":true,"limit":1}),
+            json!({"directory":true,"kinds":"topic"}), json!({"directory":true,"scope":"*"}),
+            json!({"query":"x","directory":false}), json!({"query":"x","limit":"1"}),
+            json!({"query":"x","kinds":[]}), json!({"query":"x","scope":"*"}),
+        ] {
+            let mut args = bad.clone();
+            args["key"] = json!(GROUP_KEY);
+            args["token"] = json!("");
+            assert!(group.prepare(&call("memory_search", args)).is_err(), "{bad}");
+        }
+        group.prepare(&call("memory_search", json!({"key":GROUP_KEY, "token":"", "query":"", "limit":4, "kinds":"topic"}))).unwrap();
+    }
+
     #[test]
     fn unreadable_mode_returns_unavailable_instead_of_revoked() {
         let fixture = Fixture::new("mode-unavailable", "reserved2");
@@ -1421,7 +1827,7 @@ mod tests {
             "model_tools must also surface CheckError::Unavailable on corrupt mode.json"
         );
         let prep_err = tools
-            .prepare(&call("memory_index", json!({"key": GROUP_KEY, "token": "t"})))
+            .prepare(&call("memory_search", json!({"key": GROUP_KEY, "token": "t", "directory": true})))
             .unwrap_err();
         let prep_text = prep_err["content"][0]["text"].as_str().unwrap_or("");
         assert!(
@@ -2027,5 +2433,296 @@ mod tests {
         assert!(sent_tts[2]["ref_audio_path"].as_str().unwrap().ends_with("ref.wav"));
         assert_eq!(sent_tts[2]["prompt_text"], "默认提示");
         assert_eq!(sent_tts[2]["prompt_lang"], "en");
+    }
+
+    #[test]
+    fn wave_b_restore_recovery_pending_refuses_history_tools_and_memory_actions() {
+        let fixture = Fixture::new("recovery-gate", "mimic");
+        let tools = fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
+        let token = tools.authority.as_ref().unwrap().token.clone();
+
+        // Write a history row so lookup/replay would succeed without pending recovery.
+        let entry = crate::harness::store::verbatim::Entry {
+            identity: "in:e1",
+            message_id: Some("101"),
+            sender_id: Some("1001"),
+            sender: "Alice",
+            text: "hello restore gate",
+            at_ms: 1000,
+            direction: "inbound",
+        };
+        let cfg = fixture.context.load_config().unwrap();
+        let creds = crate::harness::store::verbatim::Credentials::load(&fixture.context).unwrap();
+        crate::harness::store::verbatim::record(&fixture.context, GROUP_KEY, 0, &creds, entry)
+            .unwrap();
+        let saved_lookup = crate::harness::history::lookup(
+            &fixture.context,
+            &json!({"key": GROUP_KEY, "token": token, "fromSeq": 1, "toSeq": 5}),
+            true,
+        )
+        .unwrap();
+
+        // Install an interrupted recovery intent file (simulating Verifying or interrupted restore).
+        let intent_dir = fixture.root.join("data/console-restore-recovery");
+        std::fs::create_dir_all(&intent_dir).unwrap();
+        let zeros = [0u8; 32];
+        std::fs::write(
+            intent_dir.join("intent"),
+            json!({
+                "v": 1,
+                "phase": "verifying",
+                "forward_config": zeros,
+                "rollback_config": zeros,
+                "rollback_archive": zeros,
+                "destination_token": zeros,
+                "live_ledger_snapshot": zeros
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(crate::restore::recovery_pending(&fixture.context));
+
+        // 1. Authority::check & model_tools classify recovery as Unavailable (not Revoked).
+        assert!(matches!(tools.check(), Err(CheckError::Unavailable(_))));
+        assert!(matches!(tools.model_tools(), Err(CheckError::Unavailable(_))));
+        assert_eq!(
+            read_authority(&fixture.context, GROUP_KEY, &token, "history_lookup").unwrap_err(),
+            crate::restore::RECOVERY_REASON
+        );
+
+        // 2. history::lookup, history::replay, detail::lookup all refuse.
+        assert_eq!(
+            crate::harness::history::lookup(
+                &fixture.context,
+                &json!({"key": GROUP_KEY, "token": token, "fromSeq": 1, "toSeq": 5}),
+                true,
+            )
+            .unwrap_err(),
+            crate::restore::RECOVERY_REASON
+        );
+        assert_eq!(
+            crate::harness::history::replay(
+                &fixture.context,
+                GROUP_KEY,
+                "history_lookup",
+                &saved_lookup.to_string(),
+                8000,
+            )
+            .unwrap_err(),
+            "history unavailable"
+        );
+        assert_eq!(
+            crate::harness::history::detail::lookup(
+                &fixture.context,
+                &json!({"key": GROUP_KEY, "token": token, "seq": 1}),
+                true,
+            )
+            .unwrap_err(),
+            crate::restore::RECOVERY_REASON
+        );
+
+        // 3. memory_actions (settings-get, write, prepare_tool_action(_, false), admin routes) refuse.
+        assert_eq!(
+            crate::memory_actions::tool_action(
+                &fixture.context,
+                "settings-get",
+                &json!({"key": OWNER_KEY, "token": tools.authority.as_ref().unwrap().token, "settingKey": "socialV2.reply.wakeQuietMs"}),
+            )
+            .unwrap_err(),
+            crate::restore::RECOVERY_REASON
+        );
+        assert_eq!(
+            crate::memory_actions::tool_action(
+                &fixture.context,
+                "write",
+                &json!({"key": GROUP_KEY, "token": token, "content": "blocked"}),
+            )
+            .unwrap_err(),
+            crate::restore::RECOVERY_REASON
+        );
+        assert_eq!(
+            crate::memory_actions::prepare_tool_action(
+                &fixture.context,
+                "write",
+                &json!({"key": GROUP_KEY, "token": token, "content": "blocked"}),
+                false,
+            )
+            .err()
+            .unwrap()
+            .1,
+            crate::restore::RECOVERY_REASON
+        );
+        let req = crate::console::Request {
+            method: "GET".into(),
+            path: "/api/memory/migration".into(),
+            query: std::collections::HashMap::new(),
+            headers: std::collections::HashMap::new(),
+            body: String::new(),
+            body_too_large: false,
+        };
+        assert_eq!(
+            crate::memory_actions::handle_person_card_route(&req, &fixture.context)
+                .unwrap_err()
+                .1,
+            crate::restore::RECOVERY_REASON
+        );
+        // Remove recovery intent: unguarded MemoryStore is still refused by execute_tool_action_with_store.
+        std::fs::remove_file(intent_dir.join("intent")).unwrap();
+        let unguarded = crate::memory::MemoryStore::open_prepared(
+            crate::memory::open_for_runtime(&fixture.context).unwrap(),
+            None,
+        )
+        .unwrap();
+        let prepared = crate::memory_actions::prepare_tool_action(
+            &fixture.context,
+            "search",
+            &json!({"key": GROUP_KEY, "token": token, "query": "x"}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::memory_actions::execute_tool_action_with_store(
+                &fixture.context,
+                &unguarded,
+                prepared,
+            )
+            .unwrap_err()
+            .0,
+            503
+        );
+        let _ = cfg;
+    }
+
+    #[test]
+    fn wave_b_detail_legacy_lookup_releases_restore_gate_across_http_io_and_rejects_gen_change() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let fixture = Fixture::new("detail-legacy-io", "mimic");
+        let tools = fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
+        let token = tools.authority.as_ref().unwrap().token.clone();
+
+        // Bind a fake console HTTP server holding /api/socialV2/message-detail open until told to answer.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut ctx = fixture.context.clone();
+        ctx = ctx.with_console_port(port);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            entered_tx.send(()).unwrap();
+            reply_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            let body = json!({
+                "ok": true,
+                "key": GROUP_KEY,
+                "messageId": "999",
+                "info": {
+                    "seq": 1,
+                    "messageId": "999",
+                    "sender": "Alice",
+                    "userId": "1001",
+                    "text": "legacy row",
+                    "textChars": 10,
+                    "at": 1000
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let lookup_ctx = ctx.clone();
+        let lookup_handle = std::thread::spawn(move || {
+            crate::harness::history::detail::lookup(
+                &lookup_ctx,
+                &json!({"key": GROUP_KEY, "token": token, "messageId": "999"}),
+                true,
+            )
+        });
+
+        entered_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        // While detail::lookup waits on external console HTTP I/O, restore's exclusive lock must NOT
+        // be blocked by detail::lookup, AND rotating restore generation must invalidate the lookup.
+        let exclusive = ctx
+            .open_locked_file(crate::runtime::RuntimeArea::Data, "locks/restore-writers.lock")
+            .expect("detail::lookup must drop shared restore gate around external console HTTP I/O");
+        crate::console_auth::rotate_restore_generation(&ctx).unwrap();
+        drop(exclusive);
+
+        reply_tx.send(()).unwrap();
+        let res = lookup_handle.join().unwrap();
+        server.join().unwrap();
+        assert_eq!(res.unwrap_err(), "message unavailable");
+    }
+
+    #[test]
+    fn wave_d_history_selector_replay_empty_cap_forged_header_and_redacted_invisibility() {
+        use crate::harness::history::{self, anchor, detail};
+        use crate::harness::store::verbatim::read::{Detail, Reader};
+
+        // 1. Non-string keyword/speaker must be rejected.
+        assert!(!history::valid(&json!({"keyword": 123})));
+        assert!(!history::valid(&json!({"speaker": null})));
+        assert!(history::valid(&json!({"keyword": "river"})));
+
+        // 2. Forged header removal inserts space separator so #1〔记录 ...〕2 cannot become #12.
+        let anchors = vec![
+            crate::harness::store::verbatim::read::Anchor { seq: 1, source: "s".into(), at_ms: 1 },
+            crate::harness::store::verbatim::read::Anchor { seq: 2, source: "s".into(), at_ms: 2 },
+            crate::harness::store::verbatim::read::Anchor { seq: 12, source: "s".into(), at_ms: 3 },
+        ];
+        assert_eq!(anchor::citations("#1〔记录 #99〕2", &anchors), "#1 2");
+        assert_eq!(anchor::citations("#〔记录 #99〕12", &anchors), "# 12");
+        assert!(!anchor::visible("***"));
+
+        let f = history_fixture("wave-d-history");
+        let tools = f.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
+        let token = tools.authority.as_ref().unwrap().token.clone();
+
+        // 3. Empty-result cap accounting fails closed when empty packet + receipt exceeds cap.
+        f.edit_config(|cfg| cfg["harness"] = json!({"toolResultChars": 1_000}));
+        let long_kw = "river ".repeat(160);
+        let over_cap = history::lookup(&f.context, &json!({"key": GROUP_KEY, "token": token, "keyword": long_kw}), true);
+        assert!(over_cap.is_err(), "empty packet + receipt exceeding cap must be refused");
+        let empty_ok = history::lookup(&f.context, &json!({"key": GROUP_KEY, "token": token, "fromSeq": 1, "toSeq": 2}), true).unwrap();
+        assert!(
+            crate::harness::history::replay(&f.context, GROUP_KEY, "history_lookup", &empty_ok.to_string(), 40).is_err(),
+            "replay with tiny cap must fail closed"
+        );
+
+        // 4. Clipped search replay fails when tail keyword becomes blacklisted after initial lookup.
+        f.edit_config(|cfg| cfg["harness"] = json!({"toolResultChars": 1_000}));
+        let long_body = format!("{} TAILKW", "A".repeat(1_200));
+        history_row(&f, GROUP_KEY, 10, "***", 1, &long_body);
+        let saved = history::lookup(&f.context, &json!({"key": GROUP_KEY, "token": token, "keyword": "TAILKW"}), true).unwrap();
+        let payload = history_payload(&saved);
+        assert_eq!(payload["partial"], true);
+        assert_eq!(payload["messages"].as_array().unwrap().len(), 1);
+        assert!(payload["messages"][0]["text"].as_str().unwrap().ends_with('…'));
+
+        f.edit_config(|cfg| cfg["socialV2"]["context"]["stripFromModelText"] = json!(["TAILKW"]));
+        let replayed = crate::harness::filter_tool_outcome_for_model(&f.context, "history_lookup", &saved).unwrap();
+        assert_eq!(history_payload(&replayed)["messages"], json!([]), "clipped search replay must drop row once tail keyword is blacklisted");
+        assert_eq!(history_payload(&replayed)["unavailable"], true);
+
+        // 5. Legacy receipt missing v=2/selector is rejected.
+        let mut legacy = saved.clone();
+        legacy["_meta"]["herHistory"].as_object_mut().unwrap().remove("v");
+        assert_eq!(crate::harness::filter_tool_outcome_for_model(&f.context, "history_lookup", &legacy).unwrap()["isError"], true);
+
+        // 6. "***" invisibility in speaker predicate, FTS reader matching, and legacy detail fallback.
+        let hidden = history_payload(&history::lookup(&f.context, &json!({"key": GROUP_KEY, "token": token, "speaker": "***"}), false).unwrap());
+        assert_eq!(hidden["messages"], json!([]));
+        let reader = Reader::open(&f.context, GROUP_KEY, &Value::Null).unwrap();
+        assert_eq!(detail::source(&f.context, GROUP_KEY, &reader, &detail::Selector::Transport("***".into())).unwrap(), detail::Source::Unavailable);
+        assert!(matches!(reader.transport("***"), Ok(Detail::LegacyMiss)));
     }
 }

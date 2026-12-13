@@ -10,10 +10,12 @@ use crate::conversation_state::{
     acquire as gate_acquire, acquire_config_gate as config_gate_acquire,
     ensure_or_rotate_agent_token, read_agent_token, read_console_document,
     revoke_agent_token_if_current, token_epoch, write_console_document, Conversation,
-    ConversationState, Gate, FILE as SOCIAL_V2_FILE,
+    ConversationState, Gate, SocialDocument, FILE as SOCIAL_V2_FILE, PENDING_GLOBAL_RESET,
+    PENDING_HISTORY_CLEAR,
 };
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -742,6 +744,104 @@ pub(crate) struct ModeStamp {
     revision: String,
 }
 
+impl ModeStamp {
+    pub(crate) fn new(mode: Mode, closed_agent_preset: String, revision: String) -> Self {
+        Self {
+            mode,
+            closed_agent_preset,
+            revision,
+        }
+    }
+
+    pub(crate) fn revision(&self) -> &str {
+        &self.revision
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Admission {
+    pub(crate) mode: ModeStamp,
+    pub(crate) reset_epoch: String,
+    pub(crate) reset_count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AdmissionVerdict {
+    Valid,
+    LegacyAllowed,
+    Mismatch(&'static str),
+    Defer(String),
+}
+
+pub(crate) fn capture_admission(
+    context: &RuntimeContext,
+    key: &str,
+) -> Result<Admission, SocialError> {
+    let mode1 = mode_stamp(context)?;
+    let doc = ConversationState::for_runtime(context)
+        .read_optional_document()
+        .map_err(SocialError::from_http)?;
+    let reset_epoch = doc.reset_epoch().as_str().unwrap_or("").to_string();
+    let reset_count =
+        crate::turn_ledger::reset_count(context, key).map_err(SocialError::Unavailable)? as u64;
+    let mode2 = mode_stamp(context)?;
+    if mode1 != mode2 {
+        return Err(SocialError::Unavailable(
+            "runtime mode changed during admission".to_string(),
+        ));
+    }
+    let doc2 = ConversationState::for_runtime(context)
+        .read_optional_document()
+        .map_err(SocialError::from_http)?;
+    if doc2.reset_epoch().as_str().unwrap_or("") != reset_epoch {
+        return Err(SocialError::Unavailable(
+            "reset epoch changed during admission".to_string(),
+        ));
+    }
+    Ok(Admission {
+        mode: mode1,
+        reset_epoch,
+        reset_count,
+    })
+}
+
+pub(crate) fn validate_admission_now(
+    context: &RuntimeContext,
+    key: &str,
+    admission: Option<&Admission>,
+    received_ms: i64,
+) -> AdmissionVerdict {
+    let Some(adm) = admission else {
+        return match crate::turn_ledger::has_reset_since_ms(context, key, received_ms) {
+            Ok(true) => AdmissionVerdict::Mismatch("遗留入站事件在重置之前"),
+            Ok(false) => AdmissionVerdict::LegacyAllowed,
+            Err(err) => AdmissionVerdict::Defer(err),
+        };
+    };
+    let mode1 = match mode_stamp(context) {
+        Ok(m) => m,
+        Err(err) => return AdmissionVerdict::Defer(err.to_string()),
+    };
+    if mode1 != adm.mode {
+        return AdmissionVerdict::Mismatch("模式已切换");
+    }
+    let doc = match ConversationState::for_runtime(context).read_optional_document() {
+        Ok(doc) => doc,
+        Err((_, err)) => return AdmissionVerdict::Defer(err),
+    };
+    if doc.reset_epoch().as_str().unwrap_or("") != adm.reset_epoch {
+        return AdmissionVerdict::Mismatch("会话已全局重置");
+    }
+    let count = match crate::turn_ledger::reset_count(context, key) {
+        Ok(c) => c as u64,
+        Err(err) => return AdmissionVerdict::Defer(err),
+    };
+    if count != adm.reset_count {
+        return AdmissionVerdict::Mismatch("会话已被重置或授权变更");
+    }
+    AdmissionVerdict::Valid
+}
+
 impl PartialEq for ModeStamp {
     fn eq(&self, other: &Self) -> bool {
         self.mode == other.mode
@@ -749,6 +849,8 @@ impl PartialEq for ModeStamp {
             && (self.mode != Mode::ClosedAgent || self.closed_agent_preset == other.closed_agent_preset)
     }
 }
+
+impl Eq for ModeStamp {}
 
 fn validate_mode_text(raw: Option<&str>) -> Result<ModeStamp, SocialError> {
     let (mode, closed_agent_preset, revision) = stored_selection(raw)?;
@@ -904,19 +1006,18 @@ fn set_mode_isolated_locked(
     } else {
         None
     };
-    let mut retired = Vec::new();
+    let mut retired = BTreeMap::new();
     let pre_publish: Result<(), SocialError> = if changed {
         (|| {
             let state = ConversationState::for_runtime(context);
-            match config_gate.as_ref() {
-                Some(gate) => state.update_document_locked(gate, |doc| {
-                    doc.rotate_all_tokens();
-                    Ok(())
-                }),
-                None => state.update_document(|doc| {
-                    doc.rotate_all_tokens();
-                    Ok(())
-                }),
+            let rotate = |doc: &mut SocialDocument| {
+                let sessions = sessions_for(context, doc).map_err(|error| (503, error))?;
+                doc.rotate_all_tokens();
+                Ok(sessions)
+            };
+            retired = match config_gate.as_ref() {
+                Some(gate) => state.update_document_locked(gate, rotate),
+                None => state.update_document(rotate),
             }
             .map_err(SocialError::from_http)?;
             let journal =
@@ -930,15 +1031,6 @@ fn set_mode_isolated_locked(
             journal
                 .mark_handled(&keys, now_ms())
                 .map_err(SocialError::Unavailable)?;
-            for (key, session) in
-                crate::session_map::all(context).map_err(SocialError::Unavailable)?
-            {
-                if crate::session_map::retire_if(context, &key, &session)
-                    .map_err(SocialError::Unavailable)?
-                {
-                    retired.push((key, session));
-                }
-            }
             Ok(())
         })()
     } else {
@@ -1062,6 +1154,20 @@ pub(crate) fn silent_blocks_send(
 
 // ── Token & generation authority ─────────────────────────────────────────────────────────────────
 
+pub(crate) fn live_sessions(context: &RuntimeContext) -> Result<BTreeMap<String, String>, String> {
+    let doc = ConversationState::for_runtime(context)
+        .read_document()
+        .map_err(|(_, message)| message)?;
+    sessions_for(context, &doc)
+}
+
+fn sessions_for(
+    context: &RuntimeContext,
+    doc: &SocialDocument,
+) -> Result<BTreeMap<String, String>, String> {
+    crate::harness::store::Store::live_sessions(context, doc.session_generations()?)
+}
+
 pub(crate) fn token(context: &RuntimeContext, key: &str) -> Result<Option<String>, SocialError> {
     read_agent_token(context, key).map_err(SocialError::Storage)
 }
@@ -1075,7 +1181,45 @@ pub(crate) fn ensure_or_rotate(
     key: &str,
     rotate: bool,
 ) -> Result<String, SocialError> {
-    ensure_or_rotate_agent_token(context, key, rotate).map_err(SocialError::Storage)
+    ensure_or_rotate_admitted(context, key, rotate, None)
+}
+
+/// Ensure or rotate `key`'s agent token atomically under `locks/social-v2.lock`. When `admission`
+/// is supplied, validate mode, reset epoch, and zero-wait ledger reset count before creating or
+/// mutating `social-v2.json`.
+pub(crate) fn ensure_or_rotate_admitted(
+    context: &RuntimeContext,
+    key: &str,
+    rotate: bool,
+    admission: Option<&Admission>,
+) -> Result<String, SocialError> {
+    let Some(adm) = admission else {
+        return ensure_or_rotate_agent_token(context, key, rotate).map_err(SocialError::Storage);
+    };
+    ConversationState::for_runtime(context)
+        .update_document(|doc| {
+            let current_mode = mode_stamp_now(context).map_err(|e| (503, e.to_string()))?;
+            if current_mode != adm.mode {
+                return Err((409, "模式已切换".to_string()));
+            }
+            if doc.reset_epoch().as_str().unwrap_or("") != adm.reset_epoch {
+                return Err((409, "会话已全局重置".to_string()));
+            }
+            let reset_count = crate::turn_ledger::try_reset_count(context, key)
+                .map_err(|e| (503, e))? as u64;
+            if reset_count != adm.reset_count {
+                return Err((409, "会话已被重置或授权变更".to_string()));
+            }
+            let mut conv = doc.conversation_or_new_default(context, key)?;
+            let token = if rotate {
+                conv.rotate_token()
+            } else {
+                conv.ensure_token()
+            };
+            doc.set_conversation(key, conv);
+            Ok(token)
+        })
+        .map_err(SocialError::from_http)
 }
 
 /// Atomically rotate `key`'s token under the conversation-state write lock only when its current
@@ -1538,25 +1682,106 @@ pub(crate) fn record_reserved2_incoming(
     event_key: &str,
     message: Value,
 ) -> Result<i64, SocialError> {
-    record_mimic_incoming(context, cfg, &mode_stamp(context)?, key, event_key, message)?
+    record_mimic_incoming(context, cfg, &mode_stamp(context)?, key, event_key, message, None)?
         .ok_or_else(|| SocialError::Conflict("fixture mode changed".to_string()))
+}
+
+/// Chat-only messages share the sequence with mimic but never enter its unread queue.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_chat_incoming_admitted(
+    context: &RuntimeContext,
+    initialize_with: Option<&Value>,
+    expected: &ModeStamp,
+    admission: Option<&Admission>,
+    key: &str,
+    entry: crate::harness::store::verbatim::Entry<'_>,
+) -> Result<bool, SocialError> {
+    use crate::harness::store::verbatim;
+    let credentials = verbatim::Credentials::load(context).map_err(SocialError::Unavailable)?;
+    let gate = acquire_gate(context)?;
+    if expected.mode != Mode::ChatOnly || &mode_stamp_now(context)? != expected {
+        return Ok(false);
+    }
+    let state = ConversationState::for_runtime(context);
+    let doc = state
+        .read_optional_document()
+        .map_err(SocialError::from_http)?;
+    if let Some(adm) = admission {
+        if &adm.mode != expected
+            || doc.reset_epoch().as_str().unwrap_or("") != adm.reset_epoch
+            || crate::turn_ledger::try_reset_count(context, key).map_err(SocialError::Unavailable)?
+                as u64
+                != adm.reset_count
+        {
+            return Ok(false);
+        }
+    }
+    let conv = doc.conversation(key);
+    let floor = conv
+        .as_ref()
+        .map(verbatim::projection_floor)
+        .unwrap_or_default();
+    if verbatim::record(context, key, floor, &credentials, entry)
+        .map_err(SocialError::Unavailable)?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    if let Some(cfg) = initialize_with.filter(|_| conv.is_none()) {
+        state
+            .update_or_init_locked(&gate, cfg, key, |_| Ok(()))
+            .map_err(SocialError::from_http)?;
+    }
+    Ok(true)
 }
 
 /// A mode switch rotates tokens and publishes the new selection under the
 /// social gate. Refuse stale ingress before creating even an empty record.
+#[cfg(test)]
 pub(crate) fn record_mimic_incoming(
     context: &RuntimeContext,
     cfg: &Value,
     expected: &ModeStamp,
     key: &str,
     event_key: &str,
-    mut message: Value,
+    message: Value,
+    full: Option<(&str, i64)>,
 ) -> Result<Option<i64>, SocialError> {
+    record_mimic_incoming_admitted(context, cfg, expected, None, key, event_key, message, full)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_mimic_incoming_admitted(
+    context: &RuntimeContext,
+    cfg: &Value,
+    expected: &ModeStamp,
+    admission: Option<&Admission>,
+    key: &str,
+    event_key: &str,
+    mut message: Value,
+    full: Option<(&str, i64)>,
+) -> Result<Option<i64>, SocialError> {
+    use crate::harness::store::verbatim;
+    let credentials = verbatim::Credentials::load(context).map_err(SocialError::Unavailable)?;
     let gate = acquire_gate(context)?;
     if expected.mode != Mode::Mimic || &mode_stamp_now(context)? != expected {
         return Ok(None);
     }
-    ConversationState::for_runtime(context)
+    let state = ConversationState::for_runtime(context);
+    if let Some(adm) = admission {
+        let doc = state
+            .read_optional_document()
+            .map_err(SocialError::from_http)?;
+        if &adm.mode != expected
+            || doc.reset_epoch().as_str().unwrap_or("") != adm.reset_epoch
+            || crate::turn_ledger::try_reset_count(context, key).map_err(SocialError::Unavailable)?
+                as u64
+                != adm.reset_count
+        {
+            return Ok(None);
+        }
+    }
+    state
         .update_or_init_locked(&gate, cfg, key, |conv| {
             if let Some(seq) = conv
                 .field("recentMessages")
@@ -1564,28 +1789,47 @@ pub(crate) fn record_mimic_incoming(
                 .and_then(|a| a.iter().find(|m| m["inboundKey"] == event_key))
                 .and_then(|m| m["seq"].as_i64())
             {
-                return Ok(seq);
+                return Ok(Some(seq));
             }
-            let seq = conv
-                .field("lastUnreadSeq")
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                + 1;
+            let floor = verbatim::projection_floor(conv);
+            let (text, at_ms) = full.unwrap_or_else(|| {
+                (
+                    message["fullText"]
+                        .as_str()
+                        .or_else(|| message["text"].as_str())
+                        .unwrap_or_default(),
+                    message["time"].as_i64().unwrap_or_default(),
+                )
+            });
+            let Some(seq) = verbatim::record(
+                context,
+                key,
+                floor,
+                &credentials,
+                verbatim::Entry {
+                    identity: &format!("in:{event_key}"),
+                    message_id: message["messageId"].as_str(),
+                    sender_id: message["userId"].as_str(),
+                    sender: message["sender"].as_str().unwrap_or_default(),
+                    text,
+                    at_ms,
+                    direction: "inbound",
+                },
+            )
+            .map_err(|error| (503, error))?
+            else {
+                return Ok(None);
+            };
+            if seq <= floor {
+                return Ok(Some(seq));
+            }
             message["seq"] = json!(seq);
             message["inboundKey"] = json!(event_key);
             if message["isSelf"] != true {
-                let name = if key.starts_with("private:") {
-                    None
-                } else {
-                    message["sender"].as_str()
-                };
-                crate::social_mem::note_member_seen(
-                    conv,
-                    message["userId"].as_str(),
-                    name,
-                    message["time"].as_i64().unwrap_or(0),
-                );
                 let sender_uid = crate::chat::scalar_raw(message.get("userId"));
+                if key.starts_with("group:") {
+                    conv.note_member_seen(&sender_uid, message["time"].as_i64().unwrap_or(0));
+                }
                 let sender_name = message["sender"].as_str().unwrap_or("").trim();
                 let is_poke_other = message["text"]
                     .as_str()
@@ -1650,9 +1894,8 @@ pub(crate) fn record_mimic_incoming(
             let unread_msg =
                 crate::conversation_state::UnreadMessage::from_value(&message).unwrap_or_default();
             conv.push_unread(unread_msg, unread_limit);
-            Ok(seq)
+            Ok(Some(seq))
         })
-        .map(Some)
         .map_err(SocialError::from_http)
 }
 
@@ -1698,6 +1941,8 @@ pub(crate) fn patch_reserved2_incoming_transcript_with_record(
     set_for_you_name: bool,
 ) -> Result<bool, SocialError> {
     let cap = crate::inbound_text::full_text_cap(cfg);
+    use crate::harness::store::verbatim;
+    let credentials = verbatim::Credentials::load(context).map_err(SocialError::Unavailable)?;
     let voice_meta = voice_record.map(crate::voice_stt::transcript_record_to_json);
     let patched = ConversationState::for_runtime(context)
         .update_existing(key, |conv| {
@@ -1708,7 +1953,15 @@ pub(crate) fn patch_reserved2_incoming_transcript_with_record(
                 text.is_some_and(|s| s.contains("[语音]"))
                     || plain.is_some_and(|s| s.contains("[语音]"))
             };
-            let mut patched = false;
+            let mut patched = verbatim::patch_voice(
+                context,
+                key,
+                seq,
+                inbound_key,
+                transcript_label,
+                &credentials,
+            )
+            .map_err(|error| (503, error))?;
             let mut updated_for_you = false;
             let mut computed: Option<(String, String, String, Option<usize>)> = None;
 
@@ -2129,82 +2382,6 @@ pub(crate) fn preserve_reset_sticker_liabilities(previous: &Value, replacement: 
     }
 }
 
-fn reset_selected_session_record(
-    context: &RuntimeContext,
-    key: &str,
-    old: Option<&str>,
-    guard: Option<&Value>,
-) -> Result<Option<String>, String> {
-    ConversationState::for_runtime(context)
-        .update_document(|doc| {
-            let prev_conv = doc.conversation(key);
-            let previous = prev_conv
-                .as_ref()
-                .map(Conversation::to_value)
-                .unwrap_or(Value::Null);
-            if let Some(expected) = guard {
-                let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
-                if mode_checked(context).map_err(|e| e.into_http())? != Mode::Mimic
-                    || doc.paused()
-                    || !inbound_admitted(&cfg, key)
-                    || !crate::config::social_v2_enabled(&cfg)
-                    || [
-                        "agentToken",
-                        "lastIncomingAt",
-                        "lastUnreadSeq",
-                        "wakeConfig",
-                        "adminWakes",
-                    ]
-                    .iter()
-                    .any(|field| previous[*field] != expected[*field])
-                {
-                    return Ok(None);
-                }
-                if crate::turn_ledger::blocking_turn_for(context, key)
-                    .map_err(|e| (503, e))?
-                    .is_some()
-                {
-                    return Ok(None);
-                }
-            }
-            let mapped = crate::session_map::lookup(context, key).map_err(|e| (503, e))?;
-            let prev_token = prev_conv.as_ref().and_then(|c| c.token()).unwrap_or("");
-            let partial_rotation = guard.is_some()
-                && old.is_some()
-                && mapped.is_none()
-                && crate::session_map::unrevoked_rotation(context, key, prev_token)
-                    .map_err(|e| (503, e))?
-                    .as_deref()
-                    == old;
-            if mapped.as_deref() != old && !partial_rotation {
-                return Ok(None);
-            }
-            crate::turn_ledger::record_reset(context, key).map_err(|e| (503, e))?;
-            if !partial_rotation {
-                if let Some(old) = old {
-                    if !crate::session_map::retire_if(context, key, old).map_err(|e| (503, e))? {
-                        return Ok(None);
-                    }
-                }
-            }
-            let replacement = if let Some(mut existing) = prev_conv.filter(|_| guard.is_some()) {
-                let token = existing.rotate_token();
-                existing.wake_lifecycle_mut().set_bootstrap_sent(true);
-                doc.set_conversation(key, existing);
-                return Ok(Some(token));
-            } else {
-                let mut replacement_val = Conversation::new_default(context).to_value();
-                preserve_reset_sticker_liabilities(&previous, &mut replacement_val);
-                Conversation::from_value(&replacement_val)
-                    .unwrap_or_else(|| Conversation::new_default(context))
-            };
-            let token = replacement.token().unwrap_or("").to_string();
-            doc.set_conversation(key, replacement);
-            Ok(Some(token))
-        })
-        .map_err(|(_, e)| e)
-}
-
 pub(crate) fn reset_conversation(
     context: &RuntimeContext,
     key: &str,
@@ -2217,91 +2394,147 @@ pub(crate) fn reset_conversation_with(
     key: &str,
     stopper: &dyn SessionStopper,
 ) -> Result<Value, SocialError> {
-    let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
-    let sessions_text = context
-        .read_optional_text(RuntimeArea::Data, "sessions.json")
-        .map_err(|_| SocialError::Unavailable("runtime session data is unavailable".to_string()))?;
-    let store = match sessions_text {
-        Some(text) => {
-            let value: Value = serde_json::from_str(&text).map_err(|_| {
-                SocialError::Unavailable("runtime session data is invalid".to_string())
-            })?;
-            if !value.is_object() {
-                return Err(SocialError::Unavailable(
-                    "runtime session data is invalid".to_string(),
-                ));
-            }
-            value
-        }
-        None => json!({}),
-    };
-    let _ = context.load_config().map_err(|_| {
-        SocialError::Unavailable("runtime configuration is unavailable".to_string())
-    })?;
-    let mapped = match store.get("sessions") {
-        None => false,
-        Some(Value::Object(sessions)) => sessions.contains_key(key),
-        Some(_) => {
-            return Err(SocialError::Unavailable(
-                "runtime session data is invalid".to_string(),
-            ))
-        }
-    };
-    if store
-        .get("sessionPolicies")
-        .is_some_and(|policies| !policies.is_object())
-    {
-        return Err(SocialError::Unavailable(
-            "runtime session data is invalid".to_string(),
-        ));
-    }
-    let social_text = context
-        .read_optional_text(RuntimeArea::Data, SOCIAL_V2_FILE)
-        .map_err(|_| SocialError::Unavailable("runtime data is unavailable".to_string()))?
-        .ok_or_else(|| SocialError::Unavailable("runtime data is unavailable".to_string()))?;
-    let social: Value = serde_json::from_str(&social_text)
-        .map_err(|_| SocialError::Unavailable("runtime data is invalid".to_string()))?;
-    if !social.is_object()
-        || social
-            .get("conversations")
-            .is_some_and(|conversations| !conversations.is_object())
-    {
-        return Err(SocialError::Unavailable(
-            "runtime data is invalid".to_string(),
-        ));
-    }
-    let has_conv = social
-        .get("conversations")
-        .and_then(|conversations| conversations.get(key))
-        .is_some();
-    let has_harness = if mapped || has_conv || key.is_empty() {
-        false
-    } else {
-        crate::harness::has_session(context, key).map_err(|_| {
-            SocialError::Unavailable("runtime session data is unavailable".to_string())
-        })?
-    };
-    if key.is_empty() || (!mapped && !has_conv && !has_harness) {
-        return Err(SocialError::NotFound("会话不存在".to_string()));
-    }
-    context
-        .resolve_path(RuntimeArea::Data, "sessions.json", PathIntent::WriteFile)
-        .map_err(|_| SocialError::Unavailable("runtime session data is unavailable".to_string()))?;
-    context
-        .resolve_path(RuntimeArea::Data, SOCIAL_V2_FILE, PathIntent::WriteFile)
-        .map_err(|_| SocialError::Unavailable("runtime data is unavailable".to_string()))?;
+    reset_session(context, key, stopper, false)
+}
 
+pub(crate) fn clear_history(context: &RuntimeContext, key: &str) -> Result<Value, SocialError> {
+    reset_session(context, key, default_stopper().as_ref(), true)
+}
+
+fn reset_projection(cfg: &Value, previous: &Conversation) -> Result<Conversation, String> {
+    let mut replacement = Conversation::new_with_config(cfg).to_value();
+    preserve_reset_sticker_liabilities(&previous.to_value(), &mut replacement);
+    Conversation::from_value(&replacement).ok_or_else(|| "cannot prepare reset".into())
+}
+
+/// A marked social document is never returned to readers. SQL is the commit point:
+/// if the epoch is present retire the old projection, otherwise keep it intact.
+/// No recovery path needs the old text in a second journal.
+fn finish_clear_locked(context: &RuntimeContext, _gate: &Gate, cfg: &Value) -> Result<(), String> {
+    let mut state = crate::conversation_state::pending_clear_document(context)?;
+    let Some(pending) = state
+        .as_object_mut()
+        .and_then(|obj| obj.remove(PENDING_HISTORY_CLEAR))
+    else {
+        return Ok(());
+    };
+    let key = pending["key"]
+        .as_str()
+        .filter(|k| parse_key(k).is_some())
+        .ok_or("invalid history clear")?;
+    let epoch = pending["epoch"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or("invalid history clear")?;
+    if crate::harness::store::verbatim::clear_epoch(context, key)? == epoch
+        && pending["historyOnly"] != true
+    {
+        let previous = Conversation::from_value(&state["conversations"][key])
+            .ok_or("invalid history projection")?;
+        state["conversations"][key] = reset_projection(cfg, &previous)?.to_value();
+    }
+    write_console_document(context, &state)
+}
+
+pub(crate) fn recover_history_clear(context: &RuntimeContext) -> Result<(), String> {
+    if crate::conversation_state::pending_clear_document(context)?
+        .get(PENDING_HISTORY_CLEAR)
+        .is_none()
+    {
+        return Ok(());
+    }
+    let _interaction = crate::closed_agent::lock(context)?;
+    let cfg = context
+        .load_config()
+        .map_err(|_| "runtime configuration is unavailable")?;
+    let gate = gate_acquire(context).map_err(|(_, message)| message)?;
+    finish_clear_locked(context, &gate, &cfg)
+}
+
+fn reset_session(
+    context: &RuntimeContext,
+    key: &str,
+    stopper: &dyn SessionStopper,
+    clear: bool,
+) -> Result<Value, SocialError> {
+    let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
     let cfg = context.load_config().map_err(|_| {
         SocialError::Unavailable("runtime configuration is unavailable".to_string())
     })?;
-    let old = crate::session_map::lookup(context, key).map_err(SocialError::Unavailable)?;
-    reset_selected_session_record(context, key, old.as_deref(), None)
-        .map_err(SocialError::Storage)?
-        .ok_or_else(|| SocialError::Conflict("会话已变化，重置未应用，请重试".to_string()))?;
-    let old_session = old.unwrap_or_default();
+    let preflight = |error| {
+        if clear {
+            crate::safe_println!("[console] 清除聊天记录前检查失败：{error}");
+            SocialError::Unavailable("聊天记录库暂时不可用，请稍后重试。".into())
+        } else {
+            SocialError::Unavailable(error)
+        }
+    };
+    let publication = |error| {
+        if clear {
+            crate::safe_println!("[console] 清除聊天记录时未能确认结果：{error}");
+            SocialError::Unavailable("暂时无法确认清除结果，请先刷新并核对会话状态。".into())
+        } else {
+            SocialError::Unavailable(error)
+        }
+    };
+    let state = ConversationState::for_runtime(context);
+    let old = {
+        let gate = gate_acquire(context).map_err(SocialError::from_http)?;
+        let mut doc = if clear {
+            state.read_optional_document()
+        } else {
+            state.read_document()
+        }
+        .map_err(|(_, error)| SocialError::Unavailable(error))?;
+        let mut sessions = sessions_for(context, &doc).map_err(preflight)?;
+        // Muted chat and a first reset can have a transcript without a social record.
+        let history_only = clear
+            && !doc.has_conversation(key)
+            && crate::harness::store::verbatim::has_transcript(context, key).map_err(preflight)?;
+        let previous = if history_only {
+            Conversation::new_with_config(&cfg)
+        } else {
+            doc.conversation(key)
+                .filter(|_| !key.is_empty())
+                .ok_or_else(|| SocialError::NotFound("会话不存在".into()))?
+        };
+        context.resolve_path(RuntimeArea::Data, SOCIAL_V2_FILE, PathIntent::WriteFile)
+            .map_err(|_| SocialError::Unavailable("runtime data is unavailable".into()))?;
+        let fresh = reset_projection(&cfg, &previous).map_err(SocialError::Unavailable)?;
+        let floor = crate::harness::store::verbatim::projection_floor(&previous);
+        if clear {
+            let pending = crate::inbound::pending_for_clear(context, key).map_err(preflight)?;
+            let epoch = crate::turn_ledger::mint_id("");
+            // Refuse an already busy store before touching the social document.
+            crate::harness::store::verbatim::check_writer(context).map_err(preflight)?;
+            let mut marked = doc.clone().into_value();
+            marked[PENDING_HISTORY_CLEAR] =
+                json!({"key":key, "epoch":epoch, "historyOnly":history_only});
+            write_console_document(context, &marked).map_err(publication)?;
+            if let Err(error) = crate::turn_ledger::record_session_reset(
+                context,
+                key,
+                floor,
+                Some((&epoch, &pending)),
+            ) {
+                finish_clear_locked(context, &gate, &cfg).map_err(publication)?;
+                return Err(publication(error));
+            }
+        } else {
+            crate::turn_ledger::record_session_reset(context, key, floor, None)
+                .map_err(SocialError::Unavailable)?;
+        }
+        if !history_only {
+            doc.set_conversation(key, fresh);
+        }
+        write_console_document(context, &doc.into_value()).map_err(publication)?;
+        sessions.remove(key)
+    };
+    let old_session = old.as_deref().unwrap_or_default();
 
     let mut deferred: Option<SocialError> = None;
-    if let Ok(turns) = crate::turn_ledger::read_turns(context) {
+    {
+        let turns = crate::turn_ledger::read_turns(context).map_err(SocialError::Storage)?;
         for turn in turns.iter().filter(|t| {
             t.key == key && (t.state.is_open() || t.state == crate::turn_ledger::State::Paused)
         }) {
@@ -2323,8 +2556,8 @@ pub(crate) fn reset_conversation_with(
             }
         }
     }
-    if mapped {
-        let _ = stopper.stop_and_archive(context, &cfg, key, &old_session);
+    if let Some(id) = &old {
+        let _ = stopper.stop_and_archive(context, &cfg, key, id);
     }
     if let Some(error) = deferred {
         return Err(error);
@@ -2335,8 +2568,71 @@ pub(crate) fn reset_conversation_with(
     Ok(json!({ "ok": true, "key": key, "archived": old_session }))
 }
 
+/// The lifecycle caller holds the stopped-runtime owner guards. Fence even a token that
+/// has no Harness session yet, and keep unrelated social data and conversation history.
+pub(crate) fn reset_stopped_sessions(context: &RuntimeContext) -> Result<usize, String> {
+    let _interaction = crate::closed_agent::lock(context)?;
+    let gate = gate_acquire(context).map_err(|(_, error)| error)?;
+    let state = ConversationState::for_runtime(context);
+    let doc = state.read_document().map_err(|(_, error)| error)?;
+    let generations = doc.session_generations()?;
+    let count = generations.len();
+    crate::harness::store::Store::live_sessions(context, generations)?;
+    if count == 0 {
+        return Ok(0);
+    }
+    let audit = |result: &str| {
+        let mut event = json!({"v":1, "event":"sessions-reset", "result":result, "at":now_ms(), "count":count}).to_string();
+        event.push('\n');
+        context.append_bytes_durable(RuntimeArea::Data, "lifecycle/audit.jsonl", event.as_bytes())
+    };
+    audit("intent")?;
+    crate::turn_ledger::record_reset(context, "*", Some("sessions-reset"))?;
+    state.update_document_locked(&gate, |doc| {
+        for key in doc.conversation_keys() {
+            if let Some(mut conv) = doc.conversation(&key).filter(|conv| conv.token().is_some()) {
+                conv.rotate_token();
+                conv.wake_lifecycle_mut().set_bootstrap_sent(false);
+                conv.remove_field("engineHandover");
+                doc.set_conversation(&key, conv);
+            }
+        }
+        Ok(())
+    }).map_err(|(_, error)| error)?;
+    audit("applied").map_err(|error| format!("session reset was applied but audit failed: {error}"))?;
+    Ok(count)
+}
+
 pub(crate) fn reset_all_v2(context: &RuntimeContext) -> Result<Value, SocialError> {
     reset_all_v2_with(context, StopTracker::global(), default_stopper())
+}
+
+fn wipe_doc_for_global_reset(
+    context: &RuntimeContext,
+    doc: &mut SocialDocument,
+    reset_epoch: String,
+) {
+    let mut kept = serde_json::Map::new();
+    for (key, conversation) in doc.conversations() {
+        let conv_val = conversation.to_value();
+        if [
+            "stickerSendProtected",
+            "stickerSendPending",
+            "stickerCollectPending",
+        ]
+        .iter()
+        .any(|f| {
+            conv_val
+                .get(*f)
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        }) {
+            let mut replacement = Conversation::new_default(context).to_value();
+            preserve_reset_sticker_liabilities(&conv_val, &mut replacement);
+            kept.insert(key.to_string(), replacement);
+        }
+    }
+    doc.replace_all_with_reset(kept, reset_epoch);
 }
 
 pub(crate) fn reset_all_v2_with(
@@ -2344,78 +2640,80 @@ pub(crate) fn reset_all_v2_with(
     tracker: &Arc<StopTracker>,
     stopper: &Arc<dyn SessionStopper>,
 ) -> Result<Value, SocialError> {
+    recover_global_reset_with(context, tracker, stopper).map_err(SocialError::Unavailable)?;
     let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
     let cfg = context
         .load_config()
         .map_err(|e| SocialError::Unavailable(e.to_string()))?;
-    crate::turn_ledger::record_reset_why(context, "*", "socialV2-reset")
+    let gate = gate_acquire(context).map_err(SocialError::from_http)?;
+    let mut raw = crate::conversation_state::pending_clear_document(context)
         .map_err(SocialError::Unavailable)?;
-    let doc = ConversationState::for_runtime(context)
-        .read_document()
-        .map_err(SocialError::from_http)?;
-    let keys = doc.conversation_keys();
-    let mut failures = Vec::new();
-    let settled = crate::inbound::Journal::open(context).and_then(|journal| {
-        let stale: Vec<String> = journal
-            .replayable()?
-            .into_iter()
-            .filter(|e| {
-                keys.iter()
-                    .any(|k| e.event_key.starts_with(&format!("{k}|")))
-            })
-            .map(|e| e.event_key)
-            .collect();
-        journal.mark_handled(&stale, now_ms())
+    if raw.get(PENDING_HISTORY_CLEAR).is_some() {
+        return Err(SocialError::Unavailable(
+            "history clear is still in progress".into(),
+        ));
+    }
+    if raw.get(PENDING_GLOBAL_RESET).is_some() {
+        return Err(SocialError::Unavailable(
+            "global reset is still in progress".into(),
+        ));
+    }
+    let mut doc = SocialDocument::from_value(raw.clone()).map_err(SocialError::from_http)?;
+    let retired = sessions_for(context, &doc).map_err(SocialError::Unavailable)?;
+    let mut floors = BTreeMap::new();
+    for (key, conv) in doc.conversations() {
+        let floor = crate::harness::store::verbatim::projection_floor(&conv);
+        if floor > 0 {
+            floors.insert(key.to_string(), floor);
+        }
+    }
+    let reset_epoch = crate::turn_ledger::mint_id("reset-");
+    let reset_at = now_ms();
+    raw[PENDING_GLOBAL_RESET] = json!({
+        "resetEpoch": reset_epoch,
+        "resetAt": reset_at,
     });
-    if let Err(error) = settled {
-        failures.push(format!("入站事件未能作废（重启后可能重放）：{error}"));
-    }
-    let mut retired = Vec::new();
-    for key in &keys {
-        if let Some(session) =
-            crate::session_map::lookup(context, key).map_err(SocialError::Unavailable)?
-        {
-            if crate::session_map::retire_if(context, key, &session)
-                .map_err(SocialError::Unavailable)?
-            {
-                retired.push((key.clone(), session));
+    write_console_document(context, &raw)
+        .map_err(|e| SocialError::Unavailable(format!("social-state/write: {e}")))?;
+
+    let reset_seq = match crate::turn_ledger::record_global_reset(
+        context,
+        &floors,
+        &reset_epoch,
+        Some("socialV2-reset"),
+    ) {
+        Ok(seq) => seq,
+        Err(error) => {
+            if let Some(obj) = raw.as_object_mut() {
+                obj.remove(PENDING_GLOBAL_RESET);
             }
+            let _ = write_console_document(context, &raw);
+            return Err(SocialError::Unavailable(error));
         }
-    }
-    ConversationState::for_runtime(context)
-        .update_document(|doc| {
-            let mut kept = serde_json::Map::new();
-            for (key, conversation) in doc.conversations() {
-                let conv_val = conversation.to_value();
-                if [
-                    "stickerSendProtected",
-                    "stickerSendPending",
-                    "stickerCollectPending",
-                ]
-                .iter()
-                .any(|f| {
-                    conv_val
-                        .get(*f)
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| !a.is_empty())
-                }) {
-                    let mut replacement = Conversation::new_default(context).to_value();
-                    preserve_reset_sticker_liabilities(&conv_val, &mut replacement);
-                    kept.insert(key.to_string(), replacement);
-                }
-            }
-            doc.replace_all_with_reset(kept, crate::turn_ledger::mint_id("reset-"));
-            Ok(())
-        })
-        .map_err(SocialError::from_http)?;
-    for key in &keys {
-        if let Err(error) = cancel_ledger_turns(context, key, "socialV2-reset") {
-            failures.push(format!("{key}：{error}"));
-        }
-    }
-    for (key, session) in retired {
-        stop_retired_session_work_with(context, &cfg, &key, &session, tracker, stopper);
-    }
+    };
+
+    wipe_doc_for_global_reset(context, &mut doc, reset_epoch.clone());
+    let mut wiped_val = doc.into_value();
+    wiped_val[PENDING_GLOBAL_RESET] = json!({
+        "resetEpoch": reset_epoch,
+        "resetAt": reset_at,
+        "wiped": true,
+    });
+    write_console_document(context, &wiped_val)
+        .map_err(|e| SocialError::Storage(format!("social-state/write: {e}")))?;
+    drop(gate);
+    drop(_interaction_gate);
+
+    let failures = finish_committed_global_reset(
+        context,
+        &cfg,
+        &retired,
+        &reset_epoch,
+        reset_seq,
+        reset_at,
+        tracker,
+        stopper,
+    );
     if !failures.is_empty() {
         return Err(SocialError::Storage(format!(
             "二代状态已重置，但作废排队与在途工作未完成：{}",
@@ -2426,6 +2724,205 @@ pub(crate) fn reset_all_v2_with(
         "[console] 二代社交状态已清零（已重置会话记录、计时与唤醒参数，保留工具日志）"
     );
     Ok(json!({ "ok": true }))
+}
+
+fn finish_committed_global_reset(
+    context: &RuntimeContext,
+    cfg: &Value,
+    retired: &BTreeMap<String, String>,
+    reset_epoch: &str,
+    reset_seq: i64,
+    reset_at: i64,
+    tracker: &Arc<StopTracker>,
+    stopper: &Arc<dyn SessionStopper>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    if let Err(error) = cancel_ledger_turns_before(context, None, reset_seq, "socialV2-reset") {
+        failures.push(error);
+    }
+    if let Err(error) =
+        settle_global_reset_inbound_with_epoch(context, reset_epoch, reset_seq, reset_epoch, reset_at)
+    {
+        failures.push(format!("入站事件未能作废（重启后可能重放）：{error}"));
+    }
+    if failures.is_empty() {
+        match gate_acquire(context) {
+            Ok(finish_gate) => {
+                match crate::conversation_state::pending_clear_document(context) {
+                    Ok(mut finish_raw) => {
+                        if finish_raw
+                            .get(PENDING_GLOBAL_RESET)
+                            .and_then(|v| v.get("resetEpoch"))
+                            .and_then(Value::as_str)
+                            == Some(reset_epoch)
+                        {
+                            if let Some(obj) = finish_raw.as_object_mut() {
+                                obj.remove(PENDING_GLOBAL_RESET);
+                            }
+                            if let Err(error) = write_console_document(context, &finish_raw) {
+                                failures.push(format!("清理重置意图失败：{error}"));
+                            }
+                        }
+                    }
+                    Err(error) => failures.push(format!("读取重置意图失败：{error}")),
+                }
+                drop(finish_gate);
+            }
+            Err((_, error)) => failures.push(format!("获取重置清理锁失败：{error}")),
+        }
+    }
+    for (key, session) in retired {
+        stop_retired_session_work_with(context, cfg, key, session, tracker, stopper);
+    }
+    failures
+}
+
+pub(crate) fn recover_global_reset(context: &RuntimeContext) -> Result<(), String> {
+    recover_global_reset_with(context, StopTracker::global(), default_stopper())
+}
+
+fn recover_global_reset_with(
+    context: &RuntimeContext,
+    tracker: &Arc<StopTracker>,
+    stopper: &Arc<dyn SessionStopper>,
+) -> Result<(), String> {
+    if crate::conversation_state::pending_clear_document(context)?
+        .get(PENDING_GLOBAL_RESET)
+        .is_none()
+    {
+        return Ok(());
+    }
+    let _interaction = crate::closed_agent::lock(context)?;
+    let gate = gate_acquire(context).map_err(|(_, e)| e)?;
+    let mut raw = crate::conversation_state::pending_clear_document(context)?;
+    let Some(pending) = raw.get(PENDING_GLOBAL_RESET).cloned() else {
+        return Ok(());
+    };
+    let Some(reset_epoch) = pending.get("resetEpoch").and_then(Value::as_str).map(str::to_string)
+    else {
+        if let Some(obj) = raw.as_object_mut() {
+            obj.remove(PENDING_GLOBAL_RESET);
+        }
+        return write_console_document(context, &raw);
+    };
+    let reset_at = pending
+        .get("resetAt")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(now_ms);
+    let already_wiped = pending.get("wiped").and_then(Value::as_bool).unwrap_or(false);
+    let Some((latest_seq, latest_epoch)) = crate::turn_ledger::try_latest_global_reset(context)? else {
+        if let Some(obj) = raw.as_object_mut() {
+            obj.remove(PENDING_GLOBAL_RESET);
+        }
+        return write_console_document(context, &raw);
+    };
+    if latest_epoch != reset_epoch {
+        // A newer committed reset supersedes this pending entry cleanly.
+        if already_wiped {
+            if let Some(obj) = raw.as_object_mut() {
+                obj.remove(PENDING_GLOBAL_RESET);
+            }
+            return write_console_document(context, &raw);
+        }
+        if let Some(obj) = raw.as_object_mut() {
+            obj.remove(PENDING_GLOBAL_RESET);
+        }
+        return write_console_document(context, &raw);
+    }
+    let reset_seq = latest_seq;
+    let mut retired: BTreeMap<String, String> = BTreeMap::new();
+    let cfg = context.load_config().unwrap_or(Value::Null);
+    if !already_wiped {
+        if let Some(obj) = raw.as_object_mut() {
+            obj.remove(PENDING_GLOBAL_RESET);
+        }
+        let mut doc = SocialDocument::from_value(raw).map_err(|(_, e)| e)?;
+        retired = sessions_for(context, &doc)?;
+        wipe_doc_for_global_reset(context, &mut doc, reset_epoch.clone());
+        let mut wiped_val = doc.into_value();
+        wiped_val[PENDING_GLOBAL_RESET] = json!({
+            "resetEpoch": reset_epoch,
+            "resetAt": reset_at,
+            "wiped": true,
+        });
+        write_console_document(context, &wiped_val)?;
+    }
+    drop(gate);
+    drop(_interaction);
+
+    let failures = finish_committed_global_reset(
+        context,
+        &cfg,
+        &retired,
+        &reset_epoch,
+        reset_seq,
+        reset_at,
+        tracker,
+        stopper,
+    );
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("；"))
+    }
+}
+
+#[cfg(test)]
+fn settle_global_reset_inbound(
+    context: &RuntimeContext,
+    reset_epoch: &str,
+    reset_at: i64,
+) -> Result<(), String> {
+    let Some(reset_seq) = crate::turn_ledger::global_reset_committed(context, reset_epoch)? else {
+        return Ok(());
+    };
+    let current_epoch = ConversationState::for_runtime(context)
+        .read_optional_document()
+        .map(|doc| doc.reset_epoch().as_str().unwrap_or("").to_string())
+        .unwrap_or_else(|_| reset_epoch.to_string());
+    settle_global_reset_inbound_with_epoch(context, reset_epoch, reset_seq, &current_epoch, reset_at)
+}
+
+fn settle_global_reset_inbound_with_epoch(
+    context: &RuntimeContext,
+    reset_epoch: &str,
+    reset_seq: i64,
+    current_epoch: &str,
+    reset_at: i64,
+) -> Result<(), String> {
+    settle_global_reset_inbound_with_hook(
+        context,
+        reset_epoch,
+        reset_seq,
+        current_epoch,
+        reset_at,
+        || {},
+    )
+}
+
+fn settle_global_reset_inbound_with_hook(
+    context: &RuntimeContext,
+    reset_epoch: &str,
+    reset_seq: i64,
+    current_epoch: &str,
+    reset_at: i64,
+    before_journal_tx: impl FnOnce(),
+) -> Result<(), String> {
+    if crate::turn_ledger::global_reset_committed(context, reset_epoch)? != Some(reset_seq) {
+        return Ok(());
+    }
+    before_journal_tx();
+    crate::inbound::Journal::open(context)?.settle_for_global_reset(
+        reset_epoch,
+        current_epoch,
+        reset_seq,
+        reset_at,
+        now_ms(),
+        || {
+            Ok(crate::turn_ledger::try_latest_global_reset(context)?
+                .is_some_and(|(seq, epoch)| seq == reset_seq && epoch == reset_epoch))
+        },
+    )
 }
 
 pub(crate) fn reconcile_default_wake_configs(
@@ -2585,19 +3082,45 @@ pub(crate) fn undo_wake_words_locked(
 
 // ── Immediate access revocation & configuration changes ──────────────────────────────────────────
 
+#[derive(Default)]
+struct RevocationInventory {
+    keys: Vec<String>,
+    live: BTreeMap<String, String>,
+    owner_bound: HashSet<String>,
+    failures: Vec<String>,
+}
+
 fn candidate_keys(
     context: &RuntimeContext,
     before: &Value,
     after: &Value,
-) -> (Vec<String>, Vec<String>) {
-    let mut keys: Vec<String> = Vec::new();
-    let mut failures = Vec::new();
-    match crate::session_map::all(context) {
-        Ok(mappings) => keys.extend(mappings.into_iter().map(|(key, _)| key)),
-        Err(error) => failures.push(format!("读取会话映射失败：{error}")),
-    }
+) -> RevocationInventory {
+    let mut inventory = RevocationInventory::default();
+    let keys = &mut inventory.keys;
+    let failures = &mut inventory.failures;
     match ConversationState::for_runtime(context).read_document() {
-        Ok(doc) => keys.extend(doc.conversation_keys()),
+        Ok(doc) => {
+            keys.extend(doc.conversation_keys());
+            // An owner change fences every issued token, including work admitted before
+            // the first Harness row and a revocation interrupted after a token rotation.
+            match doc.session_generations() {
+                Ok(generations) => {
+                    inventory.owner_bound.extend(generations.keys().cloned());
+                    match crate::harness::store::Store::revocation_sessions(context, generations) {
+                        Ok(sessions) => inventory.live = sessions,
+                        Err(error) => failures.push(format!("读取会话失败：{error}")),
+                    }
+                }
+                Err(error) => {
+                    // Report the bad inventory and keep its retry pending. A malformed neighbor
+                    // must never allow an otherwise valid token to survive an owner change.
+                    inventory.owner_bound.extend(doc.conversations().filter_map(|(key, conv)| {
+                        conv.token().map(|_| key.to_owned())
+                    }));
+                    failures.push(error);
+                }
+            }
+        }
         Err((_, error)) => failures.push(format!("读取会话状态失败：{error}")),
     }
     match crate::turn_ledger::read_turns(context) {
@@ -2622,12 +3145,15 @@ fn candidate_keys(
         keys.push(owner.conversation_key());
     }
     match recorded_stops(context) {
-        Ok(stops) => keys.extend(stops.into_iter().map(|(key, _)| key)),
+        Ok(stops) => {
+            for (key, _) in stops {
+                inventory.owner_bound.insert(key.clone());
+                keys.push(key);
+            }
+        }
         Err(error) => failures.push(error),
     }
-    keys.sort();
-    keys.dedup();
-    (keys, failures)
+    inventory
 }
 
 fn access_policy(cfg: &Value) -> Value {
@@ -2651,16 +3177,36 @@ fn admits_unlisted(cfg: &Value, current_mode: Mode) -> bool {
 }
 
 fn cancel_ledger_turns(context: &RuntimeContext, key: &str, why: &str) -> Result<(), String> {
+    cancel_ledger_turns_with_filter(context, Some(key), None, why)
+}
+
+fn cancel_ledger_turns_before(
+    context: &RuntimeContext,
+    key: Option<&str>,
+    before_seq: i64,
+    why: &str,
+) -> Result<(), String> {
+    cancel_ledger_turns_with_filter(context, key, Some(before_seq), why)
+}
+
+fn cancel_ledger_turns_with_filter(
+    context: &RuntimeContext,
+    key: Option<&str>,
+    before_seq: Option<i64>,
+    why: &str,
+) -> Result<(), String> {
     let turns =
         crate::turn_ledger::read_turns(context).map_err(|e| format!("读取回合账本失败：{e}"))?;
     let mut failures = Vec::new();
     for turn in turns.iter().filter(|t| {
-        t.key == key && (t.state.is_open() || t.state == crate::turn_ledger::State::Paused)
+        key.is_none_or(|k| t.key == k)
+            && before_seq.is_none_or(|seq| t.begun_order < seq)
+            && (t.state.is_open() || t.state == crate::turn_ledger::State::Paused)
     }) {
         if let Err(error) =
-            crate::turn_ledger::Recorder::attach(context, &turn.id, key).end("cancelled", why)
+            crate::turn_ledger::Recorder::attach(context, &turn.id, &turn.key).end("cancelled", why)
         {
-            failures.push(format!("取消回合 {} 失败：{error}", turn.id));
+            failures.push(format!("{}：取消回合 {} 失败：{error}", turn.key, turn.id));
         }
     }
     if failures.is_empty() {
@@ -2722,13 +3268,13 @@ fn stop_recorded_session_with(
                 Ok(_gate) => {
                     if let Err(error) = forget_stop(&context, &key, &session) {
                         crate::safe_println!(
-                            "[console] ⚠️ the finished DSH stop of {key} stays recorded: {error}"
+                            "[console] ⚠️ the finished session stop of {key} stays recorded: {error}"
                         );
                     }
                 }
                 Err(error) => {
                     crate::safe_println!(
-                        "[console] ⚠️ the finished DSH stop of {key} stays recorded: {error}"
+                        "[console] ⚠️ the finished session stop of {key} stays recorded: {error}"
                     );
                 }
             }
@@ -2742,6 +3288,7 @@ fn revoke_key_with(
     context: &RuntimeContext,
     cfg: &Value,
     key: &str,
+    session: Option<&str>,
     why: &str,
     tracker: &Arc<StopTracker>,
     stopper: &Arc<dyn SessionStopper>,
@@ -2750,22 +3297,12 @@ fn revoke_key_with(
     if let Err(error) = crate::turn_ledger::record_reset_why(context, key, why) {
         failures.push(format!("账本重置记录写入失败：{error}"));
     }
-    let session = match crate::session_map::lookup(context, key) {
-        Ok(session) => session,
-        Err(error) => {
-            failures.push(format!("读取会话映射失败：{error}"));
-            None
-        }
-    };
     let mut stop = None;
-    if let Some(session) = &session {
+    if let Some(session) = session {
         if let Err(error) = record_stop(context, key, session) {
-            failures.push(format!("the DSH session stop was not recorded: {error}"));
+            failures.push(format!("the session stop was not recorded: {error}"));
         } else {
-            if let Err(error) = crate::session_map::retire_if(context, key, session) {
-                failures.push(format!("退役会话映射失败：{error}"));
-            }
-            stop = Some(session.clone());
+            stop = Some(session);
         }
     }
     if let Err((_, error)) =
@@ -2782,7 +3319,7 @@ fn revoke_key_with(
         failures.push(error);
     }
     if let Some(session) = stop {
-        stop_recorded_session_with(context, cfg, key, &session, tracker, stopper);
+        stop_recorded_session_with(context, cfg, key, session, tracker, stopper);
     }
     if failures.is_empty() {
         Ok(())
@@ -2809,7 +3346,7 @@ fn reconcile_policies(
 ) -> (Vec<String>, Vec<String>) {
     let owner_changed =
         req.mode == Mode::ClosedAgent && owner_of(req.before) != owner_of(req.after);
-    let (mut keys, mut failures) = candidate_keys(context, req.before, req.after);
+    let RevocationInventory { mut keys, mut failures, live, owner_bound } = candidate_keys(context, req.before, req.after);
     keys.extend(req.targets.iter().cloned());
     keys.sort();
     keys.dedup();
@@ -2825,23 +3362,13 @@ fn reconcile_policies(
             failures.push(format!("策略重置记录写入失败：{error}"));
         }
     }
-    let mapped: Vec<String> = crate::session_map::all(context)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect();
-    let stopped: Vec<String> = recorded_stops(context)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(key, _)| key)
-        .collect();
     let revoked: Vec<String> = keys
         .into_iter()
         .filter(|key| {
             req.targets.contains(key)
                 || (access_allowed(req.before, req.mode, key)
                     && !access_allowed(req.after, req.mode, key))
-                || (owner_changed && (mapped.contains(key) || stopped.contains(key)))
+                || (owner_changed && owner_bound.contains(key))
         })
         .collect();
     if let Some(id) = req.entry {
@@ -2853,7 +3380,7 @@ fn reconcile_policies(
         }
     }
     for key in &revoked {
-        if let Err(error) = revoke_key_with(context, req.cfg, key, req.why, tracker, stopper) {
+        if let Err(error) = revoke_key_with(context, req.cfg, key, live.get(key).map(String::as_str), req.why, tracker, stopper) {
             crate::safe_println!("[console] ⚠️ 撤销 {key} 失败：{error}");
             failures.push(format!("{key}：{error}"));
         }
@@ -3684,11 +4211,7 @@ mod tests {
             std::fs::write(&path, &original).unwrap();
             let key = "group:42";
             let tok = ensure_or_rotate(&context, key, false).unwrap();
-            std::fs::write(
-                root.0.join("data/sessions.json"),
-                json!({"sessions": {key: "dsh-mode-sess"}}).to_string(),
-            )
-            .unwrap();
+            crate::harness::store::seed_session(&context, key, "mode-session", &tok);
             let before = mode_stamp(&context).unwrap();
             assert_eq!(mode_checked(&context).unwrap().as_str(), canonical);
             assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
@@ -3702,8 +4225,8 @@ mod tests {
                 assert_eq!(mode_stamp(&context).unwrap(), before);
                 assert_eq!(token(&context, key).unwrap().as_deref(), Some(tok.as_str()));
                 assert_eq!(
-                    crate::session_map::lookup(&context, key).unwrap().as_deref(),
-                    Some("dsh-mode-sess")
+                    crate::social_state::live_sessions(&context).unwrap().remove(key).as_deref(),
+                    Some("mode-session")
                 );
             }
             assert!(stopper.recorded_stops().is_empty());
@@ -3775,15 +4298,7 @@ mod tests {
         });
         let context = test_context(&root, cfg);
         let tok = ensure_or_rotate(&context, "group:42", false).unwrap();
-        std::fs::write(
-            root.0.join("data/sessions.json"),
-            json!({
-                "sessions": { "group:42": "dsh-mode-sess" },
-                "sessionPolicies": { "group:42": "[\"reserved2\",\"\",null]" }
-            })
-            .to_string(),
-        )
-        .unwrap();
+        crate::harness::store::seed_session(&context, "group:42", "mode-session", &tok);
 
         let bad = set_mode_with(&context, "bogus", None, &*FakeStopper::new(true)).unwrap_err();
         assert_eq!(bad.http_status(), 400);
@@ -3798,10 +4313,10 @@ mod tests {
         assert!(reply.get("dshSynced").is_none());
         assert_eq!(
             stopper.recorded_stops(),
-            vec![("group:42".to_string(), "dsh-mode-sess".to_string())]
+            vec![("group:42".to_string(), "mode-session".to_string())]
         );
         assert_eq!(
-            crate::session_map::lookup(&context, "group:42").unwrap(),
+            crate::social_state::live_sessions(&context).unwrap().remove("group:42"),
             None
         );
         assert_ne!(
@@ -3942,7 +4457,7 @@ mod tests {
     }
 
     #[test]
-    fn access_revocation_rotates_tokens_and_retries_failed_dsh_stops_via_stopper() {
+    fn access_revocation_rotates_tokens_and_retries_failed_session_stops_via_stopper() {
         let root = TestDir::new("revocation");
         let cfg = json!({
             "ownerQQ": 7001,
@@ -3951,15 +4466,7 @@ mod tests {
         });
         let context = test_context(&root, cfg);
         let old_tok = ensure_or_rotate(&context, "group:42", false).unwrap();
-        std::fs::write(
-            root.0.join("data/sessions.json"),
-            json!({
-                "sessions": { "group:42": "dsh-revoke-sess" },
-                "sessionPolicies": { "group:42": "[\"reserved2\",\"\",null]" }
-            })
-            .to_string(),
-        )
-        .unwrap();
+        crate::harness::store::seed_session(&context, "group:42", "revoke-session", &old_tok);
 
         let tracker = Arc::new(StopTracker::new());
         let stopper: Arc<FakeStopper> = FakeStopper::new(false);
@@ -3975,7 +4482,7 @@ mod tests {
         .unwrap();
         assert_eq!(reply["revoked"], json!(["group:42"]));
         assert_eq!(
-            crate::session_map::lookup(&context, "group:42").unwrap(),
+            crate::social_state::live_sessions(&context).unwrap().remove("group:42"),
             None
         );
         assert_ne!(
@@ -3989,7 +4496,7 @@ mod tests {
         let pending_json: Value = serde_json::from_str(&pending_raw).unwrap();
         assert_eq!(
             pending_json["stops"],
-            json!([{ "key": "group:42", "session": "dsh-revoke-sess" }])
+            json!([{ "key": "group:42", "session": "revoke-session" }])
         );
 
         stopper.allow_stop.store(true, Ordering::SeqCst);
@@ -4294,7 +4801,7 @@ mod tests {
         consume_reserved2_deadline(&context, "group:42", &new_tok, 2000, &prev).unwrap();
         rollback_reserved2_wake(&context, "group:42", 2000, &prev).unwrap();
 
-        // Preserve sticker liabilities across reset_all_v2_with and retire DSH mapping via stopper.
+        // Preserve sticker liabilities across reset_all_v2_with and retire the current session via stopper.
         update_raw(&context, |doc| {
             doc["paused"] = json!(true);
             doc["conversations"]["group:42"]["stickerSendPending"] =
@@ -4302,11 +4809,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        std::fs::write(
-            root.0.join("data/sessions.json"),
-            json!({ "sessions": { "group:42": "dsh-reset-all" } }).to_string(),
-        )
-        .unwrap();
+        crate::harness::store::seed_session(&context, "group:42", "reset-all", &new_tok);
         let tracker = Arc::new(StopTracker::new());
         let stopper: Arc<FakeStopper> = FakeStopper::new(true);
         let stopper_dyn: Arc<dyn SessionStopper> = stopper.clone();
@@ -4315,7 +4818,7 @@ mod tests {
         assert!(tracker.wait(Duration::from_secs(5)));
         assert_eq!(
             stopper.recorded_stops(),
-            vec![("group:42".to_string(), "dsh-reset-all".to_string())]
+            vec![("group:42".to_string(), "reset-all".to_string())]
         );
         let doc = read_console_document(&context).unwrap();
         assert!(!doc["paused"].as_bool().unwrap_or(false));
@@ -5053,5 +5556,303 @@ mod tests {
         )
         .unwrap();
         assert!(!second);
+    }
+
+    #[test]
+    fn wave_c_global_reset_recovery_busy_rollback_and_post_reset_fencing() {
+        let root = TestDir::new("wave-c-global-reset");
+        let cfg = json!({
+            "consoleToken": "synthetic-wave-c-token",
+            "ownerQQ": 7001,
+            "allow": { "groups": [42], "private": [7001] }
+        });
+        let context = test_context(&root, cfg.clone());
+        let key = "group:42";
+        record_reserved2_incoming(
+            &context,
+            &cfg,
+            key,
+            "evt-pre",
+            json!({
+                "sender": "Alice",
+                "userId": "2001",
+                "text": "hello",
+                "time": 1000,
+                "isSelf": false
+            }),
+        )
+        .unwrap();
+        let tok_before = token(&context, key).unwrap().unwrap();
+        // Attach a sticker liability so we verify reset preserves it across crash recovery.
+        ConversationState::for_runtime(&context)
+            .update_existing(key, |conv| {
+                conv.set_field("stickerSendPending", json!([{"id": "stk-1", "count": 1}]));
+                conv.set_field("lastReadThroughSeq", json!(7));
+                Ok(())
+            })
+            .unwrap();
+        let pre_turn = crate::turn_ledger::Recorder::begin(
+            &context,
+            key,
+            "harness",
+            "mention",
+            &crate::send_outbox::token_epoch(&tok_before),
+            &["group:42|message:1".to_string()],
+            None,
+        )
+        .unwrap();
+        let journal = crate::inbound::Journal::open(&context).unwrap();
+        journal
+            .record_received_with_admission_sync("group:42|message:1", key, "{}", 100, None)
+            .unwrap();
+        journal
+            .record_received_with_admission_sync("group:42|message:2", key, "{}", 100, None)
+            .unwrap();
+        journal
+            .mark_processing(&["group:42|message:2".to_string()], 101)
+            .unwrap();
+
+        // 1. Busy conversations.db fails reset_all_v2 BEFORE wiping state and strips pendingGlobalReset.
+        {
+            let mut busy_conn = crate::harness::store::open_write_connection(&context).unwrap();
+            let busy_tx = busy_conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let err = reset_all_v2(&context).unwrap_err();
+            assert_eq!(err.http_status(), 503, "unexpected busy error: {err:?}");
+            drop(busy_tx);
+        }
+        assert_eq!(token(&context, key).unwrap().as_deref(), Some(tok_before.as_str()));
+        let raw_after_busy = crate::conversation_state::pending_clear_document(&context).unwrap();
+        assert!(raw_after_busy.get(PENDING_GLOBAL_RESET).is_none());
+
+        // 2. Crash BEFORE SQLite commit: pendingGlobalReset present, nonce uncommitted -> strips intent without wiping.
+        let mut uncommitted = crate::conversation_state::pending_clear_document(&context).unwrap();
+        uncommitted[PENDING_GLOBAL_RESET] = json!({"resetEpoch": "uncommitted-ep", "resetAt": 500});
+        write_console_document(&context, &uncommitted).unwrap();
+        let backup_err = crate::backup::create(&context, &|| Ok(())).unwrap_err();
+        assert!(backup_err.contains("global reset is in progress"), "{backup_err}");
+        assert!(ConversationState::for_runtime(&context).read_document().is_err());
+        recover_global_reset(&context).unwrap();
+        assert_eq!(token(&context, key).unwrap().as_deref(), Some(tok_before.as_str()));
+
+        // 3. Crash AFTER SQLite commit: pendingGlobalReset + committed global_reset -> finishes wipe, turn cancel & inbound settle.
+        let mut floors = BTreeMap::new();
+        floors.insert(key.to_string(), 7i64);
+        let committed_epoch = "reset-committed-ep";
+        let reset_seq = crate::turn_ledger::record_global_reset(
+            &context,
+            &floors,
+            committed_epoch,
+            Some("socialV2-reset"),
+        )
+        .unwrap();
+        let mut committed_doc = crate::conversation_state::pending_clear_document(&context).unwrap();
+        committed_doc[PENDING_GLOBAL_RESET] =
+            json!({"resetEpoch": committed_epoch, "resetAt": now_ms() + 10_000});
+        write_console_document(&context, &committed_doc).unwrap();
+        recover_global_reset(&context).unwrap();
+
+        let post_doc = ConversationState::for_runtime(&context).read_document().unwrap();
+        assert_eq!(post_doc.reset_epoch(), json!(committed_epoch));
+        let post_conv = post_doc.conversation(key).unwrap();
+        assert_eq!(
+            post_conv.field("stickerSendPending"),
+            Some(&json!([{"id": "stk-1", "count": 1, "revoked": true}]))
+        );
+        assert_ne!(post_conv.token(), Some(tok_before.as_str()));
+        assert_eq!(
+            crate::turn_ledger::read_turn(&context, &pre_turn.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            crate::turn_ledger::State::Cancelled
+        );
+        assert_eq!(
+            journal.stage_of("group:42|message:1").unwrap().as_deref(),
+            Some("handled")
+        );
+        assert_eq!(
+            journal.stage_of("group:42|message:2").unwrap().as_deref(),
+            Some("handled")
+        );
+
+        // 4. Fresh post-reset turn (begun_order > reset_seq) and fresh post-reset inbound event
+        //    must survive cancel_ledger_turns_before & settle_global_reset_inbound.
+        let post_adm = capture_admission(&context, key).unwrap();
+        assert_eq!(post_adm.reset_epoch, committed_epoch);
+        journal
+            .record_received_with_admission_sync(
+                "group:42|message:3",
+                key,
+                "{}",
+                now_ms() + 1,
+                Some(&post_adm),
+            )
+            .unwrap();
+        let post_turn = crate::turn_ledger::Recorder::begin(
+            &context,
+            key,
+            "harness",
+            "mention",
+            "post-ep",
+            &["group:42|message:3".to_string()],
+            None,
+        )
+        .unwrap();
+        cancel_ledger_turns_before(&context, None, reset_seq, "socialV2-reset").unwrap();
+        settle_global_reset_inbound(&context, committed_epoch, now_ms() + 10_000).unwrap();
+        assert_eq!(
+            crate::turn_ledger::read_turn(&context, &post_turn.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            crate::turn_ledger::State::Begun
+        );
+        assert_eq!(
+            journal.stage_of("group:42|message:3").unwrap().as_deref(),
+            Some("received")
+        );
+
+        // 5. ensure_or_rotate_admitted rejects stale admission without creating a social record.
+        let stale_adm = Admission {
+            reset_epoch: "stale-epoch".to_string(),
+            ..post_adm.clone()
+        };
+        let rejected = ensure_or_rotate_admitted(&context, "group:99", false, Some(&stale_adm));
+        assert!(matches!(rejected, Err(SocialError::Conflict(_))), "{rejected:?}");
+        assert!(
+            ConversationState::for_runtime(&context)
+                .read("group:99")
+                .unwrap()
+                .is_none()
+        );
+
+        // 6. recover_global_reset keeps pendingGlobalReset(wiped=true) if inbound settlement fails,
+        //    then clears it on retry once inbound storage recovers.
+        let retry_epoch = "reset-retry-ep";
+        let _ = crate::turn_ledger::record_global_reset(
+            &context,
+            &floors,
+            retry_epoch,
+            Some("socialV2-reset"),
+        )
+        .unwrap();
+        let mut retry_doc = crate::conversation_state::pending_clear_document(&context).unwrap();
+        retry_doc[PENDING_GLOBAL_RESET] = json!({"resetEpoch": retry_epoch, "resetAt": now_ms() + 20_000});
+        write_console_document(&context, &retry_doc).unwrap();
+        drop(journal);
+        for suffix in ["", "-wal", "-shm"] {
+            let p = context.data_dir().join(format!("inbound.db{suffix}"));
+            if p.exists() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        std::fs::create_dir_all(context.data_dir().join("inbound.db")).unwrap();
+        assert!(recover_global_reset(&context).is_err());
+        let after_partial = crate::conversation_state::pending_clear_document(&context).unwrap();
+        assert_eq!(after_partial[PENDING_GLOBAL_RESET]["wiped"], json!(true));
+        std::fs::remove_dir_all(context.data_dir().join("inbound.db")).unwrap();
+        recover_global_reset(&context).unwrap();
+        let after_finish = crate::conversation_state::pending_clear_document(&context).unwrap();
+        assert!(after_finish.get(PENDING_GLOBAL_RESET).is_none());
+
+        // 7a. R1 two-reset fencing: inject superseding Reset B AFTER Reset A passes the preliminary
+        //     check (`2893`), proving `inbound_meta` (`last_global_reset_seq > reset_seq`) inside
+        //     `settle_for_global_reset_inner` preserves `fence-b`.
+        let mut reset_a_doc = crate::conversation_state::pending_clear_document(&context).unwrap();
+        let reset_a_epoch = "reset-fence-a";
+        let reset_a_at = now_ms() + 25_000;
+        let reset_a_seq = crate::turn_ledger::record_global_reset(
+            &context,
+            &floors,
+            reset_a_epoch,
+            Some("socialV2-reset"),
+        )
+        .unwrap();
+        reset_a_doc[PENDING_GLOBAL_RESET] = json!({"resetEpoch": reset_a_epoch, "resetAt": reset_a_at});
+        write_console_document(&context, &reset_a_doc).unwrap();
+        let hook_ctx = context.clone();
+        settle_global_reset_inbound_with_hook(
+            &context,
+            reset_a_epoch,
+            reset_a_seq,
+            reset_a_epoch,
+            reset_a_at,
+            move || {
+                reset_all_v2(&hook_ctx).unwrap();
+                let adm_b = capture_admission(&hook_ctx, key).unwrap();
+                assert_ne!(adm_b.reset_epoch, reset_a_epoch);
+                let j2 = crate::inbound::Journal::open(&hook_ctx).unwrap();
+                j2.record_received_with_admission_sync(
+                    "group:42|message:fence-b",
+                    key,
+                    "{}",
+                    now_ms() + 26_000,
+                    Some(&adm_b),
+                )
+                .unwrap();
+            },
+        )
+        .unwrap();
+        let j3 = crate::inbound::Journal::open(&context).unwrap();
+        assert_eq!(
+            j3.stage_of("group:42|message:fence-b").unwrap().as_deref(),
+            Some("received"),
+            "older reset A must never retire event admitted under newer reset B via inbound_meta"
+        );
+
+        // 7b. R1 TX `still_latest()` fence: superseding Reset C commits only to `turn_ledger`
+        //     (without updating `inbound_meta` yet) AFTER Reset B passes its preliminary check,
+        //     proving `still_latest()` inside `BEGIN IMMEDIATE` stops stale settlement.
+        let mut base_adm = capture_admission(&context, key).unwrap();
+        let mut reset_b2_doc = crate::conversation_state::pending_clear_document(&context).unwrap();
+        let reset_b2_epoch = "reset-fence-b2";
+        let reset_b2_at = now_ms() + 27_000;
+        let reset_b2_seq = crate::turn_ledger::record_global_reset(
+            &context,
+            &floors,
+            reset_b2_epoch,
+            Some("socialV2-reset"),
+        )
+        .unwrap();
+        reset_b2_doc[PENDING_GLOBAL_RESET] = json!({"resetEpoch": reset_b2_epoch, "resetAt": reset_b2_at});
+        write_console_document(&context, &reset_b2_doc).unwrap();
+        let hook_ctx_c = context.clone();
+        settle_global_reset_inbound_with_hook(
+            &context,
+            reset_b2_epoch,
+            reset_b2_seq,
+            reset_b2_epoch,
+            reset_b2_at,
+            move || {
+                let reset_c_epoch = "reset-fence-c";
+                let _ = crate::turn_ledger::record_global_reset(
+                    &hook_ctx_c,
+                    &floors,
+                    reset_c_epoch,
+                    Some("socialV2-reset"),
+                )
+                .unwrap();
+                let adm_c = crate::inbound::Journal::open(&hook_ctx_c).unwrap();
+                base_adm.reset_epoch = reset_c_epoch.to_string();
+                base_adm.reset_count += 2;
+                adm_c
+                    .record_received_with_admission_sync(
+                        "group:42|message:fence-c",
+                        key,
+                        "{}",
+                        now_ms() + 28_000,
+                        Some(&base_adm),
+                    )
+                    .unwrap();
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            j3.stage_of("group:42|message:fence-c").unwrap().as_deref(),
+            Some("received"),
+            "older reset B2 must stop on still_latest() inside TX when Reset C committed to ledger"
+        );
     }
 }

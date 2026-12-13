@@ -94,7 +94,7 @@ class AffectedTargetsTests(unittest.TestCase):
         )
         self.assertEqual(
             mod.affected_targets(["her/src/text_util.rs"], root=ROOT),
-            ["chat_mode_e2e", "console_runtime_routes", "persona_prompt_e2e", "role_management_runtime_http", "social_runtime_http", "unit"],
+            ["chat_mode_e2e", "console_runtime_routes", "persona_prompt_e2e", "role_management_runtime_http", "social_runtime_http", "social_state_runtime_http", "unit"],
         )
         self.assertIn("console_runtime_routes", mod.affected_targets(["her/src/memory_actions.rs"], root=ROOT))
         self.assertIn("health_check", mod.affected_targets(["her/src/restore.rs"], root=ROOT))

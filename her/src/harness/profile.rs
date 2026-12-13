@@ -12,7 +12,7 @@
 use serde_json::Value;
 
 /// One row of the mode-profile table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) enum Profile {
     /// `chatonly` mode: groups and every private chat but the owner's.
     Chat,
@@ -40,7 +40,7 @@ const CHAT: &[&str] = &[
     "qq_status",
     "memory_write",
     "memory_search",
-    "memory_index",
+    "history_lookup",
     "memory_forget",
     "web_search",
     "web_fetch",
@@ -53,7 +53,7 @@ const OWNER_PRIVATE: &[&str] = &[
     "qq_status",
     "memory_write",
     "memory_search",
-    "memory_index",
+    "history_lookup",
     "memory_forget",
     "memory_acl",
     "settings_get",
@@ -77,7 +77,6 @@ const CLOSED_AGENT: &[&str] = &[
     "qq_get_message_images",
     "memory_write",
     "memory_search",
-    "memory_index",
     "memory_forget",
     "memory_acl",
     "settings_get",
@@ -109,10 +108,6 @@ const RESERVED2: &[&str] = &[
     "qq_get_my_recent_messages",
     "qq_get_message_detail",
     "qq_get_active_members",
-    "qq_memory_append",
-    "qq_memory_query",
-    "qq_memory_remove",
-    "qq_memory_clear",
     "qq_slang_query",
     "qq_slang_submit",
     "qq_get_message_images",
@@ -129,7 +124,7 @@ const RESERVED2: &[&str] = &[
     "qq_get_forward_msg",
     "memory_write",
     "memory_search",
-    "memory_index",
+    "history_lookup",
     "memory_forget",
     "web_search",
     "web_fetch",
@@ -161,10 +156,6 @@ const RESERVED2_OWNER: &[&str] = &[
     "qq_get_my_recent_messages",
     "qq_get_message_detail",
     "qq_get_active_members",
-    "qq_memory_append",
-    "qq_memory_query",
-    "qq_memory_remove",
-    "qq_memory_clear",
     "qq_slang_query",
     "qq_slang_submit",
     "qq_get_message_images",
@@ -181,7 +172,7 @@ const RESERVED2_OWNER: &[&str] = &[
     "qq_get_forward_msg",
     "memory_write",
     "memory_search",
-    "memory_index",
+    "history_lookup",
     "memory_forget",
     "memory_acl",
     "settings_get",

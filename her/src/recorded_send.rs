@@ -18,6 +18,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde_json::{json, Map, Value};
 
+use crate::harness::store::verbatim;
 use crate::onebot::{OneBot, SendError};
 use crate::runtime::RuntimeContext;
 use crate::send_outbox::{
@@ -107,6 +108,111 @@ pub struct Settled {
     pub data: Option<Value>,
 }
 
+static RETRY_HISTORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Take this signal *before* reading the outbox so a concurrent failure cannot be lost.
+pub(crate) fn history_pending() -> bool {
+    RETRY_HISTORY.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+pub(crate) fn mark_history_pending() {
+    RETRY_HISTORY.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn recover_history(context: &RuntimeContext, records: &[Value]) -> Result<(), String> {
+    if !records
+        .iter()
+        .any(|r| r["k"] == "confirmed" && r["historyEpoch"].as_str().is_some())
+    {
+        return Ok(());
+    }
+    let receipts = verbatim::Receipts::open(context)?;
+    let mut intents = std::collections::HashMap::new();
+    for record in records {
+        let Some(batch) = record["batch"].as_str() else {
+            continue;
+        };
+        if record["k"] == "intent" {
+            intents.insert(batch, record);
+            continue;
+        }
+        if record["k"] != "confirmed" {
+            continue;
+        }
+        // Pre-v4 outbox evidence remains evidence. It cannot backfill old chat.
+        let Some(epoch) = record["historyEpoch"].as_str() else {
+            continue;
+        };
+        let intent = intents.get(batch).ok_or("missing confirmed reply intent")?;
+        if !is_companion_purpose(intent) {
+            continue;
+        }
+        let key = intent["key"]
+            .as_str()
+            .filter(|k| !k.is_empty())
+            .ok_or("missing confirmed conversation")?;
+        let _ = intent["messages"]
+            .as_array()
+            .ok_or("missing confirmed reply messages")?;
+        if intent["historyEpoch"].as_str().unwrap_or_default() != epoch {
+            return Err("confirmed reply scope mismatch".into());
+        }
+        let idx = record["idx"]
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .ok_or("invalid reply index")?;
+        let id = message_id(record.get("messageId"));
+        if receipts.needs_reply(key, epoch, &format!("out:{batch}:{idx}"), id)? {
+            let at = record["t"].as_i64().ok_or("invalid reply time")?;
+            publish_reply(context, intent, idx, at, id, epoch)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_companion_purpose(intent: &Value) -> bool {
+    matches!(
+        intent["purpose"].as_str(),
+        Some("reply" | "approved-group" | crate::send_outbox::PERSONA_FAILURE_SEND)
+    )
+}
+
+fn companion_reply(intent: &Value) -> bool {
+    is_companion_purpose(intent)
+        && intent["key"].is_string()
+        && intent["messages"].is_array()
+}
+
+fn publish_reply(
+    context: &RuntimeContext,
+    intent: &Value,
+    idx: usize,
+    at_ms: i64,
+    id: Option<i64>,
+    epoch: &str,
+) -> Result<(), String> {
+    let key = intent["key"].as_str().ok_or("missing reply conversation")?;
+    let text = intent["messages"][idx]
+        .as_str()
+        .ok_or("missing reply item")?;
+    let batch = intent["batch"].as_str().ok_or("missing reply batch")?;
+    let message_id = id.map(|id| id.to_string());
+    verbatim::confirmed_reply(
+        context,
+        key,
+        epoch,
+        verbatim::Entry {
+            identity: &format!("out:{batch}:{idx}"),
+            message_id: message_id.as_deref(),
+            sender_id: None,
+            sender: "我",
+            text,
+            at_ms,
+            direction: "outbound",
+        },
+    )
+}
+
 /// A claimed batch; the claim is released on drop.
 pub struct Recorded<'a> {
     context: &'a RuntimeContext,
@@ -114,6 +220,7 @@ pub struct Recorded<'a> {
     batch_id: String,
     /// The conversation key, so a mute refusal at settle time is learned (#46).
     key: Option<String>,
+    intent: Option<Value>,
     _claim: BatchClaim,
 }
 
@@ -149,12 +256,19 @@ impl<'a> Recorded<'a> {
             }
         }
         intent.entry("t").or_insert_with(|| json!(created_at));
-        append_record(context, &Value::Object(intent)).map_err(BeginError::Intent)?;
+        let mut intent = Value::Object(intent);
+        let reply = companion_reply(&intent);
+        if let Some(key) = key.as_deref().filter(|_| reply) {
+            intent["historyEpoch"] =
+                json!(verbatim::begin_reply(context, key).map_err(BeginError::Intent)?);
+        }
+        append_record(context, &intent).map_err(BeginError::Intent)?;
         Ok(Self {
             context,
             clock,
             batch_id,
             key,
+            intent: reply.then_some(intent),
             _claim: claim,
         })
     }
@@ -167,6 +281,7 @@ impl<'a> Recorded<'a> {
             clock,
             batch_id: batch_id.to_string(),
             key: None,
+            intent: None,
             _claim: claim,
         })
     }
@@ -174,6 +289,20 @@ impl<'a> Recorded<'a> {
     /// The conversation of a resumed batch, so a mute refusal during the resume is learned too.
     pub fn with_key(mut self, key: &str) -> Self {
         self.key = Some(key.to_string());
+        self
+    }
+
+    /// Only after the caller has validated the resumed batch, scope and generation.
+    pub fn with_intent(mut self, records: &[Value]) -> Self {
+        self.intent = records
+            .iter()
+            .find(|r| {
+                r["k"] == "intent"
+                    && r["batch"] == self.batch_id
+                    && r["key"].as_str() == self.key.as_deref()
+                    && companion_reply(r)
+            })
+            .cloned();
         self
     }
 
@@ -239,7 +368,22 @@ impl<'a> Recorded<'a> {
         if let Some(forward_id) = forward_id.filter(|s| !s.is_empty()) {
             extra.push(("forwardId", json!(forward_id)));
         }
-        self.append("confirmed", idx, &extra).map(|_| ())
+        let epoch = self
+            .intent
+            .as_ref()
+            .map(|intent| intent["historyEpoch"].as_str().unwrap_or_default());
+        if let Some(epoch) = epoch {
+            extra.push(("historyEpoch", json!(epoch)));
+        }
+        let at_ms = self.append("confirmed", idx, &extra)?;
+        if let (Some(intent), Some(epoch)) = (&self.intent, epoch) {
+            if let Err(error) = publish_reply(self.context, intent, idx, at_ms, message_id, epoch) {
+                RETRY_HISTORY.store(true, std::sync::atomic::Ordering::Release);
+                // A projection failure must never be reported as a send failure.
+                println!("[her] 已确认送达，历史记录待恢复：{error}");
+            }
+        }
+        Ok(())
     }
 
     /// Look for proof that item `idx`, attempted at `since_ms`, was delivered. One history message
@@ -630,6 +774,99 @@ mod tests {
     }
 
     #[test]
+    fn verbatim_only_confirmed_her_replies_get_sequences_including_verified_and_idless() {
+        use crate::harness::store::verbatim::read::Reader;
+        let (root, context) = root("her-verbatim-send-");
+        let key = "group:1";
+        std::fs::write(
+            root.join("data/social-v2.json"),
+            json!({"conversations":{key:{"lastReadThroughSeq":35}}}).to_string(),
+        )
+        .unwrap();
+        let (ob, mem) = history_gateway(json!([same_text(11, 1000)]));
+        let history = History {
+            ob: &ob,
+            kind: "group",
+            id_s: "1",
+        };
+        {
+            let r = same_text_intent(&context, clock_a, clock_a());
+            let outcome = r.settle(
+                0,
+                r.attempt(0, None).unwrap(),
+                Err(SendError::Unknown("lost".into())),
+                &history,
+                Proof::Text("same"),
+                &[],
+            );
+            assert_eq!(
+                outcome.state,
+                ItemState::Confirmed {
+                    message_id: Some(11),
+                    verified: true
+                }
+            );
+            assert!(outcome.record_error.is_none());
+        }
+        for purpose in ["ack", "owner-interaction", "reply", "reply"] {
+            let r=Recorded::begin(&context,clock_b,clock_b(),json!({"key":key,"epoch":"e","purpose":purpose,"messages":["same","same","refused","unknown","cancelled"]})).unwrap();
+            for idx in [0, 1] {
+                let settled = r.settle(
+                    idx,
+                    r.attempt(idx, None).unwrap(),
+                    Ok(json!({})),
+                    &history,
+                    Proof::Text("same"),
+                    &[],
+                );
+                assert!(settled.record_error.is_none());
+            }
+            r.settle(
+                2,
+                r.attempt(2, None).unwrap(),
+                Err(SendError::NotCommitted("no".into())),
+                &history,
+                Proof::Text("refused"),
+                &[],
+            );
+            r.settle(
+                3,
+                r.attempt(3, None).unwrap(),
+                Err(SendError::Unknown("lost".into())),
+                &history,
+                Proof::Text("unknown"),
+                &[],
+            );
+            r.cancelled(4, None).unwrap();
+        }
+        let cfg = json!({});
+        let reopened = RuntimeContext::from_root(&root).unwrap();
+        let rows = Reader::open(&reopened, key, &cfg)
+            .unwrap()
+            .range(36, 50, 20)
+            .unwrap()
+            .messages;
+        assert_eq!(
+            rows.len(),
+            5,
+            "only proved companion deliveries are history"
+        );
+        assert_eq!(rows[0].message_id.as_deref(), Some("11"));
+        assert!(rows[1..].iter().all(|m| m.message_id.is_none()));
+        for (i, message) in rows.iter().enumerate() {
+            assert_eq!(message.seq, 36 + i as i64);
+            assert_eq!(message.direction, "outbound");
+            assert_eq!(message.text, "same");
+            assert_eq!(message.at_ms, if i == 0 { clock_a() } else { clock_b() });
+        }
+        assert!(mem
+            .calls()
+            .iter()
+            .all(|request| !request.action.starts_with("send")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn begin_refuses_a_muted_group_before_any_record() {
         let (root, context) = root("her-recorded-muted-");
         let mut groups = serde_json::Map::new();
@@ -832,7 +1069,7 @@ mod tests {
             context,
             clock,
             created_at,
-            json!({"key": "group:1", "epoch": "e", "messages": ["same"]}),
+            json!({"key": "group:1", "epoch": "e", "purpose": "reply", "messages": ["same"]}),
         )
         .unwrap()
     }
@@ -1643,6 +1880,82 @@ mod tests {
             },
         ));
 
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wave_d_recover_history_indexes_all_intents_and_filters_companion_reply() {
+        use crate::harness::store::verbatim::read::Reader;
+        let (root, context) = root("wave-d-recover-");
+        let key = "group:101";
+        let epoch = crate::harness::store::verbatim::begin_reply(&context, key).unwrap();
+
+        // Append all intents BEFORE their confirmed records (outbox replay order: intents first).
+        for (batch, purpose, text) in [
+            ("b-none", None, "legacy-no-purpose"),
+            ("b-approved", Some("approved-group"), "approved-text"),
+            ("b-closed", Some("closed-agent"), "closed-text"),
+            ("b-stopped", Some("stopped"), "stopped-text"),
+            ("b-reply", Some("reply"), "real-companion-reply"),
+        ] {
+            let mut intent = json!({
+                "batch": batch,
+                "k": "intent",
+                "key": key,
+                "epoch": "e1",
+                "historyEpoch": epoch,
+                "messages": [text],
+                "t": 1000
+            });
+            if let Some(p) = purpose {
+                intent["purpose"] = json!(p);
+            }
+            append_record(&context, &intent).unwrap();
+        }
+        // Only one confirmed record exists for each batch.
+        for (i, batch) in ["b-none", "b-approved", "b-closed", "b-stopped", "b-reply"]
+            .iter()
+            .enumerate()
+        {
+            append_record(
+                &context,
+                &json!({
+                    "batch": batch,
+                    "k": "confirmed",
+                    "idx": 0,
+                    "messageId": 900 + i as i64,
+                    "historyEpoch": epoch,
+                    "t": 2000 + i as i64
+                }),
+            )
+            .unwrap();
+        }
+
+        let records = read_records(&context).unwrap();
+        recover_history(&context, &records).unwrap();
+
+        let rows = Reader::open(&context, key, &Value::Null)
+            .unwrap()
+            .range(1, 20, 20)
+            .unwrap()
+            .messages;
+        assert_eq!(rows.len(), 2, "only reply and approved-group enter verbatim history: {rows:?}");
+        assert_eq!(rows[0].text, "approved-text");
+        assert_eq!(rows[1].text, "real-companion-reply");
+
+        // R10: malformed eligible companion intent fails recovery instead of silently skipping.
+        append_record(
+            &context,
+            &json!({"batch": "b-bad-key", "k": "intent", "purpose": "reply", "historyEpoch": epoch, "messages": ["hi"], "t": 2005}),
+        )
+        .unwrap();
+        append_record(
+            &context,
+            &json!({"batch": "b-bad-key", "k": "confirmed", "idx": 0, "messageId": 999, "historyEpoch": epoch, "t": 2006}),
+        )
+        .unwrap();
+        let bad_records = read_records(&context).unwrap();
+        assert!(recover_history(&context, &bad_records).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

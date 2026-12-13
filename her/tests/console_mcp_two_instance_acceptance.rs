@@ -227,7 +227,6 @@ fn prepare_root(
             "snowluma": { "httpUrl": legacy_onebot_url, "accessToken": format!("{marker}-onebot") },
             "socialV2": {
                 "enabled": true,
-                "tools": { "memory": true },
                 "send": { "burstEnabled": false }
             }
         }),
@@ -259,13 +258,7 @@ fn prepare_root(
             "conversations": {
                 SESSION_KEY: {
                     "agentToken": agent_token,
-                    "recentMessages": recent,
-                    "activeTopics": [{
-                        "text": format!("{marker}-seed-topic"),
-                        "lastMentionAt": now,
-                        "participants": [],
-                        "pendingQuestion": ""
-                    }]
+                    "recentMessages": recent
                 }
             }
         }),
@@ -625,7 +618,10 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
     let tools_b = mcp_b.request("tools/list", json!({}));
     assert_eq!(tools_a["result"]["tools"], tools_b["result"]["tools"]);
     // Both runtimes leave the voice and sticker remark tool switches at their off defaults.
-    assert_eq!(tools_a["result"]["tools"].as_array().unwrap().len(), 32 + 7);
+    assert_eq!(
+        tools_a["result"]["tools"].as_array().unwrap().len(),
+        28 + 6 + 1
+    );
 
     // 1. Config writes, interleaved with MCP memory writes on the other root.
     let saved_a = call(
@@ -637,7 +633,11 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
         200,
     );
     assert_eq!(saved_a["ok"], true);
-    let wrote_b = mcp_b.ok_tool(&b, "memory_write", json!({ "content": "betaonlyfact" }));
+    let wrote_b = mcp_b.ok_tool(
+        &b,
+        "memory_write",
+        json!({ "content": "betaonlyfact", "subject":"betasubject" }),
+    );
     assert!(wrote_b.contains('#'), "B memory_write: {wrote_b}");
     call(
         &b,
@@ -647,7 +647,11 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
         Some(&json!({ "setting": "harness.model", "value": "beta-session-model" })),
         200,
     );
-    mcp_a.ok_tool(&a, "memory_write", json!({ "content": "alphaonlyfact" }));
+    mcp_a.ok_tool(
+        &a,
+        "memory_write",
+        json!({ "content": "alphaonlyfact", "subject":"alphasubject" }),
+    );
     let models_b = call(&b, "GET", "/api/settings/models", false, None, 200);
     let models_a = call(&a, "GET", "/api/settings/models", false, None, 200);
     assert_eq!(models_a["routes"][0]["model"], "alpha-session-model");
@@ -744,43 +748,14 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
     );
     assert_eq!(read_back_b["value"], false);
 
-    // 5. qq_* MCP tools reach their own console (inline social memory and recent messages).
-    let appended = mcp_a.ok_tool(
-        &a,
-        "qq_memory_append",
-        json!({ "category": "activeTopic", "content": "alpha-mcp-topic" }),
-    );
-    assert!(
-        appended.contains("\"ok\":true"),
-        "A qq_memory_append: {appended}"
-    );
-    let memory_b = call(
-        &b,
-        "GET",
-        &format!("/api/socialV2/memory?key={SESSION_QUERY}&category=activeTopic"),
-        true,
-        None,
-        200,
-    );
-    assert!(memory_b.to_string().contains("beta-seed-topic"));
-    assert!(
-        !memory_b.to_string().contains("alpha"),
-        "B inline memory leaked A: {memory_b}"
-    );
-    let query_b = mcp_b.ok_tool(&b, "qq_memory_query", json!({ "category": "activeTopic" }));
-    assert!(query_b.contains("beta-seed-topic") && !query_b.contains("alpha-mcp-topic"));
-    let memory_a = call(
-        &a,
-        "GET",
-        &format!("/api/socialV2/memory?key={SESSION_QUERY}&category=activeTopic"),
-        true,
-        None,
-        200,
-    );
-    assert!(
-        memory_a.to_string().contains("alpha-mcp-topic"),
-        "A inline memory: {memory_a}"
-    );
+    // 5. Directory listing and QQ reads use only the selected runtime.
+    for (mcp, fixture, local, other) in [
+        (&mut mcp_a, &a, "alphasubject", "betasubject"),
+        (&mut mcp_b, &b, "betasubject", "alphasubject"),
+    ] {
+        let terms = mcp.ok_tool(fixture, "memory_search", json!({"directory": true}));
+        assert!(terms.contains(local) && !terms.contains(other), "{terms}");
+    }
     let recent_b = mcp_b.ok_tool(&b, "qq_get_recent_messages", json!({ "limit": 3 }));
     assert!(recent_b.contains("beta-recent-message-3") && !recent_b.contains("alpha"));
     let recent_a = mcp_a.ok_tool(&a, "qq_get_recent_messages", json!({ "limit": 3 }));
@@ -962,8 +937,6 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
         let memories = memory_contents(&fixture.root.join("data/memory.db"));
         assert_eq!(memories, vec![format!("{own}onlyfact")]);
     }
-    let state_a = fs::read_to_string(a.root.join("data/social-v2.json")).unwrap();
-    assert!(state_a.contains("alpha-mcp-topic"));
     assert_eq!(
         acl_read_ids(&a.root.join("data/memory.db")),
         vec!["alpha-acl-target"]

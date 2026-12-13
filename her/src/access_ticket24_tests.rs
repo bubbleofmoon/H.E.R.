@@ -4,6 +4,12 @@ use super::*;
 const GROUP: &str = "group:420042";
 
 fn seeded(label: &str, token: &str) -> (FixtureRoot, RuntimeContext) {
+    let (root, context) = seeded_without_session(label, token);
+    crate::harness::store::seed_session(&context, GROUP, "old-session", "old-group-token-abcdefghij");
+    (root, context)
+}
+
+fn seeded_without_session(label: &str, token: &str) -> (FixtureRoot, RuntimeContext) {
     let (root, _) = fixture_runtime(label, token);
     let mut config: Value = serde_json::from_slice(&std::fs::read(root.0.join("config/config.json")).unwrap()).unwrap();
     config["allow"]["groups"] = json!([420042]);
@@ -14,11 +20,6 @@ fn seeded(label: &str, token: &str) -> (FixtureRoot, RuntimeContext) {
         json!({"conversations": {GROUP: {"agentToken": "old-group-token-abcdefghij", "bootstrapSent": true, "unread": [], "recentMessages": [],
             "wakeConfig": {"mode": "diving", "infinite": true, "confirmedAt": 1, "triggers": {"atMention": true}}}}})
         .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        root.0.join("data/sessions.json"),
-        json!({"sessions": {GROUP: "dsh-old-session"}, "sessionPolicies": {GROUP: "[\"reserved2\",\"qq-chat-v2\",null]"}}).to_string(),
     )
     .unwrap();
     let context = RuntimeContext::from_root(&root.0).unwrap();
@@ -49,7 +50,7 @@ fn ticket24_whitelist_revocation_is_immediate_and_undo_grants_only_a_new_epoch()
     let rotated = group_token(&context).expect("the record keeps a fresh token");
     assert_ne!(rotated, old, "revocation must rotate the conversation token");
     assert_eq!(context.read_social_state().unwrap()["conversations"][GROUP]["bootstrapSent"], false);
-    assert_eq!(crate::session_map::lookup(&context, GROUP).unwrap(), None, "the DSH mapping must be retired");
+    assert_eq!(crate::social_state::live_sessions(&context).unwrap().remove(GROUP), None, "the active session must be retired");
     let resets = crate::turn_ledger::read_resets(&context).unwrap();
     assert!(resets.iter().any(|r| r.key == GROUP && r.why.as_deref() == Some("access-revoked")), "{resets:?}");
     let turns = crate::turn_ledger::read_turns(&context).unwrap();
@@ -74,7 +75,7 @@ fn ticket24_whitelist_revocation_is_immediate_and_undo_grants_only_a_new_epoch()
         "undo must restore the allow list"
     );
     assert_eq!(group_token(&context).as_deref(), Some(rotated.as_str()), "undo must not bring back the old token");
-    assert_eq!(crate::session_map::lookup(&context, GROUP).unwrap(), None, "undo must not bring back the old session");
+    assert_eq!(crate::social_state::live_sessions(&context).unwrap().remove(GROUP), None, "undo must not bring back the old session");
     let (status, _) = admin_request(&context, "POST", "/api/authorize/read", Some(&json!({"key": GROUP, "token": old})));
     assert_eq!(status, 403, "the revoked token stays revoked after undo");
     let (status, _) = admin_request(&context, "POST", "/api/authorize/read", Some(&json!({"key": GROUP, "token": rotated})));
@@ -99,25 +100,25 @@ fn ticket24_whitelist_revocation_is_immediate_and_undo_grants_only_a_new_epoch()
 }
 
 #[test]
-fn ticket24_closed_agent_owner_change_retires_every_mapping_and_rotates_tokens() {
+fn ticket24_closed_agent_owner_change_retires_every_session_and_rotates_tokens() {
     let (root, context) = seeded("票据24 owner change", "fixture-ticket24-owner-token-abcdefghij");
     let owner_key = "private:7001";
     std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
     let mut state = context.read_social_state().unwrap();
     state["conversations"][owner_key] = json!({"agentToken": "old-owner-token-abcdefghij", "bootstrapSent": true});
     std::fs::write(root.0.join("data/social-v2.json"), state.to_string()).unwrap();
-    std::fs::write(
-        root.0.join("data/sessions.json"),
-        json!({"sessions": {owner_key: "dsh-owner-session"}, "sessionPolicies": {owner_key: "[\"closed-agent\",\"\",7001]"}}).to_string(),
-    )
-    .unwrap();
+    crate::harness::store::seed_session(&context, owner_key, "owner-session", "old-owner-token-abcdefghij");
+    std::fs::write(root.0.join("data/sessions.json"), b"{damaged").unwrap();
+    std::fs::create_dir_all(root.0.join("data/locks/sessions.lock")).unwrap();
     // Owner A -> B -> A between two ticks of the live process.
     let (status, reply) = admin_request(&context, "POST", "/api/whitelist", Some(&json!({"ownerQQ": "10001", "confirm": true})));
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["ownerQQ"], 10001);
     let (status, _) = admin_request(&context, "POST", "/api/whitelist", Some(&json!({"ownerQQ": 7001, "confirm": true})));
     assert_eq!(status, 200);
-    assert_eq!(crate::session_map::lookup(&context, owner_key).unwrap(), None);
+    assert_eq!(crate::social_state::live_sessions(&context).unwrap().get(owner_key), None);
+    assert_ne!(group_token(&context).as_deref(), Some("old-group-token-abcdefghij"));
+    assert_eq!(std::fs::read(root.0.join("data/sessions.json")).unwrap(), b"{damaged");
     let token = conversation_token(&context, owner_key).unwrap().unwrap();
     assert_ne!(token, "old-owner-token-abcdefghij", "the owner session's epoch must end even when the owner comes back");
     assert!(crate::turn_ledger::reset_count(&context, owner_key).unwrap() >= 1);
@@ -322,18 +323,23 @@ fn ticket24_revocation_reaches_a_key_known_only_from_an_open_ledger_turn() {
     drop(root);
 }
 
-/// S5: a revocation that cannot be completed is reported, and the steps that can still run (token
-/// rotation, mapping retirement) run anyway.
+/// A damaged inventory must be reported while the bridge still rotates the token.
 #[test]
 fn ticket24_a_failed_revocation_is_reported_and_still_rotates_what_it_can() {
     let (root, context) = seeded("票据24 revoke failure", "fixture-ticket24-failure-token-abcdefghij");
-    std::fs::create_dir_all(root.0.join("data/conversations.db")).unwrap();
+    let db = root.0.join("data/conversations.db");
+    let saved = root.0.join("data/saved.db");
+    std::fs::rename(&db, &saved).unwrap();
+    std::fs::create_dir(&db).unwrap();
     let (status, reply) = admin_request(&context, "POST", "/api/whitelist", Some(&json!({"allow": {"groups": []}, "confirm": true})));
     assert_ne!(status, 200, "a revocation without its ledger record must not answer success: {reply}");
     assert_eq!(reply["ok"], false);
     assert!(reply["error"].as_str().unwrap_or("").contains(GROUP), "{reply}");
     assert_ne!(group_token(&context).as_deref(), Some("old-group-token-abcdefghij"), "the token must still be rotated");
-    assert_eq!(crate::session_map::lookup(&context, GROUP).unwrap(), None, "the mapping must still be retired");
+    assert!(crate::social_state::live_sessions(&context).is_err());
+    std::fs::remove_dir(&db).unwrap();
+    std::fs::rename(saved, db).unwrap();
+    assert_eq!(crate::social_state::live_sessions(&context).unwrap().remove(GROUP), None, "the session must still be retired");
     drop(root);
 }
 
@@ -773,18 +779,14 @@ fn ticket24_fix2_owner_changes_follow_the_effective_owner() {
     let mut state = context.read_social_state().unwrap();
     state["conversations"][OWNER_KEY] = json!({"agentToken": "owner-agent-token-abcdefghij", "bootstrapSent": true});
     std::fs::write(root.0.join("data/social-v2.json"), state.to_string()).unwrap();
-    std::fs::write(
-        root.0.join("data/sessions.json"),
-        json!({"sessions": {OWNER_KEY: "dsh-owner-session"}, "sessionPolicies": {OWNER_KEY: "[\"closed-agent\",\"\",7001]"}}).to_string(),
-    )
-    .unwrap();
+    crate::harness::store::seed_session(&context, OWNER_KEY, "owner-session", "owner-agent-token-abcdefghij");
     assert_eq!(context.load_config().unwrap()["ownerQQ"], 7001, "the overlay names the effective owner");
     // The raw owner changes (10001 -> 10002) but the runtime still authorizes 7001: the
     // owner's session keeps its epoch.
     let (status, reply) = admin_request(&context, "POST", "/api/whitelist", Some(&json!({"ownerQQ": 10002, "confirm": true})));
     assert_eq!(status, 200, "{reply}");
     assert_eq!(context.load_config().unwrap()["ownerQQ"], 7001);
-    assert_eq!(crate::session_map::lookup(&context, OWNER_KEY).unwrap().as_deref(), Some("dsh-owner-session"), "an unchanged effective owner lost its session");
+    assert_eq!(crate::social_state::live_sessions(&context).unwrap().remove(OWNER_KEY).as_deref(), Some("owner-session"), "an unchanged effective owner lost its session");
     assert_eq!(conversation_token(&context, OWNER_KEY).unwrap().as_deref(), Some("owner-agent-token-abcdefghij"));
     // #154: a list-only change keeps the stored owner; the admin agent mode's owner still wins while that mode is on.
     let (status, reply) = admin_request(&context, "POST", "/api/whitelist", Some(&json!({"allow": {"groups": [420042, 420043]}, "confirm": true})));
@@ -905,7 +907,7 @@ fn gap_ledger_a_torn_ledger_tail_leaves_the_turns_view_answering() {
 
 #[test]
 fn legacy_unmigrated_torn_turn_ledger_tail_leaves_the_turns_view_answering() {
-    let (root, context) = seeded("legacy torn turn-ledger view", "fixture-legacy-torn-turns-token-abcdefghij");
+    let (root, context) = seeded_without_session("legacy torn turn-ledger view", "fixture-legacy-torn-turns-token-abcdefghij");
     let line = json!({"k":"begun","turn":"t-legacy-torn","key":GROUP,"backend":"harness","reason":"atMention","epoch":"epoch","t":1,"inbound":[]});
     std::fs::write(
         root.0.join("data/turn-ledger.jsonl"),
@@ -1064,7 +1066,7 @@ fn turns_view_and_reset_count_report_sqlite_errors_without_leaking_root() {
 #[test]
 fn reset_count_reads_concurrently_under_sqlite_wal_writer() {
     let (root, context, _) = seeded_ledgers("reset count wal snapshot");
-    crate::turn_ledger::record_reset(&context, GROUP).unwrap();
+    crate::turn_ledger::record_reset(&context, GROUP, None).unwrap();
     let mut writer = rusqlite::Connection::open(root.0.join("data/conversations.db")).unwrap();
     writer.busy_timeout(std::time::Duration::from_millis(5000)).unwrap();
     let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();

@@ -730,7 +730,7 @@ fn assert_selected_gate_released(root: &Path) {
 fn run_isolated_preflight_failure(
     expected_diagnostics: &[&str],
     expected_exit_code: Option<i32>,
-    sessions: &[u8],
+    inventory: Option<&[u8]>,
     rollout_groups: Option<&[&str]>,
 ) {
     let root = TempRoot::new();
@@ -744,7 +744,10 @@ fn run_isolated_preflight_failure(
     });
     selected_runtime_fixture(root.path(), &dependencies);
     let session_path = root.path().join("data/sessions.json");
-    fs::write(&session_path, sessions).expect("write selected session sentinel");
+    fs::write(&session_path, b"{retired sentinel").unwrap();
+    if let Some(bytes) = inventory {
+        fs::write(root.path().join("data/conversations.db"), bytes).unwrap();
+    }
     if let Some(groups) = rollout_groups {
         let config_path = root.path().join("config/config.json");
         let mut config: Value = serde_json::from_slice(
@@ -811,14 +814,12 @@ fn run_isolated_preflight_failure(
     assert_selected_gate_released(root.path());
 }
 
-const VALID_SESSION_STATE: &[u8] = br#"{"workspace_id":"candidate-workspace-sentinel","sessions":{"group:420042":{"sessionId":"candidate-session-sentinel","workspaceId":"candidate-workspace-sentinel"}}}"#;
-
 #[test]
 fn isolated_live_rollout_mismatch_exits_before_ws_and_heartbeat() {
     run_isolated_preflight_failure(
         &["灰度配置不一致，拒绝启动", "group:420099"],
         Some(2),
-        VALID_SESSION_STATE,
+        None,
         Some(&["group:420099"]),
     );
 }
@@ -828,10 +829,10 @@ fn isolated_live_corrupt_sessions_exit_before_ws_without_rewriting_state() {
     run_isolated_preflight_failure(
         &[
             "isolated live pipeline initialization failed; refusing to publish a live heartbeat",
-            "候选会话映射 JSON 损坏",
+            "harness conversation storage is unavailable",
         ],
         None,
-        b"{broken selected session sentinel",
+        Some(b"broken conversation database"),
         None,
     );
 }
@@ -867,6 +868,8 @@ fn isolated_live_harness_routes_selected_ws_prompt_model_and_onebot_through_fake
     });
     selected_runtime_fixture(root.path(), &dependencies);
     selected_runtime_fixture(ambient_root.path(), &dependencies);
+    let history = root.path().join("data/sessions.json");
+    fs::write(&history, b"{retired sentinel").unwrap();
     let config_path = root.path().join("config/config.json");
     let mut cfg: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     cfg["socialV2"]["context"] = json!({"stripFromModelText":[model_copy::MATCH]});
@@ -981,7 +984,6 @@ fn isolated_live_harness_routes_selected_ws_prompt_model_and_onebot_through_fake
         "data/logs/rbridge-live-wakes.jsonl",
         "data/rust-heartbeat-live.json",
         "data/slang-windows.json",
-        "data/sessions.json",
         "data/logs/rbridge-live.lock",
     ]
     .into_iter()
@@ -1223,5 +1225,7 @@ fn isolated_live_harness_routes_selected_ws_prompt_model_and_onebot_through_fake
     learning_gate
         .try_lock()
         .expect("selected learning window feed must release its persistent gate");
+    assert_eq!(fs::read(history).unwrap(), b"{retired sentinel");
+    assert!(!root.path().join("data/locks/sessions.lock").exists());
     assert!(String::from_utf8_lossy(&output.stdout).contains("[her] connected"));
 }

@@ -49,6 +49,10 @@ fn open_read_only_migrated(context: &RuntimeContext) -> Result<Option<Connection
     crate::harness::store::open_read_only_if_migrated(context)
 }
 
+fn try_open_read_only_migrated(context: &RuntimeContext) -> Result<Option<Connection>, String> {
+    crate::harness::store::try_open_read_only_if_migrated(context)
+}
+
 fn next_seq(tx: &Transaction<'_>) -> Result<i64, String> {
     let current: i64 = tx
         .query_row(
@@ -113,22 +117,10 @@ fn apply_json_record_in_tx(tx: &Transaction<'_>, record: &Value) -> Result<(), S
     }
     if kind == "reset" {
         let key = text(record, "key");
-        let why = record.get("why").and_then(Value::as_str).map(str::to_string);
-        let policy = record.get("policy").map(Value::to_string);
-        let mode = record.get("mode").and_then(Value::as_str).map(str::to_string);
-        let seq = next_seq(tx)?;
-        tx.execute(
-            "INSERT INTO turn_ledger_resets(seq, at, key, why, policy, mode)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-            params![seq, at, key, why, policy, mode],
-        )
-        .map_err(db_err)?;
-        clear_held_on_reset(
-            tx,
-            &key,
-            record.get("policy"),
-            record.get("mode").and_then(Value::as_str),
-        )?;
+        let why = record.get("why").and_then(Value::as_str);
+        let policy = record.get("policy");
+        let mode = record.get("mode").and_then(Value::as_str);
+        let _seq = apply_reset_in_tx(tx, at, &key, why, policy, mode)?;
         return Ok(());
     }
     if kind == "held" {
@@ -458,6 +450,25 @@ fn apply_json_record_in_tx(tx: &Transaction<'_>, record: &Value) -> Result<(), S
     Ok(())
 }
 
+fn apply_reset_in_tx(
+    tx: &Transaction<'_>,
+    at: i64,
+    key: &str,
+    why: Option<&str>,
+    policy: Option<&Value>,
+    mode: Option<&str>,
+) -> Result<i64, String> {
+    let seq = next_seq(tx)?;
+    tx.execute(
+        "INSERT INTO turn_ledger_resets(seq, at, key, why, policy, mode)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        params![seq, at, key, why, policy.map(Value::to_string), mode],
+    )
+    .map_err(db_err)?;
+    clear_held_on_reset(tx, key, policy, mode)?;
+    Ok(seq)
+}
+
 fn clear_held_on_reset(
     tx: &Transaction<'_>,
     key: &str,
@@ -590,7 +601,16 @@ enum ReadSource {
 /// If `open_read_only_if_migrated` returns `Ok(None)` and `turn-ledger.jsonl` is absent,
 /// re-check `open_read_only_if_migrated` once in case migration just committed and retired it.
 fn open_read_source(context: &RuntimeContext) -> Result<ReadSource, String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
+    open_read_source_with_wait(context, true)
+}
+
+fn open_read_source_with_wait(context: &RuntimeContext, wait: bool) -> Result<ReadSource, String> {
+    let open_migrated = if wait {
+        open_read_only_migrated
+    } else {
+        try_open_read_only_migrated
+    };
+    if let Some(conn) = open_migrated(context)? {
         return Ok(ReadSource::Sqlite(conn));
     }
     #[cfg(test)]
@@ -605,7 +625,7 @@ fn open_read_source(context: &RuntimeContext) -> Result<ReadSource, String> {
             crate::runtime::parse_evidence_jsonl(&text, LEGACY_LEDGER_FILE, "回合账本行损坏")?;
         return Ok(ReadSource::LegacyJsonl(records));
     }
-    if let Some(conn) = open_read_only_migrated(context)? {
+    if let Some(conn) = open_migrated(context)? {
         return Ok(ReadSource::Sqlite(conn));
     }
     Ok(ReadSource::LegacyJsonl(Vec::new()))
@@ -1039,7 +1059,10 @@ pub(crate) struct ResetRecord {
 }
 
 fn apply_json_record(context: &RuntimeContext, record: &Value) -> Result<(), String> {
-    let mut conn = open_write(context)?;
+    write_record(open_write(context)?, record)
+}
+
+fn write_record(mut conn: Connection, record: &Value) -> Result<(), String> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_err)?;
@@ -1164,8 +1187,139 @@ pub(crate) fn open_turn_for_epoch_since_reset(
         .map(|t| t.id.clone()))
 }
 
-pub fn record_reset(context: &RuntimeContext, key: &str) -> Result<(), String> {
-    apply_json_record(context, &json!({"k": "reset", "t": now_ms(), "key": key}))
+/// Session resets hold the social gate until the durable fence and token change agree.
+/// Fail before changing the token if either the schema check or the write would block.
+pub fn record_reset(context: &RuntimeContext, key: &str, why: Option<&str>) -> Result<(), String> {
+    let mut record = json!({"k": "reset", "t": now_ms(), "key": key});
+    if let Some(why) = why {
+        record["why"] = json!(why);
+    }
+    write_record(crate::harness::store::try_open_write_connection(context)?, &record)
+}
+
+pub(crate) fn record_session_reset(
+    context: &RuntimeContext,
+    key: &str,
+    floor: i64,
+    clear: Option<(&str, &[String])>,
+) -> Result<(), String> {
+    let mut conn = crate::harness::store::try_open_write_connection(context)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_err)?;
+    apply_json_record_in_tx(&tx, &json!({"k":"reset","t":now_ms(),"key":key}))?;
+    crate::harness::store::verbatim::reset_in_tx(&tx, key, floor, clear).map_err(db_err)?;
+    tx.commit().map_err(db_err)
+}
+
+pub(crate) fn record_global_reset(
+    context: &RuntimeContext,
+    floors: &std::collections::BTreeMap<String, i64>,
+    reset_epoch: &str,
+    why: Option<&str>,
+) -> Result<i64, String> {
+    let mut conn = crate::harness::store::try_open_write_connection(context)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_err)?;
+    let at = now_ms();
+    bump_min_record_at(&tx, at)?;
+    let reset_seq = apply_reset_in_tx(&tx, at, "*", why, None, None)?;
+    let end_reason = why.unwrap_or("socialV2-reset");
+    let mut open_stmt = tx
+        .prepare(
+            "SELECT id FROM turn_ledger_turns
+             WHERE begun_order < ?1 AND state IN ('begun', 'attempted', 'running', 'paused')",
+        )
+        .map_err(db_err)?;
+    let open_ids: Vec<String> = open_stmt
+        .query_map([reset_seq], |r| r.get(0))
+        .map_err(db_err)?
+        .collect::<Result<_, _>>()
+        .map_err(db_err)?;
+    drop(open_stmt);
+    for id in open_ids {
+        apply_json_record_in_tx(
+            &tx,
+            &json!({"k": "ended", "turn": id, "t": at, "outcome": "cancelled", "reason": end_reason}),
+        )?;
+    }
+    for (meta_key, meta_val) in [
+        ("last_global_reset_epoch", reset_epoch.to_string()),
+        ("last_global_reset_seq", reset_seq.to_string()),
+    ] {
+        tx.execute(
+            "INSERT INTO turn_ledger_meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![meta_key, meta_val],
+        )
+        .map_err(db_err)?;
+    }
+    crate::harness::store::verbatim::global_reset_in_tx(&tx, floors).map_err(db_err)?;
+    tx.commit().map_err(db_err)?;
+    Ok(reset_seq)
+}
+
+pub(crate) fn global_reset_committed(
+    context: &RuntimeContext,
+    reset_epoch: &str,
+) -> Result<Option<i64>, String> {
+    global_reset_committed_with(context, reset_epoch, true)
+}
+
+pub(crate) fn try_latest_global_reset(
+    context: &RuntimeContext,
+) -> Result<Option<(i64, String)>, String> {
+    latest_global_reset_with(context, false)
+}
+
+fn latest_global_reset_with(
+    context: &RuntimeContext,
+    wait: bool,
+) -> Result<Option<(i64, String)>, String> {
+    let conn = if wait {
+        open_read_only_migrated(context)?
+    } else {
+        try_open_read_only_migrated(context)?
+    };
+    let Some(conn) = conn else {
+        return Ok(None);
+    };
+    let committed_epoch: Option<String> = conn
+        .query_row(
+            "SELECT value FROM turn_ledger_meta WHERE key='last_global_reset_epoch'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    let Some(epoch) = committed_epoch else {
+        return Ok(None);
+    };
+    let seq_raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM turn_ledger_meta WHERE key='last_global_reset_seq'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    let seq = seq_raw
+        .as_deref()
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(|| STORAGE_ERROR.to_string())?;
+    Ok(Some((seq, epoch)))
+}
+
+fn global_reset_committed_with(
+    context: &RuntimeContext,
+    reset_epoch: &str,
+    wait: bool,
+) -> Result<Option<i64>, String> {
+    let Some((seq, epoch)) = latest_global_reset_with(context, wait)? else {
+        return Ok(None);
+    };
+    Ok((epoch == reset_epoch).then_some(seq))
 }
 
 pub fn record_reset_why(context: &RuntimeContext, key: &str, why: &str) -> Result<(), String> {
@@ -1216,14 +1370,61 @@ pub fn is_reset_of(record: &Value, key: &str) -> bool {
     )
 }
 
+pub(crate) fn reset_count_in_tx(conn: &Connection, key: &str) -> Result<usize, String> {
+    let mut stmt = conn
+        .prepare("SELECT key, policy, mode FROM turn_ledger_resets WHERE key=?1 OR key='*' OR key=?2")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![key, POLICY_RESET], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(db_err)?;
+    let mut count = 0usize;
+    for row in rows {
+        let (r_key, policy_raw, mode) = row.map_err(db_err)?;
+        let policy = policy_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        if is_reset_match(&r_key, policy.as_ref(), mode.as_deref(), key) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 pub fn reset_count(context: &RuntimeContext, key: &str) -> Result<usize, String> {
+    reset_count_with(context, key, true)
+}
+
+pub(crate) fn try_reset_count(context: &RuntimeContext, key: &str) -> Result<usize, String> {
+    reset_count_with(context, key, false)
+}
+
+fn reset_count_with(context: &RuntimeContext, key: &str, wait: bool) -> Result<usize, String> {
+    let records = match open_read_source_with_wait(context, wait)? {
+        ReadSource::Sqlite(conn) => return reset_count_in_tx(&conn, key),
+        ReadSource::LegacyJsonl(records) => records,
+    };
+    Ok(records.iter().filter(|r| is_reset_of(r, key)).count())
+}
+
+pub(crate) fn has_reset_since_ms(
+    context: &RuntimeContext,
+    key: &str,
+    since_ms: i64,
+) -> Result<bool, String> {
     let records = match open_read_source(context)? {
         ReadSource::Sqlite(conn) => {
             let mut stmt = conn
-                .prepare("SELECT key, policy, mode FROM turn_ledger_resets WHERE key=?1 OR key='*' OR key=?2")
+                .prepare(
+                    "SELECT key, policy, mode FROM turn_ledger_resets
+                     WHERE at >= ?1 AND (key=?2 OR key='*' OR key=?3)",
+                )
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map(params![key, POLICY_RESET], |r| {
+                .query_map(params![since_ms, key, POLICY_RESET], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, Option<String>>(1)?,
@@ -1231,19 +1432,20 @@ pub fn reset_count(context: &RuntimeContext, key: &str) -> Result<usize, String>
                     ))
                 })
                 .map_err(db_err)?;
-            let mut count = 0usize;
             for row in rows {
                 let (r_key, policy_raw, mode) = row.map_err(db_err)?;
                 let policy = policy_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
                 if is_reset_match(&r_key, policy.as_ref(), mode.as_deref(), key) {
-                    count += 1;
+                    return Ok(true);
                 }
             }
-            return Ok(count);
+            return Ok(false);
         }
         ReadSource::LegacyJsonl(records) => records,
     };
-    Ok(records.iter().filter(|r| is_reset_of(r, key)).count())
+    Ok(records.iter().any(|r| {
+        r.get("t").and_then(Value::as_i64).is_some_and(|t| t >= since_ms) && is_reset_of(r, key)
+    }))
 }
 
 pub(crate) fn epoch_ended_since(
@@ -1389,15 +1591,30 @@ pub(crate) fn has_ended_hold(
     }))
 }
 
+#[cfg(test)]
 pub(crate) fn record_held(
     context: &RuntimeContext,
     key: &str,
     inbound: &[String],
 ) -> Result<(), String> {
+    record_held_checked(context, key, inbound, None)
+}
+
+pub(crate) fn record_held_checked(
+    context: &RuntimeContext,
+    key: &str,
+    inbound: &[String],
+    expected_resets: Option<usize>,
+) -> Result<(), String> {
     let mut conn = open_write(context)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_err)?;
+    if let Some(expected) = expected_resets {
+        if reset_count_in_tx(&tx, key)? != expected {
+            return Err(ADMISSION_RESET_STALE_ERR.to_string());
+        }
+    }
     let at = now_ms();
     bump_min_record_at(&tx, at)?;
     for event_key in inbound {
@@ -1804,7 +2021,7 @@ pub(crate) fn restore_live_snapshot(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_err)?;
-    crate::harness::store::ensure_v3_schema_in_tx(&tx)?;
+    crate::harness::store::ensure_schema_in_tx(&tx)?;
     tx.execute_batch(
         "DELETE FROM turn_ledger_notes;
          DELETE FROM turn_ledger_attempts;
@@ -2397,8 +2614,11 @@ pub struct Recorder {
     pub key: String,
 }
 
+pub(crate) const ADMISSION_RESET_STALE_ERR: &str = "turn admission reset epoch changed";
+
 impl Recorder {
     /// Write `begun`. Fails closed: without a durable record the turn must not start.
+    #[cfg(test)]
     pub fn begin(
         context: &RuntimeContext,
         key: &str,
@@ -2408,13 +2628,28 @@ impl Recorder {
         inbound: &[String],
         resumed_from: Option<&str>,
     ) -> Result<Self, String> {
-        Self::begin_record(
+        Self::begin_with_admission(context, key, backend, reason, epoch, inbound, resumed_from, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_with_admission(
+        context: &RuntimeContext,
+        key: &str,
+        backend: &str,
+        reason: &str,
+        epoch: &str,
+        inbound: &[String],
+        resumed_from: Option<&str>,
+        expected_resets: Option<usize>,
+    ) -> Result<Self, String> {
+        Self::begin_record_checked(
             context,
             key,
             json!({
                 "backend": backend, "reason": reason, "epoch": epoch, "inbound": inbound,
                 "resumedFrom": resumed_from,
             }),
+            expected_resets,
         )
     }
 
@@ -2426,23 +2661,52 @@ impl Recorder {
         epoch: &str,
         inbound: &[String],
     ) -> Result<Self, String> {
-        Self::begin_record(
+        Self::begin_reserved2_with_admission(context, key, backend, reason, epoch, inbound, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_reserved2_with_admission(
+        context: &RuntimeContext,
+        key: &str,
+        backend: &str,
+        reason: &str,
+        epoch: &str,
+        inbound: &[String],
+        expected_resets: Option<usize>,
+    ) -> Result<Self, String> {
+        Self::begin_record_checked(
             context,
             key,
             json!({
                 "backend": backend, "reason": reason, "epoch": epoch, "inbound": inbound,
                 "resumedFrom": null, "mode": crate::config::Mode::Mimic,
             }),
+            expected_resets,
         )
     }
 
-    fn begin_record(context: &RuntimeContext, key: &str, mut record: Value) -> Result<Self, String> {
+    fn begin_record_checked(
+        context: &RuntimeContext,
+        key: &str,
+        mut record: Value,
+        expected_resets: Option<usize>,
+    ) -> Result<Self, String> {
         let id = mint_id("turn-");
         record["k"] = json!("begun");
         record["turn"] = json!(&id);
         record["t"] = json!(now_ms());
         record["key"] = json!(key);
-        apply_json_record(context, &record)?;
+        let mut conn = open_write(context)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        if let Some(expected) = expected_resets {
+            if reset_count_in_tx(&tx, key)? != expected {
+                return Err(ADMISSION_RESET_STALE_ERR.to_string());
+            }
+        }
+        apply_json_record_in_tx(&tx, &record)?;
+        tx.commit().map_err(db_err)?;
         Ok(Self {
             context: context.clone(),
             id,

@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConsoleProvider } from '../stores/consoleStore';
 import { ConversationInspector } from './ConversationInspector';
+import { ConfirmModal } from './Primitives';
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -126,9 +127,6 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
         }
         if (url.startsWith('/api/socialV2/initial-prompt')) {
           return jsonResponse({ ok: true, exists: false, text: '', maxChars: 2000, writable: true });
-        }
-        if (url.startsWith('/api/socialV2/memory?')) {
-          return jsonResponse({ ok: true, raw: { activeTopics: [], pendingThoughts: [], memberImpressions: {} } });
         }
         if (url === '/api/settings/models') {
           return jsonResponse({ ok: true, routes: [], conversations: [] });
@@ -291,9 +289,6 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
         if (url.startsWith('/api/socialV2/initial-prompt')) {
           return jsonResponse({ ok: true, exists: false, text: '', maxChars: 2000, writable: true });
         }
-        if (url.startsWith('/api/socialV2/memory?')) {
-          return jsonResponse({ ok: true, raw: { activeTopics: [], pendingThoughts: [], memberImpressions: {} } });
-        }
         if (url === '/api/settings/models') {
           return jsonResponse({ ok: true, routes: [], conversations: [] });
         }
@@ -383,9 +378,6 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
         }
         if (url.startsWith('/api/socialV2/initial-prompt')) {
           return jsonResponse({ ok: true, exists: false, text: '', maxChars: 2000, writable: true });
-        }
-        if (url.startsWith('/api/socialV2/memory?')) {
-          return jsonResponse({ ok: true, raw: { activeTopics: [], pendingThoughts: [], memberImpressions: {} } });
         }
         if (url === '/api/settings/models') {
           return jsonResponse({ ok: true, routes: [], conversations: [] });
@@ -499,9 +491,6 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
         if (url.startsWith('/api/socialV2/initial-prompt')) {
           return jsonResponse({ ok: true, exists: false, text: '', maxChars: 2000, writable: true });
         }
-        if (url.startsWith('/api/socialV2/memory?')) {
-          return jsonResponse({ ok: true, raw: { activeTopics: [], pendingThoughts: [], memberImpressions: {} } });
-        }
         if (url === '/api/personas') {
           return jsonResponse({ ok: true, personas: [], overrides: {} });
         }
@@ -547,5 +536,75 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
     expect(selectGlobal.value).toBe('');
     expect(selectGlobal.options[0].text).toContain('跟随全局首选：backup');
     expect(screen.getByText(/当前生效来源：全局首选（harness\.firstRoute = backup）/)).toBeInTheDocument();
+  });
+});
+
+describe('ConversationInspector history', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('requires confirmation for one conversation, preserves failures and distinguishes reset', async () => {
+    const requests: Array<{ path: string; method?: string; body: unknown }> = [];
+    let busy = true;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input, init) => {
+        const path = input.toString();
+        if (path === '/api/auth/status') {
+          return jsonResponse({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
+        }
+        if (path.startsWith('/api/session/')) {
+          requests.push({ path, method: init?.method, body: JSON.parse(String(init?.body)) });
+          if (busy) {
+            return new Response(JSON.stringify({ ok: false, error: '聊天记录库暂时不可用' }), {
+              status: 503,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return jsonResponse({ ok: true, key: 'group:10001' });
+        }
+        return jsonResponse({
+          ok: true, sessions: [], turns: [], paused: [], gaps: [], batches: [], pending: [],
+          conversations: [], routes: [], personas: [], overrides: {}, settings: [],
+        });
+      }),
+    );
+    const user = userEvent.setup();
+    render(
+      <ConsoleProvider>
+        <ConversationInspector conversationKey="group:10001" />
+        <ConfirmModal />
+      </ConsoleProvider>,
+    );
+
+    await user.click(await screen.findByRole('tab', { name: '恢复与队列' }));
+    const clear = await screen.findByRole('button', { name: '清除本地聊天记录' });
+    await user.click(clear);
+    expect(await screen.findByText('清除 group:10001 的本地聊天记录？')).toBeInTheDocument();
+    expect(screen.getByText(/旧的完整备份/)).toHaveTextContent('记忆');
+    expect(requests).toHaveLength(0);
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    expect(requests).toHaveLength(0);
+    await user.click(clear);
+    await user.click(await screen.findByRole('button', { name: '确认清除' }));
+    expect(await screen.findByText(/聊天记录库暂时不可用/)).toBeInTheDocument();
+    busy = false;
+    await user.click(await screen.findByRole('button', { name: '确认清除' }));
+    await waitFor(() => expect(screen.queryByText('确认清除')).not.toBeInTheDocument());
+    const request = {
+      path: '/api/session/clear-history',
+      method: 'POST',
+      body: { key: 'group:10001', confirm: true },
+    };
+    expect(requests).toEqual([request, request]);
+    await user.click(screen.getByRole('button', { name: '重置当前会话' }));
+    expect(await screen.findByText(/仍会保留/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '确认重置' }));
+    await waitFor(() => expect(requests.at(-1)).toEqual({
+      path: '/api/session/reset',
+      method: 'POST',
+      body: { key: 'group:10001' },
+    }));
   });
 });

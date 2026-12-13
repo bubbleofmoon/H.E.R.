@@ -644,16 +644,10 @@ pub fn delete(context: &RuntimeContext, body: &Value, authority: Authority<'_>) 
 
 pub fn assign(context: &RuntimeContext, body: &Value, authority: Authority<'_>) -> Result<Value, Failure> {
     let (target, wanted) = assignment(body)?;
-    let mut keys: Vec<String> = crate::session_map::all(context)
+    let keys: Vec<_> = crate::social_state::live_sessions(context)
         .map_err(|error| (503, error))?
-        .into_iter()
-        .map(|(key, _)| key)
+        .into_keys()
         .collect();
-    for key in crate::harness::conversations(context).map_err(|error| (503, error))? {
-        if !keys.contains(&key) {
-            keys.push(key);
-        }
-    }
     // Every conversation whose persona changed, plus any whose earlier re-brief failed, is due:
     // `rebriefDue` {key: stamp} survives a failed or interrupted re-brief, so any later assignment
     // (repeating the same one included) re-runs it.
@@ -729,7 +723,7 @@ pub fn assign(context: &RuntimeContext, body: &Value, authority: Authority<'_>) 
                 rebriefed.push(key.clone());
                 settled.push(key);
             }
-            // No mapped session or a changed epoch: the next wake starts a fresh briefing anyway.
+            // No completed wake for the active epoch: the next wake starts a fresh briefing anyway.
             Ok(false) => settled.push(key),
             Err(error) => failed.push(json!({"conversation": key, "error": error})),
         }
@@ -748,28 +742,14 @@ pub fn assign(context: &RuntimeContext, body: &Value, authority: Authority<'_>) 
         "rebriefed": rebriefed, "rebriefFailed": failed}))
 }
 
-/// A switch starts a new briefing generation in the conversation's current session the way a
-/// compaction does (`briefing_delivery::next_generation`): its next wake carries a full briefing;
-/// memory and history stay. Without a mapped session the next wake starts a fresh one anyway.
-pub(crate) fn rebrief(context: &RuntimeContext, key: &str) -> Result<bool, String> {
-    let Some(epoch) = crate::conversation_state::read_agent_token(context, key)? else {
+/// The next wake compares its installed identity with the approved persona and starts a
+/// full briefing generation on a change. Here we count only completed, current sessions.
+fn rebrief(context: &RuntimeContext, key: &str) -> Result<bool, String> {
+    let _social = crate::conversation_state::acquire(context).map_err(|(_, e)| e)?;
+    let Some(token) = crate::conversation_state::read_agent_token(context, key)? else {
         return Ok(false);
     };
-    if let Some(sid) = crate::session_map::lookup(context, key)? {
-        return crate::session_map::update_context(
-            context,
-            key,
-            &sid,
-            &epoch,
-            crate::briefing_delivery::next_generation,
-        );
-    }
-    let _social = crate::conversation_state::acquire(context).map_err(|(_, e)| e)?;
-    if crate::conversation_state::read_agent_token(context, key)?.as_deref() != Some(epoch.as_str())
-    {
-        return Ok(false);
-    }
-    crate::harness::has_briefing(context, key, &crate::send_outbox::token_epoch(&epoch))
+    crate::harness::has_briefing(context, key, &crate::social_state::generation(&token))
 }
 
 /// `{default: id|null}` or `{conversation: key, persona: id|null}`.
@@ -929,7 +909,7 @@ pub(crate) enum PersonaLookup {
 
 /// Formats `【人设】<name>\n<body>\n\n` with UTF-16 truncation at `limit`.
 pub(crate) fn format_block(name: &str, body: &str, limit: usize) -> String {
-    let body = crate::social_mem::truncate_text(body, limit as i64);
+    let body = crate::text_util::truncate_text(body, limit as i64);
     format!("【人设】{name}\n{body}\n\n")
 }
 
@@ -1371,29 +1351,6 @@ pub(crate) fn rollback_to_version(
     })
 }
 
-/// Triggers `rebrief` for every mapped/harness conversation currently assigned `persona_id`.
-/// Must be called with NO `personas.lock` or `evolution.db` write transaction held.
-pub(crate) fn rebrief_persona_conversations(context: &RuntimeContext, persona_id: &str) {
-    let Ok(doc) = load(context) else {
-        return;
-    };
-    let mut keys: Vec<String> = crate::session_map::all(context)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(key, _)| key)
-        .collect();
-    for key in crate::harness::conversations(context).unwrap_or_default() {
-        if !keys.contains(&key) {
-            keys.push(key);
-        }
-    }
-    for key in keys {
-        if effective_id(&doc, &key).as_deref() == Some(persona_id) {
-            let _ = rebrief(context, &key);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
@@ -1487,23 +1444,64 @@ mod tests {
     }
 
     #[test]
+    fn assignment_ignores_historical_sessions_and_refuses_unreadable_live_inventory() {
+        let (root, context) = fixture("live-assignment");
+        let root = crate::runtime::tests::FixtureRoot(root);
+        let id = new_id(super::create(&context, &json!({"name":"甲","core":"核心。"}), open()).unwrap());
+        super::approve(&context, &json!({"id":id,"version":1}), open()).unwrap();
+        crate::harness::store::seed_session(&context, "group:1", "retired", "old-token");
+        std::fs::write(root.0.join("data/sessions.json"), b"{broken").unwrap();
+        std::fs::create_dir_all(root.0.join("data/locks/sessions.lock")).unwrap();
+        let assigned = super::assign(&context, &json!({"default": id}), open()).unwrap();
+        assert_eq!(assigned["rebriefed"], json!([]));
+        assert_eq!(assigned["rebriefFailed"], json!([]));
+        assert_eq!(std::fs::read(root.0.join("data/sessions.json")).unwrap(), b"{broken");
+        std::fs::write(root.0.join("data/conversations.db"), b"invalid inventory").unwrap();
+        let refused = super::assign(&context, &json!({"default": null}), open()).unwrap_err();
+        assert_eq!(refused.0, 503);
+        assert_eq!(super::list(&context).unwrap()["default"], id);
+    }
+
+    #[test]
+    fn rebrief_refuses_a_busy_inventory_without_waiting_under_the_social_gate() {
+        let (root, context) = fixture("rebrief-busy");
+        let root = crate::runtime::tests::FixtureRoot(root);
+        let epoch = crate::social_state::generation("fixture-epoch");
+        let record = crate::briefing_delivery::fresh("group:1", &epoch);
+        crate::harness::store::seed_completed_briefing(&context, &record);
+        let db = rusqlite::Connection::open(root.0.join("data/conversations.db")).unwrap();
+        db.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE").unwrap();
+        let start = std::time::Instant::now();
+        let result = super::rebrief(&context, "group:1");
+        let elapsed = start.elapsed();
+        db.execute_batch("ROLLBACK").unwrap();
+        drop(db);
+        assert!(result.is_err());
+        assert!(elapsed < std::time::Duration::from_secs(2), "rebrief queued under the social gate for {elapsed:?}");
+        assert!(super::rebrief(&context, "group:1").unwrap());
+    }
+
+    #[test]
     fn a_failed_rebrief_stays_due_and_repeating_the_assignment_retries_it() {
         let (root, context) = fixture("rebrief");
         let id = new_id(super::create(&context, &json!({"name": "甲", "core": "核心。"}), open()).unwrap());
         super::approve(&context, &json!({"id": id, "version": 1}), open()).unwrap();
-        crate::session_map::bind(&context, "group:1", "sid-1", None).unwrap();
+        let epoch = crate::social_state::generation("fixture-epoch");
+        let mut record = crate::briefing_delivery::fresh("group:1", &epoch);
+        record["installed"] = json!({"generation":0});
+        record["fullSeq"] = json!(1);
+        crate::harness::store::seed_completed_briefing(&context, &record);
         // The social gate stays busy longer than a re-brief waits: the assignment is saved, its re-brief fails.
         let held = crate::social_state::acquire_gate(&context).unwrap();
         let first = super::assign(&context, &json!({"default": id}), open()).unwrap();
         drop(held);
         assert_eq!(first["rebriefFailed"][0]["conversation"], "group:1", "{first}");
         assert_eq!(super::list(&context).unwrap()["rebriefDue"], json!(["group:1"]));
-        let generation = || crate::session_map::context_record(&context, "group:1", "sid-1", "fixture-epoch").unwrap()["generation"].clone();
-        assert_eq!(generation(), json!(0));
+        assert!(crate::harness::has_briefing(&context, "group:1", &epoch).unwrap());
         // The same assignment changes nothing, yet re-runs the re-brief that is still due.
         let again = super::assign(&context, &json!({"default": id}), open()).unwrap();
         assert_eq!(again["rebriefed"], json!(["group:1"]), "{again}");
-        assert_eq!(generation(), json!(1));
+        assert_eq!(crate::social_state::token(&context, "group:1").unwrap().as_deref(), Some("fixture-epoch"));
         assert_eq!(super::list(&context).unwrap()["rebriefDue"], json!([]));
         let _ = std::fs::remove_dir_all(root);
     }

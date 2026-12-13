@@ -4,7 +4,6 @@ use super::hygiene::{
     self, conv_scope_kind, ParsedCard, ParsedCardEvidence, ParsedCardNote, ParsedEvent,
     ParsedMemory,
 };
-use crate::conversation_state::ConversationState;
 use crate::harness::one_shot::OneShot;
 use crate::memory::{
     ActiveMemoryRecord, CardEvidenceInput, DigestCardWrite, DigestCursor, DigestMemorySupersession,
@@ -151,7 +150,7 @@ impl<'a> Digest<'a> {
             return Ok(Outcome::TokenCapReached);
         }
         let verified_cards = self.verify_existing_cards(key)?;
-        let input = self.append_card_context(&batch.input, key, &verified_cards, max_chars);
+        let input = self.append_card_context(&batch.input, &verified_cards, max_chars);
         if hold.held() { return Err(DigestError::Cancelled); }
         let system_prompt = crate::playbook::active_digest_prompt(self.context);
         let answer = self.model.complete_with_usage(&system_prompt, &input).map_err(|error| DigestError::Model(error.0));
@@ -257,9 +256,6 @@ impl<'a> Digest<'a> {
             Some(written) => Outcome::Written { through: batch.through, memories: written.len() },
             None => return Ok(Outcome::Quiet),
         };
-        // CRITICAL LOCK ORDER: memory.db write tx is committed and dropped before acquiring
-        // locks/social-v2.lock to consolidate promoted memberImpressions.
-        self.consolidate_member_impressions(key, &reader, &batch.evidence_messages)?;
         Ok(outcome)
     }
 }
@@ -359,12 +355,10 @@ impl Digest<'_> {
     fn append_card_context(
         &self,
         base_input: &str,
-        key: &str,
         verified_cards: &[VerifiedCardState],
         max_chars: usize,
     ) -> String {
-        let short_term = evidence::short_term_impressions(self.context, key);
-        if verified_cards.is_empty() && short_term.is_empty() {
+        if verified_cards.is_empty() {
             return base_input.to_string();
         }
         let view = crate::model_view::with_blacklist(self.context, self.cfg);
@@ -389,14 +383,6 @@ impl Digest<'_> {
             if !kept_lines.is_empty() {
                 lines.push(format!("- {}: {}", vc.card.card.person_id, kept_lines.join(" / ")));
             }
-        }
-        for (name, traits) in short_term {
-            let clean_name = crate::model_view::strip_from_model_text(&name, &view);
-            let clean_traits: Vec<String> = traits
-                .into_iter()
-                .map(|t| crate::model_view::strip_from_model_text(&t, &view))
-                .collect();
-            lines.push(format!("- 近期印象 {clean_name}: {}", clean_traits.join("、")));
         }
         if lines.is_empty() {
             return base_input.to_string();
@@ -668,93 +654,6 @@ impl Digest<'_> {
             });
         }
         plans
-    }
-
-    /// Fold/prune short-term `memberImpressions` in `social-v2.json` for members that now have an
-    /// active versioned `impression_card` in `memory.db`, preserving `activeTopics` and
-    /// `pendingThoughts` intact. Must only run after `memory.db` write tx has committed & dropped.
-    fn consolidate_member_impressions(
-        &self,
-        key: &str,
-        reader: &her_memory::Reader<'_>,
-        batch_messages: &[evidence::EvidenceMessage],
-    ) -> Result<(), DigestError> {
-        let visible = reader.visible_cards().map_err(|_| DigestError::Storage)?;
-        let promoted_ids: HashSet<String> = visible
-            .into_iter()
-            .filter(|vc| vc.card.scope == key && vc.version.status == "active")
-            .map(|vc| vc.card.person_id)
-            .collect();
-        if promoted_ids.is_empty() {
-            return Ok(());
-        }
-        let state = ConversationState::for_runtime(self.context);
-        let Ok(Some(preview)) = state.read(key) else {
-            return Ok(());
-        };
-        if preview.impressions().is_empty() {
-            return Ok(());
-        }
-        let mut batch_aliases: HashSet<String> = HashSet::new();
-        for m in batch_messages {
-            if promoted_ids.contains(&m.person_id) {
-                batch_aliases.insert(m.speaker.clone());
-            }
-        }
-        let _ = state
-            .update_existing(key, |conv| {
-                if conv.impressions().is_empty() {
-                    return Ok(());
-                }
-                let mut aliases = batch_aliases.clone();
-                if let Some(recent) = conv.field("recentMessages").and_then(Value::as_array) {
-                    for msg in recent {
-                        let uid = msg
-                            .get("userId")
-                            .and_then(|v| {
-                                v.as_str()
-                                    .map(str::trim)
-                                    .map(str::to_string)
-                                    .or_else(|| v.as_i64().map(|n| n.to_string()))
-                            })
-                            .unwrap_or_default();
-                        if !uid.is_empty() && promoted_ids.contains(&uid) {
-                            if let Some(sender) = msg
-                                .get("sender")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                aliases.insert(sender.to_string());
-                            }
-                        }
-                    }
-                }
-                for msg in conv.unread() {
-                    if let Some(uid) = msg.user_id_scalar() {
-                        if promoted_ids.contains(&uid) {
-                            if let Some(sender) = msg.sender().map(str::trim).filter(|s| !s.is_empty()) {
-                                aliases.insert(sender.to_string());
-                            }
-                        }
-                    }
-                }
-                let to_remove: Vec<String> = conv
-                    .impressions()
-                    .keys()
-                    .filter(|k| promoted_ids.contains(*k) || aliases.contains(*k))
-                    .cloned()
-                    .collect();
-                if !to_remove.is_empty() {
-                    let impressions = conv.impressions_mut();
-                    for k in to_remove {
-                        impressions.shift_remove(&k);
-                    }
-                }
-                Ok(())
-            })
-            .map_err(|_| DigestError::Storage)?;
-        Ok(())
     }
 }
 

@@ -26,7 +26,7 @@ pub(crate) use crate::conversation_state::token_epoch;
 #[cfg(test)]
 pub(crate) use crate::conversation_state::token_epoch_matches;
 
-use crate::runtime::{RuntimeArea, RuntimeContext};
+use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 
 /// Relative name inside the selected runtime data area.
 pub const ISOLATED_OUTBOX_FILE: &str = "send-outbox.jsonl";
@@ -51,6 +51,16 @@ pub fn read_records(context: &RuntimeContext) -> Result<Vec<Value>, String> {
 /// `conversations.db` `BEGIN IMMEDIATE`) and scheduler/cancellation hot paths must not wait here.
 pub fn read_records_waiting(context: &RuntimeContext) -> Result<Vec<Value>, String> {
     read_records_in(context, true)
+}
+
+/// Hint-only metadata stamp for `send-outbox.jsonl`. Never treated as proof that no
+/// concurrent append occurred within identical timestamp resolution.
+pub(crate) fn file_stamp(context: &RuntimeContext) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let path = context
+        .resolve_path(RuntimeArea::Data, ISOLATED_OUTBOX_FILE, PathIntent::ReadOptionalFile)
+        .ok()?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
 }
 
 fn read_records_in(context: &RuntimeContext, wait: bool) -> Result<Vec<Value>, String> {

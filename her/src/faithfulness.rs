@@ -676,14 +676,6 @@ fn setup_scenario_runtime(
 
     let key = scenario_conversation_key(scenario);
     let unread = build_scenario_messages(scenario);
-    let active_topics: Vec<Value> = (0..scenario.filler_rounds)
-        .map(|i| {
-            json!({
-                "text": format!("历史背景话题 {}：关于城市骑行、周末读书和晚餐菜谱的漫长讨论内容。", i + 1),
-                "lastMentionAt": 100 + i as i64
-            })
-        })
-        .collect();
     let max_seq = unread
         .iter()
         .filter_map(|m| m.get("seq").and_then(Value::as_i64))
@@ -694,7 +686,6 @@ fn setup_scenario_runtime(
             key.clone(): {
                 "unread": unread,
                 "recentMessages": [],
-                "activeTopics": active_topics,
                 "bootstrapSent": true,
                 "lastUnreadSeq": max_seq,
                 "lastReadThroughSeq": 0,
@@ -1250,11 +1241,11 @@ async fn run_single_scenario(
         .unwrap_or("");
 
     let limit = crate::prompt::role_inject_limit(&cfg);
-    let expected_core = crate::social_mem::truncate_text(core, limit as i64);
+    let expected_core = crate::text_util::truncate_text(core, limit as i64);
     let expected_compact = compact
         .map(str::trim)
         .filter(|c| !c.is_empty())
-        .map(|c| crate::social_mem::truncate_text(c, limit as i64));
+        .map(|c| crate::text_util::truncate_text(c, limit as i64));
 
     let mut obs = evaluate_captured_request(
         scenario,
@@ -1959,7 +1950,6 @@ mod tests {
                 max_unexpected_deferrals: 0,
                 max_duplicate_recalls_per_gen: 0,
                 max_recalled_items_per_turn: 5,
-                require_strict_recall_gain_over_legacy: true,
             })
         );
         assert!(corpus.scenarios.len() >= 10);

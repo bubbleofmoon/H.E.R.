@@ -608,64 +608,12 @@ fn collect_memory_queries(events: &[ReplayEvent], social: &Value) -> Vec<(String
     queries
 }
 
-fn normalize_unit_f32(vec: &[f32]) -> Option<Vec<f32>> {
-    if vec.is_empty() || vec.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let norm_sq: f64 = vec.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-    if norm_sq <= 0.0 || !norm_sq.is_finite() {
-        return None;
-    }
-    let inv = (1.0 / norm_sq.sqrt()) as f32;
-    Some(vec.iter().map(|&v| v * inv).collect())
-}
-
-fn load_cached_embeddings(conn: &rusqlite::Connection) -> Vec<Vec<f32>> {
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT e.embedding
-         FROM memory_embedding_cache e
-         JOIN memory m ON m.id = e.memory_id
-         WHERE length(e.embedding) >= 4 AND length(e.embedding) % 4 = 0
-         ORDER BY e.memory_id ASC
-         LIMIT 64",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0)) else {
-        return Vec::new();
-    };
-    let mut expected_dim: Option<usize> = None;
-    let mut out = Vec::new();
-    for blob in rows.flatten() {
-        if blob.len() < 4 || blob.len() % 4 != 0 {
-            continue;
-        }
-        let raw: Vec<f32> = blob
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_ne_bytes(*c))
-            .collect();
-        let Some(unit) = normalize_unit_f32(&raw) else {
-            continue;
-        };
-        match expected_dim {
-            None => {
-                expected_dim = Some(unit.len());
-                out.push(unit);
-            }
-            Some(dim) if unit.len() == dim => out.push(unit),
-            Some(_) => {}
-        }
-    }
-    out
-}
-
 fn sweep_memory(
     root: &Path,
     queries: &[(String, String)],
     cfg: &Value,
     events: &[ReplayEvent],
+    spec: Option<&her_memory::DenseModelSpec>,
 ) -> Result<(bool, bool, Vec<MemorySweepPoint>), String> {
     let Some(conn) = crate::memory::open_read_only_at_root(root)? else {
         return Ok((false, false, Vec::new()));
@@ -673,12 +621,21 @@ fn sweep_memory(
     let max_mem_created: i64 = conn
         .query_row("SELECT COALESCE(MAX(created_at), 0) FROM memory", [], |r| r.get(0))
         .unwrap_or(0);
-    let cached_embeddings = load_cached_embeddings(&conn);
-    let dense_evaluated = !cached_embeddings.is_empty();
     let max_event_ts = events.iter().map(|e| e.received_ms).max().unwrap_or(0);
     let reference_now_ms = max_mem_created.max(max_event_ts);
     let owner = crate::social_state::owner_conversation(cfg);
     let store = MemoryStore::from_connection(conn, owner);
+    let mut probes = HashMap::new();
+    if let Some(spec) = spec {
+        for key in queries.iter().map(|(key, _)| key).collect::<BTreeSet<_>>() {
+            let visible = store.for_reader(key).cached_probes(spec, MAX_MEMORY_QUERIES)
+                .map_err(|e| format!("read scoped cached probes: {e}"))?;
+            if !visible.is_empty() {
+                probes.insert(key, visible);
+            }
+        }
+    }
+    let dense_evaluated = !probes.is_empty();
 
     let distances = [0.18, 0.22, 0.28];
     let rank_offsets = [10.0, 60.0];
@@ -708,11 +665,7 @@ fn sweep_memory(
 
                     for (q_idx, (conv_key, query)) in queries.iter().enumerate() {
                         let reader = store.for_reader(conv_key);
-                        let probe = if dense_evaluated {
-                            Some(cached_embeddings[q_idx % cached_embeddings.len()].as_slice())
-                        } else {
-                            None
-                        };
+                        let probe = probes.get(conv_key).map(|v| &v[q_idx % v.len()]);
                         let hits =
                             recall_with_config(&reader, query, None, probe, max_items, &[], &config)
                                 .map_err(|e| format!("memory recall sweep failed: {e}"))?;
@@ -763,6 +716,15 @@ fn sweep_memory(
 
 /// Executes deterministic offline parameter sweeps read-only over the snapshot at `root`.
 pub fn run_sweep(root: &Path, scope: SweepScope, seed: u64) -> Result<DreamSweepReport, String> {
+    run_sweep_with_spec(root, scope, seed, crate::memory::selected_dense_spec().as_ref())
+}
+
+fn run_sweep_with_spec(
+    root: &Path,
+    scope: SweepScope,
+    seed: u64,
+    spec: Option<&her_memory::DenseModelSpec>,
+) -> Result<DreamSweepReport, String> {
     let canonical = validate_eval_root(root)?;
     let cfg = load_effective_config_readonly(&canonical)?;
     let social =
@@ -783,7 +745,7 @@ pub fn run_sweep(root: &Path, scope: SweepScope, seed: u64) -> Result<DreamSweep
     };
     let (memory_db_present, dense_evaluated, memory_sweep) =
         if matches!(scope, SweepScope::All | SweepScope::Memory) {
-            sweep_memory(&canonical, &memory_queries, &cfg, &events)?
+            sweep_memory(&canonical, &memory_queries, &cfg, &events, spec)?
         } else {
             (false, false, Vec::new())
         };
@@ -1074,7 +1036,7 @@ mod tests {
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
         }
 
-        // Seed memory_embedding_cache with normalized 512-d vectors at distinct cosine distances
+        // Seed memory_embedding_cache with normalized 384-d vectors at distinct cosine distances
         // from e0 = (1, 0, ...) so max_distance 0.18 vs 0.28 must admit different memories.
         {
             let conn = her_memory::prepare_connection(
@@ -1106,9 +1068,9 @@ mod tests {
                 .unwrap();
                 extra_ids.push(id);
             }
-            let model = [1u8; 32];
+            let model = her_memory::MULTILINGUAL_E5_SMALL.fingerprint();
             let encode_unit = |cos_theta: f32| -> Vec<u8> {
-                let mut v = vec![0.0f32; 512];
+                let mut v = vec![0.0f32; 384];
                 v[0] = cos_theta;
                 v[1] = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
                 v.into_iter().flat_map(f32::to_ne_bytes).collect()
@@ -1128,7 +1090,7 @@ mod tests {
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
         }
 
-        let report = run_sweep(&root, SweepScope::All, 777).unwrap();
+        let report = run_sweep_with_spec(&root, SweepScope::All, 777, Some(&her_memory::MULTILINGUAL_E5_SMALL)).unwrap();
         // 5 inbound events + 1 conversations.db event => >= 6.
         assert!(
             report.wake_events_replayed >= 6,

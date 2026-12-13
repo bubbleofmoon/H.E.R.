@@ -7,9 +7,14 @@ use rusqlite::{
 };
 use serde_json::{json, Value};
 use std::sync::Mutex;
+use std::time::Duration;
 
 pub(crate) const DB: &str = "conversations.db";
-pub(crate) const SCHEMA_VERSION: i64 = 3;
+pub(crate) mod verbatim;
+
+pub(crate) const LEDGER_VERSION: i64 = 3;
+pub(crate) const SCHEMA_VERSION: i64 = 4;
+const BUSY_WAIT: Duration = Duration::from_secs(5);
 const STORAGE_ERROR: &str = "harness conversation storage is unavailable";
 const UNSUPPORTED_VERSION_ERROR: &str = "unsupported harness conversation database version";
 
@@ -18,6 +23,8 @@ const UNSUPPORTED_VERSION_ERROR: &str = "unsupported harness conversation databa
 pub(crate) struct Round {
     pub through: i64,
     pub messages: Vec<ChatMessage>,
+    /// Typed receipts parallel to the message facts. A reassembly replaces both.
+    pub pieces: Vec<Vec<super::history::anchor::Piece>>,
 }
 
 /// What an admission replays (`Store::admit`): the newest checkpoint's summary and the completed turns after it.
@@ -28,6 +35,7 @@ pub(crate) struct History {
     pub attempt: String,
     /// The summary the session's newest checkpoint carries (`None`: no checkpoint, or one without a summary).
     pub summary: Option<String>,
+    pub anchors: Vec<verbatim::read::Anchor>,
     /// The completed turns after that checkpoint, oldest first.
     pub rounds: Vec<Round>,
     /// When the session's last turn ended (ms): the idle start of the idle rotation check. `None`: none ended yet.
@@ -51,7 +59,42 @@ pub(crate) struct Store {
     conn: Mutex<Connection>,
 }
 
-pub(crate) fn ensure_v3_schema_in_tx(tx: &Transaction<'_>) -> Result<(), String> {
+#[cfg(test)]
+pub(crate) fn seed_session(context: &RuntimeContext, key: &str, id: &str, token: &str) {
+    let store = Store::open(context).unwrap();
+    let conn = store.conn.lock().unwrap();
+    conn.execute(
+        "INSERT INTO sessions(id, conversation, generation) VALUES(?1, ?2, ?3)",
+        params![id, key, crate::social_state::generation(token)],
+    ).unwrap();
+}
+
+/// Persist a synthetic completed wake using the same SQLite generation and append-only
+/// event format as Harness admission. Pending and failed assemblies never enter history.
+#[cfg(test)]
+pub(crate) fn seed_completed_briefing(context: &RuntimeContext, record: &Value) {
+    let key = record["sid"].as_str().unwrap();
+    let generation = record["epoch"].as_str().unwrap();
+    let mut conn = open_write_connection(context).unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute(
+        "INSERT OR IGNORE INTO sessions(id, conversation, generation) VALUES(?1, ?2, ?3)",
+        params![crate::turn_ledger::mint_id("fixture-"), key, generation],
+    ).unwrap();
+    let session: String = tx.query_row(
+        "SELECT id FROM sessions WHERE conversation=?1 AND generation=?2",
+        params![key, generation], |r| r.get(0),
+    ).unwrap();
+    let turn = crate::turn_ledger::mint_id("wake-");
+    tx.execute(
+        "INSERT INTO turns(id,session_id,conversation,profile,state,begun_ms,ended_ms) VALUES(?1,?2,?3,'reserved2','completed',1,2)",
+        params![turn,session,key],
+    ).unwrap();
+    append(&[], &tx, &session, &turn, None, "wake_briefing", record.clone()).unwrap();
+    tx.commit().unwrap();
+}
+
+pub(crate) fn ensure_schema_in_tx(tx: &Transaction<'_>) -> Result<(), String> {
     let version: i64 = tx
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|_| STORAGE_ERROR)?;
@@ -194,28 +237,78 @@ pub(crate) fn ensure_v3_schema_in_tx(tx: &Transaction<'_>) -> Result<(), String>
         )
         .map_err(|_| STORAGE_ERROR)?;
     }
+    if version < 4 {
+        verbatim::create_schema(tx).map_err(|_| STORAGE_ERROR)?;
+    }
     Ok(())
 }
 
 /// Write-capable connection to `data/conversations.db` (WAL, `synchronous=FULL`, `foreign_keys=ON`,
-/// `busy_timeout=5000`, `SQLITE_OPEN_NOFOLLOW`). Upgrades schema to v3 inside `BEGIN IMMEDIATE`,
+/// `busy_timeout=5000`, `SQLITE_OPEN_NOFOLLOW`). Upgrades schema to v4 inside `BEGIN IMMEDIATE`,
 /// imports legacy `turn-ledger.jsonl` / `recovery-reported.json` once if not yet migrated, and
 /// retires those legacy files post-commit.
 pub(crate) fn open_write_connection(context: &RuntimeContext) -> Result<Connection, String> {
-    // Validate SQLite's sidecars through the same containment boundary as the database.
-    for name in [
-        DB,
+    open_write_with_wait(context, BUSY_WAIT)
+}
+
+/// Reset fences run under the social gate. Never queue on a concurrent SQLite writer.
+pub(crate) fn try_open_write_connection(context: &RuntimeContext) -> Result<Connection, String> {
+    open_write_with_wait(context, Duration::ZERO)
+}
+
+/// Validate the database and all names SQLite can access before the first open.
+/// Backups, inspectors and writers must reject the same redirected files.
+pub(crate) fn database_path(
+    context: &RuntimeContext,
+    intent: PathIntent,
+) -> Result<std::path::PathBuf, String> {
+    let checked = |name: &str| -> Result<std::path::PathBuf, String> {
+        let path = context
+            .resolve_path(RuntimeArea::Data, name, intent)
+            .map_err(|_| STORAGE_ERROR)?;
+        #[cfg(unix)]
+        {
+            // Opening and closing an extra descriptor can release this process's
+            // SQLite byte-range locks. Inspect the directory entry instead.
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() && meta.nlink() == 1 => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(STORAGE_ERROR.into()),
+            }
+        }
+        #[cfg(windows)]
+        crate::guarded_file::open_no_follow_regular(&path, true).map_err(|_| STORAGE_ERROR)?;
+        Ok(path)
+    };
+    for sidecar in [
         "conversations.db-wal",
         "conversations.db-shm",
         "conversations.db-journal",
     ] {
-        context
-            .resolve_path(RuntimeArea::Data, name, PathIntent::WriteFile)
-            .map_err(|_| STORAGE_ERROR)?;
+        // Windows can report access denied, delete pending or zero links
+        // while the last SQLite handle unlinks a sidecar. Revalidate the
+        // entire path on each attempt. Never excuse a failed check.
+        let result = checked(sidecar);
+        #[cfg(windows)]
+        let result = {
+            let mut result = result;
+            for _ in 0..3 {
+                if result.is_ok() {
+                    break;
+                }
+                std::thread::yield_now();
+                result = checked(sidecar);
+            }
+            result
+        };
+        result?;
     }
-    let path = context
-        .resolve_path(RuntimeArea::Data, DB, PathIntent::WriteFile)
-        .map_err(|_| STORAGE_ERROR)?;
+    checked(DB)
+}
+
+fn open_write_with_wait(context: &RuntimeContext, wait: Duration) -> Result<Connection, String> {
+    let path = database_path(context, PathIntent::WriteFile)?;
     let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -223,7 +316,7 @@ pub(crate) fn open_write_connection(context: &RuntimeContext) -> Result<Connecti
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| STORAGE_ERROR)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))
+    conn.busy_timeout(wait)
         .map_err(|_| STORAGE_ERROR)?;
     let mode: String = conn
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
@@ -237,7 +330,7 @@ pub(crate) fn open_write_connection(context: &RuntimeContext) -> Result<Connecti
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| STORAGE_ERROR)?;
-    ensure_v3_schema_in_tx(&tx)?;
+    ensure_schema_in_tx(&tx)?;
     let _migrated = crate::turn_ledger::migrate_legacy_in_tx(context, &tx)?;
     tx.commit().map_err(|_| STORAGE_ERROR)?;
     crate::turn_ledger::retire_legacy_files(context);
@@ -247,13 +340,25 @@ pub(crate) fn open_write_connection(context: &RuntimeContext) -> Result<Connecti
 pub(crate) fn open_read_only_if_migrated(
     context: &RuntimeContext,
 ) -> Result<Option<Connection>, String> {
-    let Some(conn) = Store::open_read_only(context)? else {
+    open_read_only_if_migrated_with_wait(context, BUSY_WAIT)
+}
+
+pub(crate) fn try_open_read_only_if_migrated(
+    context: &RuntimeContext,
+) -> Result<Option<Connection>, String> {
+    open_read_only_if_migrated_with_wait(context, Duration::ZERO)
+}
+
+fn open_read_only_if_migrated_with_wait(
+    context: &RuntimeContext,
+    wait: Duration,
+) -> Result<Option<Connection>, String> {
+    // Before migration the retained ledger is authoritative, including during restore
+    // of a database without the Harness schema. Do not initialize it during inspection.
+    let Some((conn, version)) = Store::inspect_read_only(context, wait)? else {
         return Ok(None);
     };
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(|_| STORAGE_ERROR.to_string())?;
-    if version < SCHEMA_VERSION {
+    if version < LEDGER_VERSION {
         return Ok(None);
     }
     let migrated: bool = conn
@@ -296,70 +401,86 @@ impl Store {
         Ok(rows)
     }
 
-    fn open_read_only(context: &RuntimeContext) -> Result<Option<Connection>, String> {
-        for sidecar in [
-            "conversations.db-wal",
-            "conversations.db-shm",
-            "conversations.db-journal",
-        ] {
-            context
-                .resolve_path(RuntimeArea::Data, sidecar, PathIntent::ReadOptionalFile)
-                .map_err(|_| STORAGE_ERROR.to_string())?;
-        }
-        let path = context
-            .resolve_path(RuntimeArea::Data, DB, PathIntent::ReadOptionalFile)
-            .map_err(|_| STORAGE_ERROR.to_string())?;
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(STORAGE_ERROR.to_string()),
+    fn inspect_read_only(context: &RuntimeContext, wait: Duration) -> Result<Option<(Connection, i64)>, String> {
+        let path = database_path(context, PathIntent::ReadOptionalFile)?;
+        if !path.try_exists().map_err(|_| STORAGE_ERROR)? {
+            return Ok(None);
         }
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|_| STORAGE_ERROR.to_string())?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
+        conn.busy_timeout(wait)
             .map_err(|_| STORAGE_ERROR.to_string())?;
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|_| STORAGE_ERROR.to_string())?;
-        if version == 0 {
-            return Ok(None);
+        if !(0..=SCHEMA_VERSION).contains(&version) {
+            return Err(UNSUPPORTED_VERSION_ERROR.into());
         }
-        if !(1..=SCHEMA_VERSION).contains(&version) {
+        Ok(Some((conn, version)))
+    }
+
+    fn open_read_only(context: &RuntimeContext, wait: Duration) -> Result<Option<Connection>, String> {
+        let Some((conn, version)) = Self::inspect_read_only(context, wait)? else {
+            return Ok(None);
+        };
+        if version == 0 {
+            let empty: bool = conn
+                .query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| row.get(0))
+                .map_err(|_| STORAGE_ERROR)?;
+            if empty {
+                return Ok(None);
+            }
             return Err(UNSUPPORTED_VERSION_ERROR.into());
         }
         Ok(Some(conn))
     }
 
-    /// Whether the harness database already holds at least one session for `conversation`.
-    pub fn has_session(context: &RuntimeContext, conversation: &str) -> Result<bool, String> {
-        let Some(conn) = Self::open_read_only(context)? else {
-            return Ok(false);
-        };
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE conversation=?1)",
-            [conversation],
-            |r| r.get(0),
-        )
-        .map_err(|_| STORAGE_ERROR.to_string())
+    /// Resolve only the session belonging to each currently authorized token generation.
+    /// Preparing the query also validates the inventory when the social document is empty.
+    /// Inventory and rebrief checks may hold the social gate. Set zero wait before
+    /// the first schema read so contention fails closed without queuing social writers.
+    pub(crate) fn live_sessions(
+        context: &RuntimeContext,
+        generations: std::collections::BTreeMap<String, String>,
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        Self::read_sessions(context, generations, Duration::ZERO)
     }
 
-    /// Distinct conversations recorded in the harness sessions table.
-    pub fn conversations(context: &RuntimeContext) -> Result<Vec<String>, String> {
-        let Some(conn) = Self::open_read_only(context)? else {
-            return Ok(Vec::new());
+    /// Like the turn ledger read in revocation, this runs outside the social
+    /// gate. Let SQLite finish a concurrent WAL recovery before inspecting it.
+    pub(crate) fn revocation_sessions(
+        context: &RuntimeContext,
+        generations: std::collections::BTreeMap<String, String>,
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        Self::read_sessions(context, generations, BUSY_WAIT)
+    }
+
+    fn read_sessions(
+        context: &RuntimeContext,
+        generations: std::collections::BTreeMap<String, String>,
+        wait: Duration,
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        let mut sessions = std::collections::BTreeMap::new();
+        let Some(conn) = Self::open_read_only(context, wait)? else {
+            return Ok(sessions);
         };
-        let mut stmt = conn
-            .prepare("SELECT DISTINCT conversation FROM sessions ORDER BY conversation")
-            .map_err(|_| STORAGE_ERROR.to_string())?;
-        let rows = stmt
-            .query_map([], |r| r.get(0))
-            .map_err(|_| STORAGE_ERROR.to_string())?
-            .collect::<Result<Vec<String>, _>>()
-            .map_err(|_| STORAGE_ERROR.to_string())?;
-        Ok(rows)
+        let mut query = conn
+            .prepare("SELECT id FROM sessions WHERE conversation=?1 AND generation=?2")
+            .map_err(|_| STORAGE_ERROR)?;
+        for (key, generation) in generations {
+            let mut rows = query.query(params![key, generation]).map_err(|_| STORAGE_ERROR)?;
+            if let Some(row) = rows.next().map_err(|_| STORAGE_ERROR)? {
+                let id: String = row.get(0).map_err(|_| STORAGE_ERROR)?;
+                if id.is_empty() || rows.next().map_err(|_| STORAGE_ERROR)?.is_some() {
+                    return Err(STORAGE_ERROR.into());
+                }
+                sessions.insert(key, id);
+            }
+        }
+        Ok(sessions)
     }
 
     /// Whether the active `(conversation, generation)` already recorded a completed wake briefing.
@@ -368,7 +489,7 @@ impl Store {
         conversation: &str,
         generation: &str,
     ) -> Result<bool, String> {
-        let Some(conn) = Self::open_read_only(context)? else {
+        let Some(conn) = Self::open_read_only(context, Duration::ZERO)? else {
             return Ok(false);
         };
         conn.query_row(
@@ -443,6 +564,24 @@ impl Store {
     /// If a checkpoint covers its full briefing, the next wake supplies a fresh base.
     pub(super) fn wake_briefing(&self, conversation: &str, generation: &str) -> Result<Value, String> {
         let conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
+        Self::read_wake_briefing(&conn, conversation, generation)
+    }
+
+    pub(super) fn wake_briefing_if_present(
+        context: &RuntimeContext,
+        conversation: &str,
+        generation: &str,
+    ) -> Result<Option<Value>, String> {
+        Self::open_read_only(context, BUSY_WAIT)?
+            .map(|conn| Self::read_wake_briefing(&conn, conversation, generation))
+            .transpose()
+    }
+
+    fn read_wake_briefing(
+        conn: &Connection,
+        conversation: &str,
+        generation: &str,
+    ) -> Result<Value, String> {
         let current: Option<(String, String)> = conn.query_row(
             "SELECT e.session_id,e.payload FROM events e JOIN turns t ON e.turn_id=t.id
              JOIN sessions s ON s.id=e.session_id
@@ -454,7 +593,7 @@ impl Store {
             return Ok(crate::briefing_delivery::fresh(conversation, generation));
         };
         let mut record: Value = serde_json::from_str(&payload).map_err(|_| STORAGE_ERROR)?;
-        let through = latest_checkpoint(&conn, &session)?.0;
+        let through = latest_checkpoint(conn, &session)?.0;
         if through >= record["fullSeq"].as_i64().ok_or(STORAGE_ERROR)? {
             crate::briefing_delivery::history_gap(&mut record, through);
         }
@@ -573,7 +712,7 @@ impl Store {
                 |r| r.get(0),
             )
             .map_err(|_| STORAGE_ERROR)?;
-        let (through, summary) = latest_checkpoint(&tx, &session)?;
+        let (through, summary, anchors) = latest_checkpoint(&tx, &session)?;
         let summary = if through == 0 { summary.or(initial) } else { summary };
         let idle_from: Option<i64> = tx
             .query_row("SELECT MAX(ended_ms) FROM turns WHERE session_id=?1", [&session], |r| r.get(0))
@@ -614,22 +753,27 @@ impl Store {
                         }
                     }
                 };
+                let pieces = payload.get("historyPieces").map(|v|serde_json::from_value(v.clone()))
+                    .transpose().map_err(|_|STORAGE_ERROR)?.unwrap_or_default();
                 match rounds.last_mut() {
                     Some((last, round)) if *last == turn => {
                         round.through = seq;
                         if kind == "user_reassembled" && !round.messages.is_empty() {
                             round.messages[0] = message;
+                            round.pieces[0] = pieces;
                         } else {
                             round.messages.push(message);
+                            round.pieces.push(pieces);
                         }
                     }
-                    _ => rounds.push((turn, Round { through: seq, messages: vec![message] })),
+                    _ => rounds.push((turn, Round { through: seq, messages: vec![message], pieces:vec![pieces] })),
                 }
             }
             History {
                 session: session.clone(),
                 attempt: attempt.clone(),
                 summary,
+                anchors,
                 rounds: rounds.into_iter().map(|(_, round)| round).collect(),
                 idle_from,
             }
@@ -903,7 +1047,7 @@ impl Store {
 
 /// The newest checkpoint of `session` (`Store::checkpoint`): the sequence of the last fact it covers and the summary it
 /// carries; `(0, None)` without one.
-fn latest_checkpoint(tx: &Connection, session: &str) -> Result<(i64, Option<String>), String> {
+fn latest_checkpoint(tx: &Connection, session: &str) -> Result<(i64, Option<String>,Vec<verbatim::read::Anchor>), String> {
     let payload: Option<String> = tx
         .query_row(
             "SELECT payload FROM events WHERE session_id=?1 AND kind='checkpoint' ORDER BY seq DESC LIMIT 1",
@@ -913,11 +1057,13 @@ fn latest_checkpoint(tx: &Connection, session: &str) -> Result<(i64, Option<Stri
         .optional()
         .map_err(|_| STORAGE_ERROR)?;
     let Some(payload) = payload else {
-        return Ok((0, None));
+        return Ok((0, None, Vec::new()));
     };
     let payload: Value = serde_json::from_str(&payload).map_err(|_| STORAGE_ERROR)?;
     let through = payload["through"].as_i64().ok_or(STORAGE_ERROR)?;
-    Ok((through, payload["summary"].as_str().map(str::to_string)))
+    let anchors=payload.get("anchors").map(|v|serde_json::from_value(v.clone()))
+        .transpose().map_err(|_|STORAGE_ERROR)?.unwrap_or_default();
+    Ok((through, payload["summary"].as_str().map(str::to_string),anchors))
 }
 
 fn running_session(tx: &Transaction<'_>, turn: &str) -> Result<String, String> {
@@ -989,6 +1135,10 @@ fn protocol_label(known: &[String], label: &str, prefix: &str) -> String {
     if !label.starts_with(prefix) && safe_text(known, label) == label {
         return label.to_string();
     }
+    opaque_label(label, prefix)
+}
+
+fn opaque_label(label: &str, prefix: &str) -> String {
     use base64::Engine as _;
     use sha2::{Digest, Sha256};
     format!("{prefix}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(label.as_bytes())))
@@ -1056,6 +1206,12 @@ fn append(
     let mut safe = safe_record(known, &payload);
     if let Some(message) = payload.get("message") {
         let message = serde_json::from_value(message.clone()).map_err(|_| STORAGE_ERROR)?;
+        if matches!(kind,"user"|"user_reassembled"|"tool_result") {
+            let pieces=super::history::anchor::capture(tx,turn,&message)?;
+            if !pieces.is_empty() {
+                safe["historyPieces"]=json!(pieces);
+            }
+        }
         safe["message"] = safe_message(known, message)?;
     }
     tx.execute("INSERT INTO events(session_id,turn_id,attempt_id,kind,payload,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -1066,7 +1222,7 @@ fn append(
 /// HER's completed harness replies in `conversation` after position `after` = (created ms, event
 /// sequence), in that order: (created_ms, seq, text). No database means none. Never creates or migrates storage.
 pub(crate) fn assistant_texts(context: &RuntimeContext, conversation: &str, after: (i64, i64)) -> Result<Vec<(i64, i64, String)>, String> {
-    let Some(conn) = Store::open_read_only(context)? else {
+    let Some(conn) = Store::open_read_only(context, BUSY_WAIT)? else {
         return Ok(Vec::new());
     };
     let mut stmt = conn.prepare("SELECT e.created_ms, e.seq, e.payload FROM events e JOIN turns t ON e.turn_id = t.id
@@ -1088,11 +1244,10 @@ pub(crate) fn assistant_texts(context: &RuntimeContext, conversation: &str, afte
 }
 
 fn switch_reader(context: &RuntimeContext) -> Result<Option<Connection>, String> {
-    for sidecar in ["conversations.db-wal", "conversations.db-shm", "conversations.db-journal"] {
-        context.resolve_path(RuntimeArea::Data, sidecar, PathIntent::ReadOptionalFile).map_err(|_| STORAGE_ERROR)?;
+    let path = database_path(context, PathIntent::ReadOptionalFile)?;
+    if !path.try_exists().map_err(|_| STORAGE_ERROR)? {
+        return Ok(None);
     }
-    let path = context.resolve_path(RuntimeArea::Data, DB, PathIntent::ReadOptionalFile).map_err(|_| STORAGE_ERROR)?;
-    if !path.exists() { return Ok(None); }
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)
         .map_err(|_| STORAGE_ERROR)?;
     conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|_| STORAGE_ERROR)?;
@@ -1215,7 +1370,7 @@ fn inspector_usage(
 /// (`harness::rotation`). An older attempt never stands in for a newest one without reported usage. No database,
 /// session or answered attempt means `None`. Never creates or migrates storage.
 pub(crate) fn last_call(context: &RuntimeContext, conversation: &str, generation: &str) -> Result<Option<super::rotation::LastCall>, String> {
-    let Some(conn) = Store::open_read_only(context)? else {
+    let Some(conn) = Store::open_read_only(context, BUSY_WAIT)? else {
         return Ok(None);
     };
     let row: Option<(String, String, String)> = conn
@@ -1557,7 +1712,7 @@ mod tests {
     }
 
     #[test]
-    fn ticket385_store_open_upgrades_to_v3_wal_and_creates_turn_ledger_tables() {
+    fn verbatim_store_upgrades_to_v4_wal_preserving_turn_ledger() {
         let root = std::env::temp_dir().join(format!(
             "her-store-v3-{}",
             crate::turn_ledger::mint_id("")
@@ -1570,8 +1725,20 @@ mod tests {
         let store = Store::open(&context).unwrap();
         let conn = store.conn.lock().unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 3, "conversations.db must upgrade to user_version=3");
+        assert_eq!(version, 4, "verbatim history needs schema v4");
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let sync: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 2);
         for table in [
+            "verbatim_messages",
+            "verbatim_state",
+            "verbatim_receipts",
+            "verbatim_fts",
             "turn_ledger_turns",
             "turn_ledger_attempts",
             "turn_ledger_notes",
@@ -1589,16 +1756,69 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert!(exists, "missing v3 table {table}");
+            assert!(exists, "missing conversation table {table}");
         }
         drop(conn);
         drop(store);
 
-        // Version > 3 must fail closed.
+        // Version > 4 must fail closed.
         let conn = Connection::open(fixture.0.join("data/conversations.db")).unwrap();
-        conn.execute_batch("PRAGMA user_version=4;").unwrap();
+        conn.execute_batch("PRAGMA user_version=5;").unwrap();
         drop(conn);
-        assert!(Store::open(&context).is_err(), "user_version > 3 must fail closed");
+        assert!(
+            Store::open(&context).is_err(),
+            "user_version > 4 must fail closed"
+        );
+    }
+
+    #[test]
+    fn verbatim_migrated_v3_ledger_survives_an_interrupted_upgrade() {
+        let root = runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-v3-")),
+            &json!({"consoleToken":"fixture-console"}),
+            &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let conn = open_write_connection(&context).unwrap();
+        conn.execute_batch(
+            "DROP TABLE verbatim_messages; DROP TABLE verbatim_receipts;
+             DROP TABLE verbatim_state; DROP TABLE verbatim_fts;
+             PRAGMA user_version=3;
+             INSERT INTO turn_ledger_held(conversation,event_key,at) VALUES('group:41','held',11);
+             INSERT INTO recovery_reported VALUES('done',12);
+             CREATE TABLE verbatim_fts(conflict);",
+        )
+        .unwrap();
+        std::fs::write(root.0.join("data/turn-ledger.jsonl"), b"broken\nbroken\n").unwrap();
+        let verify = || {
+            let live = crate::turn_ledger::snapshot_live(&context)
+                .expect("the v3 migration marker must override legacy files before any v4 write");
+            assert_eq!(live.held, [("group:41".into(), "held".into(), 11)]);
+            assert_eq!(live.reported, [("done".into(), 12)]);
+        };
+        verify();
+        assert!(Store::open(&context).is_err());
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        assert!(!conn.table_exists(None, "verbatim_messages").unwrap());
+        verify();
+        conn.execute_batch("DROP TABLE verbatim_fts").unwrap();
+        drop(Store::open(&context).unwrap());
+        verify();
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM verbatim_messages WHERE conversation='group:41'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        conn.execute_batch("PRAGMA user_version=5;").unwrap();
+        assert!(crate::turn_ledger::snapshot_live(&context).is_err());
     }
 
     #[test]

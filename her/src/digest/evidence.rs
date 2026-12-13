@@ -166,31 +166,6 @@ fn scalar_id(v: &Value) -> Option<String> {
     }
 }
 
-pub(super) fn short_term_impressions(context: &RuntimeContext, key: &str) -> Vec<(String, Vec<String>)> {
-    let Ok(state) = context.read_social_state() else {
-        return Vec::new();
-    };
-    let Some(map) = state["conversations"][key]["memberImpressions"].as_object() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (name, entry) in map {
-        let traits: Vec<String> = entry["traits"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        if !traits.is_empty() {
-            out.push((name.clone(), traits));
-        }
-    }
-    out
-}
-
 pub(super) fn lookup_message_text(
     context: &RuntimeContext,
     cfg: &Value,

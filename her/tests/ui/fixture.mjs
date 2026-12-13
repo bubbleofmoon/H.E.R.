@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { developmentRoot } from '../../../scripts/fixture-paths.mjs';
 import { startFakeWorld } from '../fixtures/fake-world.mjs';
-import { baseConfig, baseSocial, CONSOLE_TOKEN, convRecord, GROUP2_KEY, GROUP_KEY, onebotResponder } from '../fixtures/rust-world.mjs';
+import { baseConfig, baseSocial, CONSOLE_TOKEN, convRecord, GROUP2_KEY, GROUP_KEY, TOKENS, onebotResponder } from '../fixtures/rust-world.mjs';
 
 function uiOnebotResponder(action, params) {
   if (action === 'fetch_custom_face_detail') {
@@ -226,7 +226,6 @@ export async function withFixture(cli, action) {
     });
     await write('data/social-v2.json', { conversations: {
       [GROUP_KEY]: convRecord(GROUP_KEY, {
-        activeTopics: [{ text: 'Seeded fixture topic' }],
         wakeWordLog: [{ id: 1, at: 1, by: 'her', added: { keywords: [], dropNames: [] },
           removed: { keywords: ['fixture'], dropNames: [] } }],
       }),
@@ -236,7 +235,6 @@ export async function withFixture(cli, action) {
       id: 'fixture-sticker', resId: 'fixture-sticker', url: 'https://fixture.invalid/sticker.png',
       desc: '测试贴纸', localNote: '测试备注', tags: ['可爱'], usage: '测试', source: 'qq', useCount: 1,
     }]);
-    await write('data/sessions.json', { sessions: { [GROUP_KEY]: { sessionId: 'fixture-session' }, [GROUP2_KEY]: { sessionId: 'fixture-session-2' } } });
     await fs.writeFile(
       path.join(root, 'data/token-usage.jsonl'),
       `${JSON.stringify({
@@ -380,6 +378,11 @@ export async function withFixture(cli, action) {
         CREATE TABLE IF NOT EXISTS turn_ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         PRAGMA user_version = 3;
       `);
+      const seedSession = convDb.prepare('INSERT INTO sessions(id, conversation, generation) VALUES(?, ?, ?)');
+      for (const [id, key] of [['fixture-session', GROUP_KEY], ['fixture-session-2', GROUP2_KEY]]) {
+        const generation = createHash('sha256').update(TOKENS[key]).digest('hex').slice(0, 16);
+        seedSession.run(id, key, generation);
+      }
       convDb.prepare("INSERT OR REPLACE INTO turn_ledger_meta(key, value) VALUES('legacy_migrated', '1')").run();
       convDb.prepare("INSERT OR REPLACE INTO turn_ledger_meta(key, value) VALUES('next_seq', '1')").run();
       convDb.prepare("INSERT OR REPLACE INTO turn_ledger_meta(key, value) VALUES('min_record_at', '1')").run();

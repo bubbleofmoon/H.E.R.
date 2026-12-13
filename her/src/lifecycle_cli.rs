@@ -274,8 +274,8 @@ pub fn run_lifecycle(args: &[String]) -> i32 {
                 Ok(context) => context,
                 Err(error) => { eprintln!("[lifecycle] {error}"); return 2; }
             };
-            match crate::session_map::reset_all(&context) {
-                Ok(backup) => { print(&json!({"ok":true,"backup":backup})); 0 }
+            match crate::social_state::reset_stopped_sessions(&context) {
+                Ok(count) => { print(&json!({"ok":true,"reset":count})); 0 }
                 Err(error) => { eprintln!("[lifecycle] session reset refused: {error}"); 3 }
             }
         }
@@ -491,5 +491,83 @@ pub fn run_conversation(args: &[String]) -> i32 {
             eprintln!("[conversation] refused ({status}): {error}");
             if matches!(error, crate::social_state::SocialError::BadInput(_)) { 2 } else { 3 }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{RuntimeArea, RuntimeContext};
+    use std::fs;
+
+    fn fixture() -> (crate::runtime::tests::FixtureRoot, RuntimeContext) {
+        let root = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("reset-sessions-")),
+            &json!({"consoleToken":"fixture-token"}),
+            &json!({"onebot":"http://127.0.0.1:1","model":"http://127.0.0.1:1"}),
+        );
+        let state = json!({"conversations":{
+            "group:101":{"agentToken":"current","recentMessages":[{"seq":1}],"bootstrapSent":true},
+            "private:102":{"agentToken":"fresh","marker":7}
+        }});
+        fs::write(root.0.join("data/social-v2.json"), state.to_string()).unwrap();
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        crate::harness::store::seed_session(&context, "group:101", "active", "current");
+        crate::harness::store::seed_session(&context, "private:102", "older", "stale");
+        (root, context)
+    }
+
+    fn lifecycle(context: &RuntimeContext, args: &[&str]) -> i32 {
+        let mut args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+        args.push("--runtime-root".into());
+        args.push(context.runtime_root().to_string_lossy().into_owned());
+        run_lifecycle(&args)
+    }
+
+    #[test]
+    fn stopped_session_reset_revokes_live_tokens_preserves_social_data_and_ignores_history() {
+        let (_root, context) = fixture();
+        let data = context.data_dir();
+        let reset = || lifecycle(&context, &["reset-sessions", "--confirm"]);
+        let original = context.read_social_state().unwrap();
+        assert_ne!(reset(), 0);
+        assert_eq!(lifecycle(&context, &["set", "stopped", "--confirm"]), 0);
+        assert_ne!(lifecycle(&context, &["reset-sessions"]), 0);
+        assert_eq!(context.read_social_state().unwrap(), original);
+        fs::create_dir_all(data.join("locks/sessions.lock")).unwrap();
+        fs::write(data.join("sessions.json"), b"{broken").unwrap();
+        assert_eq!(reset(), 0);
+        assert!(crate::social_state::live_sessions(&context).unwrap().is_empty());
+        let after = context.read_social_state().unwrap();
+        for key in ["group:101", "private:102"] {
+            assert_ne!(after["conversations"][key]["agentToken"], original["conversations"][key]["agentToken"]);
+        }
+        assert_eq!(after["conversations"]["group:101"]["recentMessages"], json!([{"seq":1}]));
+        assert_eq!(after["conversations"]["private:102"]["marker"], 7);
+        assert_eq!(fs::read(data.join("sessions.json")).unwrap(), b"{broken");
+        assert!(data.join("locks/sessions.lock").is_dir());
+        let audit = fs::read_to_string(data.join("lifecycle/audit.jsonl")).unwrap();
+        assert!(audit.contains("sessions-reset") && audit.contains("applied"));
+        assert!(!audit.contains("current") && !audit.contains("fresh"));
+        assert!(!data.join("lifecycle/backups").exists());
+    }
+
+    #[test]
+    fn stopped_session_reset_fails_closed_on_unreadable_inventory_social_state_or_audit() {
+        let (_root, context) = fixture();
+        let data = context.data_dir();
+        assert_eq!(lifecycle(&context, &["set", "stopped", "--confirm"]), 0);
+        for file in ["conversations.db", "social-v2.json", "lifecycle/audit.jsonl"] {
+            let path = data.join(file);
+            let saved = path.with_extension("saved");
+            fs::rename(&path, &saved).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert_ne!(lifecycle(&context, &["reset-sessions", "--confirm"]), 0, "{file}");
+            fs::remove_dir(&path).unwrap();
+            fs::rename(saved, &path).unwrap();
+            assert_eq!(crate::social_state::live_sessions(&context).unwrap()["group:101"], "active");
+            assert!(!data.join("locks/sessions.lock").exists());
+        }
+        assert!(context.read_optional_text(RuntimeArea::Data, "sessions.json").unwrap().is_none());
     }
 }

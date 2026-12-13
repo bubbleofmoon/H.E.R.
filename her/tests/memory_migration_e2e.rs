@@ -600,6 +600,78 @@ fn legacy_database_migrates_in_background_while_concurrent_recall_works_and_rest
 }
 
 #[test]
+fn startup_imports_only_identified_traits_and_retries_an_older_social_snapshot() {
+    let mut rig = ConsoleRig::new("social-trait-resume");
+    let path = rig.root.join("data/social-v2.json");
+    let mut source = json!({"conversations":{
+        "group:7002":{
+            "agentToken":GROUP_AGENT_TOKEN,
+            "memberImpressions":{
+                "5001":{"traits":["violet",CONSOLE_TOKEN,3],"lastSeenAt":41},
+                "shared":{"traits":["unresolved"]}
+            },
+            "recentMessages":[
+                {"sender":"shared","userId":"5001"},
+                {"sender":"shared","userId":"5002"}
+            ]
+        },
+        "private:7001":{
+            "agentToken":OWNER_AGENT_TOKEN,
+            "memberImpressions":{"7001":{"traits":["hazelnut"]}}
+        }
+    }});
+    assert!(!rig.db_path().exists());
+    for expected in [2, 3] {
+        fs::write(&path, source.to_string()).unwrap();
+        rig.start();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let social: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let group = &social["conversations"]["group:7002"];
+            if group["memberImpressions"]["5001"]["traits"] == json!([CONSOLE_TOKEN, 3]) {
+                assert_eq!(group["memberLastSeenAt"]["5001"], 41);
+                assert_eq!(
+                    group["memberImpressions"]["shared"]["traits"],
+                    json!(["unresolved"])
+                );
+                assert_eq!(
+                    social["conversations"]["private:7001"]["memberImpressions"],
+                    json!({})
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "legacy social cleanup did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let (status, body) = rig.http(
+            "POST",
+            "/api/memory/search",
+            Some(CONSOLE_TOKEN),
+            Some(GROUP_AGENT_TOKEN),
+            Some(json!({"key":"group:7002","query":"hazelnut"})),
+        );
+        assert_eq!(status, 200);
+        assert!(!body.to_string().contains("hazelnut"));
+        rig.stop();
+        let db = Connection::open(rig.db_path()).unwrap();
+        let count = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM memory"), expected);
+        assert_eq!(count("SELECT COUNT(*) FROM memory WHERE owner_id='group:7002' AND subject='5001' AND content='violet'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM memory WHERE owner_id='private:7001' AND subject='7001' AND content='hazelnut'"), 1);
+        assert!(!rig.root.join("data/sessions.json").exists());
+        assert!(!rig.root.join("data/locks/sessions.lock").exists());
+        // Replay the pre-cleanup snapshot with one newly eligible trait.
+        source["conversations"]["group:7002"]["memberImpressions"]["5001"]["traits"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("orchid"));
+    }
+}
+
+#[test]
 fn interrupted_migration_resumes_from_last_id_without_duplicate_cards_or_backup() {
     let mut rig = ConsoleRig::new("migration-resume-e2e");
     let db_path = rig.db_path();

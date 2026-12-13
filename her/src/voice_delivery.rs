@@ -155,7 +155,7 @@ pub(crate) fn onebot_for_runtime(context: &RuntimeContext, cfg: &Value) -> Resul
     let url = context
         .dependency_url("onebot")
         .ok_or_else(|| "selected OneBot dependency is unavailable".to_string())?;
-    OneBot::try_new_url(url, token)
+    OneBot::for_runtime_url(context, url, token)
         .map_err(|error| format!("selected OneBot dependency is invalid: {error}"))
 }
 
@@ -981,6 +981,7 @@ struct SendArgs<'a> {
 }
 
 struct Sent {
+    batch_id: String,
     message_id: Option<i64>,
     info: voice::Inspect,
     detail: String,
@@ -1112,8 +1113,9 @@ fn send_voice_core(
     if let Some(path) = temp_path {
         let _ = std::fs::remove_file(path);
     }
-    let message_id = result?;
+    let (message_id, batch_id) = result?;
     Ok(Sent {
+        batch_id,
         message_id,
         detail: voice::describe_audio(&info),
         info,
@@ -1135,7 +1137,7 @@ fn send_processed(
     send_path: &Path,
     file_name: &str,
     delivery: &dyn VoiceDeliveryAdapter,
-) -> Result<Option<i64>, Failure> {
+) -> Result<(Option<i64>, String), Failure> {
     let external_send_path = voice::plain_path(send_path).map_err(Failure::Plain)?;
     let _chain = crate::recorded_send::send_chain();
     if let Some(epoch) = args.guard_epoch {
@@ -1155,7 +1157,7 @@ fn send_processed(
     };
     let label = format!("[语音:{file_name}]");
     let fields = json!({
-        "kind": "voice", "key": args.key, "epoch": args.epoch,
+        "kind": "voice", "key": args.key, "epoch": args.epoch, "purpose": "reply",
         "messages": [label], "delays": [], "replyTo": Value::Null, "atUser": Value::Null
     });
     let recorded =
@@ -1192,7 +1194,7 @@ fn send_processed(
     match settled.state {
         ItemState::Confirmed { message_id, .. } => {
             commit_budget(args);
-            Ok(message_id)
+            Ok((message_id,batch_id))
         }
         ItemState::NotCommitted if crate::onebot::is_mute_refusal(&error) => Err(Failure::Refused(
             crate::group_mute::active(context, args.key)
@@ -1274,6 +1276,7 @@ fn fetch_transcription(
 fn record_voice_sent(
     context: &RuntimeContext,
     key: &str,
+    expected_epoch: &str,
     sent: &Sent,
     label: &str,
 ) -> Result<(), (u16, String)> {
@@ -1282,7 +1285,7 @@ fn record_voice_sent(
     } else {
         label.to_string()
     };
-    let text = crate::social_mem::truncate_text(&display, 200);
+    let text = crate::text_util::truncate_text(&display, 200);
     let at = social_now_ms();
     let message_id = sent
         .message_id
@@ -1291,20 +1294,43 @@ fn record_voice_sent(
         .unwrap_or(Value::Null);
     ConversationState::for_runtime(context)
         .update_existing(key, |conv| {
-            let mut list = conv
-                .field("recentMessages")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            list.push(json!({
-                "messageId": message_id, "sender": "我", "text": text, "plain": text, "quoteTargetIsSelf": false,
-                "isOwner": true, "ownerLabel": "我", "isSelf": true, "at": at
-            }));
-            if list.len() > 200 {
-                let excess = list.len() - 200;
-                list.drain(0..excess);
+            // Bind settlement to its original session generation across soft resets.
+            if conv.token().map(crate::conversation_state::token_epoch).as_deref()
+                != Some(expected_epoch)
+            {
+                return Ok(());
             }
-            conv.set_field("recentMessages", Value::Array(list));
+            let reply = match crate::harness::store::verbatim::reply(
+                context,
+                key,
+                &sent.batch_id,
+                0,
+            ) {
+                Ok(found) => found,
+                Err((_, error)) => {
+                    crate::safe_eprintln!(
+                        "[verbatim] voice reply lookup failed for {key} ({}): {error}",
+                        sent.batch_id
+                    );
+                    None
+                }
+            };
+            if let Some(reply) = reply {
+                let mut list = conv
+                    .field("recentMessages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                list.push(json!({
+                    "seq":reply.seq,"messageId": message_id, "sender": "我", "text": text, "plain": text, "quoteTargetIsSelf": false,
+                    "isOwner": true, "ownerLabel": "我", "isSelf": true, "at": at
+                }));
+                if list.len() > 200 {
+                    let excess = list.len() - 200;
+                    list.drain(0..excess);
+                }
+                conv.set_field("recentMessages", Value::Array(list));
+            }
             crate::wake_sm::record_send_engagement(conv, at, true, true);
             Ok(())
         })?
@@ -1654,7 +1680,7 @@ pub(crate) fn ai_send_voice(
             .map(|id| id.to_string())
             .unwrap_or_else(|| "?".into())
     );
-    if let Err((_, message)) = record_voice_sent(context, &storage_key, &sent, &label) {
+    if let Err((_, message)) = record_voice_sent(context, &storage_key, &epoch, &sent, &label) {
         return err(
             500,
             format!(
@@ -1949,7 +1975,7 @@ pub(crate) fn say_voice(
         }
     };
 
-    let label: String = crate::social_mem::truncate_text(&format!("[语音] {canonical_text}"), 100);
+    let label: String = crate::text_util::truncate_text(&format!("[语音] {canonical_text}"), 100);
     crate::safe_println!(
         "[voice-tts] 会话 {} 已顺利合成并递出语音条 ({})，回执消息序号={}",
         admitted.key,
@@ -1958,7 +1984,7 @@ pub(crate) fn say_voice(
             .map(|id| id.to_string())
             .unwrap_or_else(|| "?".into())
     );
-    if let Err((_, message)) = record_voice_sent(context, &admitted.storage_key, &sent, &label) {
+    if let Err((_, message)) = record_voice_sent(context, &admitted.storage_key, &epoch, &sent, &label) {
         return SayVoiceOutcome {
             status: 500,
             body: json!({
@@ -2098,6 +2124,7 @@ mod tests {
                 "kind": "text",
                 "key": req.storage_key,
                 "epoch": token_epoch(req.token),
+                "purpose": "reply",
                 "messages": [req.canonical_text],
                 "delays": []
             });
@@ -2638,5 +2665,82 @@ mod tests {
             body["error"].as_str().unwrap_or("").contains("敏感"),
             "send_voice_core must fail on outbound secret audit: {body}"
         );
+    }
+
+    #[test]
+    fn wave_d_voice_tags_reply_purpose_and_records_engagement_when_verbatim_none() {
+        let token = "fixture-wave-d-voice-token";
+        let (root, context) = fixture_runtime("wave-d-voice", token);
+        let cfg = context.load_config().unwrap();
+        let key = "private:7001";
+        let epoch = crate::send_outbox::token_epoch(token);
+        crate::conversation_state::ConversationState::for_runtime(&context)
+            .update_document(|doc| {
+                let mut conv = crate::conversation_state::Conversation::new_default(&context);
+                conv.set_token(token);
+                doc.set_conversation(key, conv);
+                Ok(())
+            })
+            .unwrap();
+
+        let wav_path = root.0.join("resources/voices/sample.wav");
+        std::fs::create_dir_all(wav_path.parent().unwrap()).unwrap();
+        std::fs::write(&wav_path, pcm_wav(1)).unwrap();
+        let bot = MemoryOneBot::new();
+        bot.set_default_reply("send_private_msg", MemoryReply::Ok(json!({"message_id": 555})));
+        let delivery = MemoryVoiceDelivery::new(bot);
+        let vc = voice_cfg(&cfg);
+        let args = SendArgs {
+            key,
+            kind: "private",
+            id_s: "7001",
+            file: &wav_path,
+            audio: audio_options(&vc, None, false, None),
+            guard_epoch: None,
+            epoch: epoch.clone(),
+            budget_scope: budget_scope(&context, key),
+            budget_at: None,
+        };
+        let (msg_id, batch_id) =
+            send_processed(&context, &cfg, &args, &wav_path, "sample.wav", &delivery)
+                .ok()
+                .expect("send_processed succeeds");
+
+        let records = crate::send_outbox::read_records(&context).unwrap();
+        let intent = records
+            .iter()
+            .find(|r| r["batch"] == batch_id && r["k"] == "intent")
+            .unwrap();
+        assert_eq!(intent["purpose"], "reply");
+
+        // Passing an unknown batch simulates verbatim::reply returning Ok(None);
+        // engagement must still record on the conversation.
+        let altered_sent = Sent {
+            batch_id: "nonexistent-batch-id".to_string(),
+            message_id: msg_id,
+            info: voice::Inspect {
+                ok: true,
+                size: None,
+                duration: Some(1.0),
+                codec: "pcm_s16le".into(),
+                sample_rate: 16000.0,
+                channels: 1.0,
+                warnings: vec![],
+                error: None,
+            },
+            detail: "1.0s".into(),
+            audio_processing: String::new(),
+            volume: 1.0,
+            loudness: None,
+            audio_mode: "",
+        };
+        record_voice_sent(&context, key, &epoch, &altered_sent, "语音回复").unwrap();
+        let conv = crate::conversation_state::ConversationState::for_runtime(&context)
+            .read(key)
+            .unwrap()
+            .unwrap()
+            .to_value();
+        assert!(conv["lastAiReplyAt"].as_i64().is_some_and(|t| t > 0));
+        assert!(conv["lastActionAt"].as_i64().is_some_and(|t| t > 0));
     }
 }

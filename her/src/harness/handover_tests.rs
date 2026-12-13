@@ -176,16 +176,17 @@ impl Rig {
     }
 
     fn request(&self, id: &str, prompt: &str) -> TurnRequest {
+        let mode = Tools::current_mode(&self.context).unwrap();
         TurnRequest {
             id: id.into(),
             conversation: OWNER.into(),
             generation: self.generation.clone(),
             prompt: prompt.into(),
             media: Vec::new(),
-            profile: "closed-agent".into(),
+            profile: if mode == crate::config::Mode::Mimic { MIMIC_PROFILE } else { "closed-agent" }.into(),
             route: ModelRoute::from_runtime(&self.context, &self.cfg).unwrap(),
             deadline: self.deadline,
-            tools: Tools::capture(&self.context, &self.cfg, crate::config::Mode::ClosedAgent, OWNER, &self.generation).unwrap(),
+            tools: Tools::capture(&self.context, &self.cfg, mode, OWNER, &self.generation).unwrap(),
             limits: Limits::from_config(&self.cfg).with_retry_unit(Duration::from_millis(1)),
         }
     }
@@ -519,7 +520,7 @@ async fn harness_summary_text_only_facts_from_before_tools_are_summarised_on_an_
         "old text-only facts are summarised"
     );
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 3, "checkpoints need no schema change");
+    assert_eq!(version, store::SCHEMA_VERSION, "checkpoints need no schema change");
     assert!(texts(&body)[1].starts_with(SUMMARY_LABEL));
 }
 
@@ -729,6 +730,494 @@ async fn chatonly_preset_named_mimic_does_not_start_a_wake_after_compaction() {
     assert_eq!(server.await.unwrap().len(), 1);
 }
 
+impl Rig {
+    fn mimic(&mut self) {
+        self.cfg["socialV2"] = json!({"context":{"stripFromModelText":["HIDDEN"]}});
+        self.cfg["allow"] = json!({"groups":[401],"private":[8808]});
+        self.cfg["time"] = json!({"zone":"UTC"});
+        std::fs::write(self.root.join("config/config.json"), self.cfg.to_string()).unwrap();
+        std::fs::write(self.root.join("data/mode.json"), r#"{"mode":"mimic"}"#).unwrap();
+    }
+
+    fn history_row(&self, key: &str, number: i64, text: &str) -> Value {
+        let receipt = format!("in-{key}-{number}");
+        crate::social_state::record_reserved2_incoming(
+            &self.context,
+            &self.cfg,
+            key,
+            &receipt,
+            json!({"messageId":number.to_string(),"userId":"8808","sender":"Elm","text":text,
+                "time":number*86_400_000,"isSelf":false}),
+        )
+        .unwrap();
+        let state = self.context.read_social_state().unwrap();
+        state["conversations"][key]["recentMessages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["inboundKey"] == receipt)
+            .unwrap()
+            .clone()
+    }
+
+    fn history_seed(&self, id: &str, packet: Value) -> i64 {
+        let prompt = format!("【本次消息快照】\n{packet}");
+        let request = self.request(id, &prompt);
+        let user = bridge_user_message(
+            request.user_message(),
+            &PromptSource::Rendered {
+                snapshot: true,
+                briefing: true,
+                history_slot: None,
+                instruction_spans: Vec::new(),
+            },
+        );
+        let store = store::Store::open(&self.context).unwrap();
+        store.admit_with_briefing(&request, &user, None).unwrap();
+        let event = Event::Assistant {
+            text: "thought #82".into(),
+            message: ChatMessage::assistant("thought #82"),
+            raw: json!({"captured_usage":{"prompt_tokens":30_000}}),
+        };
+        store
+            .finish(
+                &request.id,
+                &Status::Completed("thought #82".into()),
+                Some(&event),
+            )
+            .unwrap();
+        self.db()
+            .query_row(
+                "SELECT max(seq) FROM events WHERE turn_id=?1 AND kind='assistant'",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn history_anchors_come_only_from_visible_supplied_pieces_of_the_clipped_round() {
+    let mut rig=rig("sources",rotating(json!({})), |_|Ok(concat!(
+        "〔记录 #92–#93｜2099-01-01〕\n可见 #3 和 #5；缺口 #1 #2 #4 #6 #82 #86 #92。\n",
+        "EVENTS_JSON:[{\"occurredAt\":\"1970-01-04\",\"summary\":\"路标 #3 #2 #92\",\"sourceSeqs\":[2,3,4,5,6,82,92]}]"
+    ).to_string())).await;
+    rig.mimic();
+    let first = rig.history_row(OWNER, 1, "absentfirst");
+    let mut clipped = rig.history_row(OWNER, 2, "absentsecond");
+    clipped["padding"] = json!("层".repeat(SUMMARY_INPUT_TOKENS as usize + 100));
+    let third = rig.history_row(OWNER, 3, "hill #92");
+    let hidden = rig.history_row(OWNER, 4, "HIDDEN");
+    let fifth = rig.history_row(OWNER, 5, "grove");
+    rig.history_row(OWNER, 6, "not included");
+    let mut wrong = rig.history_row("group:401", 6, "different receipt");
+    wrong["seq"] = json!(6);
+    let cursor = rig.history_seed(
+        "earlier",
+        json!({"messages":[first,clipped,third,hidden,fifth,wrong],
+        "recent":[{"seq":86,"text":"legacy"}]}),
+    );
+    rig.sleep(10);
+    let body = rig.turn("later", "now", answer("yes", 30_000)).await;
+    let input = &rig.summaries()[0].1;
+    assert!(input.contains("hill #92") && input.contains("grove") && input.contains("【已隐藏】"));
+    assert!(
+        !input.contains("absentfirst")
+            && !input.contains("absentsecond")
+            && !input.contains("HIDDEN")
+    );
+    let checkpoint = &rig.events("checkpoint")[0];
+    assert_eq!(checkpoint["through"], cursor);
+    let summary = checkpoint["summary"].as_str().unwrap();
+    for header in ["〔记录 #3–#3｜1970-01-04〕", "〔记录 #5–#5｜1970-01-06〕"] {
+        assert!(
+            summary.contains(header) && contains(&texts(&body), header),
+            "{summary}"
+        );
+    }
+    for invalid in [
+        "#1",
+        "#2",
+        "#4",
+        "#6",
+        "#82",
+        "#86",
+        "#92",
+        "#93",
+        "2099-01-01",
+    ] {
+        assert!(!summary.contains(invalid), "{summary}");
+    }
+    assert!(summary.contains("可见 #3 和 #5"));
+    let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+    let events = store
+        .for_reader(OWNER)
+        .dated_events(Some(OWNER), 10)
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0]
+            .sources
+            .iter()
+            .filter_map(|s| s.message_seq)
+            .collect::<Vec<_>>(),
+        [3, 5]
+    );
+    assert_eq!(events[0].occurred_at, "1970-01-04");
+    assert!(!events[0].summary.contains("#92") && !events[0].summary.contains("#2"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn history_anchors_reuse_only_the_prior_receipts_and_invalidate_a_restored_source() {
+    let mut rig = rig(
+        "sources-reuse",
+        rotating(json!({"contextTokens":{"fake-chat":3_000}})),
+        |n| {
+            if n == 1 {
+                Ok("原路 #1 #3；错误范围 #1–#3。".to_string())
+            } else {
+                Ok("作为AI，我记得路口 #4。".to_string())
+            }
+        },
+    )
+    .await;
+    rig.mimic();
+    let one = rig.history_row(OWNER, 1, "bridge");
+    rig.history_row(OWNER, 2, "not supplied");
+    let three = rig.history_row(OWNER, 3, "orchard");
+    rig.history_seed(
+        "roots",
+        json!({"padding":"山".repeat(6_000),"messages":[one,three]}),
+    );
+    rig.turn("first", "now", answer("yes", 30_000)).await;
+    let first = &rig.events("checkpoint")[0];
+    let initial = first["summary"].as_str().unwrap();
+    assert!(
+        initial.contains("〔记录 #1–#1｜") && initial.contains("〔记录 #3–#3｜"),
+        "{initial}"
+    );
+    assert!(!initial.contains("#1–#3"), "{initial}");
+    let four = rig.history_row(OWNER, 4, "another");
+    rig.history_seed(
+        "more",
+        json!({"padding":"山".repeat(6_000),"messages":[four]}),
+    );
+    rig.turn("second", "continue", answer("yes", 30_000)).await;
+    let later = &rig.events("checkpoint")[1];
+    assert!(later["through"].as_i64().unwrap() > first["through"].as_i64().unwrap());
+    assert_eq!(later["summary"], initial);
+    assert_eq!(later["anchors"], first["anchors"]);
+    assert_eq!(rig.events("checkpoint_failed")[0]["class"], "wording");
+
+    let conn = rig.db();
+    conn.execute("UPDATE verbatim_messages SET source='fork',text='replacement' WHERE conversation=?1 AND seq=1",[OWNER]).unwrap();
+    let partial = rig.turn("after-fork", "again", answer("yes", 30_000)).await;
+    let partial = texts(&partial)
+        .into_iter()
+        .find(|s| s.starts_with(SUMMARY_LABEL))
+        .unwrap();
+    assert!(
+        !partial.contains("#1") && !partial.contains("replacement"),
+        "{partial}"
+    );
+    assert!(
+        partial.contains("#3") && partial.contains("部分原文不可用"),
+        "{partial}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn history_anchors_are_rechecked_on_a_prepared_delivery_after_prune_or_clear() {
+    let mut rig = rig("delivery-sources", rotating(json!({})), |_| {
+        Ok("树下 #1 #2".to_owned())
+    })
+    .await;
+    rig.mimic();
+    let one = rig.history_row(OWNER, 1, "bridge");
+    let two = rig.history_row(OWNER, 2, "orchard");
+    rig.history_seed(
+        "base",
+        json!({"padding":"路".repeat(6_000),"messages":[one,two]}),
+    );
+    rig.sleep(10);
+    rig.turn("fresh", "now", answer("yes", 30_000)).await;
+    let request = rig.request("prepared", "pending");
+    let store = store::Store::open(&rig.context).unwrap();
+    let history = store.admit(&request).unwrap();
+    let (buffered, _) = handover::assemble(history, vec![request.user_message()]);
+    store.finish(&request.id, &Status::Cancelled, None).unwrap();
+    let render = || {
+        filter_model_messages_for(&rig.context, OWNER, 8_000, None, buffered.clone())
+            .unwrap()
+            .into_iter()
+            .find_map(|m| {
+                m.content
+                    .first_text()
+                    .filter(|s| s.starts_with(SUMMARY_LABEL))
+                    .map(String::from)
+            })
+            .unwrap()
+    };
+    assert!(render().contains("〔记录 #1–#2｜"));
+    let conn = rig.db();
+    conn.execute(
+        "DELETE FROM verbatim_messages WHERE conversation=?1 AND seq=1",
+        [OWNER],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE verbatim_state SET retained=1,pruned_through=1 WHERE conversation=?1",
+        [OWNER],
+    )
+    .unwrap();
+    let clipped = render();
+    assert!(
+        clipped.contains("#2–#2") && !clipped.contains("#1") && clipped.contains("部分原文不可用"),
+        "{clipped}"
+    );
+    crate::social_state::clear_history(&rig.context, OWNER).unwrap();
+    let cleared = render();
+    assert!(
+        !cleared.contains('#') && cleared.contains("原文不可用"),
+        "{cleared}"
+    );
+}
+
+impl Rig {
+    fn reset(&mut self, clear: bool) {
+        if clear {
+            crate::social_state::clear_history(&self.context, OWNER).unwrap();
+        } else {
+            crate::social_state::reset_conversation(&self.context, OWNER).unwrap();
+        }
+        crate::social_state::ensure_or_rotate(&self.context, OWNER, false).unwrap();
+        self.renew_generation();
+    }
+
+    fn wake(&self, key: &str, id: &str) -> crate::briefing::AssembledWake {
+        let token = crate::social_state::ensure_or_rotate(&self.context, key, false).unwrap();
+        let epoch = crate::social_state::generation(&token);
+        crate::initial_prompts::set(&self.context, &self.cfg, key, "Trail", 1).unwrap();
+        let snapshot = crate::briefing::InMemoryWakeSnapshot::empty();
+        crate::briefing::assemble_test_wake(&crate::briefing::WakeRequest {
+            context: &self.context,
+            cfg: &self.cfg,
+            key,
+            sid: &epoch,
+            alert_epoch: &epoch,
+            token: &token,
+            turn_id: id,
+            receipt_id: id,
+            reason: "atMention",
+            prebuilt: "【你的身份】云\n\n",
+            include_token: false,
+            snapshot: &snapshot,
+            memory_store: None,
+        })
+        .unwrap()
+    }
+
+    fn seed_index_record(&self, number: i64) {
+        let row = self.history_row(OWNER, number, &format!("location-{number}"));
+        let mut messages = vec![row];
+        if number == 5 {
+            messages.push(self.history_row(OWNER, 6, "lower trail"));
+        }
+        self.history_seed(
+            &format!("source-{number}"),
+            json!({"padding":"树".repeat(6_000),"messages":messages}),
+        );
+        self.sleep(10);
+    }
+}
+
+fn history_rows(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| line.starts_with("〔记录 #"))
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn history_index_keeps_five_distinct_scoped_checkpoints_through_reset_but_not_clear() {
+    let mut rig = rig("history-index", rotating(json!({})), |n| {
+        Ok(format!("checkpoint-{n}"))
+    })
+    .await;
+    rig.mimic();
+    for number in [1, 2, 3, 4, 5, 7] {
+        rig.seed_index_record(number);
+        rig.turn(&format!("answer-{number}"), "next", answer("yes", 30_000))
+            .await;
+    }
+    let checkpoints = rig.events("checkpoint");
+    assert_eq!(checkpoints.len(), 6);
+    assert!(checkpoints.iter().all(|c| c["purpose"] == "rotation"));
+    rig.reset(false);
+    let wake = rig.wake(OWNER, "reset");
+    assert!(wake.full);
+    let lines = history_rows(&wake.text);
+    assert_eq!(
+        lines,
+        [
+            "〔记录 #7–#7｜1970-01-08〕",
+            "〔记录 #5–#6｜1970-01-06–1970-01-07〕",
+            "〔记录 #4–#4｜1970-01-05〕",
+            "〔记录 #3–#3｜1970-01-04〕",
+            "〔记录 #2–#2｜1970-01-03〕",
+        ]
+    );
+    assert!(!wake.text.contains("checkpoint-"));
+    assert!(history_rows(&rig.wake("group:401", "other").text).is_empty());
+    let conn = rig.db();
+    conn.execute("UPDATE verbatim_messages SET source='different',text='newbody' WHERE conversation=?1 AND seq=5",[OWNER]).unwrap();
+    let partial = rig.wake(OWNER, "partial");
+    assert!(partial.text.contains("#6–#6") && partial.text.contains("部分原文不可用"));
+    assert!(!partial.text.contains("#5") && !partial.text.contains("newbody"));
+    rig.reset(true);
+    assert!(history_rows(&rig.wake(OWNER, "cleared").text).is_empty());
+}
+
+impl Rig {
+    async fn wake_turn(&self, id: &str) -> Value {
+        let wake = self.wake(OWNER, id);
+        let request = self.request(id, &wake.text);
+        let delivery = TurnDelivery {
+            briefing: Some(wake.record),
+            full_prompt: wake.full_text,
+            full_instruction_spans: wake.full_instruction_spans,
+            prompt: Some(PromptSource::Rendered {
+                snapshot: wake.has_snapshot,
+                briefing: true,
+                history_slot: Some(wake.history_slot),
+                instruction_spans: wake.instruction_spans,
+            }),
+            wake_reason: Some("atMention".into()),
+            ..Default::default()
+        };
+        let server = serve(self.model.clone(), vec![answer("yes", 30_000)]);
+        let mut turn = Harness::open(&self.context)
+            .unwrap()
+            .admit_with_delivery(request, delivery)
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(25), turn.wait())
+            .await
+            .unwrap();
+        assert!(result.is_ok(), "{id}: {result:?}");
+        server.await.unwrap().remove(0)
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn history_index_is_current_on_the_first_request_after_idle_rotation_and_reset() {
+    let mut rig = rig("history-index-request", rotating(json!({})), |n| {
+        Ok(format!("checkpoint-{n}"))
+    })
+    .await;
+    rig.mimic();
+    let mut sent = Vec::new();
+    for number in [1, 2, 3, 4, 5, 7] {
+        rig.seed_index_record(number);
+        sent = texts(&rig.wake_turn(&format!("answer-{number}")).await);
+    }
+    let checkpoints = rig.events("checkpoint");
+    assert_eq!(checkpoints.len(), 6);
+    assert!(checkpoints.iter().all(|c| c["purpose"] == "rotation"));
+    let expected = [
+        "〔记录 #7–#7｜1970-01-08〕",
+        "〔记录 #5–#6｜1970-01-06–1970-01-07〕",
+        "〔记录 #4–#4｜1970-01-05〕",
+        "〔记录 #3–#3｜1970-01-04〕",
+        "〔记录 #2–#2｜1970-01-03〕",
+    ];
+    assert_eq!(history_rows(sent.last().unwrap()), expected);
+    assert_eq!(sent.join("\n").matches("【简报节 history】").count(), 1);
+    assert!(rig
+        .summaries()
+        .iter()
+        .all(|(_, p)| !p.contains("【简报节 history】")));
+    rig.reset(false);
+    let sent = texts(&rig.wake_turn("first-after-reset").await);
+    assert_eq!(history_rows(sent.last().unwrap()), expected);
+    rig.reset(true);
+    let sent = texts(&rig.wake_turn("first-after-clear").await);
+    assert!(history_rows(&sent.join("\n")).is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn history_lookup_wake_distinguishes_exact_messages_from_distilled_memory() {
+    let mut rig = rig("history-wake-rule", rotating(json!({})), |_| {
+        Ok("ridge".into())
+    })
+    .await;
+    rig.mimic();
+    let wake = texts(&rig.wake_turn("first-wake").await).pop().unwrap();
+    let rule = wake
+        .lines()
+        .find(|line| line.starts_with("【记忆检索】"))
+        .unwrap();
+    for term in [
+        "memory_search",
+        "directory=true",
+        "history_lookup",
+        "aroundSeq",
+        "qq_get_message_detail",
+        "seq",
+        "messageId",
+    ] {
+        assert!(rule.contains(term), "missing retrieval guidance: {term}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn history_index_replay_never_widens_its_budget_or_keeps_hidden_or_cleared_references() {
+    let mut rig = rig("history-index-replay", rotating(json!({})), |_| {
+        Ok("ridge".into())
+    })
+    .await;
+    rig.mimic();
+    rig.seed_index_record(5);
+    rig.turn("rotation", "next", answer("yes", 30_000)).await;
+    let wake = rig.wake(OWNER, "turn");
+    assert!(wake.text.contains("#1–#2"));
+    let render = |current, slot: history::index::Slot| {
+        let msg = bridge_user_message(
+            ChatMessage::user(wake.text.clone()),
+            &PromptSource::Rendered {
+                snapshot: wake.has_snapshot,
+                briefing: true,
+                history_slot: Some(slot),
+                instruction_spans: wake.instruction_spans.clone(),
+            },
+        );
+        filter_model_messages_for(&rig.context, OWNER, 8_000, current, vec![msg]).unwrap()[0]
+            .content
+            .joined_texts()
+            .unwrap()
+    };
+    let slot = wake.history_slot;
+    assert!(history_rows(&render(None, slot)).is_empty());
+    assert!(history_rows(&render(
+        Some(0),
+        history::index::Slot {
+            capacity: 1,
+            ..slot
+        }
+    ))
+    .is_empty());
+    let mut cfg = rig.cfg.clone();
+    cfg["socialV2"]["context"]["stripFromModelText"] = json!(["location-5"]);
+    std::fs::write(rig.root.join("config/config.json"), cfg.to_string()).unwrap();
+    let partial = render(Some(0), slot);
+    assert!(partial.contains("#2–#2") && partial.contains("部分原文不可用"));
+    assert!(!partial.contains("#1"));
+    cfg["socialV2"]["context"]["stripFromModelText"] = json!(["#1"]);
+    std::fs::write(rig.root.join("config/config.json"), cfg.to_string()).unwrap();
+    assert!(history_rows(&render(Some(0), slot)).is_empty());
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    crate::social_state::clear_history(&rig.context, OWNER).unwrap();
+    assert!(history_rows(&render(Some(0), slot)).is_empty());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn seam2_compaction_and_idle_rotation_record_dated_events() {
     let rig = rig("compaction-events", rotating(json!({})), |_| {
@@ -760,7 +1249,7 @@ async fn seam2_compaction_and_idle_rotation_record_dated_events() {
     assert_eq!(events[0].participants, vec!["8808".to_string(), "小鲸鱼".to_string()]);
     assert!(events[0].summary.contains("去海边放烟花"));
     assert!(
-        events[0].sources.iter().any(|s| s.conversation == OWNER),
+        events[0].sources.iter().any(|s| s.conversation == OWNER && s.message_seq.is_none()),
         "compaction event must carry bridge source link: {:?}",
         events[0].sources
     );

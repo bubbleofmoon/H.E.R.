@@ -347,6 +347,8 @@ pub struct Hub {
     cap_clock: Option<std::sync::Arc<std::sync::atomic::AtomicI64>>,
     #[cfg(test)]
     stt_settle_before_patch_hook: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    before_collect_ended_hook: Option<Box<dyn FnOnce() + Send>>,
     context: RuntimeContext,
     journal: inbound::SharedJournal,
     drivers: HashMap<String, session::Driver>,
@@ -372,6 +374,13 @@ pub struct Hub {
     failures: HashMap<String, u32>,
     voice_stt: crate::voice_stt::VoiceTranscriber,
     stt_holds: HashMap<String, SttHold>,
+    stt_deferred: std::collections::VecDeque<(
+        InboundContext,
+        String,
+        Option<crate::voice_stt::TranscriptRecord>,
+        Option<String>,
+    )>,
+    inbound_admissions: HashMap<String, (i64, social_state::Admission)>,
     slang: crate::slang_learn::SlangLearning,
     #[cfg(test)]
     slang_catch_up: Option<std::thread::JoinHandle<()>>,
@@ -393,6 +402,7 @@ pub struct Hub {
 impl Drop for Hub {
     fn drop(&mut self) {
         self.stt_holds.clear();
+        self.stt_deferred.clear();
         #[cfg(test)]
         if let Some(handle) = self.slang_catch_up.take() {
             let _ = handle.join();
@@ -428,6 +438,8 @@ impl Hub {
             cap_clock: None,
             #[cfg(test)]
             stt_settle_before_patch_hook: None,
+            #[cfg(test)]
+            before_collect_ended_hook: None,
             context: context.clone(),
             journal,
             drivers: HashMap::new(),
@@ -452,6 +464,8 @@ impl Hub {
             failures: HashMap::new(),
             voice_stt,
             stt_holds: HashMap::new(),
+            stt_deferred: std::collections::VecDeque::new(),
+            inbound_admissions: HashMap::new(),
             slang,
             #[cfg(test)]
             slang_catch_up,
@@ -472,7 +486,7 @@ impl Hub {
     }
 
     pub(crate) fn has_stt_holds(&self) -> bool {
-        !self.stt_holds.is_empty()
+        !self.stt_holds.is_empty() || !self.stt_deferred.is_empty()
     }
 
     pub(crate) async fn stt_notified(&self) {
@@ -484,7 +498,7 @@ impl Hub {
     fn render(&mut self, cfg: &Value, key: &str, message: &Value, self_id: i64) -> inbound_text::Rendered {
         if self.lookups.is_none() {
             match chat::onebot_of(&self.context, cfg) {
-                Ok(ob) => self.lookups = Some(chat::Lookups::new(ob)),
+                Ok(ob) => self.lookups = Some(chat::Lookups::new(&self.context, ob)),
                 Err(error) => println!("[mimic] OneBot lookups unavailable: {error}"),
             }
         }
@@ -527,6 +541,9 @@ impl Hub {
                 keys.push(item.inbound_key.clone());
             }
         }
+        for (item, ..) in &self.stt_deferred {
+            keys.push(item.inbound_key.clone());
+        }
         for pending in self.decision_pending.values() {
             keys.extend(pending.iter().cloned());
         }
@@ -546,6 +563,8 @@ impl Hub {
         self.awaiting.clear();
         self.voice_stt.cancel_all();
         self.stt_holds.clear();
+        self.stt_deferred.clear();
+        self.inbound_admissions.clear();
         self.decision_pending.clear();
         self.decision_outcomes.clear();
         Ok(())
@@ -556,6 +575,11 @@ impl Hub {
         let mut keys = self.awaiting.get(key).cloned().unwrap_or_default();
         if let Some(hold) = self.stt_holds.get(key) {
             for item in hold.pending.values() {
+                keys.push(item.inbound_key.clone());
+            }
+        }
+        for (item, ..) in &self.stt_deferred {
+            if item.key == key {
                 keys.push(item.inbound_key.clone());
             }
         }
@@ -580,6 +604,10 @@ impl Hub {
         self.awaiting.remove(key);
         self.voice_stt.cancel_conversation(key);
         self.stt_holds.remove(key);
+        self.stt_deferred.retain(|(item, ..)| item.key != key);
+        let key_prefix = format!("{key}|");
+        self.inbound_admissions
+            .retain(|k, _| !k.starts_with(&key_prefix));
         self.decision_pending.remove(key);
         self.decision_outcomes
             .retain(|item| item.canonical_scope != key);
@@ -1204,11 +1232,15 @@ impl Hub {
     ) -> Result<(), String> {
         let routed = social_state::mode_stamp(&self.context)?;
         let cfg = self.context.load_config_in_mode(Some(routed.mode)).map_err(|e| e.to_string())?;
-        self.handle_with_config(cfg, &routed, ev, raw, replayed, self_id, nick, cards).await
+        match self.handle_with_config(cfg, &routed, ev, raw, replayed, self_id, nick, cards).await? {
+            Some(key) => Err(format!("pending history write: {key}")),
+            None => Ok(()),
+        }
     }
 
     /// #192 (F3): `handle` with the configuration the caller read for this event: the main loop reads it once, holds
     /// the event while it cannot, and hands the same read here, so the gate and the handling never see two reads.
+    /// Return the journal key only for a history admission that needs another attempt, before any wake.
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_with_config(
         &mut self,
@@ -1220,7 +1252,7 @@ impl Hub {
         self_id: i64,
         nick: &str,
         cards: &HashMap<i64, String>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let adopted = self.adopt_mode(&cfg, crate::now_ms() as i64).await?;
         self.refresh_recovered(&cfg, crate::now_ms() as i64).await?;
         let key = match (ev.post_type.as_str(), ev.message_type.as_str()) {
@@ -1238,8 +1270,43 @@ impl Hub {
         };
         // #186: this event's configuration decides (allow and deny); `taken` is the `--live-groups` list of this process.
         let Some(key) = key.filter(|k| self.taken(k) && social_state::inbound_admitted(&cfg, k)) else {
-            return Ok(());
+            return Ok(None);
         };
+        // Make the admission visible to clear before any quote or member lookup.
+        let now = crate::now_ms() as i64;
+        let inbound_key = ev.journal_key(&key, raw);
+        if !replayed
+            && self
+                .journal
+                .record_received_with_admission(
+                    inbound_key.clone(),
+                    key.clone(),
+                    raw.to_string(),
+                    now,
+                    ev.admission.clone(),
+                )
+                .await?
+                == inbound::Receipt::Duplicate
+        {
+            return Ok(None);
+        }
+        if let Some(ref adm) = ev.admission {
+            match social_state::validate_admission_now(&self.context, &key, Some(adm), now) {
+                social_state::AdmissionVerdict::Valid
+                | social_state::AdmissionVerdict::LegacyAllowed => {
+                    self.inbound_admissions
+                        .insert(inbound_key.clone(), (now, adm.clone()));
+                }
+                social_state::AdmissionVerdict::Mismatch(_) => {
+                    self.journal.mark_handled(vec![inbound_key], now).await?;
+                    return Ok(None);
+                }
+                social_state::AdmissionVerdict::Defer(error) => {
+                    println!("[mimic] {key} 入站代际暂不可读，保留待重试记录：{error}");
+                    return Ok(Some(inbound_key));
+                }
+            }
+        }
         let is_poke = ev.sub_type == "poke";
         let inbound_text::Rendered { text: rendered_text, plain, quote_self, at_self } = if is_poke {
             inbound_text::Rendered { text: String::new(), plain: String::new(), quote_self: false, at_self: false }
@@ -1251,22 +1318,6 @@ impl Hub {
         } else {
             plain.clone()
         };
-        let now = crate::now_ms() as i64;
-        let inbound_key = inbound::event_key(
-            &key,
-            &ev.post_type,
-            crate::event_message_id(ev).as_deref(),
-            raw,
-        );
-        if !replayed
-            && self
-                .journal
-                .record_received(inbound_key.clone(), key.clone(), raw.to_string(), now)
-                .await?
-                == inbound::Receipt::Duplicate
-        {
-            return Ok(());
-        }
         // Settle stale receipts before handling owner commands or starting voice preflight.
         // A message without words or a quote of the bot is also settled without storage.
         if adopted.mode != crate::config::Mode::Mimic || &adopted != routed
@@ -1274,7 +1325,7 @@ impl Hub {
             || &social_state::mode_stamp(&self.context)? != routed
         {
             self.journal.mark_handled(vec![inbound_key], now).await?;
-            return Ok(());
+            return Ok(None);
         }
         if !is_poke && ev.post_type == "message" && ev.message_type == "private" && crate::schedule::is_approval_command(&plain) {
             let uid_str = ev.user_id.unwrap_or(0).to_string();
@@ -1305,7 +1356,7 @@ impl Hub {
                         );
                     })
                     .await;
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
@@ -1360,7 +1411,7 @@ impl Hub {
             rendered_text
         };
         let (stored_text, stored_plain, stored_tail) = if is_poke {
-            let text = crate::social_mem::truncate_text(&text, 200);
+            let text = crate::text_util::truncate_text(&text, 200);
             (text.clone(), text.clone(), text)
         } else {
             inbound_text::stored_texts(&text, &plain)
@@ -1400,11 +1451,25 @@ impl Hub {
         if let Some(ref record) = immediate_record {
             message["voiceTranscript"] = crate::voice_stt::transcript_record_to_json(record);
         }
-        let Some(seq) = social_state::record_mimic_incoming(
-            &self.context, &cfg, routed, &key, &inbound_key, message,
-        )? else {
-            self.journal.mark_handled(vec![inbound_key], now).await?;
-            return Ok(());
+        let seq = match social_state::record_mimic_incoming_admitted(
+            &self.context,
+            &cfg,
+            routed,
+            ev.admission.as_ref(),
+            &key,
+            &inbound_key,
+            message,
+            Some((&text, ev.at_ms(now))),
+        ) {
+            Ok(Some(seq)) => seq,
+            Ok(None) => {
+                self.journal.mark_handled(vec![inbound_key], now).await?;
+                return Ok(None);
+            }
+            Err(error) => {
+                println!("[mimic] {key} 消息尚未入库，保留待重试记录：{error}");
+                return Ok(Some(inbound_key));
+            }
         };
         if !stt_pending
             && ev.post_type == "message"
@@ -1436,7 +1501,7 @@ impl Hub {
                 );
             }
             self.journal.mark_handled(vec![inbound_key], now).await?;
-            return Ok(());
+            return Ok(None);
         }
         let token = crate::conversation_state::Conversation::from_value(conv)
             .and_then(|c| c.token().map(str::to_string))
@@ -1500,7 +1565,7 @@ impl Hub {
                 pending: HashMap::new(),
             });
             hold.pending.insert(id, inbound);
-            return Ok(());
+            return Ok(None);
         }
         if !is_poke {
             self.maybe_record_crisis(&cfg, &inbound);
@@ -1510,7 +1575,7 @@ impl Hub {
         if !is_poke && !replayed {
             crate::activity::append(&self.context, &format!("{key} [mimic] 收到一则新的会话来信，已经顺手记入未读待办列表以便稍后处理：{preview}"));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn ensure_driver_with_store(
@@ -1894,13 +1959,13 @@ impl Hub {
     }
 
     async fn drain_stt(&mut self, cfg: &Value, now: i64) -> Result<(), String> {
-        let mut completed: Vec<(InboundContext, String, Option<crate::voice_stt::TranscriptRecord>, Option<String>)> = Vec::new();
         for (done, record) in self.voice_stt.drain_settled_detailed() {
             let mut remove_hold = false;
             if let Some(hold) = self.stt_holds.get_mut(&done.key) {
                 if hold.token == done.token {
                     if let Some(item) = hold.pending.remove(&done.id) {
-                        completed.push((item, done.token, record, done.label));
+                        self.stt_deferred
+                            .push_back((item, done.token, record, done.label));
                     }
                     remove_hold = hold.pending.is_empty();
                 }
@@ -1909,21 +1974,66 @@ impl Hub {
                 self.stt_holds.remove(&done.key);
             }
         }
-        for (item, expected_token, record, label) in completed {
-            self.settle_stt_item(cfg, item, &expected_token, record, label, now).await?;
+        let mut deferred_keys = HashSet::new();
+        let mut still_deferred = std::collections::VecDeque::new();
+        while let Some((mut item, expected_token, record, label)) = self.stt_deferred.pop_front() {
+            if deferred_keys.contains(&item.key) {
+                still_deferred.push_back((item, expected_token, record, label));
+                continue;
+            }
+            match self
+                .settle_stt_item(
+                    cfg,
+                    &mut item,
+                    &expected_token,
+                    record.as_ref(),
+                    label.as_deref(),
+                    now,
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    deferred_keys.insert(item.key.clone());
+                    still_deferred.push_back((item, expected_token, record, label));
+                }
+                Err(error) => {
+                    still_deferred.push_back((item, expected_token, record, label));
+                    still_deferred.extend(self.stt_deferred.drain(..));
+                    self.stt_deferred = still_deferred;
+                    return Err(error);
+                }
+            }
         }
+        self.stt_deferred = still_deferred;
         Ok(())
     }
 
     async fn settle_stt_item(
         &mut self,
         cfg: &Value,
-        mut item: InboundContext,
+        item: &mut InboundContext,
         expected_token: &str,
-        record: Option<crate::voice_stt::TranscriptRecord>,
-        fallback_label: Option<String>,
+        record: Option<&crate::voice_stt::TranscriptRecord>,
+        fallback_label: Option<&str>,
         now: i64,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        if let Some(ref adm) = item.ev.admission {
+            match social_state::validate_admission_now(&self.context, &item.key, Some(adm), now) {
+                social_state::AdmissionVerdict::Valid
+                | social_state::AdmissionVerdict::LegacyAllowed => {}
+                social_state::AdmissionVerdict::Mismatch(_) => {
+                    self.inbound_admissions.remove(&item.inbound_key);
+                    self.journal
+                        .mark_handled(vec![item.inbound_key.clone()], now)
+                        .await?;
+                    return Ok(true);
+                }
+                social_state::AdmissionVerdict::Defer(_) => {
+                    return Ok(false);
+                }
+            }
+        }
         let (mut state, in_turn) = self.observe_turn_epoch(&item.key)?;
         let current_token = crate::conversation_state::Conversation::from_value(
             &state["conversations"][&item.key],
@@ -1936,17 +2046,17 @@ impl Hub {
             || state["paused"] == true
             || !crate::config::social_v2_enabled(cfg)
         {
+            self.inbound_admissions.remove(&item.inbound_key);
             self.journal
-                .mark_handled(vec![item.inbound_key], now)
+                .mark_handled(vec![item.inbound_key.clone()], now)
                 .await?;
-            return Ok(());
+            return Ok(true);
         }
         let label = record
-            .as_ref()
             .map(|r| crate::voice_stt::format_transcript(cfg, r))
-            .or(fallback_label);
+            .or_else(|| fallback_label.map(str::to_string));
         if let Some(ref label) = label {
-            if let Some(ref rec) = record {
+            if let Some(rec) = record {
                 let _ = self
                     .journal
                     .set_voice_transcript_record(
@@ -1982,7 +2092,7 @@ impl Hub {
                 Some(expected_token),
                 Some(&item.plain),
                 label,
-                record.as_ref(),
+                record,
                 names_self_now,
             )?;
             state = self.state()?;
@@ -1996,10 +2106,11 @@ impl Hub {
                 .and_then(|c| c.token().map(str::to_string))
                 .unwrap_or_default();
                 if current_token != expected_token {
+                    self.inbound_admissions.remove(&item.inbound_key);
                     self.journal
-                        .mark_handled(vec![item.inbound_key], now)
+                        .mark_handled(vec![item.inbound_key.clone()], now)
                         .await?;
-                    return Ok(());
+                    return Ok(true);
                 }
             }
         }
@@ -2016,16 +2127,18 @@ impl Hub {
                 &item.body,
             );
         }
-        self.maybe_record_crisis(cfg, &item);
+        self.maybe_record_crisis(cfg, item);
         if crate::group_mute::active(&self.context, &item.key).is_some() {
+            self.inbound_admissions.remove(&item.inbound_key);
             self.journal
-                .mark_handled(vec![item.inbound_key], now)
+                .mark_handled(vec![item.inbound_key.clone()], now)
                 .await?;
-            return Ok(());
+            return Ok(true);
         }
         let conv = &state["conversations"][&item.key];
-        self.evaluate_inbound_wake(cfg, conv, in_turn, &item, now)
-            .await
+        self.evaluate_inbound_wake(cfg, conv, in_turn, item, now)
+            .await?;
+        Ok(true)
     }
 
     async fn refresh_recovered(&mut self, cfg: &Value, now: i64) -> Result<(), String> {
@@ -2035,13 +2148,17 @@ impl Hub {
         let mut running = HashMap::new();
         if social_state::mode_checked(&self.context) == Ok(crate::config::Mode::Mimic)
             && !doc.paused()
+            && turns.iter().any(|turn| turn.reattaching && turn.state.is_open())
         {
+            let sessions = crate::harness::store::Store::live_sessions(
+                &self.context, doc.session_generations()?,
+            )?;
             for turn in turns.iter().filter(|t| t.reattaching && t.state.is_open()) {
                 let conv = doc.conversation(&turn.key);
                 let token = conv.as_ref().and_then(|c| c.token()).unwrap_or("");
                 if !token.is_empty() && social_state::inbound_admitted(cfg, &turn.key)
                     && turn.epochs.contains(&crate::send_outbox::token_epoch(token))
-                    && crate::session_map::lookup(&self.context, &turn.key)?.as_deref() == Some(turn.session_id.as_str()) {
+                    && sessions.get(&turn.key) == Some(&turn.session_id) {
                     running.insert(turn.key.clone(), (turn.id.clone(), token.to_string()));
                 }
             }
@@ -2346,6 +2463,8 @@ impl Hub {
         }
         #[cfg(test)]
         if let Some(finished) = self.collector_finished_hook.take() { let _ = finished.await; }
+        #[cfg(test)]
+        if let Some(hook) = self.before_collect_ended_hook.take() { hook(); }
         let ended: Vec<String> = self
             .active
             .iter()
@@ -2384,6 +2503,9 @@ impl Hub {
                 Err(error) => return Err(error.to_string()),
             };
             if self.mode_stamp != active.mode_stamp {
+                for k in &active.inbound {
+                    self.inbound_admissions.remove(k);
+                }
                 self.journal.mark_handled(active.inbound, now).await?;
                 continue;
             }
@@ -2435,7 +2557,10 @@ impl Hub {
                 }
             }
             let held = still_valid && outcome.is_held();
-            let deferred = still_valid && outcome.is_deferred();
+            let deferred = (still_valid
+                || ((token_res.is_err() || mode_res.is_err())
+                    && social_state::inbound_admitted(&cfg, &key)))
+                && outcome.is_deferred();
             if still_valid && !held && !is_ok && !model_error {
                 if let Some(message) = outcome.error_message() {
                     let secrets = crate::pipeline::outbound_secrets(&self.context, &cfg);
@@ -2473,6 +2598,15 @@ impl Hub {
                     || (owned_in_scope && expired_before_admission))
                     && dropped_unadmitted)
                     || transient_read_drop);
+            let transient_read_retry = (mode_res.is_err()
+                || (token_res.is_err() && !needs_provisional_rearm))
+                && social_state::inbound_admitted(&cfg, &key)
+                && !is_ok
+                && unsubmitted
+                && !held
+                && !deferred
+                && had_inbound
+                && !expired_before_admission;
             if needs_provisional_rearm {
                 let rearm_token = if owned_in_scope {
                     current_token.clone()
@@ -2487,7 +2621,7 @@ impl Hub {
                     (active.at, active.reason.clone(), active.previous.clone(), rearm_token),
                 );
             }
-            if held || retry || deferred {
+            if held || retry || deferred || transient_read_retry {
                 let retire_token = (retry_exhausted
                     && active.reason == "timeout"
                     && active.previous["wakeConfig"]["sleepUntil"].is_string())
@@ -2507,10 +2641,29 @@ impl Hub {
                     self.held.insert(key.clone(), active.reason.clone());
                 }
             }
-            self.journal
-                .mark_handled(active.inbound.clone(), now)
-                .await?;
             if let Err(error) = mode_res {
+                if retry || deferred || transient_read_retry {
+                    let keys = active.inbound;
+                    if !keys.is_empty() {
+                        self.awaiting
+                            .entry(key.clone())
+                            .or_default()
+                            .extend(keys.clone());
+                        let _ = self
+                            .journal
+                            .requeue_unsubmitted(keys, now)
+                            .await;
+                    }
+                    if deferred || transient_read_retry {
+                        self.remember_timeout_deadline(&key, &active.reason, &active.previous);
+                        self.retries.insert(key.clone(), (now + 200, active.reason));
+                    }
+                } else {
+                    for k in &active.inbound {
+                        self.inbound_admissions.remove(k);
+                    }
+                    self.journal.mark_handled(active.inbound, now).await?;
+                }
                 // Provisional claims remain in rearm_pending until a valid mode is published.
                 println!("[mimic] {key} deferring wake scheduling: {}", error.message());
                 return Ok(());
@@ -2533,10 +2686,33 @@ impl Hub {
                         .or_default()
                         .extend(keys.clone());
                     self.journal
-                        .settle_events(keys, "received".to_string(), now)
+                        .requeue_unsubmitted(keys, now)
+                        .await?;
+                } else {
+                    for k in &active.inbound {
+                        self.inbound_admissions.remove(k);
+                    }
+                    self.journal.mark_handled(active.inbound, now).await?;
+                }
+            } else if deferred || transient_read_retry {
+                self.remember_timeout_deadline(&key, &active.reason, &active.previous);
+                self.retries.insert(key.clone(), (now + 200, active.reason));
+                let keys = active.inbound;
+                if !keys.is_empty() {
+                    self.awaiting
+                        .entry(key.clone())
+                        .or_default()
+                        .extend(keys.clone());
+                    self.journal
+                        .requeue_unsubmitted(keys, now)
                         .await?;
                 }
-            } else if is_ok || (model_error && !held) {
+            } else {
+                for k in &active.inbound {
+                    self.inbound_admissions.remove(k);
+                }
+                self.journal.mark_handled(active.inbound, now).await?;
+                if is_ok || (model_error && !held) {
                 // Run the wake-reminder check at every turn end, a model error included.
                 if is_ok {
                     self.failures.remove(&key);
@@ -2563,6 +2739,7 @@ impl Hub {
                         self.ready.push((key.clone(), "wakeReminder".into()));
                     }
                 }
+            }
             }
             self.drain_rollback_pending();
             self.drain_rearm_pending(&cfg);
@@ -2630,7 +2807,7 @@ impl Hub {
                 d.sched.reach_out_eligible = reach_out_eligible;
                 d.refresh_observed_state(conv, now);
                 d.sched.prompt_running = false;
-                if held || retry || deferred {
+                if held || retry || deferred || transient_read_retry {
                     d.sched.turn_started_at = None;
                     d.sched.pending_wake_key_at = None;
                     d.sched.wake_times.retain(|at| *at != active.at);
@@ -2716,7 +2893,9 @@ impl Hub {
             self.adopt_selection(&current, now).await?;
         }
         for (key, reason) in std::mem::take(&mut self.ready) {
-            if self.stt_holds.contains_key(&key) {
+            if self.stt_holds.contains_key(&key)
+                || self.stt_deferred.iter().any(|(item, ..)| item.key == key)
+            {
                 self.ready.push((key, reason));
                 continue;
             }
@@ -2773,6 +2952,64 @@ impl Hub {
                 .flatten();
             let mut keys = Vec::new();
             let mut claimed = None;
+            if reason != "wakeReminder" {
+                let queued_keys = self.awaiting.get(&key).cloned().unwrap_or_default();
+                let mut valid_keys = Vec::with_capacity(queued_keys.len());
+                let mut stale_keys = Vec::new();
+                let mut deferred_adm: Option<String> = None;
+                let missing_adm: Vec<String> = queued_keys
+                    .iter()
+                    .filter(|k| !self.inbound_admissions.contains_key(*k))
+                    .cloned()
+                    .collect();
+                if !missing_adm.is_empty() {
+                    match self.journal.admissions_for_keys(missing_adm).await {
+                        Ok(rows) => {
+                            for (ek, recv_ms, maybe_adm) in rows {
+                                if let Some(adm) = maybe_adm {
+                                    self.inbound_admissions.insert(ek, (recv_ms, adm));
+                                }
+                            }
+                        }
+                        Err(why) => deferred_adm = Some(why),
+                    }
+                }
+                if deferred_adm.is_none() {
+                    for k in &queued_keys {
+                        if let Some((recv_ms, adm)) = self.inbound_admissions.get(k) {
+                            match social_state::validate_admission_now(&self.context, &key, Some(adm), *recv_ms) {
+                                social_state::AdmissionVerdict::Valid
+                                | social_state::AdmissionVerdict::LegacyAllowed => valid_keys.push(k.clone()),
+                                social_state::AdmissionVerdict::Mismatch(_) => stale_keys.push(k.clone()),
+                                social_state::AdmissionVerdict::Defer(why) => {
+                                    deferred_adm = Some(why);
+                                    break;
+                                }
+                            }
+                        } else {
+                            valid_keys.push(k.clone());
+                        }
+                    }
+                }
+                if let Some(why) = deferred_adm {
+                    println!("[mimic] {key} deferring wake admission check: {why}");
+                    self.retries.insert(key, (now + 200, reason));
+                    continue;
+                }
+                if !stale_keys.is_empty() {
+                    for k in &stale_keys {
+                        self.inbound_admissions.remove(k);
+                    }
+                    self.journal.mark_handled(stale_keys, now).await?;
+                    if valid_keys.is_empty() {
+                        self.awaiting.remove(&key);
+                        self.invalidate_key(&key, now).await?;
+                        self.record("logs/rbridge-live.jsonl", &json!({"ts":now,"key":key,"reason":"admission-stale"}))?;
+                        continue;
+                    }
+                    self.awaiting.insert(key.clone(), valid_keys);
+                }
+            }
             // Keep each drained job until a task or a bounded retry owns it.
             let pending_rollback_drain = {
                 let wake_store = wake_sm::RuntimeWakeStore::new(&self.context);
@@ -3001,9 +3238,67 @@ impl Hub {
             let control_shared = control.clone();
             let retries_remaining = self.failures.get(&key).copied().unwrap_or_default() < MAX_WAKE_RETRIES;
             let self_identity = (nick.to_string(), self_id.to_string());
+            let mut turn_admission = None;
+            let mut stale_admission: Option<String> = None;
+            let mut defer_admission: Option<String> = None;
+            let missing_dispatch_adm: Vec<String> = keys2
+                .iter()
+                .filter(|k| !self.inbound_admissions.contains_key(*k))
+                .cloned()
+                .collect();
+            if !missing_dispatch_adm.is_empty() {
+                match self.journal.admissions_for_keys(missing_dispatch_adm).await {
+                    Ok(rows) => {
+                        for (ek, recv_ms, maybe_adm) in rows {
+                            if let Some(adm) = maybe_adm {
+                                self.inbound_admissions.insert(ek, (recv_ms, adm));
+                            }
+                        }
+                    }
+                    Err(why) => defer_admission = Some(why),
+                }
+            }
+            if defer_admission.is_none() {
+                for k in &keys2 {
+                    if let Some((recv_ms, adm)) = self.inbound_admissions.get(k) {
+                        match social_state::validate_admission_now(&self.context, &key2, Some(adm), *recv_ms) {
+                            social_state::AdmissionVerdict::Valid
+                            | social_state::AdmissionVerdict::LegacyAllowed => {
+                                if turn_admission.is_none() {
+                                    turn_admission = Some(adm.clone());
+                                }
+                            }
+                            social_state::AdmissionVerdict::Mismatch(why) => {
+                                stale_admission = Some(why.to_string());
+                                break;
+                            }
+                            social_state::AdmissionVerdict::Defer(why) => {
+                                defer_admission = Some(why);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             #[cfg(test)]
             let cap_clock = self.cap_clock.clone();
             let task = tokio::spawn(async move {
+                if let Some(why) = defer_admission {
+                    return turn_engine::TurnOutcome {
+                        disposition: turn_engine::TurnDisposition::Failed {
+                            attribution: turn_engine::FailureAttribution::AdmissionDeferred(why),
+                            unsubmitted: true,
+                            owner_interaction_closed: false,
+                        },
+                        adapter: "harness",
+                        turn_id: None,
+                        admitted_token: None,
+                        end_kind: None,
+                    };
+                }
+                if let Some(why) = stale_admission {
+                    return turn_engine::TurnOutcome::cancelled("harness", None, None, why);
+                }
                 match turn_engine::TurnEngine::new(&context, &cfg2, true) {
                     Err(error) => turn_engine::TurnOutcome {
                         disposition: turn_engine::TurnDisposition::Failed {
@@ -3035,7 +3330,7 @@ impl Hub {
                                 retries_remaining: Some(retries_remaining),
                             },
                         };
-                        engine.run(request).await
+                        engine.run_admitted(request, turn_admission).await
                     }
                 }
             });
@@ -3086,6 +3381,96 @@ mod tests {
             hub.ready.push((key.into(), "atMention".into()));
         }
         (root, hub)
+    }
+
+
+    #[tokio::test]
+    async fn verbatim_clear_during_an_inbound_quote_resolution_retires_the_inflight_admission() {
+        use crate::harness::store::verbatim::read::Reader;
+        use crate::onebot::{MemoryOneBot, MemoryReply, OneBot};
+        let key = "group:420042";
+        let (root, mut hub) = queued_hub("verbatim-inflight").await;
+        let mem = MemoryOneBot::new();
+        let context = hub.context.clone();
+        mem.set_hook(move |action, _| {
+            if action != "get_msg" {
+                return None;
+            }
+            let (status, body) = console::admin_request(
+                &context,
+                "POST",
+                "/api/session/clear-history",
+                Some(&json!({"key":key,"confirm":true})),
+            );
+            assert_eq!(status, 200, "{body}");
+            Some(MemoryReply::Ok(json!({
+                "group_id":420042,"sender":{"user_id":42},
+                "message":[{"type":"text","data":{"text":"archived"}}]
+            })))
+        });
+        hub.lookups = Some(chat::Lookups::new(
+            &hub.context,
+            OneBot::in_memory(mem.clone()),
+        ));
+        let frame = json!({"post_type":"message","message_type":"group","group_id":420042,
+            "user_id":1001,"message_id":7,
+            "message":[{"type":"reply","data":{"id":"8"}},{"type":"text","data":{"text":"pending"}}]});
+        let raw = frame.to_string();
+        let ev: crate::Event = serde_json::from_value(frame).unwrap();
+        hub.handle(&ev, &raw, false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        let rows = Reader::open(&hub.context, key, &json!({}))
+            .unwrap()
+            .range(1, 9, 20)
+            .unwrap()
+            .messages;
+        let social = conversation_state::read_document(&hub.context).unwrap();
+        drop(hub);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(mem.count("get_msg"), 1);
+        assert!(
+            rows.is_empty(),
+            "a pre-clear message was re-admitted after quote resolution"
+        );
+        assert!(!social.to_string().contains("pending"));
+    }
+
+    #[tokio::test]
+    async fn verbatim_mimic_replay_keeps_event_time_and_masks_before_preview_clipping() {
+        use crate::harness::store::verbatim::read::Reader;
+        let (root, mut hub) = queued_hub("verbatim-mimic").await;
+        let key = "group:420042";
+        let body = format!("{} synthetic-review-token。lastword", "甲".repeat(3993));
+        let frame = json!({"post_type":"message","message_type":"group","group_id":420042,"user_id":1001,
+            "time":42,"admission_key":"forged","message":[{"type":"text","data":{"text":body}}]});
+        let raw = frame.to_string();
+        let mut ev: crate::Event = serde_json::from_value(frame).unwrap();
+        assert!(ev.admission_key.is_none());
+        for _ in 0..2 {
+            ev.admission_key = Some(inbound::event_key(key, "message", None, &raw));
+            for replayed in [false, true] {
+                hub.handle(&ev, &raw, replayed, 9001, "bot", &HashMap::new())
+                    .await
+                    .unwrap();
+            }
+        }
+        let rows = Reader::open(&hub.context, key, &json!({}))
+            .unwrap()
+            .range(1, 4, 20)
+            .unwrap()
+            .messages;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].at_ms, 42_000,
+            "history takes its timestamp from the received message"
+        );
+        assert_eq!([rows[0].seq, rows[1].seq], [2, 3]);
+        for row in rows {
+            assert!(row.text.ends_with("lastword") && !row.text.contains("synthe"));
+        }
+        drop(hub);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -4624,7 +5009,15 @@ mod tests {
         crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move |wait| seen.borrow_mut().push(wait)));
         });
-        let stored = social_state::record_mimic_incoming(&hub.context, &cfg, stamp, "group:420044", "incoming", json!({}));
+        let stored = social_state::record_mimic_incoming(
+            &hub.context,
+            &cfg,
+            stamp,
+            "group:420044",
+            "incoming",
+            json!({}),
+            None,
+        );
         crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
         assert_eq!(stored.unwrap(), Some(1));
         assert_eq!(*waits.borrow(), [std::time::Duration::ZERO]);
@@ -4667,7 +5060,7 @@ mod tests {
         let key = "group:420044";
         let before = hub.state().unwrap();
         std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"mimic","revision":"after"}"#).unwrap();
-        let stored = social_state::record_mimic_incoming(&hub.context, &cfg, stamp, key, "incoming", json!({})).unwrap();
+        let stored = social_state::record_mimic_incoming(&hub.context, &cfg, stamp, key, "incoming", json!({}), None).unwrap();
         assert!(stored.is_none());
         assert_eq!(hub.state().unwrap(), before);
     }
@@ -10985,6 +11378,222 @@ mod tests {
         assert_eq!(hub.drivers["group:420042"].sched.cfg.group_affinity_score, 77);
         assert_eq!(hub.drivers["group:420043"].sched.cfg.group_affinity_score, 88);
 
+        drop(hub);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn wave_c_stt_settles_stale_admission_after_same_mode_reset() {
+        let (root, mut hub) = queued_hub("wave-c-stt-stale-adm").await;
+        let key = "group:420042";
+        hub.ready.clear();
+        let cfg = hub.context.load_config().unwrap();
+        let adm = social_state::capture_admission(&hub.context, key).unwrap();
+        let inbound_key = format!("{key}|message:55001");
+        hub.journal
+            .record_received_with_admission(
+                inbound_key.clone(),
+                key.to_string(),
+                "{}".to_string(),
+                1000,
+                Some(adm.clone()),
+            )
+            .await
+            .unwrap();
+
+        let ev = crate::Event {
+            post_type: "message".into(),
+            message_type: "group".into(),
+            group_id: Some(420042),
+            user_id: Some(1001),
+            admission_key: Some(inbound_key.clone()),
+            admission: Some(adm),
+            ..Default::default()
+        };
+
+        let token = hub.tokens.get(key).cloned().unwrap_or_default();
+        let mut item = InboundContext {
+            key: key.to_string(),
+            seq: 1,
+            inbound_key: inbound_key.clone(),
+            ev,
+            nick: "bot".into(),
+            cards: HashMap::new(),
+            plain: "[语音]".into(),
+            body: "[语音]".into(),
+            quote_self: false,
+            at_self: false,
+            sender: "1001".into(),
+            owner_label: String::new(),
+            is_owner: false,
+            owner_qq: String::new(),
+            neutral: false,
+            replayed: false,
+        };
+
+        // Same-mode session reset advances reset_count without changing ModeStamp or social token if external.
+        crate::turn_ledger::record_reset_why(&hub.context, key, "manual-reset").unwrap();
+
+        let settled = hub
+            .settle_stt_item(&cfg, &mut item, &token, None, Some("转写文本"), 2000)
+            .await
+            .unwrap();
+        assert!(settled);
+        assert_eq!(
+            hub.journal
+                .run(move |j| j.stage_of(&inbound_key))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("handled"),
+            "same-mode reset during STT must settle stale event to handled"
+        );
+        assert!(hub.ready.is_empty(), "stale STT event must not wake");
+        drop(hub);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn drain_stt_preserves_deferred_and_remaining_items_in_order() {
+        let (root, mut hub) = queued_hub("s4-stt-defer-fifo").await;
+        let key = "group:420042";
+        hub.ready.clear();
+        hub.awaiting.clear();
+        let cfg = hub.context.load_config().unwrap();
+        let adm = social_state::capture_admission(&hub.context, key).unwrap();
+        let token = hub.tokens.get(key).cloned().unwrap_or_default();
+        for (seq, k_id) in [(1_i64, "group:420042|message:61001"), (2_i64, "group:420042|message:61002")] {
+            hub.journal
+                .record_received_with_admission(k_id.to_string(), key.to_string(), "{}".into(), 1000 + seq, Some(adm.clone()))
+                .await
+                .unwrap();
+            let ev = crate::Event {
+                post_type: "message".into(),
+                message_type: "group".into(),
+                group_id: Some(420042),
+                user_id: Some(1001),
+                admission_key: Some(k_id.to_string()),
+                admission: Some(adm.clone()),
+                ..Default::default()
+            };
+            let item = InboundContext {
+                key: key.to_string(),
+                seq,
+                inbound_key: k_id.to_string(),
+                ev,
+                nick: "bot".into(),
+                cards: HashMap::new(),
+                plain: "[语音]".into(),
+                body: "[语音]".into(),
+                quote_self: false,
+                at_self: false,
+                sender: "1001".into(),
+                owner_label: String::new(),
+                is_owner: false,
+                owner_qq: String::new(),
+                neutral: false,
+                replayed: false,
+            };
+            hub.stt_deferred.push_back((item, token.clone(), None, Some(format!("t-{seq}"))));
+        }
+        // Corrupt mode.json temporarily to force AdmissionVerdict::Defer on the first item.
+        std::fs::write(root.join("data/mode.json"), "{broken-mode").unwrap();
+        hub.drain_stt(&cfg, 2000).await.unwrap();
+        assert_eq!(hub.stt_deferred.len(), 2, "deferred first item must preserve second item in FIFO order");
+        assert!(hub.has_stt_holds());
+
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        hub.drain_stt(&cfg, 2001).await.unwrap();
+        assert!(hub.stt_deferred.is_empty(), "both STT items must settle once mode becomes readable");
+        drop(hub);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn retry_and_mode_read_error_preserve_persisted_admission() {
+        let (root, mut hub) = queued_hub("s2-s3-adm-retry").await;
+        let key = "group:420042";
+        hub.ready.clear();
+        hub.awaiting.clear();
+        let adm = social_state::capture_admission(&hub.context, key).unwrap();
+        let inbound_key = format!("{key}|message:62001");
+        hub.journal
+            .record_received_with_admission(
+                inbound_key.clone(),
+                key.to_string(),
+                "{}".into(),
+                1000,
+                Some(adm),
+            )
+            .await
+            .unwrap();
+        // Drop in-memory admission map (as across restart/requeue) and advance reset_count.
+        hub.inbound_admissions.clear();
+        crate::turn_ledger::record_reset_why(&hub.context, key, "manual-reset").unwrap();
+        hub.awaiting.insert(key.to_string(), vec![inbound_key.clone()]);
+        hub.ready.push((key.to_string(), "atMention".into()));
+
+        hub.tick("bot", 9001).await.unwrap();
+        assert!(
+            !hub.awaiting.contains_key(key) && !hub.active.contains_key(key),
+            "reloaded admission from journal must reject reset-stale event before dispatch"
+        );
+        assert_eq!(
+            hub.journal.run(move |j| j.stage_of(&inbound_key)).await.unwrap().as_deref(),
+            Some("handled")
+        );
+
+        // S3/R3: collect_ended with deferred outcome under mode_res read error keeps awaiting + retries.
+        let k2 = format!("{key}|message:62002");
+        let adm2 = social_state::capture_admission(&hub.context, key).unwrap();
+        hub.journal
+            .record_received_with_admission(k2.clone(), key.to_string(), "{}".into(), 1005, Some(adm2.clone()))
+            .await
+            .unwrap();
+        hub.journal.mark_processing(vec![k2.clone()], 1006).await.unwrap();
+        hub.inbound_admissions.insert(k2.clone(), (1005, adm2));
+        let token = hub.tokens.get(key).cloned().unwrap_or_default();
+        let deferred_task = tokio::spawn(async {
+            turn_engine::TurnOutcome {
+                disposition: turn_engine::TurnDisposition::Failed {
+                    attribution: turn_engine::FailureAttribution::AdmissionDeferred("transient mode read error".into()),
+                    unsubmitted: true,
+                    owner_interaction_closed: false,
+                },
+                adapter: "harness",
+                turn_id: None,
+                admitted_token: None,
+                end_kind: None,
+            }
+        });
+        while !deferred_task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        hub.active.insert(
+            key.to_string(),
+            Active {
+                task: deferred_task,
+                inbound: vec![k2.clone()],
+                reason: "atMention".into(),
+                previous: json!({}),
+                at: 1006,
+                token,
+                mode_stamp: hub.mode_stamp.clone(),
+                control: turn_engine::TurnControl::default_harness(),
+            },
+        );
+        let broken_mode_path = root.join("data/mode.json");
+        hub.before_collect_ended_hook = Some(Box::new(move || {
+            std::fs::write(broken_mode_path, "{broken-mode").unwrap();
+        }));
+        hub.tick("bot", 9001).await.unwrap();
+        assert_eq!(hub.awaiting.get(key), Some(&vec![k2.clone()]));
+        assert!(hub.inbound_admissions.contains_key(&k2));
+        assert!(hub.retries.contains_key(key));
+        assert_eq!(
+            hub.journal.run(move |j| j.stage_of(&k2)).await.unwrap().as_deref(),
+            Some("received")
+        );
         drop(hub);
         let _ = std::fs::remove_dir_all(root);
     }

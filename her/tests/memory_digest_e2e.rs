@@ -609,7 +609,7 @@ fn each_job_reloads_the_selected_config_and_model_endpoint() {
 }
 
 #[test]
-fn digest_4_criterion_hygiene_and_member_impression_consolidation_e2e() {
+fn digest_hygiene_does_not_touch_legacy_social_fields_e2e() {
     let reply = json!({
         "memories": [
             {"subject": "编造", "content": "甲喜欢蹦极"},
@@ -643,9 +643,9 @@ fn digest_4_criterion_hygiene_and_member_impression_consolidation_e2e() {
                 "activeTopics": topics,
                 "pendingThoughts": thoughts,
                 "memberImpressions": {
-                    "5001": {"traits": ["喜欢喝黑咖啡"], "interactionCount": 3, "lastSeenAt": 2000},
+                    "5001": {"userId": "5002", "traits": ["喜欢喝黑咖啡"], "interactionCount": 3, "lastSeenAt": 2000},
                     "甲": {"traits": ["每天喝咖啡"], "interactionCount": 1, "lastSeenAt": 2000},
-                    "5002": {"traits": ["爱画画"], "interactionCount": 1, "lastSeenAt": 1500}
+                    "5002": {"traits": [{"raw": "爱画画"}], "interactionCount": 1, "lastSeenAt": 1500}
                 },
                 "recentMessages": [
                     {"seq": 1, "sender": "甲", "userId": "5001", "text": "我每天都喝黑咖啡", "isSelf": false, "time": 1_760_000_000_000_i64},
@@ -655,6 +655,7 @@ fn digest_4_criterion_hygiene_and_member_impression_consolidation_e2e() {
             }
         }
     });
+    let unresolved = social_state["conversations"]["group:42"]["memberImpressions"].clone();
     let mut rig = Rig::new(&model, json!({}), social_state);
 
     // Pre-migrate memory.db schema to v6 and seed an existing inference + owner_fact card for 5001.
@@ -755,16 +756,13 @@ fn digest_4_criterion_hygiene_and_member_impression_consolidation_e2e() {
         .all(|s| s.quote.as_deref() == Some("11月12日我们一起去公园写生")));
     drop(store);
 
-    // 4. Member impressions consolidated while activeTopics and pendingThoughts stay intact.
+    // 4. Conflicting IDs, display names and malformed traits survive the digest unchanged.
     let after: Value = serde_json::from_str(
         &std::fs::read_to_string(rig.root.join("data/social-v2.json")).unwrap(),
     )
     .unwrap();
     let conv = &after["conversations"]["group:42"];
-    let imps = conv["memberImpressions"].as_object().unwrap();
-    assert!(!imps.contains_key("5001"));
-    assert!(!imps.contains_key("甲"));
-    assert!(imps.contains_key("5002"));
+    assert_eq!(conv["memberImpressions"], unresolved);
     assert_eq!(conv["activeTopics"], topics);
     assert_eq!(conv["pendingThoughts"], thoughts);
 

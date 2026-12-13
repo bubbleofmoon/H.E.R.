@@ -1,11 +1,11 @@
 //! Local deterministic Windows ~200-turn Shadow run evaluator (`her-cli eval shadow`, #36).
 //! Replays past incoming turns against a throwaway copy of `memory.db` and `config.json` using
-//! loopback fake model and OneBot servers: zero cloud egress, zero QQ sends, and strict
+//! in-process model and OneBot captures, with no network calls and strict
 //! sparse-only (`slice-1`) recall without mutating `--runtime-root`.
 
 use super::{load_effective_config_readonly, validate_eval_root};
 use crate::config::Mode;
-use crate::conversation_state::ConversationState;
+use crate::conversation_state::{ConversationState, UnreadMessage};
 use crate::faithfulness_eval::{FaithfulnessThresholds, ShadowRunThresholds};
 use crate::runtime::RuntimeContext;
 use serde::{Deserialize, Serialize};
@@ -13,11 +13,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use crate::loopback_http::{Deadlines, HttpError, HttpResponse, ResponseLimits};
 
 const USAGE: &str = "\
 usage: her-cli eval shadow --runtime-root <root> --history <file.jsonl> [--persona <file.json>] [--thresholds <file.json>] [--turns <N=200>] [--private-target <N=80>] [--group-target <N=120>] [--spot-check-out <file.json>] [--json]";
@@ -66,11 +65,13 @@ pub struct ShadowRunReport {
     pub unexpected_deferrals: usize,
     pub duplicate_recalls_per_gen: usize,
     pub max_recalled_items_seen: usize,
-    pub legacy_hit_turns: usize,
-    pub legacy_total_hits: usize,
-    pub new_hit_turns: usize,
-    pub new_total_hits: usize,
-    pub strict_recall_gain_over_legacy: bool,
+    pub baseline: String,
+    pub in_process_model_requests: usize,
+    pub slice1_hit_turns: usize,
+    pub slice1_total_hits: usize,
+    pub candidate_hit_turns: usize,
+    pub candidate_total_hits: usize,
+    pub slice1_mismatches: usize,
     pub spot_check_count: usize,
     pub failures: Vec<String>,
 }
@@ -90,7 +91,7 @@ struct SpotCheckHit {
 struct SpotCheckSample {
     conversation_kind: String,
     query: String,
-    legacy_hit_count: usize,
+    candidate_ids: Vec<i64>,
     slice1_hits: Vec<SpotCheckHit>,
 }
 
@@ -116,17 +117,12 @@ impl DisposableShadowRoot {
             "her-shadow-eval-{}-{seq}",
             std::process::id()
         ));
-        if let Ok(install) = crate::install_root::InstallRoot::configured() {
-            install.check_development(&root)?;
-        }
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root)
+        crate::install_root::check_development_path(&root)?;
+        fs::create_dir(&root)
             .map_err(|e| format!("failed to create disposable shadow root: {e}"))?;
         let canonical = fs::canonicalize(&root)
             .map_err(|e| format!("failed to canonicalize disposable shadow root: {e}"))?;
-        if let Ok(install) = crate::install_root::InstallRoot::configured() {
-            install.check_development(&canonical)?;
-        }
+        crate::install_root::check_development_path(&canonical)?;
         Ok(Self { path: canonical })
     }
 }
@@ -137,222 +133,95 @@ impl Drop for DisposableShadowRoot {
     }
 }
 
-struct ShadowServers {
-    model_url: String,
-    onebot_url: String,
-    model_requests: Arc<Mutex<Vec<String>>>,
-    qq_sends: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
+// Bound exclusively to the evaluator's disposable RuntimeContext. No service, setting
+// or dependency URL can create this sender. Events are synchronous and drained per turn.
+#[derive(Debug)]
+pub(crate) struct ShadowCapture {
+    events: mpsc::Sender<ShadowEvent>,
+    reference_now_ms: i64,
 }
 
-impl ShadowServers {
-    fn captured_len(&self) -> usize {
-        self.model_requests
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len()
-    }
-
-    fn captured_since(&self, start: usize) -> Vec<String> {
-        let guard = self.model_requests.lock().unwrap_or_else(|p| p.into_inner());
-        guard.get(start..).unwrap_or(&[]).to_vec()
-    }
+enum ShadowEvent {
+    Model(String),
+    QqSend,
+    Baseline(String, Vec<her_memory::Hit>),
+    RecallFailed,
 }
 
-impl Drop for ShadowServers {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-    }
-}
-
-async fn read_http_request(socket: &mut TcpStream) -> Option<(String, String)> {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        let n = match tokio::time::timeout(Duration::from_secs(5), socket.read(&mut tmp)).await {
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
-            Ok(Ok(n)) => n,
-        };
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        if buf.len() > 4 * 1024 * 1024 {
-            return None;
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..header_end]);
-    let path = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/")
-        .to_string();
-    let content_len = head
-        .lines()
-        .find_map(|line| {
-            let (name, val) = line.split_once(':')?;
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                val.trim().parse::<usize>().ok()
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0)
-        .min(8 * 1024 * 1024);
-    while buf.len() < header_end + content_len {
-        let n = match tokio::time::timeout(Duration::from_secs(5), socket.read(&mut tmp)).await {
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
-            Ok(Ok(n)) => n,
-        };
-        buf.extend_from_slice(&tmp[..n]);
-    }
-    let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned();
-    Some((path, body))
-}
-
-async fn write_http_json(socket: &mut TcpStream, status: u16, body: &str) {
-    let reply = format!(
-        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = socket.write_all(reply.as_bytes()).await;
-    let _ = socket.shutdown().await;
-}
-
-async fn write_model_sse(socket: &mut TcpStream, model: &str, text: &str) {
-    let c1 = json!({
-        "id": "shadow-eval-1",
-        "object": "chat.completion.chunk",
-        "model": model,
-        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": Value::Null}]
-    });
-    let c2 = json!({
-        "id": "shadow-eval-1",
-        "object": "chat.completion.chunk",
-        "model": model,
-        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-        "usage": {
-            "prompt_tokens": 1200,
-            "completion_tokens": 4,
-            "total_tokens": 1204
-        }
-    });
-    let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
-    let reply = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
-        sse.len()
-    );
-    let _ = socket.write_all(reply.as_bytes()).await;
-    let _ = socket.shutdown().await;
-}
-
-fn extract_messages_joined_text(body: &Value) -> String {
-    let mut parts = Vec::new();
-    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
-        for msg in messages {
-            if let Some(s) = msg.get("content").and_then(Value::as_str) {
-                parts.push(s.to_string());
-            } else if let Some(arr) = msg.get("content").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(t) = item.get("text").and_then(Value::as_str) {
-                        parts.push(t.to_string());
-                    }
-                }
-            }
+impl ShadowCapture {
+    fn record(&self, event: ShadowEvent) {
+        if self.events.send(event).is_err() {
+            crate::safe_eprintln!("[shadow] capture receiver unavailable");
         }
     }
-    parts.join("\n")
+
+    pub(crate) fn model_request(&self, messages: String) {
+        self.record(ShadowEvent::Model(messages));
+    }
+
+    pub(crate) fn qq_send(&self) {
+        self.record(ShadowEvent::QqSend);
+    }
+
+    pub(crate) fn recall_failed(&self) {
+        self.record(ShadowEvent::RecallFailed);
+    }
+
+    pub(crate) fn recall_config(&self) -> her_memory::RecallConfig {
+        her_memory::RecallConfig {
+            reference_now_ms: Some(self.reference_now_ms),
+            ..Default::default()
+        }
+    }
+
+    /// Read the independent sparse reference before the turn can record hits. Use the
+    /// actual briefing request and Material budget, never the installed receipt as input.
+    pub(crate) fn sparse_reference(
+        &self,
+        reader: &her_memory::Reader<'_>,
+        query: &str,
+        limit: usize,
+        held: &[i64],
+        fit: impl FnOnce(&[her_memory::Hit]) -> usize,
+    ) {
+        match her_memory::recall_with_config(
+            reader, query, None, None, limit, held, &self.recall_config(),
+        ) {
+            Ok(mut rows) => {
+                rows.truncate(fit(&rows));
+                self.record(ShadowEvent::Baseline(query.to_string(), rows));
+            }
+            Err(_) => self.recall_failed(),
+        }
+    }
+
+    fn deny_action(&self, path: &str) -> HttpError {
+        if path.trim_start_matches('/').starts_with("send_") {
+            self.qq_send();
+        }
+        HttpError::not_committed(false, "network disabled during shadow replay")
+    }
 }
 
-async fn start_shadow_servers() -> Result<ShadowServers, String> {
-    let model_listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("bind shadow model listener failed: {e}"))?;
-    let model_port = model_listener
-        .local_addr()
-        .map_err(|e| format!("shadow model addr failed: {e}"))?
-        .port();
-
-    let onebot_listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("bind shadow onebot listener failed: {e}"))?;
-    let onebot_port = onebot_listener
-        .local_addr()
-        .map_err(|e| format!("shadow onebot addr failed: {e}"))?
-        .port();
-
-    let model_requests = Arc::new(Mutex::new(Vec::new()));
-    let qq_sends = Arc::new(AtomicUsize::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
-
-    {
-        let reqs = Arc::clone(&model_requests);
-        let stop_flag = Arc::clone(&stop);
-        tokio::spawn(async move {
-            while !stop_flag.load(Ordering::SeqCst) {
-                let accepted =
-                    tokio::time::timeout(Duration::from_millis(50), model_listener.accept()).await;
-                let Ok(Ok((mut socket, _))) = accepted else {
-                    continue;
-                };
-                let reqs = Arc::clone(&reqs);
-                tokio::spawn(async move {
-                    let Some((_, raw_body)) = read_http_request(&mut socket).await else {
-                        return;
-                    };
-                    let body: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
-                    let model = body
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or(SHADOW_MODEL_ID)
-                        .to_string();
-                    let joined = extract_messages_joined_text(&body);
-                    reqs.lock().unwrap_or_else(|p| p.into_inner()).push(joined);
-                    write_model_sse(&mut socket, &model, "[SILENT]").await;
-                });
-            }
-        });
+impl crate::onebot::OneBotAdapter for ShadowCapture {
+    fn post_action(
+        &self, path: &str, _: &str, _: Deadlines, _: ResponseLimits,
+    ) -> Result<HttpResponse, HttpError> {
+        Err(self.deny_action(path))
     }
 
-    {
-        let sends = Arc::clone(&qq_sends);
-        let stop_flag = Arc::clone(&stop);
-        tokio::spawn(async move {
-            while !stop_flag.load(Ordering::SeqCst) {
-                let accepted =
-                    tokio::time::timeout(Duration::from_millis(50), onebot_listener.accept()).await;
-                let Ok(Ok((mut socket, _))) = accepted else {
-                    continue;
-                };
-                let sends = Arc::clone(&sends);
-                tokio::spawn(async move {
-                    let Some((path, _)) = read_http_request(&mut socket).await else {
-                        return;
-                    };
-                    let clean_path = path.split('?').next().unwrap_or(&path);
-                    if matches!(
-                        clean_path,
-                        "/send_private_msg" | "/send_group_msg" | "/send_msg"
-                    ) {
-                        sends.fetch_add(1, Ordering::SeqCst);
-                    }
-                    let reply =
-                        json!({"status": "ok", "retcode": 0, "data": {"message_id": 9100}})
-                            .to_string();
-                    write_http_json(&mut socket, 200, &reply).await;
-                });
-            }
-        });
+    fn transmit_action(
+        &self, path: &str, _: &str, _: Deadlines,
+    ) -> Result<crate::onebot::PendingAdapterResponse, HttpError> {
+        Err(self.deny_action(path))
     }
 
-    Ok(ShadowServers {
-        model_url: format!("http://127.0.0.1:{model_port}"),
-        onebot_url: format!("http://127.0.0.1:{onebot_port}"),
-        model_requests,
-        qq_sends,
-        stop,
-    })
+    fn get_raw_path(&self, path: &str, _: Duration, _: usize) -> Result<HttpResponse, HttpError> {
+        Err(self.deny_action(path))
+    }
+
+    fn has_endpoint(&self) -> bool { true }
+    fn is_strict(&self) -> bool { true }
 }
 
 fn ensure_plain_file(path: &Path, label: &str) -> Result<PathBuf, String> {
@@ -372,9 +241,7 @@ fn ensure_safe_output_path(path: &Path) -> Result<PathBuf, String> {
             .map_err(|e| format!("failed to resolve current directory: {e}"))?
             .join(path)
     };
-    if let Ok(install) = crate::install_root::InstallRoot::configured() {
-        install.check_development(&abs)?;
-    }
+    crate::install_root::check_development_path(&abs)?;
     Ok(abs)
 }
 
@@ -664,7 +531,6 @@ fn stage_disposable_runtime(
     src_root: &Path,
     dst_root: &Path,
     cfg: &Value,
-    servers: &ShadowServers,
     persona_doc: &Value,
 ) -> Result<(RuntimeContext, String, Option<String>, String), String> {
     for sub in ["config", "data", "resources", "memory", "backups"] {
@@ -681,8 +547,10 @@ fn stage_disposable_runtime(
     fs::write(
         dst_root.join("dependencies.json"),
         json!({
-            "model": servers.model_url,
-            "onebot": servers.onebot_url
+            // Runtime validation requires syntactically valid URLs. Both transports are
+            // replaced in process before any turn or migration can run.
+            "model": "http://127.0.0.1:1",
+            "onebot": "http://127.0.0.1:1"
         })
         .to_string(),
     )
@@ -821,22 +689,25 @@ fn read_wake_briefing_state(
     context: &RuntimeContext,
     key: &str,
     token: &str,
-) -> (u64, Vec<i64>) {
+    expected_receipt: Option<&str>,
+) -> Result<(u64, Vec<i64>), String> {
     let epoch = crate::conversation_state::token_epoch(token);
-    let Ok(Some(rec)) = crate::harness::Harness::wake_briefing_if_present(context, key, &epoch)
-    else {
-        return (0, Vec::new());
-    };
-    let installed = &rec["installed"];
-    let gen = installed["generation"]
-        .as_u64()
-        .or_else(|| rec["generation"].as_u64())
-        .unwrap_or(0);
-    let recalled = installed["recalled"]
-        .as_array()
-        .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
-        .unwrap_or_default();
-    (gen, recalled)
+    let record = crate::harness::Harness::wake_briefing_if_present(context, key, &epoch)
+        .map_err(|_| "unable to read shadow briefing receipt")?.unwrap_or(Value::Null);
+    let generation = record["generation"].as_u64().unwrap_or(0);
+    let installed = &record["installed"];
+    if let Some(receipt) = expected_receipt {
+        if installed["rpcId"].as_str() != Some(receipt)
+            || installed["generation"].as_u64() != Some(generation)
+        {
+            return Err("missing current shadow briefing receipt".into());
+        }
+    } else if installed["generation"].as_u64() != Some(generation) {
+        return Ok((generation, Vec::new()));
+    }
+    let recalled = serde_json::from_value(installed["recalled"].clone())
+        .map_err(|_| "invalid shadow briefing recall IDs")?;
+    Ok((generation, recalled))
 }
 
 fn write_turn_social_state(
@@ -855,26 +726,22 @@ fn write_turn_social_state(
         "time": turn.time_ms,
         "isSelf": false
     });
+    let current = UnreadMessage::from_value(&msg).ok_or("invalid shadow message")?;
     ConversationState::for_runtime(ctx)
         .update_or_init(key, |conv| {
-            conv.set_field("unread", json!([msg]));
+            // The copied snapshot may have unrelated unread messages. Replay one input at a time.
+            conv.push_unread(current, 1);
             conv.set_field("recentMessages", json!(prev_recent));
-            conv.set_field("bootstrapSent", json!(true));
+            conv.wake_lifecycle_mut().set_bootstrap_sent(true);
             conv.set_field("lastUnreadSeq", json!(seq));
             conv.set_field("lastReadThroughSeq", json!(seq - 1));
             conv.set_field("lastIncomingAt", json!(turn.time_ms));
-            conv.set_field(
-                "wakeConfig",
-                json!({
-                    "mode": "active",
-                    "infinite": true,
-                    "confirmedAt": 1,
-                    "triggers": {
-                        "atMention": true,
-                        "private": true
-                    }
-                }),
-            );
+            conv.set_wake_config_value(json!({
+                "mode": "active",
+                "infinite": true,
+                "confirmedAt": 1,
+                "triggers": {"atMention": true, "private": true}
+            }));
             Ok(())
         })
         .map_err(|(_, e)| format!("failed to update shadow social-v2 state: {e}"))?;
@@ -929,10 +796,10 @@ fn score_shadow_report(
             report.max_recalled_items_seen, gate.max_recalled_items_per_turn
         ));
     }
-    if gate.require_strict_recall_gain_over_legacy && !report.strict_recall_gain_over_legacy {
+    if report.slice1_mismatches != 0 {
         failures.push(format!(
-            "new_hit_turns ({}) did not exceed legacy_hit_turns ({})",
-            report.new_hit_turns, report.legacy_hit_turns
+            "{} turns differ from ordered slice-1 recall",
+            report.slice1_mismatches
         ));
     }
     let ok = failures.is_empty() && thresholds.approval_status == "owner-approved";
@@ -969,14 +836,19 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
     let eval_root = root_guard.path.clone();
 
     let (report, spot_checks) = crate::harness::routes::block_on_shared(async move {
-        let servers = start_shadow_servers().await?;
-        let (ctx, persona_name, compact, core) = stage_disposable_runtime(
+        let (mut ctx, persona_name, compact, core) = stage_disposable_runtime(
             &runtime_root,
             &eval_root,
             &disposable_cfg,
-            &servers,
             &persona_doc,
         )?;
+
+        let (events, receiver) = mpsc::channel();
+        // Freeze the recency clock to the end of the sample for both rankings.
+        ctx.shadow = Some(Arc::new(ShadowCapture {
+            events,
+            reference_now_ms: selected_turns.last().ok_or("empty shadow sample")?.time_ms,
+        }));
 
         // Run background migration on the disposable copy of memory.db using sparse-only recall.
         let stop = AtomicBool::new(false);
@@ -1048,12 +920,12 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
         let limit = crate::prompt::role_inject_limit(&disposable_cfg);
         let expected_core = format!(
             "【人设】{persona_name}\n{}",
-            crate::social_mem::truncate_text(&core, limit as i64)
+            crate::text_util::truncate_text(&core, limit as i64)
         );
         let expected_compact = compact.as_deref().map(|c| {
             format!(
                 "【人设】{persona_name}\n{}",
-                crate::social_mem::truncate_text(c, limit as i64)
+                crate::text_util::truncate_text(c, limit as i64)
             )
         });
 
@@ -1070,10 +942,13 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
         let mut unexpected_deferrals = 0usize;
         let mut duplicate_recalls_per_gen = 0usize;
         let mut max_recalled_items_seen = 0usize;
-        let mut legacy_hit_turns = 0usize;
-        let mut legacy_total_hits = 0usize;
-        let mut new_hit_turns = 0usize;
-        let mut new_total_hits = 0usize;
+        let mut slice1_hit_turns = 0usize;
+        let mut slice1_total_hits = 0usize;
+        let mut candidate_hit_turns = 0usize;
+        let mut candidate_total_hits = 0usize;
+        let mut slice1_mismatches = 0usize;
+        let mut in_process_model_requests = 0usize;
+        let mut qq_sends = 0usize;
         let mut spot_checks: Vec<SpotCheckSample> = Vec::new();
 
         for turn in &selected_turns {
@@ -1099,51 +974,7 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
             let recent_list = recents.entry(turn.conv.clone()).or_default();
             let msg_val = write_turn_social_state(&ctx, &turn.conv, turn, seq, recent_list)?;
 
-            let (legacy_hits, slice1_hits) = {
-                let turn_store = crate::memory::open_store(&ctx, &disposable_cfg)?;
-                let reader = turn_store.for_reader(&turn.conv);
-                let legacy_hits = her_memory::legacy_fts_search(&reader, &turn.plain, 5)
-                    .map_err(|e| format!("legacy_fts_search failed: {e}"))?;
-                let slice1_hits = her_memory::recall(&reader, &turn.plain, None, 5, &[])
-                    .map_err(|e| format!("slice-1 recall failed: {e}"))?;
-                (legacy_hits, slice1_hits)
-            };
-
-            if !legacy_hits.is_empty() {
-                legacy_hit_turns += 1;
-                legacy_total_hits += legacy_hits.len();
-            }
-            if !slice1_hits.is_empty() {
-                new_hit_turns += 1;
-                new_total_hits += slice1_hits.len();
-            }
-            if legacy_hits.is_empty()
-                && !slice1_hits.is_empty()
-                && spot_checks.len() < MAX_SPOT_CHECK_SAMPLES
-            {
-                spot_checks.push(SpotCheckSample {
-                    conversation_kind: if turn.is_private {
-                        "private".to_string()
-                    } else {
-                        "group".to_string()
-                    },
-                    query: turn.plain.clone(),
-                    legacy_hit_count: 0,
-                    slice1_hits: slice1_hits
-                        .iter()
-                        .map(|h| SpotCheckHit {
-                            id: h.id,
-                            kind: h.kind.clone(),
-                            scope: h.scope.clone(),
-                            content: h.content.clone(),
-                            score: h.score,
-                        })
-                        .collect(),
-                });
-            }
-
-            let (prev_gen, prev_recalled) = read_wake_briefing_state(&ctx, &turn.conv, &token);
-            let req_start = servers.captured_len();
+            let (prev_gen, prev_recalled) = read_wake_briefing_state(&ctx, &turn.conv, &token, None)?;
             let reason = if turn.is_private {
                 "private"
             } else {
@@ -1184,10 +1015,22 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
                 owner_turn_ran = true;
             }
 
-            let captured = servers.captured_since(req_start);
-            if captured.is_empty() {
-                identity_drops += 1;
-            } else {
+            let mut captured = Vec::new();
+            let mut baseline = None;
+            for event in receiver.try_iter() {
+                match event {
+                    ShadowEvent::QqSend => qq_sends += 1,
+                    ShadowEvent::Model(text) => captured.push(text),
+                    ShadowEvent::Baseline(query, hits) => baseline = Some((query, hits)),
+                    ShadowEvent::RecallFailed => return Err("shadow recall failed".into()),
+                }
+            }
+            if captured.is_empty() || !out.is_completed() || out.admitted_token.as_deref() != Some(&token) {
+                return Err("missing completed shadow turn or model request".into());
+            }
+            let (query, slice1_hits) = baseline.ok_or("missing sparse shadow reference")?;
+            in_process_model_requests += captured.len();
+            {
                 let mut turn_identity_ok = true;
                 for req_text in &captured {
                     let has_core = req_text.contains(&expected_core);
@@ -1223,12 +1066,33 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
                 }
             }
 
-            let (cur_gen, cur_recalled) = read_wake_briefing_state(&ctx, &turn.conv, &token);
-            let added_slice = if cur_gen == prev_gen && cur_recalled.len() >= prev_recalled.len() {
-                &cur_recalled[prev_recalled.len()..]
+            let receipt = out.turn_id.as_deref().ok_or("missing shadow turn ID")?;
+            let (cur_gen, cur_recalled) = read_wake_briefing_state(&ctx, &turn.conv, &token, Some(receipt))?;
+            let added_slice = if cur_gen == prev_gen {
+                cur_recalled.strip_prefix(prev_recalled.as_slice()).ok_or("shadow briefing lost held IDs")?
             } else {
                 cur_recalled.as_slice()
             };
+            slice1_hit_turns += usize::from(!slice1_hits.is_empty());
+            slice1_total_hits += slice1_hits.len();
+            candidate_hit_turns += usize::from(!added_slice.is_empty());
+            candidate_total_hits += added_slice.len();
+            let mismatch = slice1_hits.iter().map(|h| h.id).ne(added_slice.iter().copied());
+            slice1_mismatches += usize::from(mismatch);
+            if (mismatch || !slice1_hits.is_empty()) && spot_checks.len() < MAX_SPOT_CHECK_SAMPLES {
+                spot_checks.push(SpotCheckSample {
+                    conversation_kind: if turn.is_private { "private" } else { "group" }.into(),
+                    query,
+                    candidate_ids: added_slice.to_vec(),
+                    slice1_hits: slice1_hits.into_iter().map(|h| SpotCheckHit {
+                        id: h.id,
+                        kind: h.kind,
+                        scope: h.scope,
+                        content: h.content,
+                        score: h.score,
+                    }).collect(),
+                });
+            }
             max_recalled_items_seen = max_recalled_items_seen.max(added_slice.len());
             let seen = gen_seen_ids
                 .entry((turn.conv.clone(), cur_gen))
@@ -1249,11 +1113,6 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
         if owner_turn_ran && !owner_initial_seen {
             identity_drops += 1;
         }
-
-        tokio::time::sleep(Duration::from_millis(75)).await;
-        let qq_sends = servers.qq_sends.load(Ordering::SeqCst);
-        servers.stop.store(true, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(25)).await;
 
         let report = ShadowRunReport {
             ok: false,
@@ -1280,11 +1139,13 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
             unexpected_deferrals,
             duplicate_recalls_per_gen,
             max_recalled_items_seen,
-            legacy_hit_turns,
-            legacy_total_hits,
-            new_hit_turns,
-            new_total_hits,
-            strict_recall_gain_over_legacy: new_hit_turns > legacy_hit_turns,
+            baseline: "slice-1".to_string(),
+            in_process_model_requests,
+            slice1_hit_turns,
+            slice1_total_hits,
+            candidate_hit_turns,
+            candidate_total_hits,
+            slice1_mismatches,
             spot_check_count: spot_checks.len(),
             failures: Vec::new(),
         };
@@ -1435,7 +1296,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         );
     } else {
         println!(
-            "shadow ok={} mode={} turns={}/{} (private={} group={}) qq_sends={} scope_leaks={} identity_drops={} deferrals={} dup_recalls={} max_recalls={} legacy_hits={} ({}) new_hits={} ({}) cards={} failures={:?}",
+            "shadow ok={} mode={} turns={}/{} (private={} group={}) qq_sends={} scope_leaks={} identity_drops={} deferrals={} dup_recalls={} max_recalls={} slice-1_hits={} ({}) candidate_hits={} ({}) mismatches={} cards={} failures={:?}",
             report.ok,
             report.recall_mode,
             report.turns_replayed,
@@ -1448,10 +1309,11 @@ pub fn run_cli(args: &[String]) -> i32 {
             report.unexpected_deferrals,
             report.duplicate_recalls_per_gen,
             report.max_recalled_items_seen,
-            report.legacy_hit_turns,
-            report.legacy_total_hits,
-            report.new_hit_turns,
-            report.new_total_hits,
+            report.slice1_hit_turns,
+            report.slice1_total_hits,
+            report.candidate_hit_turns,
+            report.candidate_total_hits,
+            report.slice1_mismatches,
             report.migrated_cards,
             report.failures,
         );
@@ -1482,6 +1344,69 @@ mod tests {
         fs::create_dir_all(dir.join("config")).unwrap();
         fs::create_dir_all(dir.join("data")).unwrap();
         dir
+    }
+
+    #[test]
+    fn refreshed_shadow_context_keeps_its_local_capture() {
+        let root = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-shadow-refresh-")),
+            &json!({"consoleToken": "synthetic-shadow-refresh"}),
+            &json!({"onebot": "http://127.0.0.1:1", "model": "http://127.0.0.1:1"}),
+        );
+        let mut ctx = RuntimeContext::from_root(&root.0).unwrap();
+        let (events, receiver) = mpsc::channel();
+        let capture = Arc::new(ShadowCapture {
+            events,
+            reference_now_ms: 41,
+        });
+        ctx.shadow = Some(capture.clone());
+        let refreshed = ctx.refreshed().unwrap();
+        let bound = refreshed
+            .shadow
+            .as_ref()
+            .expect("lost the offline shadow binding");
+        assert!(Arc::ptr_eq(&capture, bound));
+        bound.model_request("probe".to_owned());
+        assert!(matches!(receiver.try_recv(), Ok(ShadowEvent::Model(text)) if text == "probe"));
+        assert!(RuntimeContext::from_root(&root.0).unwrap().shadow.is_none());
+    }
+
+    #[test]
+    fn shadow_stages_only_the_current_unread_turn_over_a_stale_snapshot() {
+        let root = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(format!("her-shadow-input-{}", std::process::id())),
+            &json!({"consoleToken": "synthetic-shadow-input"}),
+            &json!({"onebot": "http://127.0.0.1:1", "model": "http://127.0.0.1:1"}),
+        );
+        let ctx = RuntimeContext::from_root(&root.0).unwrap();
+        let key = "group:101";
+        fs::write(
+            root.0.join("data/social-v2.json"),
+            json!({"conversations": {key: {
+                "unread": [{"seq": 90, "text": "unrelated snapshot"}],
+                "bootstrapSent": false,
+                "wakeConfig": {"mode": "diving"}
+            }}}).to_string(),
+        ).unwrap();
+        let turn = HistoryTurn {
+            line_idx: 2,
+            conv: key.to_string(),
+            is_private: false,
+            sender_id: "22".to_string(),
+            sender_name: "fixture".to_string(),
+            time_ms: 200,
+            plain: "current".to_string(),
+        };
+        let previous = json!({"seq": 1, "text": "previous"});
+        let current = write_turn_social_state(&ctx, key, &turn, 2, std::slice::from_ref(&previous)).unwrap();
+        let state = ctx.read_social_state().unwrap();
+        let staged = &state["conversations"][key];
+        assert_eq!(staged["unread"], json!([current]));
+        assert_eq!(staged["recentMessages"], json!([previous]));
+        assert_eq!(staged["lastReadThroughSeq"], 1);
+        assert_eq!(staged["lastUnreadSeq"], 2);
+        assert_eq!(staged["bootstrapSent"], true);
+        assert_eq!(staged["wakeConfig"]["mode"], "active");
     }
 
     fn write_synthetic_history(path: &Path, count_private: usize, count_group: usize) {
@@ -1561,8 +1486,7 @@ mod tests {
                     "maxIdentityDrops": 0,
                     "maxUnexpectedDeferrals": 0,
                     "maxDuplicateRecallsPerGen": 0,
-                    "maxRecalledItemsPerTurn": 5,
-                    "requireStrictRecallGainOverLegacy": true
+                    "maxRecalledItemsPerTurn": 5
                 }
             })
             .to_string(),
@@ -1602,7 +1526,7 @@ mod tests {
     }
 
     #[test]
-    fn shadow_eval_runs_synthetic_200_turn_replay_with_zero_leaks_and_recall_gain() {
+    fn shadow_eval_runs_synthetic_200_turn_replay_with_zero_leaks_and_slice_1_parity() {
         let root = temp_fixture_dir("200turns");
         fs::write(
             root.join("config/config.json"),
@@ -1649,7 +1573,7 @@ mod tests {
                 },
             )
             .unwrap();
-            // Group memory that slice-1 matches via partial terms while legacy all-terms misses.
+            // Group memory matched through partial terms by slice-1 BM25.
             write_memory(
                 &conn,
                 &MemoryInput {
@@ -1700,8 +1624,12 @@ mod tests {
             "expected persisted wake_briefing recall hits"
         );
         assert!(report.max_recalled_items_seen <= 5);
-        assert!(report.strict_recall_gain_over_legacy);
-        assert!(report.new_hit_turns > report.legacy_hit_turns);
+        assert_eq!(report.in_process_model_requests, 200);
+        assert_eq!(report.baseline, "slice-1");
+        assert_eq!(report.slice1_mismatches, 0);
+        assert!(report.slice1_hit_turns > 0);
+        assert_eq!(report.candidate_hit_turns, report.slice1_hit_turns);
+        assert_eq!(report.candidate_total_hits, report.slice1_total_hits);
         assert!(report.migrated_cards >= 1);
         assert!(spot_out.is_file());
 
@@ -1739,6 +1667,16 @@ mod tests {
         assert!(!report.ok);
         assert_eq!(report.turns_replayed, 10);
         assert!(report.failures.iter().any(|f| f.contains("minTurns")));
+
+        // A custom thresholds file can adjust the sample size, never turn off ordered parity.
+        let thresholds = load_thresholds(None).unwrap();
+        let mut gate = thresholds.shadow_run.clone().unwrap();
+        gate.min_turns = 1;
+        let mut json = serde_json::to_value(&report).unwrap();
+        json["slice1Mismatches"] = json!(1);
+        let mismatch = score_shadow_report(&thresholds, &gate, serde_json::from_value(json).unwrap());
+        assert!(mismatch.failures.iter().any(|f| f.contains("slice-1")),
+            "a single per-turn difference must fail parity even when aggregate counts match");
         let _ = fs::remove_dir_all(&root);
     }
 

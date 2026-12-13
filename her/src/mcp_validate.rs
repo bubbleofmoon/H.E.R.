@@ -1,5 +1,5 @@
 //! Input validation of MCP tool arguments against a tool's JSON schema, with the issue texts of the JS
-//! server (MCP SDK 1.30 + zod 4). The schema vocabulary is the one the 38 `qq_*` tools use: `type`
+//! server (MCP SDK 1.30 + zod 4). The schema vocabulary is the one the `qq_*` tools use: `type`
 //! (string / number / integer / boolean / array / object), `enum`, `anyOf`, `minimum`, `maximum`,
 //! `minLength`, `minItems`, `maxItems`, `items`, `properties`, `required`.
 //!

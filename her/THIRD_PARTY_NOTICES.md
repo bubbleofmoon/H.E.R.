@@ -2,11 +2,11 @@
 
 ## Local recall dependencies
 
-HER uses sqlite-vec for cosine distance in bundled SQLite and fastembed, ort and tokenizers for local CPU inference. ONNX Runtime is loaded separately at runtime. Xenova's ONNX conversion uses BAAI's MIT-licensed bge-small-zh-v1.5 model.
+HER uses sqlite-vec for cosine distance in bundled SQLite and fastembed, ort and tokenizers for local CPU inference. ONNX Runtime is loaded separately at runtime. The optional Xenova INT8 ONNX conversion of intfloat/multilingual-e5-small uses the MIT license. Model artifacts are supplied separately.
 
 - [ONNX Runtime license](https://github.com/microsoft/onnxruntime/blob/main/LICENSE)
-- [BAAI model card](https://huggingface.co/BAAI/bge-small-zh-v1.5)
-- [Xenova ONNX model card](https://huggingface.co/Xenova/bge-small-zh-v1.5)
+- [Multilingual E5 model card](https://huggingface.co/intfloat/multilingual-e5-small)
+- [Pinned Xenova ONNX model](https://huggingface.co/Xenova/multilingual-e5-small/tree/761b726dd34fb83930e26aab4e9ac3899aa1fa78)
 
 ### sqlite-vec 0.1.9 · MIT
 

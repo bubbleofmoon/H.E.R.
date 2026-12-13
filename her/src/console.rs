@@ -21,7 +21,7 @@ const DSH_USAGE_FILE_NAME: &str = ".dshw-usage.json";
 const DEFAULT_PORT: u16 = 3101;
 
 #[path = "console_agent.rs"]
-mod agent;
+pub(crate) mod agent;
 #[path = "console_reply.rs"]
 mod console_reply;
 #[path = "console_send_guard.rs"]
@@ -41,7 +41,7 @@ use crate::social_state::{
     self, approved_group_allowed, canonical_key as canonical_v2_key,
     is_js_trim_char as social_policy_js_trim_char, js_string as social_policy_js_string, now_ms,
     projection_session_allowed as social_v2_projection_session_allowed,
-    session_allowed as social_v2_session_allowed, turn_send_cap, wait_console_generation,
+    turn_send_cap, wait_console_generation,
     wait_live_path, wait_policy, SocialError, END_TURN,
 };
 
@@ -1021,35 +1021,18 @@ pub(crate) fn wake_safety(wc: &Value, now: i64) -> Value {
     wake_safety_record(&record, now)
 }
 
-/// `/api/sessions`：QQ 会话 ↔ DSH 会话映射（JS 的 sessions.json）。
-fn handle_sessions(context: &RuntimeContext, cfg: &Value) -> Value {
+/// List only the Harness sessions belonging to live social token generations.
+fn handle_sessions(context: &RuntimeContext, cfg: &Value) -> Result<Value, String> {
     let owner = crate::config::owner_id(cfg);
-    let store = context
-        .read_optional_text(RuntimeArea::Data, "sessions.json")
-        .ok()
-        .flatten()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .unwrap_or_else(|| json!({}));
-    let mut out = Vec::new();
-    if let Some(map) = store.get("sessions").and_then(|s| s.as_object()) {
-        for (key, v) in map {
-            let sid = v
-                .as_str()
-                .map(|s| s.to_string())
-                .or_else(|| {
-                    v.get("sessionId")
-                        .and_then(|s| s.as_str())
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_default();
-            out.push(json!({
-                "key": key,
-                "sessionId": sid,
-                "owner": owner.is_some_and(|id| id.matches_conversation(key)),
-            }));
-        }
-    }
-    json!({ "sessions": out, "rotationFailures": store.get("rotationFailures").cloned().unwrap_or_else(|| json!({})) })
+    let sessions: Vec<_> = social_state::live_sessions(context)?
+        .into_iter()
+        .map(|(key, id)| json!({
+            "key": key,
+            "sessionId": id,
+            "owner": owner.is_some_and(|owner| owner.matches_conversation(&key)),
+        }))
+        .collect();
+    Ok(json!({ "sessions": sessions }))
 }
 
 fn read_role_state(context: &RuntimeContext) -> Result<Value, String> {
@@ -1109,11 +1092,7 @@ fn role_management_dispatch_body(req: &Request) -> Result<Option<String>, (u16, 
     }
 }
 
-/// `/api/socialV2/prompt?key=`: structured prompt preview payload for the console.
-///
-/// 这是最大的一个读端点（17 个顶层字段）。能复用的都复用
-/// （身份行 / 表情上下文 / 短期记忆 / 参与度），不重写一遍文案 ——
-/// 文案一旦两份，改一边忘另一边就是必然。
+/// Structured console prompt preview.
 #[cfg(test)]
 fn handle_prompt(context: &RuntimeContext, cfg: &Value, key: &str) -> Value {
     handle_prompt_for(context, cfg, key, false, current_mode_for(context).ok())
@@ -1133,8 +1112,6 @@ fn handle_prompt_for(
     let conv = doc.conversation(key).unwrap_or_default();
     let st = conv.to_value();
 
-    // 机器人身份：Rust 侧目前从环境变量/默认值取（影子启动时也能从 OneBot 拿到，
-    // 但还没有落盘）。这里跟 prompt::build 用同一份来源，保证两边一致。
     // A selected runtime never falls back to the production identity: without an explicit
     // override the identity is unknown here (JS reports null until the login info is read).
     // The live bridge persists the login identity in `<data>/identity.json` (JS keeps it in memory).
@@ -1193,11 +1170,6 @@ fn handle_prompt_for(
     let slang_entries = crate::slang::load_entries_for_runtime(context);
     let slang_max = cfg.get("slang").and_then(|v| v.get("injectMax"));
 
-    let memory = if let Some(view) = &model_view {
-        crate::prompt::memory_formatted_with_view(&conv, cfg, view)
-    } else {
-        crate::prompt::memory_formatted_conversation(&conv, cfg)
-    };
     let slang_block = if let Some(view) = &model_view {
         crate::slang::build_context_for_model(&slang_entries, slang_max, view)
     } else {
@@ -1242,7 +1214,6 @@ fn handle_prompt_for(
         "recentCount": st.get("recentMessages").and_then(|r| r.as_array()).map(|a| a.len()).unwrap_or(0),
         "currentWakeConfig": current_wake_config,
         "wakeSafety": wake_safety,
-        "memory": memory,
         "participation": crate::prompt::participation_block_conversation(&conv).trim_end(),
         "slang": {
             "enabled": cfg.get("slang").and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(true),
@@ -2176,101 +2147,6 @@ fn handle_activity(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     }))
 }
 
-/// `/api/socialV2/memory?key=&category=`：短期记忆（话题 / 想说未说 / 群友印象）。
-///
-/// 口径与 JS 一致：
-///   · topics 与 thoughts 只取**最后 20 条**
-///   · thoughts 要过滤掉已过期的
-///   · category 只保留对应那一段，其余清空
-///   · `formatted` 用**过滤后的状态**重算，而不是拿原状态算完再拼 ——
-///     否则单独看某个 category 时，文本里还会带着另外两段
-fn handle_memory(
-    context: &RuntimeContext,
-    key: &str,
-    category: &str,
-    agent_token: Option<&str>,
-    cfg: &Value,
-) -> Result<Value, (u16, String)> {
-    let doc = ConversationState::for_runtime(context).read_document()?;
-    if let Some(token) = agent_token {
-        if let Some(denial) =
-            agent_memory_denial_doc(&doc, cfg, key, token, "qq_memory_query")
-        {
-            return Err(denial);
-        }
-    }
-    let conv = doc.conversation(key).unwrap_or_default();
-
-    let tail20 = |v: Option<&Value>| -> Vec<Value> {
-        let arr = v.and_then(|a| a.as_array()).cloned().unwrap_or_default();
-        let start = arr.len().saturating_sub(20);
-        arr[start..].to_vec()
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-
-    let mut topics = tail20(conv.field("activeTopics"));
-    let mut thoughts: Vec<Value> = tail20(conv.field("pendingThoughts"))
-        .into_iter()
-        .filter(|t| {
-            t.get("expiresAt")
-                .and_then(|v| v.as_i64())
-                .map(|e| now < e)
-                .unwrap_or(true)
-        })
-        .collect();
-    let mut impressions = conv.impressions_to_value();
-
-    match category {
-        "activeTopic" => {
-            thoughts.clear();
-            impressions = json!({});
-        }
-        "pendingThought" => {
-            topics.clear();
-            impressions = json!({});
-        }
-        "memberImpression" => {
-            topics.clear();
-            thoughts.clear();
-        }
-        _ => {}
-    }
-
-    let mut filtered = conv.clone();
-    filtered.set_field("activeTopics", Value::Array(topics.clone()));
-    filtered.set_field("pendingThoughts", Value::Array(thoughts.clone()));
-    if category == "activeTopic" || category == "pendingThought" {
-        filtered.clear_impressions();
-    }
-    let model_view = agent_token.map(|_| crate::model_view::with_blacklist(context, cfg));
-    let formatted = if let Some(view) = &model_view {
-        crate::prompt::memory_formatted_with_view(&filtered, cfg, view)
-    } else {
-        crate::prompt::memory_formatted_conversation(&filtered, cfg)
-    };
-    let raw = json!({
-        "activeTopics": topics,
-        "pendingThoughts": thoughts,
-        "memberImpressions": impressions,
-    });
-    let raw = if let Some(view) = &model_view {
-        crate::model_view::strip_model_chat_data(&raw, view)
-    } else {
-        raw
-    };
-
-    Ok(json!({
-        "ok": true,
-        "key": key,
-        "category": category,
-        "formatted": formatted,
-        "raw": raw,
-    }))
-}
-
 #[derive(Clone, Copy)]
 struct SocialProjectionWriteAuth<'a> {
     token: &'a str,
@@ -2320,230 +2196,6 @@ fn social_projection_write_denial_doc(
     }
     Ok(())
 }
-
-/// 取出会话并发号，统一处理 key 归一化与「会话不存在」。
-fn with_conversation<F>(
-    context: &RuntimeContext,
-    body: &str,
-    agent_token: Option<&str>,
-    _cfg: &Value,
-    tool_name: &str,
-    f: F,
-) -> Result<Value, (u16, String)>
-where
-    F: FnOnce(&mut Conversation, &[String], &Value) -> Result<Value, (u16, String)>,
-{
-    let Ok(req) = serde_json::from_str::<Value>(body) else {
-        return Err((400, "请求体不是合法 JSON".to_string()));
-    };
-    let raw_key = req.get("key").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let Some(key) = canonical_v2_key(&raw_key) else {
-        return Err((400, format!("无效的会话 key：{raw_key}")));
-    };
-    ConversationState::for_runtime(context).update_document(|doc| {
-        if agent_token == Some("") {
-            return Err((403, "agent token 不能为空".to_string()));
-        }
-        if let Some(token) = agent_token {
-            if doc.paused() {
-                return Err((403, "当前已暂停，不允许执行 v2 工具".to_string()));
-            }
-            let fresh_cfg = context
-                .load_config()
-                .map_err(|_| (503, "runtime config is unavailable".to_string()))?;
-            if !crate::config::social_v2_enabled(&fresh_cfg) {
-                return Err((403, "二代社交功能已停用，禁止调用 v2 工具".to_string()));
-            }
-            match current_mode_for(context) {
-                Ok(crate::config::Mode::Mimic) => {}
-                Ok(_) => return Err((403, "当前接口仅限 mimic 模式调用".to_string())),
-                Err(error) => return Err(error),
-            }
-            if let Some(denial) = agent_memory_denial_doc(doc, &fresh_cfg, &key, token, tool_name) {
-                return Err(denial);
-            }
-        }
-        let Some(mut conv) = doc.conversation(&key) else {
-            if agent_token.is_some() {
-                return Err((403, "agent token 无效".to_string()));
-            }
-            return Err((404, format!("会话不存在：{key}")));
-        };
-        let tokens = doc.active_tokens();
-        let out = f(&mut conv, &tokens, &req)?;
-        doc.set_conversation(&key, conv);
-        Ok(out)
-    })
-}
-
-/// `POST /api/socialV2/memory-append`
-fn handle_memory_append(
-    context: &RuntimeContext,
-    body: &str,
-    agent_token: Option<&str>,
-    cfg: &Value,
-) -> Result<Value, (u16, String)> {
-    with_conversation(context, body, agent_token, cfg, "qq_memory_append", |conv, tokens, req| {
-        let key = canonical_v2_key(req.get("key").and_then(|v| v.as_str()).unwrap_or(""))
-            .unwrap_or_default();
-        let category = req.get("category").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        let content = req.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        let extra = req.get("extra").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
-        if category.is_empty() || content.is_empty() {
-            return Err((400, "key/category/content 不能为空".to_string()));
-        }
-        if !MEMORY_CATEGORIES.contains(&category.as_str()) {
-            return Err((400, "所填类别参数取值无效，目前只支持如下三种短时备忘条目类别：正在聊的话题（对应 activeTopic）、尚未开口讲的念头（对应 pendingThought）或有关群友个人的观感随笔（对应 memberImpression），请按规范核实后重新提交".to_string()));
-        }
-        let parsed = crate::social_mem::append_extra_from(&extra);
-        if category == "memberImpression" && parsed.target.is_empty() {
-            return Err((400, "新增人物观感条目时，须在附加字段中写明目标成员称呼".to_string()));
-        }
-        crate::social_mem::append_memory(conv, &category, &content, &parsed, tokens, now_ms(), &crate::social_mem::ImpressionPolicy::from_cfg(cfg));
-        let model_view = agent_token.map(|_| crate::model_view::with_blacklist(context, cfg));
-        let (out_content, out_memory) = if let Some(view) = &model_view {
-            (
-                crate::model_view::strip_from_model_text(&content, view),
-                crate::prompt::memory_formatted_with_view(conv, cfg, view),
-            )
-        } else {
-            (
-                content,
-                crate::prompt::memory_formatted_conversation(conv, cfg),
-            )
-        };
-        Ok(json!({
-            "ok": true,
-            "key": key,
-            "category": category,
-            "content": out_content,
-            "memory": out_memory,
-        }))
-    })
-}
-
-/// `POST /api/socialV2/memory-update`
-fn handle_memory_update(
-    context: &RuntimeContext,
-    body: &str,
-    agent_token: Option<&str>,
-    cfg: &Value,
-) -> Result<Value, (u16, String)> {
-    with_conversation(context, body, agent_token, cfg, "qq_memory_*", |conv, tokens, req| {
-        let key = canonical_v2_key(req.get("key").and_then(|v| v.as_str()).unwrap_or(""))
-            .unwrap_or_default();
-        let category = req.get("category").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        let old_content = req.get("oldContent").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        let new_content = req
-            .get("newContent")
-            .filter(|v| !v.is_null())
-            .map(|v| v.as_str().unwrap_or("").trim().to_string());
-        let extra_in = req.get("newExtra").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
-        let parsed = crate::social_mem::update_extra_from(&extra_in, tokens);
-        let target = req.get("target").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        if category.is_empty() {
-            return Err((400, "key/category 不能为空".to_string()));
-        }
-        if !MEMORY_CATEGORIES.contains(&category.as_str()) {
-            return Err((400, "所填类别参数取值无效，目前只支持如下三种短时备忘条目类别：正在聊的话题（对应 activeTopic）、尚未开口讲的念头（对应 pendingThought）或有关群友个人的观感随笔（对应 memberImpression），请按规范核实后重新提交".to_string()));
-        }
-        if category == "memberImpression" && target.is_empty() {
-            return Err((400, "更新人物观感条目时，须给出要改写的原成员称呼".to_string()));
-        }
-        if category != "memberImpression" && old_content.is_empty() {
-            return Err((400, "此记忆类别需要提供 oldContent 定位待改条目".to_string()));
-        }
-        crate::social_mem::update_memory(
-            conv,
-            &category,
-            &old_content,
-            &target,
-            new_content.as_deref(),
-            &parsed,
-            now_ms(),
-            &crate::social_mem::ImpressionPolicy::from_cfg(cfg),
-        )?;
-        Ok(json!({
-            "ok": true,
-            "key": key,
-            "category": category,
-            "memory": if agent_token.is_some() {
-                crate::prompt::memory_formatted_for_model(context, conv, cfg)
-            } else {
-                crate::prompt::memory_formatted_conversation(conv, cfg)
-            },
-        }))
-    })
-}
-
-/// `POST /api/socialV2/memory-remove`
-fn handle_memory_remove(
-    context: &RuntimeContext,
-    body: &str,
-    agent_token: Option<&str>,
-    cfg: &Value,
-) -> Result<Value, (u16, String)> {
-    with_conversation(context, body, agent_token, cfg, "qq_memory_remove", |conv, _tokens, req| {
-        let key = canonical_v2_key(req.get("key").and_then(|v| v.as_str()).unwrap_or(""))
-            .unwrap_or_default();
-        let category = req.get("category").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        let content = req.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        let target = req.get("target").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        if category.is_empty() {
-            return Err((400, "key/category 不能为空".to_string()));
-        }
-        if !MEMORY_CATEGORIES.contains(&category.as_str()) {
-            return Err((400, "所填类别参数取值无效，目前只支持如下三种短时备忘条目类别：正在聊的话题（对应 activeTopic）、尚未开口讲的念头（对应 pendingThought）或有关群友个人的观感随笔（对应 memberImpression），请按规范核实后重新提交".to_string()));
-        }
-        if category == "memberImpression" && target.is_empty() {
-            return Err((400, "移除人物观感条目时，须指明待清理的成员称呼".to_string()));
-        }
-        if category != "memberImpression" && content.is_empty() {
-            return Err((400, "此记忆类别需要提供 content 定位待删条目".to_string()));
-        }
-        crate::social_mem::remove_memory(conv, &category, &content, &target);
-        Ok(json!({
-            "ok": true,
-            "key": key,
-            "category": category,
-            "memory": if agent_token.is_some() {
-                crate::prompt::memory_formatted_for_model(context, conv, cfg)
-            } else {
-                crate::prompt::memory_formatted_conversation(conv, cfg)
-            },
-        }))
-    })
-}
-
-/// `POST /api/socialV2/memory-clear`
-fn handle_memory_clear(
-    context: &RuntimeContext,
-    body: &str,
-    agent_token: Option<&str>,
-    cfg: &Value,
-) -> Result<Value, (u16, String)> {
-    with_conversation(context, body, agent_token, cfg, "qq_memory_clear", |conv, _tokens, req| {
-        let key = canonical_v2_key(req.get("key").and_then(|v| v.as_str()).unwrap_or(""))
-            .unwrap_or_default();
-        let category = req.get("category").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        if !category.is_empty() && !MEMORY_CATEGORIES.contains(&category.as_str()) {
-            return Err((400, "所填类别参数取值无效，目前只支持如下三种短时备忘条目类别：正在聊的话题（对应 activeTopic）、尚未开口讲的念头（对应 pendingThought）或有关群友个人的观感随笔（对应 memberImpression），请按规范核实后重新提交".to_string()));
-        }
-        crate::social_mem::clear_memory(conv, &category);
-        Ok(json!({
-            "ok": true,
-            "key": key,
-            "category": if category.is_empty() { "all".to_string() } else { category },
-            "memory": if agent_token.is_some() {
-                crate::prompt::memory_formatted_for_model(context, conv, cfg)
-            } else {
-                crate::prompt::memory_formatted_conversation(conv, cfg)
-            },
-        }))
-    })
-}
-
-const MEMORY_CATEGORIES: [&str; 3] = ["activeTopic", "pendingThought", "memberImpression"];
 
 /// Wait-handler polling pause; under a test clock it advances virtual time instead.
 fn wait_sleep(ms: u64) {
@@ -2975,29 +2627,6 @@ fn agent_token_matches_state(state: &Value, key: &str, token: &str) -> bool {
         .is_some_and(|doc| agent_token_matches_doc(&doc, key, token))
 }
 
-fn agent_memory_denial_doc(
-    doc: &SocialDocument,
-    cfg: &Value,
-    key: &str,
-    token: &str,
-    tool_name: &str,
-) -> Option<(u16, String)> {
-    if token.is_empty() {
-        return Some((403, "agent token 不能为空".to_string()));
-    }
-    if !agent_token_matches_doc(doc, key, token) {
-        return Some((403, "agent token 无效".to_string()));
-    }
-    if !social_v2_session_allowed(cfg, key) {
-        return Some((403, "目标会话未被当前运行模式放行".to_string()));
-    }
-    if !tool_enabled(cfg, "memory") {
-        return Some((403, format!("工具未启用：{tool_name}")));
-    }
-    None
-}
-
-/// `POST /api/socialV2/wait`：长轮询等新消息（qq_wait_for_messages 的底层）。
 ///
 /// 这个端点的一次线上事故留下了两条硬约束，移植时**不能简化掉**：
 /// 1. 基线取「已展示水位」(readThroughSeq) 而不是「请求时水位」，否则回合同两次
@@ -3673,7 +3302,7 @@ fn wait_section(cfg: &Value) -> Value {
     cfg.get("socialV2").and_then(|s| s.get("wait")).cloned().unwrap_or_else(|| json!({}))
 }
 
-/// Selected turns keep their durable identity across console restarts and DSH re-attachment.
+/// Selected turns keep their durable identity across console restarts and recovery.
 /// No-ledger callers use the persisted legacy turn ID, retaining lastWakeAt for older records.
 fn wait_usage(context: &RuntimeContext, key: &str, conv: &Conversation) -> Result<(String, u64), (u16, String)> {
     let epoch = crate::conversation_state::token_epoch(conv.token().unwrap_or(""));
@@ -4181,9 +3810,6 @@ fn handle_social_config_post_tx(
                 ("wakeRecentLimit", 4.0, 0.0, 20.0),
                 ("wakeMaxChars", 6000.0, 500.0, 20000.0),
                 ("fullTextMaxChars", 4000.0, 200.0, 20000.0),
-                ("impressionPromptLimit", 10.0, 1.0, 50.0),
-                ("impressionMaxTraits", 10.0, 1.0, 20.0),
-                ("impressionMaxMembers", 50.0, 1.0, 500.0),
             ] {
                 let n = c
                     .get(k)
@@ -4919,7 +4545,7 @@ fn handle_stickers_note(context: &RuntimeContext, body: &str) -> Result<Value, (
     let text_of = |field: &str| -> Option<String> {
         req.get(field)
             .filter(|v| !v.is_null())
-            .map(|v| crate::social_mem::truncate_text(v.as_str().unwrap_or("").trim(), 200))
+            .map(|v| crate::text_util::truncate_text(v.as_str().unwrap_or("").trim(), 200))
     };
     let note = text_of("note");
     let usage = text_of("usage");
@@ -5012,10 +4638,24 @@ fn handle_sticker_alias(
         Ok(v)
     }
 }
-/// `POST /api/session/reset`：清掉某个 QQ 会话的 DSH 上下文。
-///
-/// JS 要清十几张内存表（pending/queued/定时器/静默计数…），Rust 的控制台是**每次请求
-/// 读文件**、没有常驻内存，所以真正要落盘的只有两样：`sessions.json` 里的映射和
+fn handle_history_clear(admin: front::AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Clear {
+        key: String,
+        confirm: bool,
+    }
+    let request: Clear =
+        serde_json::from_str(body).map_err(|_| (400, "请明确确认要清除的会话".to_string()))?;
+    if !request.confirm
+        || !social_state::parse_key(&request.key).is_some_and(|(_, raw, id)| raw == id.to_string())
+    {
+        return Err((400, "请明确确认要清除的会话".to_string()));
+    }
+    social_state::clear_history(admin.context(), &request.key).map_err(SocialError::into_http)
+}
+
+/// Retire the active Harness generation and clear this conversation's social state.
 fn handle_session_reset(
     context: &RuntimeContext,
     body: &str,
@@ -5391,10 +5031,20 @@ where
 
     // Parse and validate the quotation before any outbound operation. Only a message whose
     // ownership can be verified by the selected OneBot endpoint may be quoted.
+    let reply_present = b.get("replyToMessageId").is_some_and(|value| !value.is_null());
     let reply_ref = b
         .get("replyToMessageId")
-        .map(|value| js_scalar(Some(value)).trim().to_string())
+        .filter(|value| !value.is_null())
+        .map(|value| js_scalar(Some(value)))
         .unwrap_or_default();
+    if reply_present
+        && (reply_ref.trim() != reply_ref || agent::parse_safe_onebot_id(&reply_ref).is_none())
+    {
+        return Err((
+            400,
+            "用于引用的消息编号须设为非零安全整数（平台部分编号允许为负）".to_string(),
+        ));
+    }
     let mut quoted = Value::Null;
     let mut actual_reply = None;
     if !reply_ref.is_empty() {
@@ -5434,7 +5084,7 @@ where
     let ob = onebot_for_runtime(context, cfg)
         .map_err(|_| (503, "selected OneBot dependency is unavailable".to_string()))?;
     if !reply_ref.is_empty() {
-        let local_id = conv
+        let matched_local = conv
             .get("recentMessages")
             .and_then(Value::as_array)
             .and_then(|messages| {
@@ -5447,13 +5097,15 @@ where
                             .as_deref()
                             == Some(reply_ref.as_str())
                 })
-            })
-            .and_then(|message| message.get("messageId"))
-            .map(|value| js_scalar(Some(value)));
-        let resolved = local_id
+            });
+        let target_id = if let Some(message) = matched_local {
+            message.get("messageId").map(|value| js_scalar(Some(value)))
+        } else {
+            Some(reply_ref.clone())
+        };
+        let resolved = target_id
             .as_deref()
-            .and_then(|id| resolve_reply_info_with_client(&ob, kind, id_s, id))
-            .or_else(|| resolve_reply_info_with_client(&ob, kind, id_s, &reply_ref));
+            .and_then(|id| resolve_reply_info_with_client(context, &ob, kind, id_s, id));
         let Some(info) = resolved else {
             return Err((
                 400,
@@ -5464,7 +5116,7 @@ where
         actual_reply = info
             .get("messageId")
             .and_then(Value::as_str)
-            .and_then(|value| value.parse::<i64>().ok());
+            .and_then(agent::parse_safe_onebot_id);
         quoted = info;
     }
 
@@ -5518,7 +5170,7 @@ where
     }
     // Sticker batches are visible in the durable outbox but cannot be resumed as text.
     // Do not persist image bytes or the agent token.
-    let fields = json!({ "kind": "sticker", "key": storage_key, "epoch": epoch, "messages": [format!("[表情包:{sticker_id}]")] });
+    let fields = json!({ "kind": "sticker", "purpose": "reply", "key": storage_key, "epoch": epoch, "messages": [format!("[表情包:{sticker_id}]")] });
     let recorded = crate::recorded_send::Recorded::begin(context, now_ms, now_ms(), fields).map_err(|error| match error {
         crate::recorded_send::BeginError::Busy => (409, crate::recorded_send::BATCH_BUSY.to_string()),
         crate::recorded_send::BeginError::Intent(error) => (503, format!("发送意图未能持久记录，未发送：{error}")),
@@ -5620,6 +5272,11 @@ where
             let conv_typed = doc
                 .conversation(&storage_key)
                 .ok_or((503, "selected runtime social state is invalid".to_string()))?;
+            let epoch_matches = conv_typed
+                .token()
+                .map(crate::conversation_state::token_epoch)
+                .as_deref()
+                == Some(epoch.as_str());
             let mut conv_val = conv_typed.to_value();
             let fresh_conv = conv_val
                 .as_object_mut()
@@ -5635,56 +5292,77 @@ where
                 return Err((503, "selected runtime social state is invalid".to_string()));
             }
 
-            let recent_messages = fresh_conv
-                .entry("recentMessages".to_string())
-                .or_insert_with(|| json!([]))
-                .as_array_mut()
-                .ok_or((503, "selected runtime social state is invalid".to_string()))?;
-            let text = format!(
-                "[表情包:{}]",
-                entry_for_history
-                    .get("desc")
-                    .or_else(|| entry_for_history.get("localNote"))
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or("表情包")
-            );
-            let message_id = response
-                .get("data")
-                .and_then(|data| data.get("message_id"))
-                .map(|value| js_scalar(Some(value)));
-            let sticker_persona_id = crate::persona::active_id_for_conversation(context, &storage_key);
-            let mut sticker_entry = json!({
-                "messageId": message_id,
-                "replyToMessageId": actual_reply,
-                "replyToUserId": quoted["userId"],
-                "atUserId": at_user,
-                "sender": "我",
-                "text": text.chars().take(200).collect::<String>(),
-                "plain": text.chars().take(200).collect::<String>(),
-                "quoteTargetIsSelf": false,
-                "isOwner": true,
-                "ownerLabel": "我",
-                "isSelf": true,
-                "media": [],
-                "hasMedia": false,
-                "forwardIds": [],
-                "hasForward": false,
-                "sticker": {
-                    "id": entry_for_history.get("id").cloned().unwrap_or(json!(sticker_id)),
-                    "desc": entry_for_history.get("desc").cloned().unwrap_or(json!("")),
-                    "localNote": entry_for_history.get("localNote").cloned().unwrap_or(json!("")),
-                },
-                "time": used_at,
-            });
-            if let Some(pid) = sticker_persona_id {
-                sticker_entry["personaId"] = json!(pid);
+            if epoch_matches {
+                let reply = match crate::harness::store::verbatim::reply(
+                context,
+                &storage_key,
+                recorded.batch_id(),
+                0,
+            ) {
+                Ok(found) => found,
+                Err((_, error)) => {
+                    crate::safe_eprintln!(
+                        "[verbatim] sticker reply lookup failed for {storage_key} ({}): {error}",
+                        recorded.batch_id()
+                    );
+                    None
+                }
+            };
+            if let Some(reply) = reply {
+                let recent_messages = fresh_conv
+                    .entry("recentMessages".to_string())
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .ok_or((503, "selected runtime social state is invalid".to_string()))?;
+                let text = format!(
+                    "[表情包:{}]",
+                    entry_for_history
+                        .get("desc")
+                        .or_else(|| entry_for_history.get("localNote"))
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("表情包")
+                );
+                let message_id = response
+                    .get("data")
+                    .and_then(|data| data.get("message_id"))
+                    .map(|value| js_scalar(Some(value)));
+                let sticker_persona_id =
+                    crate::persona::active_id_for_conversation(context, &storage_key);
+                let mut sticker_entry = json!({
+                    "seq":reply.seq,
+                    "messageId":message_id.or(reply.message_id),
+                    "replyToMessageId": actual_reply,
+                    "replyToUserId": quoted["userId"],
+                    "atUserId": at_user,
+                    "sender": "我",
+                    "text": text.chars().take(200).collect::<String>(),
+                    "plain": text.chars().take(200).collect::<String>(),
+                    "quoteTargetIsSelf": false,
+                    "isOwner": true,
+                    "ownerLabel": "我",
+                    "isSelf": true,
+                    "media": [],
+                    "hasMedia": false,
+                    "forwardIds": [],
+                    "hasForward": false,
+                    "sticker": {
+                        "id": entry_for_history.get("id").cloned().unwrap_or(json!(sticker_id)),
+                        "desc": entry_for_history.get("desc").cloned().unwrap_or(json!("")),
+                        "localNote": entry_for_history.get("localNote").cloned().unwrap_or(json!("")),
+                    },
+                    "time": used_at,
+                });
+                if let Some(pid) = sticker_persona_id {
+                    sticker_entry["personaId"] = json!(pid);
+                }
+                recent_messages.push(sticker_entry);
+                let recent_limit = crate::config::social_v2(cfg).context.recent_limit;
+                if recent_messages.len() > recent_limit {
+                    let excess = recent_messages.len() - recent_limit;
+                    recent_messages.drain(0..excess);
+                }
             }
-            recent_messages.push(sticker_entry);
-            let recent_limit = crate::config::social_v2(cfg).context.recent_limit;
-            if recent_messages.len() > recent_limit {
-                let excess = recent_messages.len() - recent_limit;
-                recent_messages.drain(0..excess);
             }
             let mut state_tmp = doc.clone().into_value();
             if let Some(map) = state_tmp.get_mut("conversations").and_then(Value::as_object_mut) {
@@ -5694,7 +5372,9 @@ where
             // settle failure can never turn a delivered sticker into an error response.
             apply_sticker_settlement(&mut state_tmp, &storage_key, "sendTimes", "stickerSendPending", &reservation, now, true)?;
             if let Some(mut updated) = state_tmp.get("conversations").and_then(|c| c.get(&storage_key)).and_then(Conversation::from_value) {
-                crate::wake_sm::record_send_engagement(&mut updated, now, true, true);
+                if epoch_matches {
+                    crate::wake_sm::record_send_engagement(&mut updated, now, true, true);
+                }
                 doc.set_conversation(&storage_key, updated);
             }
             Ok(())
@@ -6308,6 +5988,31 @@ fn release_send_quota(context: &RuntimeContext, key: &str, now: i64, count: usiz
     });
 }
 
+#[cfg(test)]
+pub(crate) fn test_finish_send_batch(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    expected_epoch: Option<&str>,
+    now: i64,
+    release: usize,
+    sent_items: &[(&str, usize)],
+    full_success: bool,
+    targeting: Option<&Value>,
+) -> Result<(), (u16, String)> {
+    finish_send_batch(
+        context,
+        cfg,
+        key,
+        expected_epoch,
+        now,
+        release,
+        sent_items,
+        full_success,
+        targeting,
+    )
+}
+
 /// Settle one batch in the social state: give back the reservation of items that were definitely
 /// not delivered, keep reservations for confirmed and unknown items, record delivered texts as
 /// the bot's own recent messages, and advance the reply timestamps only on full success.
@@ -6316,9 +6021,10 @@ fn finish_send_batch(
     context: &RuntimeContext,
     cfg: &Value,
     key: &str,
+    expected_epoch: Option<&str>,
     now: i64,
     release: usize,
-    sent_texts: &[String],
+    sent_items: &[(&str, usize)],
     full_success: bool,
     targeting: Option<&Value>,
 ) -> Result<(), (u16, String)> {
@@ -6330,6 +6036,14 @@ fn finish_send_batch(
         let Some(conv_typed) = doc.conversation(key) else {
             return Err((404, format!("会话不存在：{key}")));
         };
+        let epoch_matches = expected_epoch.is_none_or(|expected| {
+            conv_typed
+                .token()
+                .map(crate::conversation_state::token_epoch)
+                .as_deref()
+                .unwrap_or("")
+                == expected
+        });
         let mut conv_value = conv_typed.to_value();
         if conv_value.get("sendTimes").is_some_and(|v| !v.is_array())
             || !conv_typed.has_valid_wake_config_shape()
@@ -6337,7 +6051,28 @@ fn finish_send_batch(
             return Err((503, "selected runtime social state is invalid".to_string()));
         }
         release_reserved_times(&mut conv_value, now, release);
-        if !sent_texts.is_empty() {
+        if !epoch_matches {
+            doc.set_conversation(
+                key,
+                Conversation::from_value(&conv_value).unwrap_or(conv_typed),
+            );
+            return Ok(());
+        }
+        let replies: Vec<_> = sent_items
+            .iter()
+            .filter_map(|(batch, idx)| {
+                match crate::harness::store::verbatim::reply(context, key, batch, *idx) {
+                    Ok(found) => found,
+                    Err((_, error)) => {
+                        crate::safe_eprintln!(
+                            "[verbatim] reply lookup failed for {key} ({batch}#{idx}): {error}"
+                        );
+                        None
+                    }
+                }
+            })
+            .collect();
+        if !replies.is_empty() {
             let mut targeting = targeting.cloned().unwrap_or(Value::Null);
             if targeting.is_object() && targeting["replyToUserId"].is_null() {
                 // A resumed batch can recover its explicit quote target from recent ingress.
@@ -6357,9 +6092,16 @@ fn finish_send_batch(
                 .map(|fields| fields.entry("recentMessages".to_string()).or_insert_with(|| json!([])));
             if let Some(list) = recent.and_then(Value::as_array_mut) {
                 let active_persona_id = crate::persona::active_id_for_conversation(context, key);
-                for (i, text) in sent_texts.iter().enumerate() {
-                    let redacted: String = crate::social_mem::redact_tokens(text, &tokens).chars().take(200).collect();
+                for (i, reply) in replies.iter().enumerate() {
+                    if list.iter().any(|m| m["seq"] == reply.seq) {
+                        continue;
+                    }
+                    let redacted: String = crate::text_util::redact_tokens(&reply.text, &tokens)
+                        .chars()
+                        .take(200)
+                        .collect();
                     let mut own = json!({
+                        "seq":reply.seq, "messageId":reply.message_id,
                         "sender": "我",
                         "text": redacted,
                         "plain": redacted,
@@ -6386,7 +6128,12 @@ fn finish_send_batch(
             }
         }
         let mut updated = Conversation::from_value(&conv_value).unwrap_or(conv_typed);
-        crate::wake_sm::record_send_engagement(&mut updated, sent_at, !sent_texts.is_empty(), full_success);
+        crate::wake_sm::record_send_engagement(
+            &mut updated,
+            sent_at,
+            !sent_items.is_empty(),
+            full_success && !sent_items.is_empty(),
+        );
         doc.set_conversation(key, updated);
         Ok(())
     })
@@ -6617,8 +6364,8 @@ fn ordered_states(total: usize, report: &RunReport) -> Vec<crate::send_outbox::I
     states
 }
 
-/// Texts of items confirmed in this run, in batch order.
-fn sent_texts_of(messages: &[String], report: &RunReport) -> Vec<String> {
+/// Durable receipt identities of items confirmed in this run, in batch order.
+fn sent_items_of<'a>(batch: &'a str, report: &RunReport) -> Vec<(&'a str, usize)> {
     let mut indices: Vec<usize> = report
         .states
         .iter()
@@ -6626,7 +6373,7 @@ fn sent_texts_of(messages: &[String], report: &RunReport) -> Vec<String> {
         .map(|(idx, _)| *idx)
         .collect();
     indices.sort_unstable();
-    indices.into_iter().filter_map(|idx| messages.get(idx).cloned()).collect()
+    indices.into_iter().map(|idx| (batch, idx)).collect()
 }
 
 fn partial_error_message(report: &RunReport, sent: usize) -> String {
@@ -6681,12 +6428,20 @@ fn resume_send_batch(
     if !matches!(batch.kind.as_str(), "text" | "forward") {
         return Err((409, "该批次不能作为文本恢复发送".to_string()));
     }
-    if matches!(batch.purpose.as_str(), "approved-group" | "owner-interaction" | "owner-interaction-timeout") {
+    if matches!(
+        batch.purpose.as_str(),
+        "approved-group"
+            | "closed-agent"
+            | "stopped"
+            | "owner-interaction"
+            | "owner-interaction-timeout"
+    ) {
         return Err((409, "该批次不能恢复发送".to_string()));
     }
     if batch.epoch != epoch {
         return Err((409, "旧回合结果拒绝：批次属于已失效的会话令牌".to_string()));
     }
+    let recorded = recorded.with_intent(&records);
     let is_forward = batch.kind == "forward";
     let persona_failure = batch.purpose == crate::send_outbox::PERSONA_FAILURE_SEND;
     // Legacy intents remain append-only; use their canonical text for this execution and history.
@@ -6774,7 +6529,7 @@ fn resume_send_batch(
     for (idx, state) in &report.states {
         states[*idx] = state.clone();
     }
-    let newly_sent = sent_texts_of(&batch.messages, &report);
+    let newly_sent = sent_items_of(batch_id, &report);
     let release = report
         .states
         .iter()
@@ -6783,7 +6538,7 @@ fn resume_send_batch(
     let full = states.iter().all(|s| matches!(s, ItemState::Confirmed { .. }));
     let targeting = json!({"replyToMessageId":batch.reply_to,"atUserId":batch.at_user});
     let targeted_sent = report.states.iter().any(|(idx,state)| *idx == 0 && matches!(state,ItemState::Confirmed {..}));
-    finish_send_batch(context, cfg, key, now, release, &newly_sent, full, targeted_sent.then_some(&targeting)).map_err(|(code, error)| {
+    finish_send_batch(context, cfg, key, Some(&batch.epoch), now, release, &newly_sent, full, targeted_sent.then_some(&targeting)).map_err(|(code, error)| {
         (code, format!("批次已处理，但运行时状态更新未能确认：{error}"))
     })?;
     if let Some(error) = &report.discard_error {
@@ -6917,14 +6672,11 @@ fn send_message_inner(
     if let Some(blocked) = agent::dup_send_block(context, cfg, &key) {
         return Err((429, blocked));
     }
-    if !reply_ref.is_empty() {
-        let digits = reply_ref.strip_prefix('-').unwrap_or(&reply_ref);
-        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) || digits == "0" {
-            return Err((
-                400,
-                "用于引用的消息编号须设为非零整数（平台部分编号允许为负）".to_string(),
-            ));
-        }
+    if !reply_ref.is_empty() && agent::parse_safe_onebot_id(&reply_ref).is_none() {
+        return Err((
+            400,
+            "用于引用的消息编号须设为非零安全整数（平台部分编号允许为负）".to_string(),
+        ));
     }
     let storage_key = canonical_v2_key(&key).ok_or((400, format!("无效的会话 key：{key}")))?;
     let (messages, can_forward) = agent::prepare_send_messages(
@@ -7103,33 +6855,41 @@ fn parse_messages(raw: &Value) -> Vec<String> {
 /// 归属校验是**安全边界**：拿别的群的 message id 来引用，会把那个群的内容读出来。
 /// 所以网关返回的对象里必须能确认归属，确认不了就当解析失败。
 fn resolve_reply_info_with_client(
+    context: &RuntimeContext,
     ob: &crate::onebot::OneBot,
     kind: &str,
     conv_id: &str,
     message_id: &str,
 ) -> Option<Value> {
-    let numeric: i64 = message_id.trim().parse().ok()?;
-    let raw = ob.request("get_msg", json!({ "message_id": numeric }))?;
-    let raw = raw.get("data").cloned().unwrap_or(raw);
-    if kind == "group" {
-        let raw_group = raw.get("group_id").and_then(|v| v.as_i64());
-        // 群消息必须带 group_id 且与本会话一致
-        if raw_group? != conv_id.parse::<i64>().ok()? {
-            return None;
-        }
-    } else {
-        let raw_group = raw.get("group_id");
-        if raw_group.is_some() {
-            return None; // 私聊引用不能指向群消息
-        }
-        let raw_user = raw
-            .get("user_id")
-            .and_then(|v| v.as_i64())
-            .or_else(|| raw.get("sender").and_then(|s| s.get("user_id")).and_then(|v| v.as_i64()))?;
-        if raw_user.to_string() != conv_id {
-            return None;
-        }
+    let numeric = crate::console::agent::parse_safe_onebot_id(message_id)?;
+    let available = || {
+        crate::harness::store::verbatim::read::available(
+            context,
+            &format!("{kind}:{conv_id}"),
+            Some(message_id),
+            None,
+        )
+    };
+    if !available().ok()? {
+        return None;
     }
+    let raw = ob.request("get_msg", json!({ "message_id": numeric }))?;
+    if !available().ok()? {
+        return None;
+    }
+    let raw = raw.get("data").cloned().unwrap_or(raw);
+    if !raw.is_object() {
+        return None;
+    }
+    let scoped_user = crate::console::agent::validate_quote_scope(
+        &raw,
+        kind,
+        conv_id,
+        message_id,
+        None,
+        false,
+    )
+    .ok()?;
     let sender = raw
         .get("sender")
         .and_then(|s| s.get("card").and_then(|c| c.as_str()).filter(|c| !c.is_empty()))
@@ -7137,17 +6897,21 @@ fn resolve_reply_info_with_client(
         .map(|s| s.to_string())
         .unwrap_or_else(|| "未知".to_string());
     let text = reply_text_of(ob.clone(), kind, conv_id, &raw.get("message").cloned().unwrap_or(json!([])));
-    let user_id = raw
-        .get("sender")
-        .and_then(|s| s.get("user_id"))
-        .and_then(|v| v.as_i64())
-        .or_else(|| raw.get("user_id").and_then(|v| v.as_i64()));
+    let user_id = scoped_user
+        .and_then(|u| u.parse::<i64>().ok())
+        .or_else(|| {
+            raw.get("sender")
+                .and_then(|s| s.get("user_id"))
+                .and_then(|v| v.as_i64())
+                .or_else(|| raw.get("user_id").and_then(|v| v.as_i64()))
+        });
     let seq = raw.get("message_seq").and_then(|v| v.as_i64());
+    let credentials = crate::harness::store::verbatim::Credentials::load(context).ok()?;
     Some(json!({
-        "sender": sender,
-        "text": crate::text_util::utf16_take(&text, 200),
+        "sender": credentials.mask(&sender),
+        "text": crate::text_util::utf16_take(&credentials.mask(&text), 200),
         "userId": user_id,
-        "messageId": message_id.trim(),
+        "messageId": message_id,
         "seq": seq,
     }))
 }
@@ -7203,7 +6967,7 @@ pub(crate) fn say_voice_fallback_text(
 /// The quoted message's own words (JS `resolveReplyInfo`: `segmentsToText(raw.message ?? [], {resolveAtName:
 /// group only, includeReply: false})`), through the same renderer and member lookups as inbound messages.
 pub(crate) fn reply_text_of(ob: crate::onebot::OneBot, kind: &str, conv_id: &str, segs: &Value) -> String {
-    let mut lookups = crate::chat::Lookups::new(ob);
+    let mut lookups = crate::chat::Lookups::names_only(ob);
     let mut resolver = crate::chat::GroupResolver {
         lookups: &mut lookups,
         group: (kind == "group").then(|| conv_id.to_string()),
@@ -7415,8 +7179,8 @@ fn slang_submit(
         return Err((403, "群聊黑话搜集功能现处于关闭态（配置开关为 false）".to_string()));
     }
     let tokens = crate::conversation_state::read_active_tokens(context)?;
-    let content = crate::social_mem::redact_tokens(&agent::body_text(&req, "content"), &tokens).trim().to_string();
-    let evidence_text = crate::social_mem::redact_tokens(&agent::body_text(&req, "context"), &tokens).trim().to_string();
+    let content = crate::text_util::redact_tokens(&agent::body_text(&req, "content"), &tokens).trim().to_string();
+    let evidence_text = crate::text_util::redact_tokens(&agent::body_text(&req, "context"), &tokens).trim().to_string();
     if content.is_empty() { return Err((400, "content 不能为空".to_string())); }
     if content.encode_utf16().count() > 50 { return Err((400, "词条长度超出 50 字上限".to_string())); }
 
@@ -7612,10 +7376,7 @@ fn effective_social_v2(file_section: Option<&Value>) -> Value {
             "wakeMessageLimit": 12,
             "wakeRecentLimit": 4,
             "wakeMaxChars": 6000,
-            "fullTextMaxChars": 4000,
-            "impressionPromptLimit": 10,
-            "impressionMaxTraits": 10,
-            "impressionMaxMembers": 50
+            "fullTextMaxChars": 4000
         },
         "initialPromptMaxChars": 2000,
         "media": {}
@@ -7718,10 +7479,9 @@ fn request_session_key(req: &Request) -> Option<String> {
 
 fn isolated_request_preflight(req: &Request, context: &RuntimeContext) -> Result<(), (u16, String)> {
     let required_file = match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/api/status") | ("GET", "/api/socialV2/state") => {
+        ("GET", "/api/status" | "/api/socialV2/state" | "/api/sessions") => {
             Some((RuntimeArea::Data, crate::conversation_state::FILE.to_string()))
         }
-        ("GET", "/api/sessions") => Some((RuntimeArea::Data, "sessions.json".to_string())),
         _ => None,
     };
     if let Some((area, relative)) = required_file {
@@ -7963,7 +7723,9 @@ fn json_tx_result(
 }
 
 fn is_retired_console_route(path: &str) -> bool {
-    matches!(path, "/api/role" | "/api/personas/import-roles")
+    matches!(path, "/api/role" | "/api/personas/import-roles"
+        | "/api/socialV2/memory" | "/api/socialV2/memory-append" | "/api/socialV2/memory-update"
+        | "/api/socialV2/memory-remove" | "/api/socialV2/memory-clear")
         || ["/api/tasks", "/api/social", "/api/roles", "/api/preset/sim-prompt"]
             .into_iter()
             .any(|prefix| {
@@ -8180,6 +7942,13 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
             json!({"ok": false, "error": "this route is restricted to administrators"}).to_string(),
         )
     };
+    if req.method == "POST" && req.path == "/api/session/clear-history" {
+        let Some(admin) = caller.admin() else {
+            return admin_required();
+        };
+        let (status, ty, body) = front::json_response(handle_history_clear(admin, &req.body));
+        return (status, ty.to_string(), body);
+    }
     if inspector::is_route(&req.path) {
         let Some(admin_caller) = caller.admin() else { return admin_required(); };
         return inspector::route(admin_caller, cfg, req);
@@ -8337,62 +8106,10 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
                 ),
             }
         }
-        ("GET", "/api/sessions") => (
-            200,
-            "application/json; charset=utf-8".to_string(),
-            handle_sessions(context, cfg).to_string(),
-        ),
-        ("POST", "/api/socialV2/memory-append") => match handle_memory_append(
-            context,
-            &req.body,
-            req.headers.get("x-agent-token").map(String::as_str),
-            cfg,
-        ) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err((code, msg)) => (
-                code,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": msg }).to_string(),
-            ),
-        },
-        ("POST", "/api/socialV2/memory-update") => match handle_memory_update(
-            context,
-            &req.body,
-            req.headers.get("x-agent-token").map(String::as_str),
-            cfg,
-        ) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err((code, msg)) => (
-                code,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": msg }).to_string(),
-            ),
-        },
-        ("POST", "/api/socialV2/memory-remove") => match handle_memory_remove(
-            context,
-            &req.body,
-            req.headers.get("x-agent-token").map(String::as_str),
-            cfg,
-        ) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err((code, msg)) => (
-                code,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": msg }).to_string(),
-            ),
-        },
-        ("POST", "/api/socialV2/memory-clear") => match handle_memory_clear(
-            context,
-            &req.body,
-            req.headers.get("x-agent-token").map(String::as_str),
-            cfg,
-        ) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err((code, msg)) => (
-                code,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": msg }).to_string(),
-            ),
+        ("GET", "/api/sessions") => match handle_sessions(context, cfg) {
+            Ok(body) => (200, "application/json; charset=utf-8".into(), body.to_string()),
+            Err(_) => (503, "application/json; charset=utf-8".into(),
+                json!({"ok":false,"error":"会话数据暂时不可用"}).to_string()),
         },
         ("POST", "/api/slang/batch-delete") => match handle_slang_batch_delete(context, &req.body) {
             Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
@@ -9181,31 +8898,6 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
             Ok(value) => (200, "application/json; charset=utf-8".to_string(), value.to_string()),
             Err(error) => (503, "application/json; charset=utf-8".to_string(), json!({"ok":false,"error":error}).to_string()),
         },
-        ("GET", "/api/socialV2/memory") => {
-            let key = req.query.get("key").cloned().unwrap_or_default();
-            if key.is_empty() {
-                return (
-                    400,
-                    "application/json; charset=utf-8".to_string(),
-                    json!({"ok": false, "error": "key 不能为空"}).to_string(),
-                );
-            }
-            let category = req.query.get("category").cloned().unwrap_or_default();
-            match handle_memory(
-                context,
-                &key,
-                &category,
-                req.headers.get("x-agent-token").map(String::as_str),
-                cfg,
-            ) {
-                Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-                Err((code, msg)) => (
-                    code,
-                    "application/json; charset=utf-8".to_string(),
-                    json!({ "ok": false, "error": msg }).to_string(),
-                ),
-            }
-        }
         ("GET", "/api/socialV2/config") => (
             200,
             "application/json; charset=utf-8".to_string(),
@@ -9765,6 +9457,7 @@ fn spawn_pending_revocation_maintenance(
         .name("pending-revocations".into())
         .spawn(move || {
             let mut last_warning = None;
+            let mut history_state = crate::turn_recovery::HistoryMaintenanceState::default();
             loop {
                 let (lock, cv) = &*thread_stop;
                 let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -9779,6 +9472,7 @@ fn spawn_pending_revocation_maintenance(
                 }
                 drop(stopped);
                 if !crate::restore::recovery_pending(&context) {
+                    crate::turn_recovery::run_history_maintenance_step(&context, &mut history_state);
                     log_pending_revocations_once(&context, &mut last_warning);
                 }
             }
@@ -9804,6 +9498,9 @@ fn initialize_console(context: &RuntimeContext) -> Result<bool, String> {
     };
     crate::backup::sweep_stale_scratch(context, &cfg);
     access::harden_selected_state_dir(context);
+    if let Err(error) = crate::turn_recovery::recover_history_pass(context) {
+        crate::safe_eprintln!("[console] startup history recovery failed: {error}");
+    }
     if let Err(error) = crate::config_tx::refresh_default_wake_configs(context) {
         crate::safe_eprintln!("[console] inherited wake plans could not be refreshed: {error}");
     }
@@ -10763,7 +10460,35 @@ pub(super) mod tests {
     }
 
     fn engage_send(context: &RuntimeContext, config: &Value, text: &str) {
-        finish_send_batch(context, config, HF94_KEY, now_ms(), 0, &[text.to_string()], true, None).unwrap();
+        use crate::harness::store::verbatim;
+        let batch = crate::turn_ledger::mint_id("");
+        verbatim::confirmed_reply(
+            context,
+            HF94_KEY,
+            "",
+            verbatim::Entry {
+                identity: &format!("out:{batch}:0"),
+                message_id: None,
+                sender_id: None,
+                sender: "我",
+                text,
+                at_ms: now_ms(),
+                direction: "outbound",
+            },
+        )
+        .unwrap();
+        finish_send_batch(
+            context,
+            config,
+            HF94_KEY,
+            None,
+            now_ms(),
+            0,
+            &[(&batch, 0)],
+            true,
+            None,
+        )
+        .unwrap();
     }
 
     fn engage_arrival(context: &RuntimeContext, config: &Value, id: &str, extra: Value) {
@@ -11540,7 +11265,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn an_inbound_message_from_a_member_with_an_impression_is_an_observed_interaction() {
+    fn inbound_records_only_last_seen_by_id_without_touching_legacy_traits() {
         const KEY: &str = "group:148001";
         let (_root, context, config, _headers) = hf94_wait_fixture_for_key(KEY, json!({}));
         let mut state = load_social_state_for(&context).unwrap();
@@ -11552,18 +11277,117 @@ pub(super) mod tests {
         record_reserved2_incoming(&context, &config, KEY, "e2", message("路人", "10002", 6_000, false)).unwrap();
         record_reserved2_incoming(&context, &config, KEY, "e1", message("alice", "10001", 7_000, false)).unwrap();
         record_reserved2_incoming(&context, &config, KEY, "e3", message("bob", "10003", 8_000, true)).unwrap();
-        let impressions = load_social_state_for(&context).unwrap()["conversations"][KEY]["memberImpressions"].clone();
-        assert_eq!((impressions["alice"]["interactionCount"].clone(), impressions["alice"]["lastSeenAt"].clone()), (json!(1), json!(5_000)),
-            "matched by display name, and a journal replay is not a second interaction: {impressions}");
-        assert_eq!(impressions["10002"]["interactionCount"], 1, "matched by QQ id: {impressions}");
-        assert_eq!(impressions["bob"], entry(7), "the bot's own message is not an interaction");
+        record_reserved2_incoming(&context, &config, KEY, "e4", message("10001", "", 9_000, false)).unwrap();
+        record_reserved2_incoming(&context, &config, KEY, "e5", message("alice", "10001", 4_000, false)).unwrap();
+        let after = load_social_state_for(&context).unwrap();
+        let conv = &after["conversations"][KEY];
+        assert_eq!(conv["memberImpressions"], state["conversations"][KEY]["memberImpressions"]);
+        assert_eq!(conv["memberLastSeenAt"], json!({"10001": 5_000, "10002": 6_000}));
+    }
+
+    #[test]
+    fn message_detail_distinguishes_transport_and_local_numbers_with_no_recent_projection() {
+        const KEY: &str = "group:148002";
+        let (root, context, mut config, headers) = hf94_wait_fixture_for_key(KEY, json!({}));
+        config["socialV2"]["context"] = json!({"stripFromModelText":["BLOCKED"]});
+        std::fs::write(root.0.join("config/config.json"), config.to_string()).unwrap();
+        drop(crate::harness::store::Store::open(&context).unwrap());
+        for (id, text) in [
+            ("100", "BLOCKED🌲"),
+            ("1", "bough"),
+            ("hf94-agent", "private label"),
+        ] {
+            record_reserved2_incoming(
+                &context,
+                &config,
+                KEY,
+                &format!("message-{id}"),
+                json!({"messageId":id,"userId":"101","sender":"BLOCKED","time":11,"text":text}),
+            )
+            .unwrap();
+        }
+        let mut state = load_social_state_for(&context).unwrap();
+        state["conversations"][KEY]["recentMessages"] = json!([]);
+        context
+            .write_atomic(
+                RuntimeArea::Data,
+                "social-v2.json",
+                state.to_string().as_bytes(),
+            )
+            .unwrap();
+        let get = |field: &str, id: &str| {
+            let query = HashMap::from([
+                ("key".to_owned(), KEY.to_owned()),
+                (field.to_owned(), id.to_owned()),
+            ]);
+            let (status, reply) = agent::message_detail(&context, &config, &headers, &query);
+            assert_eq!(status, 200, "{reply}");
+            assert!(
+                !reply.to_string().contains("BLOCKED") && !reply.to_string().contains("hf94-agent")
+            );
+            reply["info"].clone()
+        };
+        let info = get("seq", "1");
+        assert_eq!(info["text"], "【已隐藏】🌲");
+        assert_eq!(info["textChars"], "【已隐藏】🌲".encode_utf16().count());
+        assert_eq!(info["messageId"], "100");
+        assert_eq!(info["sender"], "【已隐藏】");
+        assert_eq!(get("messageId", "100"), info);
+        assert_eq!(get("messageId", "1")["text"], "bough");
+        assert_eq!(get("seq", "100"), Value::Null);
+        let protected = get("messageId", "hf94-agent");
+        assert!(protected["messageId"]
+            .as_str()
+            .unwrap()
+            .starts_with("her_id_"));
+        assert_eq!(get("seq", "3"), protected);
+        assert_eq!(
+            get("messageId", protected["messageId"].as_str().unwrap()),
+            Value::Null
+        );
+        let query = HashMap::from([
+            ("key".to_owned(), KEY.to_owned()),
+            ("seq".into(), "1".into()),
+            ("messageId".into(), "1".into()),
+        ]);
+        assert_eq!(
+            agent::message_detail(&context, &config, &headers, &query).0,
+            400
+        );
+        let path =
+            crate::harness::store::database_path(&context, crate::runtime::PathIntent::WriteFile)
+                .unwrap();
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute(
+            "DELETE FROM verbatim_messages WHERE conversation=?1 AND seq=1",
+            [KEY],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE verbatim_state SET retained=2,pruned_through=1 WHERE conversation=?1",
+            [KEY],
+        )
+        .unwrap();
+        state["conversations"][KEY]["recentMessages"] =
+            json!([{"messageId":"100","seq":1,"text":"wrong"}]);
+        context
+            .write_atomic(
+                RuntimeArea::Data,
+                "social-v2.json",
+                state.to_string().as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(get("messageId", "100"), Value::Null);
+        assert_eq!(get("seq", "1"), Value::Null);
     }
 
     #[test]
     fn message_detail_returns_the_stored_full_text_of_a_long_message_and_reports_a_cut() {
         const KEY: &str = "group:148002";
         let (_root, context, config, headers) = hf94_wait_fixture_for_key(KEY, json!({}));
-        let long: String = (0..900).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let long: String = (0..900)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
         let preview: String = long.chars().take(200).collect();
         let mut state = load_social_state_for(&context).unwrap();
         state["conversations"][KEY]["recentMessages"] = json!([
@@ -11573,22 +11397,52 @@ pub(super) mod tests {
              "fullText":long,"textChars":5000,"textTruncated":true},
             {"seq":3,"messageId":"7003","sender":"丙","userId":"1003","text":"短","plain":"短","time":3},
         ]);
-        context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
+        context
+            .write_atomic(
+                RuntimeArea::Data,
+                "social-v2.json",
+                state.to_string().as_bytes(),
+            )
+            .unwrap();
         let detail = |id: &str| {
-            let query = HashMap::from([("key".to_string(), KEY.to_string()), ("messageId".to_string(), id.to_string())]);
+            let query = HashMap::from([
+                ("key".to_string(), KEY.to_string()),
+                ("messageId".to_string(), id.to_string()),
+            ]);
             let (status, body) = agent::message_detail(&context, &config, &headers, &query);
             assert_eq!(status, 200, "{body}");
             body["info"].clone()
         };
         let full = detail("7001");
-        assert_eq!(full["text"], json!(long), "the whole message, not its 200-unit preview");
-        assert_eq!((full["textTruncated"].clone(), full["textChars"].clone()), (json!(false), json!(900)));
-        let by_seq = detail("1");
-        assert_eq!(by_seq["text"], json!(long), "a local seq reads the same text");
+        assert_eq!(
+            full["text"],
+            json!(long),
+            "the whole message, not its 200-unit preview"
+        );
+        assert_eq!(
+            (full["textTruncated"].clone(), full["textChars"].clone()),
+            (json!(false), json!(900))
+        );
+        // A legacy projection has no durable local sequence receipt.
+        let query = HashMap::from([
+            ("key".to_owned(), KEY.to_owned()),
+            ("seq".to_owned(), "1".to_owned()),
+        ]);
+        assert_eq!(
+            agent::message_detail(&context, &config, &headers, &query),
+            (200, json!({"ok":true,"key":KEY,"seq":1,"info":null}))
+        );
         let cut = detail("7002");
-        assert_eq!((cut["textTruncated"].clone(), cut["textChars"].clone()), (json!(true), json!(5000)), "a message beyond the cap says so");
-        let short = detail("3");
-        assert_eq!((short["text"].clone(), short["textTruncated"].clone()), (json!("短"), json!(false)));
+        assert_eq!(cut["textTruncated"], true);
+        assert!(
+            cut.get("textChars").is_none(),
+            "the stored preview cannot prove the visible total"
+        );
+        let short = detail("7003");
+        assert_eq!(
+            (short["text"].clone(), short["textTruncated"].clone()),
+            (json!("短"), json!(false))
+        );
     }
 
     #[test]
@@ -12526,108 +12380,127 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn isolated_session_reset_mutates_only_the_selected_runtime() {
-        let token_a = "fixture-session-reset-token-a-abcdefghij";
-        let token_b = "fixture-session-reset-token-b-abcdefghij";
-        let (root_a, context_a) = fixture_runtime("票据03 会话重置 A", token_a);
-        let (root_b, _context_b) = fixture_runtime("票据03 会话重置 B", token_b);
-        let key = "private:7001";
-        for (root, session_id, marker) in [
-            (&root_a.0, "dsh-session-a", "conversation-a"),
-            (&root_b.0, "dsh-session-b", "conversation-b"),
+    fn live_session_inventory_uses_only_current_generations_even_with_unreadable_history() {
+        let (root, context) = fixture_runtime("session inventory", "fixture-inventory");
+        let key = "group:101";
+        std::fs::write(root.0.join("data/social-v2.json"), json!({"conversations":{
+            (key): {"agentToken": "current"},
+            "group:102": {"agentToken": "replacement"}
+        }}).to_string()).unwrap();
+        for (conversation, id, token) in [
+            (key, "current-session", "current"),
+            (key, "old-session", "rotated"),
+            ("group:102", "other-session", "old"),
+            ("group:103", "orphan", "orphan-token"),
         ] {
-            std::fs::write(
-                root.join("data/sessions.json"),
-                serde_json::to_vec_pretty(&json!({
-                    "sessions": { (key): session_id },
-                    "sessionPolicies": { (key): { "allow": true }, "other": { "keep": true } },
-                    "other": marker
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-            std::fs::write(
-                root.join("data/social-v2.json"),
-                serde_json::to_vec_pretty(&json!({
-                    "conversations": { (key): { "marker": marker }, "other": { "keep": true } },
-                    "other": marker
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+            crate::harness::store::seed_session(&context, conversation, id, token);
         }
-        let sessions_b_before = std::fs::read(root_b.0.join("data/sessions.json")).unwrap();
+        std::fs::write(root.0.join("data/sessions.json"), b"{malformed").unwrap();
+        std::fs::create_dir_all(root.0.join("data/locks/sessions.lock")).unwrap();
+        let listed = handle_sessions(&context, &context.load_config().unwrap()).unwrap();
+        assert_eq!(listed["sessions"], json!([{"key": key, "sessionId": "current-session", "owner": false}]));
+        let result = handle_session_reset(&context, &json!({"key":key}).to_string()).unwrap();
+        assert_eq!(result["archived"], "current-session");
+        assert_eq!(handle_sessions(&context, &context.load_config().unwrap()).unwrap()["sessions"], json!([]));
+        assert_eq!(std::fs::read(root.0.join("data/sessions.json")).unwrap(), b"{malformed");
+        assert!(root.0.join("data/locks/sessions.lock").is_dir());
+    }
+
+    #[test]
+    fn reset_refuses_a_busy_inventory_without_waiting_under_the_social_gate() {
+        assert_busy_session_reset("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+    }
+
+    #[test]
+    fn reset_refuses_a_busy_ledger_without_waiting_under_the_social_gate() {
+        assert_busy_session_reset("BEGIN IMMEDIATE");
+    }
+
+    fn assert_busy_session_reset(lock: &str) {
+        let (root, context) = fixture_runtime("session inventory busy", "fixture-inventory");
+        let key = "private:7001";
+        let social = root.0.join("data/social-v2.json");
+        let original = json!({"conversations":{(key):{"agentToken":"current"}}}).to_string();
+        std::fs::write(&social, &original).unwrap();
+        crate::harness::store::seed_session(&context, key, "active", "current");
+        let db = rusqlite::Connection::open(root.0.join("data/conversations.db")).unwrap();
+        db.execute_batch(lock).unwrap();
+        let body = json!({"key":key}).to_string();
+        let start = std::time::Instant::now();
+        let result = handle_session_reset(&context, &body);
+        let elapsed = start.elapsed();
+        db.execute_batch("ROLLBACK").unwrap();
+        drop(db);
+        assert_eq!(result.unwrap_err().0, 503);
+        assert_eq!(std::fs::read_to_string(social).unwrap(), original);
+        assert!(elapsed < std::time::Duration::from_secs(2), "inventory queued under the social gate for {elapsed:?}");
+        assert_eq!(handle_session_reset(&context, &body).unwrap()["archived"], "active");
+    }
+
+    #[test]
+    fn an_unversioned_session_inventory_is_not_an_empty_runtime() {
+        let (root, context) = fixture_runtime("session inventory schema", "fixture-inventory");
+        let key = "private:7001";
+        let social = root.0.join("data/social-v2.json");
+        let original = json!({"conversations":{(key):{"agentToken":"current"}}}).to_string();
+        std::fs::write(&social, &original).unwrap();
+        crate::harness::store::seed_session(&context, key, "active", "current");
+        rusqlite::Connection::open(root.0.join("data/conversations.db")).unwrap()
+            .execute_batch("PRAGMA user_version=0").unwrap();
+        assert!(handle_sessions(&context, &context.load_config().unwrap()).is_err());
+        assert_eq!(handle_session_reset(&context, &json!({"key":key}).to_string()).unwrap_err().0, 503);
+        assert_eq!(std::fs::read_to_string(social).unwrap(), original);
+    }
+
+    #[test]
+    fn isolated_session_reset_mutates_only_the_selected_runtime() {
+        let (root_a, context_a) = fixture_runtime("session reset A", "fixture-session-reset-token-a-abcdefghij");
+        let (root_b, context_b) = fixture_runtime("session reset B", "fixture-session-reset-token-b-abcdefghij");
+        let key = "private:7001";
+        for (context, session_id, marker) in [
+            (&context_a, "session-a", "conversation-a"),
+            (&context_b, "session-b", "conversation-b"),
+        ] {
+            let state = json!({"conversations": {
+                (key): {"marker": marker, "agentToken": marker}, "other": {"keep": true}
+            }, "other": marker});
+            context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
+            crate::harness::store::seed_session(context, key, session_id, marker);
+        }
         let social_b_before = std::fs::read(root_b.0.join("data/social-v2.json")).unwrap();
-
-        let result = handle_session_reset(&context_a, &json!({ "key": key }).to_string())
-            .expect("selected session reset should succeed");
-        assert_eq!(result, json!({ "ok": true, "key": key, "archived": "dsh-session-a" }));
-
-        let sessions_a: Value = serde_json::from_slice(
-            &std::fs::read(root_a.0.join("data/sessions.json")).unwrap(),
-        )
-        .unwrap();
-        let social_a: Value = serde_json::from_slice(
-            &std::fs::read(root_a.0.join("data/social-v2.json")).unwrap(),
-        )
-        .unwrap();
-        assert!(sessions_a["sessions"].get(key).is_none());
-        assert!(sessions_a["sessionPolicies"].get(key).is_none());
-        assert_eq!(sessions_a["sessionPolicies"]["other"]["keep"], true);
-        // The reset leaves a fresh default record (JS recreates it lazily): no old marker, new token.
+        let result = handle_session_reset(&context_a, &json!({"key": key}).to_string()).unwrap();
+        assert_eq!(result, json!({ "ok": true, "key": key, "archived": "session-a" }));
+        let social_a = context_a.read_social_state().unwrap();
         assert!(social_a["conversations"][key].get("marker").is_none());
         assert!(social_a["conversations"][key]["agentToken"].as_str().is_some_and(|t| t.len() >= 32));
         assert!(social_a["conversations"][key]["wakeConfig"]["triggers"]["atMention"].as_bool().unwrap_or(false));
         assert_eq!(social_a["conversations"]["other"]["keep"], true);
-
-        assert_eq!(
-            std::fs::read(root_b.0.join("data/sessions.json")).unwrap(),
-            sessions_b_before,
-            "resetting A must leave B's session mapping and policy bytes untouched"
-        );
-        assert_eq!(
-            std::fs::read(root_b.0.join("data/social-v2.json")).unwrap(),
-            social_b_before,
-            "resetting A must leave B's social state bytes untouched"
-        );
-        drop((root_a, root_b));
+        assert_eq!(std::fs::read(root_b.0.join("data/social-v2.json")).unwrap(), social_b_before);
+        assert_eq!(handle_sessions(&context_b, &context_b.load_config().unwrap()).unwrap()["sessions"][0]["sessionId"], "session-b");
+        for root in [&root_a.0, &root_b.0] {
+            assert!(!root.join("data/sessions.json").exists());
+            assert!(!root.join("data/locks/sessions.lock").exists());
+        }
     }
 
     #[test]
     fn isolated_session_reset_rejects_corrupt_selected_data_before_mutation() {
-        let (root, context) = fixture_runtime("票据03 会话重置损坏数据", "fixture-reset-corrupt-token");
+        let (root, context) = fixture_runtime("session reset corruption", "fixture-reset-corrupt-token");
         let key = "private:7001";
-        let sessions_path = root.0.join("data/sessions.json");
-        let social_path = root.0.join("data/social-v2.json");
-        std::fs::write(
-            &sessions_path,
-            serde_json::to_vec(&json!({ "sessions": { (key): "fixture-session" } })).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            &social_path,
-            serde_json::to_vec(&json!({ "conversations": { (key): { "marker": "keep" } } })).unwrap(),
-        )
-        .unwrap();
-        let sessions_before = std::fs::read(&sessions_path).unwrap();
-        let social_before = std::fs::read(&social_path).unwrap();
-
-        std::fs::write(&social_path, b"{ malformed").unwrap();
-        let error = handle_session_reset(&context, &json!({ "key": key }).to_string())
-            .expect_err("malformed selected social state must fail closed");
+        let db = root.0.join("data/conversations.db");
+        let social = root.0.join("data/social-v2.json");
+        let original = json!({ "conversations": { (key): { "marker": "keep", "agentToken": "current" } } }).to_string();
+        std::fs::write(&social, b"{ malformed").unwrap();
+        let error = handle_session_reset(&context, &json!({ "key": key }).to_string()).unwrap_err();
         assert_eq!(error.0, 503);
-        assert_eq!(std::fs::read(&sessions_path).unwrap(), sessions_before);
-
-        std::fs::write(&social_path, &social_before).unwrap();
-        std::fs::write(&sessions_path, b"[]").unwrap();
-        let error = handle_session_reset(&context, &json!({ "key": key }).to_string())
-            .expect_err("non-object selected session data must fail closed");
+        assert!(!db.exists());
+        std::fs::write(&social, &original).unwrap();
+        std::fs::write(&db, b"not sqlite").unwrap();
+        let error = handle_session_reset(&context, &json!({ "key": key }).to_string()).unwrap_err();
         assert_eq!(error.0, 503);
-        assert_eq!(std::fs::read(&social_path).unwrap(), social_before);
-
-        let error = handle_session_reset(&context, "null")
-            .expect_err("non-object selected request bodies must be rejected");
-        assert_eq!(error.0, 400);
+        assert_eq!(std::fs::read_to_string(social).unwrap(), original);
+        assert_eq!(std::fs::read(db).unwrap(), b"not sqlite");
+        assert_eq!(handle_session_reset(&context, "null").unwrap_err().0, 400);
     }
 
     const SEND_MESSAGE_FIXTURE_KEY: &str = "group:70001";
@@ -14262,7 +14135,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn isolated_http_inline_memory_and_social_config_stay_with_each_runtime() {
+    fn isolated_http_social_config_stays_with_each_runtime() {
         let token_a = "fixture-inline-token-aaaaaaaa";
         let token_b = "fixture-inline-token-bbbbbbbb";
         let agent_a = "fixture-inline-agent-a";
@@ -14327,111 +14200,12 @@ pub(super) mod tests {
             .unwrap();
         }
 
-        let (port_a, server_a) = start_http_fixture(context_a, 14);
-        let (port_b, server_b) = start_http_fixture(context_b, 13);
+        let (port_a, server_a) = start_http_fixture(context_a, 4);
+        let (port_b, server_b) = start_http_fixture(context_b, 3);
 
         let (wrong_auth_status, wrong_auth_body) =
             http_json(port_a, "GET", "/api/socialV2/config", token_b, None);
         assert_eq!(wrong_auth_status, 401, "another runtime's console token must fail: {wrong_auth_body}");
-
-        let memory_path = "/api/socialV2/memory?key=private%3A7001&category=activeTopic";
-        let read_memory = |port, token: &str, own: &str, foreign: &str| {
-            let (status, body) = http_json(port, "GET", memory_path, token, None);
-            assert_eq!(status, 200, "selected inline memory read failed: {body}");
-            let topics = body["raw"]["activeTopics"].to_string();
-            assert!(topics.contains(own), "selected memory marker missing: {body}");
-            assert!(!topics.contains(foreign), "foreign memory leaked: {body}");
-            body
-        };
-        read_memory(port_a, token_a, "alpha-seed-topic", "beta-");
-        read_memory(port_b, token_b, "beta-seed-topic", "alpha-");
-
-        for (port, token, marker) in [
-            (port_a, token_a, "alpha"),
-            (port_b, token_b, "beta"),
-        ] {
-            let append = json!({
-                "key": "private:7001",
-                "category": "activeTopic",
-                "content": format!("{marker}-appended-topic")
-            })
-            .to_string();
-            let (status, body) = http_json(port, "POST", "/api/socialV2/memory-append", token, Some(&append));
-            assert_eq!(status, 200, "inline memory append failed: {body}");
-        }
-        read_memory(port_a, token_a, "alpha-appended-topic", "beta-");
-        read_memory(port_b, token_b, "beta-appended-topic", "alpha-");
-
-        for (port, token, marker) in [
-            (port_a, token_a, "alpha"),
-            (port_b, token_b, "beta"),
-        ] {
-            let update = json!({
-                "key": "private:7001",
-                "category": "activeTopic",
-                "oldContent": format!("{marker}-appended-topic"),
-                "newContent": format!("{marker}-updated-topic")
-            })
-            .to_string();
-            let (status, body) = http_json(port, "POST", "/api/socialV2/memory-update", token, Some(&update));
-            assert_eq!(status, 200, "inline memory update failed: {body}");
-        }
-        read_memory(port_a, token_a, "alpha-updated-topic", "beta-");
-        read_memory(port_b, token_b, "beta-updated-topic", "alpha-");
-
-        for (port, token, marker) in [
-            (port_a, token_a, "alpha"),
-            (port_b, token_b, "beta"),
-        ] {
-            let remove = json!({
-                "key": "private:7001",
-                "category": "activeTopic",
-                "content": format!("{marker}-updated-topic")
-            })
-            .to_string();
-            let (status, body) = http_json(port, "POST", "/api/socialV2/memory-remove", token, Some(&remove));
-            assert_eq!(status, 200, "inline memory remove failed: {body}");
-        }
-        assert!(!read_memory(port_a, token_a, "alpha-seed-topic", "beta-")["raw"]["activeTopics"]
-            .to_string().contains("alpha-updated-topic"));
-        assert!(!read_memory(port_b, token_b, "beta-seed-topic", "alpha-")["raw"]["activeTopics"]
-            .to_string().contains("beta-updated-topic"));
-
-        for (port, token, marker) in [
-            (port_a, token_a, "alpha"),
-            (port_b, token_b, "beta"),
-        ] {
-            let append = json!({
-                "key": "private:7001",
-                "category": "activeTopic",
-                "content": format!("{marker}-clear-fixture")
-            })
-            .to_string();
-            let (append_status, append_body) =
-                http_json(port, "POST", "/api/socialV2/memory-append", token, Some(&append));
-            assert_eq!(append_status, 200, "clear fixture append failed: {append_body}");
-            let clear = json!({ "key": "private:7001", "category": "activeTopic" }).to_string();
-            let (clear_status, clear_body) =
-                http_json(port, "POST", "/api/socialV2/memory-clear", token, Some(&clear));
-            assert_eq!(clear_status, 200, "inline memory clear failed: {clear_body}");
-        }
-        for (port, token, marker, foreign) in [
-            (port_a, token_a, "alpha", "beta-"),
-            (port_b, token_b, "beta", "alpha-"),
-        ] {
-            let (status, after_clear) = http_json(
-                port,
-                "GET",
-                "/api/socialV2/memory?key=private%3A7001",
-                token,
-                None,
-            );
-            assert_eq!(status, 200, "full selected memory read failed: {after_clear}");
-            assert!(!after_clear.to_string().contains(foreign), "foreign memory leaked: {after_clear}");
-            assert_eq!(after_clear["raw"]["activeTopics"], json!([]));
-            assert!(after_clear["raw"]["pendingThoughts"].to_string().contains(&format!("{marker}-pending-thought")));
-            assert!(after_clear["raw"]["memberImpressions"].to_string().contains(&format!("{marker}-trait")));
-        }
 
         let initial_a = http_json(port_a, "GET", "/api/socialV2/config", token_a, None);
         let initial_b = http_json(port_b, "GET", "/api/socialV2/config", token_b, None);
@@ -16154,6 +15928,11 @@ pub(super) mod tests {
         assert_eq!(records[0]["key"], key);
         assert_eq!(records[0]["batch"], records[1]["batch"]);
         assert_eq!(records[1]["batch"], records[2]["batch"]);
+        let social = crate::conversation_state::read_document(&context).unwrap();
+        assert_eq!(
+            social["conversations"][key]["recentMessages"][0]["seq"], 1,
+            "sticker confirmations have a sequence"
+        );
         assert_no_pending_tcp_connection(&decoy);
     }
 
@@ -18516,7 +18295,6 @@ pub(super) mod tests {
 
     #[test]
     fn session_key_outside_allowlist_is_forbidden() {
-        // TD-2：这 6 类端点原来只认 console token，不看目标会话在不在白名单里。
         let (root, context) = fixture_runtime("allowlist-403", TOKEN);
         let cfg_path = root.0.join("config/config.json");
         let mut c: Value = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
@@ -18524,8 +18302,6 @@ pub(super) mod tests {
         std::fs::write(&cfg_path, serde_json::to_vec(&c).unwrap()).unwrap();
         let c = context.load_config().unwrap();
         let bodies = [
-            ("/api/socialV2/memory-append", json!({"key": "group:999999"})),
-            ("/api/socialV2/memory-clear", json!({"key": "private:999999"})),
             ("/api/socialV2/mark-read", json!({"key": "group:999999"})),
             ("/api/socialV2/wake-config", json!({"key": "group:999999"})),
             (
@@ -18565,12 +18341,11 @@ pub(super) mod tests {
         c["allow"]["groups"] = json!([7002]);
         std::fs::write(&cfg_path, serde_json::to_vec(&c).unwrap()).unwrap();
         let c = context.load_config().unwrap();
-        // 合法 key：进到 handler 自己的校验（这里缺 category/content → 400；
-        // 会话不存在则 404。两种都不是 403，且都不会写状态）。
+        // 合法 key 进入目标端点的参数校验。
         let r = post_json(
-            "/api/socialV2/memory-append",
+            "/api/socialV2/mark-read",
             Some(TOKEN),
-            json!({"key": "group:7002"}),
+            json!({"key": "group:7002", "throughSeq": "invalid"}),
         );
         let (status, _, text) = route_test(&r, &c, &context);
         assert_ne!(status, 403, "白名单里的 key 不该被拦：{text}");
@@ -19088,7 +18863,7 @@ pub(super) mod tests {
 
         for (name, cfg, key, expected) in cases {
             assert_eq!(
-                social_v2_session_allowed(&cfg, key),
+                social_state::session_allowed(&cfg, key),
                 expected,
                 "case: {name}"
             );
@@ -19374,6 +19149,70 @@ pub(super) mod tests {
         std::fs::write(&mode_path, br#"{"mode":"reserved2"}"#).unwrap();
         assert_eq!(send_message_global_agent_denial(&request, &cfg, &context), None);
         drop(root);
+    }
+
+    #[test]
+    fn verbatim_clear_blocks_reply_reference_fallback_for_unknown_and_retired_ids() {
+        let (_root, context) = fixture_runtime("verbatim-quote", TOKEN);
+        let cfg = context.load_config().unwrap();
+        let key = "group:41";
+        record_reserved2_incoming(
+            &context,
+            &cfg,
+            key,
+            "first",
+            json!({"messageId":"8","text":"river","time":42}),
+        )
+        .unwrap();
+        let mem = crate::onebot::MemoryOneBot::new();
+        let ob = crate::onebot::OneBot::in_memory(mem.clone());
+        let (code, body) = admin_request(
+            &context,
+            "POST",
+            "/api/session/clear-history",
+            Some(&json!({"key":key,"confirm":true})),
+        );
+        assert_eq!(code, 200, "{body}");
+        for id in ["8", "9", "1"] {
+            assert!(agent::resolve_quote_js(&context, &ob, key, "group", "41", id).is_none());
+        }
+        assert!(
+            mem.calls().is_empty(),
+            "never ask for an old message after clear"
+        );
+    }
+
+    #[test]
+    fn verbatim_confirmed_send_projects_the_same_sequence_and_transport() {
+        use crate::harness::store::verbatim::read::Reader;
+        let (_root, context, cfg, listener) =
+            selected_send_message_fixture("verbatim-delivery", None);
+        let key = SEND_MESSAGE_FIXTURE_KEY;
+        let gateway = spawn_single_fake_onebot(listener);
+        let result = invoke_selected_send_message(&context, &cfg);
+        gateway.join().unwrap().unwrap().unwrap();
+        assert_eq!(result.unwrap()["sent"], 1);
+        let history = Reader::open(&context, key, &cfg)
+            .unwrap()
+            .range(1, 20, 20)
+            .unwrap()
+            .messages;
+        assert_eq!(history.len(), 1);
+        let state = crate::conversation_state::read_document(&context).unwrap();
+        let projected = state["conversations"][key]["recentMessages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(
+            projected["seq"], history[0].seq,
+            "recent messages must cite the durable reply sequence"
+        );
+        assert_eq!(
+            projected["messageId"].as_str(),
+            history[0].message_id.as_deref()
+        );
+        assert!(projected["isSelf"] == true);
     }
 
     #[test]
@@ -20733,337 +20572,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn isolated_inline_memory_writer_respects_social_state_gate() {
-        let (root, context) = fixture_runtime(
-            "票据03 inline memory gate",
-            "fixture-inline-memory-gate-console-token",
-        );
-        let key = "private:7001";
-        let state_path = root.0.join("data/social-v2.json");
-        let initial = json!({
-            "conversations": {
-                (key): {
-                    "activeTopics": [],
-                    "pendingThoughts": [],
-                    "memberImpressions": {}
-                }
-            }
-        });
-        std::fs::write(&state_path, serde_json::to_vec(&initial).unwrap()).unwrap();
-        let before = std::fs::read(&state_path).unwrap();
-        let cfg = context.load_config().unwrap();
-        let held_gate = context
-            .open_locked_file(RuntimeArea::Data, SOCIAL_STATE_GATE)
-            .unwrap();
-
-        let error = handle_memory_append(
-            &context,
-            &json!({
-                "key": key,
-                "category": "activeTopic",
-                "content": "must wait for selected social state gate"
-            })
-            .to_string(),
-            None,
-            &cfg,
-        )
-        .expect_err("inline memory writes must honor the shared selected-state gate");
-        assert_eq!(error, (503, "selected runtime social state is busy".to_string()));
-        assert_eq!(
-            std::fs::read(&state_path).unwrap(),
-            before,
-            "a writer rejected for gate contention must not persist its stale snapshot"
-        );
-        drop(held_gate);
-        drop(root);
-    }
-
-    #[test]
-    fn isolated_inline_memory_writers_serialize_and_preserve_other_fields() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        let (root, context) = fixture_runtime(
-            "票据03 inline memory concurrent RMW",
-            "fixture-inline-memory-rmw-console-token",
-        );
-        let key = "private:7001";
-        let state_path = root.0.join("data/social-v2.json");
-        let initial = json!({
-            "conversations": {
-                (key): {
-                    "activeTopics": [],
-                    "pendingThoughts": [],
-                    "memberImpressions": {}
-                }
-            }
-        });
-        std::fs::write(&state_path, serde_json::to_vec(&initial).unwrap()).unwrap();
-        let cfg = context.load_config().unwrap();
-        let (first_entered_tx, first_entered_rx) = mpsc::channel();
-        let (first_release_tx, first_release_rx) = mpsc::channel();
-        let (first_done_tx, first_done_rx) = mpsc::channel();
-        let first_context = context.clone();
-        let first_cfg = cfg.clone();
-        let first_body = json!({ "key": key }).to_string();
-        let first = std::thread::spawn(move || {
-            let result = with_conversation(
-                &first_context,
-                &first_body,
-                None,
-                &first_cfg,
-                "fixture_first_writer",
-                |conversation, _, _| {
-                    first_entered_tx.send(()).unwrap();
-                    first_release_rx
-                        .recv_timeout(Duration::from_secs(2))
-                        .expect("test must release the first state transaction");
-                    conversation.set_field("firstWriter", json!("committed"));
-                    Ok(json!({ "ok": true }))
-                },
-            );
-            first_done_tx.send(result).unwrap();
-        });
-        first_entered_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("first writer must reach its selected-state mutation");
-
-        let (second_started_tx, second_started_rx) = mpsc::channel();
-        let (second_entered_tx, second_entered_rx) = mpsc::channel();
-        let (second_done_tx, second_done_rx) = mpsc::channel();
-        let second_context = context.clone();
-        let second_body = json!({ "key": key }).to_string();
-        let second = std::thread::spawn(move || {
-            second_started_tx.send(()).unwrap();
-            let result = with_conversation(
-                &second_context,
-                &second_body,
-                None,
-                &cfg,
-                "fixture_second_writer",
-                |conversation, _, _| {
-                    second_entered_tx.send(()).unwrap();
-                    conversation.set_field("secondWriter", json!("committed"));
-                    Ok(json!({ "ok": true }))
-                },
-            );
-            second_done_tx.send(result).unwrap();
-        });
-        second_started_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("second writer thread must start");
-        let second_entered_before_release =
-            // Short probe: the first commit then has the whole gate wait budget on a loaded host.
-            second_entered_rx.recv_timeout(Duration::from_millis(40)).is_ok();
-        first_release_tx.send(()).unwrap();
-
-        let first_result = first_done_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("first selected-state writer must finish");
-        let second_result = second_done_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("second selected-state writer must finish");
-        first.join().unwrap();
-        second.join().unwrap();
-        assert!(first_result.is_ok(), "first transaction failed: {first_result:?}");
-        assert!(second_result.is_ok(), "second transaction failed: {second_result:?}");
-        assert!(
-            !second_entered_before_release,
-            "a second selected writer must wait before reading/mutating shared state"
-        );
-        let final_state: Value =
-            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-        assert_eq!(final_state["conversations"][key]["firstWriter"], "committed");
-        assert_eq!(final_state["conversations"][key]["secondWriter"], "committed");
-        drop(root);
-    }
-
-    #[test]
-    fn isolated_inline_memory_rechecks_token_and_tool_after_gate_wait() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        const TOKEN: &str = "fixture-inline-memory-agent-token";
-        let key = "private:7001";
-        let cases = [
-            ("token", "agent token 无效"),
-            ("paused", "当前已暂停，不允许执行 v2 工具"),
-            ("enabled", "二代社交功能已停用，禁止调用 v2 工具"),
-            ("mode", "当前接口仅限 mimic 模式调用"),
-            ("tool", "工具未启用：qq_memory_append"),
-        ];
-        for (case, expected_error) in cases {
-            let (root, context) = fixture_runtime(
-                &format!("票据03 inline memory auth recheck {case}"),
-                "fixture-inline-memory-agent-console-token",
-            );
-            let state_path = root.0.join("data/social-v2.json");
-            let initial = json!({
-                "paused": false,
-                "conversations": {
-                    (key): {
-                        "agentToken": TOKEN,
-                        "activeTopics": [],
-                        "pendingThoughts": [],
-                        "memberImpressions": {}
-                    }
-                }
-            });
-            std::fs::write(&state_path, serde_json::to_vec(&initial).unwrap()).unwrap();
-            let mut cfg = context.load_config().unwrap();
-            cfg["socialV2"] = json!({ "enabled": true, "tools": { "memory": true } });
-            context
-                .write_atomic(
-                    RuntimeArea::Config,
-                    "config.json",
-                    &serde_json::to_vec_pretty(&cfg).unwrap(),
-                )
-                .unwrap();
-            let stale_cfg = context.load_config().unwrap();
-            let held_gate = context
-                .open_locked_file(RuntimeArea::Data, SOCIAL_STATE_GATE)
-                .unwrap();
-            let worker_context = context.clone();
-            let worker_cfg = stale_cfg.clone();
-            let request_body = json!({
-                "key": key,
-                "category": "activeTopic",
-                "content": "must not be appended after authorization is revoked"
-            })
-            .to_string();
-            let (started_tx, started_rx) = mpsc::channel();
-            let (done_tx, done_rx) = mpsc::channel();
-            let worker = std::thread::spawn(move || {
-                started_tx.send(()).unwrap();
-                let result = handle_memory_append(
-                    &worker_context,
-                    &request_body,
-                    Some(TOKEN),
-                    &worker_cfg,
-                );
-                done_tx.send(result).unwrap();
-            });
-            started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-            let completed_while_gate_held = done_rx.recv_timeout(Duration::from_millis(50)).ok();
-
-            match case {
-                "token" => {
-                    let mut revoked = initial.clone();
-                    revoked["conversations"][key]["agentToken"] = json!("rotated-agent-token");
-                    std::fs::write(&state_path, serde_json::to_vec(&revoked).unwrap()).unwrap();
-                }
-                "paused" => {
-                    let mut paused = initial.clone();
-                    paused["paused"] = json!(true);
-                    std::fs::write(&state_path, serde_json::to_vec(&paused).unwrap()).unwrap();
-                }
-                "tool" => {
-                    cfg["socialV2"]["tools"]["memory"] = json!(false);
-                    context
-                        .write_atomic(
-                            RuntimeArea::Config,
-                            "config.json",
-                            &serde_json::to_vec_pretty(&cfg).unwrap(),
-                        )
-                        .unwrap();
-                }
-                "enabled" => {
-                    cfg["socialV2"]["enabled"] = json!(false);
-                    context
-                        .write_atomic(
-                            RuntimeArea::Config,
-                            "config.json",
-                            &serde_json::to_vec_pretty(&cfg).unwrap(),
-                        )
-                        .unwrap();
-                }
-                "mode" => {
-                    context
-                        .write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"chat"}"#)
-                        .unwrap();
-                }
-                _ => unreachable!(),
-            }
-            let committed_state = std::fs::read(&state_path).unwrap();
-            let committed_config = std::fs::read(root.0.join("config/config.json")).unwrap();
-            let completed_before_release = completed_while_gate_held.is_some();
-            drop(held_gate);
-
-            let result = match completed_while_gate_held {
-                Some(result) => result,
-                None => done_rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .expect("memory request must finish after gate release"),
-            };
-            worker.join().unwrap();
-            assert!(
-                !completed_before_release,
-                "inline-memory request must wait for the shared state gate ({case})"
-            );
-            assert_eq!(
-                result.unwrap_err(),
-                (403, expected_error.to_string()),
-                "revocation case {case}"
-            );
-            assert_eq!(
-                std::fs::read(&state_path).unwrap(),
-                committed_state,
-                "rejected memory request must preserve the committed selected state ({case})"
-            );
-            assert_eq!(
-                std::fs::read(root.0.join("config/config.json")).unwrap(),
-                committed_config,
-                "memory request must not write config ({case})"
-            );
-            let disk: Value = serde_json::from_slice(&committed_state).unwrap();
-            assert_eq!(
-                disk["conversations"][key]["activeTopics"],
-                json!([]),
-                "revoked request must not append memory ({case})"
-            );
-            drop(root);
-        }
-    }
-
-    #[test]
-    fn isolated_inline_memory_revoked_token_precedes_invalid_body_without_write() {
-        const TOKEN: &str = "fixture-inline-memory-current-token";
-        let (root, context) = fixture_runtime(
-            "票据03 revoked memory token before body validation",
-            "fixture-inline-memory-revoked-console-token",
-        );
-        let key = "private:7001";
-        let initial = json!({
-            "conversations": {
-                (key): {
-                    "agentToken": TOKEN,
-                    "activeTopics": [{ "content": "keep me" }],
-                    "pendingThoughts": [],
-                    "memberImpressions": {}
-                }
-            }
-        });
-        let state_path = root.0.join("data/social-v2.json");
-        std::fs::write(&state_path, serde_json::to_vec(&initial).unwrap()).unwrap();
-        let before = std::fs::read(&state_path).unwrap();
-        let cfg = context.load_config().unwrap();
-        let body = json!({ "key": key, "category": "invalid-category", "content": "x" }).to_string();
-
-        let result = handle_memory_append(&context, &body, Some("revoked-agent-token"), &cfg);
-
-        assert_eq!(
-            result.unwrap_err(),
-            (403, "agent token 无效".to_string())
-        );
-        assert_eq!(
-            std::fs::read(&state_path).unwrap(),
-            before,
-            "authorization rejection must not write the selected state"
-        );
-        drop(root);
-    }
-
-    #[test]
     fn canonical_v2_key_and_agent_lookup_match_js_safe_integer_rules() {
         assert_eq!(canonical_v2_key("group:000123"), Some("group:123".to_string()));
         assert_eq!(
@@ -22392,6 +21900,106 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn sticker_settlement_clears_pending_even_after_epoch_rotation() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (root, context, decoy) = t20_selected(
+            "r9 sticker rotate",
+            &endpoint,
+            json!({"recentMessages": []}),
+        );
+        let ctx_srv = context.clone();
+        let key = "group:420042";
+        context
+            .write_atomic(
+                RuntimeArea::Data,
+                "social-v2.json",
+                json!({"conversations": {(key): {"agentToken": T20_TOKEN, "recentMessages": []}}})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream).unwrap();
+                let data = match request.path.as_str() {
+                    "/fetch_custom_face_detail" => json!([t20_sticker_row()]),
+                    "/send_group_msg" => {
+                        // Rotate token epoch while outbound OneBot send is in flight.
+                        ConversationState::for_runtime(&ctx_srv)
+                            .update(key, |c| {
+                                c.set_token("rotated-tok");
+                                Ok(())
+                            })
+                            .unwrap();
+                        json!({"message_id": 889})
+                    }
+                    other => panic!("unexpected sticker request: {other}"),
+                };
+                let body = json!({"status": "ok", "retcode": 0, "data": data}).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut cfg = context.load_config().unwrap();
+        cfg["allow"]["groups"] = json!([420042]);
+        std::fs::write(root.0.join("config/config.json"), cfg.to_string()).unwrap();
+        let body = json!({"key": key, "stickerId": "fixture-sticker"}).to_string();
+        let headers = HashMap::from([("x-agent-token".to_string(), T20_TOKEN.to_string())]);
+        let res = handle_send_sticker_selected_with_fetch(&context, &headers, &body, &cfg, |_, _| {
+            Ok(b"image".to_vec())
+        });
+        assert!(res.is_ok(), "{res:?}");
+        server.join().unwrap();
+        let conv = context.read_social_state().unwrap()["conversations"][key].clone();
+        assert!(
+            conv["stickerSendPending"].as_array().is_none_or(Vec::is_empty),
+            "pending sticker reservation must settle even after epoch rotation: {conv}"
+        );
+        assert_eq!(conv["sendTimes"].as_array().map(Vec::len), Some(1));
+        assert!(
+            conv["recentMessages"].as_array().is_none_or(Vec::is_empty),
+            "stale epoch must not insert into rotated recentMessages: {conv}"
+        );
+        assert_no_pending_tcp_connection(&decoy);
+    }
+
+    #[test]
+    fn sticker_rejects_malformed_local_quote_without_gateway_fallback() {
+        let (url, done, server) = start_scenario_fake_onebot();
+        let (_root, context, decoy) = t20_selected(
+            "r6 malformed local sticker quote",
+            &url,
+            json!({"recentMessages": [{"seq": 1, "messageId": "08", "text": "old"}]}),
+        );
+        let cfg = context.load_config().unwrap();
+        let headers = HashMap::from([("x-agent-token".to_string(), T20_TOKEN.to_string())]);
+        let body = json!({
+            "key": T20_KEY,
+            "stickerId": "fixture-sticker",
+            "replyToMessageId": 1
+        })
+        .to_string();
+        let err = handle_send_sticker_selected_with_fetch(&context, &headers, &body, &cfg, |_, _| {
+            panic!("invalid local quote must fail before fetching sticker")
+        })
+        .unwrap_err();
+        assert_eq!(err.0, 400);
+        let _ = done.send(());
+        let requests = server.join().unwrap();
+        assert!(
+            requests.is_empty(),
+            "malformed local quote must not fall back to gateway get_msg: {requests:?}"
+        );
+        assert_no_pending_tcp_connection(&decoy);
+    }
+
+    #[test]
     fn settled_sticker_send_times_are_capped_at_500_like_js() {
         let (url, server) = start_fake_onebot_with_sticker_rows(2, false, vec![t20_sticker_row()]);
         let now = now_ms();
@@ -22606,8 +22214,8 @@ pub(super) mod tests {
 
     #[test]
     fn tool_flags_default_like_js_when_missing() {
-        // JS `cfg.socialV2.tools` defaults every switch on except setStickerRemark and sendVoice.
-        for flag in ["getPrompt", "sendSticker", "collectSticker", "feedback", "memory", "sendBurst", "markRead", "stickerNote"] {
+        assert!(!crate::settings::tool_switches().any(|(flag, _)| flag == "memory"));
+        for flag in ["getPrompt", "sendSticker", "collectSticker", "feedback", "sendBurst", "markRead", "stickerNote"] {
             assert!(tool_enabled(&json!({}), flag), "{flag} defaults on");
             assert!(tool_enabled(&json!({"socialV2": {"tools": {}}}), flag), "{flag} defaults on");
             assert!(!tool_enabled(&json!({"socialV2": {"tools": {flag: false}}}), flag), "{flag} explicit false");
@@ -23904,6 +23512,96 @@ pub(super) mod tests {
         assert_eq!(err_nc.0, 409);
         assert_eq!(mem.count("send_group_msg"), 0);
         assert_eq!(mem.count("send_group_forward_msg"), 0);
+    }
+
+    #[test]
+    fn wave_d_send_settlement_ignores_verbatim_reply_none_and_resumes_only_replies() {
+        let token = "fixture-wave-d-console";
+        let (_root, context) = fixture_runtime("wave-d-console", token);
+        let mut cfg = context.load_config().unwrap();
+        cfg["allow"]["groups"] = json!([7001]);
+        std::fs::write(
+            context.runtime_root().join("config/config.json"),
+            cfg.to_string(),
+        )
+        .unwrap();
+        let key = "group:7001";
+        let epoch = crate::send_outbox::token_epoch(token);
+        crate::conversation_state::ConversationState::for_runtime(&context)
+            .update_document(|doc| {
+                let mut conv = crate::conversation_state::Conversation::new_default(&context);
+                conv.set_token(token);
+                doc.set_conversation(key, conv);
+                Ok(())
+            })
+            .unwrap();
+
+        // 1. finish_send_batch records sendTimes / engagement even when verbatim::reply returns Ok(None).
+        finish_send_batch(
+            &context,
+            &cfg,
+            key,
+            Some(&epoch),
+            10_000,
+            0,
+            &[("missing-batch", 0)],
+            true,
+            None,
+        )
+        .unwrap();
+        let conv = crate::conversation_state::ConversationState::for_runtime(&context)
+            .read(key)
+            .unwrap()
+            .unwrap()
+            .to_value();
+        assert!(
+            conv["lastAiReplyAt"].as_i64().is_some_and(|t| t > 0)
+                && conv["lastActionAt"].as_i64().is_some_and(|t| t > 0),
+            "engagement must record even without verbatim receipt: {conv}"
+        );
+
+        // 2. resume_send_batch refuses closed-agent and stopped purposes before touching OneBot.
+        let mem = crate::onebot::MemoryOneBot::new();
+        let ob = crate::onebot::OneBot::in_memory(mem.clone());
+        for purpose in ["closed-agent", "stopped"] {
+            let batch_id = format!("b-{purpose}");
+            crate::send_outbox::append_record(
+                &context,
+                &json!({
+                    "batch": batch_id,
+                    "k": "intent",
+                    "kind": "text",
+                    "purpose": purpose,
+                    "key": key,
+                    "epoch": epoch,
+                    "messages": ["should not resume"],
+                    "delays": [],
+                    "t": 11_000
+                }),
+            )
+            .unwrap();
+            let err = resume_send_batch(&context, &cfg, &ob, key, "group", "7001", token, &batch_id)
+                .unwrap_err();
+            assert_eq!(err.0, 409, "purpose={purpose} should be rejected");
+        }
+        assert!(mem.calls().is_empty());
+
+        // 3. resolve_reply_info_with_client validates canonical IDs, conflicts, and masks before clipping.
+        let card = token;
+        mem.push_reply(
+            "get_msg",
+            crate::onebot::MemoryReply::Ok(json!({
+                "group_id": 7001,
+                "message_id": 8,
+                "sender": {"card": card, "user_id": 42},
+                "message": [{"type": "text", "data": {"text": format!("{} {card}", "甲".repeat(192))}}]
+            })),
+        );
+        assert!(resolve_reply_info_with_client(&context, &ob, "group", "7001", "08").is_none());
+        assert_eq!(mem.count("get_msg"), 0, "non-canonical ID must fail before gateway call");
+        let resolved = resolve_reply_info_with_client(&context, &ob, "group", "7001", "8").unwrap();
+        assert!(!resolved["sender"].as_str().unwrap().contains(card), "resolved={resolved}");
+        assert_eq!(resolved["text"], json!(format!("{} ***", "甲".repeat(192))), "resolved={resolved}");
     }
 
     mod memory_ticket17_tests { include!("memory_ticket17_tests.rs"); }

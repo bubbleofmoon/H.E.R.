@@ -219,12 +219,12 @@ async fn a_reset_observed_late_never_cancels_the_replacement_session() {
     assert_eq!(status, 200, "{reply}");
     // Before the scheduler's next tick a new turn binds a replacement session and token.
     let token = crate::social_state::ensure_or_rotate(&hub.context, key, false).unwrap();
-    crate::session_map::bind(&hub.context, key, "replacement-session", None).unwrap();
+    crate::harness::store::seed_session(&hub.context, key, "replacement-session", &token);
     let turn = crate::turn_ledger::Recorder::begin(&hub.context, key, "dsh", "chat", "epoch", &[], None).unwrap();
     hub.tick("bot", 9001).await.unwrap();
     abort_all(&mut hub);
     let token_after = crate::social_state::token(&hub.context, key).unwrap();
-    let mapping = crate::session_map::lookup(&hub.context, key).unwrap();
+    let mapping = crate::social_state::live_sessions(&hub.context).unwrap().remove(key);
     let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
     let state = turns.iter().find(|t| t.id == turn.id).unwrap().state;
     drop(hub);

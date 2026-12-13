@@ -190,7 +190,7 @@ export const walks = {
         `Expected ${GROUP_KEY} in /api/sessions: ${JSON.stringify(sessions)}`);
       const row = convRow(page);
       await usable(row);
-      await usable(row.getByText('已建立会话映射'));
+      await usable(row.getByText('已建立会话'));
     },
     'wake-states-all': async ({ page }) => {
       const states = await click(page, page.getByRole('button', { name: '刷新', exact: true }).first(), 'GET', '/api/socialV2/states');
@@ -256,60 +256,13 @@ export const walks = {
       await drawer.getByRole('button', { name: '清空草稿' }).click();
       await click(page, drawer.getByRole('button', { name: '保存' }), 'POST', '/api/socialV2/initial-prompt');
     },
-    'memory-load': async ({ page }) => {
-      const drawer = inspectorDrawer(page);
-      await usable(drawer.getByPlaceholder('追加轻记忆内容…'));
-      await usable(drawer.getByText('Seeded fixture topic').first());
-    },
-    'memory-add-edit': async ({ page }) => {
-      const drawer = inspectorDrawer(page);
-      await drawer.getByPlaceholder('追加轻记忆内容…').fill('Fixture topic A');
-      await click(page, drawer.getByRole('button', { name: '添加' }), 'POST', '/api/socialV2/memory-append');
-      const topicRow = drawer.locator('div')
-        .filter({ hasText: 'Fixture topic A' })
-        .filter({ has: page.getByRole('button', { name: '编辑话题' }) })
-        .last();
-      const editBtn = topicRow.getByRole('button', { name: '编辑话题' });
-      await usable(editBtn, true);
-      await editBtn.click();
-      const editInput = drawer.getByPlaceholder('正文内容');
-      await usable(editInput);
-      await editInput.fill('Fixture topic B');
-      await click(page, drawer.getByRole('button', { name: '保存修改' }), 'POST', '/api/socialV2/memory-update');
-    },
-    'memory-clear-category': async ({ page }) => {
-      const drawer = inspectorDrawer(page);
-      const select = drawer.locator('select').first();
-      await select.selectOption('pendingThought');
-      await drawer.getByPlaceholder('追加轻记忆内容…').fill('Fixture thought');
-      await click(page, drawer.getByRole('button', { name: '添加' }), 'POST', '/api/socialV2/memory-append');
-      await clickConfirm(page, drawer.getByRole('button', { name: '清空当前类' }),
-        'POST', '/api/socialV2/memory-clear', 200, /确认清空该类/,
-        req => assert.equal(req.postDataJSON().category, 'pendingThought'));
-      await select.selectOption('activeTopic');
-    },
-    'memory-remove': async ({ page }) => {
-      const drawer = inspectorDrawer(page);
-      const removeTopic = drawer.locator('div')
-        .filter({ hasText: 'Fixture topic B' })
-        .filter({ has: page.getByRole('button', { name: '移除' }) })
-        .last()
-        .getByRole('button', { name: '移除' });
-      await clickConfirm(page, removeTopic, 'POST', '/api/socialV2/memory-remove', 200, /确认删除/);
-    },
-    'memory-clear-all': async ({ page }) => {
-      const drawer = inspectorDrawer(page);
-      const clearBtn = drawer.getByRole('button', { name: '清空', exact: true });
-      await clickConfirm(page, clearBtn, 'POST', '/api/socialV2/memory-clear', 200, /确认清空/,
-        req => assert.equal(req.postDataJSON().category, undefined));
-    },
     'session-reset': async ({ page }) => {
       // Reset GROUP2_KEY rather than GROUP_KEY so GROUP_KEY keeps its seeded wakeWordLog and paused turn.
       await page.locator('table tbody tr').filter({ hasText: GROUP2_KEY }).first().click();
       const drawer = inspectorDrawer(page);
       await usable(drawer);
       await switchTab(drawer, '恢复与队列');
-      await clickConfirm(page, drawer.getByRole('button', { name: '重置会话映射' }),
+      await clickConfirm(page, drawer.getByRole('button', { name: '重置当前会话' }),
         'POST', '/api/session/reset', 200, /确认|重置/,
         req => assert.equal(req.postDataJSON().key, GROUP2_KEY));
       await convRow(page).click();
@@ -560,7 +513,7 @@ export const walks = {
   },
 
   memory: {
-    // Console callers without conversation x-agent-token are refused (403) on write/search/preview/index.
+    // Console callers without conversation x-agent-token are refused (403) on write/search/preview/index/forget.
     write: async ({ page }) => {
       await page.getByLabel('选择记忆库目标会话').selectOption(GROUP_KEY);
       await page.getByRole('button', { name: '写入记忆' }).click();
@@ -577,6 +530,13 @@ export const walks = {
       click(page, page.getByRole('button', { name: '召回预览' }), 'POST', '/api/memory/preview', 403, false), '/api/memory/preview'),
     index: ({ page }) => allowHttpErrors(page, [403], () =>
       click(page, page.getByRole('button', { name: '索引词' }), 'POST', '/api/memory/index', 403, false), '/api/memory/index'),
+    forget: async ({ page }) => {
+      await page.getByLabel('永久遗忘记忆 ID').fill('1');
+      const forget = page.getByRole('button', { name: '永久遗忘', exact: true });
+      await allowHttpErrors(page, [403], () =>
+        clickConfirm(page, forget, 'POST', '/api/memory/forget', 403, /永久遗忘/), '/api/memory/forget');
+      await usable(forget, true);
+    },
     archive: async ({ page }) => {
       await page.getByLabel('按 ID 归档的记忆编号').fill('1');
       const arch = await click(page, page.getByRole('button', { name: '归档', exact: true }).first(), 'POST', '/api/memory/archive');

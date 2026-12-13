@@ -540,7 +540,7 @@ fn re_render_voice_label(rendered: &str, record: &TranscriptRecord, new_label: &
     };
     let rebuild_truncated = || {
         let units = (rendered.encode_utf16().count() as i64).max(1);
-        crate::social_mem::truncate_text(
+        crate::text_util::truncate_text(
             &format!("{}{new_label}", &rendered[..label_start]),
             units,
         )
@@ -613,7 +613,7 @@ pub(crate) fn render_message_with_cfg<'a>(cfg: &Value, message: &'a Value) -> st
     let mut updated = obj.clone();
     if let Some(full) = obj.get("fullText").and_then(Value::as_str) {
         let live_full = re_render_voice_label(full, &record, &live_label);
-        let live_preview = crate::social_mem::truncate_text(&live_full, crate::inbound_text::PREVIEW_UNITS);
+        let live_preview = crate::text_util::truncate_text(&live_full, crate::inbound_text::PREVIEW_UNITS);
         if obj.get("text").is_some_and(Value::is_string) {
             updated.insert("text".to_string(), Value::String(live_preview));
         }
@@ -719,7 +719,10 @@ pub(crate) fn transcribe_record_structured(
         return Err(Failure::Deadline);
     }
     let raw = engine.transcribe_structured(&audio, deadline)?;
-    let text = clean(&raw.text).ok_or(Failure::Empty)?;
+    // The cleaned label is bounded and cached for replay. Mask before either step.
+    let credentials = crate::harness::store::verbatim::Credentials::load(context)
+        .map_err(|_| Failure::Internal)?;
+    let text = clean(&credentials.mask(&raw.text)).ok_or(Failure::Empty)?;
     Ok(TranscriptRecord {
         text,
         cues: TranscriptCues {

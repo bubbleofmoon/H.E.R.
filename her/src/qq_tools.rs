@@ -48,7 +48,6 @@ fn tool_flag(name: &str) -> Option<&'static str> {
         "qq_get_my_recent_messages" => "getMyRecent",
         "qq_get_message_detail" => "getMessageDetail",
         "qq_get_active_members" => "getActiveMembers",
-        "qq_memory_append" | "qq_memory_query" | "qq_memory_remove" | "qq_memory_clear" => "memory",
         "qq_slang_query" => "slangQuery",
         "qq_slang_submit" => "slangSubmit",
         "qq_send_voice" | "qq_list_voices" | "qq_say_voice" => "sendVoice",
@@ -114,6 +113,14 @@ pub fn registered_tools(cfg: &Value) -> Vec<Value> {
                     if matches!(tool["name"].as_str(), Some("qq_send_message" | "qq_send_burst" | "qq_reply" | "qq_send_group_message" | "qq_send_private_message")) {
                         let description = tool["description"].as_str().unwrap_or("");
                         tool["description"] = json!(format!("{description} {} 重复消息或本轮发送上限会拒绝整个批次，请遵循返回的停止指令。", crate::outbound_message::GUIDANCE));
+                    }
+                    if tool["name"] == "qq_get_message_detail" {
+                        tool["description"] = json!("只读查询当前会话的一条消息。seq 是本地原文记录编号，messageId 是 QQ 消息编号，二者必须且只能填一个。原文不可用时请勿推测。");
+                        let schema = &mut tool["inputSchema"];
+                        schema["properties"]["messageId"]["description"] = json!("QQ 消息编号（可为负数）");
+                        schema["properties"]["seq"] = json!({"type":"integer","minimum":1,"description":"本地记录编号"});
+                        schema["required"] = json!(["key","token"]);
+                        schema["additionalProperties"] = json!(false);
                     }
                     if tool["name"] == "qq_wait_for_messages" {
                         let policy = crate::social_state::wait_policy(cfg);
@@ -282,7 +289,7 @@ fn onebot_for_tools(context: &RuntimeContext, cfg: &Value) -> Result<crate::oneb
         .dependency_url("onebot")
         .ok_or_else(|| "isolated runtime OneBot dependency is unavailable".to_string())?;
     let token = crate::onebot::access_token_from_config(cfg);
-    crate::onebot::OneBot::try_new_url(url, token)
+    crate::onebot::OneBot::for_runtime_url(context, url, token)
         .map_err(|_| "isolated runtime OneBot dependency is invalid".to_string())
 }
 
@@ -652,6 +659,28 @@ fn put(map: &mut Map<String, Value>, key: &str, value: Option<&Value>) {
 
 // ----- tool execution -------------------------------------------------------------------------------------
 
+/// Only the history resolver may reach this adapter, after ruling out
+/// local and unavailable records and verifying the visible transport ID.
+pub(crate) fn legacy_message_detail(
+    context: &RuntimeContext,
+    key: &str,
+    token: &str,
+    id: &str,
+) -> Result<Value, String> {
+    Api {
+        context,
+        filter_reads: false,
+    }
+    .call(
+        ApiCall::get(format!(
+            "/api/socialV2/message-detail?key={}&messageId={}",
+            encode_uri_component(key),
+            encode_uri_component(id)
+        ))
+        .token(token),
+    )
+}
+
 fn model_delivery_cfg(api: &Api<'_>) -> Result<Option<Value>, ToolOutcome> {
     if !api.filter_reads {
         return Ok(None);
@@ -916,47 +945,17 @@ fn call_tool_inner(name: &str, args: &Value, context: &RuntimeContext, filter_re
             with_token(ApiCall::get(format!("/api/socialV2/my-recent?key={}&limit={}", encode_uri_component(key), num_or(args, "limit", "10")))),
             "读取己方消息出错：",
         ),
-        "qq_get_message_detail" => result(
-            &api,
-            with_token(ApiCall::get(format!(
-                "/api/socialV2/message-detail?key={}&messageId={}",
-                encode_uri_component(key),
-                encode_uri_component(&args.get("messageId").map(js_text).unwrap_or_default())
-            ))),
-            "读取消息详情出错：",
-        ),
+        "qq_get_message_detail" => match crate::harness::history::detail::lookup(context, args, false) {
+            Ok(value) => match value["content"][0]["text"].as_str() {
+                Some(text) => ToolOutcome::text(text.to_owned()),
+                None => ToolOutcome::error("消息详情格式错误。".to_owned()),
+            },
+            Err(_) => ToolOutcome::error("当前无法读取这条消息。".to_owned()),
+        },
         "qq_get_active_members" => result(
             &api,
             with_token(ApiCall::get(format!("/api/socialV2/active-members?key={}&limit={}", encode_uri_component(key), num_or(args, "limit", "10")))),
             "读取活跃成员出错：",
-        ),
-        "qq_memory_append" => {
-            let extra = if truthy(args.get("extra")) { args["extra"].clone() } else { json!({}) };
-            result(
-                &api,
-                with_token(ApiCall::post("/api/socialV2/memory-append", json!({"key": key, "category": args.get("category"), "content": args.get("content"), "extra": extra}))),
-                "记忆写入失败：",
-            )
-        }
-        "qq_memory_query" => {
-            let mut pairs = vec![("key", key.to_string())];
-            if truthy(args.get("category")) {
-                pairs.push(("category", arg_str(args, "category").to_string()));
-            }
-            result(&api, with_token(ApiCall::get(format!("/api/socialV2/memory?{}", query_string(&pairs)))), "记忆读取失败：")
-        }
-        "qq_memory_remove" => result(
-            &api,
-            with_token(ApiCall::post(
-                "/api/socialV2/memory-remove",
-                json!({"key": key, "category": args.get("category"), "content": arg_str(args, "content"), "target": arg_str(args, "target")}),
-            )),
-            "记忆删除失败：",
-        ),
-        "qq_memory_clear" => result(
-            &api,
-            with_token(ApiCall::post("/api/socialV2/memory-clear", json!({"key": key, "category": arg_str(args, "category")}))),
-            "记忆清空失败：",
         ),
         "qq_slang_query" => {
             let q = arg_str(args, "q");
@@ -1372,22 +1371,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spec_has_every_js_tool_and_gating_follows_the_js_flags() {
+    fn spec_and_gating_follow_the_supported_tool_flags() {
         let tools = spec()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 39);
+        assert_eq!(tools.len(), 35);
         let all = registered_tools(&json!({"socialV2": {"voice": {"enabled": true}, "tools": {"sendVoice": true, "setStickerRemark": true}}}));
-        assert_eq!(all.len(), 39);
-        let off = json!({"socialV2": {"sticker": {"enabled": false}, "voice": {"enabled": false}, "tools": {"sendPoke": false, "memory": false, "getImages": false}}});
+        assert_eq!(all.len(), 35);
+        let off = json!({"socialV2": {"sticker": {"enabled": false}, "voice": {"enabled": false}, "tools": {"sendPoke": false, "getImages": false}}});
         let names: Vec<String> = registered_tools(&off).iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
         let gone_all = [
             "qq_list_stickers", "qq_get_sticker_image", "qq_send_sticker", "qq_collect_sticker", "qq_sticker_note", "qq_set_sticker_remark",
-            "qq_send_voice", "qq_list_voices", "qq_say_voice", "qq_send_poke", "qq_memory_append", "qq_memory_query", "qq_memory_remove", "qq_memory_clear", "qq_get_message_images",
+            "qq_send_voice", "qq_list_voices", "qq_say_voice", "qq_send_poke", "qq_get_message_images",
         ];
         for gone in gone_all {
             assert!(!names.contains(&gone.to_string()), "{gone} must be unregistered");
         }
         assert!(names.contains(&"qq_get_self_image".to_string()), "self image only needs getSelfImage");
-        assert_eq!(names.len(), 39 - gone_all.len());
+        assert_eq!(names.len(), 35 - gone_all.len());
     }
 
     #[test]
@@ -1629,14 +1628,6 @@ mod tests {
                 .to_string(),
                 json!({
                     "ok": true,
-                    "key": "group:1",
-                    "category": "activeTopic",
-                    "content": "SECRET-topic",
-                    "memory": "SECRET-memory"
-                })
-                .to_string(),
-                json!({
-                    "ok": true,
                     "sticker": {"id": "s1", "desc": "SECRET-desc", "localNote": "SECRET-local", "tags": ["SECRET-tag"]}
                 })
                 .to_string(),
@@ -1676,7 +1667,6 @@ mod tests {
                         "getStickerImage": true,
                         "getImages": true,
                         "getForwardMsg": true,
-                        "memory": true,
                         "stickerNote": true
                     }
                 }
@@ -1697,7 +1687,6 @@ mod tests {
         let img_empty = call_tool("qq_get_message_images", &json!({"key":"group:1","token":"t","messageId":"m1"}), &context);
         let img_ok = call_tool("qq_get_message_images", &json!({"key":"group:1","token":"t","messageId":"m2"}), &context);
         let fwd = call_tool("qq_get_forward_msg", &json!({"key":"group:1","token":"t","id":"f1"}), &context);
-        let mem_post = call_tool("qq_memory_append", &json!({"key":"group:1","token":"t","category":"activeTopic","content":"x"}), &context);
         let sticker_post = call_tool("qq_sticker_note", &json!({"key":"group:1","token":"t","stickerId":"s1","note":"x"}), &context);
 
         server.join().unwrap();
@@ -1707,7 +1696,6 @@ mod tests {
             ("images_message_outcome empty", img_empty),
             ("images_message_outcome ok", img_ok),
             ("qq_get_forward_msg", fwd),
-            ("qq_memory_append", mem_post),
             ("qq_sticker_note", sticker_post),
         ] {
             let texts: String = outcome
@@ -1759,7 +1747,7 @@ mod tests {
                 "consoleToken": "tok-469-err",
                 "socialV2": {
                     "context": {"stripFromModelText": ["SECRET"]},
-                    "tools": {"memory": true}
+                    "tools": {"slangSubmit": true}
                 }
             })
             .to_string(),
@@ -1774,8 +1762,8 @@ mod tests {
 
         let context = RuntimeContext::from_root(&root).unwrap().with_console_port(port);
         let outcome = call_tool(
-            "qq_memory_append",
-            &json!({"key":"group:1","token":"t","category":"activeTopic","content":"x"}),
+            "qq_slang_submit",
+            &json!({"key":"group:1","token":"t","content":"x"}),
             &context,
         );
         server.join().unwrap();

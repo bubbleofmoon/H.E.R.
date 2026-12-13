@@ -189,7 +189,7 @@ pub fn format_injection(context: &RuntimeContext, cfg: &Value, key: &str) -> Str
     let Some(entry) = store.get(&canonical) else { return String::new() };
     let max = max_chars(cfg);
     let body = if utf16_len(&entry.text) > max {
-        format!("{}…（超出长度限制，完整正文见控制台）", crate::social_mem::truncate_text(&entry.text, max as i64))
+        format!("{}…（超出长度限制，完整正文见控制台）", crate::text_util::truncate_text(&entry.text, max as i64))
     } else {
         entry.text.clone()
     };

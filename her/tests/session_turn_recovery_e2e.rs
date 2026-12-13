@@ -17,6 +17,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -92,6 +93,13 @@ fn read_locked_or_default(path: &Path) -> String {
 fn open_v3_test_db(root: &Path) -> rusqlite::Connection {
     let db = rusqlite::Connection::open(root.join("data/conversations.db")).unwrap();
     db.busy_timeout(Duration::from_millis(5000)).unwrap();
+    if db
+        .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+        .unwrap()
+        == 4
+    {
+        return db;
+    }
     db.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=FULL;
@@ -125,11 +133,10 @@ fn read_sqlite_ledger(root: &Path) -> Vec<Value> {
         return Vec::new();
     };
     let _ = conn.busy_timeout(Duration::from_millis(5000));
-    if conn
+    let version = conn
         .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-        .unwrap_or(0)
-        != 3
-    {
+        .unwrap_or(0);
+    if !matches!(version, 3 | 4) {
         return Vec::new();
     }
     let mut records = Vec::new();
@@ -964,6 +971,7 @@ enum Step {
     Wait(u64),
     WaitForTurnStart(Arc<Model>),
     WaitForSends(usize),
+    WaitForConfirmation(Arc<AtomicBool>),
 }
 
 fn mention_event(message_id: i64, text: &str) -> Value {
@@ -1014,6 +1022,13 @@ fn gateway_connection(stream: TcpStream, gateway: &Mutex<Gateway>, control: &Lis
                     wait_for(LONG, || control.is_stopped()
                         || lock(gateway).sends.len() >= count),
                     "script did not observe {count} gateway sends"
+                );
+            }
+            Step::WaitForConfirmation(confirmed) => {
+                assert!(
+                    wait_for(LONG, || control.is_stopped()
+                        || confirmed.load(Ordering::Acquire)),
+                    "script did not observe a confirmed send"
                 );
             }
             Step::WaitForTurnStart(model) => {
@@ -2197,9 +2212,11 @@ fn scheduling_busy_reply_check_is_suppressed_after_turn_answers_and_marks_read()
     let mut follow = mention_event(16603, "new nontrigger input during reply check");
     follow["message"] =
         json!([{"type":"text","data":{"text":"new nontrigger input during reply check"}}]);
+    // Transport receipt alone can precede the outbound sequence commit.
+    let confirmed = Arc::new(AtomicBool::new(false));
     rig.start_candidate(vec![
         Step::Frame(mention_event(16602, "start the busy turn")),
-        Step::WaitForSends(1),
+        Step::WaitForConfirmation(confirmed.clone()),
         Step::Frame(follow),
     ]);
     assert!(wait_for(LONG, || rig.model.applied().len() == 1));
@@ -2220,17 +2237,19 @@ fn scheduling_busy_reply_check_is_suppressed_after_turn_answers_and_marks_read()
         1,
         "initial gateway delivery must precede the follow-up"
     );
+    confirmed.store(true, Ordering::Release);
+    // Inbound, confirmed reply, then inbound. Only the two inbound rows are unread.
     assert!(wait_for(LONG, || serde_json::from_slice::<Value>(
         &fs::read(rig.root.join("data/social-v2.json")).unwrap()
     )
     .unwrap()["conversations"][GROUP_KEY]["lastUnreadSeq"]
-        == 2));
+        == 3));
     thread::sleep(Duration::from_secs(6)); // the first send's check expires while DSH holds the turn
     assert_eq!(rig.model.applied().len(), 1);
     let marked = rig.console(
         "POST",
         "/api/socialV2/mark-read",
-        Some(&json!({"key":GROUP_KEY,"throughSeq":2})),
+        Some(&json!({"key":GROUP_KEY,"throughSeq":3})),
     );
     assert_eq!(marked.0, 200, "{marked:?}");
     assert_eq!(marked.1["markedCount"], 2);
@@ -2956,13 +2975,13 @@ fn paused_turn(rig: &mut Rig, id: i64) -> String {
         "prompt request never reached model"
     );
     rig.kill_candidate();
-    fs::write(rig.root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
     rig.model.set_fault(Fault::None);
     {
         let mut inner = lock(&rig.model.inner);
         inner.prompts.clear();
+        inner.close_turns = false;
         inner.plan = Plan {
-            send: Some("管理员决定之后"),
+            send: None,
             hold: false,
         };
     }
@@ -3032,6 +3051,11 @@ fn hf84_owner_private_commands_resolve_before_model_dispatch() {
         );
         let original = rig.turns().into_iter().find(|t| t["turnId"] == id).unwrap();
         let code = original["code"].as_str().unwrap();
+        // The pause record precedes delivery. Restart only after the owner has received the code.
+        assert!(
+            wait_for(LONG, || turn_messages(&rig, code).len() == 1),
+            "pause notice missing before owner command"
+        );
         let input = format!("{command} {code}");
         restart_with_owner_route(
             &mut rig,
@@ -3059,7 +3083,7 @@ fn hf84_owner_private_commands_resolve_before_model_dispatch() {
                 .any(|m| m.contains("已处理") && m.contains("chat"))),
             "chat resolution notice missing"
         );
-        thread::sleep(Duration::from_secs(2));
+        assert!(wait_for(LONG, || rig.turn_state(1) == "completed"));
         let turns = rig.turns();
         assert!(
             turns.iter().all(|t| t["key"] != "private:8808"),

@@ -2,7 +2,7 @@ use super::*;
 
 // Issue #142: no text HER renders for a model names a harness, the model, its platform or developer,
 // shows the install layout, or calls her an AI. Every surface this crate can render in-process is
-// checked here: the compatibility, reminder and text-only renders,
+// checked here: the wake preview, reminder and text-only renders,
 // the MCP tool lists with their descriptions and schemas, the auxiliary tool definitions,
 // the digest and slang learner prompts, and representative tool errors.
 
@@ -123,14 +123,14 @@ fn prompt_and_memory_apply_blacklist_for_model_callers_while_keeping_console_ui_
         .unwrap();
     let mut cfg = context.load_config().unwrap();
     cfg["allow"]["groups"] = json!([101]);
-    cfg["socialV2"]["tools"] = json!({"getPrompt": true, "memory": true});
+    cfg["socialV2"]["tools"] = json!({"getPrompt": true});
     context
         .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
         .unwrap();
 
     // Console UI view (no x-agent-token) retains raw text.
     let ui_prompt = super::super::handle_prompt(&context, &cfg, "group:101");
-    assert!(ui_prompt["memory"].as_str().unwrap().contains("BLACKLISTED"));
+    assert!(ui_prompt.get("memory").is_none(), "retired social fields exposed");
     assert!(ui_prompt["stickers"]["context"].as_str().unwrap().contains("BLACKLISTED"));
     assert!(ui_prompt["slang"]["block"].as_str().unwrap().contains("BLACKLISTED"));
 
@@ -149,11 +149,11 @@ fn prompt_and_memory_apply_blacklist_for_model_callers_while_keeping_console_ui_
     let (status, _, body) = super::super::route_test(&req, &cfg, &context);
     assert_eq!(status, 200, "{body}");
     let model_prompt: Value = serde_json::from_str(&body).unwrap();
-    assert!(!model_prompt["memory"].as_str().unwrap().contains("BLACKLISTED"), "{model_prompt}");
+    assert!(model_prompt.get("memory").is_none());
     assert!(!model_prompt["stickers"]["context"].as_str().unwrap().contains("BLACKLISTED"), "{model_prompt}");
     assert!(!model_prompt["slang"]["block"].as_str().unwrap().contains("BLACKLISTED"), "{model_prompt}");
 
-    // Review item #3: currentWakeConfig, slang.entries, /memory raw, and /memory-append content.
+    // The model copy also filters wake settings and slang entries.
     context
         .write_atomic(
             RuntimeArea::Data,
@@ -177,31 +177,6 @@ fn prompt_and_memory_apply_blacklist_for_model_callers_while_keeping_console_ui_
     assert!(!model_prompt2["currentWakeConfig"].to_string().contains("BLACKLISTED"), "currentWakeConfig leaked: {model_prompt2}");
     assert!(!model_prompt2["slang"]["entries"].to_string().contains("BLACKLISTED"), "slang.entries leaked: {model_prompt2}");
 
-    let mem_req = super::super::Request {
-        method: "GET".into(),
-        path: "/api/socialV2/memory".into(),
-        query: HashMap::from([("key".to_string(), "group:101".to_string())]),
-        headers: req.headers.clone(),
-        body: String::new(),
-        body_too_large: false,
-    };
-    let (mem_status, _, mem_body) = super::super::route_test(&mem_req, &cfg, &context);
-    assert_eq!(mem_status, 200, "{mem_body}");
-    let mem_val: Value = serde_json::from_str(&mem_body).unwrap();
-    assert!(!mem_val["raw"].to_string().contains("BLACKLISTED"), "memory raw leaked: {mem_val}");
-
-    let append_req = super::super::Request {
-        method: "POST".into(),
-        path: "/api/socialV2/memory-append".into(),
-        query: HashMap::new(),
-        headers: req.headers,
-        body: json!({"key": "group:101", "token": "agent-tok-469", "category": "activeTopic", "content": "BLACKLISTED appended"}).to_string(),
-        body_too_large: false,
-    };
-    let (app_status, _, app_body) = super::super::route_test(&append_req, &cfg, &context);
-    assert_eq!(app_status, 200, "{app_body}");
-    let app_val: Value = serde_json::from_str(&app_body).unwrap();
-    assert!(!app_val["content"].as_str().unwrap().contains("BLACKLISTED"), "memory-append content leaked: {app_val}");
     let _ = root;
 }
 
@@ -268,7 +243,6 @@ fn no_model_visible_text_names_a_harness_the_model_its_maker_the_install_layout_
             "unread":[{"seq":1,"sender":"甲","userId":"1001","text":"今天天气不错","time":1_000,"isSelf":false}],
             "recentMessages":[],"wakeConfig":{"mode":"diving","infinite":true,"confirmedAt":1,"triggers":{"atMention":true}}},
         "private:7001":{"agentToken":"owner-token-142"}}}).to_string().as_bytes()).unwrap();
-    crate::session_map::bind(&context, key, "sid-142", None).unwrap();
     let mut allowed = context.load_config().unwrap();
     allowed["allow"]["groups"] = json!([101]);
     context.write_atomic(RuntimeArea::Config, "config.json", allowed.to_string().as_bytes()).unwrap();
@@ -282,9 +256,9 @@ fn no_model_visible_text_names_a_harness_the_model_its_maker_the_install_layout_
     let cfg = context.load_config().unwrap();
     let mut surfaces: Vec<(String, String)> = Vec::new();
 
-    // The compatibility, reminder and text-only renders.
+    // The wake preview, reminder and text-only renders.
     for reason in ["bootstrap", "replyCheck", "poke", "timeout", "proactiveCheck", "reminder:rem-none", "atMention"] {
-        surfaces.push((format!("compatibility render {reason}"), crate::prompt::build_with_runtime(&context, key, reason, "小鲸鱼", "9001")));
+        surfaces.push((format!("wake preview {reason}"), crate::prompt::preview_fixture(&context, key, reason)));
     }
     surfaces.push(("wake reminder".into(), crate::prompt::build_reminder_with_runtime(&context, key, "小鲸鱼", "9001")));
 

@@ -376,11 +376,6 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
           } else {
             payload = { ok: true, exists: false, text: '', maxChars: 2000, writable: true };
           }
-        } else if (url.startsWith('/api/socialV2/memory?')) {
-          payload = {
-            ok: true,
-            raw: { activeTopics: [], pendingThoughts: [], memberImpressions: {} },
-          };
         } else if (url === '/api/sessions' || url === '/api/socialV2/sessions') {
           payload = { ok: true, sessions: [] };
         } else if (url === '/api/turns' || url === '/api/socialV2/turns') {
@@ -610,17 +605,8 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
           });
         } else if (url.startsWith('/api/socialV2/initial-prompt')) {
           payload = { ok: true, exists: false, text: '', maxChars: 2000, writable: true };
-        } else if (url.startsWith('/api/socialV2/memory?')) {
-          payload = {
-            ok: true,
-            raw: {
-              activeTopics: [{ text: '周末计划' }],
-              pendingThoughts: [],
-              memberImpressions: {},
-            },
-          };
         } else if (url === '/api/sessions' || url === '/api/socialV2/sessions') {
-          payload = { ok: true, sessions: [] };
+          payload = { ok: true, sessions: [{ key: 'private:100', sessionId: 'active-session', owner: false }] };
         } else if (url === '/api/turns' || url === '/api/socialV2/turns') {
           payload = { ok: true, turns: [], paused: [] };
         } else if (url.includes('gaps')) {
@@ -666,8 +652,13 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
     const loadCallout = await screen.findByRole('status');
     expect(loadCallout).toHaveTextContent('唤醒状态');
 
-    const editTopicBtn = await screen.findByRole('button', { name: '编辑话题' });
-    expect(editTopicBtn).toHaveAttribute('title', '编辑话题');
+    await act(async () => screen.getByText('恢复与队列').click());
+    expect(await screen.findByText('active-session')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重置当前会话' })).toBeInTheDocument();
+    expect(screen.queryByText(/会话映射/)).not.toBeInTheDocument();
+
+    expect(screen.queryByPlaceholderText('追加轻记忆内容…')).not.toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).startsWith('/api/socialV2/memory'))).toBe(false);
 
     const html = container.innerHTML;
     expect(html).not.toContain('var(--');

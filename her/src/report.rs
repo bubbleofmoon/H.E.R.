@@ -400,7 +400,7 @@ impl ConversationReport {
     }
 }
 
-fn read_turns_from_v3_db(
+fn read_turns_from_ledger_db(
     root: &Path,
     now: i64,
     since: Option<i64>,
@@ -509,7 +509,7 @@ fn read_turns_from_v3_db(
             Vec::new(),
         ));
     };
-    if !(0..=3).contains(&version) {
+    if !(0..=crate::harness::store::SCHEMA_VERSION).contains(&version) {
         return Some((
             Source {
                 status: "unreadable",
@@ -518,7 +518,7 @@ fn read_turns_from_v3_db(
             Vec::new(),
         ));
     }
-    if version < 3 {
+    if version < crate::harness::store::LEDGER_VERSION {
         return None;
     }
     let migrated = conn
@@ -663,10 +663,10 @@ fn collect(args: &Args) -> (Value, i32) {
     let selected = |k: &str| key(k) && args.key.as_deref().is_none_or(|wanted| wanted == k);
     let mut sources = BTreeMap::new();
     let mut conversations = BTreeMap::<String, ConversationReport>::new();
-    let (source, mut turns) = if let Some(v3) =
-        read_turns_from_v3_db(&args.root, now, since, args.key.as_deref())
+    let (source, mut turns) = if let Some(sql) =
+        read_turns_from_ledger_db(&args.root, now, since, args.key.as_deref())
     {
-        v3
+        sql
     } else {
         let mut groups = BTreeMap::<String, Vec<Value>>::new();
         let source = Source::read(&args.root, "data/turn-ledger.jsonl", |row| {

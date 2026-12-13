@@ -61,7 +61,12 @@ CREATE TABLE IF NOT EXISTS inbound_events (
     raw TEXT NOT NULL,
     transcript TEXT,
     emotion TEXT,
-    events TEXT
+    events TEXT,
+    admission_mode TEXT,
+    admission_preset TEXT,
+    admission_revision TEXT,
+    admission_reset_epoch TEXT,
+    admission_reset_count INTEGER
 );
 CREATE INDEX IF NOT EXISTS inbound_events_stage ON inbound_events(stage, seq);
 CREATE TABLE IF NOT EXISTS inbound_gaps (
@@ -233,10 +238,14 @@ const RETRY_BASE_DELAY_MS: u64 = 20;
 const RETRY_MAX_DELAY_MS: u64 = 250;
 
 /// 同一事件的稳定身份。OneBot 消息以 `message_id` 为准（补收与实时收到的同一条得到同一个键）；
-/// 没有消息号的事件（通知等）以原始报文的哈希为准。
+/// 没有消息号的消息每次接收分配独立身份，重放沿用日志中的键。通知仍按原始报文去重。
 pub fn event_key(conversation: &str, post_type: &str, message_id: Option<&str>, raw: &str) -> String {
     match (post_type, message_id) {
-        ("message", Some(id)) if !id.is_empty() => format!("{conversation}|message:{id}"),
+        ("message", Some(id)) if !id.trim().is_empty() => format!("{conversation}|message:{id}"),
+        ("message", _) => format!(
+            "{conversation}|admission:{}",
+            crate::turn_ledger::mint_id("")
+        ),
         _ => {
             let mut hasher = Sha256::new();
             hasher.update(raw.as_bytes());
@@ -509,8 +518,31 @@ impl SharedJournal {
     }
 
     pub async fn record_received(&self, event_key: String, conversation: String, raw: String, now: i64) -> Result<Receipt, String> {
-        self.run_retryable(move |j| j.record_inner(&event_key, &conversation, "live", "received", &raw, now, now))
+        self.record_received_with_admission(event_key, conversation, raw, now, None)
             .await
+    }
+
+    pub(crate) async fn record_received_with_admission(
+        &self,
+        event_key: String,
+        conversation: String,
+        raw: String,
+        now: i64,
+        admission: Option<crate::social_state::Admission>,
+    ) -> Result<Receipt, String> {
+        self.run_retryable(move |j| {
+            j.record_inner(
+                &event_key,
+                &conversation,
+                "live",
+                "received",
+                &raw,
+                now,
+                now,
+                admission.as_ref(),
+            )
+        })
+        .await
     }
 
     pub async fn mark_processing(&self, keys: Vec<String>, now: i64) -> Result<(), String> {
@@ -546,6 +578,7 @@ impl SharedJournal {
             .await
     }
 
+    #[cfg(test)]
     pub async fn settle_events(&self, keys: Vec<String>, to: String, now: i64) -> Result<(), String> {
         self.run_retryable(move |j| j.settle_events_inner(&keys, &to, now))
             .await
@@ -560,8 +593,24 @@ impl SharedJournal {
             .await
     }
 
+    #[cfg(test)]
     pub async fn replayable_with_seq(&self) -> Result<Vec<(i64, Replayable)>, String> {
         self.run_retryable(|j| j.replayable_with_seq_inner()).await
+    }
+
+    pub(crate) async fn admitted_replayable_with_seq(
+        &self,
+    ) -> Result<Vec<(i64, AdmittedReplayable)>, String> {
+        self.run_retryable(|j| j.admitted_replayable_with_seq_inner())
+            .await
+    }
+
+    pub(crate) async fn admissions_for_keys(
+        &self,
+        keys: Vec<String>,
+    ) -> Result<Vec<(String, i64, Option<crate::social_state::Admission>)>, String> {
+        self.run_retryable(move |j| j.admissions_for_keys_inner(&keys))
+            .await
     }
 
     /// A saved row may already have been settled or claimed after queue hydration.
@@ -760,6 +809,51 @@ pub struct Replayable {
     pub raw: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdmittedReplayable {
+    pub(crate) item: Replayable,
+    pub(crate) received_ms: i64,
+    pub(crate) admission: Option<crate::social_state::Admission>,
+}
+
+fn decode_admission(
+    mode: Option<String>,
+    preset: Option<String>,
+    revision: Option<String>,
+    reset_epoch: Option<String>,
+    reset_count: Option<i64>,
+) -> rusqlite::Result<Option<crate::social_state::Admission>> {
+    let Some(mode_raw) = mode else {
+        return Ok(None);
+    };
+    let parsed_mode = crate::config::Mode::parse(&mode_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            5,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid admission_mode",
+            )),
+        )
+    })?;
+    let count = u64::try_from(reset_count.unwrap_or(0)).map_err(|_| {
+        rusqlite::Error::InvalidColumnType(
+            9,
+            "admission_reset_count".into(),
+            rusqlite::types::Type::Integer,
+        )
+    })?;
+    Ok(Some(crate::social_state::Admission {
+        mode: crate::social_state::ModeStamp::new(
+            parsed_mode,
+            preset.unwrap_or_default(),
+            revision.unwrap_or_default(),
+        ),
+        reset_epoch: reset_epoch.unwrap_or_default(),
+        reset_count: count,
+    }))
+}
+
 /// Content-free metadata for the startup owner notice; raw event text never leaves the journal.
 #[derive(Debug)]
 pub struct InterruptedNotice {
@@ -855,6 +949,46 @@ pub struct Journal {
     _drop_notify: NotifyOnDrop,
 }
 
+/// Snapshot the in-flight, live admissions at an explicit history cutover. Admission
+/// takes the social gate after journaling, so any later arrival belongs to the new
+/// generation. Do not mutate the journal or wait here for its normal writer.
+pub(crate) fn pending_for_clear(
+    context: &RuntimeContext,
+    key: &str,
+) -> Result<Vec<String>, String> {
+    use crate::runtime::{PathIntent, RuntimeArea};
+    const ERROR: &str = "inbound history boundary unavailable";
+    let path = context
+        .resolve_path(RuntimeArea::Data, DB_NAME, PathIntent::WriteFile)
+        .map_err(|_| ERROR)?;
+    if !path.try_exists().map_err(|_| ERROR)? {
+        return Ok(Vec::new());
+    }
+    for name in ["inbound.db-wal", "inbound.db-shm", "inbound.db-journal"] {
+        context
+            .resolve_path(RuntimeArea::Data, name, PathIntent::WriteFile)
+            .map_err(|_| ERROR)?;
+    }
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| ERROR)?;
+    conn.busy_timeout(Duration::ZERO).map_err(|_| ERROR)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ERROR)?;
+    let mut stmt = tx
+        .prepare(
+            "SELECT event_key FROM inbound_events WHERE conversation=?1 AND origin='live'
+         AND stage IN ('received','processing','interrupted')",
+        )
+        .map_err(|_| ERROR)?;
+    let rows = stmt.query_map([key], |r| r.get(0)).map_err(|_| ERROR)?;
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(|_| ERROR.to_string())
+}
+
 impl Journal {
     /// 打开选定运行目录下的入站库。失败必须阻止启动：没有持久化就不能声称已确认接收。
     pub fn open(context: &RuntimeContext) -> Result<Self, String> {
@@ -883,6 +1017,11 @@ impl Journal {
             ("transcript", "TEXT"),
             ("emotion", "TEXT"),
             ("events", "TEXT"),
+            ("admission_mode", "TEXT"),
+            ("admission_preset", "TEXT"),
+            ("admission_revision", "TEXT"),
+            ("admission_reset_epoch", "TEXT"),
+            ("admission_reset_count", "INTEGER"),
         ];
         let event_columns = table_columns(&conn, "inbound_events")?;
         if event_migrations
@@ -975,8 +1114,17 @@ impl Journal {
         received_ms: i64,
         now: i64,
     ) -> Result<Receipt, String> {
-        self.record_inner(event_key, conversation, origin, stage, raw, received_ms, now)
-            .map_err(JournalError::into_string)
+        self.record_inner(
+            event_key,
+            conversation,
+            origin,
+            stage,
+            raw,
+            received_ms,
+            now,
+            None,
+        )
+        .map_err(JournalError::into_string)
     }
 
     fn record_inner(
@@ -988,14 +1136,40 @@ impl Journal {
         raw: &str,
         received_ms: i64,
         now: i64,
+        admission: Option<&crate::social_state::Admission>,
     ) -> Result<Receipt, JournalError> {
         let tx = self.immediate_tx_inner()?;
+        let (mode, preset, revision, reset_epoch, reset_count) = match admission {
+            Some(adm) => (
+                Some(adm.mode.mode.as_str()),
+                Some(adm.mode.closed_agent_preset.as_str()),
+                Some(adm.mode.revision()),
+                Some(adm.reset_epoch.as_str()),
+                Some(adm.reset_count as i64),
+            ),
+            None => (None, None, None, None, None),
+        };
         let changed = tx
             .execute(
                 "INSERT OR IGNORE INTO inbound_events
-                   (event_key, conversation, origin, stage, received_ms, updated_ms, raw)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![event_key, conversation, origin, stage, received_ms, now, raw],
+                   (event_key, conversation, origin, stage, received_ms, updated_ms, raw,
+                    admission_mode, admission_preset, admission_revision,
+                    admission_reset_epoch, admission_reset_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    event_key,
+                    conversation,
+                    origin,
+                    stage,
+                    received_ms,
+                    now,
+                    raw,
+                    mode,
+                    preset,
+                    revision,
+                    reset_epoch,
+                    reset_count,
+                ],
             )
             .map_err(JournalError::from_sqlite)?;
         let receipt = if changed == 1 {
@@ -1023,6 +1197,28 @@ impl Journal {
         now: i64,
     ) -> Result<Receipt, String> {
         self.record(event_key, conversation, "live", "received", raw, now, now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_received_with_admission_sync(
+        &self,
+        event_key: &str,
+        conversation: &str,
+        raw: &str,
+        now: i64,
+        admission: Option<&crate::social_state::Admission>,
+    ) -> Result<Receipt, String> {
+        self.record_inner(
+            event_key,
+            conversation,
+            "live",
+            "received",
+            raw,
+            now,
+            now,
+            admission,
+        )
+        .map_err(JournalError::into_string)
     }
 
     /// 补收的历史消息：保存为 `backfilled`，不唤醒。
@@ -1100,23 +1296,40 @@ impl Journal {
     }
 
     fn replayable_with_seq_inner(&self) -> Result<Vec<(i64, Replayable)>, JournalError> {
+        Ok(self
+            .admitted_replayable_with_seq_inner()?
+            .into_iter()
+            .map(|(seq, ev)| (seq, ev.item))
+            .collect())
+    }
+
+    fn admitted_replayable_with_seq_inner(&self) -> Result<Vec<(i64, AdmittedReplayable)>, JournalError> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT seq, event_key, conversation, raw FROM inbound_events
+                "SELECT seq, event_key, conversation, raw, received_ms,
+                        admission_mode, admission_preset, admission_revision,
+                        admission_reset_epoch, admission_reset_count
+                 FROM inbound_events
                  WHERE stage = 'received' AND origin = 'live' ORDER BY seq",
             )
             .map_err(JournalError::from_sqlite)?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    Replayable {
-                        event_key: row.get(1)?,
-                        conversation: row.get(2)?,
-                        raw: row.get(3)?,
-                    },
-                ))
+                let item = Replayable {
+                    event_key: row.get(1)?,
+                    conversation: row.get(2)?,
+                    raw: row.get(3)?,
+                };
+                let received_ms: i64 = row.get(4)?;
+                let admission = decode_admission(
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                )?;
+                Ok((row.get(0)?, AdmittedReplayable { item, received_ms, admission }))
             })
             .map_err(JournalError::from_sqlite)?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -1154,17 +1367,33 @@ impl Journal {
     }
 
     /// 崩溃留下的 `interrupted` 事件（旧的在前）。回合恢复（ticket 10）据此核对，不在此重提。
-    pub fn interrupted_events(&self) -> Result<Vec<Replayable>, String> {
+    pub(crate) fn admitted_interrupted_events(&self) -> Result<Vec<AdmittedReplayable>, String> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT event_key, conversation, raw FROM inbound_events
+                "SELECT event_key, conversation, raw, received_ms,
+                        admission_mode, admission_preset, admission_revision,
+                        admission_reset_epoch, admission_reset_count
+                 FROM inbound_events
                  WHERE stage = 'interrupted' ORDER BY seq",
             )
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |row| {
-                Ok(Replayable { event_key: row.get(0)?, conversation: row.get(1)?, raw: row.get(2)? })
+                let item = Replayable {
+                    event_key: row.get(0)?,
+                    conversation: row.get(1)?,
+                    raw: row.get(2)?,
+                };
+                let received_ms: i64 = row.get(3)?;
+                let admission = decode_admission(
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                )?;
+                Ok(AdmittedReplayable { item, received_ms, admission })
             })
             .map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
@@ -1243,6 +1472,117 @@ impl Journal {
     pub fn settle_events(&self, keys: &[String], to: &str, now: i64) -> Result<(), String> {
         self.settle_events_inner(keys, to, now)
             .map_err(JournalError::into_string)
+    }
+
+    pub(crate) fn settle_for_global_reset(
+        &self,
+        reset_epoch: &str,
+        current_epoch: &str,
+        reset_seq: i64,
+        reset_at_ms: i64,
+        now: i64,
+        still_latest: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<(), String> {
+        self.settle_for_global_reset_inner(
+            reset_epoch,
+            current_epoch,
+            reset_seq,
+            reset_at_ms,
+            now,
+            still_latest,
+        )
+        .map_err(JournalError::into_string)
+    }
+
+    fn settle_for_global_reset_inner(
+        &self,
+        reset_epoch: &str,
+        current_epoch: &str,
+        reset_seq: i64,
+        reset_at_ms: i64,
+        now: i64,
+        still_latest: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<(), JournalError> {
+        let tx = self.immediate_tx_inner()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS inbound_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )",
+        )
+        .map_err(JournalError::from_sqlite)?;
+        let last_seq: Option<i64> = tx
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM inbound_meta WHERE key = 'last_global_reset_seq'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(JournalError::from_sqlite)?;
+        if last_seq.is_some_and(|seq| seq > reset_seq) {
+            return Ok(());
+        }
+        if !still_latest().map_err(JournalError::Other)? {
+            return Ok(());
+        }
+        tx.execute(
+            "UPDATE inbound_events
+             SET stage = 'handled', updated_ms = ?1
+             WHERE stage IN ('received', 'processing', 'interrupted')
+               AND (
+                   (admission_reset_epoch IS NOT NULL AND admission_reset_epoch <> ?2 AND admission_reset_epoch <> ?4)
+                   OR (admission_reset_epoch IS NULL AND received_ms <= ?3)
+               )",
+            params![now, reset_epoch, reset_at_ms, current_epoch],
+        )
+        .map_err(JournalError::from_sqlite)?;
+        for (meta_k, meta_v) in [
+            ("last_global_reset_seq", reset_seq.to_string()),
+            ("last_global_reset_epoch", reset_epoch.to_string()),
+        ] {
+            tx.execute(
+                "INSERT INTO inbound_meta(key, value) VALUES(?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![meta_k, meta_v],
+            )
+            .map_err(JournalError::from_sqlite)?;
+        }
+        tx.commit().map_err(JournalError::from_sqlite)
+    }
+
+    fn admissions_for_keys_inner(
+        &self,
+        keys: &[String],
+    ) -> Result<Vec<(String, i64, Option<crate::social_state::Admission>)>, JournalError> {
+        let mut out = Vec::with_capacity(keys.len());
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT received_ms, admission_mode, admission_preset, admission_revision,
+                        admission_reset_epoch, admission_reset_count
+                 FROM inbound_events WHERE event_key = ?1",
+            )
+            .map_err(JournalError::from_sqlite)?;
+        for key in keys {
+            if let Some((received_ms, admission)) = stmt
+                .query_row(params![key], |row| {
+                    let received_ms: i64 = row.get(0)?;
+                    let admission = decode_admission(
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                    )?;
+                    Ok((received_ms, admission))
+                })
+                .optional()
+                .map_err(JournalError::from_sqlite)?
+            {
+                out.push((key.clone(), received_ms, admission));
+            }
+        }
+        Ok(out)
     }
 
     fn settle_events_inner(&self, keys: &[String], to: &str, now: i64) -> Result<(), JournalError> {

@@ -573,6 +573,47 @@ fn transfer_leftovers_are_removed_before_a_download() {
 }
 
 #[tokio::test]
+async fn verbatim_voice_masks_retired_credentials_before_the_helper_limit_and_cache() {
+    let key = "private:10001";
+    let (root, context, journal) = runtime(
+        "history-clip",
+        json!({"conversations": [key], "helper": "http://127.0.0.1:9000"}),
+    );
+    let retired = "retired-material";
+    for secret in [retired, "different-material"] {
+        crate::settings::apply(
+            &context,
+            crate::settings::HARNESS_API_KEY.key,
+            &json!(secret),
+            "fixture",
+            "console",
+        )
+        .unwrap();
+    }
+    let cfg = context.load_config().unwrap();
+    let url = "https://voice.fixture.test/mask";
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(5));
+    let answer = format!("{} {retired}", "甲".repeat(MAX_TRANSCRIPT_CHARS - 8));
+    let engine = FakeTranscriber::answering(&answer);
+    let vt = VoiceTranscriber::new(context.clone(), journal)
+        .with_fetcher(fetcher)
+        .with_transcriber(Arc::clone(&engine) as Arc<dyn Transcriber>);
+    let message = record_message(url);
+    let event = "private:10001|message:7";
+    let first = vt.for_message(&cfg, key, event, &message).await.unwrap();
+    let replay = vt.for_message(&cfg, key, event, &message).await.unwrap();
+    drop(vt);
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(engine.calls(), 1);
+    assert_eq!(first, replay);
+    assert!(
+        first.contains('甲') && !first.contains("retired"),
+        "credential clipped before masking"
+    );
+}
+
+#[tokio::test]
 async fn an_opted_in_voice_reaches_the_model_as_its_transcript_and_a_replay_asks_the_helper_once() {
     let (root, context, journal) = runtime(
         "replay",

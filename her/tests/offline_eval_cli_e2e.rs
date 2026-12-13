@@ -183,6 +183,172 @@ fn seed_snapshot_runtime(root: &Path) {
 }
 
 #[test]
+fn sweep_cli_admits_only_opted_in_matching_visible_cached_probes() {
+    let root = RuntimeRoot::new("sweep-probes");
+    let source = root.join("snapshot");
+    seed_snapshot_runtime(&source);
+    let model = her_memory::MULTILINGUAL_E5_SMALL;
+    let seed = |fingerprint: [u8; 32], dimensions, owner: &str| {
+        let conn = Connection::open(source.join("data/memory.db")).unwrap();
+        conn.execute("UPDATE memory SET owner_id=?1 WHERE id=1", [owner])
+            .unwrap();
+        let bytes = vec![1f32; dimensions]
+            .into_iter()
+            .flat_map(f32::to_ne_bytes)
+            .collect::<Vec<_>>();
+        conn.execute(
+            "INSERT OR REPLACE INTO memory_embedding_cache VALUES(1, ?1, ?2)",
+            rusqlite::params![fingerprint, bytes],
+        )
+        .unwrap();
+    };
+    let sweep = |selection: Option<&str>| {
+        let before = inventory(&source);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_her-cli"));
+        hide_window(&mut cmd);
+        cmd.args([
+            "eval",
+            "sweep",
+            "--sweep",
+            "memory",
+            "--json",
+            "--runtime-root",
+        ])
+        .arg(&source)
+        .env("HER_INSTALL_ROOT", root.join("unused-install"))
+        .env_remove("HER_RUNTIME_ROOT")
+        .env_remove("HER_DENSE_MODEL")
+        .stdin(Stdio::null());
+        if let Some(name) = selection {
+            cmd.env("HER_DENSE_MODEL", name);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(inventory(&source), before);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(!errors.contains("secret-fixture-model"));
+        (
+            report["dense_evaluated"].as_bool().unwrap(),
+            errors.contains("HER_DENSE_MODEL"),
+        )
+    };
+    seed(model.fingerprint(), 384, "group:420042");
+    let disabled = sweep(None);
+    let unknown = sweep(Some("secret-fixture-model"));
+    let valid = sweep(Some(model.id));
+    seed(model.fingerprint(), 512, "group:420042");
+    let width = sweep(Some(model.id));
+    seed([1u8; 32], 384, "group:420042");
+    let stale = sweep(Some(model.id));
+    seed(model.fingerprint(), 384, "group:3002");
+    let hidden = sweep(Some(model.id));
+    assert_eq!(
+        [disabled, unknown, valid, width, stale, hidden],
+        [
+            (false, false),
+            (false, true),
+            (true, false),
+            (false, false),
+            (false, false),
+            (false, false)
+        ],
+        "probe evaluation requires an explicit, supported, visible and matching embedding contract"
+    );
+}
+
+#[test]
+fn shadow_cli_compares_delivered_recall_to_slice_1_and_counts_offline_alerts() {
+    let root = RuntimeRoot::new("shadow-sparse");
+    let source = root.join("snapshot");
+    seed_snapshot_runtime(&source);
+    let history = root.join("history.jsonl");
+    let coffee = "记不记得以前提过的咖啡烘焙温度记录";
+    let replay = |owner: bool, group_texts: [&str; 3]| {
+        let owner_key = format!("private:{OWNER_QQ}");
+        let group_key = format!("group:{GROUP_ID}");
+        let mut rows = Vec::new();
+        for (index, group_text) in group_texts.into_iter().enumerate() {
+            let (conv, sender, text) = if owner && index == 2 {
+                (&owner_key, OWNER_QQ, "independent owner check")
+            } else {
+                (&group_key, 1001, group_text)
+            };
+            rows.push(
+                json!({
+                    "v": 1, "dir": "in", "conv": conv,
+                    "sender": {"id": sender}, "t": 1000 + index,
+                    "segs": [{"k": "text", "text": text}]
+                })
+                .to_string(),
+            );
+        }
+        fs::write(&history, rows.join("\n")).unwrap();
+        let before = inventory(&source);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_her-cli"));
+        hide_window(&mut cmd);
+        let out = cmd
+            .args(["eval", "shadow", "--json", "--runtime-root"])
+            .arg(&source)
+            .arg("--history")
+            .arg(&history)
+            .env("HER_INSTALL_ROOT", root.join("unused-install"))
+            .env_remove("HER_RUNTIME_ROOT")
+            .env("HER_DENSE_MODEL", "Xenova/multilingual-e5-small")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            inventory(&source),
+            before,
+            "shadow must leave its source intact"
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "three turns must miss the unchanged minimum"
+        );
+        for stream in [&out.stdout, &out.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(
+                !text.contains(&owner_key) && !text.contains(&group_key),
+                "shadow diagnostics exposed a conversation key"
+            );
+        }
+        let report: Value =
+            serde_json::from_slice(&out.stdout).expect("shadow stdout is one JSON object");
+        assert_eq!(report["baseline"], "slice-1");
+        assert_eq!(report["recallMode"], "sparse-only");
+        assert_eq!(report["inProcessModelRequests"], 3);
+        assert_eq!(
+            report["slice1HitTurns"], 1,
+            "only the current input can match, and repeated turns exclude delivered hits"
+        );
+        assert_eq!(
+            report["slice1TotalHits"], 1,
+            "the partial BM25 match must not be padded"
+        );
+        assert_eq!(report["candidateTotalHits"], 1);
+        assert_eq!(report["slice1Mismatches"], 0);
+        assert_eq!(report["scopeLeaks"], 0);
+        assert!(report.get("legacyHitTurns").is_none());
+        report["qqSends"].as_u64().unwrap()
+    };
+    assert_eq!(replay(false, [coffee; 3]), 0);
+    // No later turn can hide a missed final query by recalling it one message late.
+    assert_eq!(replay(false, ["orchard", "library", coffee]), 0);
+    assert_eq!(
+        replay(true, [coffee; 3]),
+        1,
+        "a missing owner relationship prompts a captured alert"
+    );
+}
+
+#[test]
 fn gauntlet_cli_computes_multi_block_metrics_from_loopback_endpoint_without_mutating_root() {
     let root = RuntimeRoot::new("gauntlet-loopback");
     let install_root = root.join("unused-install");

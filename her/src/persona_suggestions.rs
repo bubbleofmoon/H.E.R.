@@ -814,7 +814,7 @@ fn summarize_edit(part: &str, proposed_text: &str) -> String {
         .chars()
         .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
         .collect();
-    let preview = crate::social_mem::truncate_text(single_line.trim(), 120);
+    let preview = crate::text_util::truncate_text(single_line.trim(), 120);
     format!("{part}: {preview}")
 }
 
@@ -1046,7 +1046,7 @@ pub(crate) fn submit_from_tool_with_route(
             json!({
                 "id": ev.id,
                 "conversation": ev.conversation,
-                "text": crate::social_mem::truncate_text(&ev.text, 200)
+                "text": crate::text_util::truncate_text(&ev.text, 200)
             })
         })
         .collect();
@@ -1611,7 +1611,6 @@ pub(crate) fn submit_from_tool_with_route(
                         )?;
                         Ok(())
                     });
-                    crate::persona::rebrief_persona_conversations(context, &persona_id);
                     if let Err((_, store_err)) = store_res {
                         let alert = format!(
                             "人设「{persona_name}」已激活至 v{active_now}（提案 {suggestion_id}），但建议状态记录写入失败：{store_err}"
@@ -2102,8 +2101,6 @@ pub(crate) fn undo(
         )?;
         Ok(item)
     })?;
-
-    crate::persona::rebrief_persona_conversations(context, &persona_id);
 
     Ok(json!({
         "ok": true,
@@ -3571,7 +3568,7 @@ mod tests {
 
         let db = Connection::open(fix.root.join("data/conversations.db")).unwrap();
         let tx = db.unchecked_transaction().unwrap();
-        crate::harness::store::ensure_v3_schema_in_tx(&tx).unwrap();
+        crate::harness::store::ensure_schema_in_tx(&tx).unwrap();
         tx.commit().unwrap();
         db.execute(
             "INSERT INTO sessions(id, conversation, generation) VALUES('s1', 'private:8808', 'g1')",
