@@ -1023,6 +1023,45 @@ impl RuntimeContext {
         Ok(())
     }
 
+    fn validate_atomic_temp(
+        staged: &crate::guarded_file::Staged,
+    ) -> Result<(), crate::guarded_file::Failure> {
+        use crate::guarded_file::Failure;
+        let temp = fs::symlink_metadata(staged.temp()).map_err(|error| Failure::Io {
+            class: "temp/metadata",
+            error,
+        })?;
+        if is_link(&temp) || !temp.is_file() {
+            return Err(Failure::Refused("runtime path is unavailable".to_string()));
+        }
+        Ok(())
+    }
+
+    /// Persona writers hold social authority. Keep the ordinary plain-file
+    /// checks, with one attempt at each resolution and replacement.
+    pub(crate) fn write_personas_once(&self, contents: &[u8]) -> Result<(), String> {
+        let area = RuntimeArea::Data;
+        let file = crate::persona::FILE;
+        let resolve = || self.resolve_path_detailed(area, file, PathIntent::WriteFile);
+        let target = resolve()?;
+        let mut check = || {
+            if resolve()? != target {
+                return Err("runtime path changed class=leaf".to_string());
+            }
+            Ok(())
+        };
+        check()?;
+        let staged = crate::guarded_file::stage_once(&target, &mut &contents[..])
+            .map_err(|failure| failure.to_string())?;
+        check()?;
+        Self::validate_atomic_temp(&staged).map_err(|failure| failure.to_string())?;
+        staged
+            .commit(&mut check)
+            .map_err(|failure| failure.to_string())?;
+        self.resolve_path_detailed(area, file, PathIntent::ReadFile)?;
+        Ok(())
+    }
+
     pub(crate) fn stage_atomic_from(
         &self,
         area: RuntimeArea,
@@ -1047,11 +1086,7 @@ impl RuntimeContext {
             crate::guarded_file::stage(&target, input, None)
         }?;
         self.revalidate_atomic_target(area, relative, &target).map_err(Failure::Refused)?;
-        let temp = fs::symlink_metadata(staged.temp())
-            .map_err(|error| Failure::Io { class: "temp/metadata", error })?;
-        if is_link(&temp) || !temp.is_file() {
-            return Err(Failure::Refused("runtime path is unavailable".to_string()));
-        }
+        Self::validate_atomic_temp(&staged)?;
         Ok((target, staged))
     }
 
