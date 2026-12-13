@@ -176,9 +176,19 @@ pub(crate) fn anchor_for(
 pub(crate) struct Receipts(Option<rusqlite::Connection>);
 
 impl Receipts {
+    /// Under-gate read handle bounded by `TRY_READ_WAIT` so social writers never wait 5s.
     pub(crate) fn open(context: &RuntimeContext) -> Result<Self, String> {
+        Self::open_with_wait(context, super::TRY_READ_WAIT)
+    }
+
+    /// Outside-gate recovery handle allowed to wait `BUSY_WAIT` across concurrent WAL writes.
+    pub(crate) fn open_waiting(context: &RuntimeContext) -> Result<Self, String> {
+        Self::open_with_wait(context, super::BUSY_WAIT)
+    }
+
+    fn open_with_wait(context: &RuntimeContext, wait: std::time::Duration) -> Result<Self, String> {
         Ok(Self(
-            super::Store::inspect_read_only(context, std::time::Duration::ZERO)?
+            super::Store::inspect_read_only(context, wait)?
                 .and_then(|(db, version)| (version >= 4).then_some(db)),
         ))
     }

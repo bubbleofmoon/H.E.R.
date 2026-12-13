@@ -15,6 +15,9 @@ pub(crate) mod verbatim;
 pub(crate) const LEDGER_VERSION: i64 = 3;
 pub(crate) const SCHEMA_VERSION: i64 = 4;
 const BUSY_WAIT: Duration = Duration::from_secs(5);
+/// Short bounded wait for read-only checks under `locks/social-v2.lock` and Windows sidecar
+/// unlink transients: rides out last-connection WAL auto-checkpoint/unlink without queuing 5s.
+const TRY_READ_WAIT: Duration = Duration::from_millis(250);
 const STORAGE_ERROR: &str = "harness conversation storage is unavailable";
 const UNSUPPORTED_VERSION_ERROR: &str = "unsupported harness conversation database version";
 
@@ -301,6 +304,13 @@ fn database_path_with_wait(
             Ok(_) => Err(false),
         }
     };
+    #[cfg(windows)]
+    let deadline = std::time::Instant::now()
+        + if wait.is_zero() {
+            TRY_READ_WAIT
+        } else {
+            wait.min(Duration::from_millis(500))
+        };
     for (name, allow_zero_link) in [
         ("conversations.db-wal", true),
         ("conversations.db-shm", true),
@@ -319,24 +329,14 @@ fn database_path_with_wait(
             // Windows can report access denied, delete pending or zero links
             // while the last SQLite handle unlinks a sidecar. Revalidate the
             // entire path on each transient retry; refuse security failures immediately.
-            let deadline = (!wait.is_zero())
-                .then(|| std::time::Instant::now() + wait.min(Duration::from_millis(500)));
-            let mut yields = 0u8;
             let path = loop {
                 match checked(name, allow_zero_link) {
                     Ok(path) => break path,
                     Err(true) => {
-                        if let Some(limit) = deadline {
-                            if std::time::Instant::now() >= limit {
-                                return Err(STORAGE_ERROR.into());
-                            }
-                            std::thread::sleep(Duration::from_millis(5));
-                        } else if yields < 3 {
-                            yields += 1;
-                            std::thread::yield_now();
-                        } else {
+                        if std::time::Instant::now() >= deadline {
                             return Err(STORAGE_ERROR.into());
                         }
+                        std::thread::sleep(Duration::from_millis(5));
                     }
                     Err(false) => return Err(STORAGE_ERROR.into()),
                 }
@@ -388,7 +388,7 @@ pub(crate) fn open_read_only_if_migrated(
 pub(crate) fn try_open_read_only_if_migrated(
     context: &RuntimeContext,
 ) -> Result<Option<Connection>, String> {
-    open_read_only_if_migrated_with_wait(context, Duration::ZERO)
+    open_read_only_if_migrated_with_wait(context, TRY_READ_WAIT)
 }
 
 fn open_read_only_if_migrated_with_wait(
@@ -504,13 +504,13 @@ impl Store {
         Self::read_sessions(context, generations, BUSY_WAIT)
     }
 
-    /// Non-blocking sibling for callers holding `locks/social-v2.lock`. Fails closed with
-    /// zero SQLite busy wait rather than queuing social writers behind storage locks.
+    /// Short-bounded sibling for callers holding `locks/social-v2.lock`. Uses `TRY_READ_WAIT`
+    /// to ride out transient WAL auto-checkpoint/unlink rather than queuing for `BUSY_WAIT`.
     pub(crate) fn try_live_sessions(
         context: &RuntimeContext,
         generations: std::collections::BTreeMap<String, String>,
     ) -> Result<std::collections::BTreeMap<String, String>, String> {
-        Self::read_sessions(context, generations, Duration::ZERO)
+        Self::read_sessions(context, generations, TRY_READ_WAIT)
     }
 
     fn read_sessions(
@@ -544,7 +544,7 @@ impl Store {
         conversation: &str,
         generation: &str,
     ) -> Result<bool, String> {
-        let Some(conn) = Self::open_read_only(context, Duration::ZERO)? else {
+        let Some(conn) = Self::open_read_only(context, TRY_READ_WAIT)? else {
             return Ok(false);
         };
         conn.query_row(
@@ -1939,19 +1939,21 @@ mod tests {
             .unwrap();
             locked_tx.send(()).unwrap();
             entered_rx.recv().unwrap();
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(350));
             conn.execute_batch("COMMIT;").unwrap();
             drop(conn);
         });
         locked_rx.recv().unwrap();
 
+        let busy_wait_ms = i64::try_from(BUSY_WAIT.as_millis()).unwrap();
+        let try_wait_ms = i64::try_from(TRY_READ_WAIT.as_millis()).unwrap();
         let observed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let observed_cb = observed.clone();
         let mut entered_tx = Some(entered_tx);
         INSPECT_BUSY_TIMEOUT_OBSERVER.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(move |timeout_ms| {
                 observed_cb.borrow_mut().push(timeout_ms);
-                if timeout_ms > 0 {
+                if timeout_ms >= busy_wait_ms {
                     if let Some(tx) = entered_tx.take() {
                         let _ = tx.send(());
                     }
@@ -1961,21 +1963,18 @@ mod tests {
         let _reset = ObserverReset;
 
         let gens = std::collections::BTreeMap::from([("group:1".to_string(), generation)]);
-        let zero_started = std::time::Instant::now();
+        let try_started = std::time::Instant::now();
         assert!(
             Store::try_live_sessions(&context, gens.clone()).is_err(),
-            "zero-wait session read must fail closed while an exclusive lock is held"
+            "bounded-wait under-gate session read must fail closed while an exclusive lock is held"
         );
         assert!(
-            zero_started.elapsed() < Duration::from_secs(1),
-            "try_live_sessions must fail immediately rather than waiting on BUSY_WAIT"
+            try_started.elapsed() < Duration::from_secs(1),
+            "try_live_sessions must fail within its short TRY_READ_WAIT budget rather than waiting on BUSY_WAIT"
         );
         let sessions = Store::live_sessions(&context, gens).unwrap();
         assert_eq!(sessions.get("group:1").map(String::as_str), Some("sess-1"));
-        assert_eq!(
-            *observed.borrow(),
-            vec![0, i64::try_from(BUSY_WAIT.as_millis()).unwrap()]
-        );
+        assert_eq!(*observed.borrow(), vec![try_wait_ms, busy_wait_ms]);
         holder.join().unwrap();
     }
 }
