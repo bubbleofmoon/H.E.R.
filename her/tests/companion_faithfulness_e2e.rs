@@ -44,15 +44,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-#[derive(Clone, Debug)]
-struct CapturedModelCall {
-    model: String,
-    joined_text: String,
-    is_summary: bool,
-}
+#[path = "../src/faithfulness/model_fixture.rs"]
+mod model_fixture;
+use model_fixture::CapturedModelRequest;
+const SUMMARY_MARKER: &str = "合成对话摘要：大家聊了周末计划和各自的饮食习惯。";
 
 struct FakeModel {
-    calls: Mutex<Vec<CapturedModelCall>>,
+    calls: Mutex<Vec<CapturedModelRequest>>,
     next_failures: Mutex<VecDeque<(String, u16)>>,
     completed_turns: AtomicUsize,
     stop: Arc<AtomicBool>,
@@ -74,7 +72,7 @@ impl FakeModel {
         self.completed_turns.store(0, Ordering::SeqCst);
     }
 
-    fn non_summary_calls(&self) -> Vec<CapturedModelCall> {
+    fn non_summary_calls(&self) -> Vec<CapturedModelRequest> {
         lock(&self.calls)
             .iter()
             .filter(|c| !c.is_summary)
@@ -82,7 +80,7 @@ impl FakeModel {
             .collect()
     }
 
-    fn all_calls(&self) -> Vec<CapturedModelCall> {
+    fn all_calls(&self) -> Vec<CapturedModelRequest> {
         lock(&self.calls).clone()
     }
 }
@@ -114,32 +112,6 @@ fn write_sse_text(stream: &mut TcpStream, model: &str, text: &str, prompt_tokens
     );
 }
 
-fn extract_messages_joined_text(body: &Value) -> (String, bool) {
-    let mut parts = Vec::new();
-    let mut is_summary = false;
-    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
-        for msg in messages {
-            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
-            if let Some(s) = msg.get("content").and_then(Value::as_str) {
-                if role == "system" && s.contains("较早的聊天记录") {
-                    is_summary = true;
-                }
-                parts.push(s.to_string());
-            } else if let Some(arr) = msg.get("content").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(t) = item.get("text").and_then(Value::as_str) {
-                        if role == "system" && t.contains("较早的聊天记录") {
-                            is_summary = true;
-                        }
-                        parts.push(t.to_string());
-                    }
-                }
-            }
-        }
-    }
-    (parts.join("\n"), is_summary)
-}
-
 fn model_connection(world: Arc<FakeModel>, mut stream: TcpStream) {
     let read_timeout = Duration::from_secs(30);
     let Some(request) = read_http_request(&mut stream, &world.stop, read_timeout) else {
@@ -148,17 +120,11 @@ fn model_connection(world: Arc<FakeModel>, mut stream: TcpStream) {
     let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
         return;
     };
-    let model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("eval-model")
-        .to_string();
-    let (joined_text, is_summary) = extract_messages_joined_text(&body);
-    lock(&world.calls).push(CapturedModelCall {
-        model: model.clone(),
-        joined_text,
-        is_summary,
-    });
+    let captured = CapturedModelRequest::read(&body);
+    let is_summary = captured.is_summary;
+    let stream_ok = captured.matches_expected_stream();
+    let model = captured.model.clone();
+    lock(&world.calls).push(captured);
     let fail_code = {
         let mut failures = lock(&world.next_failures);
         if let Some(pos) = failures.iter().position(|(m, _)| m == &model) {
@@ -177,13 +143,19 @@ fn model_connection(world: Arc<FakeModel>, mut stream: TcpStream) {
         );
         return;
     }
-    if is_summary {
-        write_sse_text(
+    if !stream_ok {
+        let _ = write_http_response(
             &mut stream,
-            &model,
-            "合成对话摘要：大家聊了周末计划和各自的饮食习惯。",
-            200,
+            &MockResponse::json(
+                400,
+                &json!({"error": {"message": "unexpected stream mode", "type": "fixture"}}),
+            ),
         );
+        return;
+    }
+    if is_summary {
+        let reply = model_fixture::summary_reply(&model, SUMMARY_MARKER);
+        let _ = write_http_response(&mut stream, &MockResponse::json(200, &reply));
     } else {
         world.completed_turns.fetch_add(1, Ordering::SeqCst);
         write_sse_text(&mut stream, &model, "[SILENT]", 2500);
@@ -1120,9 +1092,14 @@ fn run_e2e_scenario(
             rig.start_and_connect();
             send_scenario_trigger(&rig, scenario, base_msg_id + 1);
             rig.wait_turns(1, 2);
-            if !rig.model.all_calls().iter().any(|c| c.is_summary) {
-                extra_failures
-                    .push("budget compaction did not trigger handover summarization".into());
+            if let Err(error) = model_fixture::check_checkpoint(
+                &rig.root.join("data/conversations.db"),
+                &key,
+                "budget",
+                &rig.model.all_calls(),
+                SUMMARY_MARKER,
+            ) {
+                extra_failures.push(error);
             }
         }
         ScenarioOperation::IdleRotation => {
@@ -1139,9 +1116,16 @@ fn run_e2e_scenario(
             send_scenario_trigger(&rig, scenario, base_msg_id + 1);
             rig.wait_turns(1, 2);
             let all = rig.model.all_calls();
-            let summaries: Vec<&CapturedModelCall> = all.iter().filter(|c| c.is_summary).collect();
-            if summaries.is_empty() {
-                extra_failures.push("idle rotation did not trigger handover summarization".into());
+            let summaries: Vec<&CapturedModelRequest> =
+                all.iter().filter(|c| c.is_summary).collect();
+            if let Err(error) = model_fixture::check_checkpoint(
+                &rig.root.join("data/conversations.db"),
+                &key,
+                "rotation",
+                &all,
+                SUMMARY_MARKER,
+            ) {
+                extra_failures.push(error);
             }
             for s in summaries {
                 if s.joined_text.contains("【简报节 identity】")

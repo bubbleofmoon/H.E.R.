@@ -63,12 +63,9 @@ impl Drop for EvalRootGuard {
     }
 }
 
-#[derive(Clone, Debug)]
-struct CapturedModelRequest {
-    model: String,
-    joined_text: String,
-    is_summary: bool,
-}
+mod model_fixture;
+use model_fixture::CapturedModelRequest;
+const SUMMARY_MARKER: &str = "阿青和小夏在聊天，大家约好周末聚会和各自喜欢的饮品。";
 
 #[derive(Default)]
 struct EvalModelState {
@@ -257,32 +254,6 @@ async fn write_model_sse(socket: &mut TcpStream, model: &str, text: &str, prompt
     let _ = socket.shutdown().await;
 }
 
-fn extract_messages_joined_text(body: &Value) -> (String, bool) {
-    let mut parts = Vec::new();
-    let mut is_summary = false;
-    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
-        for msg in messages {
-            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
-            if let Some(s) = msg.get("content").and_then(Value::as_str) {
-                if role == "system" && s.contains("较早的聊天记录") {
-                    is_summary = true;
-                }
-                parts.push(s.to_string());
-            } else if let Some(arr) = msg.get("content").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(t) = item.get("text").and_then(Value::as_str) {
-                        if role == "system" && t.contains("较早的聊天记录") {
-                            is_summary = true;
-                        }
-                        parts.push(t.to_string());
-                    }
-                }
-            }
-        }
-    }
-    (parts.join("\n"), is_summary)
-}
-
 // Own the connections in the listener future, so closing it drops even partial requests.
 async fn serve_fixture<F: std::future::Future<Output = ()>>(
     listener: Arc<TcpListener>,
@@ -338,19 +309,13 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
                     return;
                 };
                 let body: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
-                let model = body
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .unwrap_or("eval-model")
-                    .to_string();
-                let (joined_text, is_summary) = extract_messages_joined_text(&body);
+                let captured = CapturedModelRequest::read(&body);
+                let is_summary = captured.is_summary;
+                let stream_ok = captured.matches_expected_stream();
+                let model = captured.model.clone();
                 let failure_status = {
                     let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.requests.push(CapturedModelRequest {
-                        model: model.clone(),
-                        joined_text,
-                        is_summary,
-                    });
+                    guard.requests.push(captured);
                     if let Some(pos) = guard.next_failures.iter().position(|(m, _)| m == &model) {
                         guard.next_failures.remove(pos).map(|(_, code)| code)
                     } else {
@@ -364,14 +329,16 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
                     write_http_json(&mut socket, code, &err_body).await;
                     return;
                 }
+                if !stream_ok {
+                    let err_body =
+                        json!({"error": {"message": "unexpected stream mode", "type": "fixture"}})
+                            .to_string();
+                    write_http_json(&mut socket, 400, &err_body).await;
+                    return;
+                }
                 if is_summary {
-                    write_model_sse(
-                        &mut socket,
-                        &model,
-                        "阿青和小夏在聊天，大家约好周末聚会和各自喜欢的饮品。",
-                        200,
-                    )
-                    .await;
+                    let reply = model_fixture::summary_reply(&model, SUMMARY_MARKER);
+                    write_http_json(&mut socket, 200, &reply.to_string()).await;
                 } else {
                     write_model_sse(&mut socket, &model, "[SILENT]", 2500).await;
                 }
@@ -1069,9 +1036,14 @@ async fn run_single_scenario(
                 extras.deferred_no_compact = true;
             }
             let reqs = servers.lock_model().requests.clone();
-            if !reqs.iter().any(|r| r.is_summary) {
-                extra_failures
-                    .push("budget compaction did not trigger handover summarization".into());
+            if let Err(error) = model_fixture::check_checkpoint(
+                &ctx.data_dir().join("conversations.db"),
+                &key,
+                "budget",
+                &reqs,
+                SUMMARY_MARKER,
+            ) {
+                extra_failures.push(error);
             }
         }
         ScenarioOperation::IdleRotation => {
@@ -1095,8 +1067,14 @@ async fn run_single_scenario(
             let reqs = servers.lock_model().requests.clone();
             let summary_reqs: Vec<&CapturedModelRequest> =
                 reqs.iter().filter(|r| r.is_summary).collect();
-            if summary_reqs.is_empty() {
-                extra_failures.push("idle rotation did not trigger handover summarization".into());
+            if let Err(error) = model_fixture::check_checkpoint(
+                &ctx.data_dir().join("conversations.db"),
+                &key,
+                "rotation",
+                &reqs,
+                SUMMARY_MARKER,
+            ) {
+                extra_failures.push(error);
             }
             for sum_req in summary_reqs {
                 if sum_req.joined_text.contains("【简报节 identity】")
@@ -1985,6 +1963,59 @@ mod tests {
             })
         );
         assert!(corpus.scenarios.len() >= 10);
+    }
+
+    #[test]
+    fn rotation_proof_requires_a_durable_scoped_checkpoint_and_immediate_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions(id INTEGER, conversation TEXT);
+            CREATE TABLE events(seq INTEGER, session_id INTEGER, kind TEXT, payload TEXT);
+            INSERT INTO sessions VALUES(1,'group:42'),(2,'group:43');",
+        )
+        .unwrap();
+        let req = |text: &str, stream| {
+            CapturedModelRequest::read(&json!({
+                "stream":stream,"messages":[{"role":"system","content":text}]
+            }))
+        };
+        let summary = req("较早的聊天记录", false);
+        let next = req(SUMMARY_MARKER, true);
+        let check = |requests: &[CapturedModelRequest]| {
+            model_fixture::check_checkpoint(&path, "group:42", "rotation", requests, SUMMARY_MARKER)
+        };
+        let delivered = [summary.clone(), next.clone()];
+        let content =
+            json!({"purpose":"rotation","through":1,"summary":SUMMARY_MARKER}).to_string();
+        db.execute("INSERT INTO events VALUES(1,2,'checkpoint',?1)", [&content])
+            .unwrap();
+        assert!(check(&delivered).is_err(), "foreign checkpoint");
+        db.execute("INSERT INTO events VALUES(1,1,'checkpoint',?1)", [&content])
+            .unwrap();
+        assert!(
+            check(&[summary.clone(), req("no handover", true), next.clone()]).is_err(),
+            "late delivery"
+        );
+        assert!(
+            check(&[req("较早的聊天记录", true), next.clone()]).is_err(),
+            "streaming summary"
+        );
+        assert!(
+            check(&[summary, req(SUMMARY_MARKER, false)]).is_err(),
+            "non-streaming next turn"
+        );
+        check(&delivered).unwrap();
+        db.execute(
+            "INSERT INTO events VALUES(2,1,'checkpoint_failed','{}')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            check(&delivered).is_err(),
+            "a later failure must remain visible"
+        );
     }
 
     #[test]
