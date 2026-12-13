@@ -2,6 +2,7 @@
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub(super) struct CapturedModelRequest {
@@ -22,7 +23,7 @@ impl CapturedModelRequest {
                 .to_string(),
             joined_text,
             is_summary,
-            streamed: !matches!(body.get("stream"), None | Some(Value::Bool(false))),
+            streamed: !matches!(body.get("stream"), None | Some(Value::Null | Value::Bool(false))),
         }
     }
 }
@@ -87,6 +88,8 @@ pub(super) fn check_checkpoint(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| "cannot read fixture checkpoints")?;
+    db.busy_timeout(Duration::from_secs(5))
+        .map_err(|_| "cannot read fixture checkpoints")?;
     let mut stmt = db
         .prepare(
             "SELECT e.kind,e.payload FROM events e JOIN sessions s ON e.session_id=s.id
