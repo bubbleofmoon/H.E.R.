@@ -417,6 +417,12 @@ fn open_read_only_if_migrated_with_wait(
     Ok(Some(conn))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static INSPECT_BUSY_TIMEOUT_OBSERVER: std::cell::RefCell<Option<Box<dyn FnMut(i64)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl Store {
     pub fn open(context: &RuntimeContext) -> Result<Self, String> {
         let conn = open_write_connection(context)?;
@@ -455,6 +461,15 @@ impl Store {
         .map_err(|_| STORAGE_ERROR.to_string())?;
         conn.busy_timeout(wait)
             .map_err(|_| STORAGE_ERROR.to_string())?;
+        #[cfg(test)]
+        INSPECT_BUSY_TIMEOUT_OBSERVER.with(|cell| {
+            if let Some(observer) = cell.borrow_mut().as_mut() {
+                let timeout_ms: i64 = conn
+                    .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                    .unwrap_or(-1);
+                observer(timeout_ms);
+            }
+        });
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|_| STORAGE_ERROR.to_string())?;
@@ -1887,6 +1902,15 @@ mod tests {
 
     #[test]
     fn live_sessions_waits_for_concurrent_writer_while_try_live_sessions_fails_closed() {
+        struct ObserverReset;
+        impl Drop for ObserverReset {
+            fn drop(&mut self) {
+                INSPECT_BUSY_TIMEOUT_OBSERVER.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+            }
+        }
+
         let root = std::env::temp_dir().join(format!(
             "her-store-busy-{}",
             crate::turn_ledger::mint_id("")
@@ -1905,7 +1929,7 @@ mod tests {
         seed_session(&context, "group:1", "sess-1", token);
 
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let lock_ctx = context.clone();
         let holder = std::thread::spawn(move || {
             let conn = open_write_connection(&lock_ctx).unwrap();
@@ -1914,21 +1938,44 @@ mod tests {
             )
             .unwrap();
             locked_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+            entered_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
             conn.execute_batch("COMMIT;").unwrap();
             drop(conn);
         });
         locked_rx.recv().unwrap();
 
+        let observed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let observed_cb = observed.clone();
+        let mut entered_tx = Some(entered_tx);
+        INSPECT_BUSY_TIMEOUT_OBSERVER.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |timeout_ms| {
+                observed_cb.borrow_mut().push(timeout_ms);
+                if timeout_ms > 0 {
+                    if let Some(tx) = entered_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }));
+        });
+        let _reset = ObserverReset;
+
         let gens = std::collections::BTreeMap::from([("group:1".to_string(), generation)]);
+        let zero_started = std::time::Instant::now();
         assert!(
             Store::try_live_sessions(&context, gens.clone()).is_err(),
             "zero-wait session read must fail closed while an exclusive lock is held"
         );
-        release_tx.send(()).unwrap();
+        assert!(
+            zero_started.elapsed() < Duration::from_secs(1),
+            "try_live_sessions must fail immediately rather than waiting on BUSY_WAIT"
+        );
         let sessions = Store::live_sessions(&context, gens).unwrap();
         assert_eq!(sessions.get("group:1").map(String::as_str), Some("sess-1"));
+        assert_eq!(
+            *observed.borrow(),
+            vec![0, i64::try_from(BUSY_WAIT.as_millis()).unwrap()]
+        );
         holder.join().unwrap();
     }
 }
