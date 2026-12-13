@@ -124,7 +124,19 @@ fn library_stamp(context: &RuntimeContext) -> Result<Option<LibraryStamp>, ()> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn retains_runtime_for_test(context: &crate::runtime::RuntimeContext) -> bool {
+    WAKE_NAMES_CACHE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|map| map.contains_key(context.runtime_root()))
+}
+
 fn invalidate_wake_names_cache(context: &RuntimeContext) {
+    if context.scenario.is_some() {
+        return;
+    }
     let mut guard = WAKE_NAMES_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     let cache = guard.get_or_insert_with(std::collections::HashMap::new);
     let slot = cache.entry(context.runtime_root().to_path_buf()).or_default();
@@ -1053,6 +1065,11 @@ pub(crate) fn active_neediness(context: &RuntimeContext, _cfg: &Value, key: &str
 pub(crate) fn wake_names(context: &RuntimeContext, key: &str) -> Vec<String> {
     if !applies(context) {
         return Vec::new();
+    }
+    if context.scenario.is_some() {
+        return load(context)
+            .map(|doc| WakeNamesIndex::from_doc(&doc).for_key(key))
+            .unwrap_or_default();
     }
     let Ok(Some(stamp)) = library_stamp(context) else {
         invalidate_wake_names_cache(context);

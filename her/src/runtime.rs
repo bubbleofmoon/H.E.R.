@@ -167,6 +167,27 @@ pub(crate) fn parse_evidence_jsonl(text: &str, file: &str, damaged: &str) -> Res
 }
 
 impl RuntimeContext {
+    /// A disposable evaluation must never fall through to the process cache,
+    /// even if a retained context outlives the evaluator. Each cache is a leaf
+    /// lock. Perform only in-memory updates inside it, then log or notify.
+    pub(crate) fn with_cache<T: Default, R>(
+        &self,
+        process: &std::sync::OnceLock<std::sync::Mutex<T>>,
+        local: impl FnOnce(&crate::faithfulness::ScenarioCaches) -> &std::sync::Mutex<T>,
+        update: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        let owner;
+        let cache = match &self.scenario {
+            Some(weak) => {
+                owner = weak.upgrade()?;
+                local(&owner.caches)
+            }
+            None => process.get_or_init(Default::default),
+        };
+        let mut data = cache.lock().unwrap_or_else(|error| error.into_inner());
+        Some(update(&mut data))
+    }
+
     /// Resolve the CLI/environment runtime selection; fails closed if no runtime root is selected.
     pub fn from_process_args(args: &[String]) -> Result<Self, &'static str> {
         let environment_root = std::env::var_os("HER_RUNTIME_ROOT").map(PathBuf::from);

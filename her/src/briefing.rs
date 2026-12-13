@@ -248,27 +248,52 @@ fn empty_protected(counts: &Counts, key: &str, cfg: &Value) -> Vec<Layer> {
     empty
 }
 
-fn claim_alert_slot(scope: &str, key: &str, sid: &str, epoch: &str, generation: u64, slot: &str) -> bool {
-    static RAISED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let mut raised = RAISED.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
-    if raised.len() >= 4096 {
-        raised.clear();
-    }
-    raised.insert(format!("{scope}\n{key}\n{sid}\n{epoch}\n{generation}\n{slot}"))
+static RAISED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn retains_runtime_for_test(context: &crate::runtime::RuntimeContext) -> bool {
+    let prefix = format!("{}\n", context.runtime_root().display());
+    RAISED
+        .get()
+        .is_some_and(|set| set.lock().unwrap().iter().any(|v| v.starts_with(&prefix)))
+}
+
+fn claim_alert_slot(
+    context: &RuntimeContext,
+    key: &str,
+    sid: &str,
+    epoch: &str,
+    generation: u64,
+    slot: &str,
+) -> bool {
+    let scope = context.runtime_root().to_string_lossy();
+    context
+        .with_cache(
+            &RAISED,
+            |local| &local.briefing,
+            |raised| {
+                if raised.len() >= 4096 {
+                    raised.clear();
+                }
+                raised.insert(format!(
+                    "{scope}\n{key}\n{sid}\n{epoch}\n{generation}\n{slot}"
+                ))
+            },
+        )
+        .unwrap_or(false)
 }
 
 /// Alert the owner when a protected layer injected nothing, once per conversation, session, epoch, generation and
 /// layer in this process; returns the layers whose alert was attempted now.
 pub fn alert_empty(context: &RuntimeContext, cfg: &Value, key: &str, sid: &str, epoch: &str, generation: u64, counts: &Counts) -> Vec<Layer> {
-    let scope = context.runtime_root().to_string_lossy().into_owned();
-    alert_empty_with(&scope, cfg, key, sid, epoch, generation, counts, &|text, dedupe| crate::admin_alert::notify_memory(context, cfg, text, dedupe))
+    alert_empty_with(context, cfg, key, sid, epoch, generation, counts, &|text, dedupe| crate::admin_alert::notify_memory(context, cfg, text, dedupe))
 }
 
-fn alert_empty_with(scope: &str, cfg: &Value, key: &str, sid: &str, epoch: &str, generation: u64, counts: &Counts,
+fn alert_empty_with(context: &RuntimeContext, cfg: &Value, key: &str, sid: &str, epoch: &str, generation: u64, counts: &Counts,
     notify: &dyn Fn(&str, &str) -> bool) -> Vec<Layer> {
     let mut alerted = Vec::new();
     for layer in empty_protected(counts, key, cfg) {
-        if claim_alert_slot(scope, key, sid, epoch, generation, layer.name()) {
+        if claim_alert_slot(context, key, sid, epoch, generation, layer.name()) {
             let (label, meaning) = if layer == Layer::Identity { ("身份", "自己是谁") } else { ("关系", "在和谁说话") };
             notify(&format!("会话 {key} 的简报没有注入任何{label}层内容，她可能不知道{meaning}。"),
                 &format!("memory-layer-{}-{key}", layer.name()));
@@ -289,9 +314,8 @@ pub(crate) fn alert_identity_unavailable(
     generation: u64,
     detail: &str,
 ) -> bool {
-    let scope = context.runtime_root().to_string_lossy().into_owned();
     alert_identity_unavailable_with(
-        &scope,
+        context,
         key,
         sid,
         epoch,
@@ -302,7 +326,7 @@ pub(crate) fn alert_identity_unavailable(
 }
 
 pub(crate) fn alert_identity_unavailable_with(
-    scope: &str,
+    context: &RuntimeContext,
     key: &str,
     sid: &str,
     epoch: &str,
@@ -310,7 +334,7 @@ pub(crate) fn alert_identity_unavailable_with(
     detail: &str,
     notify: &dyn Fn(&str, &str) -> bool,
 ) -> bool {
-    if !claim_alert_slot(scope, key, sid, epoch, generation, "identity-unavailable") {
+    if !claim_alert_slot(context, key, sid, epoch, generation, "identity-unavailable") {
         return false;
     }
     let text = format!(
@@ -331,8 +355,7 @@ pub(crate) fn alert_compaction_miss(
     generation: u64,
     detail: &str,
 ) -> bool {
-    let scope = context.runtime_root().to_string_lossy().into_owned();
-    if !claim_alert_slot(&scope, key, sid, epoch, generation, "compaction-audit") {
+    if !claim_alert_slot(context, key, sid, epoch, generation, "compaction-audit") {
         return false;
     }
     let text = format!(
@@ -1544,13 +1567,26 @@ mod tests {
         assert_eq!(estimate_tokens("小a"), 2);
     }
 
+    fn alert_fixture() -> (crate::runtime::tests::FixtureRoot, RuntimeContext) {
+        let path = crate::install_root::development_root(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-briefing-alert-")),
+        );
+        let fix = crate::runtime::tests::runtime_fixture(
+            path.clone(),
+            &json!({"consoleToken":"fixture"}),
+            &json!({"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        (fix, RuntimeContext::from_root(&path).unwrap())
+    }
+
     #[test]
     fn an_empty_identity_alerts_once_per_generation_and_relationship_only_in_the_owner_chat() {
         let sent = std::cell::RefCell::new(Vec::<String>::new());
         let notify = |text: &str, key: &str| { sent.borrow_mut().push(format!("{key}|{text}")); true };
         let cfg = json!({"ownerQQ": 8808});
         let empty = Counts::default();
-        let scope = "briefing-alert-test";
+        let (_fix, context) = alert_fixture();
+        let scope = &context;
         assert_eq!(alert_empty_with(scope, &cfg, "group:5", "s", "e", 1, &empty, &notify), vec![Layer::Identity], "relationship is not checked in a group");
         assert_eq!(alert_empty_with(scope, &cfg, "group:5", "s", "e", 1, &empty, &notify), Vec::<Layer>::new(), "once per generation");
         assert_eq!(alert_empty_with(scope, &cfg, "group:5", "s", "e", 2, &empty, &notify), vec![Layer::Identity], "a new generation alerts again");
@@ -1568,7 +1604,8 @@ mod tests {
         let notify = |_: &str, _: &str| true;
         let cfg = json!({"ownerQQ": 8808});
         let empty = Counts::default();
-        let scope = "briefing-alert-session-test";
+        let (_fix, context) = alert_fixture();
+        let scope = &context;
         assert_eq!(alert_empty_with(scope, &cfg, "group:6", "sid-a", "epoch-1", 0, &empty, &notify), vec![Layer::Identity]);
         assert_eq!(alert_empty_with(scope, &cfg, "group:6", "sid-a", "epoch-1", 0, &empty, &notify), Vec::<Layer>::new(), "once per session");
         assert_eq!(alert_empty_with(scope, &cfg, "group:6", "sid-b", "epoch-1", 0, &empty, &notify), vec![Layer::Identity], "another session of the same key and generation alerts again");
