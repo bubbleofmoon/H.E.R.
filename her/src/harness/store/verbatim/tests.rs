@@ -66,7 +66,7 @@ fn history_reset_and_revocation_readers_stay_available_during_receipt_commits() 
         for _ in 0..ROUNDS {
             barrier.wait();
             for _ in 0..3 {
-                match super::super::Store::revocation_sessions(
+                match super::super::Store::live_sessions(
                     ctx,
                     [(key.to_owned(), "current".to_owned())].into(),
                 ) {

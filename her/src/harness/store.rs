@@ -262,53 +262,95 @@ pub(crate) fn database_path(
     context: &RuntimeContext,
     intent: PathIntent,
 ) -> Result<std::path::PathBuf, String> {
-    let checked = |name: &str| -> Result<std::path::PathBuf, String> {
+    database_path_with_wait(context, intent, BUSY_WAIT)
+}
+
+fn database_path_with_wait(
+    context: &RuntimeContext,
+    intent: PathIntent,
+    #[cfg_attr(not(windows), allow(unused_variables))] wait: Duration,
+) -> Result<std::path::PathBuf, String> {
+    #[cfg(unix)]
+    let checked = |name: &str, _allow_zero_link: bool| -> Result<std::path::PathBuf, String> {
         let path = context
             .resolve_path(RuntimeArea::Data, name, intent)
             .map_err(|_| STORAGE_ERROR)?;
+        // Opening and closing an extra descriptor can release this process's
+        // SQLite byte-range locks. Inspect the directory entry instead.
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.nlink() == 1 => Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
+            _ => Err(STORAGE_ERROR.into()),
+        }
+    };
+    #[cfg(windows)]
+    let checked = |name: &str, allow_zero_link: bool| -> Result<std::path::PathBuf, bool> {
+        let path = context
+            .resolve_path(RuntimeArea::Data, name, intent)
+            .map_err(|_| false)?;
+        let file = match crate::guarded_file::open_no_follow_regular(&path, false) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(path),
+            Err(err) => return Err(crate::guarded_file::transient(&err)),
+        };
+        match crate::guarded_file::file_link_count(&file) {
+            Ok(1) => Ok(path),
+            Ok(0) => Err(allow_zero_link),
+            Err(err) => Err(crate::guarded_file::transient(&err)),
+            Ok(_) => Err(false),
+        }
+    };
+    for (name, allow_zero_link) in [
+        ("conversations.db-wal", true),
+        ("conversations.db-shm", true),
+        ("conversations.db-journal", true),
+        (DB, false),
+    ] {
         #[cfg(unix)]
         {
-            // Opening and closing an extra descriptor can release this process's
-            // SQLite byte-range locks. Inspect the directory entry instead.
-            use std::os::unix::fs::MetadataExt;
-            match std::fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_file() && meta.nlink() == 1 => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return Err(STORAGE_ERROR.into()),
+            let path = checked(name, allow_zero_link)?;
+            if name == DB {
+                return Ok(path);
             }
         }
         #[cfg(windows)]
-        crate::guarded_file::open_no_follow_regular(&path, true).map_err(|_| STORAGE_ERROR)?;
-        Ok(path)
-    };
-    for sidecar in [
-        "conversations.db-wal",
-        "conversations.db-shm",
-        "conversations.db-journal",
-    ] {
-        // Windows can report access denied, delete pending or zero links
-        // while the last SQLite handle unlinks a sidecar. Revalidate the
-        // entire path on each attempt. Never excuse a failed check.
-        let result = checked(sidecar);
-        #[cfg(windows)]
-        let result = {
-            let mut result = result;
-            for _ in 0..3 {
-                if result.is_ok() {
-                    break;
+        {
+            // Windows can report access denied, delete pending or zero links
+            // while the last SQLite handle unlinks a sidecar. Revalidate the
+            // entire path on each transient retry; refuse security failures immediately.
+            let deadline = (!wait.is_zero())
+                .then(|| std::time::Instant::now() + wait.min(Duration::from_millis(500)));
+            let mut yields = 0u8;
+            let path = loop {
+                match checked(name, allow_zero_link) {
+                    Ok(path) => break path,
+                    Err(true) => {
+                        if let Some(limit) = deadline {
+                            if std::time::Instant::now() >= limit {
+                                return Err(STORAGE_ERROR.into());
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        } else if yields < 3 {
+                            yields += 1;
+                            std::thread::yield_now();
+                        } else {
+                            return Err(STORAGE_ERROR.into());
+                        }
+                    }
+                    Err(false) => return Err(STORAGE_ERROR.into()),
                 }
-                std::thread::yield_now();
-                result = checked(sidecar);
+            };
+            if name == DB {
+                return Ok(path);
             }
-            result
-        };
-        result?;
+        }
     }
-    checked(DB)
+    unreachable!("checked loop always returns on DB")
 }
 
 fn open_write_with_wait(context: &RuntimeContext, wait: Duration) -> Result<Connection, String> {
-    let path = database_path(context, PathIntent::WriteFile)?;
+    let path = database_path_with_wait(context, PathIntent::WriteFile, wait)?;
     let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -402,7 +444,7 @@ impl Store {
     }
 
     fn inspect_read_only(context: &RuntimeContext, wait: Duration) -> Result<Option<(Connection, i64)>, String> {
-        let path = database_path(context, PathIntent::ReadOptionalFile)?;
+        let path = database_path_with_wait(context, PathIntent::ReadOptionalFile, wait)?;
         if !path.try_exists().map_err(|_| STORAGE_ERROR)? {
             return Ok(None);
         }
@@ -439,23 +481,21 @@ impl Store {
     }
 
     /// Resolve only the session belonging to each currently authorized token generation.
-    /// Preparing the query also validates the inventory when the social document is empty.
-    /// Inventory and rebrief checks may hold the social gate. Set zero wait before
-    /// the first schema read so contention fails closed without queuing social writers.
+    /// Runs outside `locks/social-v2.lock`, so allow `BUSY_WAIT` for concurrent WAL recovery.
     pub(crate) fn live_sessions(
         context: &RuntimeContext,
         generations: std::collections::BTreeMap<String, String>,
     ) -> Result<std::collections::BTreeMap<String, String>, String> {
-        Self::read_sessions(context, generations, Duration::ZERO)
+        Self::read_sessions(context, generations, BUSY_WAIT)
     }
 
-    /// Like the turn ledger read in revocation, this runs outside the social
-    /// gate. Let SQLite finish a concurrent WAL recovery before inspecting it.
-    pub(crate) fn revocation_sessions(
+    /// Non-blocking sibling for callers holding `locks/social-v2.lock`. Fails closed with
+    /// zero SQLite busy wait rather than queuing social writers behind storage locks.
+    pub(crate) fn try_live_sessions(
         context: &RuntimeContext,
         generations: std::collections::BTreeMap<String, String>,
     ) -> Result<std::collections::BTreeMap<String, String>, String> {
-        Self::read_sessions(context, generations, BUSY_WAIT)
+        Self::read_sessions(context, generations, Duration::ZERO)
     }
 
     fn read_sessions(
@@ -1843,5 +1883,52 @@ mod tests {
         drop(conn);
         assert!(assistant_texts(&context, "group:1", (0, 0)).is_err(), "assistant_texts must fail closed on unsupported user_version");
         assert!(last_call(&context, "group:1", "g1").is_err(), "last_call must fail closed on unsupported user_version");
+    }
+
+    #[test]
+    fn live_sessions_waits_for_concurrent_writer_while_try_live_sessions_fails_closed() {
+        let root = std::env::temp_dir().join(format!(
+            "her-store-busy-{}",
+            crate::turn_ledger::mint_id("")
+        ));
+        let fixture = runtime_fixture(
+            root,
+            &json!({"consoleToken": "fixture-console"}),
+            &json!({
+                "model": "http://127.0.0.1:2",
+                "onebot": "http://127.0.0.1:3",
+            }),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        let token = "tok-1";
+        let generation = crate::social_state::generation(token);
+        seed_session(&context, "group:1", "sess-1", token);
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lock_ctx = context.clone();
+        let holder = std::thread::spawn(move || {
+            let conn = open_write_connection(&lock_ctx).unwrap();
+            conn.execute_batch(
+                "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; DELETE FROM sessions WHERE 0;",
+            )
+            .unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            conn.execute_batch("COMMIT;").unwrap();
+            drop(conn);
+        });
+        locked_rx.recv().unwrap();
+
+        let gens = std::collections::BTreeMap::from([("group:1".to_string(), generation)]);
+        assert!(
+            Store::try_live_sessions(&context, gens.clone()).is_err(),
+            "zero-wait session read must fail closed while an exclusive lock is held"
+        );
+        release_tx.send(()).unwrap();
+        let sessions = Store::live_sessions(&context, gens).unwrap();
+        assert_eq!(sessions.get("group:1").map(String::as_str), Some("sess-1"));
+        holder.join().unwrap();
     }
 }

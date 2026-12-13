@@ -1158,14 +1158,14 @@ pub(crate) fn live_sessions(context: &RuntimeContext) -> Result<BTreeMap<String,
     let doc = ConversationState::for_runtime(context)
         .read_document()
         .map_err(|(_, message)| message)?;
-    sessions_for(context, &doc)
+    crate::harness::store::Store::live_sessions(context, doc.session_generations()?)
 }
 
 fn sessions_for(
     context: &RuntimeContext,
     doc: &SocialDocument,
 ) -> Result<BTreeMap<String, String>, String> {
-    crate::harness::store::Store::live_sessions(context, doc.session_generations()?)
+    crate::harness::store::Store::try_live_sessions(context, doc.session_generations()?)
 }
 
 pub(crate) fn token(context: &RuntimeContext, key: &str) -> Result<Option<String>, SocialError> {
@@ -2577,7 +2577,7 @@ pub(crate) fn reset_stopped_sessions(context: &RuntimeContext) -> Result<usize, 
     let doc = state.read_document().map_err(|(_, error)| error)?;
     let generations = doc.session_generations()?;
     let count = generations.len();
-    crate::harness::store::Store::live_sessions(context, generations)?;
+    crate::harness::store::Store::try_live_sessions(context, generations)?;
     if count == 0 {
         return Ok(0);
     }
@@ -3106,7 +3106,7 @@ fn candidate_keys(
             match doc.session_generations() {
                 Ok(generations) => {
                     inventory.owner_bound.extend(generations.keys().cloned());
-                    match crate::harness::store::Store::revocation_sessions(context, generations) {
+                    match crate::harness::store::Store::live_sessions(context, generations) {
                         Ok(sessions) => inventory.live = sessions,
                         Err(error) => failures.push(format!("读取会话失败：{error}")),
                     }
