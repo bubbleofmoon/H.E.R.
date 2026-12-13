@@ -744,7 +744,8 @@ fn identity_unavailable_alert_deduplicates_per_conv_session_epoch_and_generation
         sent.borrow_mut().push(format!("{key}|{text}"));
         true
     };
-    let scope = "identity-unavailable-dedupe-test";
+    let (_fix, context) = fixture_runtime("identity dedupe", "fixture");
+    let scope = &context;
     assert!(crate::briefing::alert_identity_unavailable_with(
         scope, "group:9", "sid-1", "epoch-1", 0, "no compact", &notify
     ));

@@ -27,20 +27,23 @@ const STATE_VERSION: u8 = 1;
 /// held and always dropped before `recovery_log::record`.
 static LAST_STATE_ERROR: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
 
+#[cfg(test)]
+pub(crate) fn retains_runtime_for_test(context: &crate::runtime::RuntimeContext) -> bool {
+    LAST_STATE_ERROR
+        .get()
+        .is_some_and(|map| map.lock().unwrap().contains_key(context.runtime_root()))
+}
+
 fn note_state_error(context: &RuntimeContext, err: &str) {
     let root = context.runtime_root().to_path_buf();
-    let should_record = {
-        let mut map = LAST_STATE_ERROR
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+    let should_record = context.with_cache(&LAST_STATE_ERROR, |local| &local.quota, |map| {
         if map.get(&root).is_some_and(|prev| prev == err) {
             false
         } else {
             map.insert(root, err.to_string());
             true
         }
-    };
+    }).unwrap_or(false);
     if should_record {
         crate::recovery_log::record(
             context,
@@ -54,11 +57,13 @@ fn note_state_error(context: &RuntimeContext, err: &str) {
 }
 
 fn clear_state_error(context: &RuntimeContext) {
-    let Some(lock) = LAST_STATE_ERROR.get() else {
-        return;
-    };
-    let mut map = lock.lock().unwrap_or_else(|p| p.into_inner());
-    map.remove(context.runtime_root());
+    context.with_cache(
+        &LAST_STATE_ERROR,
+        |local| &local.quota,
+        |map| {
+            map.remove(context.runtime_root());
+        },
+    );
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

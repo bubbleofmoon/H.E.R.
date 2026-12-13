@@ -14,7 +14,7 @@ pub(crate) use crate::faithfulness_eval::{
 };
 use crate::runtime::RuntimeContext;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -85,7 +85,20 @@ pub(crate) struct ScenarioContext {
     onebot_url: String,
     workers: [tokio::task::AbortHandle; 2],
     pub(crate) alerts: crate::admin_alert::ScenarioAlerts,
+    pub(crate) caches: ScenarioCaches,
     pub(crate) writer: std::sync::OnceLock<Arc<crate::run_record::RunRecordWriter>>,
+}
+
+/// Each is a separate leaf mutex. Access only through RuntimeContext::with_cache.
+/// Perform notifications, I/O and awaits after releasing the cache lock.
+#[derive(Default)]
+pub(crate) struct ScenarioCaches {
+    pub routes: Mutex<HashMap<String, crate::harness::routes::RouteMemory>>,
+    pub blacklist: Mutex<HashMap<PathBuf, &'static str>>,
+    pub briefing: Mutex<HashSet<String>>,
+    pub crisis: Mutex<HashSet<String>>,
+    pub quota: Mutex<HashMap<PathBuf, String>>,
+    pub prompt_errors: Mutex<HashMap<&'static str, String>>,
 }
 
 impl ScenarioContext {
@@ -353,6 +366,7 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
         scenario: Arc::new(ScenarioContext {
             alerts,
             writer: Default::default(),
+            caches: Default::default(),
             workers: [model_worker, onebot_worker],
             model_url: format!("http://127.0.0.1:{model_port}"),
             onebot_url: format!("http://127.0.0.1:{onebot_port}"),
@@ -1709,6 +1723,183 @@ mod tests {
                 &ctx, &cfg, "late", "late"
             ));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scenario_frees_transient_state_without_touching_the_process() {
+        use crate::harness::routes::{self, ChainKey};
+        let parent = EvalRootGuard::create().unwrap();
+        let corpus = load_default_corpus().unwrap();
+        let (name, core, compact, names) = load_xiaojingyu_fixture();
+        let key = scenario_conversation_key(&corpus.scenarios[0]);
+        let chain = ChainKey {
+            conversation: key.clone(),
+            generation: "one".into(),
+            signature: "fixture".into(),
+        };
+        let now = std::time::Instant::now();
+        let (_ordinary, live) = test_context();
+        let sticky = |context: &RuntimeContext| {
+            routes::with_memory(context, |m| m.on_failover(&chain, 1, now))
+        };
+        let start =
+            |context: &RuntimeContext| routes::with_memory(context, |m| m.start(&chain, 2, now));
+        let claim = |context: &RuntimeContext, group: &str| {
+            crate::briefing::alert_identity_unavailable_with(
+                context,
+                group,
+                "sid",
+                "epoch",
+                0,
+                "fixture",
+                &|_, _| true,
+            )
+        };
+        sticky(&live);
+        assert!(claim(&live, &key));
+        let mut leaks = Vec::new();
+        let mut cases = Vec::new();
+        for i in 0..2 {
+            let servers = start_eval_servers().await.unwrap();
+            let dir = parent.path.join(format!("local-{i}"));
+            let (ctx, cfg, _) = setup_scenario_runtime(
+                &dir,
+                &corpus,
+                &corpus.scenarios[0],
+                &servers,
+                &name,
+                &core,
+                compact.as_deref(),
+                &names,
+            )
+            .unwrap();
+            let token = crate::social_state::ensure_or_rotate(&ctx, &key, false)
+                .ok()
+                .unwrap();
+            let refreshed = ctx.refreshed().unwrap();
+            assert_eq!(start(&ctx), 0);
+            sticky(&ctx);
+            assert_eq!(start(&refreshed), 1);
+            assert!(claim(&ctx, &key));
+            assert!(!claim(&refreshed, &key));
+            assert!(!crate::persona::wake_names(&ctx, &key).is_empty());
+            let mode_path = ctx.data_dir().join("mode.json");
+            let mode = std::fs::read(&mode_path).unwrap();
+            for invalid in [r#"{"mode":"closed-agent"}"#, "{"] {
+                std::fs::write(&mode_path, invalid).unwrap();
+                assert!(crate::persona::wake_names(&refreshed, &key).is_empty());
+            }
+            std::fs::write(&mode_path, mode).unwrap();
+            assert!(crate::activity::known_session_tokens(&refreshed).contains(&token));
+            assert!(!crate::activity::redact(&refreshed, &token).contains(&token));
+            crate::model_view::check_scenario_warnings(&ctx, &refreshed, &cfg);
+            let alert = crate::rules::CrisisMatch {
+                seq: 1,
+                sender: "test".to_owned(),
+                message: "synthetic".to_owned(),
+            };
+            assert!(crate::rules::maybe_notify_crisis_alert(
+                &ctx, &cfg, &key, "first", &alert,
+            ));
+            assert!(!crate::rules::maybe_notify_crisis_alert(
+                &refreshed, &cfg, &key, "first", &alert
+            ));
+            let path = ctx.data_dir().join(crate::quota_backoff::FILE);
+            std::fs::create_dir(&path).unwrap();
+            assert!(crate::quota_backoff::try_record_healthy_completion(&ctx, "local").is_err());
+            if i == 0 {
+                std::fs::remove_dir(&path).unwrap();
+                crate::quota_backoff::try_record_healthy_completion(&refreshed, "local").unwrap();
+            }
+            cases.push((servers, refreshed, cfg, token));
+        }
+        for (servers, retained, cfg, token) in cases {
+            let scope = Arc::downgrade(&servers.scenario);
+            servers.finish().await.unwrap();
+            assert!(scope.upgrade().is_none());
+            let ctx = &retained;
+            assert_eq!(start(ctx), 0);
+            assert!(!claim(ctx, "late"));
+            crate::model_view::with_blacklist(ctx, &cfg);
+            let _ = crate::persona::wake_names(ctx, &key);
+            assert!(crate::activity::known_session_tokens(ctx).contains(&token));
+            assert!(!crate::activity::redact(ctx, &token).contains(&token));
+            for (label, held) in [
+                ("routes", routes::retains_runtime_for_test(ctx)),
+                (
+                    "blacklist",
+                    crate::model_view::retains_runtime_for_test(ctx),
+                ),
+                ("tokens", crate::activity::retains_runtime_for_test(ctx)),
+                ("names", crate::persona::retains_runtime_for_test(ctx)),
+                ("briefing", crate::briefing::retains_runtime_for_test(ctx)),
+                ("crisis", crate::rules::retains_runtime_for_test(ctx)),
+                ("quota", crate::quota_backoff::retains_runtime_for_test(ctx)),
+            ] {
+                if held {
+                    leaks.push(label);
+                }
+            }
+        }
+        assert_eq!(start(&live), 1);
+        assert!(!claim(&live, &key));
+        assert!(
+            leaks.is_empty(),
+            "process retained disposable state: {leaks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scenario_keeps_sparse_recall_without_using_the_live_embedding_runner() {
+        let (_fixture, ordinary) = test_context();
+        let key = "group:101";
+        let query = "周末登山看日出以后我们去公园野餐和一起欣赏美丽的夕阳";
+        let db = crate::memory::open_ready_for_runtime(&ordinary).unwrap();
+        let id = crate::memory::write_memory(
+            &db,
+            &crate::memory::MemoryInput {
+                owner_type: "session",
+                owner_id: key,
+                scope: "group",
+                kind: "fact",
+                subject: None,
+                content: query,
+                tags: None,
+                source: "fixture",
+                importance: 0.5,
+            },
+        )
+        .unwrap();
+        // Reuse the prepared fixture without a restore guard during inference.
+        // Count synchronous selection, independent of worker scheduling.
+        let store = crate::memory::MemoryStore::from_connection(db, None);
+        let probe = crate::memory::install_fixture_embedding_loader(&ordinary, || None);
+        let check = |ctx: &RuntimeContext| {
+            let reader = store.for_reader(key);
+            let hits = crate::memory::recall(&reader, query, Some((ctx, query)), 5, &[]).unwrap();
+            assert!(hits.iter().any(|hit| hit.id == id));
+        };
+        let servers = start_eval_servers().await.unwrap();
+        let mut local = ordinary.clone();
+        local.scenario = Some(Arc::downgrade(&servers.scenario));
+        check(&local);
+        check(&local.refreshed().unwrap());
+        servers.finish().await.unwrap();
+        check(&local);
+        assert_eq!(probe.lookups(), 0, "evaluation selected a process model");
+        check(&ordinary);
+        assert_eq!(probe.lookups(), 1);
+    }
+
+    #[tokio::test]
+    async fn scenario_never_clears_the_live_prompt_error() {
+        let (_fixture, live) = test_context();
+        let mut local = live.clone();
+        let servers = start_eval_servers().await.unwrap();
+        local.scenario = Some(Arc::downgrade(&servers.scenario));
+        crate::prompt_text::check_scenario_error_isolation(&live, &local);
+        servers.finish().await.unwrap();
+        crate::prompt_text::check_scenario_error_isolation(&live, &local);
     }
 
     fn load_xiaojingyu_fixture() -> (String, String, Option<String>, Vec<String>) {

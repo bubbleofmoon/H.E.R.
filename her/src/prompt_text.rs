@@ -69,35 +69,45 @@ pub(crate) fn text(cfg: &Value, key: &str) -> String {
 }
 
 /// Leaf lock recording the last secret-read failure logged per prompt setting key. Never held across I/O or other locks.
-fn secret_read_errors() -> &'static Mutex<HashMap<&'static str, String>> {
-    static ERRORS: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
-    ERRORS.get_or_init(|| Mutex::new(HashMap::new()))
+static ERRORS: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
+
+fn clear_secret_read_error(context: &crate::runtime::RuntimeContext, key: &'static str) {
+    context.with_cache(
+        &ERRORS,
+        |local| &local.prompt_errors,
+        |errors| {
+            errors.remove(key);
+        },
+    );
 }
 
-fn clear_secret_read_error(key: &'static str) {
-    let mut errors = secret_read_errors()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    errors.remove(key);
-}
-
-fn report_secret_read_error(key: &'static str, error: &str) {
-    let should_log = {
-        let mut errors = secret_read_errors()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+fn report_secret_read_error(context: &crate::runtime::RuntimeContext, key: &'static str, error: &str) {
+    let should_log = context.with_cache(&ERRORS, |local| &local.prompt_errors, |errors| {
         if errors.get(key).is_some_and(|prev| prev == error) {
             false
         } else {
             errors.insert(key, error.to_owned());
             true
         }
-    };
+    }).unwrap_or(false);
     if should_log {
         crate::safe_eprintln!(
             "[prompt_text] {key}: stored secrets unavailable ({error}); using compiled default"
         );
     }
+}
+
+#[cfg(test)]
+pub(crate) fn check_scenario_error_isolation(
+    ordinary: &crate::runtime::RuntimeContext,
+    local: &crate::runtime::RuntimeContext,
+) {
+    const KEY: &str = "test.scenario.private";
+    report_secret_read_error(ordinary, KEY, "ordinary");
+    report_secret_read_error(local, KEY, "disposable");
+    clear_secret_read_error(local, KEY);
+    let kept = ERRORS.get().unwrap().lock().unwrap().remove(KEY);
+    assert_eq!(kept.as_deref(), Some("ordinary"));
 }
 
 fn visible_text(text: &str, credentials: &[String]) -> Option<String> {
@@ -120,11 +130,11 @@ pub(crate) fn model_text(context: &crate::runtime::RuntimeContext, cfg: &Value, 
     let mut bootstrap = crate::settings::bootstrap_credentials(cfg);
     let (mut credentials, hashes) = match crate::settings::route_redaction_material(context) {
         Ok(credentials) => {
-            clear_secret_read_error(setting.key);
+            clear_secret_read_error(context, setting.key);
             credentials
         }
         Err(error) => {
-            report_secret_read_error(setting.key, &error);
+            report_secret_read_error(context, setting.key, &error);
             bootstrap.extend(crate::settings::harness_credential(context));
             return visible_text(default, &bootstrap).unwrap_or_default();
         }

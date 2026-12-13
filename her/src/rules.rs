@@ -494,15 +494,28 @@ pub(crate) fn format_crisis_alert_body(key: &str, matched: &CrisisMatch) -> Stri
 /// Never held alongside any store gate, `.await`, or I/O.
 static CLAIMED_CRISIS_ALERTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
-fn claim_crisis_alert_slot(scope: &str, key: &str, dedupe_tag: &str) -> bool {
-    let mut claimed = CLAIMED_CRISIS_ALERTS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if claimed.len() >= 4096 {
-        claimed.clear();
-    }
-    claimed.insert(format!("{scope}\n{key}\n{dedupe_tag}"))
+#[cfg(test)]
+pub(crate) fn retains_runtime_for_test(context: &crate::runtime::RuntimeContext) -> bool {
+    let prefix = format!("{}\n", context.runtime_root().display());
+    CLAIMED_CRISIS_ALERTS
+        .get()
+        .is_some_and(|set| set.lock().unwrap().iter().any(|v| v.starts_with(&prefix)))
+}
+
+fn claim_crisis_alert_slot(context: &RuntimeContext, key: &str, dedupe_tag: &str) -> bool {
+    let scope = context.runtime_root().to_string_lossy();
+    context
+        .with_cache(
+            &CLAIMED_CRISIS_ALERTS,
+            |local| &local.crisis,
+            |claimed| {
+                if claimed.len() >= 4096 {
+                    claimed.clear();
+                }
+                claimed.insert(format!("{scope}\n{key}\n{dedupe_tag}"))
+            },
+        )
+        .unwrap_or(false)
 }
 
 /// Send one private administrator alert via `admin_alert` rate limiter when `rules.triggered.crisis`
@@ -517,8 +530,7 @@ pub(crate) fn maybe_notify_crisis_alert(
     if !crisis_enabled(cfg) || !crisis_alert_enabled(cfg) {
         return false;
     }
-    let scope = context.runtime_root().to_string_lossy();
-    if !claim_crisis_alert_slot(&scope, key, dedupe_tag) {
+    if !claim_crisis_alert_slot(context, key, dedupe_tag) {
         return false;
     }
     let body = format_crisis_alert_body(key, matched);
