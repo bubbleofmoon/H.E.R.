@@ -462,20 +462,34 @@ impl RouteMemory {
     }
 }
 
+static MEMORIES: OnceLock<Mutex<HashMap<String, RouteMemory>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn retains_runtime_for_test(context: &crate::runtime::RuntimeContext) -> bool {
+    MEMORIES
+        .get()
+        .is_some_and(|map| map.lock().unwrap().contains_key(&scope_of(context)))
+}
+
 /// The runtime a memory belongs to: the selected root, as the DSH chain keeps its failover state (`pipeline.rs`).
-pub(crate) fn scope_of(context: &RuntimeContext) -> String {
+fn scope_of(context: &RuntimeContext) -> String {
     context.runtime_root().to_string_lossy().to_string()
 }
 
-/// Runs `with` on the route memory of runtime `scope`, shared by every turn of this process. Nothing is durable: a
-/// restart starts every conversation on its first route.
-pub(crate) fn with_memory<T>(scope: &str, with: impl FnOnce(&mut RouteMemory) -> T) -> T {
-    static MEMORIES: OnceLock<Mutex<HashMap<String, RouteMemory>>> = OnceLock::new();
-    let mut memories = MEMORIES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    with(memories.entry(scope.to_string()).or_default())
+/// Failover memory is shared within a runtime. Once an evaluation ends, no
+/// route is sticky and a retained executor cannot authorize another failover.
+pub(crate) fn with_memory<T: Default>(
+    context: &RuntimeContext,
+    with: impl FnOnce(&mut RouteMemory) -> T,
+) -> T {
+    let scope = scope_of(context);
+    context
+        .with_cache(
+            &MEMORIES,
+            |local| &local.routes,
+            |memories| with(memories.entry(scope).or_default()),
+        )
+        .unwrap_or_default()
 }
 
 struct LoopbackOnlyResolver;
@@ -840,7 +854,7 @@ pub(crate) fn select_start(
         signature: route.signature(),
     };
     let len = route.routes.len();
-    route.start = with_memory(&scope_of(context), |memory| memory.start(&key, len, Instant::now()));
+    route.start = with_memory(context, |memory| memory.start(&key, len, Instant::now()));
 }
 
 fn parse_quota_header_values(
@@ -1430,7 +1444,6 @@ impl From<StepAbort> for ChainError {
 /// usage recording, and `model-chain` run-record emission.
 pub(crate) struct ChainExecutor {
     cfg: ChainConfig,
-    scope: String,
     memory_key: ChainKey,
     route_idx: usize,
     step: usize,
@@ -1449,7 +1462,6 @@ pub(crate) struct ChainExecutor {
 
 impl ChainExecutor {
     pub(crate) fn new(cfg: ChainConfig) -> Self {
-        let scope = scope_of(&cfg.context);
         let memory_key = ChainKey {
             conversation: cfg.key.clone(),
             generation: cfg.generation.clone(),
@@ -1459,7 +1471,6 @@ impl ChainExecutor {
         let stream_retried = !cfg.allow_stream_retry;
         Self {
             cfg,
-            scope,
             memory_key,
             route_idx,
             step: 0,
@@ -1495,7 +1506,9 @@ impl ChainExecutor {
 
     pub(crate) fn mark_completed(&self) {
         if self.cfg.use_failover_memory {
-            with_memory(&self.scope, |memory| memory.on_completed(&self.memory_key));
+            with_memory(&self.cfg.context, |memory| {
+                memory.on_completed(&self.memory_key)
+            });
         }
     }
 
@@ -1723,7 +1736,9 @@ impl ChainExecutor {
                     let next_route = self.cfg.allow_retries
                         && self.route_idx + 1 < self.cfg.route.routes.len()
                         && (!self.cfg.use_failover_memory
-                            || with_memory(&self.scope, |memory| memory.can_fail_over(&self.memory_key, now)));
+                            || with_memory(&self.cfg.context, |memory| {
+                                memory.can_fail_over(&self.memory_key, now)
+                            }));
                     let steps_left = if !self.cfg.allow_retries || remaining.is_zero() {
                         false
                     } else if self.cfg.track_steps {
@@ -1838,7 +1853,7 @@ impl ChainExecutor {
                                 &action,
                             );
                             if self.cfg.use_failover_memory {
-                                with_memory(&self.scope, |memory| {
+                                with_memory(&self.cfg.context, |memory| {
                                     memory.on_failover(&self.memory_key, next_idx, now)
                                 });
                             }
@@ -2391,10 +2406,12 @@ mod tests {
     fn harness_routes_each_runtime_has_its_own_memory() {
         let k = key("chain-1");
         let at = Instant::now();
-        with_memory("harness-routes-test-runtime-a", |memory| memory.on_failover(&k, 1, at));
-        assert_eq!(with_memory("harness-routes-test-runtime-a", |memory| memory.start(&k, 2, at)), 1);
+        let a = TestFixture::new("memory-a", json!({}), "");
+        let b = TestFixture::new("memory-b", json!({}), "");
+        with_memory(&a.context, |memory| memory.on_failover(&k, 1, at));
+        assert_eq!(with_memory(&a.context, |memory| memory.start(&k, 2, at)), 1);
         assert_eq!(
-            with_memory("harness-routes-test-runtime-b", |memory| memory.start(&k, 2, at)),
+            with_memory(&b.context, |memory| memory.start(&k, 2, at)),
             0,
             "another runtime, or this one after a restart, starts on the first route"
         );
