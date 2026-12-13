@@ -226,7 +226,13 @@ fn folder(target: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn check_target(target: &Path) -> Result<(), Failure> {
+#[derive(Clone, Copy)]
+enum Retry {
+    Transient,
+    Never,
+}
+
+fn check_target(target: &Path, retry: Retry) -> Result<(), Failure> {
     let deadline = Instant::now() + Duration::from_millis(500);
     loop {
         match fs::symlink_metadata(target) {
@@ -237,7 +243,11 @@ fn check_target(target: &Path) -> Result<(), Failure> {
                 ))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) if transient(&error) && Instant::now() < deadline => {
+            Err(error)
+                if matches!(retry, Retry::Transient)
+                    && transient(&error)
+                    && Instant::now() < deadline =>
+            {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(error) => {
@@ -255,6 +265,7 @@ pub(crate) struct Staged {
     temp: PathBuf,
     target: PathBuf,
     published: bool,
+    retry: Retry,
 }
 
 /// Write `input` to a new sibling temporary file and fsync it. `unix_mode` sets the temporary
@@ -284,7 +295,27 @@ pub(crate) fn stage_with(
     input: &mut dyn Read,
     open: impl FnOnce(&Path) -> io::Result<File>,
 ) -> Result<Staged, Failure> {
-    check_target(target)?;
+    stage_using(target, input, open, Retry::Transient)
+}
+
+/// Plain file publication while holding authority. A sharing conflict must
+/// release the caller's gates before any retry, including during staging.
+pub(crate) fn stage_once(target: &Path, input: &mut dyn Read) -> Result<Staged, Failure> {
+    stage_using(
+        target,
+        input,
+        |temp| OpenOptions::new().write(true).create_new(true).open(temp),
+        Retry::Never,
+    )
+}
+
+fn stage_using(
+    target: &Path,
+    input: &mut dyn Read,
+    open: impl FnOnce(&Path) -> io::Result<File>,
+    retry: Retry,
+) -> Result<Staged, Failure> {
+    check_target(target, retry)?;
     let name = target
         .file_name()
         .ok_or_else(|| Failure::Refused("guarded file has no name".into()))?
@@ -300,6 +331,7 @@ pub(crate) fn stage_with(
         temp,
         target: target.to_path_buf(),
         published: false,
+        retry,
     };
     let written = io::copy(input, &mut file)
         .map_err(io_failure("temp/write"))
@@ -318,7 +350,8 @@ impl Staged {
     }
 
     /// Replace the target, then fsync its folder. `before_each` runs before every attempt and its
-    /// refusal is never retried; only Windows access/sharing/lock violations retry, for at most one second.
+    /// refusal is never retried; normal staging retries only Windows access/sharing/lock violations for up to one second.
+    /// A file opened by `stage_once` is attempted only once.
     pub(crate) fn commit(
         mut self,
         before_each: &mut dyn FnMut() -> Result<(), String>,
@@ -326,10 +359,15 @@ impl Staged {
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
             before_each().map_err(Failure::Refused)?;
-            check_target(&self.target)?;
-            match step("leaf/replace").and_then(|()| replace(&self.temp, &self.target)) {
+            check_target(&self.target, self.retry)?;
+            match step("leaf/replace").and_then(|()| replace(&self.temp, &self.target, self.retry))
+            {
                 Ok(()) => break,
-                Err(error) if transient(&error) && Instant::now() < deadline => {
+                Err(error)
+                    if matches!(self.retry, Retry::Transient)
+                        && transient(&error)
+                        && Instant::now() < deadline =>
+                {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => {
@@ -341,10 +379,15 @@ impl Staged {
             }
         }
         self.published = true;
-        step("dir/sync")
-            .and_then(|()| sync_directory(folder(&self.target)))
-            .map_err(io_failure("dir/sync"))
+        sync_parent(&self.target)
     }
+}
+
+/// Retry the durability barrier after a replacement whose result was uncertain.
+pub(crate) fn sync_parent(target: &Path) -> Result<(), Failure> {
+    step("dir/sync")
+        .and_then(|()| sync_directory(folder(target)))
+        .map_err(io_failure("dir/sync"))
 }
 
 impl Drop for Staged {
@@ -379,7 +422,7 @@ pub(crate) fn transient(error: &io::Error) -> bool {
 }
 
 #[cfg(windows)]
-fn replace(temp: &Path, target: &Path) -> io::Result<()> {
+fn replace(temp: &Path, target: &Path, retry: Retry) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -398,17 +441,18 @@ fn replace(temp: &Path, target: &Path) -> io::Result<()> {
         return Ok(());
     }
     let error = io::Error::last_os_error();
-    if error.raw_os_error() != Some(5) {
+    if matches!(retry, Retry::Never) || error.raw_os_error() != Some(5) {
         return Err(error);
     }
     // ERROR_ACCESS_DENIED: std's rename retries with POSIX-semantics replacement, which succeeds
     // while readers that allow deletion still hold the old file. This path has no write-through
     // and also replaces a read-only target.
+    step("leaf/fallback")?;
     fs::rename(temp, target)
 }
 
 #[cfg(not(windows))]
-fn replace(temp: &Path, target: &Path) -> io::Result<()> {
+fn replace(temp: &Path, target: &Path, _retry: Retry) -> io::Result<()> {
     fs::rename(temp, target)
 }
 
@@ -644,6 +688,33 @@ mod tests {
         fn drop(&mut self) {
             STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stage_once_keeps_a_read_only_target_on_access_denied() {
+        let dir = temp_dir("one-attempt");
+        let target = dir.path().join("old.json");
+        fs::write(&target, b"old").unwrap();
+        let original = fs::metadata(&target).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&target, locked).unwrap();
+        let staged = stage_once(&target, &mut &b"new"[..]).unwrap();
+        let hook = Hook::set(|step| {
+            if step == "leaf/fallback" {
+                return Err(io::Error::other("unexpected second rename"));
+            }
+            Ok(())
+        });
+        let result = staged.commit(&mut || Ok(()));
+        drop(hook);
+        fs::set_permissions(&target, original).unwrap();
+        assert!(
+            matches!(result, Err(Failure::Io { class: "leaf/replace", error }) if error.raw_os_error() == Some(5))
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(temps(dir.path()).is_empty());
     }
 
     #[test]

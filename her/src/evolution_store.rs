@@ -1007,7 +1007,7 @@ pub(crate) fn with_write_tx_at_root<T>(
 fn insert_raw_ledger_entry_in_tx(
     tx: &Transaction<'_>,
     entry: &LedgerEntry,
-) -> Result<(), Failure> {
+) -> Result<usize, Failure> {
     let gate_json = entry
         .gate_summary
         .as_ref()
@@ -1044,8 +1044,7 @@ fn insert_raw_ledger_entry_in_tx(
             gate_json,
         ],
     )
-    .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-    Ok(())
+    .map_err(|e| db_err(503, STORAGE_ERROR, e))
 }
 
 fn insert_raw_rejection_in_tx(
@@ -1057,21 +1056,25 @@ fn insert_raw_rejection_in_tx(
         params![rej.target_id, rej.edit_fingerprint],
     )
     .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-    tx.execute(
-        "INSERT INTO ledger_recent_rejections(
+    let inserted = tx
+        .execute(
+            "INSERT INTO ledger_recent_rejections(
             target_id, edit_fingerprint, problem_tag, status, created_at_ms, entry_id, model_route
         ) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            rej.target_id,
-            rej.edit_fingerprint,
-            rej.problem_tag,
-            rej.status.as_str(),
-            rej.created_at_ms,
-            rej.entry_id,
-            rej.model_route,
-        ],
-    )
-    .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+            params![
+                rej.target_id,
+                rej.edit_fingerprint,
+                rej.problem_tag,
+                rej.status.as_str(),
+                rej.created_at_ms,
+                rej.entry_id,
+                rej.model_route,
+            ],
+        )
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    if inserted != 1 {
+        return Err(fail(503, DAMAGED_ERROR));
+    }
     Ok(())
 }
 
@@ -1097,6 +1100,50 @@ pub(crate) fn insert_ledger_entry_in_tx(
     tx: &Transaction<'_>,
     input: NewLedgerEntry,
 ) -> Result<LedgerEntry, Failure> {
+    insert_outcome_through(tx, input, i64::MAX)
+}
+
+/// Capture the rejection window in the same transaction as a publication.
+/// The sequence is monotonic even when pruning removes the last entry.
+pub(crate) fn rejection_ceiling(tx: &Transaction<'_>) -> Result<i64, Failure> {
+    tx.query_row(
+        "SELECT COALESCE(MAX(seq),0) FROM ledger_recent_rejections",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| db_err(503, STORAGE_ERROR, e))
+}
+
+pub(crate) fn reserve_ledger_id_in_tx(tx: &Transaction<'_>) -> Result<String, Failure> {
+    let id_num = next_counter_in_tx(tx, META_NEXT_LEDGER_ID)?;
+    let id = format!("el{id_num}");
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM ledger_entries WHERE id=?1)",
+            [&id],
+            |r| r.get(0),
+        )
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    if exists {
+        return Err(fail(503, DAMAGED_ERROR));
+    }
+    Ok(id)
+}
+
+pub(crate) fn insert_outcome_through(
+    tx: &Transaction<'_>,
+    input: NewLedgerEntry,
+    last_rejection: i64,
+) -> Result<LedgerEntry, Failure> {
+    insert_outcome_with_id(tx, None, input, last_rejection)
+}
+
+pub(crate) fn insert_outcome_with_id(
+    tx: &Transaction<'_>,
+    reserved_id: Option<&str>,
+    input: NewLedgerEntry,
+    last_rejection: i64,
+) -> Result<LedgerEntry, Failure> {
     let target_id = input.target_id.trim().to_string();
     if target_id.is_empty() {
         return Err(fail(400, "target_id is required"));
@@ -1121,8 +1168,14 @@ pub(crate) fn insert_ledger_entry_in_tx(
         input.model_id.trim().to_string()
     };
 
-    let id_num = next_counter_in_tx(tx, META_NEXT_LEDGER_ID)?;
-    let id = format!("el{id_num}");
+    let id = match reserved_id {
+        Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+        Some(_) => return Err(fail(503, DAMAGED_ERROR)),
+        None => {
+            let id_num = next_counter_in_tx(tx, META_NEXT_LEDGER_ID)?;
+            format!("el{id_num}")
+        }
+    };
     let round = match input.round {
         Some(r) if r > 0 => r,
         _ => {
@@ -1162,7 +1215,9 @@ pub(crate) fn insert_ledger_entry_in_tx(
         gate_summary: input.gate_summary,
     };
 
-    insert_raw_ledger_entry_in_tx(tx, &entry)?;
+    if insert_raw_ledger_entry_in_tx(tx, &entry)? != 1 {
+        return Err(fail(503, DAMAGED_ERROR));
+    }
 
     if matches!(entry.status, LedgerStatus::Rejected | LedgerStatus::Reverted)
         && !entry.edit_fingerprint.is_empty()
@@ -1181,10 +1236,23 @@ pub(crate) fn insert_ledger_entry_in_tx(
         )?;
     } else if entry.status == LedgerStatus::Accepted && !entry.edit_fingerprint.is_empty() {
         tx.execute(
-            "DELETE FROM ledger_recent_rejections WHERE target_id=?1 AND edit_fingerprint=?2",
-            params![entry.target_id, entry.edit_fingerprint],
+            "DELETE FROM ledger_recent_rejections WHERE target_id=?1 AND edit_fingerprint=?2 AND seq<=?3",
+            params![entry.target_id, entry.edit_fingerprint, last_rejection],
         )
         .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        let remaining: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM ledger_recent_rejections
+                    WHERE target_id=?1 AND edit_fingerprint=?2 AND seq<=?3
+                )",
+                params![entry.target_id, entry.edit_fingerprint, last_rejection],
+                |r| r.get(0),
+            )
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        if remaining {
+            return Err(fail(503, DAMAGED_ERROR));
+        }
     }
 
     prune_ledger_in_tx(tx)?;
@@ -1234,18 +1302,19 @@ pub(crate) fn accepted_rounds_count(context: &RuntimeContext, target_id: &str) -
     with_read_at_root(
         context.runtime_root(),
         || 0usize,
-        |conn| {
-            let count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM ledger_entries WHERE target_id=?1 AND status='accepted'",
-                    [target_id],
-                    |r| r.get(0),
-                )
-                .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-            Ok(count.max(0) as usize)
-        },
+        |conn| accepted_rounds(conn, target_id),
     )
     .unwrap_or(0)
+}
+
+pub(crate) fn accepted_rounds(conn: &Connection, target_id: &str) -> Result<usize, Failure> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM ledger_entries WHERE target_id=?1 AND status='accepted'",
+        [target_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .map_err(|e| db_err(503, STORAGE_ERROR, e))
+    .and_then(|count| usize::try_from(count).map_err(|_| fail(503, DAMAGED_ERROR)))
 }
 
 fn row_to_ledger_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerEntry> {
@@ -1870,7 +1939,7 @@ fn upsert_suggestion_value_in_tx(
     tx: &Transaction<'_>,
     suggestion: &Value,
     replace_existing: bool,
-) -> Result<(), Failure> {
+) -> Result<usize, Failure> {
     let id = suggestion
         .get("id")
         .and_then(Value::as_str)
@@ -1909,7 +1978,7 @@ fn upsert_suggestion_value_in_tx(
                 payload_json=excluded.payload_json",
             params![id, persona_id, status, mode, created_at_ms, payload_json],
         )
-        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))
     } else {
         tx.execute(
             "INSERT OR IGNORE INTO persona_suggestions(
@@ -1917,9 +1986,8 @@ fn upsert_suggestion_value_in_tx(
              ) VALUES(?1,?2,?3,?4,?5,?6)",
             params![id, persona_id, status, mode, created_at_ms, payload_json],
         )
-        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))
     }
-    Ok(())
 }
 
 fn prune_suggestions_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
@@ -1930,28 +1998,16 @@ fn prune_suggestions_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
         if count <= SUGGESTIONS_MAX as i64 {
             break;
         }
-        let non_pending_seq: Option<i64> = tx
+        // An activation may have reached personas.json before its final commit.
+        // Keep the reservation even when every other suggestion is pending.
+        let seq: i64 = tx
             .query_row(
-                "SELECT seq FROM persona_suggestions WHERE status != 'pending' ORDER BY seq ASC LIMIT 1",
+                "SELECT seq FROM persona_suggestions WHERE status != 'publishing'
+                 ORDER BY (status = 'pending'), seq LIMIT 1",
                 [],
                 |r| r.get(0),
             )
-            .optional()
             .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-        let target_seq = match non_pending_seq {
-            Some(seq) => Some(seq),
-            None => tx
-                .query_row(
-                    "SELECT seq FROM persona_suggestions ORDER BY seq ASC LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| db_err(503, STORAGE_ERROR, e))?,
-        };
-        let Some(seq) = target_seq else {
-            break;
-        };
         tx.execute("DELETE FROM persona_suggestions WHERE seq=?1", [seq])
             .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
     }
@@ -2048,6 +2104,160 @@ pub(crate) fn find_persona_suggestion(
     )
 }
 
+/// Prepared after the initial lookup and before acquiring fresh authority.
+/// Under the persona writer use only short, zero-wait leaf transactions.
+/// The library replacement happens between transactions, never inside one.
+pub(crate) struct ManualDecisions(Connection);
+
+/// The archive verifier operates only on a private read-only copy. Older
+/// snapshots can predate the suggestions table. Never migrate them here.
+pub(crate) fn snapshot_has_publication(db: &Connection) -> Result<bool, String> {
+    let table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='persona_suggestions' COLLATE NOCASE)",
+        [], |row| row.get(0)
+    ).map_err(|_| DAMAGED_ERROR.to_owned())?;
+    if !table {
+        return Ok(false);
+    }
+    has_publication(db).map_err(|_| DAMAGED_ERROR.to_owned())
+}
+
+pub(crate) fn snapshot_publication_receipts(db: &Connection) -> Result<Option<(String, String)>, String> {
+    if !snapshot_has_publication(db)? {
+        return Ok(None);
+    }
+    let mut stmt = db
+        .prepare("SELECT payload_json FROM persona_suggestions WHERE status='publishing' LIMIT 2")
+        .map_err(|_| DAMAGED_ERROR.to_owned())?;
+    let mut rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|_| DAMAGED_ERROR.to_owned())?;
+    let Some(raw) = rows
+        .next()
+        .transpose()
+        .map_err(|_| DAMAGED_ERROR.to_owned())?
+    else {
+        return Ok(None);
+    };
+    if rows.next().is_some() {
+        return Err(DAMAGED_ERROR.to_owned());
+    }
+    let payload: Value =
+        serde_json::from_str(&raw).map_err(|_| DAMAGED_ERROR.to_owned())?;
+    let pub_obj = payload
+        .get("publication")
+        .and_then(Value::as_object)
+        .ok_or_else(|| DAMAGED_ERROR.to_owned())?;
+    let token = pub_obj
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DAMAGED_ERROR.to_owned())?;
+    let previous = pub_obj
+        .get("previous")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != token)
+        .ok_or_else(|| DAMAGED_ERROR.to_owned())?;
+    Ok(Some((token.to_owned(), previous.to_owned())))
+}
+
+fn has_publication(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM persona_suggestions WHERE status='publishing')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+impl ManualDecisions {
+    pub(crate) fn open(context: &RuntimeContext) -> Result<Self, Failure> {
+        let path = validate_db_and_sidecars(context.runtime_root(), PathIntent::WriteFile)?;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        conn.busy_timeout(Duration::ZERO)
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        if version != SCHEMA_VERSION || !mode.eq_ignore_ascii_case("wal") {
+            return Err(fail(503, STORAGE_ERROR));
+        }
+        conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        Ok(Self(conn))
+    }
+
+    pub(crate) fn has_publication(&self) -> Result<bool, Failure> {
+        has_publication(&self.0).map_err(|e| db_err(503, STORAGE_ERROR, e))
+    }
+
+    pub(crate) fn commit<T>(
+        &mut self,
+        change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        let result = change(&tx)?;
+        tx.commit().map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        Ok(result)
+    }
+}
+
+/// The index columns used by competing writers and pruning must agree with
+/// the proposal we evaluated, as well as the full stored payload.
+pub(crate) fn decision_row_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    persona: &str,
+    status: &str,
+) -> Result<Option<Value>, Failure> {
+    let raw: Option<String> = tx.query_row(
+        "SELECT payload_json FROM persona_suggestions WHERE id=?1 AND persona_id=?2 AND status=?3",
+        params![id, persona, status],
+        |r| r.get(0),
+    ).optional().map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    raw.map(|s| serde_json::from_str(&s).map_err(|_| fail(503, DAMAGED_ERROR)))
+        .transpose()
+}
+
+pub(crate) fn publishing_suggestion_tx(tx: &Transaction<'_>) -> Result<Option<Value>, Failure> {
+    let mut stmt = tx
+        .prepare("SELECT id,persona_id,payload_json FROM persona_suggestions WHERE status='publishing' LIMIT 2")
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    let mut rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    let Some((id, persona_id, raw)) = rows
+        .next()
+        .transpose()
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?
+    else {
+        return Ok(None);
+    };
+    if rows.next().is_some() {
+        return Err(fail(503, DAMAGED_ERROR));
+    }
+    let item: Value = serde_json::from_str(&raw).map_err(|_| fail(503, DAMAGED_ERROR))?;
+    if item["id"] != id || item["personaId"] != persona_id {
+        return Err(fail(503, DAMAGED_ERROR));
+    }
+    Ok(Some(item))
+}
+
 pub(crate) fn mutate_persona_suggestions<T>(
     context: &RuntimeContext,
     f: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
@@ -2064,7 +2274,10 @@ pub(crate) fn insert_new_suggestion_tx(
     if let Some(obj) = suggestion.as_object_mut() {
         obj.insert("id".to_string(), Value::String(id));
     }
-    upsert_suggestion_value_in_tx(tx, &suggestion, true)?;
+    // A stale counter on import must never replace an existing decision.
+    if upsert_suggestion_value_in_tx(tx, &suggestion, false)? != 1 {
+        return Err(fail(503, DAMAGED_ERROR));
+    }
     prune_suggestions_in_tx(tx)?;
     Ok(suggestion)
 }
@@ -2090,7 +2303,10 @@ pub(crate) fn load_suggestion_tx(
 }
 
 pub(crate) fn save_suggestion_tx(tx: &Transaction<'_>, suggestion: &Value) -> Result<(), Failure> {
-    upsert_suggestion_value_in_tx(tx, suggestion, true)
+    if upsert_suggestion_value_in_tx(tx, suggestion, true)? != 1 {
+        return Err(fail(503, DAMAGED_ERROR));
+    }
+    Ok(())
 }
 
 pub(crate) fn is_persona_auto_paused_tx(
