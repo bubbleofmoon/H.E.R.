@@ -2262,9 +2262,29 @@ fn verify_payload_with_limits(
         if name == "evolution.db"
             && !matches!(verification, Verification::Restore { memory_only: true })
         {
-            has_publication = crate::evolution_store::snapshot_has_publication(&db)?;
-            if has_publication && !manifest.files.contains_key(PERSONA_LIBRARY) {
-                return Err("unfinished persona approval needs its library, resolve the approval before backing up without state".into());
+            if let Some((token, previous)) =
+                crate::evolution_store::snapshot_publication_receipts(&db)?
+            {
+                has_publication = true;
+                if !manifest.files.contains_key(PERSONA_LIBRARY) {
+                    return Err("unfinished persona approval needs its library, resolve the approval before backing up without state".into());
+                }
+                let library_entry = archive
+                    .by_name(PERSONA_LIBRARY)
+                    .map_err(|e| format!("backup persona library verification: {e}"))?;
+                let library_bytes = read_bounded_zip_entry(
+                    library_entry,
+                    limits.max_total_bytes,
+                    "backup persona library",
+                )?;
+                let library_doc: serde_json::Value = serde_json::from_slice(&library_bytes)
+                    .map_err(|_| "backup persona library is not valid JSON".to_string())?;
+                let receipt = library_doc
+                    .get("lastManualApproval")
+                    .and_then(serde_json::Value::as_str);
+                if receipt != Some(token.as_str()) && receipt != Some(previous.as_str()) {
+                    return Err("unfinished persona approval does not match the archived library receipt".into());
+                }
             }
         }
         if let Some(raw) = config.as_ref().filter(|_| name == "settings.db") {
@@ -3865,10 +3885,23 @@ mod tests {
 
     fn approval_store(fixture: &Fixture, status: &str) {
         let db = Connection::open(fixture.0.join("data/evolution.db")).unwrap();
-        db.execute("CREATE TABLE persona_suggestions(status TEXT)", [])
-            .unwrap();
-        db.execute("INSERT INTO persona_suggestions VALUES(?1)", [status])
-            .unwrap();
+        db.execute(
+            "CREATE TABLE persona_suggestions(status TEXT, payload_json TEXT)",
+            [],
+        )
+        .unwrap();
+        let payload = json!({
+            "publication": {
+                "token": "fixture-approval",
+                "previous": "fixture-base"
+            }
+        })
+        .to_string();
+        db.execute(
+            "INSERT INTO persona_suggestions VALUES(?1, ?2)",
+            rusqlite::params![status, payload],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -3877,7 +3910,8 @@ mod tests {
             let f = approval_fixture(change, true);
             let library = f.0.join("data/personas.json");
             if change != "create" {
-                fs::write(&library, r#"{"active":1}"#).unwrap();
+                fs::write(&library, r#"{"active":1,"lastManualApproval":"fixture-approval"}"#)
+                    .unwrap();
             }
             let scratch_name = if change == "database" {
                 "memory.db"
@@ -3903,7 +3937,11 @@ mod tests {
                     if change == "database" {
                         approval_store(&f, "publishing");
                     } else {
-                        fs::write(&library, r#"{"active":2}"#).unwrap();
+                        fs::write(
+                            &library,
+                            r#"{"active":2,"lastManualApproval":"fixture-approval"}"#,
+                        )
+                        .unwrap();
                     }
                 }
                 Ok(())
@@ -3941,6 +3979,39 @@ mod tests {
                 .execute("UPDATE persona_suggestions SET status='approved'", [])
                 .unwrap();
             super::create(&ctx, &|| Ok(())).unwrap();
+        }
+    }
+
+    #[test]
+    fn approval_snapshot_refuses_unrelated_or_missing_library_receipt() {
+        for receipt in ["", "unrelated-receipt"] {
+            let f = approval_fixture("receipt-mismatch", true);
+            approval_store(&f, "publishing");
+            let doc = if receipt.is_empty() {
+                json!({"active": 1})
+            } else {
+                json!({"active": 1, "lastManualApproval": receipt})
+            };
+            fs::write(f.0.join("data/personas.json"), doc.to_string()).unwrap();
+            let ctx = f.context();
+            let err = super::create(&ctx, &|| Ok(())).unwrap_err();
+            assert!(err.contains("archived library receipt"), "{err}");
+            super::create_pre_restore_scoped(&ctx, true, &|| Ok(())).unwrap();
+        }
+        for valid in ["fixture-base", "fixture-approval"] {
+            let f = approval_fixture("receipt-valid", true);
+            approval_store(&f, "publishing");
+            fs::write(
+                f.0.join("data/personas.json"),
+                json!({"active": 1, "lastManualApproval": valid}).to_string(),
+            )
+            .unwrap();
+            let archive = super::create(&f.context(), &|| Ok(())).unwrap();
+            assert!(
+                super::verify_archive_for_restore(&archive, true)
+                    .unwrap()
+                    .has_publication
+            );
         }
     }
 

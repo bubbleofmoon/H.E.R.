@@ -7,7 +7,8 @@ use super::{
 };
 use crate::evolution_ledger::{LedgerStatus, NewLedgerEntry};
 use crate::evolution_store::{
-    insert_outcome_through, publishing_suggestion_tx, rejection_ceiling, ManualDecisions,
+    insert_outcome_with_id, publishing_suggestion_tx, rejection_ceiling, reserve_ledger_id_in_tx,
+    ManualDecisions,
 };
 use crate::persona::{self, Authority, LibraryWriter};
 use crate::runtime::RuntimeContext;
@@ -20,6 +21,7 @@ struct Publication {
     token: String,
     previous: String,
     last_rejection: i64,
+    ledger_id: String,
     approved: Value,
     ledger: NewLedgerEntry,
 }
@@ -56,11 +58,12 @@ fn require_exact(tx: &Transaction<'_>, expected: &Value) -> Result<(), Failure> 
 fn finalize(
     tx: &Transaction<'_>,
     item: &Value,
+    ledger_id: Option<&str>,
     ledger: NewLedgerEntry,
     last_rejection: i64,
 ) -> Result<(), Failure> {
     save_suggestion_tx(tx, item)?;
-    insert_outcome_through(tx, ledger, last_rejection)?;
+    insert_outcome_with_id(tx, ledger_id, ledger, last_rejection)?;
     Ok(())
 }
 
@@ -98,6 +101,7 @@ fn recover_tx(tx: &Transaction<'_>, writer: &LibraryWriter<'_>) -> Result<Option
         || claim.token.is_empty()
         || claim.previous.is_empty()
         || claim.previous == claim.token
+        || claim.ledger_id.is_empty()
         || claim.approved["id"] != row["id"]
         || claim.approved["personaId"] != row["personaId"]
         || claim.approved["status"] != "approved"
@@ -113,7 +117,13 @@ fn recover_tx(tx: &Transaction<'_>, writer: &LibraryWriter<'_>) -> Result<Option
     }
     let receipt = &writer.doc["lastManualApproval"];
     if receipt == &claim.token {
-        finalize(tx, &claim.approved, claim.ledger, claim.last_rejection)?;
+        finalize(
+            tx,
+            &claim.approved,
+            Some(&claim.ledger_id),
+            claim.ledger,
+            claim.last_rejection,
+        )?;
         Ok(Some(claim.approved))
     } else if receipt == &claim.previous {
         // Only an unpublished claim retains the exact prior receipt. Ordinary
@@ -160,8 +170,10 @@ pub(super) fn read(
                     let recovered = recover(&mut store, writer, Some(&item))?.ok_or_else(retry)?;
                     let id = recovered["personaId"].as_str().ok_or_else(retry)?;
                     let superseded = recovered["status"] == "approved"
-                        && writer.doc["personas"][id]["activeVersion"]
-                            != recovered["appliedVersion"];
+                        && persona::active_version_record(&writer.doc, id).is_none_or(|record| {
+                            record["version"].as_u64().is_none()
+                                || record["version"] != recovered["appliedVersion"]
+                        });
                     Ok((recovered, superseded))
                 })?;
             rebrief(context, &recovered);
@@ -273,6 +285,7 @@ fn publish(
             token: crate::turn_ledger::mint_id("approval-"),
             previous,
             last_rejection: rejection_ceiling(tx)?,
+            ledger_id: reserve_ledger_id_in_tx(tx)?,
             approved: item,
             ledger,
         };
@@ -288,7 +301,13 @@ fn publish(
     store
         .commit(|tx| {
             require_exact(tx, &reserved)?;
-            finalize(tx, &claim.approved, claim.ledger, claim.last_rejection)
+            finalize(
+                tx,
+                &claim.approved,
+                Some(&claim.ledger_id),
+                claim.ledger,
+                claim.last_rejection,
+            )
         })
         .map_err(|_| retry())?;
     Ok(claim.approved)
@@ -350,7 +369,7 @@ pub(super) fn settle(
         if !gate.passed {
             store.commit(|tx| {
                 require_current(tx, original, &gate.summary)?;
-                finalize(tx, &item, ledger, i64::MAX)
+                finalize(tx, &item, None, ledger, i64::MAX)
             })?;
             return Err(fail(409, reason));
         }
@@ -399,7 +418,7 @@ pub(super) fn reject(
     ledger.created_at_ms = Some(decided);
     store.commit(|tx| {
         require_exact(tx, &original)?;
-        finalize(tx, &item, ledger, i64::MAX)
+        finalize(tx, &item, None, ledger, i64::MAX)
     })?;
     Ok(json!({"ok":true, "id":item["id"], "suggestion":item}))
 }

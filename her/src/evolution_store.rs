@@ -1114,8 +1114,33 @@ pub(crate) fn rejection_ceiling(tx: &Transaction<'_>) -> Result<i64, Failure> {
     .map_err(|e| db_err(503, STORAGE_ERROR, e))
 }
 
+pub(crate) fn reserve_ledger_id_in_tx(tx: &Transaction<'_>) -> Result<String, Failure> {
+    let id_num = next_counter_in_tx(tx, META_NEXT_LEDGER_ID)?;
+    let id = format!("el{id_num}");
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM ledger_entries WHERE id=?1)",
+            [&id],
+            |r| r.get(0),
+        )
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    if exists {
+        return Err(fail(503, DAMAGED_ERROR));
+    }
+    Ok(id)
+}
+
 pub(crate) fn insert_outcome_through(
     tx: &Transaction<'_>,
+    input: NewLedgerEntry,
+    last_rejection: i64,
+) -> Result<LedgerEntry, Failure> {
+    insert_outcome_with_id(tx, None, input, last_rejection)
+}
+
+pub(crate) fn insert_outcome_with_id(
+    tx: &Transaction<'_>,
+    reserved_id: Option<&str>,
     input: NewLedgerEntry,
     last_rejection: i64,
 ) -> Result<LedgerEntry, Failure> {
@@ -1143,8 +1168,14 @@ pub(crate) fn insert_outcome_through(
         input.model_id.trim().to_string()
     };
 
-    let id_num = next_counter_in_tx(tx, META_NEXT_LEDGER_ID)?;
-    let id = format!("el{id_num}");
+    let id = match reserved_id {
+        Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+        Some(_) => return Err(fail(503, DAMAGED_ERROR)),
+        None => {
+            let id_num = next_counter_in_tx(tx, META_NEXT_LEDGER_ID)?;
+            format!("el{id_num}")
+        }
+    };
     let round = match input.round {
         Some(r) if r > 0 => r,
         _ => {
@@ -1209,6 +1240,19 @@ pub(crate) fn insert_outcome_through(
             params![entry.target_id, entry.edit_fingerprint, last_rejection],
         )
         .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        let remaining: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM ledger_recent_rejections
+                    WHERE target_id=?1 AND edit_fingerprint=?2 AND seq<=?3
+                )",
+                params![entry.target_id, entry.edit_fingerprint, last_rejection],
+                |r| r.get(0),
+            )
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        if remaining {
+            return Err(fail(503, DAMAGED_ERROR));
+        }
     }
 
     prune_ledger_in_tx(tx)?;
@@ -2076,6 +2120,45 @@ pub(crate) fn snapshot_has_publication(db: &Connection) -> Result<bool, String> 
         return Ok(false);
     }
     has_publication(db).map_err(|_| DAMAGED_ERROR.to_owned())
+}
+
+pub(crate) fn snapshot_publication_receipts(db: &Connection) -> Result<Option<(String, String)>, String> {
+    if !snapshot_has_publication(db)? {
+        return Ok(None);
+    }
+    let mut stmt = db
+        .prepare("SELECT payload_json FROM persona_suggestions WHERE status='publishing' LIMIT 2")
+        .map_err(|_| DAMAGED_ERROR.to_owned())?;
+    let mut rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|_| DAMAGED_ERROR.to_owned())?;
+    let Some(raw) = rows
+        .next()
+        .transpose()
+        .map_err(|_| DAMAGED_ERROR.to_owned())?
+    else {
+        return Ok(None);
+    };
+    if rows.next().is_some() {
+        return Err(DAMAGED_ERROR.to_owned());
+    }
+    let payload: Value =
+        serde_json::from_str(&raw).map_err(|_| DAMAGED_ERROR.to_owned())?;
+    let pub_obj = payload
+        .get("publication")
+        .and_then(Value::as_object)
+        .ok_or_else(|| DAMAGED_ERROR.to_owned())?;
+    let token = pub_obj
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DAMAGED_ERROR.to_owned())?;
+    let previous = pub_obj
+        .get("previous")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != token)
+        .ok_or_else(|| DAMAGED_ERROR.to_owned())?;
+    Ok(Some((token.to_owned(), previous.to_owned())))
 }
 
 fn has_publication(db: &Connection) -> rusqlite::Result<bool> {

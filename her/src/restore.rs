@@ -3337,8 +3337,8 @@ mod tests {
         rusqlite::Connection::open(&evolution)
             .unwrap()
             .execute_batch(
-                "CREATE TABLE persona_suggestions(status TEXT);
-             INSERT INTO persona_suggestions VALUES('publishing');",
+                "CREATE TABLE persona_suggestions(status TEXT, payload_json TEXT);
+             INSERT INTO persona_suggestions VALUES('publishing', '{\"publication\":{\"token\":\"fixture-approval\",\"previous\":\"fixture-base\"}}');",
             )
             .unwrap();
         let archive = f.backup();
@@ -3410,8 +3410,8 @@ mod tests {
                     rusqlite::Connection::open(context.data_dir().join("evolution.db"))
                         .unwrap()
                         .execute_batch(
-                            "CREATE TABLE persona_suggestions(status TEXT);
-                           INSERT INTO persona_suggestions VALUES('publishing');",
+                            "CREATE TABLE persona_suggestions(status TEXT, payload_json TEXT);
+                           INSERT INTO persona_suggestions VALUES('publishing', '{\"publication\":{\"token\":\"fixture-approval\",\"previous\":\"fixture-base\"}}');",
                         )
                         .unwrap();
                 }
