@@ -126,7 +126,7 @@ pub(crate) fn recover_history(context: &RuntimeContext, records: &[Value]) -> Re
     {
         return Ok(());
     }
-    let receipts = verbatim::Receipts::open(context)?;
+    let receipts = verbatim::Receipts::open_waiting(context)?;
     let mut intents = std::collections::HashMap::new();
     for record in records {
         let Some(batch) = record["batch"].as_str() else {
