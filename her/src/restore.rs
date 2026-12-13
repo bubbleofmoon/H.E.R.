@@ -1066,6 +1066,12 @@ fn stop_and_replace(
         let authority = context.authority_gate().map_err(Step::Refused)?;
         let _store = crate::settings::restore_gate(context).map_err(Step::Refused)?;
         let staged;
+        // A rollback snapshot always captures the entire state inventory.
+        // An empty inventory is authoritative even with includeState disabled.
+        let scope = crate::backup::ArchiveScope::Full {
+            include_state: prepared.state_included
+                || matches!(publication, FullPublication::Rollback(_)),
+        };
         let pair = match publication {
             FullPublication::Forward(rollback) => {
                 let current_live = crate::settings::resolve_model_endpoint_and_key(context)
@@ -1092,13 +1098,19 @@ fn stop_and_replace(
             GenerationWriteError::Unpublished(error) | GenerationWriteError::Published(error) => Step::Failed(error),
         })?;
         context.remove_protected_data_file(console_auth::DESKTOP_GRANTS_FILE)?;
-        apply(context, prepared, false, control, Some(&authority))?;
+        apply(context, prepared, scope, control, Some(&authority))?;
         #[cfg(test)]
         control.after_apply(context).map_err(Step::Failed)?;
         control.replace(context, RuntimeArea::Data, console_auth::TOKEN_FILE, &mut pair.token.as_bytes(), Some(&authority))?;
         control.replace(context, RuntimeArea::Config, "config.json", &mut pair.config.as_slice(), Some(&authority))?;
     } else {
-        apply(context, prepared, true, control, None)?;
+        apply(
+            context,
+            prepared,
+            crate::backup::ArchiveScope::MemoryOnly,
+            control,
+            None,
+        )?;
     }
     control.store_replaced(context);
     if !memory_only {
@@ -1121,15 +1133,14 @@ fn stop_and_replace(
 fn apply(
     context: &RuntimeContext,
     prepared: &Prepared,
-    memory_only: bool,
+    scope: crate::backup::ArchiveScope,
     control: &mut dyn Control,
     authority: Option<&AuthorityGuard<'_>>,
 ) -> Result<(), String> {
     // A stopped writer must not leave an old WAL to replay against the replacement database. A reader in a process
     // the restore does not stop may hold a file open for a moment; removals retry that (`remove_runtime_file`).
     crate::memory::db_path_for_runtime(context)?;
-    let scope = crate::backup::ArchiveScope::for_restore(memory_only);
-    if !memory_only {
+    if !scope.is_memory_only() {
         crate::backup::conversation_db_path(context)?;
         crate::settings::store_path(context)?;
         crate::backup::evolution_db_path(context)?;
@@ -1181,9 +1192,6 @@ fn apply(
             })?;
     }
     for (name, (area, relative)) in current {
-        if !prepared.state_included && name.starts_with("state/") {
-            continue;
-        }
         if !prepared.files.contains_key(&name) {
             remove_runtime_file(context, area, &relative)?;
         }
@@ -3318,6 +3326,61 @@ mod tests {
             json!({"conversations": {"private:7001": {"agentToken": "tok-216"}}}).to_string(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn approval_snapshot_rollback_restores_an_empty_library_inventory() {
+        let f = Fixture::new();
+        let library = f.0.join("data/personas.json");
+        let evolution = f.0.join("data/evolution.db");
+        fs::write(&library, r#"{"lastManualApproval":"fixture-approval"}"#).unwrap();
+        rusqlite::Connection::open(&evolution)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE persona_suggestions(status TEXT);
+             INSERT INTO persona_suggestions VALUES('publishing');",
+            )
+            .unwrap();
+        let archive = f.backup();
+        fs::remove_file(&library).unwrap();
+        fs::remove_file(&evolution).unwrap();
+        fs::write(
+            f.0.join("config/config.json"),
+            json!({
+                "consoleToken":"fixture","backup":{"includeState":false}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ctx = f.context();
+        let plan = preview(&ctx, &archive, false).unwrap();
+        assert_eq!(plan["includesState"], true);
+        let mut control = FakeControl {
+            on_stop: Some(Box::new(|context, stops| {
+                if stops == 1 {
+                    // The final state file disappears after startup and preview.
+                    fs::remove_file(context.data_dir().join("social-v2.json")).unwrap();
+                }
+                Ok(())
+            })),
+            unhealthy: true,
+            ..Default::default()
+        };
+        let error = execute_with(
+            &ctx,
+            &archive,
+            false,
+            plan["confirmation"].as_str().unwrap(),
+            "approval-admin",
+            &mut control,
+        )
+        .unwrap_err();
+        assert!(error.contains("pre-restore backup restored"), "{error}");
+        assert!(!evolution.exists());
+        assert!(
+            !library.exists(),
+            "rollback retained the forward library without its reservation"
+        );
     }
 
     #[test]

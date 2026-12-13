@@ -1056,21 +1056,25 @@ fn insert_raw_rejection_in_tx(
         params![rej.target_id, rej.edit_fingerprint],
     )
     .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-    tx.execute(
-        "INSERT INTO ledger_recent_rejections(
+    let inserted = tx
+        .execute(
+            "INSERT INTO ledger_recent_rejections(
             target_id, edit_fingerprint, problem_tag, status, created_at_ms, entry_id, model_route
         ) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            rej.target_id,
-            rej.edit_fingerprint,
-            rej.problem_tag,
-            rej.status.as_str(),
-            rej.created_at_ms,
-            rej.entry_id,
-            rej.model_route,
-        ],
-    )
-    .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+            params![
+                rej.target_id,
+                rej.edit_fingerprint,
+                rej.problem_tag,
+                rej.status.as_str(),
+                rej.created_at_ms,
+                rej.entry_id,
+                rej.model_route,
+            ],
+        )
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    if inserted != 1 {
+        return Err(fail(503, DAMAGED_ERROR));
+    }
     Ok(())
 }
 
@@ -1254,18 +1258,19 @@ pub(crate) fn accepted_rounds_count(context: &RuntimeContext, target_id: &str) -
     with_read_at_root(
         context.runtime_root(),
         || 0usize,
-        |conn| {
-            let count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM ledger_entries WHERE target_id=?1 AND status='accepted'",
-                    [target_id],
-                    |r| r.get(0),
-                )
-                .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-            Ok(count.max(0) as usize)
-        },
+        |conn| accepted_rounds(conn, target_id),
     )
     .unwrap_or(0)
+}
+
+pub(crate) fn accepted_rounds(conn: &Connection, target_id: &str) -> Result<usize, Failure> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM ledger_entries WHERE target_id=?1 AND status='accepted'",
+        [target_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .map_err(|e| db_err(503, STORAGE_ERROR, e))
+    .and_then(|count| usize::try_from(count).map_err(|_| fail(503, DAMAGED_ERROR)))
 }
 
 fn row_to_ledger_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerEntry> {

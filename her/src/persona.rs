@@ -196,10 +196,22 @@ fn decode_library(text: Result<Option<String>, &'static str>) -> Result<Option<V
 pub(crate) struct LibraryWriter<'a> {
     context: &'a RuntimeContext,
     pub(crate) doc: Value,
-    pub(crate) has_file: bool,
 }
 
 impl LibraryWriter<'_> {
+    pub(crate) fn sync_parent(&self) -> Result<(), Failure> {
+        let path = self
+            .context
+            .resolve_path_detailed(
+                RuntimeArea::Data,
+                FILE,
+                crate::runtime::PathIntent::ReadFile,
+            )
+            .map_err(|_| fail(503, "persona library is unavailable"))?;
+        crate::guarded_file::sync_parent(&path)
+            .map_err(|_| fail(503, "persona library is unavailable"))
+    }
+
     pub(crate) fn publish(&self) -> Result<(), Failure> {
         let bytes = serde_json::to_vec_pretty(&self.doc)
             .map_err(|_| fail(500, "persona library could not be encoded"))?;
@@ -237,7 +249,6 @@ pub(crate) fn with_library_writer<T>(
                         ))?;
                         return change(&mut LibraryWriter {
                             context,
-                            has_file: doc.is_some(),
                             doc: doc.unwrap_or_else(empty),
                         });
                     }

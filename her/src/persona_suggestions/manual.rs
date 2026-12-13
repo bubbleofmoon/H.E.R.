@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 #[derive(Serialize, Deserialize)]
 struct Publication {
     token: String,
-    previous: Value,
+    previous: String,
     last_rejection: i64,
     approved: Value,
     ledger: NewLedgerEntry,
@@ -66,7 +66,26 @@ fn finalize(
 
 /// A library receipt is written in the same atomic replacement as its version.
 /// Ordinary edits preserve it, even if that version has since been pruned.
-fn recover(tx: &Transaction<'_>, writer: &LibraryWriter<'_>) -> Result<Option<Value>, Failure> {
+fn recover(
+    store: &mut ManualDecisions,
+    writer: &LibraryWriter<'_>,
+    expected: Option<&Value>,
+) -> Result<Option<Value>, Failure> {
+    if expected.is_none() && !store.has_publication()? {
+        return Ok(None);
+    }
+    // A replacement may be visible despite an earlier directory sync failure.
+    // Confirm durability under the writer gate, outside any database transaction.
+    writer.sync_parent().map_err(|_| retry())?;
+    store.commit(|tx| {
+        if let Some(item) = expected {
+            require_exact(tx, item)?;
+        }
+        recover_tx(tx, writer)
+    })
+}
+
+fn recover_tx(tx: &Transaction<'_>, writer: &LibraryWriter<'_>) -> Result<Option<Value>, Failure> {
     let Some(mut row) = publishing_suggestion_tx(tx)? else {
         return Ok(None);
     };
@@ -77,6 +96,8 @@ fn recover(tx: &Transaction<'_>, writer: &LibraryWriter<'_>) -> Result<Option<Va
     let claim: Publication = serde_json::from_value(payload).map_err(|_| retry())?;
     if row["status"] != "publishing"
         || claim.token.is_empty()
+        || claim.previous.is_empty()
+        || claim.previous == claim.token
         || claim.approved["id"] != row["id"]
         || claim.approved["personaId"] != row["personaId"]
         || claim.approved["status"] != "approved"
@@ -90,29 +111,13 @@ fn recover(tx: &Transaction<'_>, writer: &LibraryWriter<'_>) -> Result<Option<Va
     {
         return Err(retry());
     }
-    // A missing file cannot prove that an interrupted write never happened.
-    // A normal deletion of a persona retains the library and its receipt.
-    if !writer.has_file {
-        return Err(retry());
-    }
     let receipt = &writer.doc["lastManualApproval"];
     if receipt == &claim.token {
         finalize(tx, &claim.approved, claim.ledger, claim.last_rejection)?;
         Ok(Some(claim.approved))
     } else if receipt == &claim.previous {
-        // A missing first receipt is ambiguous if the candidate exists or
-        // its original active version is no longer there.
-        let entry = &writer.doc["personas"][&claim.ledger.target_id];
-        if entry["activeVersion"] != row["baseVersion"]
-            || entry["versions"].as_array().is_none_or(|versions| {
-                versions.iter().any(|v| {
-                    v["version"] == claim.approved["appliedVersion"]
-                        && v["source"] == "manual-suggestion"
-                })
-            })
-        {
-            return Err(retry());
-        }
+        // Only an unpublished claim retains the exact prior receipt. Ordinary
+        // persona edits and deletions preserve it even as the base changes.
         display_pending(&mut row);
         save_suggestion_tx(tx, &row)?;
         Ok(Some(row))
@@ -152,10 +157,7 @@ pub(super) fn read(
             let mut store = ManualDecisions::open(context)?;
             let (recovered, superseded) =
                 persona::with_library_writer(context, authority, |writer| {
-                    let recovered = store.commit(|tx| {
-                        require_exact(tx, &item)?;
-                        recover(tx, writer)?.ok_or_else(retry)
-                    })?;
+                    let recovered = recover(&mut store, writer, Some(&item))?.ok_or_else(retry)?;
                     let id = recovered["personaId"].as_str().ok_or_else(retry)?;
                     let superseded = recovered["status"] == "approved"
                         && writer.doc["personas"][id]["activeVersion"]
@@ -185,7 +187,7 @@ pub(super) fn recover_previous(
     let mut store = ManualDecisions::open(context)?;
     if store.has_publication()? {
         let recovered = persona::with_library_writer(context, authority, |writer| {
-            store.commit(|tx| recover(tx, writer))
+            recover(&mut store, writer, None)
         })?;
         if let Some(item) = recovered {
             rebrief(context, &item);
@@ -207,14 +209,50 @@ pub(super) fn response(item: Value) -> Value {
     })
 }
 
+/// A competing accepted round can change the cost budget even if the owner
+/// has since selected the same base version. Recheck inside the deciding write.
+fn require_current(
+    tx: &Transaction<'_>,
+    original: &Value,
+    gate: &crate::regression_gate::GateSummary,
+) -> Result<(), Failure> {
+    require_exact(tx, original)?;
+    let target = original["personaId"].as_str().ok_or_else(retry)?;
+    let rounds = crate::evolution_store::accepted_rounds(tx, target)?;
+    let gain = gate.delta_gain.saturating_sub(gate.delta_hurt) as isize;
+    if gate.cost_budget_tokens
+        != crate::regression_gate::scoring::annealed_cost_budget(rounds, gain)
+    {
+        return Err(fail(409, "persona approval history changed concurrently"));
+    }
+    Ok(())
+}
+
 fn publish(
     writer: &mut LibraryWriter<'_>,
     store: &mut ManualDecisions,
     original: &Value,
     mut item: Value,
     mut ledger: NewLedgerEntry,
+    gate: &crate::regression_gate::GateSummary,
 ) -> Result<Value, Failure> {
     let base = original["baseVersion"].as_u64().ok_or_else(retry)?;
+    // Seed a positive receipt once, before the first reservation. Missing or
+    // stripped metadata must never be mistaken for proof of non-publication.
+    let previous = match writer.doc.get("lastManualApproval") {
+        Some(Value::String(id)) if !id.is_empty() => {
+            writer.sync_parent().map_err(|_| retry())?;
+            id.clone()
+        }
+        None => {
+            store.commit(|tx| require_current(tx, original, gate))?;
+            let id = crate::turn_ledger::mint_id("approval-base-");
+            writer.doc["lastManualApproval"] = json!(id);
+            writer.publish().map_err(|_| retry())?;
+            id
+        }
+        _ => return Err(retry()),
+    };
     let (version, _) = persona::append_candidate(
         &mut writer.doc,
         &ledger.target_id,
@@ -230,10 +268,10 @@ fn publish(
     let mut reserved = original.clone();
     reserved["status"] = json!("publishing");
     let claim = store.commit(|tx| {
-        require_exact(tx, original)?;
+        require_current(tx, original, gate)?;
         let claim = Publication {
             token: crate::turn_ledger::mint_id("approval-"),
-            previous: writer.doc["lastManualApproval"].clone(),
+            previous,
             last_rejection: rejection_ceiling(tx)?,
             approved: item,
             ledger,
@@ -305,18 +343,18 @@ pub(super) fn settle(
         if persona::active_version_record(&writer.doc, &ledger.target_id).as_ref() != Some(base) {
             return Err(fail(409, "persona active version changed concurrently"));
         }
+        earlier = recover(&mut store, writer, None)?;
         let decided = now();
         item["resolvedAt"] = json!(decided);
         ledger.created_at_ms = Some(decided);
         if !gate.passed {
             store.commit(|tx| {
-                require_exact(tx, original)?;
+                require_current(tx, original, &gate.summary)?;
                 finalize(tx, &item, ledger, i64::MAX)
             })?;
             return Err(fail(409, reason));
         }
-        earlier = store.commit(|tx| recover(tx, writer))?;
-        publish(writer, &mut store, original, item, ledger)
+        publish(writer, &mut store, original, item, ledger, &gate.summary)
     });
     if let Some(item) = earlier {
         rebrief(context, &item);

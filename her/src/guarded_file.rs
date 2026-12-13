@@ -360,7 +360,8 @@ impl Staged {
         loop {
             before_each().map_err(Failure::Refused)?;
             check_target(&self.target, self.retry)?;
-            match step("leaf/replace").and_then(|()| replace(&self.temp, &self.target)) {
+            match step("leaf/replace").and_then(|()| replace(&self.temp, &self.target, self.retry))
+            {
                 Ok(()) => break,
                 Err(error)
                     if matches!(self.retry, Retry::Transient)
@@ -378,10 +379,15 @@ impl Staged {
             }
         }
         self.published = true;
-        step("dir/sync")
-            .and_then(|()| sync_directory(folder(&self.target)))
-            .map_err(io_failure("dir/sync"))
+        sync_parent(&self.target)
     }
+}
+
+/// Retry the durability barrier after a replacement whose result was uncertain.
+pub(crate) fn sync_parent(target: &Path) -> Result<(), Failure> {
+    step("dir/sync")
+        .and_then(|()| sync_directory(folder(target)))
+        .map_err(io_failure("dir/sync"))
 }
 
 impl Drop for Staged {
@@ -416,7 +422,7 @@ pub(crate) fn transient(error: &io::Error) -> bool {
 }
 
 #[cfg(windows)]
-fn replace(temp: &Path, target: &Path) -> io::Result<()> {
+fn replace(temp: &Path, target: &Path, retry: Retry) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -435,17 +441,18 @@ fn replace(temp: &Path, target: &Path) -> io::Result<()> {
         return Ok(());
     }
     let error = io::Error::last_os_error();
-    if error.raw_os_error() != Some(5) {
+    if matches!(retry, Retry::Never) || error.raw_os_error() != Some(5) {
         return Err(error);
     }
     // ERROR_ACCESS_DENIED: std's rename retries with POSIX-semantics replacement, which succeeds
     // while readers that allow deletion still hold the old file. This path has no write-through
     // and also replaces a read-only target.
+    step("leaf/fallback")?;
     fs::rename(temp, target)
 }
 
 #[cfg(not(windows))]
-fn replace(temp: &Path, target: &Path) -> io::Result<()> {
+fn replace(temp: &Path, target: &Path, _retry: Retry) -> io::Result<()> {
     fs::rename(temp, target)
 }
 
@@ -681,6 +688,33 @@ mod tests {
         fn drop(&mut self) {
             STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stage_once_keeps_a_read_only_target_on_access_denied() {
+        let dir = temp_dir("one-attempt");
+        let target = dir.path().join("old.json");
+        fs::write(&target, b"old").unwrap();
+        let original = fs::metadata(&target).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&target, locked).unwrap();
+        let staged = stage_once(&target, &mut &b"new"[..]).unwrap();
+        let hook = Hook::set(|step| {
+            if step == "leaf/fallback" {
+                return Err(io::Error::other("unexpected second rename"));
+            }
+            Ok(())
+        });
+        let result = staged.commit(&mut || Ok(()));
+        drop(hook);
+        fs::set_permissions(&target, original).unwrap();
+        assert!(
+            matches!(result, Err(Failure::Io { class: "leaf/replace", error }) if error.raw_os_error() == Some(5))
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(temps(dir.path()).is_empty());
     }
 
     #[test]

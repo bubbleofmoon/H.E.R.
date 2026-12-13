@@ -2365,31 +2365,152 @@ mod tests {
         }
     }
 
+    fn failed_library_write(step: &'static str) -> (Fixture, Value) {
+        let (fix, item) = pending_manual("interrupted", false);
+        let ctx = &fix.context;
+        let mut prior = crate::persona::load(ctx).unwrap();
+        prior["lastManualApproval"] = json!("approval-previous");
+        std::fs::write(fix.root.join("data/personas.json"), prior.to_string()).unwrap();
+        let checked = std::cell::Cell::new(false);
+        let interrupt = || {
+            if checked.replace(true) {
+                crate::guarded_file::STEP_HOOK.with(|slot| {
+                    // An existing receipt is synced before reservation. Inject only
+                    // into the subsequent library replacement itself.
+                    let mut writing = false;
+                    *slot.borrow_mut() = Some(Box::new(move |current| {
+                        writing |= current == "temp/sync";
+                        if writing && current == step {
+                            Err(std::io::Error::other("interrupted decision"))
+                        } else {
+                            Ok(())
+                        }
+                    }));
+                });
+            }
+            Ok(None)
+        };
+        let result = approve(ctx, &item, &interrupt);
+        crate::guarded_file::STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(result.unwrap_err().0, 503);
+        let row = find_persona_suggestion(ctx, "ps1").unwrap().unwrap();
+        assert_eq!(row["status"], "publishing");
+        (fix, item)
+    }
+
     #[test]
-    fn manual_settlement_recovers_either_side_of_library_replacement() {
-        for (step, after) in [("temp/sync", false), ("dir/sync", true)] {
-            let (fix, item) = pending_manual("interrupted", false);
+    fn manual_settlement_can_reject_an_unpublished_item_after_edit_or_deletion() {
+        for delete in [true, false] {
+            let (fix, item) = failed_library_write("temp/sync");
             let ctx = &fix.context;
+            let open = &crate::persona::open_authority;
+            if delete {
+                crate::persona::delete(ctx, &json!({"id":"p1"}), open).unwrap();
+            } else {
+                crate::persona::update(ctx, &json!({"id":"p1","notes":"later owner edit"}), open)
+                    .unwrap();
+            }
+            let snapshot = crate::persona::load(ctx).unwrap();
+            let result = reject(ctx, &item, open).unwrap();
+            assert_eq!(result["suggestion"]["status"], "rejected");
+            assert_eq!(crate::persona::load(ctx).unwrap(), snapshot);
+            let events = manual_outcomes(ctx);
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                events[0].status,
+                crate::evolution_ledger::LedgerStatus::Rejected
+            );
+        }
+    }
+
+    #[test]
+    fn manual_settlement_retries_directory_sync_before_acceptance() {
+        let (fix, item) = failed_library_write("dir/sync");
+        let ctx = &fix.context;
+        let open = &crate::persona::open_authority;
+        let before = crate::persona::load(ctx).unwrap();
+        crate::guarded_file::STEP_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|step| {
+                if step == "dir/sync" {
+                    return Err(std::io::Error::other("persistent directory failure"));
+                }
+                Ok(())
+            }));
+        });
+        let attempt = approve(ctx, &item, open);
+        crate::guarded_file::STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(attempt.unwrap_err().0, 503);
+        assert_eq!(
+            find_persona_suggestion(ctx, "ps1").unwrap().unwrap()["status"],
+            "publishing"
+        );
+        assert!(manual_outcomes(ctx).is_empty());
+        assert_eq!(approve(ctx, &item, open).unwrap()["activeVersion"], 2);
+        assert_eq!(crate::persona::load(ctx).unwrap(), before);
+        assert_eq!(manual_outcomes(ctx).len(), 1);
+    }
+
+    #[test]
+    fn manual_settlement_does_not_reserve_without_a_durable_first_receipt() {
+        let (fix, item) = pending_manual("first-receipt", false);
+        let ctx = &fix.context;
+        let open = &crate::persona::open_authority;
+        for _ in 0..2 {
             let checked = std::cell::Cell::new(false);
-            let interrupt = || {
+            let attempt = approve(ctx, &item, &|| {
                 if checked.replace(true) {
                     crate::guarded_file::STEP_HOOK.with(|slot| {
-                        *slot.borrow_mut() = Some(Box::new(move |current| {
-                            if current == step {
-                                Err(std::io::Error::other("interrupted decision"))
-                            } else {
-                                Ok(())
+                        *slot.borrow_mut() = Some(Box::new(|step| {
+                            if step == "dir/sync" {
+                                return Err(std::io::Error::other("initial directory failure"));
                             }
+                            Ok(())
                         }));
                     });
                 }
                 Ok(None)
-            };
-            let result = approve(ctx, &item, &interrupt);
+            });
             crate::guarded_file::STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
+            assert_eq!(attempt.unwrap_err().0, 503);
+            assert_eq!(find_persona_suggestion(ctx, "ps1").unwrap().unwrap(), item);
+            let doc = crate::persona::load(ctx).unwrap();
+            assert_eq!(doc["personas"]["p1"]["activeVersion"], 1);
+            assert!(doc["lastManualApproval"].is_string());
+            assert!(manual_outcomes(ctx).is_empty());
+        }
+        assert_eq!(approve(ctx, &item, open).unwrap()["activeVersion"], 2);
+        assert_eq!(manual_outcomes(ctx).len(), 1);
+    }
+
+    #[test]
+    fn manual_settlement_requires_the_rejection_window_write() {
+        for owner in [true, false] {
+            let (fix, item) = pending_manual("skipped-window", true);
+            let ctx = &fix.context;
+            let open = &crate::persona::open_authority;
+            let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER skip_marker BEFORE INSERT ON ledger_recent_rejections
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+            let result = if owner {
+                reject(ctx, &item, open)
+            } else {
+                approve(ctx, &item, open)
+            };
             assert_eq!(result.unwrap_err().0, 503);
+            assert_eq!(find_persona_suggestion(ctx, "ps1").unwrap().unwrap(), item);
+            assert!(manual_outcomes(ctx).is_empty());
+        }
+    }
+
+    #[test]
+    fn manual_settlement_recovers_either_side_of_library_replacement() {
+        for (step, after) in [("temp/sync", false), ("dir/sync", true)] {
+            let (fix, item) = failed_library_write(step);
+            let ctx = &fix.context;
             let row = find_persona_suggestion(ctx, "ps1").unwrap().unwrap();
-            assert_eq!(row["status"], "publishing");
             assert!(manual_outcomes(ctx).is_empty());
             let exposed = list(ctx, None, Some("pending")).unwrap();
             assert_eq!(exposed["suggestions"][0], item);
@@ -2747,6 +2868,48 @@ mod tests {
     }
 
     #[test]
+    fn manual_settlement_refuses_a_stale_budget_after_reselecting_the_same_base() {
+        for blocked in [false, true] {
+            let (fix, item) = pending_manual("budget-race", blocked);
+            let ctx = &fix.context;
+            let open = &crate::persona::open_authority;
+            let mut other = item.clone();
+            other.as_object_mut().unwrap().remove("checkerDecision");
+            other["proposedText"] = json!("喜欢大海、白米饭、夜聊和星星。");
+            let other =
+                mutate_persona_suggestions(ctx, |tx| insert_new_suggestion_tx(tx, other)).unwrap();
+            let second = std::cell::Cell::new(false);
+            let check = || {
+                if second.replace(true) {
+                    let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+                    db.execute_batch(
+                        "CREATE TRIGGER stop_commit BEFORE UPDATE ON persona_suggestions
+                         WHEN NEW.status='approved' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+                    )
+                    .unwrap();
+                    assert_eq!(approve(ctx, &other, open).unwrap_err().0, 503);
+                    db.execute_batch("DROP TRIGGER stop_commit").unwrap();
+                    crate::persona::approve(ctx, &json!({"id":"p1","version":1}), open)?;
+                }
+                Ok(None)
+            };
+            assert_eq!(approve(ctx, &item, &check).unwrap_err().0, 409);
+            assert_eq!(find_persona_suggestion(ctx, "ps1").unwrap().unwrap(), item);
+            assert_eq!(
+                find_persona_suggestion(ctx, "ps2").unwrap().unwrap()["status"],
+                "approved"
+            );
+            assert_eq!(manual_outcomes(ctx).len(), 1);
+            let doc = crate::persona::load(ctx).unwrap();
+            assert_eq!(doc["personas"]["p1"]["activeVersion"], 1);
+            assert_eq!(
+                doc["personas"]["p1"]["versions"].as_array().unwrap().len(),
+                2
+            );
+        }
+    }
+
+    #[test]
     fn manual_settlement_reports_an_already_superseded_publication() {
         let (fix, item) = interrupted_approval("superseded");
         let ctx = &fix.context;
@@ -2769,6 +2932,13 @@ mod tests {
     fn manual_settlement_refuses_a_stripped_first_receipt_after_publication() {
         let (fix, item) = interrupted_approval("no-proof");
         let ctx = &fix.context;
+        let reserved = find_persona_suggestion(ctx, "ps1").unwrap().unwrap();
+        assert!(
+            reserved["publication"]["previous"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "first approval has no positive proof of the old library"
+        );
         let mut doc = crate::persona::load(ctx).unwrap();
         assert!(doc
             .as_object_mut()
