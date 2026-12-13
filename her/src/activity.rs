@@ -282,7 +282,7 @@ pub fn tail(context: &RuntimeContext, n: usize) -> String {
 
 /// Mask session tokens before taking `n` UTF-16 units for an activity/log preview, never splitting a pair.
 pub fn slice(text: &str, n: usize) -> String {
-    crate::social_mem::truncate_text(&redact_log_line(text), n as i64)
+    crate::text_util::truncate_text(&redact_log_line(text), n as i64)
 }
 
 #[cfg(test)]

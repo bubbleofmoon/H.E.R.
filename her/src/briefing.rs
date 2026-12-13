@@ -1,6 +1,6 @@
 //! Briefing assembly over the four Memory layers (GLOSSARY "Memory layers"), each with a budget.
 //!
-//! DSH briefing sections belong to Identity, Relationship or Conversation; the wake delta's automatic
+//! The briefing sections belong to Identity, Relationship or Conversation; the wake delta's automatic
 //! recall is Material. Budgets are runtime configuration (`memory.layers`, read every wake) in estimated
 //! tokens. Identity and Relationship are never cut: what they use beyond their own budgets comes out of
 //! Material first, then Conversation. Conversation is cut to what is left from its last section backwards,
@@ -153,6 +153,8 @@ pub struct Assembly {
     pub cut: Counts,
     /// What Identity and Relationship left of Material's budget.
     pub material_tokens: usize,
+    /// Whole directory rows must fit what remains of Conversation.
+    pub history_capacity: usize,
     pub material_items: usize,
 }
 
@@ -193,6 +195,7 @@ pub fn assemble(mut sections: Vec<Section>, budgets: &Budgets) -> Assembly {
         counts,
         cut,
         material_tokens: budgets.material - from_material,
+        history_capacity: conversation_budget.saturating_sub(tokens(&sections, Layer::Conversation)),
         material_items: budgets.material_items,
     }
 }
@@ -516,9 +519,12 @@ pub(crate) struct WakePreviewRequest<'a> {
 /// Assembled wake briefing or preview output.
 #[derive(Debug)]
 pub(crate) struct AssembledWake {
+    #[cfg(test)]
+    pub record: Value,
     pub text: String,
     pub full_text: Option<String>,
     pub has_snapshot: bool,
+    pub history_slot: crate::harness::history::index::Slot,
     pub instruction_spans: Vec<(usize, usize)>,
     pub full_instruction_spans: Vec<(usize, usize)>,
     pub recalled: Vec<i64>,
@@ -537,6 +543,7 @@ struct CoreAssembly {
     text: String,
     full_text: Option<String>,
     has_snapshot: bool,
+    history_slot: crate::harness::history::index::Slot,
     instruction_spans: Vec<(usize, usize)>,
     full_instruction_spans: Vec<(usize, usize)>,
     recalled: Vec<i64>,
@@ -632,22 +639,22 @@ fn assemble_core(
         Some(RecallStore::Turn(turn_store)) => turn_store
             .with_store(context, cfg, |store| {
                 (
-                    crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, true, cfg),
+                    crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, cfg),
                     crate::prompt::shared_history_groups_with_store(cfg, Some(store), key, cfg),
                 )
             })
             .unwrap_or_else(|_| {
                 (
-                    crate::prompt::impression_groups_with_store(cfg, None, conv, key, true, cfg),
+                    crate::prompt::impression_groups_with_store(cfg, None, conv, key, cfg),
                     Vec::new(),
                 )
             }),
         Some(RecallStore::Borrowed(store)) => (
-            crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, true, cfg),
+            crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, cfg),
             crate::prompt::shared_history_groups_with_store(cfg, Some(store), key, cfg),
         ),
         None => (
-            crate::prompt::impression_groups_with_store(cfg, None, conv, key, true, cfg),
+            crate::prompt::impression_groups_with_store(cfg, None, conv, key, cfg),
             Vec::new(),
         ),
     };
@@ -675,11 +682,6 @@ fn assemble_core(
                 "shared_history",
                 Some(Layer::Relationship),
                 shared_history_groups,
-            ),
-            Section::groups(
-                "memory",
-                Some(Layer::Conversation),
-                crate::prompt::memory_groups(conv, now, true, cfg),
             ),
             Section::parts(
                 "participation",
@@ -861,9 +863,19 @@ fn assemble_core(
             ),
         }
     };
+    let history_view;
+    let view = if redact_model_view {
+        cfg
+    } else {
+        history_view = crate::model_view::with_blacklist(context, cfg);
+        &history_view
+    };
+    let history = crate::harness::history::index::current(context, key, view, assembly.history_capacity)?;
     let mut layers = assembly.counts;
+    layers.conversation += history.count;
     layers.material = recalled.len();
     let mut cut = assembly.cut;
+    cut.conversation += history.cut;
     cut.material = offered.get() - recalled.len();
     delta.push_str(&recall_block);
     delta.push_str(&crate::schedule::reminder_line_for_model(context, reason, cfg));
@@ -1003,7 +1015,7 @@ fn assemble_core(
         redact_snapshot_in_assembler,
     );
     let carried = held.iter().chain(&recalled).copied().collect();
-    let clock = format!("{}\n\n", crate::prompt::clock_line(cfg, now));
+    let clock = format!("{}\n\n{}", crate::prompt::clock_line(cfg, now), history.text);
     let shift = |spans: Vec<(usize, usize)>, extra_offset: usize| -> Vec<(usize, usize)> {
         spans
             .into_iter()
@@ -1029,6 +1041,10 @@ fn assemble_core(
         text,
         full_text,
         has_snapshot: !snapshot_text.is_empty(),
+        history_slot: crate::harness::history::index::Slot {
+            capacity: assembly.history_capacity,
+            present: history.count != 0,
+        },
         instruction_spans,
         full_instruction_spans,
         recalled,
@@ -1062,15 +1078,12 @@ fn apply_persona_bump(
     persona
 }
 
-fn assemble_wake_with_hold(
+/// Assemble a wake briefing, check persona generation races, hold the pending briefing in `record`,
+/// and emit at-most-once empty protected-layer owner alerts. Recall hits are NOT counted here; callers
+/// must call `record_recall_hits` only once delivery is accepted.
+pub(crate) fn assemble_wake(
     req: &WakeRequest<'_>,
     record: &mut Value,
-    hold: impl FnOnce(
-        &mut Value,
-        &crate::briefing_delivery::WakePlan,
-        &CoreAssembly,
-        &Option<String>,
-    ) -> Result<bool, String>,
 ) -> Result<AssembledWake, BriefingError> {
     let persona = apply_persona_bump(req.context, req.key, record);
     let delivery = crate::briefing_delivery::plan(record);
@@ -1117,8 +1130,25 @@ fn assemble_wake_with_hold(
     if crate::persona::briefing_identity(req.context, req.key) != persona {
         return Err(BriefingError::Other(WAKE_BRIEFING_CHANGED.into()));
     }
-    if !hold(record, &delivery, &out, &persona)? {
+    if !crate::briefing_delivery::hold(
+        record,
+        &delivery,
+        req.receipt_id,
+        &out.revision,
+        &out.hashes,
+        &out.carried,
+    ) {
         return Err(BriefingError::Other(WAKE_BRIEFING_CHANGED.into()));
+    }
+    crate::briefing_delivery::note_admit_ai_seq(record, out.admit_ai_through_seq);
+    crate::briefing_delivery::note_crisis_seq(record, out.crisis_through_seq);
+    if let Some(matched) = out.crisis_alert.as_ref() {
+        let tag = if matched.seq > 0 {
+            format!("seq:{}", matched.seq)
+        } else {
+            format!("turn:{}", req.turn_id)
+        };
+        crate::rules::maybe_notify_crisis_alert(req.context, req.cfg, req.key, &tag, matched);
     }
     let alerted = alert_empty(
         req.context,
@@ -1130,9 +1160,12 @@ fn assemble_wake_with_hold(
         &out.layers,
     );
     Ok(AssembledWake {
+        #[cfg(test)]
+        record: record.clone(),
         text: out.text,
         full_text: out.full_text,
         has_snapshot: out.has_snapshot,
+        history_slot: out.history_slot,
         instruction_spans: out.instruction_spans,
         full_instruction_spans: out.full_instruction_spans,
         recalled: out.recalled,
@@ -1142,44 +1175,6 @@ fn assemble_wake_with_hold(
         alerted,
         generation: delivery.generation,
         full: delivery.full,
-    })
-}
-
-/// Assemble a wake briefing, check persona generation races, hold the pending briefing in `record`,
-/// and emit at-most-once empty protected-layer owner alerts. Recall hits are NOT counted here; callers
-/// must call `record_recall_hits` only once delivery is accepted.
-pub(crate) fn assemble_wake(
-    req: &WakeRequest<'_>,
-    record: &mut Value,
-) -> Result<AssembledWake, BriefingError> {
-    assemble_wake_with_hold(req, record, |record, delivery, out, _| {
-        let held = crate::briefing_delivery::hold(
-            record,
-            delivery,
-            req.receipt_id,
-            &out.revision,
-            &out.hashes,
-            &out.carried,
-        );
-        if held {
-            crate::briefing_delivery::note_admit_ai_seq(record, out.admit_ai_through_seq);
-            crate::briefing_delivery::note_crisis_seq(record, out.crisis_through_seq);
-            if let Some(matched) = out.crisis_alert.as_ref() {
-                let tag = if matched.seq > 0 {
-                    format!("seq:{}", matched.seq)
-                } else {
-                    format!("turn:{}", req.turn_id)
-                };
-                crate::rules::maybe_notify_crisis_alert(
-                    req.context,
-                    req.cfg,
-                    req.key,
-                    &tag,
-                    matched,
-                );
-            }
-        }
-        Ok(held)
     })
 }
 
@@ -1249,9 +1244,12 @@ pub(crate) fn reassemble_full_for_audit(
         crate::briefing_delivery::note_crisis_seq(record, out.crisis_through_seq);
     }
     Ok(AssembledWake {
+        #[cfg(test)]
+        record: record.clone(),
         text: out.text,
         full_text: out.full_text,
         has_snapshot: out.has_snapshot,
+        history_slot: out.history_slot,
         instruction_spans: out.instruction_spans,
         full_instruction_spans: out.full_instruction_spans,
         recalled: out.recalled,
@@ -1264,48 +1262,12 @@ pub(crate) fn reassemble_full_for_audit(
     })
 }
 
-/// Assemble a wake briefing against `session_map` for unit/seam tests without fake turn-ledger setup.
 #[cfg(test)]
 pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake, BriefingError> {
-    let mut record = crate::session_map::context_record(req.context, req.key, req.sid, req.token)?;
-    assemble_wake_with_hold(req, &mut record, |_, delivery, out, persona| {
-        let mut held_ok = false;
-        let updated = crate::session_map::update_context(req.context, req.key, req.sid, req.token, |rec| {
-            if rec["installed"].is_object() && rec["persona"] != json!(persona) {
-                crate::briefing_delivery::next_generation(rec);
-            }
-            rec["persona"] = json!(persona);
-            held_ok = crate::briefing_delivery::hold(
-                rec,
-                delivery,
-                req.receipt_id,
-                &out.revision,
-                &out.hashes,
-                &out.carried,
-            );
-            if held_ok {
-                crate::briefing_delivery::note_admit_ai_seq(rec, out.admit_ai_through_seq);
-                crate::briefing_delivery::note_crisis_seq(rec, out.crisis_through_seq);
-            }
-        })?;
-        if updated && held_ok {
-            if let Some(matched) = out.crisis_alert.as_ref() {
-                let tag = if matched.seq > 0 {
-                    format!("seq:{}", matched.seq)
-                } else {
-                    format!("turn:{}", req.turn_id)
-                };
-                crate::rules::maybe_notify_crisis_alert(
-                    req.context,
-                    req.cfg,
-                    req.key,
-                    &tag,
-                    matched,
-                );
-            }
-        }
-        Ok(updated && held_ok)
-    })
+    let epoch = crate::social_state::generation(req.token);
+    let mut record = crate::harness::Harness::wake_briefing_if_present(req.context, req.key, &epoch)?
+        .unwrap_or_else(|| crate::briefing_delivery::fresh(req.key, &epoch));
+    assemble_wake(req, &mut record)
 }
 
 /// Preview the next wake briefing or recall block using identical delta, fallback, budgeting,
@@ -1331,10 +1293,8 @@ pub(crate) fn preview_wake(req: &WakePreviewRequest<'_>) -> Result<AssembledWake
             .filter(|rec| rec["installed"].is_object())
         {
             rec
-        } else if let Ok(Some(sid)) = crate::session_map::lookup(req.context, req.key) {
-            crate::session_map::context_record(req.context, req.key, &sid, token)?
         } else {
-            crate::briefing_delivery::fresh(req.key, token)
+            crate::briefing_delivery::fresh(req.key, &gen_epoch)
         }
     } else {
         crate::briefing_delivery::fresh(req.key, "")
@@ -1363,9 +1323,12 @@ pub(crate) fn preview_wake(req: &WakePreviewRequest<'_>) -> Result<AssembledWake
     )?;
     let alerted = empty_protected(&out.layers, req.key, &out.delivery_cfg);
     Ok(AssembledWake {
+        #[cfg(test)]
+        record: record.clone(),
         text: out.text,
         full_text: out.full_text,
         has_snapshot: out.has_snapshot,
+        history_slot: out.history_slot,
         instruction_spans: out.instruction_spans,
         full_instruction_spans: out.full_instruction_spans,
         recalled: out.recalled,

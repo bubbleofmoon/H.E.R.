@@ -159,7 +159,7 @@ fn hf119_direct_send_filters_quoted_model_copy_and_keeps_outgoing_original() {
 }
 
 /// The real `tools/list` of the frozen JS server (`mcp-snowluma-safe.js`) with every switch on, in registration order.
-const JS_TOOL_NAMES: [&str; 39] = [
+const QQ_TOOL_NAMES: [&str; 35] = [
     "qq_status",
     "qq_list_groups",
     "qq_get_group_members",
@@ -181,10 +181,6 @@ const JS_TOOL_NAMES: [&str; 39] = [
     "qq_get_my_recent_messages",
     "qq_get_message_detail",
     "qq_get_active_members",
-    "qq_memory_append",
-    "qq_memory_query",
-    "qq_memory_remove",
-    "qq_memory_clear",
     "qq_slang_query",
     "qq_slang_submit",
     "qq_get_message_images",
@@ -831,7 +827,10 @@ fn strip_model_text_memory_search_and_digest_index_leave_original_memory_readabl
         "{text}"
     );
     assert!(!text.contains('奸'), "{text}");
-    let index = text_of(&f.mcp.call("memory_index", group(json!({}))));
+    let index = text_of(
+        &f.mcp
+            .call("memory_search", group(json!({"directory":true}))),
+    );
     assert!(index.contains("话题"), "{index}");
     assert!(!index.contains('奸'), "{index}");
     let mut cfg = f.root.config();
@@ -845,6 +844,201 @@ fn strip_model_text_memory_search_and_digest_index_leave_original_memory_readabl
         original.contains(raw) && original.contains("奸话题"),
         "original remains stored: {original}"
     );
+}
+
+#[test]
+fn history_lookup_and_message_detail_require_one_selector_and_the_current_bound_session() {
+    let f = fixture("lookup-bound", json!({}));
+    let bound = Mcp::start(
+        &f.root,
+        f.console_port,
+        &[
+            ("QQ_SESSION_KEY", GROUP_KEY),
+            ("QQ_SESSION_TOKEN", GROUP_TOKEN),
+        ],
+    );
+    bound.initialize();
+    for args in [
+        json!({"aroundSeq":1}),
+        json!({"fromSeq":1,"toSeq":2}),
+        json!({"speaker":"Elm","keyword":"tree","toDate":"2023-01-01"}),
+    ] {
+        let value = bound.call("history_lookup", args);
+        assert!(!is_error(&value), "{value}");
+        let packet: Value = serde_json::from_str(&text_of(&value)).unwrap();
+        assert_eq!(packet["availability"]["uncaptured"], true);
+        assert_eq!(packet["messages"], json!([]));
+        assert!(value["result"].get("_meta").is_none());
+    }
+    for name in ["history_lookup", "qq_get_message_detail"] {
+        let mut args = if name == "history_lookup" {
+            json!({"aroundSeq":1})
+        } else {
+            json!({"messageId":"9001"})
+        };
+        args["key"] = json!(OWNER_KEY);
+        args["token"] = json!(OWNER_TOKEN);
+        assert!(is_error(&bound.call(name, args)));
+    }
+    for bad in [
+        json!({}),
+        json!({"seq":0}),
+        json!({"seq":1,"messageId":"7003"}),
+        json!({"messageId":""}),
+        json!({"messageId":1.5}),
+        json!({"messageId":1,"scope":"*"}),
+    ] {
+        assert!(
+            is_error(&bound.call("qq_get_message_detail", group(bad.clone()))),
+            "{bad}"
+        );
+    }
+    let value = bound.call("qq_get_message_detail", group(json!({"seq":7003})));
+    assert!(!is_error(&value), "{value}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text_of(&value)).unwrap()["info"],
+        Value::Null
+    );
+    for id in ["her_id_12345", "【已隐藏】", GROUP_TOKEN, ONEBOT_TOKEN] {
+        let value = bound.call("qq_get_message_detail", group(json!({"messageId":id})));
+        assert!(!text_of(&value).contains(id), "{id}");
+    }
+    assert!(f.onebot.actions("get_msg").is_empty());
+    let mut state = f.root.state();
+    state["conversations"][GROUP_KEY]["agentToken"] = json!("rotated");
+    f.root.write_state(&state);
+    assert!(is_error(
+        &bound.call("history_lookup", json!({"aroundSeq":1}))
+    ));
+    assert!(is_error(&bound.call(
+        "qq_get_message_detail",
+        group(json!({"messageId":"7001"}))
+    )));
+    assert!(f.onebot.actions("get_msg").is_empty());
+}
+
+fn detail_packet(f: &Fixture, args: Value) -> Value {
+    let answer = f.mcp.call("qq_get_message_detail", args);
+    assert!(!is_error(&answer), "{answer}");
+    serde_json::from_str::<Value>(&text_of(&answer)).unwrap()
+}
+
+#[test]
+fn message_detail_models_only_filtered_legacy_text_and_lengths() {
+    let f = fixture(
+        "detail-filter",
+        json!({"context":{"stripFromModelText":["BLOCKED"]}}),
+    );
+    let mut state = f.root.state();
+    let m = &mut state["conversations"][GROUP_KEY]["recentMessages"][0];
+    m["fullText"] = json!("BLOCKED🌲");
+    m["sender"] = json!("BLOCKED");
+    m["textChars"] = json!(9);
+    m["forwardIds"] = json!(["BLOCKED", ONEBOT_TOKEN]);
+    f.root.write_state(&state);
+    f.onebot.reply(
+        "get_msg",
+        json!({"group_id":GROUP,"message_id":9182,"sender":{"user_id":101,"nickname":"BLOCKED"},
+        "message":[{"type":"text","data":{"text":"BLOCKED🌲"}}]}),
+    );
+    for id in [7001, 9182] {
+        let packet = detail_packet(&f, group(json!({"messageId":id})));
+        assert!(
+            !packet.to_string().contains("BLOCKED") && !packet.to_string().contains(ONEBOT_TOKEN),
+            "{packet}"
+        );
+        let info = &packet["info"];
+        assert_eq!(info["text"], "【已隐藏】🌲");
+        assert_eq!(info["sender"], "【已隐藏】");
+        assert_eq!(info["textChars"], "【已隐藏】🌲".encode_utf16().count());
+        assert_eq!(info["textTruncated"], false);
+    }
+    assert_eq!(f.onebot.actions("get_msg").len(), 1);
+}
+
+#[test]
+fn message_detail_rejects_wrong_message_or_conflicting_peers() {
+    let f = fixture("detail-scope", json!({}));
+    for (group, mut data) in [
+        (true, json!({"group_id":GROUP,"message_id":9183})),
+        (true, json!({"group_id":GROUP,"groupId":401})),
+        (
+            true,
+            json!({"group_id":GROUP,"message_id":9182,"messageId":9183}),
+        ),
+        (
+            true,
+            json!({"group_id":GROUP,"user_id":101,"sender":{"user_id":102}}),
+        ),
+        (false, json!({"user_id":8808,"group_id":GROUP})),
+        (false, json!({"user_id":8808,"sender":{"user_id":102}})),
+        (false, json!({"userId":102,"user_id":8808})),
+        (
+            false,
+            json!({"user_id":8808,"sender":{"user_id":8808,"userId":101}}),
+        ),
+        (false, json!({"user_id":8808,"self_id":101,"target_id":102})),
+        (false, json!({"user_id":8808,"self_id":101,"selfId":102})),
+    ] {
+        data["message"] = json!([{"type":"text","data":{"text":"wrongpeer"}}]);
+        f.onebot.reply("get_msg", data.clone());
+        let (key, token) = if group {
+            (GROUP_KEY, GROUP_TOKEN)
+        } else {
+            (OWNER_KEY, OWNER_TOKEN)
+        };
+        let packet = detail_packet(&f, json!({"key":key,"token":token,"messageId":"9182"}));
+        assert_eq!(packet["info"], Value::Null, "{data}");
+    }
+    f.onebot.reply(
+        "get_msg",
+        json!({"sender":{"user_id":8808},"message":[{"type":"text","data":{"text":"peer"}}]}),
+    );
+    let packet = detail_packet(
+        &f,
+        json!({"key":OWNER_KEY,"token":OWNER_TOKEN,"messageId":"9182"}),
+    );
+    assert_eq!(packet["info"]["text"], "peer");
+}
+
+#[test]
+fn message_detail_held_gateway_read_is_void_after_revocation_or_clear() {
+    for clear in [false, true] {
+        let f = fixture("detail-held", json!({}));
+        f.onebot.reply(
+            "get_msg",
+            json!({"group_id":GROUP,"message_id":9182,"sender":{"user_id":101},
+            "message":[{"type":"text","data":{"text":"oldcontents"}}]}),
+        );
+        let barrier = f.onebot.hold("get_msg");
+        let id = f
+            .mcp
+            .request_nowait("qq_get_message_detail", group(json!({"messageId":9182})));
+        assert!(wait_for(Duration::from_secs(5), || !f
+            .onebot
+            .actions("get_msg")
+            .is_empty()));
+        if clear {
+            let (status, result) = http(
+                f.console_port,
+                "POST",
+                "/api/session/clear-history",
+                &[("x-console-token", CONSOLE_TOKEN)],
+                Some(&json!({"key":GROUP_KEY,"confirm":true})),
+            )
+            .unwrap();
+            assert_eq!(status, 200, "{result}");
+        } else {
+            let mut state = f.root.state();
+            state["conversations"][GROUP_KEY]["agentToken"] = json!("rotated");
+            f.root.write_state(&state);
+        }
+        barrier.send(()).unwrap();
+        let value = f.mcp.finish(id);
+        assert!(!text_of(&value).contains("oldcontents"));
+        assert!(is_error(&value), "{value}");
+        assert_eq!(f.onebot.actions("get_msg").len(), 1);
+    }
 }
 
 #[test]
@@ -1932,7 +2126,7 @@ fn discovery_and_prompt_follow_mode_and_capabilities() {
             "qq_status",
             "memory_write",
             "memory_search",
-            "memory_index",
+            "history_lookup",
             "memory_forget",
             "memory_acl",
             "settings_get",
@@ -2047,7 +2241,7 @@ fn tool_registry_is_the_js_registration_in_order_and_follows_the_config_switches
         .map(String::as_str)
         .filter(|n| n.starts_with("qq_"))
         .collect();
-    let reserved2: Vec<&str> = JS_TOOL_NAMES
+    let reserved2: Vec<&str> = QQ_TOOL_NAMES
         .iter()
         .copied()
         .filter(|name| {
@@ -2077,7 +2271,7 @@ fn tool_registry_is_the_js_registration_in_order_and_follows_the_config_switches
     // Discovery and call registration apply the effective capability switches.
     let gated = fixture(
         "registry-gated",
-        json!({"sticker": {"enabled": false}, "voice": {"enabled": false}, "tools": {"sendPoke": false, "getImages": false, "memory": false}}),
+        json!({"sticker": {"enabled": false}, "voice": {"enabled": false}, "tools": {"sendPoke": false, "getImages": false}}),
     );
     let gated_names: Vec<String> = gated.mcp.request("tools/list", json!({}))["result"]["tools"]
         .as_array()
@@ -2088,7 +2282,6 @@ fn tool_registry_is_the_js_registration_in_order_and_follows_the_config_switches
     for gone in [
         "qq_send_poke",
         "qq_get_message_images",
-        "qq_memory_append",
         "qq_list_stickers",
         "qq_send_voice",
         "qq_set_sticker_remark",
@@ -3004,26 +3197,15 @@ fn ticket24_a_generated_console_token_still_serves_mcp_tool_calls() {
 }
 
 #[test]
-fn qq_memory_and_slang_model_schemas_filter_all_text_fields_without_changing_dispatch() {
+fn qq_slang_model_schemas_filter_all_text_fields_without_changing_dispatch() {
     let f = fixture(
         "qq-model-schemas",
         json!({"context":{"stripFromModelText":["WORD"]}}),
     );
-    let append = f.mcp.call(
-        "qq_memory_append",
-        group(json!({"category":"activeTopic","content":"WORD memory fact"})),
-    );
-    assert!(!is_error(&append), "{append}");
     fs::write(f.root.path().join("data/slang.json"), json!([
         {"id":"schema-slang","status":"confirmed","content":"WORD term","meaning":"WORD meaning","usage":"WORD usage","example":"WORD example","count":1},
         {"id":"decoy","status":"confirmed","content":"unrelated term","meaning":"unrelated meaning","count":1}
     ]).to_string()).unwrap();
-    let memory = f.mcp.call("qq_memory_query", group(json!({})));
-    assert!(!is_error(&memory), "{memory}");
-    let packet: Value = serde_json::from_str(&text_of(&memory)).unwrap();
-    let formatted = packet["formatted"].as_str().unwrap();
-    assert!(formatted.contains("memory fact"));
-    assert!(!formatted.contains("WORD"), "{packet}");
     let slang = f.mcp.call("qq_slang_query", group(json!({"q":"WORD"})));
     assert!(!is_error(&slang), "{slang}");
     let packet: Value = serde_json::from_str(&text_of(&slang)).unwrap();
@@ -3044,11 +3226,6 @@ fn qq_memory_and_slang_model_schemas_filter_all_text_fields_without_changing_dis
             "{packet}"
         );
     }
-    assert!(
-        fs::read_to_string(f.root.path().join("data/social-v2.json"))
-            .unwrap()
-            .contains("WORD memory fact")
-    );
     assert!(fs::read_to_string(f.root.path().join("data/slang.json"))
         .unwrap()
         .contains("WORD meaning"));

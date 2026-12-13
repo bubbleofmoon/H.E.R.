@@ -436,52 +436,153 @@ fn truthy_json(v: &Value) -> bool {
     }
 }
 
-/// JS `resolveReplyInfo`: the quoted message must demonstrably belong to this conversation.
-pub(super) fn resolve_reply_info_js(ob: &crate::onebot::OneBot, kind: &str, conv_id: &str, message_id: &str) -> Option<Value> {
-    reply_info_js(ob, kind, conv_id, message_id, crate::inbound_text::PREVIEW_UNITS as usize).map(|(info, _)| info)
+/// Parse a canonical OneBot integer message ID matching `Number.isSafeInteger`
+/// with strict canonical decimal spelling (no whitespace, sign, leading zero,
+/// decimal, exponent, or unsafe 64-bit value).
+pub(crate) fn parse_safe_onebot_id(raw: &str) -> Option<i64> {
+    let n = raw.parse::<i64>().ok()?;
+    (n.to_string() == raw && n.unsigned_abs() <= 9_007_199_254_740_991).then_some(n)
 }
 
-/// `resolve_reply_info_js` with a caller-chosen text width; also returns the message's real length in UTF-16 units.
-fn reply_info_js(ob: &crate::onebot::OneBot, kind: &str, conv_id: &str, message_id: &str, max_units: usize) -> Option<(Value, usize)> {
-    let numeric = message_id
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|n| n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0)? as i64;
+/// Aliases describe one identifier. A conflict or malformed value disqualifies
+/// the whole reply (including fields nested under the sender).
+fn checked_id(fields: &[&Value], textual: bool) -> Result<Option<String>, ()> {
+    let mut id = None;
+    for field in fields.iter().filter(|v| !v.is_null()) {
+        let value = match field {
+            Value::String(text) if !text.trim().is_empty() && text.trim() == text => {
+                if textual {
+                    text.clone()
+                } else {
+                    parse_safe_onebot_id(text).ok_or(())?.to_string()
+                }
+            }
+            _ if !textual => {
+                let n = field.as_i64().ok_or(())?;
+                if n.unsigned_abs() > 9_007_199_254_740_991 {
+                    return Err(());
+                }
+                n.to_string()
+            }
+            _ => return Err(()),
+        };
+        if id.as_ref().is_some_and(|old| old != &value) {
+            return Err(());
+        }
+        id = Some(value);
+    }
+    Ok(id)
+}
+
+pub(crate) fn validate_quote_scope(
+    raw: &Value,
+    kind: &str,
+    conv_id: &str,
+    message_id: &str,
+    self_id: Option<i64>,
+    projection: bool,
+) -> Result<Option<String>, ()> {
+    let opaque_projection_id = projection && parse_safe_onebot_id(message_id).is_none();
+    let message = checked_id(&[&raw["message_id"], &raw["messageId"]], opaque_projection_id)?;
+    let group = checked_id(&[&raw["group_id"], &raw["groupId"]], false)?;
+    let user = checked_id(
+        &[
+            &raw["user_id"],
+            &raw["userId"],
+            &raw["sender"]["user_id"],
+            &raw["sender"]["userId"],
+        ],
+        false,
+    )?;
+    let own = checked_id(&[&raw["self_id"], &raw["selfId"]], false)?;
+    let target = checked_id(&[&raw["target_id"], &raw["targetId"]], false)?;
+    let declared = checked_id(&[&raw["message_type"], &raw["messageType"]], true)?;
+    if message
+        .as_deref()
+        .is_some_and(|actual| actual != message_id)
+        || declared.as_deref().is_some_and(|actual| actual != kind)
+    {
+        return Err(());
+    }
+    if kind == "group" {
+        if group.as_deref().is_some_and(|g| g != conv_id) || (!projection && group.is_none()) {
+            return Err(());
+        }
+        return Ok(user);
+    }
+    if group.is_some() {
+        return Err(());
+    }
+    let expected_self = self_id.map(|id| id.to_string());
+    if let Some(ref expected) = expected_self {
+        if own.as_deref().is_some_and(|actual| actual != expected) {
+            return Err(());
+        }
+    }
+    let bot_id = expected_self.or(own);
+    let Some(ref speaker) = user else {
+        return Err(());
+    };
+    if speaker == conv_id {
+        if bot_id.as_deref() == Some(conv_id) {
+            return Err(());
+        }
+        if let Some(ref tgt) = target {
+            if bot_id.as_deref() != Some(tgt.as_str()) {
+                return Err(());
+            }
+        }
+        return Ok(user);
+    }
+    if bot_id.as_deref() == Some(speaker.as_str()) && target.as_deref() == Some(conv_id) {
+        return Ok(user);
+    }
+    Err(())
+}
+
+/// JS `resolveReplyInfo`: the quoted message must demonstrably belong to this conversation.
+pub(super) fn resolve_reply_info_js(
+    context: Option<&RuntimeContext>,
+    ob: &crate::onebot::OneBot,
+    kind: &str,
+    conv_id: &str,
+    message_id: &str,
+) -> Option<Value> {
+    let mut info = reply_info_js(ob, kind, conv_id, message_id)?;
+    if let Some(ctx) = context {
+        let credentials = crate::harness::store::verbatim::Credentials::load(ctx).ok()?;
+        if let Some(sender) = info["sender"].as_str() {
+            info["sender"] = json!(credentials.mask(sender));
+        }
+        if let Some(text) = info["text"].as_str() {
+            info["text"] = json!(js_slice_200(&credentials.mask(text)));
+            return Some(info);
+        }
+    }
+    info["text"] = json!(js_slice_200(info["text"].as_str()?));
+    Some(info)
+}
+
+fn reply_info_js(
+    ob: &crate::onebot::OneBot,
+    kind: &str,
+    conv_id: &str,
+    message_id: &str,
+) -> Option<Value> {
+    let numeric = parse_safe_onebot_id(message_id)?;
     let reply = ob.request("get_msg", json!({ "message_id": numeric }))?;
-    if reply.get("status").and_then(Value::as_str) != Some("ok") || reply.get("retcode").and_then(Value::as_i64) != Some(0) {
+    if reply["status"] != "ok" || reply["retcode"] != 0 {
         return None;
     }
-    let raw = reply.get("data").filter(|d| d.is_object())?.clone();
-    let text_of = |v: Option<&Value>| v.filter(|x| !x.is_null()).map(social_policy_js_string);
-    let raw_group = text_of(raw.get("group_id")).or_else(|| text_of(raw.get("groupId")));
-    if kind == "group" {
-        if raw_group? != conv_id {
-            return None;
-        }
-    } else {
-        if raw_group.is_some() {
-            return None;
-        }
-        let raw_user = text_of(raw.get("user_id"))
-            .or_else(|| text_of(raw.get("userId")))
-            .or_else(|| text_of(raw.get("sender").and_then(|s| s.get("user_id"))))?;
-        if raw_user != conv_id {
-            return None;
-        }
-    }
-    let sender_obj = raw.get("sender");
-    let non_empty = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-    let sender = non_empty(sender_obj.and_then(|s| s.get("card")))
-        .or_else(|| non_empty(sender_obj.and_then(|s| s.get("nickname"))))
-        .or_else(|| text_of(sender_obj.and_then(|s| s.get("user_id"))))
-        .or_else(|| text_of(raw.get("user_id")))
-        .unwrap_or_else(|| "未知".to_string());
-    let text = reply_text_of(ob.clone(), kind, conv_id, &raw.get("message").cloned().unwrap_or(json!([])));
-    let user_id = text_of(sender_obj.and_then(|s| s.get("user_id"))).or_else(|| text_of(raw.get("user_id")));
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let shown = String::from_utf16_lossy(&units[..units.len().min(max_units)]);
-    Some((json!({ "sender": sender, "text": shown, "userId": user_id }), units.len()))
+    let raw = reply.get("data").filter(|data| data.is_object())?;
+    let user = validate_quote_scope(raw, kind, conv_id, message_id, None, false).ok()?;
+    let sender = ["card", "nickname"]
+        .iter()
+        .find_map(|key| raw["sender"][*key].as_str().filter(|s| !s.is_empty()))
+        .or(user.as_deref())
+        .unwrap_or("未知");
+    let text = reply_text_of(ob.clone(), kind, conv_id, &raw["message"]);
+    Some(json!({"sender":sender,"text":text,"userId":user}))
 }
 
 /// JS `resolveReplyTargetV2`: a reference may be a QQ message id or a local `seq` of `recentMessages`.
@@ -493,8 +594,10 @@ pub(super) fn resolve_quote_js(
     id_s: &str,
     reference: &str,
 ) -> Option<(Value, String)> {
-    let reference = reference.trim();
-    if reference.is_empty() {
+    if reference.is_empty()
+        || reference.trim() != reference
+        || parse_safe_onebot_id(reference).is_none()
+    {
         return None;
     }
     let conv = ConversationState::for_runtime(context).read(storage_key).ok().flatten();
@@ -503,36 +606,39 @@ pub(super) fn resolve_quote_js(
         .and_then(|c| c.field("recentMessages"))
         .and_then(Value::as_array)
         .and_then(|list| list.iter().find(|m| m.get("seq").map(social_policy_js_string).as_deref() == Some(reference)).cloned());
-    let from_local = |found: &Value, real: &str| {
+    let from_local = |found: &Value, real: &str| -> Option<Value> {
+        let credentials = crate::harness::store::verbatim::Credentials::load(context).ok()?;
         let text = found
             .get("text")
             .filter(|v| truthy_json(v))
             .or_else(|| found.get("plain"))
             .map(social_policy_js_string)
             .unwrap_or_default();
-        json!({
-            "sender": found.get("sender").filter(|v| truthy_json(v)).map(social_policy_js_string).unwrap_or_default(),
-            "text": js_slice_200(&text),
+        let sender = found
+            .get("sender")
+            .filter(|v| truthy_json(v))
+            .map(social_policy_js_string)
+            .unwrap_or_default();
+        Some(json!({
+            "sender": credentials.mask(&sender),
+            "text": js_slice_200(&credentials.mask(&text)),
             "userId": Value::Null,
             "messageId": real,
             "seq": found.get("seq").cloned().unwrap_or(Value::Null),
-        })
+        }))
     };
     let local_id = found.as_ref().and_then(|f| f.get("messageId")).filter(|v| truthy_json(v)).map(social_policy_js_string);
-    if let (Some(f), Some(real)) = (&found, &local_id) {
-        if real != reference {
-            let info = resolve_reply_info_js(ob, kind, id_s, real).unwrap_or_else(|| from_local(f, real));
-            return Some((info, real.clone()));
-        }
-    }
-    if let Some(info) = resolve_reply_info_js(ob, kind, id_s, reference) {
-        return Some((info, reference.to_string()));
-    }
-    if let (Some(f), Some(real)) = (&found, &local_id) {
-        let info = resolve_reply_info_js(ob, kind, id_s, real).unwrap_or_else(|| from_local(f, real));
-        return Some((info, real.clone()));
-    }
-    None
+    let target=local_id.as_deref().unwrap_or(reference);
+    parse_safe_onebot_id(target)?;
+    let sequence=found.as_ref().and_then(|m|m["seq"].as_i64());
+    let available=||crate::harness::store::verbatim::read::available(
+        context,storage_key,Some(target),sequence,
+    );
+    if !available().ok()? {return None}
+    let info=resolve_reply_info_js(Some(context),ob,kind,id_s,target)
+        .or_else(||from_local(found.as_ref()?,local_id.as_deref()?))?;
+    if !available().ok()? {return None}
+    Some((info,target.to_string()))
 }
 
 pub(super) const UNRESOLVED_QUOTE: &str = "查不到待引用的原消息，请核对编号是否正确且归属当前对话（可先查详情确认）";
@@ -647,10 +753,21 @@ fn try_forward_send(
     };
     let nodes = crate::forward_fmt::build_forward_nodes(&node_parts, &self_id, &nickname);
     let digest = crate::forward_fmt::forward_node_digest(&node_parts);
+    let purpose = match intent_purpose(context, policy) {
+        Ok(purpose) => purpose,
+        Err(error) => {
+            release_send_quota(context, key, now, 1);
+            if let Some(at) = claimed_tool_send_at {
+                release_unsent_tool_claim(context, key, at);
+            }
+            return ForwardAttempt::Done(Err(error));
+        }
+    };
     let fields = json!({
         "kind": "forward",
         "key": key,
         "epoch": epoch,
+        "purpose": purpose,
         "messages": [canonical_full],
         "delays": [],
         "replyTo": Value::Null,
@@ -734,7 +851,7 @@ fn try_forward_send(
                 }
             };
             let states = vec![state];
-            if let Err((s, e)) = finish_send_batch(context, cfg, key, now, 1, &[], false, None) {
+            if let Err((s, e)) = finish_send_batch(context, cfg, key, Some(&epoch), now, 1, &[], false, None) {
                 return ForwardAttempt::Done(Err((
                     s,
                     format!("已发送 0 条消息，但运行时状态更新未能确认：{e}"),
@@ -760,7 +877,7 @@ fn try_forward_send(
         }
         let record_err = recorded.cancelled(0, Some(&stop_err.1)).err();
         let states = vec![ItemState::Cancelled];
-        if let Err((s, e)) = finish_send_batch(context, cfg, key, now, 1, &[], false, None) {
+        if let Err((s, e)) = finish_send_batch(context, cfg, key, Some(&epoch), now, 1, &[], false, None) {
             return ForwardAttempt::Done(Err((
                 s,
                 format!("已发送 0 条消息，但运行时状态更新未能确认：{e}"),
@@ -814,14 +931,24 @@ fn try_forward_send(
         ItemState::Confirmed { .. } => {
             drop(chain);
             if let Some(error) = settled.record_error {
-                let _ = finish_send_batch(context, cfg, key, now, 0, &[canonical_full], true, None);
+                let _ = finish_send_batch(
+                    context,
+                    cfg,
+                    key,
+                    Some(&epoch),
+                    now,
+                    0,
+                    &[(recorded.batch_id(), 0)],
+                    true,
+                    None,
+                );
                 return ForwardAttempt::Done(Err((
                     503,
                     format!("已发送 1 条消息，但确认结果未能持久记录：{error}"),
                 )));
             }
             if let Err((status, error)) =
-                finish_send_batch(context, cfg, key, now, 0, &[canonical_full], true, None)
+                finish_send_batch(context, cfg, key, Some(&epoch), now, 0, &[(recorded.batch_id(),0)], true, None)
             {
                 return ForwardAttempt::Done(Err((
                     status,
@@ -868,7 +995,7 @@ fn try_forward_send(
             // Definite non-mute format rejection: release the forward reservation and fall
             // back to split-text delivery through normal send admission and outbox accounting.
             if let Err((status, error)) =
-                finish_send_batch(context, cfg, key, now, 1, &[], false, None)
+                finish_send_batch(context, cfg, key, Some(&epoch), now, 1, &[], false, None)
             {
                 return ForwardAttempt::Done(Err((status, format!("发送状态清理失败：{error}"))));
             }
@@ -932,7 +1059,7 @@ fn try_forward_send(
                 0
             };
             if let Err((status, error)) =
-                finish_send_batch(context, cfg, key, now, release, &[], false, None)
+                finish_send_batch(context, cfg, key, Some(&epoch), now, release, &[], false, None)
             {
                 return ForwardAttempt::Done(Err((
                     status,
@@ -1130,7 +1257,11 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
     } else if !call.reply_ref.is_empty() {
         match resolve_quote_js(context, &ob, key, kind, id_s, &call.reply_ref) {
             Some((info, message_id)) => {
-                actual_reply = message_id.trim().parse::<i64>().ok();
+                let Some(parsed) = parse_safe_onebot_id(&message_id) else {
+                    release_send_quota(context, key, now, count);
+                    return Err((400, UNRESOLVED_QUOTE.to_string()));
+                };
+                actual_reply = Some(parsed);
                 quoted = info;
             }
             None => {
@@ -1141,14 +1272,18 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
     }
     // 3. Claim the batch and record the intent before the first OneBot request. The claim is
     // held until the batch settles, so a resume cannot run it alongside this send.
-    let mut fields = json!({
-        "key": key, "epoch": epoch, "messages": messages, "delays": delays,
-        "replyTo": actual_reply, "atUser": at_user, "turnScope": turn_scope
-    });
     let approved = matches!(policy, GuardPolicy::ApprovedGroup { .. });
-    if approved {
-        fields["purpose"] = json!("approved-group");
-    }
+    let purpose = match intent_purpose(context, policy) {
+        Ok(purpose) => purpose,
+        Err(error) => {
+            release_send_quota(context, key, now, count);
+            return Err(error);
+        }
+    };
+    let fields = json!({
+        "key": key, "epoch": epoch, "purpose": purpose, "messages": messages,
+        "delays": delays, "replyTo": actual_reply, "atUser": at_user, "turnScope": turn_scope
+    });
     let recorded = match crate::recorded_send::Recorded::begin(context, now_ms, now, fields) {
         Ok(recorded) => recorded,
         Err(error) => {
@@ -1183,8 +1318,8 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
     drop(chain);
     // 5. Settle the reservation and the conversation state.
     let states = ordered_states(count, &report);
-    let sent_texts = sent_texts_of(messages, &report);
-    let sent = sent_texts.len();
+    let sent_items = sent_items_of(recorded.batch_id(), &report);
+    let sent = sent_items.len();
     let release = report
         .states
         .iter()
@@ -1193,7 +1328,7 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
     let full = sent == count;
     let targeting = json!({"replyToMessageId":actual_reply,"atUserId":at_user,"replyToUserId":quoted["userId"]});
     let targeted_sent = report.states.iter().any(|(idx,state)| *idx == 0 && matches!(state,crate::send_outbox::ItemState::Confirmed {..}));
-    let settlement = finish_send_batch(context, cfg, key, now, release, &sent_texts, full, targeted_sent.then_some(&targeting));
+    let settlement = finish_send_batch(context, cfg, key, Some(&epoch), now, release, &sent_items, full, targeted_sent.then_some(&targeting));
     if approved && (report.record_uncertain || states.iter().any(|state| state.needs_verification())
         || (sent > 0 && settlement.is_err())) {
         let mut out = crate::send_outbox::progress_json(&batch_id, &states);
@@ -1452,9 +1587,12 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
     };
     let reply_present = b
         .get("replyToMessageId")
-        .map(|v| !v.is_null() && !social_policy_js_string(v).trim().is_empty())
-        .unwrap_or(false);
-    let reply_ref = if reply_present { body_text(&b, "replyToMessageId") } else { String::new() };
+        .is_some_and(|v| !v.is_null() && !social_policy_js_string(v).is_empty());
+    let reply_ref = b
+        .get("replyToMessageId")
+        .filter(|_| reply_present)
+        .map(social_policy_js_string)
+        .unwrap_or_default();
     let at_present = b.get("atUserId").map(truthy_json).unwrap_or(false);
     let at_user = b
         .get("atUserId")
@@ -1498,11 +1636,13 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
     if !mode_allowed(cfg, mode, &key) {
         return Err((403, "目标会话未被当前运行模式放行".to_string()));
     }
-    if reply_present {
-        let digits = reply_ref.strip_prefix('-').unwrap_or(&reply_ref);
-        if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err((400, "用于引用的消息编号须设为非零整数（平台部分编号允许为负）".to_string()));
-        }
+    if reply_present
+        && (reply_ref.trim() != reply_ref || parse_safe_onebot_id(&reply_ref).is_none())
+    {
+        return Err((
+            400,
+            "用于引用的消息编号须设为非零安全整数（平台部分编号允许为负）".to_string(),
+        ));
     }
     let storage_key = canonical_v2_key(&key).ok_or((400, "key 格式无效".to_string()))?;
     mute_send_denial(context, cfg, &storage_key, &token)?;
@@ -1512,7 +1652,10 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
         let Some((info, real)) = resolve_quote_js(context, &ob, &storage_key, kind, id_s, &reply_ref) else {
             return Err((400, UNRESOLVED_QUOTE.to_string()));
         };
-        resolved_quote = Some((info, real.trim().parse::<i64>().ok()));
+        let Some(parsed) = parse_safe_onebot_id(&real) else {
+            return Err((400, UNRESOLVED_QUOTE.to_string()));
+        };
+        resolved_quote = Some((info, Some(parsed)));
     }
     let (messages, can_forward) = prepare_send_messages(
         context,
@@ -1552,6 +1695,20 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
 }
 
 // ----- read marks and wake configuration -----------------------------------------------------------------
+
+fn intent_purpose(
+    context: &RuntimeContext,
+    policy: GuardPolicy<'_>,
+) -> Result<&'static str, (u16, String)> {
+    match policy {
+        GuardPolicy::ApprovedGroup { .. } => Ok("approved-group"),
+        GuardPolicy::Reserved2OrClosedAgent => match current_mode_for(context)? {
+            crate::config::Mode::ClosedAgent => Ok("closed-agent"),
+            _ => Ok("reply"),
+        },
+        GuardPolicy::Reserved2 => Ok("reply"),
+    }
+}
 
 fn pre_sleep_error(context: &RuntimeContext, key: &str, cfg: &Value, conv: &Conversation, conv_val: &Value, now: i64, what: &str) -> Option<(u16, String)> {
     let remaining = crate::wake::pre_sleep_remaining(conv_val, cfg, key, now)?;
@@ -1778,7 +1935,7 @@ fn wake_config_inner(context: &RuntimeContext, cfg: &Value, headers: &HashMap<St
 
 // ----- message detail ------------------------------------------------------------------------------------
 
-/// `GET /api/socialV2/message-detail?key=&messageId=` (bridge.js 6534): one message by QQ message id or local seq.
+/// `GET /api/socialV2/message-detail?key=&messageId=` (bridge.js 6534): one message by QQ messageId or explicit local seq.
 pub(super) fn message_detail(
     context: &RuntimeContext,
     cfg: &Value,
@@ -1797,87 +1954,147 @@ fn message_detail_inner(
     headers: &HashMap<String, String>,
     query: &HashMap<String, String>,
 ) -> Result<Value, (u16, String)> {
-    let key = query.get("key").map(|s| s.trim_matches(social_policy_js_trim_char).to_string()).unwrap_or_default();
-    let message_id = query.get("messageId").map(|s| s.trim_matches(social_policy_js_trim_char).to_string()).unwrap_or_default();
-    if key.is_empty() || message_id.is_empty() {
-        return Err((400, "key 和 messageId 不能为空".to_string()));
-    }
-    let (conv_opt, _) = social_projection_request_conv(context, cfg, &key, agent_header_token(headers), "getMessageDetail", "qq_get_message_detail")?;
-    let Some((kind, id_s_raw, _)) = parse_key(&key) else {
-        return Err((400, KEY_FORMAT_ERROR.to_string()));
+    use crate::harness::history::detail::{self, Selector, Source};
+    use crate::harness::store::verbatim::read::{self, Reader};
+    let bad = || {
+        (
+            400,
+            "请仅指定一个有效的本地记录编号或 QQ 消息编号。".to_string(),
+        )
     };
-    let id_s = id_s_raw.parse::<f64>().map(|n| (n as i64).to_string()).unwrap_or_else(|_| id_s_raw.to_string());
-    let found = conv_opt
-        .as_ref()
-        .and_then(|c| c.field("recentMessages"))
-        .and_then(Value::as_array)
-        .and_then(|list| {
-            list.iter()
-                .find(|m| {
-                    m.get("seq").map(social_policy_js_string).as_deref() == Some(message_id.as_str())
-                        || (m.get("messageId").map(truthy_json).unwrap_or(false)
-                            && m.get("messageId").map(social_policy_js_string).as_deref() == Some(message_id.as_str()))
-                })
-                .cloned()
-        });
-    // A message longer than its preview keeps `fullText` (bounded at store time); older or shorter
-    // records fall back to the 200-unit preview.
-    let preview_of = |m: &Value| js_slice_200(&m.get("text").filter(|v| truthy_json(v)).or_else(|| m.get("plain")).map(social_policy_js_string).unwrap_or_default());
-    let local_full = |m: &Value| m.get("fullText").and_then(Value::as_str).map(str::to_string);
-    let local_info = |m: &Value, message_id_value: Value| {
-        let rendered = crate::voice_stt::render_message_with_cfg(cfg, m);
-        let m = rendered.as_ref();
-        json!({
-            "sender": m.get("sender").filter(|v| truthy_json(v)).map(social_policy_js_string).unwrap_or_default(),
-            "text": local_full(m).unwrap_or_else(|| preview_of(m)),
-            "userId": m.get("userId").filter(|v| truthy_json(v)).map(|v| json!(social_policy_js_string(v))).unwrap_or(Value::Null),
-            "messageId": message_id_value,
-            "seq": m.get("seq").cloned().unwrap_or(Value::Null),
-        })
+    let unavailable = |error| (503, error);
+    let denied = || (403, "当前无法读取这条消息。".to_string());
+    let key = query.get("key").map(String::as_str).unwrap_or_default();
+    let (kind, peer, _) = parse_key(key)
+        .filter(|_| crate::social_state::canonical_key(key).as_deref() == Some(key))
+        .ok_or_else(|| (400, KEY_FORMAT_ERROR.to_string()))?;
+    let seq = query
+        .get("seq")
+        .map(|s| s.parse::<i64>())
+        .transpose()
+        .map_err(|_| bad())?;
+    let selector = Selector::parse(seq, query.get("messageId").cloned()).ok_or_else(bad)?;
+    let token = agent_header_token(headers);
+    let authorize = || match token {
+        Some(token) => detail::authorize(context, key, token).map_err(|_| denied()),
+        None => Ok(cfg.clone()),
     };
-    let found_real_id = found.as_ref().and_then(|m| m.get("messageId")).filter(|v| truthy_json(v)).map(social_policy_js_string);
-    let cap = crate::inbound_text::full_text_cap(cfg) as usize;
-    let mut info: Option<Value> = None;
-    // Real length of the message when known, for `textChars` / `textTruncated`.
-    let mut total_chars: Option<usize> = None;
-    match (&found, &found_real_id) {
-        (Some(m), Some(real)) if *real != message_id => info = Some(local_info(m, json!(real))),
-        (Some(m), _) if local_full(m).is_some() => {
-            info = Some(local_info(m, found_real_id.clone().map(Value::from).unwrap_or(Value::Null)));
-        }
-        _ => {
-            let ob = onebot_for_runtime(context, cfg).map_err(|error| (503, error))?;
-            if let Some((remote, chars)) = reply_info_js(&ob, kind, &id_s, &message_id, cap) {
-                info = Some(remote);
-                total_chars = Some(chars);
+    let current = authorize()?;
+    let (conv, _) = social_projection_request_conv(
+        context,
+        &current,
+        key,
+        token,
+        "getMessageDetail",
+        "qq_get_message_detail",
+    )?;
+    let view = crate::model_view::with_blacklist(context, &current);
+    let selected = detail::source(
+        context,
+        key,
+        &Reader::open(context, key, &view).map_err(unavailable)?,
+        &selector,
+    )
+    .map_err(unavailable)?;
+    let mut info = match &selected {
+        Source::Local(message) => detail::local_info(message, &current),
+        Source::Unavailable => Value::Null,
+        Source::Legacy(_) => {
+            let Selector::Transport(id) = &selector else {
+                return Err(bad());
+            };
+            let recent = conv
+                .as_ref()
+                .and_then(|c| c.field("recentMessages"))
+                .and_then(Value::as_array)
+                .and_then(|list| {
+                    list.iter().find(|m| {
+                        ["messageId", "message_id"].iter().any(|field| {
+                            m.get(*field).map(social_policy_js_string).as_deref() == Some(id)
+                        })
+                    })
+                });
+            let seq = recent.and_then(|m| m["seq"].as_i64());
+            let available = || read::available(context, key, Some(id), seq).map_err(unavailable);
+            if !available()? {
+                return Ok(selector.packet(key, Value::Null));
             }
-            if info.is_none() {
-                if let Some(m) = &found {
-                    info = Some(local_info(m, found_real_id.clone().map(Value::from).unwrap_or(Value::Null)));
+            let raw = if let Some(m) = recent {
+                legacy_detail(&current, m, kind, peer, id)
+            } else {
+                let ob = onebot_for_runtime(context, &current).map_err(unavailable)?;
+                reply_info_js(&ob, kind, peer, id).map(|info| (info, true))
+            };
+            if authorize()? != current || !available()? {
+                return Err(denied());
+            }
+            if let Some((mut info, complete)) = raw {
+                let latest = crate::model_view::with_blacklist(context, &current);
+                let reader = Reader::open(context, key, &latest).map_err(unavailable)?;
+                info["messageId"] = json!(id);
+                for field in ["sender", "text", "userId"] {
+                    if let Some(value) = info[field].as_str() {
+                        info[field] = json!(reader.visible(value));
+                    }
                 }
+                if let Some(ids) = info["forwardIds"].as_array_mut() {
+                    for item in ids {
+                        *item = json!(reader.visible(&social_policy_js_string(item)));
+                    }
+                }
+                detail::limit_text(&mut info, &current, complete);
+                info
+            } else {
+                Value::Null
             }
         }
+    };
+    let latest = crate::model_view::with_blacklist(context, &current);
+    let reader = Reader::open(context, key, &latest).map_err(unavailable)?;
+    if selected != detail::source(context, key, &reader, &selector).map_err(unavailable)?
+        || view != latest
+    {
+        info = Value::Null;
     }
-    if let (Some(obj), Some(m)) = (info.as_mut(), found.as_ref()) {
-        obj["forwardIds"] = if m.get("forwardIds").map(Value::is_array).unwrap_or(false) { m["forwardIds"].clone() } else { json!([]) };
-        obj["hasForward"] = json!(m.get("hasForward").map(truthy_json).unwrap_or(false));
-        if local_full(m).is_some() {
-            total_chars = m.get("textChars").and_then(Value::as_u64).map(|n| n as usize);
-        }
+    if authorize()? != current {
+        return Err(denied());
     }
-    if let Some(obj) = info.as_mut() {
-        let shown = obj.get("text").and_then(Value::as_str).map(|t| t.encode_utf16().count()).unwrap_or(0);
-        // Without a known real length the 200-unit preview rule applies, as before.
-        let truncated = match total_chars {
-            Some(total) => total > shown,
-            None => shown >= crate::inbound_text::PREVIEW_UNITS as usize,
-        };
-        obj["textTruncated"] = json!(truncated);
-        if let Some(total) = total_chars {
-            obj["textChars"] = json!(total);
-        }
-    }
-    Ok(json!({ "ok": true, "key": key, "messageId": message_id, "info": info }))
+    Ok(selector.packet(key, info))
+}
+
+/// A projection belongs to the already authorized conversation. Keep only
+/// display fields, and distinguish the known text from a stored preview.
+fn legacy_detail(
+    cfg: &Value,
+    m: &Value,
+    kind: &str,
+    peer: &str,
+    id: &str,
+) -> Option<(Value, bool)> {
+    let user = validate_quote_scope(m, kind, peer, id, None, true).ok()?;
+    let rendered = crate::voice_stt::render_message_with_cfg(cfg, m);
+    let m = rendered.as_ref();
+    let full = m["fullText"].as_str();
+    let text = full
+        .or_else(|| m["text"].as_str().filter(|s| !s.is_empty()))
+        .or_else(|| m["plain"].as_str())
+        .unwrap_or_default();
+    let units = text.encode_utf16().count();
+    let complete = match m.get("textChars") {
+        Some(count) => count.as_u64() == Some(units as u64),
+        None => m["textTruncated"] != true && units < crate::inbound_text::PREVIEW_UNITS as usize,
+    };
+    let forward: Vec<_> = m["forwardIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v.is_string() || v.is_i64())
+        .collect();
+    let info = json!({
+        "sender":m["sender"].as_str().unwrap_or(""),"text":text,
+        "userId":user,"seq":m["seq"].as_i64(),"forwardIds":forward,"hasForward":m["hasForward"]==true,
+    });
+    Some((info, complete))
 }
 
 // ----- dispatch -------------------------------------------------------------------------------------------
@@ -2074,5 +2291,60 @@ mod tests {
             .expect_err("direct_inner must block raw secret literal");
             assert_eq!(direct.0, 403, "expected 403 for direct_inner {secret}: {direct:?}");
         }
+    }
+
+    #[test]
+    fn wave_d_intent_purpose_and_quote_scope_validation() {
+        let fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("wave-d-ca-")),
+            &json!({"consoleToken": "fixture-token"}),
+            &json!({"dsh": "http://127.0.0.1:1", "model": "http://127.0.0.1:1", "onebot": "http://127.0.0.1:1"}),
+        );
+        std::fs::write(fixture.0.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
+        let closed_ctx = RuntimeContext::from_root(&fixture.0).unwrap();
+        assert_eq!(intent_purpose(&closed_ctx, GuardPolicy::Reserved2OrClosedAgent), Ok("closed-agent"));
+        assert_eq!(
+            intent_purpose(&closed_ctx, GuardPolicy::ApprovedGroup { turn: "t1", authorized: &|| true }),
+            Ok("approved-group")
+        );
+        std::fs::write(fixture.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        assert_eq!(intent_purpose(&closed_ctx, GuardPolicy::Reserved2OrClosedAgent), Ok("reply"));
+        std::fs::write(fixture.0.join("data/mode.json"), "{broken-json").unwrap();
+        assert!(intent_purpose(&closed_ctx, GuardPolicy::Reserved2OrClosedAgent).is_err());
+
+        assert_eq!(parse_safe_onebot_id("8"), Some(8));
+        assert_eq!(parse_safe_onebot_id("-1"), Some(-1));
+        assert_eq!(parse_safe_onebot_id(&9_007_199_254_740_991_i64.to_string()), Some(9_007_199_254_740_991));
+        for bad in ["08", " 8", "8 ", "+8", "-0", "8.0", "8e0", &i64::MIN.to_string(), &i64::MAX.to_string()] {
+            assert_eq!(parse_safe_onebot_id(bad), None, "must reject {bad}");
+        }
+
+        assert!(validate_quote_scope(&json!({"group_id": 42, "groupId": 43}), "group", "42", "10", Some(9001), false).is_err());
+        assert!(validate_quote_scope(&json!({"group_id": 42, "messageType": "private"}), "group", "42", "10", Some(9001), false).is_err());
+        assert!(validate_quote_scope(&json!({"user_id": 42, "sender": {"userId": 43}}), "private", "42", "10", Some(9001), false).is_err());
+        assert!(validate_quote_scope(&json!({"user_id": 9001, "target_id": 42}), "private", "42", "10", Some(9001), false).is_ok());
+        assert!(validate_quote_scope(&json!({"user_id": 9001}), "private", "42", "10", Some(9001), false).is_err());
+        assert!(validate_quote_scope(&json!({"messageId": "archive-A", "groupId": 42}), "group", "42", "archive-A", None, true).is_ok());
+        assert!(validate_quote_scope(&json!({"messageId": "archive-B", "groupId": 42}), "group", "42", "archive-A", None, true).is_err());
+        assert!(validate_quote_scope(&json!({"messageId": "archive-A", "groupId": 42}), "group", "42", "archive-A", None, false).is_err());
+
+        // R6: resolve_quote_js rejects untrimmed refs and local seq pointing to non-canonical messageId.
+        let root_ca = RuntimeContext::from_root(&fixture.0).unwrap();
+        let ob = crate::onebot::OneBot::new("http://127.0.0.1:1", String::new());
+        std::fs::write(
+            fixture.0.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "group:42": {
+                        "agentToken": "tok-ca",
+                        "recentMessages": [{"seq": 1, "messageId": "08", "text": "hi", "sender": "alice"}]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(resolve_quote_js(&root_ca, &ob, "group:42", "group", "42", " 1 ").is_none());
+        assert!(resolve_quote_js(&root_ca, &ob, "group:42", "group", "42", "1").is_none());
     }
 }

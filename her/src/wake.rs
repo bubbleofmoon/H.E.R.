@@ -649,7 +649,6 @@ impl WakeScheduler {
         &self,
         now: i64,
         rand01: f64,
-        _pending_thoughts: usize,
         self_msgs_last_hour: usize,
     ) -> bool {
         if self.cfg.quota_backoff_throttled {
@@ -1916,11 +1915,11 @@ mod tests {
         let mut s = sched();
         s.last_incoming_at = 0;
         s.cfg.proactive_idle_ms = 15 * 60 * 1000;
-        assert!(!s.proactive_should_fire(1000, 0.0, 0, 0), "还没安静够");
+        assert!(!s.proactive_should_fire(1000, 0.0, 0), "还没安静够");
         // 安静够了，rand 0 < prob
         let now = 20 * 60 * 1000;
-        assert!(s.proactive_should_fire(now, 0.0, 0, 0));
-        assert!(!s.proactive_should_fire(now, 0.99, 0, 0), "rand 超过概率不唤醒");
+        assert!(s.proactive_should_fire(now, 0.0, 0));
+        assert!(!s.proactive_should_fire(now, 0.99, 0), "rand 超过概率不唤醒");
     }
 
     #[test]
@@ -2205,22 +2204,22 @@ mod tests {
         // 12:00 Beijing (UTC+8)
         let day = parse_iso_ms("2026-10-21T04:00:00.000Z").unwrap();
         assert!(
-            !s.proactive_should_fire(day, 0.45, 5, 0),
-            "pending_thoughts must not boost probability by 1.4x"
+            !s.proactive_should_fire(day, 0.45, 0),
+            "a roll over the configured probability must not fire"
         );
         s.last_ai_reply_at = day - 60_000;
         assert!(
-            s.proactive_should_fire(day, 0.35, 0, 0),
+            s.proactive_should_fire(day, 0.35, 0),
             "recent reply must not halve probability by 0.5x"
         );
         assert!(
-            !s.proactive_should_fire(day, 0.01, 0, 5),
+            !s.proactive_should_fire(day, 0.01, 5),
             "reaching maxSelfMsgsPerHour (5) must gate proactive wakes off instead of 0.3x"
         );
         // 23:30 Beijing (UTC+8)
         let night = parse_iso_ms("2026-10-21T15:30:00.000Z").unwrap();
         assert!(
-            !s.proactive_should_fire(night, 0.01, 0, 0),
+            !s.proactive_should_fire(night, 0.01, 0),
             "quiet hours (23..8) must gate proactive wakes off instead of 0.3x"
         );
         // Boundary hours for default 23..8
@@ -2228,38 +2227,38 @@ mod tests {
         let at_23 = parse_iso_ms("2026-10-21T15:00:00.000Z").unwrap();
         let at_07 = parse_iso_ms("2026-10-21T23:00:00.000Z").unwrap();
         let at_08 = parse_iso_ms("2026-10-22T00:00:00.000Z").unwrap();
-        assert!(s.proactive_should_fire(at_22, 0.01, 0, 0));
-        assert!(!s.proactive_should_fire(at_23, 0.01, 0, 0));
-        assert!(!s.proactive_should_fire(at_07, 0.01, 0, 0));
-        assert!(s.proactive_should_fire(at_08, 0.01, 0, 0));
+        assert!(s.proactive_should_fire(at_22, 0.01, 0));
+        assert!(!s.proactive_should_fire(at_23, 0.01, 0));
+        assert!(!s.proactive_should_fire(at_07, 0.01, 0));
+        assert!(s.proactive_should_fire(at_08, 0.01, 0));
 
         // Same-day quiet window (1..6)
         s.cfg.proactive_quiet_start_hour = 1;
         s.cfg.proactive_quiet_end_hour = 6;
         let at_01 = parse_iso_ms("2026-10-21T17:00:00.000Z").unwrap();
         let at_06 = parse_iso_ms("2026-10-21T22:00:00.000Z").unwrap();
-        assert!(!s.proactive_should_fire(at_01, 0.01, 0, 0));
-        assert!(s.proactive_should_fire(at_06, 0.01, 0, 0));
+        assert!(!s.proactive_should_fire(at_01, 0.01, 0));
+        assert!(s.proactive_should_fire(at_06, 0.01, 0));
 
         // Equal start == end disables quiet hours
         s.cfg.proactive_quiet_start_hour = 1;
         s.cfg.proactive_quiet_end_hour = 1;
-        assert!(s.proactive_should_fire(at_01, 0.01, 0, 0));
+        assert!(s.proactive_should_fire(at_01, 0.01, 0));
 
         // Respects configured timezone (Europe/London vs UTC+8: 15:30Z is 16:30 BST awake vs 23:30 CST quiet;
         // 04:00Z is 05:00 BST quiet vs 12:00 CST awake).
         s.cfg.proactive_quiet_start_hour = 23;
         s.cfg.proactive_quiet_end_hour = 8;
         s.cfg.zone = jiff::tz::TimeZone::get("Europe/London").unwrap();
-        assert!(s.proactive_should_fire(night, 0.01, 0, 0));
-        assert!(!s.proactive_should_fire(day, 0.01, 0, 0));
+        assert!(s.proactive_should_fire(night, 0.01, 0));
+        assert!(!s.proactive_should_fire(day, 0.01, 0));
 
         // maxSelfMsgsPerHour = 0 disables cap; cap = 5 allows 4 and blocks 5
         s.cfg.zone = crate::local_time::beijing_tariff_zone();
-        assert!(s.proactive_should_fire(day, 0.01, 0, 4));
-        assert!(!s.proactive_should_fire(day, 0.01, 0, 5));
+        assert!(s.proactive_should_fire(day, 0.01, 4));
+        assert!(!s.proactive_should_fire(day, 0.01, 5));
         s.cfg.proactive_max_self_msgs_per_hour = 0;
-        assert!(s.proactive_should_fire(day, 0.01, 0, 50));
+        assert!(s.proactive_should_fire(day, 0.01, 50));
     }
 
     #[test]
@@ -2284,7 +2283,7 @@ mod tests {
         // neediness=0 disables scheduling & firing
         assert!(matches!(s.schedule_proactive(day, 0.5), Outcome::Skipped(_)));
         assert_eq!(s.proactive_at, None);
-        assert!(!s.proactive_should_fire(day, 0.0, 0, 0));
+        assert!(!s.proactive_should_fire(day, 0.0, 0));
 
         // 1 -> 100_000ms (1.0x), 2 -> 60_000ms (0.6x), 3 -> 30_000ms (0.3x)
         s.cfg.proactive_neediness = 1;
@@ -2305,28 +2304,28 @@ mod tests {
 
         // Probability scales monotonically: 1 -> 0.4, 2 -> 0.6, 3 -> 0.8
         s.cfg.proactive_neediness = 1;
-        assert!(s.proactive_should_fire(day, 0.39, 0, 0));
-        assert!(!s.proactive_should_fire(day, 0.41, 0, 0));
+        assert!(s.proactive_should_fire(day, 0.39, 0));
+        assert!(!s.proactive_should_fire(day, 0.41, 0));
         s.cfg.proactive_neediness = 2;
-        assert!(s.proactive_should_fire(day, 0.59, 0, 0));
-        assert!(!s.proactive_should_fire(day, 0.61, 0, 0));
+        assert!(s.proactive_should_fire(day, 0.59, 0));
+        assert!(!s.proactive_should_fire(day, 0.61, 0));
         s.cfg.proactive_neediness = 3;
-        assert!(s.proactive_should_fire(day, 0.79, 0, 0));
-        assert!(!s.proactive_should_fire(day, 0.81, 0, 0));
+        assert!(s.proactive_should_fire(day, 0.79, 0));
+        assert!(!s.proactive_should_fire(day, 0.81, 0));
 
         // Unanswered cap of 2 stops scheduling & firing even with neediness=3
         s.proactive_at = None;
         s.unanswered_reach_outs = PROACTIVE_UNANSWERED_CAP;
         assert!(matches!(s.schedule_proactive(day, 0.0), Outcome::Skipped(_)));
         assert_eq!(s.proactive_at, None);
-        assert!(!s.proactive_should_fire(day, 0.0, 0, 0));
+        assert!(!s.proactive_should_fire(day, 0.0, 0));
         s.unanswered_reach_outs = 1;
-        assert!(s.proactive_should_fire(day, 0.0, 0, 0));
+        assert!(s.proactive_should_fire(day, 0.0, 0));
 
         // Ineligible conversation (e.g., empty group) stops reach-outs
         s.reach_out_eligible = false;
         assert!(matches!(s.schedule_proactive(day, 0.0), Outcome::Skipped(_)));
-        assert!(!s.proactive_should_fire(day, 0.0, 0, 0));
+        assert!(!s.proactive_should_fire(day, 0.0, 0));
 
         // Bookkeeping stripped from wake-config baseline / model copy
         let stripped = super::without_wake_bookkeeping(serde_json::json!({
@@ -2393,14 +2392,14 @@ mod tests {
         s.cfg.quota_backoff_throttled = false;
         assert_eq!(s.schedule_proactive(now, 0.0), Outcome::Armed);
         assert_eq!(s.proactive_at, Some(now + 60_000));
-        assert!(s.proactive_should_fire(now + 60_000, 0.0, 0, 0));
+        assert!(s.proactive_should_fire(now + 60_000, 0.0, 0));
 
         // While throttled: schedule_proactive stretches by 3.0x (180_000 ms) and firing is paused.
         s.proactive_at = None;
         s.cfg.quota_backoff_throttled = true;
         assert_eq!(s.schedule_proactive(now, 0.0), Outcome::Armed);
         assert_eq!(s.proactive_at, Some(now + 180_000));
-        assert!(!s.proactive_should_fire(now + 180_000, 0.0, 0, 0));
+        assert!(!s.proactive_should_fire(now + 180_000, 0.0, 0));
 
         // All 5 opportunistic wake reasons are paused while throttled.
         for opp in ["probability", "proactiveCheck", "anyMessage", "timeout", "replyCheck"] {
@@ -2487,10 +2486,10 @@ mod tests {
         // Affinity scaling on proactive_should_fire: 50 neutral (0.4), 0 dampens (0.2), 100 boosts (0.6).
         s.proactive_at = Some(now);
         s.cfg.group_affinity_score = 50;
-        assert!(s.proactive_should_fire(now, 0.35, 0, 0));
+        assert!(s.proactive_should_fire(now, 0.35, 0));
         s.cfg.group_affinity_score = 0;
-        assert!(!s.proactive_should_fire(now, 0.25, 0, 0));
+        assert!(!s.proactive_should_fire(now, 0.25, 0));
         s.cfg.group_affinity_score = 100;
-        assert!(s.proactive_should_fire(now, 0.50, 0, 0));
+        assert!(s.proactive_should_fire(now, 0.50, 0));
     }
 }

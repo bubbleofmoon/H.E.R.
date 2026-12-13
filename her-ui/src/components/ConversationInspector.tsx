@@ -1,31 +1,27 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { AlertTriangle, Check, Edit3, Eye, History, RefreshCw, Trash2, X, Zap } from 'lucide-react';
+import { AlertTriangle, Eye, History, RefreshCw, Zap } from 'lucide-react';
 import {
   ConversationStateDetail,
   InboundGap,
-  LightMemorySnapshot,
   ModelRoutesResponse,
   PersonaListResponse,
   SendOutboxBatch,
   SettingsHistoryEntry,
   TurnRecord,
-  appendLightMemory,
   assignConversationPersona,
   changeConversationScope,
-  clearLightMemory,
   fetchConversationSettings,
   fetchConversationSettingsHistory,
   fetchConversationState,
   fetchInboundGaps,
   fetchInitialPrompt,
-  fetchLightMemory,
   fetchModelRoutes,
   fetchPersonasList,
   fetchSendOutbox,
   fetchSessions,
   fetchTurns,
   persistLiveRestartBanner,
-  removeLightMemory,
+  clearConversationHistory,
   resetConversationSetting,
   resetSession,
   resolveTurn,
@@ -33,7 +29,6 @@ import {
   saveInitialPrompt,
   setConversationSetting,
   undoSetting,
-  updateLightMemory,
   wakeConversation,
 } from '../api/run';
 import {
@@ -41,16 +36,13 @@ import {
   Button,
   Callout,
   Card,
-  IconButton,
   Select,
   Tabs,
-  TextInput,
   Textarea,
 } from './Primitives';
 import { useConsole } from '../stores/consoleStore';
 import { useLatestCallback } from '../utils/herHelpers';
 
-type MemoryCategory = 'activeTopic' | 'pendingThought' | 'memberImpression';
 type TriStateOverride = '' | 'true' | 'false';
 type ForwardLongRepliesOverride = '' | 'on' | 'off';
 type VoiceToggleField = 'voiceTranscription' | 'voiceTts';
@@ -153,14 +145,6 @@ const TriStateOverrideField: React.FC<{
   );
 };
 
-interface EditingMemoryState {
-  category: MemoryCategory;
-  keyOrOldContent: string;
-  contentDraft: string;
-  targetDraft: string;
-  extraDraft: string;
-}
-
 export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   conversationKey,
 }) => {
@@ -180,11 +164,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const [stateDetail, setStateDetail] = useState<ConversationStateDetail | null>(null);
   const [initialPromptSaved, setInitialPromptSaved] = useState('');
   const [initialPromptDraft, setInitialPromptDraft] = useState('');
-  const [lightMemory, setLightMemory] = useState<LightMemorySnapshot | null>(null);
-  const [memCategory, setMemCategory] = useState<MemoryCategory>('activeTopic');
-  const [memTargetInput, setMemTargetInput] = useState('');
-  const [memInput, setMemInput] = useState('');
-  const [editingMemory, setEditingMemory] = useState<EditingMemoryState | null>(null);
 
   // Tab 2 state
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -332,7 +311,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
       const [
         stateRes,
         promptRes,
-        memoryRes,
         sessionsRes,
         turnsRes,
         gapsRes,
@@ -343,7 +321,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
       ] = await Promise.allSettled([
         fetchConversationState(conversationKey),
         fetchInitialPrompt(conversationKey),
-        fetchLightMemory(conversationKey),
         fetchSessions(),
         fetchTurns(),
         fetchInboundGaps(),
@@ -379,17 +356,11 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
         warnings.push('初始提示词');
       }
 
-      if (memoryRes.status === 'fulfilled') {
-        setLightMemory(memoryRes.value);
-      } else {
-        warnings.push('轻记忆');
-      }
-
       if (sessionsRes.status === 'fulfilled') {
         const hit = sessionsRes.value.sessions.find((s) => s.key === conversationKey);
         setSessionId(hit?.sessionId || null);
       } else {
-        warnings.push('会话映射');
+        warnings.push('当前会话');
       }
 
       if (turnsRes.status === 'fulfilled') {
@@ -556,9 +527,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   );
   const forwardDirty = draftForwardLongReplies !== savedForwardLongReplies;
   const hasAnyDirty = promptDirty || personaDirty || routeDirty || voiceOverridesDirty || forwardDirty;
-  const hasMemoryDraft =
-    memInput.trim().length > 0 || memTargetInput.trim().length > 0 || editingMemory !== null;
-
   const handleSaveAll = async () => {
     if (busy || !hasAnyDirty) return;
     const saveStartGen = { ...editGenRef.current };
@@ -682,11 +650,11 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const stableSaveAll = useLatestCallback(handleSaveAll);
 
   useEffect(() => {
-    setInspectorDirty(hasAnyDirty || hasMemoryDraft, {
-      onSave: hasAnyDirty || hasMemoryDraft ? stableSaveAll : undefined,
+    setInspectorDirty(hasAnyDirty, {
+      onSave: hasAnyDirty ? stableSaveAll : undefined,
     });
     return () => setInspectorDirty(false);
-  }, [hasAnyDirty, hasMemoryDraft, setInspectorDirty, stableSaveAll]);
+  }, [hasAnyDirty, setInspectorDirty, stableSaveAll]);
 
   const handleDiscardAll = () => {
     setInitialPromptDraft(initialPromptSaved);
@@ -717,174 +685,25 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     }
   };
 
-  const handleAddMemory = async () => {
-    const content = memInput.trim();
-    const target = memTargetInput.trim();
-    if (memCategory === 'memberImpression' && !target) {
-      pushToast('请填写群友昵称或成员标识作为印象目标', 'warn');
-      return;
-    }
-    if (!content || busy) return;
-    setBusy(true);
-    try {
-      await appendLightMemory({
-        key: conversationKey,
-        category: memCategory,
-        content,
-        extra: memCategory === 'memberImpression' ? { target } : undefined,
-      });
-      setMemInput('');
-      if (memCategory === 'memberImpression') setMemTargetInput('');
-      pushToast('已写入轻记忆', 'success');
-      const mRes = await fetchLightMemory(conversationKey);
-      if (mountedRef.current) setLightMemory(mRes);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : '写入轻记忆失败', 'danger');
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
-  };
-
-  const handleSaveEditMemory = async () => {
-    if (!editingMemory || busy) return;
-    const trimmedContent = editingMemory.contentDraft.trim();
-    if (!trimmedContent) {
-      pushToast('记忆内容不能为空', 'warn');
-      return;
-    }
-    setBusy(true);
-    try {
-      if (editingMemory.category === 'activeTopic') {
-        await updateLightMemory({
-          key: conversationKey,
-          category: 'activeTopic',
-          oldContent: editingMemory.keyOrOldContent,
-          newContent: trimmedContent,
-          newExtra: { pendingQuestion: editingMemory.extraDraft.trim() },
-        });
-      } else if (editingMemory.category === 'pendingThought') {
-        await updateLightMemory({
-          key: conversationKey,
-          category: 'pendingThought',
-          oldContent: editingMemory.keyOrOldContent,
-          newContent: trimmedContent,
-          newExtra: { motivation: editingMemory.extraDraft.trim() },
-        });
-      } else {
-        const nextTarget = editingMemory.targetDraft.trim();
-        await updateLightMemory({
-          key: conversationKey,
-          category: 'memberImpression',
-          target: editingMemory.keyOrOldContent,
-          newContent: trimmedContent,
-          newExtra: nextTarget ? { target: nextTarget } : undefined,
-        });
-      }
-      if (mountedRef.current) setEditingMemory(null);
-      pushToast('已更新轻记忆条目', 'success');
-      const mRes = await fetchLightMemory(conversationKey);
-      if (mountedRef.current) setLightMemory(mRes);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : '更新轻记忆失败', 'danger');
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
-  };
-
-  const handleRemoveMemory = (category: MemoryCategory, value: string) => {
-    const label =
-      category === 'activeTopic' ? '活跃话题' : category === 'pendingThought' ? '待表达想法' : '成员印象';
+  const confirmSessionAction = (action: 'reset' | 'clearHistory') => {
+    const clear = action === 'clearHistory';
     openConfirm({
-      title: `删除该条${label}？`,
-      description: `即将从 ${conversationKey} 移除「${value}」，删除后不可恢复。`,
-      confirmLabel: '确认删除',
+      title: clear
+        ? `清除 ${conversationKey} 的本地聊天记录？`
+        : `重置 ${conversationKey} 的当前会话？`,
+      description: clear
+        ? '将重置当前会话并删除这个会话的本地聊天原文和搜索索引，旧的原文引用将失效。其他会话、提炼的记忆、运行日志和现有备份仍会保留。恢复旧的完整备份可能让这些聊天记录重新出现。'
+        : '当前会话令牌将失效，社交状态将重置，可终止的轮次将取消。下次来信会建立新上下文，本地聊天记录仍会保留并可搜索。',
+      confirmLabel: clear ? '确认清除' : '确认重置',
       danger: true,
       onConfirm: async () => {
         setBusy(true);
         try {
-          await removeLightMemory(
-            category === 'memberImpression'
-              ? { key: conversationKey, category, target: value }
-              : { key: conversationKey, category, content: value },
-          );
-          pushToast('已删除轻记忆条目', 'success');
-          const mRes = await fetchLightMemory(conversationKey);
-          if (mountedRef.current) setLightMemory(mRes);
-        } catch (err) {
-          pushToast(err instanceof Error ? err.message : '删除轻记忆失败', 'danger');
-        } finally {
-          if (mountedRef.current) setBusy(false);
-        }
-      },
-    });
-  };
-
-  const handleClearCategoryMemory = () => {
-    const label =
-      memCategory === 'activeTopic'
-        ? '活跃话题'
-        : memCategory === 'pendingThought'
-          ? '待表达想法'
-          : '成员印象';
-    openConfirm({
-      title: `清空 ${conversationKey} 的「${label}」？`,
-      description: `将仅清空该会话的「${label}」类别记录，其他类别保留且不可撤销。`,
-      confirmLabel: '确认清空该类',
-      danger: true,
-      onConfirm: async () => {
-        setBusy(true);
-        try {
-          await clearLightMemory(conversationKey, memCategory);
-          pushToast(`已清空${label}`, 'success');
-          const mRes = await fetchLightMemory(conversationKey);
-          if (mountedRef.current) setLightMemory(mRes);
-        } catch (err) {
-          pushToast(err instanceof Error ? err.message : '清空该类轻记忆失败', 'danger');
-        } finally {
-          if (mountedRef.current) setBusy(false);
-        }
-      },
-    });
-  };
-
-  const handleClearMemory = () => {
-    openConfirm({
-      title: `清空 ${conversationKey} 的全部轻记忆？`,
-      description: '将清除该会话的活跃话题、待表达想法与成员印象记录，且不可撤销。',
-      confirmLabel: '确认清空',
-      danger: true,
-      onConfirm: async () => {
-        setBusy(true);
-        try {
-          await clearLightMemory(conversationKey);
-          pushToast('已清空轻记忆', 'success');
-          const mRes = await fetchLightMemory(conversationKey);
-          if (mountedRef.current) setLightMemory(mRes);
-        } catch (err) {
-          pushToast(err instanceof Error ? err.message : '清空轻记忆失败', 'danger');
-        } finally {
-          if (mountedRef.current) setBusy(false);
-        }
-      },
-    });
-  };
-
-  const handleResetSession = () => {
-    openConfirm({
-      title: `重置 ${conversationKey} 的会话映射？`,
-      description:
-        '此操作将解绑当前底层会话 ID、重置该会话的社交状态并取消当前可终止的轮次；下一条消息将建立全新会话上下文。',
-      confirmLabel: '确认重置',
-      danger: true,
-      onConfirm: async () => {
-        setBusy(true);
-        try {
-          await resetSession(conversationKey);
-          pushToast('会话映射与状态已重置', 'success');
+          if (clear) await clearConversationHistory(conversationKey);
+          else await resetSession(conversationKey);
+          pushToast(clear ? '本地聊天记录已清除' : '会话与状态已重置', 'success');
           window.dispatchEvent(new CustomEvent('her-scope-updated', { detail: {} }));
           await loadAll();
-        } catch (err) {
-          pushToast(err instanceof Error ? err.message : '重置会话映射失败', 'danger');
         } finally {
           if (mountedRef.current) setBusy(false);
         }
@@ -1014,12 +833,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     });
   };
 
-  const impressionEntries = Object.entries(lightMemory?.raw.memberImpressions || {});
-  const totalMemoryCount =
-    (lightMemory?.raw.activeTopics.length ?? 0) +
-    (lightMemory?.raw.pendingThoughts.length ?? 0) +
-    impressionEntries.length;
-
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="border-b border-hairline px-4 pt-2">
@@ -1111,294 +924,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                 placeholder="为该会话下一次新建立时注入一次性引导说明…"
               />
             </div>
-
-            <Card className="p-3 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-fg">
-                  轻记忆（话题 / 想法 / 成员印象）
-                </span>
-                <div className="flex items-center gap-1">
-                  <Button size="sm" variant="ghost" disabled={busy} onClick={handleClearCategoryMemory}>
-                    清空当前类
-                  </Button>
-                  <Button size="sm" variant="ghost" disabled={busy} onClick={handleClearMemory}>
-                    <Trash2 className="h-3.5 w-3.5" />
-                    清空
-                  </Button>
-                </div>
-              </div>
-              <div className="space-y-1.5">
-                <div className="flex gap-1.5">
-                  <div className="w-28 shrink-0">
-                    <Select
-                      aria-label="轻记忆分类"
-                      value={memCategory}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setMemCategory(
-                          val === 'pendingThought' || val === 'memberImpression' ? val : 'activeTopic',
-                        );
-                      }}
-                    >
-                      <option value="activeTopic">活跃话题</option>
-                      <option value="pendingThought">待表达想法</option>
-                      <option value="memberImpression">成员印象</option>
-                    </Select>
-                  </div>
-                  {memCategory === 'memberImpression' && (
-                    <div className="w-24 shrink-0">
-                      <TextInput
-                        type="text"
-                        aria-label="群友名"
-                        value={memTargetInput}
-                        onChange={(e) => setMemTargetInput(e.target.value)}
-                        placeholder="群友名…"
-                      />
-                    </div>
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <TextInput
-                      type="text"
-                      aria-label={memCategory === 'memberImpression' ? '印象特征' : '轻记忆内容'}
-                      value={memInput}
-                      onChange={(e) => setMemInput(e.target.value)}
-                      placeholder={
-                        memCategory === 'memberImpression' ? '输入印象特征…' : '追加轻记忆内容…'
-                      }
-                    />
-                  </div>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={busy}
-                    onClick={() => void handleAddMemory()}
-                  >
-                    添加
-                  </Button>
-                </div>
-              </div>
-
-              {editingMemory && (
-                <div className="space-y-2 rounded-md border border-accent-border bg-accent-soft/45 p-2.5">
-                  <div className="font-medium text-fg">
-                    编辑{' '}
-                    {editingMemory.category === 'activeTopic'
-                      ? '活跃话题'
-                      : editingMemory.category === 'pendingThought'
-                        ? '待表达想法'
-                        : `成员印象 (${editingMemory.keyOrOldContent})`}
-                  </div>
-                  {editingMemory.category === 'memberImpression' && (
-                    <TextInput
-                      controlSize="sm"
-                      type="text"
-                      aria-label="群友名称"
-                      value={editingMemory.targetDraft}
-                      onChange={(e) =>
-                        setEditingMemory({ ...editingMemory, targetDraft: e.target.value })
-                      }
-                      placeholder="群友名称"
-                    />
-                  )}
-                  <TextInput
-                    controlSize="sm"
-                    type="text"
-                    aria-label={
-                      editingMemory.category === 'memberImpression'
-                        ? '特征标签'
-                        : '正文内容'
-                    }
-                    value={editingMemory.contentDraft}
-                    onChange={(e) =>
-                      setEditingMemory({ ...editingMemory, contentDraft: e.target.value })
-                    }
-                    placeholder={
-                      editingMemory.category === 'memberImpression'
-                        ? '特征标签（逗号/顿号分隔）'
-                        : '正文内容'
-                    }
-                  />
-                  {editingMemory.category !== 'memberImpression' && (
-                    <TextInput
-                      controlSize="sm"
-                      type="text"
-                      aria-label={
-                        editingMemory.category === 'activeTopic' ? '待跟进问题' : '触发动机'
-                      }
-                      value={editingMemory.extraDraft}
-                      onChange={(e) =>
-                        setEditingMemory({ ...editingMemory, extraDraft: e.target.value })
-                      }
-                      placeholder={
-                        editingMemory.category === 'activeTopic' ? '待跟进问题（可选）' : '触发动机（可选）'
-                      }
-                    />
-                  )}
-                  <div className="flex justify-end gap-1.5">
-                    <Button size="sm" variant="ghost" onClick={() => setEditingMemory(null)}>
-                      <X className="h-3 w-3" />
-                      取消
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      disabled={busy}
-                      onClick={() => void handleSaveEditMemory()}
-                    >
-                      <Check className="h-3 w-3" />
-                      保存修改
-                    </Button>
-                  </div>
-                </div>
-              )}
-
-              <div className="space-y-1.5">
-                {lightMemory?.raw.activeTopics.map((topic, i) => (
-                  <div
-                    key={`topic-${i}`}
-                    className="flex items-start justify-between gap-2 rounded-md bg-subtle/60 px-2.5 py-1.5"
-                  >
-                    <div className="min-w-0">
-                      <Badge tone="accent" className="mr-1.5">
-                        话题
-                      </Badge>
-                      <span className="break-all">{topic.text}</span>
-                      {topic.pendingQuestion && (
-                        <div className="mt-0.5 text-micro text-fg-muted">
-                          待问：{topic.pendingQuestion}
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <IconButton
-                        size="sm"
-                        variant="ghost"
-                        disabled={busy}
-                        label="编辑话题"
-                        onClick={() =>
-                          setEditingMemory({
-                            category: 'activeTopic',
-                            keyOrOldContent: topic.text,
-                            contentDraft: topic.text,
-                            targetDraft: '',
-                            extraDraft: topic.pendingQuestion || '',
-                          })
-                        }
-                        className="text-fg-muted hover:text-accent-fg"
-                      >
-                        <Edit3 className="h-3 w-3" />
-                      </IconButton>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleRemoveMemory('activeTopic', topic.text)}
-                        className="rounded-sm px-1 text-micro text-fg-muted hover:text-danger-fg disabled:opacity-45"
-                      >
-                        移除
-                      </button>
-                    </div>
-                  </div>
-                ))}
-                {lightMemory?.raw.pendingThoughts.map((thought, i) => (
-                  <div
-                    key={`thought-${i}`}
-                    className="flex items-start justify-between gap-2 rounded-md bg-subtle/60 px-2.5 py-1.5"
-                  >
-                    <div className="min-w-0">
-                      <Badge tone="neutral" className="mr-1.5">
-                        想法
-                      </Badge>
-                      <span className="break-all">{thought.text}</span>
-                      {thought.motivation && (
-                        <div className="mt-0.5 text-micro text-fg-muted">
-                          动机：{thought.motivation}
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <IconButton
-                        size="sm"
-                        variant="ghost"
-                        disabled={busy}
-                        label="编辑想法"
-                        onClick={() =>
-                          setEditingMemory({
-                            category: 'pendingThought',
-                            keyOrOldContent: thought.text,
-                            contentDraft: thought.text,
-                            targetDraft: '',
-                            extraDraft: thought.motivation || '',
-                          })
-                        }
-                        className="text-fg-muted hover:text-accent-fg"
-                      >
-                        <Edit3 className="h-3 w-3" />
-                      </IconButton>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleRemoveMemory('pendingThought', thought.text)}
-                        className="rounded-sm px-1 text-micro text-fg-muted hover:text-danger-fg disabled:opacity-45"
-                      >
-                        移除
-                      </button>
-                    </div>
-                  </div>
-                ))}
-                {impressionEntries.map(([memberName, info]) => (
-                  <div
-                    key={`impression-${memberName}`}
-                    className="flex items-start justify-between gap-2 rounded-md bg-subtle/60 px-2.5 py-1.5"
-                  >
-                    <div className="min-w-0">
-                      <Badge tone="warn" className="mr-1.5">
-                        印象
-                      </Badge>
-                      <span className="font-medium text-fg">{memberName}</span>
-                      <span className="ml-1.5 text-fg-secondary">
-                        {info.traits && info.traits.length > 0 ? info.traits.join('、') : '暂无标签'}
-                      </span>
-                      {typeof info.interactionCount === 'number' && (
-                        <span className="ml-1.5 text-micro text-fg-muted">
-                          ({info.interactionCount} 次互动)
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <IconButton
-                        size="sm"
-                        variant="ghost"
-                        disabled={busy}
-                        label="编辑印象"
-                        onClick={() =>
-                          setEditingMemory({
-                            category: 'memberImpression',
-                            keyOrOldContent: memberName,
-                            contentDraft: (info.traits || []).join('，'),
-                            targetDraft: memberName,
-                            extraDraft: '',
-                          })
-                        }
-                        className="text-fg-muted hover:text-accent-fg"
-                      >
-                        <Edit3 className="h-3 w-3" />
-                      </IconButton>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleRemoveMemory('memberImpression', memberName)}
-                        className="rounded-sm px-1 text-micro text-fg-muted hover:text-danger-fg disabled:opacity-45"
-                      >
-                        移除
-                      </button>
-                    </div>
-                  </div>
-                ))}
-                {totalMemoryCount === 0 && (
-                  <div className="text-micro text-fg-muted">暂无轻记忆条目</div>
-                )}
-              </div>
-            </Card>
           </>
         )}
 
@@ -1406,15 +931,31 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
           <>
             <Card className="p-3 space-y-2">
               <div className="flex items-center justify-between">
-                <div className="font-semibold text-fg">底层会话映射</div>
-                <Button size="sm" variant="secondary" disabled={busy} onClick={handleResetSession}>
+                <div className="font-semibold text-fg">当前会话 ID</div>
+                <Button size="sm" variant="secondary" disabled={busy} onClick={() => confirmSessionAction('reset')}>
                   <RefreshCw className="h-3.5 w-3.5" />
-                  重置会话映射
+                  重置当前会话
                 </Button>
               </div>
               <div className="font-mono text-micro text-fg-secondary break-all">
-                {sessionId || '当前无历史会话映射（由 Harness 托管）'}
+                {sessionId || '尚未建立当前会话'}
               </div>
+              <p className="text-micro text-fg-secondary">重置会话和自动轮换都会保留可搜索的本地聊天记录。</p>
+            </Card>
+
+            <Card className="p-3 space-y-2">
+              <div className="font-semibold text-fg">本地聊天记录</div>
+              <p className="text-micro text-fg-secondary">
+                仅清除 {conversationKey} 的聊天原文与搜索索引，同时重置当前会话。
+              </p>
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={busy}
+                onClick={() => confirmSessionAction('clearHistory')}
+              >
+                清除本地聊天记录
+              </Button>
             </Card>
 
             <Card className="p-3 space-y-2">

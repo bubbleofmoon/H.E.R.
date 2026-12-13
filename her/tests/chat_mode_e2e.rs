@@ -11,7 +11,7 @@
 include!("support/chat.rs");
 
 #[test]
-fn a_muted_group_gets_no_turn_and_no_record_until_the_mute_ends() {
+fn a_muted_group_gets_no_turn_or_social_record_but_keeps_clearable_history() {
     let mut rig = Rig::new("muted-chat", Seed::default());
     let mute_path = rig.root.join("data/group-mutes.json");
     let seed_mute = |until: i64| {
@@ -61,6 +61,28 @@ fn a_muted_group_gets_no_turn_and_no_record_until_the_mute_ends() {
             .is_none(),
         "no conversation record was created"
     );
+
+    let db = rusqlite::Connection::open_with_flags(
+        rig.root.join("data/conversations.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let retained = || {
+        db.query_row(
+            "SELECT COUNT(*) FROM verbatim_messages WHERE conversation=?1 AND message_id='1101'",
+            [GROUP_KEY],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(retained(), 1);
+    let (status, response) = rig.console(
+        "POST",
+        "/api/session/clear-history",
+        Some(&json!({"key":GROUP_KEY, "confirm":true})),
+    );
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(retained(), 0);
 
     seed_mute(0);
     rig.push(group_event(
@@ -513,6 +535,87 @@ fn status_role_silent_and_active_commands_have_the_old_texts_and_effects() {
     let t = rig.wait_texts(OWNER_KEY, 11);
     assert_eq!(t[10], "静默模式已取消，恢复正常发言。");
     assert_eq!(rig.data_json("current-role.json")["mode"], json!("active"));
+}
+
+#[test]
+fn busy_history_retries_on_the_same_connection_in_receipt_order() {
+    for mode in ["chatonly", "mimic"] {
+        let mut rig = Rig::new(
+            mode,
+            Seed {
+                mode,
+                config: json!({"socialV2":{"proactive":{"enabled":false}}}),
+                ..Seed::default()
+            },
+        );
+        if mode == "mimic" {
+            // Keep ordinary group messages quiet. Bootstrap and wake reminders
+            // would produce unrelated model requests during the receipt check.
+            let state = json!({"conversations":{(GROUP_KEY):{
+                "agentToken":"held-receipt","bootstrapSent":true,
+                "lastUnreadSeq":0,"lastReadThroughSeq":0,
+                "wakeConfig":{"mode":"diving","infinite":true,"confirmedAt":now_ms(),
+                    "triggers":{"atMention":true,"atAll":false,"nameMention":false}}
+            }}});
+            fs::write(rig.root.join("data/social-v2.json"), state.to_string()).unwrap();
+        }
+        rig.start();
+        let push = |id, text: &str| {
+            rig.push(group_event(id, 1001, "tester", "", vec![text_seg(text)]));
+        };
+        let stage = |id| {
+            rusqlite::Connection::open_with_flags(
+                rig.root.join("data/inbound.db"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT stage FROM inbound_events WHERE event_key=?1",
+                    [format!("{GROUP_KEY}|message:{id}")],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .ok()
+        };
+        push(1111, "primer");
+        assert!(wait_for(LONG, || stage(1111).as_deref() == Some("handled")));
+        let db = rusqlite::Connection::open_with_flags(
+            rig.root.join("data/conversations.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        push(1112, "first held");
+        push(1113, "second held");
+        assert!(wait_for(LONG, || stage(1113).as_deref() == Some("received")));
+        assert_eq!(stage(1112).as_deref(), Some("received"));
+        db.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            wait_for(LONG, || stage(1113).as_deref() == Some("handled")),
+            "{mode}"
+        );
+        assert_eq!(stage(1112).as_deref(), Some("handled"), "{mode}");
+        let rows: Vec<String> = db
+            .prepare(
+                "SELECT message_id FROM verbatim_messages
+                 WHERE conversation=?1 AND direction='inbound' ORDER BY seq",
+            )
+            .unwrap()
+            .query_map([GROUP_KEY], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, ["1111", "1112", "1113"], "{mode}");
+        if mode == "chatonly" {
+            let prompts = rig.wait_prompts(3);
+            assert_eq!(prompts.len(), 3);
+            for (prompt, expected) in prompts.iter().zip(["primer", "first held", "second held"]) {
+                assert!(prompt.text.contains(expected), "lost or reordered prompt");
+            }
+        } else {
+            assert!(rig.model.prompts().is_empty());
+        }
+    }
 }
 
 #[test]

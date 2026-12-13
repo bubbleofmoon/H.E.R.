@@ -1564,7 +1564,7 @@ fn hygiene_criterion4_cleanly_supersedes_stale_inferences_without_appending_cont
 }
 
 #[test]
-fn consolidates_promoted_member_impressions_while_preserving_topics_and_thoughts() {
+fn digest_does_not_consult_or_prune_legacy_member_traits() {
     let (root, context) = fixture(None, CFG(), "http://127.0.0.1:1");
     let topics = json!([{"text": "周末去爬山", "lastMentionAt": 2000}]);
     let thoughts = json!([{"text": "记得带水壶", "createdAt": 2000, "expiresAt": 1_800_000_000_000_i64, "motivation": "curiosity"}]);
@@ -1610,8 +1610,9 @@ fn consolidates_promoted_member_impressions_while_preserving_topics_and_thoughts
     let after: Value = serde_json::from_str(&std::fs::read_to_string(root.0.join("data/social-v2.json")).unwrap()).unwrap();
     let conv = &after["conversations"]["group:42"];
     let imps = conv["memberImpressions"].as_object().unwrap();
-    assert!(!imps.contains_key("5001"), "promoted memberId impression must be consolidated: {imps:?}");
-    assert!(!imps.contains_key("甲"), "promoted member display-name impression must be consolidated: {imps:?}");
+    assert_eq!(imps["5001"]["traits"], json!(["爱喝乌龙茶"]));
+    assert_eq!(imps["甲"]["traits"], json!(["早睡早起"]));
+    assert!(!model.inputs().join("").contains("早睡早起"));
     assert!(imps.contains_key("5002"), "unpromoted member impression must stay intact: {imps:?}");
     assert_eq!(conv["activeTopics"], topics, "activeTopics must remain intact");
     assert_eq!(conv["pendingThoughts"], thoughts, "pendingThoughts must remain intact");

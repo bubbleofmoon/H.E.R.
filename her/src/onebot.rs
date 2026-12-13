@@ -943,6 +943,23 @@ impl OneBot {
         }
     }
 
+    pub(crate) fn for_runtime_url(
+        context: &crate::runtime::RuntimeContext,
+        http_url: &str,
+        token: String,
+    ) -> Result<Self, String> {
+        if let Some(capture) = &context.shadow {
+            return Ok(Self {
+                #[cfg(test)]
+                host: "127.0.0.1".to_string(),
+                #[cfg(test)]
+                port: 0,
+                adapter: capture.clone(),
+            });
+        }
+        Self::try_new_url(http_url, token)
+    }
+
     /// Build a client for an explicitly selected loopback endpoint.
     ///
     /// Runtime-root callers must not inherit the legacy port-3000 fallback or

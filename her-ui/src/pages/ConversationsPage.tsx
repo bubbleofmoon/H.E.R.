@@ -189,7 +189,7 @@ export const ConversationsPage: React.FC = () => {
         sessionKeys.add(s.key);
       }
     } else {
-      warnings.push('会话映射读取失败');
+      warnings.push('当前会话读取失败');
     }
 
     const pausedByKey = new Map<string, number>();
@@ -601,7 +601,7 @@ export const ConversationsPage: React.FC = () => {
                       <div className="text-micro text-fg-muted">
                         {row.name && <span className="mr-1.5 font-mono">{row.key}</span>}
                         <span>{row.kind === 'group' ? '群聊' : '私聊'}</span>
-                        {row.hasSession ? ' · 已建立会话映射' : ''}
+                        {row.hasSession ? ' · 已建立会话' : ''}
                       </div>
                     </td>
                     <td className="px-3 py-2.5">

@@ -9,7 +9,7 @@ use crate::{
     activity, chat, closed_agent, dependency, dependency_watch,
     gateway_health, group_mute, harness, history_log, inbound, ledger, lifecycle, local_time,
     onebot, parity_clock, persona_command, pricing, recovery_log,
-    release, run_record, runtime, session, session_map, slang_learn, snowluma_heal,
+    release, run_record, runtime, session, slang_learn, snowluma_heal,
     social_state, turn_engine, turn_recovery, wake, watchdog,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -70,6 +70,13 @@ impl Default for Triggers {
 
 #[derive(Deserialize, Debug, Default, Clone)]
 pub(crate) struct Event {
+    /// Bound by the receive loop, never accepted from an incoming frame.
+    #[serde(skip)]
+    pub(crate) admission_key: Option<String>,
+    #[serde(skip)]
+    pub(crate) admission: Option<social_state::Admission>,
+    #[serde(default)]
+    pub(crate) time: Option<Value>,
     #[serde(default)]
     pub(crate) post_type: String,
     #[serde(default)]
@@ -159,6 +166,23 @@ pub(crate) fn text_seed(text: &str, user: Option<i64>) -> u64 {
     text.hash(&mut h);
     user.hash(&mut h);
     h.finish()
+}
+
+impl Event {
+    pub(crate) fn at_ms(&self, received_ms: i64) -> i64 {
+        self.time
+            .as_ref()
+            .and_then(Value::as_i64)
+            .filter(|seconds| *seconds > 0)
+            .and_then(|seconds| seconds.checked_mul(1000))
+            .unwrap_or(received_ms)
+    }
+
+    pub(crate) fn journal_key(&self, key: &str, raw: &str) -> String {
+        self.admission_key.clone().unwrap_or_else(|| {
+            inbound::event_key(key, &self.post_type, event_message_id(self).as_deref(), raw)
+        })
+    }
 }
 
 pub(crate) fn event_message_id(event: &Event) -> Option<String> {
@@ -313,7 +337,9 @@ struct HoldState {
     limit: usize,
     held: Vec<String>,
     returned: std::collections::HashSet<String>,
+    retry_after: Option<std::time::Instant>,
     parked: std::collections::HashMap<String, social_state::ModeStamp>,
+    parked_admissions: std::collections::HashMap<String, social_state::Admission>,
     overflow_convs: std::collections::HashSet<String>,
     overflow_all: bool,
     overflow_cursor_seq: Option<i64>,
@@ -329,7 +355,9 @@ impl HoldState {
             limit,
             held: Vec::new(),
             returned: std::collections::HashSet::new(),
+            retry_after: None,
             parked: std::collections::HashMap::new(),
+            parked_admissions: std::collections::HashMap::new(),
             overflow_convs: std::collections::HashSet::new(),
             overflow_all: false,
             overflow_cursor_seq: None,
@@ -339,10 +367,31 @@ impl HoldState {
     fn clear(&mut self) {
         self.held.clear();
         self.returned.clear();
+        self.retry_after = None;
         self.parked.clear();
         self.overflow_convs.clear();
         self.overflow_all = false;
         self.overflow_cursor_seq = None;
+    }
+
+    fn remember_admission(&mut self, event_key: &str, admission: Option<&social_state::Admission>) {
+        if let Some(adm) = admission {
+            self.parked_admissions
+                .insert(event_key.to_string(), adm.clone());
+        }
+    }
+
+    fn take_remembered_admission(&mut self, event_key: &str) -> Option<social_state::Admission> {
+        self.parked_admissions.remove(event_key)
+    }
+
+    // An admitted message whose history write failed keeps its original mode stamp.
+    // Return it to the ordered journal recovery path once the gate is released.
+    // Keep reading the socket during backoff so the row is not retried in a hot loop.
+    fn retry_history(&mut self, event_key: String, stamp: social_state::ModeStamp) {
+        self.parked.insert(event_key.clone(), stamp);
+        self.returned.insert(event_key);
+        self.retry_after = Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
     }
 
     fn has_overflow(&self) -> bool {
@@ -397,6 +446,188 @@ impl HoldState {
         HoldOutcome::Overflowed
     }
 
+    fn filter_admitted(
+        &mut self,
+        context: &runtime::RuntimeContext,
+        saved: Vec<(i64, inbound::AdmittedReplayable)>,
+    ) -> (Vec<(i64, inbound::Replayable)>, Vec<String>, Vec<(i64, inbound::Replayable)>) {
+        let mut eligible = Vec::new();
+        let mut stale = Vec::new();
+        let mut deferred = Vec::new();
+        for (seq, row) in saved {
+            if let Some(ref adm) = row.admission {
+                self.parked_admissions
+                    .entry(row.item.event_key.clone())
+                    .or_insert_with(|| adm.clone());
+            }
+            let effective_adm = row
+                .admission
+                .as_ref()
+                .or_else(|| self.parked_admissions.get(&row.item.event_key));
+            match social_state::validate_admission_now(
+                context,
+                &row.item.conversation,
+                effective_adm,
+                row.received_ms,
+            ) {
+                social_state::AdmissionVerdict::Mismatch(_) => {
+                    self.parked_admissions.remove(&row.item.event_key);
+                    stale.push(row.item.event_key);
+                }
+                social_state::AdmissionVerdict::Defer(_) => {
+                    deferred.push((seq, row.item));
+                }
+                social_state::AdmissionVerdict::Valid
+                | social_state::AdmissionVerdict::LegacyAllowed => {
+                    eligible.push((seq, row.item));
+                }
+            }
+        }
+        (eligible, stale, deferred)
+    }
+
+    fn split_admitted_preserving_order(
+        &mut self,
+        context: &runtime::RuntimeContext,
+        saved: Vec<(i64, inbound::AdmittedReplayable)>,
+    ) -> (Vec<(i64, inbound::Replayable)>, Vec<String>, Vec<(i64, inbound::Replayable)>) {
+        let (mut eligible, stale, mut deferred) = self.filter_admitted(context, saved);
+        if deferred.is_empty() {
+            return (eligible, stale, deferred);
+        }
+        let mut deferred_cutoff_by_conv: HashMap<String, i64> = HashMap::new();
+        for (seq, item) in &deferred {
+            deferred_cutoff_by_conv
+                .entry(item.conversation.clone())
+                .and_modify(|min| *min = (*min).min(*seq))
+                .or_insert(*seq);
+        }
+        eligible.retain(|(seq, item)| {
+            let blocked = deferred_cutoff_by_conv
+                .get(&item.conversation)
+                .is_some_and(|min_seq| *seq > *min_seq);
+                if blocked {
+                    deferred.push((*seq, item.clone()));
+                }
+                !blocked
+            });
+        deferred.sort_by_key(|(seq, _)| *seq);
+        (eligible, stale, deferred)
+    }
+
+    fn preserve_deferred(&mut self, deferred: Vec<(i64, inbound::Replayable)>) {
+        if deferred.is_empty() {
+            return;
+        }
+        for (seq, item) in deferred {
+            if !self.held.contains(&item.event_key) {
+                self.record_hold(&item.conversation, item.event_key, Some(seq));
+            }
+        }
+        self.retry_after = Some(std::time::Instant::now() + std::time::Duration::from_millis(200));
+    }
+
+    fn reconnect_with_deferred(
+        &mut self,
+        queue: &mut ReplayQueue,
+        stamp: Option<&social_state::ModeStamp>,
+        cfg: Option<&Value>,
+        eligible: Vec<(i64, inbound::Replayable)>,
+        deferred: Vec<(i64, inbound::Replayable)>,
+    ) -> Vec<String> {
+        let preserved_stamps: Vec<(String, social_state::ModeStamp)> = deferred
+            .iter()
+            .filter_map(|(_, item)| {
+                self.parked
+                    .get(&item.event_key)
+                    .cloned()
+                    .map(|mode_stamp| (item.event_key.clone(), mode_stamp))
+            })
+            .collect();
+        let settle = self.reconnect(queue, stamp, cfg, eligible);
+        for (event_key, mode_stamp) in preserved_stamps {
+            self.parked.insert(event_key, mode_stamp);
+        }
+        self.preserve_deferred(deferred);
+        settle
+    }
+
+    fn reconnect_admitted(
+        &mut self,
+        context: &runtime::RuntimeContext,
+        queue: &mut ReplayQueue,
+        stamp: Option<&social_state::ModeStamp>,
+        cfg: Option<&Value>,
+        saved: Vec<(i64, inbound::AdmittedReplayable)>,
+    ) -> Vec<String> {
+        let (eligible, mut stale, deferred) = self.split_admitted_preserving_order(context, saved);
+        let mut settle = self.reconnect_with_deferred(queue, stamp, cfg, eligible, deferred);
+        stale.append(&mut settle);
+        stale
+    }
+
+    fn resume_admitted(
+        &mut self,
+        context: &runtime::RuntimeContext,
+        queue: &mut ReplayQueue,
+        stamp: Option<&social_state::ModeStamp>,
+        cfg: Option<&Value>,
+        saved: Vec<(i64, inbound::AdmittedReplayable)>,
+    ) -> Vec<String> {
+        if stamp.is_none() || cfg.is_none() {
+            return Vec::new();
+        }
+        let mut pending: std::collections::HashSet<String> = self.held.iter().cloned().collect();
+        let cursor = self.overflow_cursor_seq.or_else(|| {
+            self.has_overflow().then(|| {
+                saved
+                    .iter()
+                    .rev()
+                    .find(|(_, entry)| pending.contains(entry.item.event_key.as_str()))
+                    .map_or(0, |(seq, _)| *seq)
+            })
+        });
+        for (_, row) in queue.iter() {
+            pending.insert(row.item.event_key.clone());
+        }
+        pending.extend(self.returned.iter().cloned());
+        let relevant: Vec<(i64, inbound::AdmittedReplayable)> = saved
+            .into_iter()
+            .filter(|(seq, entry)| {
+                pending.contains(entry.item.event_key.as_str())
+                    || cursor
+                        .is_some_and(|after| *seq > after && self.overflows(&entry.item.conversation))
+            })
+            .collect();
+        let (eligible, mut stale, deferred) =
+            self.split_admitted_preserving_order(context, relevant);
+        let mut settle = self.reconnect_with_deferred(queue, stamp, cfg, eligible, deferred);
+        stale.append(&mut settle);
+        stale
+    }
+
+    fn drain_next_batch_admitted(
+        &mut self,
+        context: &runtime::RuntimeContext,
+        mode: crate::config::Mode,
+        cfg: &Value,
+        live_groups: &[String],
+        saved: Vec<(i64, inbound::AdmittedReplayable)>,
+    ) -> (Vec<QueuedReplay>, Vec<String>) {
+        let (eligible, mut stale, deferred) = self.split_admitted_preserving_order(context, saved);
+        let prev_cursor = self.overflow_cursor_seq;
+        let (ready, mut settle) = self.drain_next_batch(mode, cfg, live_groups, eligible);
+        stale.append(&mut settle);
+        if let Some(min_deferred) = deferred.iter().map(|(seq, _)| *seq).min() {
+            if let Some(new_cursor) = self.overflow_cursor_seq {
+                let capped = new_cursor.min(min_deferred.saturating_sub(1));
+                self.overflow_cursor_seq = prev_cursor.map_or(Some(capped), |p| Some(p.max(capped)));
+            }
+        }
+        self.preserve_deferred(deferred);
+        (ready, stale)
+    }
+
     fn reconnect(
         &mut self,
         queue: &mut ReplayQueue,
@@ -428,37 +659,6 @@ impl HoldState {
             queue.push_back((admitted, QueuedReplay { seq: None, item }));
         }
         settle
-    }
-
-    fn resume(
-        &mut self,
-        queue: &mut ReplayQueue,
-        stamp: Option<&social_state::ModeStamp>,
-        cfg: Option<&Value>,
-        mut saved: Vec<(i64, inbound::Replayable)>,
-    ) -> Vec<String> {
-        // Repacking an unreadable backlog would move its overflow boundary
-        // across unrelated live rows. Keep only the returned keys until repair.
-        if stamp.is_none() || cfg.is_none() {
-            return Vec::new();
-        }
-        // A returned receipt can precede the entire buffered batch. Merge in
-        // journal order without adopting other live deliveries still in use.
-        let mut pending: std::collections::HashSet<_> = self.held.iter().map(String::as_str).collect();
-        let cursor = self.overflow_cursor_seq.or_else(|| {
-            self.has_overflow().then(|| {
-                saved.iter().rev()
-                    .find(|(_, item)| pending.contains(item.event_key.as_str()))
-                    .map_or(0, |(seq, _)| *seq)
-            })
-        });
-        pending.extend(queue.iter().map(|(_, row)| row.item.event_key.as_str()));
-        pending.extend(self.returned.iter().map(String::as_str));
-        saved.retain(|(seq, item)| {
-            pending.contains(item.event_key.as_str())
-                || cursor.is_some_and(|after| *seq > after && self.overflows(&item.conversation))
-        });
-        self.reconnect(queue, stamp, cfg, saved)
     }
 
     fn enqueue_recovered(
@@ -589,18 +789,74 @@ fn reserved2_serves(live_groups: &[String], key: &str) -> bool {
 
 type ReplayQueue = std::collections::VecDeque<(social_state::ModeStamp, QueuedReplay)>;
 
+#[allow(dead_code)]
 async fn next_replay(
     context: &runtime::RuntimeContext,
     journal: &inbound::SharedJournal,
     queue: &mut ReplayQueue,
 ) -> Result<Option<(QueuedReplay, social_state::ModeStamp, Value)>, String> {
+    let mut unused = HoldState::new();
+    Ok(next_replay_admitted(context, journal, queue, &mut unused)
+        .await?
+        .map(|(queued, current, _, cfg)| (queued, current, cfg)))
+}
+
+async fn next_replay_admitted(
+    context: &runtime::RuntimeContext,
+    journal: &inbound::SharedJournal,
+    queue: &mut ReplayQueue,
+    hold_state: &mut HoldState,
+) -> Result<
+    Option<(
+        QueuedReplay,
+        social_state::ModeStamp,
+        Option<social_state::Admission>,
+        Value,
+    )>,
+    String,
+> {
     // Keep admitted items in order, with their revision, through temporary
     // read failures. Only unadmitted events belong in the key-only hold list.
     while !queue.is_empty() {
-        let (Ok(current), Ok(cfg)) = event_snapshot(context) else { return Ok(None) };
-        let Some((admitted, queued)) = queue.pop_front() else { break };
+        let (Ok(current), Ok(cfg)) = event_snapshot(context) else {
+            return Ok(None);
+        };
+        let Some((admitted, queued)) = queue.pop_front() else {
+            break;
+        };
+        let db_meta = journal
+            .admissions_for_keys(vec![queued.item.event_key.clone()])
+            .await?;
+        let (received_ms, db_adm) = match db_meta.into_iter().next() {
+            Some((_, ts, adm)) => (ts, adm),
+            None => (0, None),
+        };
+        let effective_adm =
+            db_adm.or_else(|| hold_state.take_remembered_admission(&queued.item.event_key));
+        match social_state::validate_admission_now(
+            context,
+            &queued.item.conversation,
+            effective_adm.as_ref(),
+            received_ms,
+        ) {
+            social_state::AdmissionVerdict::Mismatch(_) => {
+                journal
+                    .retire_replay(queued.item.event_key.clone(), crate::now_ms() as i64)
+                    .await?;
+                continue;
+            }
+            social_state::AdmissionVerdict::Defer(_) => {
+                if let Some(adm) = effective_adm {
+                    hold_state.remember_admission(&queued.item.event_key, Some(&adm));
+                }
+                queue.push_front((admitted, queued));
+                return Ok(None);
+            }
+            social_state::AdmissionVerdict::Valid
+            | social_state::AdmissionVerdict::LegacyAllowed => {}
+        }
         if replay_current(journal, &queued.item.event_key, &admitted, &current).await? {
-            return Ok(Some((queued, current, cfg)));
+            return Ok(Some((queued, current, effective_adm, cfg)));
         }
     }
     Ok(None)
@@ -1365,16 +1621,23 @@ impl SimulationBridge {
         self_id: i64,
         self_nick: &str,
         self_cards: &HashMap<i64, String>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        if routed.mode == crate::config::Mode::Mimic {
-            if let Err(error) = self.hub
-                .handle_with_config(event_cfg, routed, ev, text, replayed, self_id, self_nick, self_cards)
-                .await
-            {
+    ) -> Option<String> {
+        if routed.mode != crate::config::Mode::Mimic {
+            return None;
+        }
+        match self
+            .hub
+            .handle_with_config(
+                event_cfg, routed, ev, text, replayed, self_id, self_nick, self_cards,
+            )
+            .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
                 println!("[mimic] ingress error: {error}");
+                None
             }
         }
-        Ok(())
     }
 }
 
@@ -1421,7 +1684,6 @@ pub(crate) async fn run(
             return Err(reason.into());
         }
     };
-    session_map::verify_cutover(runtime_context)?;
     let mut ws = runtime_context
         .dependency_url("onebot_ws")
         .filter(|url| is_loopback_ws_url(url))
@@ -1518,6 +1780,22 @@ pub(crate) async fn run(
             &error,
         );
     }
+    // Reconcile durable clear markers and confirmed outbox history before live inventory reads
+    // or starting simulation bridges; continue periodic maintenance regardless of WS state.
+    let recover_ctx = runtime_context.clone();
+    match tokio::task::spawn_blocking(move || turn_recovery::recover_history_pass(&recover_ctx))
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            crate::safe_println!("[recovery] 启动历史核对未完成，稍后重试：{error}");
+        }
+        Err(error) => {
+            crate::safe_println!("[recovery] 启动历史核对线程失败，稍后重试：{error}");
+        }
+    }
+    turn_recovery::spawn_history_maintenance(runtime_context.clone());
+
     // Validate local live state (rollout scope, session map, DSH credentials, dependencies)
     // before publishing any heartbeat or contacting the gateway. Once local initialization
     // succeeds, publish the waiting-for-gateway heartbeat immediately and spawn the single
@@ -1783,9 +2061,13 @@ pub(crate) async fn run(
         if let Err(error) = &replay_cfg {
             println!("[her] ❌ 读取配置失败，已保存的入站事件留待下次连接重放：{error}");
         }
-        let saved = journal.replayable_with_seq().await?;
-        let settle = hold_state.reconnect(
-            &mut replay_queue, selection.as_ref().ok(), replay_cfg.as_ref().ok(), saved,
+        let saved = journal.admitted_replayable_with_seq().await?;
+        let settle = hold_state.reconnect_admitted(
+            runtime_context,
+            &mut replay_queue,
+            selection.as_ref().ok(),
+            replay_cfg.as_ref().ok(),
+            saved,
         );
         if !settle.is_empty() {
             journal.mark_handled(settle, now_ms() as i64).await?;
@@ -1962,28 +2244,41 @@ pub(crate) async fn run(
                     if let Some(count) = refusals.flush(std::time::Instant::now()) {
                         record_unreadable_refusals(runtime_context, count);
                     }
-                    if !hold_state.returned.is_empty() && selection.is_ok() {
-                        let settle = hold_state.resume(
+                    if !hold_state.returned.is_empty()
+                        && selection.is_ok()
+                        && hold_state
+                            .retry_after
+                            .is_none_or(|until| std::time::Instant::now() >= until)
+                    {
+                        let settle = hold_state.resume_admitted(
+                            runtime_context,
                             &mut replay_queue,
                             selection.as_ref().ok(),
                             Some(&now_cfg),
-                            journal.replayable_with_seq().await?,
+                            journal.admitted_replayable_with_seq().await?,
                         );
                         if !settle.is_empty() {
                             journal.mark_handled(settle, now_ms() as i64).await?;
                         }
                     }
-                    while replay_queue.is_empty() && hold_state.has_pending() {
+                    while replay_queue.is_empty()
+                        && hold_state.returned.is_empty()
+                        && hold_state.has_pending()
+                        && hold_state
+                            .retry_after
+                            .is_none_or(|until| std::time::Instant::now() >= until)
+                    {
                         let Ok(stamp) = &selection else {
                             break;
                         };
                         let mode = stamp.mode;
                         let had_held = !hold_state.held.is_empty();
-                        let (replay, settle) = hold_state.drain_next_batch(
+                        let (replay, settle) = hold_state.drain_next_batch_admitted(
+                            runtime_context,
                             mode,
                             &now_cfg,
                             &live_groups,
-                            journal.replayable_with_seq().await?,
+                            journal.admitted_replayable_with_seq().await?,
                         );
                         if !settle.is_empty() {
                             journal.mark_handled(settle, now_ms() as i64).await?;
@@ -2003,13 +2298,18 @@ pub(crate) async fn run(
                 }
             }
             let replay = if hold_state.returned.is_empty() {
-                next_replay(runtime_context, &journal, &mut replay_queue).await?
+                next_replay_admitted(runtime_context, &journal, &mut replay_queue, &mut hold_state)
+                    .await?
             } else {
                 None
             };
             let (text, replay_origin, replayed_seq) =
-                if let Some((queued, stamp, cfg)) = replay {
-                    (queued.item.raw, Some((queued.item.event_key, stamp, cfg)), queued.seq)
+                if let Some((queued, stamp, adm, cfg)) = replay {
+                    (
+                        queued.item.raw,
+                        Some((queued.item.event_key, queued.item.conversation, stamp, adm, cfg)),
+                        queued.seq,
+                    )
                 } else {
                     let msg = tokio::select! {
                         m = stream.next() => match m {
@@ -2052,10 +2352,10 @@ pub(crate) async fn run(
                     (text, None, None)
                 };
             let replayed = replay_origin.is_some();
-            let replayed_event_key = replay_origin.as_ref().map(|(key, _, _)| key.clone());
+            let replayed_event_key = replay_origin.as_ref().map(|(key, _, _, _, _)| key.clone());
             // Unpaired UTF-16 surrogate escapes (\uD800-\uDFFF) cannot be represented in UTF-8 `String`;
             // replace them with U+FFFD and log rather than dropping the frame.
-            let (ev, text) = match crate::aux_text::parse_json_replacing_lone_surrogates::<Event>(&text)
+            let (mut ev, text) = match crate::aux_text::parse_json_replacing_lone_surrogates::<Event>(&text)
             {
                 Ok((ev, None)) => (ev, text),
                 Ok((ev, Some(repaired))) => {
@@ -2239,6 +2539,7 @@ pub(crate) async fn run(
             if !replayed {
                 history_log::record_inbound(runtime_context, &text);
             }
+            let mut recorded_in_loop = false;
             let is_message = ev.post_type == "message";
             let is_notice = ev.post_type == "notice";
             if !is_message && !is_notice {
@@ -2354,23 +2655,51 @@ pub(crate) async fn run(
 
             // #192 (F3) / #198: read config once here; while unreadable, reserved2, chat, and closed-agent hold
             // served events in order, and overflowed conversations block newer frames until replay catches up.
-            let (selection, read) = match replay_origin {
-                Some((_, stamp, cfg)) => (Ok(stamp), Ok(cfg)),
+            let (selection, mut read) = match replay_origin {
+                Some((event_key, conversation, stamp, adm, cfg)) => {
+                    if held_conversation(&ev).as_deref() != Some(&conversation) {
+                        return Err("journal conversation mismatch".into());
+                    }
+                    ev.admission_key = Some(event_key);
+                    ev.admission = adm;
+                    (Ok(stamp), Ok(cfg))
+                }
                 None => event_snapshot(runtime_context),
             };
+            if is_message && !replayed {
+                if let Some(key) = held_conversation(&ev) {
+                    ev.admission_key = Some(ev.journal_key(&key, &text));
+                }
+            }
+            let mut admission_failed = false;
+            if !replayed {
+                if let Some(key) = held_conversation(&ev) {
+                    match social_state::capture_admission(runtime_context, &key) {
+                        Ok(adm) => ev.admission = Some(adm),
+                        Err(_) => {
+                            admission_failed = true;
+                            if read.is_ok() {
+                                read = Err("admission unavailable");
+                            }
+                        }
+                    }
+                }
+            }
             let event_cfg = {
                 let mode_res = selection.as_ref().map(|stamp| stamp.mode);
                 let key = held_conversation(&ev).unwrap_or_default();
-                let holds = match mode_res {
-                    Ok(crate::config::Mode::Mimic) => reserved2_serves(&live_groups, &key),
-                    Ok(mode @ (crate::config::Mode::ChatOnly | crate::config::Mode::ClosedAgent)) => {
-                        is_message && mode_serves(mode, &live_groups, &key)
-                    }
-                    Err(_) => false,
-                };
+                let holds = !admission_failed
+                    && match mode_res {
+                        Ok(crate::config::Mode::Mimic) => reserved2_serves(&live_groups, &key),
+                        Ok(mode @ (crate::config::Mode::ChatOnly | crate::config::Mode::ClosedAgent)) => {
+                            is_message && mode_serves(mode, &live_groups, &key)
+                        }
+                        Err(_) => false,
+                    };
                 let refusable = !key.is_empty()
-                    && mode_res.is_err()
-                    && (live_groups.is_empty() || reserved2_serves(&live_groups, &key));
+                    && (admission_failed
+                        || (mode_res.is_err()
+                            && (live_groups.is_empty() || reserved2_serves(&live_groups, &key))));
                 match ingress_for(
                     read.is_ok(),
                     holds,
@@ -2379,19 +2708,15 @@ pub(crate) async fn run(
                 ) {
                     Ingress::Handle => read?,
                     Ingress::Hold => {
-                        let inbound_key = inbound::event_key(
-                            &key,
-                            &ev.post_type,
-                            event_message_id(&ev).as_deref(),
-                            &text,
-                        );
+                        let inbound_key = ev.journal_key(&key, &text);
                         let saved = replayed
                             || journal
-                                .record_received(
+                                .record_received_with_admission(
                                     inbound_key.clone(),
                                     key.clone(),
                                     text.clone(),
                                     now_ms() as i64,
+                                    ev.admission.clone(),
                                 )
                                 .await?
                                 == inbound::Receipt::New;
@@ -2442,19 +2767,15 @@ pub(crate) async fn run(
                     if id == 0 || !(live_groups.is_empty() || live_groups.contains(&key)) {
                         continue;
                     }
-                    let inbound_key = inbound::event_key(
-                        &key,
-                        &ev.post_type,
-                        event_message_id(&ev).as_deref(),
-                        &text,
-                    );
-                    if !replayed
+                    let inbound_key = ev.journal_key(&key, &text);
+                    if !(replayed || recorded_in_loop)
                         && journal
-                            .record_received(
+                            .record_received_with_admission(
                                 inbound_key.clone(),
                                 key.clone(),
                                 text.clone(),
                                 now_ms() as i64,
+                                ev.admission.clone(),
                             )
                             .await?
                             == inbound::Receipt::Duplicate
@@ -2514,6 +2835,64 @@ pub(crate) async fn run(
                     if crate::config::owner_id(cmd_cfg)
                         .is_some_and(|owner| owner.matches_conversation(&key) && owner.matches_sender(&uid_str))
                     {
+                        let inbound_key = ev.journal_key(&key, &text);
+                        if !replayed {
+                            if journal
+                                .record_received_with_admission(
+                                    inbound_key.clone(),
+                                    key.clone(),
+                                    text.clone(),
+                                    now_ms() as i64,
+                                    ev.admission.clone(),
+                                )
+                                .await?
+                                == inbound::Receipt::Duplicate
+                            {
+                                continue;
+                            }
+                            recorded_in_loop = true;
+                        }
+                        let (received_ms, orig_adm) = if let Some(ref ek) = replayed_event_key {
+                            journal
+                                .admissions_for_keys(vec![ek.clone()])
+                                .await
+                                .ok()
+                                .and_then(|rows| rows.into_iter().next())
+                                .map(|(_, ms, adm)| (ms, adm.or_else(|| ev.admission.clone())))
+                                .unwrap_or_else(|| (now_ms() as i64, ev.admission.clone()))
+                        } else {
+                            (now_ms() as i64, ev.admission.clone())
+                        };
+                        match social_state::validate_admission_now(
+                            runtime_context,
+                            &key,
+                            orig_adm.as_ref(),
+                            received_ms,
+                        ) {
+                            social_state::AdmissionVerdict::Valid
+                            | social_state::AdmissionVerdict::LegacyAllowed => {}
+                            social_state::AdmissionVerdict::Mismatch(_) => {
+                                journal
+                                    .retire_replay(
+                                        replayed_event_key.unwrap_or(inbound_key),
+                                        now_ms() as i64,
+                                    )
+                                    .await?;
+                                continue;
+                            }
+                            social_state::AdmissionVerdict::Defer(_) => {
+                                let deferred_key = replayed_event_key.unwrap_or(inbound_key);
+                                let _ = journal
+                                    .requeue_unsubmitted(
+                                        vec![deferred_key.clone()],
+                                        now_ms() as i64,
+                                    )
+                                    .await;
+                                hold_state.remember_admission(&deferred_key, orig_adm.as_ref());
+                                hold_state.retry_history(deferred_key, routed.clone());
+                                continue;
+                            }
+                        }
                         let ctx = runtime_context.clone();
                         let cfg_copy = cmd_cfg.clone();
                         let admitted = routed.clone();
@@ -2528,26 +2907,12 @@ pub(crate) async fn run(
                         .await
                         .map_err(|e| e.to_string())?;
                         if let crate::schedule::OwnerApprovalOutcome::Reply(reply) = outcome {
-                            let inbound_key = inbound::event_key(
-                                &key,
-                                &ev.post_type,
-                                event_message_id(&ev).as_deref(),
-                                &text,
-                            );
-                            if !replayed
-                                && journal
-                                    .record_received(
-                                        inbound_key.clone(),
-                                        key.clone(),
-                                        text.clone(),
-                                        now_ms() as i64,
-                                    )
-                                    .await?
-                                    == inbound::Receipt::Duplicate
-                            {
-                                continue;
-                            }
-                            journal.mark_handled(vec![inbound_key], now_ms() as i64).await?;
+                            journal
+                                .mark_handled(
+                                    vec![replayed_event_key.unwrap_or(inbound_key)],
+                                    now_ms() as i64,
+                                )
+                                .await?;
                             let ctx = runtime_context.clone();
                             let _ = tokio::task::spawn_blocking(move || {
                                 chat::send_owner_approval_reply(
@@ -2578,48 +2943,46 @@ pub(crate) async fn run(
                     let own = ev.user_id == Some(me)
                         || ev.sender.as_ref().and_then(|s| s.user_id) == Some(me);
                     let key = format!("{kind}:{id}");
+                    let inbound_key = ev.journal_key(&key, &text);
                     if id == 0 || own {
-                        if let Some(ek) = replayed_event_key {
+                        if let Some(ek) = replayed_event_key
+                            .or_else(|| recorded_in_loop.then(|| inbound_key.clone()))
+                        {
                             journal.mark_handled(vec![ek], now_ms() as i64).await?;
                         }
                         continue;
                     }
                     if !(live_groups.is_empty() || live_groups.iter().any(|g| g == &key)) {
+                        if recorded_in_loop {
+                            journal.mark_handled(vec![inbound_key], now_ms() as i64).await?;
+                        }
                         continue;
                     }
                     let chat_cfg = event_cfg;
                     if !chat::allowed_in_mode(&chat_cfg, routed.mode, &key) {
-                        if let Some(ek) = replayed_event_key {
+                        if let Some(ek) = replayed_event_key
+                            .or_else(|| recorded_in_loop.then(|| inbound_key.clone()))
+                        {
                             journal.mark_handled(vec![ek], now_ms() as i64).await?;
                         }
                         continue;
                     }
-                    let inbound_key = inbound::event_key(
-                        &key,
-                        &ev.post_type,
-                        event_message_id(&ev).as_deref(),
-                        &text,
-                    );
-                    if !replayed
+                    if !(replayed || recorded_in_loop)
                         && journal
-                            .record_received(
+                            .record_received_with_admission(
                                 inbound_key.clone(),
                                 key.clone(),
                                 text.clone(),
                                 now_ms() as i64,
+                                ev.admission.clone(),
                             )
                             .await?
                             == inbound::Receipt::Duplicate
                     {
                         continue;
                     }
-                    if kind == "group" && group_mute::active(runtime_context, &key).is_some() {
-                        journal
-                            .mark_handled(vec![inbound_key], now_ms() as i64)
-                            .await?;
-                        continue;
-                    }
                     simulation.note_event();
+                    let chat_admission = ev.admission.clone();
                     let inb = chat::Inbound {
                         mode_stamp: routed,
                         kind,
@@ -2639,7 +3002,21 @@ pub(crate) async fn run(
                         message_id: event_message_id(&ev),
                         message: ev.message.clone(),
                     };
-                    match hub.handle(&chat_cfg, &inb, &inbound_key).await {
+                    match hub
+                        .handle_received_admitted(
+                            &chat_cfg,
+                            &inb,
+                            &inbound_key,
+                            ev.at_ms(now_ms() as i64),
+                            chat_admission.clone(),
+                        )
+                        .await
+                    {
+                        Ok(chat::Outcome::Pending(error)) => {
+                            println!("[her] chat {key} 消息尚未入库，保留待重试记录：{error}");
+                            hold_state.remember_admission(&inbound_key, chat_admission.as_ref());
+                            hold_state.retry_history(inbound_key, inb.mode_stamp);
+                        }
                         Ok(chat::Outcome::Dispatched { plain, sender }) => {
                             if kind == "group" && slang_learn::enabled(&chat_cfg) {
                                 feed_slang(
@@ -2664,18 +3041,22 @@ pub(crate) async fn run(
                 }
             }
 
-            simulation
+            if let Some(pending) = simulation
                 .handle_event(
                     &routed,
                     event_cfg,
                     &ev,
                     &text,
-                    replayed,
+                    replayed || recorded_in_loop,
                     self_id,
                     &self_nick,
                     &self_cards,
                 )
-                .await?;
+                .await
+            {
+                hold_state.remember_admission(&pending, ev.admission.as_ref());
+                hold_state.retry_history(pending, routed);
+            }
         }
 
         if let Some(at) = seen.pending() {
@@ -2847,8 +3228,8 @@ mod tests {
     #[test]
     fn isolated_live_initialization_failure_is_rejected_before_heartbeat() {
         let root = isolated_runtime_fixture("bad-live-session");
-        let session_file = root.join("data/sessions.json");
-        let corrupt = b"{bad candidate session map";
+        let session_file = root.join("data/conversations.db");
+        let corrupt = b"invalid conversation database";
         std::fs::write(&session_file, corrupt).unwrap();
         let context = runtime::RuntimeContext::from_root(&root)
             .unwrap()
@@ -3116,6 +3497,81 @@ mod tests {
         assert_eq!(next.0.item.event_key, "new");
         assert!(queue.is_empty());
         assert!(!journal.replay_pending("parked".into()).await.unwrap());
+        journal.drain().await;
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    impl HoldState {
+        fn resume(
+            &mut self,
+            queue: &mut ReplayQueue,
+            stamp: Option<&social_state::ModeStamp>,
+            cfg: Option<&Value>,
+            mut saved: Vec<(i64, inbound::Replayable)>,
+        ) -> Vec<String> {
+            // Repacking an unreadable backlog would move its overflow boundary
+            // across unrelated live rows. Keep only the returned keys until repair.
+            if stamp.is_none() || cfg.is_none() {
+                return Vec::new();
+            }
+            // A returned receipt can precede the entire buffered batch. Merge in
+            // journal order without adopting other live deliveries still in use.
+            let mut pending: std::collections::HashSet<_> =
+                self.held.iter().map(String::as_str).collect();
+            let cursor = self.overflow_cursor_seq.or_else(|| {
+                self.has_overflow().then(|| {
+                    saved
+                        .iter()
+                        .rev()
+                        .find(|(_, item)| pending.contains(item.event_key.as_str()))
+                        .map_or(0, |(seq, _)| *seq)
+                })
+            });
+            pending.extend(queue.iter().map(|(_, row)| row.item.event_key.as_str()));
+            pending.extend(self.returned.iter().map(String::as_str));
+            saved.retain(|(seq, item)| {
+                pending.contains(item.event_key.as_str())
+                    || cursor.is_some_and(|after| *seq > after && self.overflows(&item.conversation))
+            });
+            self.reconnect(queue, stamp, cfg, saved)
+        }
+    }
+
+    #[tokio::test]
+    async fn history_retry_cannot_adopt_a_new_revision_or_overtake_a_receipt() {
+        let root = isolated_runtime_fixture("history-retry");
+        let mode = root.join("data/mode.json");
+        std::fs::write(&mode, r#"{"mode":"chatonly"}"#).unwrap();
+        let context = runtime::RuntimeContext::from_root(&root).unwrap();
+        let journal = inbound::SharedJournal::new(inbound::Journal::open(&context).unwrap());
+        let mut holds = HoldState::new();
+        let mut queue = ReplayQueue::new();
+        let cfg = json!({"allow":{"groups":[42]}});
+        for key in ["waiting", "later"] {
+            journal
+                .record_received(key.into(), "group:42".into(), "{}".into(), 1)
+                .await
+                .unwrap();
+        }
+        let admitted = social_state::mode_stamp(&context).unwrap();
+        holds.retry_history("waiting".into(), admitted);
+        assert!(holds.blocks_ingress("group:42"));
+        holds.record_hold("group:42", "later".into(), None);
+        std::fs::write(&mode, r#"{"mode":"chatonly","revision":"new"}"#).unwrap();
+        let current = social_state::mode_stamp(&context).unwrap();
+        let saved = journal.replayable_with_seq().await.unwrap();
+        assert!(holds
+            .resume(&mut queue, Some(&current), Some(&cfg), saved)
+            .is_empty());
+        assert_eq!(queue.front().unwrap().1.item.event_key, "waiting");
+        let (next, _, _) = next_replay(&context, &journal, &mut queue)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.item.event_key, "later");
+        assert!(!journal.replay_pending("waiting".into()).await.unwrap());
+        assert!(!holds.has_pending());
         journal.drain().await;
         drop(journal);
         std::fs::remove_dir_all(root).unwrap();
@@ -4458,6 +4914,88 @@ mod tests {
             crate::chat::admitted_group_ids_or_all(&cfg, crate::config::Mode::ClosedAgent),
             Some(Vec::new())
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconnect_and_resume_preserve_per_conversation_deferred_order() {
+        let root = isolated_runtime_fixture("s4-reconnect-resume-order");
+        let cfg = json!({"consoleToken":"fixture-token-s4-order","allow":{"groups":[42,43]}});
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), json!({"conversations":{}}).to_string()).unwrap();
+        let context = runtime::RuntimeContext::from_root(&root).unwrap();
+        let stamp = social_state::mode_stamp(&context).unwrap();
+        let stale_adm = social_state::Admission {
+            mode: social_state::ModeStamp::new(
+                crate::config::Mode::ChatOnly,
+                String::new(),
+                String::new(),
+            ),
+            reset_epoch: String::new(),
+            reset_count: 99,
+        };
+        let valid_adm = social_state::capture_admission(&context, "group:42").unwrap();
+        let mk_row = |seq: i64, key: &str, adm: Option<social_state::Admission>| {
+            (
+                seq,
+                inbound::AdmittedReplayable {
+                    item: inbound::Replayable {
+                        event_key: format!("{key}|message:{seq}"),
+                        conversation: key.to_string(),
+                        raw: "{}".into(),
+                    },
+                    received_ms: 1000 + seq,
+                    admission: adm,
+                },
+            )
+        };
+        // Corrupt mode.json temporarily to force AdmissionVerdict::Defer on stale_adm (or first row).
+        std::fs::write(root.join("data/mode.json"), "{broken-mode").unwrap();
+        let saved = vec![
+            mk_row(1, "group:42", Some(stale_adm)),
+            mk_row(2, "group:42", None),
+            mk_row(3, "group:43", Some(valid_adm.clone())),
+        ];
+        // Break only group:42 seq 1 with an unreadable reset_count by passing adm on seq 1 and None on seq 2;
+        // both seq 1 (deferred) and seq 2 (eligible) belong to group:42, while seq 3 (other conv) is None:
+        let saved_mixed = vec![
+            mk_row(1, "group:42", Some(valid_adm.clone())),
+            mk_row(2, "group:42", None),
+            mk_row(3, "group:43", None),
+        ];
+        let mut hold = HoldState::new();
+        let mut queue = std::collections::VecDeque::new();
+        let _ = hold.reconnect_admitted(&context, &mut queue, Some(&stamp), Some(&cfg), saved_mixed);
+        assert!(hold.held.contains(&"group:42|message:1".to_string()));
+        assert!(hold.held.contains(&"group:42|message:2".to_string()), "later group:42 row must not overtake deferred seq 1");
+        let queued_keys: Vec<_> = queue.iter().map(|(_, q)| q.item.event_key.as_str()).collect();
+        assert_eq!(queued_keys, vec!["group:43|message:3"]);
+
+        // resume_admitted must also block seq 2 behind held seq 1 when mode.json is unreadable.
+        let _ = hold.resume_admitted(&context, &mut queue, Some(&stamp), Some(&cfg), saved);
+        assert!(hold.held.contains(&"group:42|message:1".to_string()));
+        assert!(hold.held.contains(&"group:42|message:2".to_string()));
+        assert!(queue.iter().all(|(_, q)| q.item.conversation != "group:42"));
+
+        // S4 overflow ordering: [1=Deferred, 2=Eligible(blocked), 3=Deferred] with limit 2 must
+        // hold seq 1 & 2 and overflow seq 3 (cursor=2), never holding seq 3 ahead of overflow seq 2.
+        let saved_partial = vec![
+            mk_row(1, "group:42", Some(valid_adm.clone())),
+            mk_row(2, "group:42", None),
+            mk_row(3, "group:42", Some(valid_adm)),
+        ];
+        let mut cap2 = HoldState::with_limit(2);
+        let mut cap2_queue = std::collections::VecDeque::new();
+        let _ = cap2.reconnect_admitted(&context, &mut cap2_queue, Some(&stamp), Some(&cfg), saved_partial);
+        assert_eq!(
+            cap2.held,
+            vec!["group:42|message:1".to_string(), "group:42|message:2".to_string()],
+            "blocked seq 2 must stay ordered ahead of later deferred seq 3"
+        );
+        assert_eq!(cap2.overflow_cursor_seq, Some(2));
+        assert!(cap2_queue.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

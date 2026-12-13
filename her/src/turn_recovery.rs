@@ -277,12 +277,7 @@ pub async fn owner_command(
         return Ok(false);
     }
     let key = format!("private:{owner}");
-    let event = crate::inbound::event_key(
-        &key,
-        &ev.post_type,
-        crate::event_message_id(ev).as_deref(),
-        raw,
-    );
+    let event = ev.journal_key(&key, raw);
     if !replayed
         && journal
             .record_received(event.clone(), key, raw.to_string(), now())
@@ -458,7 +453,7 @@ fn decide_evidence(turn: &Turn, sends: &SendState, validity: Result<(), String>)
     )
 }
 
-/// Same session mapping, same token epoch, conversation still allowed.
+/// Require an admitted conversation, its current token epoch and any recorded session ID.
 fn validity(context: &RuntimeContext, cfg: &Value, turn: &Turn) -> Result<(), String> {
     let admitted = if turn.reserved2 || turn.wake_claim.is_some() {
         crate::social_state::inbound_admitted(cfg, &turn.key)
@@ -469,16 +464,21 @@ fn validity(context: &RuntimeContext, cfg: &Value, turn: &Turn) -> Result<(), St
     if !admitted {
         return Err("会话已不在允许范围内".to_string());
     }
+    let token = crate::social_state::token(context, &turn.key)?
+        .ok_or("会话令牌已变化（重置、取消或被替代）")?;
+    let epoch = crate::social_state::generation(&token);
+    if !turn.epochs.contains(&epoch) {
+        return Err("会话令牌已变化（重置、取消或被替代）".into());
+    }
     if !turn.session_id.is_empty() {
-        match crate::session_map::lookup(context, &turn.key)? {
-            Some(current) if current == turn.session_id => {}
-            _ => return Err("会话映射已变化（重置或替换）".to_string()),
+        let sessions = crate::harness::store::Store::live_sessions(
+            context, std::collections::BTreeMap::from([(turn.key.clone(), epoch)]),
+        )?;
+        if sessions.get(&turn.key) != Some(&turn.session_id) {
+            return Err("会话已变化（重置或替换）".into());
         }
     }
-    match crate::social_state::token(context, &turn.key)? {
-        Some(token) if turn.epochs.iter().any(|e| *e == crate::send_outbox::token_epoch(&token)) => Ok(()),
-        _ => Err("会话令牌已变化（重置、取消或被替代）".to_string()),
-    }
+    Ok(())
 }
 
 /// The ledger recorded something at or before `at_ms`, so a turn started then would be in it.
@@ -1007,32 +1007,50 @@ impl Pass<'_> {
     /// ledger was already running when the event went into processing. An event interrupted by a
     /// build that had no ledger proves nothing and stays reported for the administrator.
     fn orphans(&self, journal: &Journal, turns: &[Turn]) {
-        let Ok(interrupted) = journal.interrupted_events() else { return };
+        let Ok(interrupted) = journal.admitted_interrupted_events() else { return };
         for event in interrupted {
-            if turn_ledger::has_ended_hold(self.context, &event.conversation, &event.event_key)
+            let event_key = &event.item.event_key;
+            let conversation = &event.item.conversation;
+            if turn_ledger::has_ended_hold(self.context, conversation, event_key)
                 .unwrap_or(false)
             {
                 // A crash can interrupt the journal mark after the durable expiry of a held wake.
-                settle(journal, std::slice::from_ref(&event.event_key), "handled");
+                settle(journal, std::slice::from_ref(event_key), "handled");
                 continue;
             }
-            if turns.iter().any(|t| t.inbound.contains(&event.event_key)) {
+            if turns.iter().any(|t| t.inbound.contains(event_key)) {
                 // Handled by the owning turn's verdict (finished turns settle in `finished`).
                 continue;
             }
-            let at = journal.updated_ms_of(&event.event_key).ok().flatten().unwrap_or(0);
+            let at = journal.updated_ms_of(event_key).ok().flatten().unwrap_or(0);
             if !turn_ledger::ledger_covers_at(self.context, at).unwrap_or(false) {
                 continue;
+            }
+            match crate::social_state::validate_admission_now(
+                self.context,
+                conversation,
+                event.admission.as_ref(),
+                event.received_ms,
+            ) {
+                crate::social_state::AdmissionVerdict::Mismatch(_) => {
+                    settle(journal, std::slice::from_ref(event_key), "handled");
+                    continue;
+                }
+                crate::social_state::AdmissionVerdict::Defer(_) => {
+                    continue;
+                }
+                crate::social_state::AdmissionVerdict::Valid
+                | crate::social_state::AdmissionVerdict::LegacyAllowed => {}
             }
             // An unverifiable selection is not a denial. Keep the interrupted
             // receipt for a later pass and use one selection for the owner overlay.
             let Ok(stamp) = crate::social_state::mode_stamp(self.context) else { continue };
             let Ok(cfg) = self.context.load_config_in_mode(Some(stamp.mode)) else { continue };
-            if crate::live_bridge::replay_admitted(stamp.mode, &cfg, &event.conversation) {
-                println!("[recovery] 事件 {} 没有对应回合，未执行，交回重处理", event.event_key);
-                hand_back(journal, std::slice::from_ref(&event.event_key));
+            if crate::live_bridge::replay_admitted(stamp.mode, &cfg, conversation) {
+                println!("[recovery] 事件 {event_key} 没有对应回合，未执行，交回重处理");
+                hand_back(journal, std::slice::from_ref(event_key));
             } else {
-                settle(journal, std::slice::from_ref(&event.event_key), "handled");
+                settle(journal, std::slice::from_ref(event_key), "handled");
             }
         }
     }
@@ -1131,6 +1149,7 @@ pub fn spawn(context: RuntimeContext) {
     if STARTED.set(()).is_err() {
         return;
     }
+    TURN_RECOVERY_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
     if let Err(error) = turn_ledger::ensure_migrated_if_legacy(&context) {
         println!("[recovery] ❌ 回合账本迁移失败，恢复暂停并重试：{error}");
     }
@@ -1286,10 +1305,150 @@ pub(crate) fn rearm_startup_terminal_sleeps(
 
 #[derive(Default)]
 struct RecoveryState {
+    history: HistoryMaintenanceState,
     startup: Option<HashSet<String>>,
     last_try: std::collections::HashMap<String, i64>,
     terminal_rearm_done: HashSet<String>,
     abandoned_closed: HashSet<String>,
+}
+
+const HISTORY_UNCONDITIONAL_INTERVAL: Duration = Duration::from_secs(30);
+
+type OutboxStamp = Option<(u64, Option<std::time::SystemTime>)>;
+
+#[derive(Default)]
+pub(crate) struct HistoryMaintenanceState {
+    initialized: bool,
+    outbox_stamp: OutboxStamp,
+    last_unconditional: Option<std::time::Instant>,
+}
+
+static TURN_RECOVERY_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Synchronously reconcile pending durable history clears and confirmed outbox
+/// projections before reading runtime inventory or serving requests.
+pub(crate) fn recover_history_pass(context: &RuntimeContext) -> Result<(), String> {
+    if crate::restore::recovery_pending(context) {
+        return Ok(());
+    }
+    let _restore_gate = crate::restore::writer_gate_shared(context)?;
+    if crate::restore::recovery_pending(context) {
+        return Ok(());
+    }
+    crate::social_state::recover_global_reset(context)?;
+    crate::social_state::recover_history_clear(context)?;
+    let _hint = crate::recorded_send::history_pending();
+    let outbox = crate::recorded_send::off_worker(|| crate::send_outbox::read_records_waiting(context))?;
+    if let Err(error) = crate::recorded_send::recover_history(context, &outbox) {
+        crate::recorded_send::mark_history_pending();
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn reconcile_outbox_with_state(
+    context: &RuntimeContext,
+    state: &mut HistoryMaintenanceState,
+    pre_stamp: OutboxStamp,
+    outbox: &Result<Vec<Value>, String>,
+) {
+    let hint = crate::recorded_send::history_pending();
+    let unconditional_due = !state.initialized
+        || state
+            .last_unconditional
+            .is_none_or(|t| t.elapsed() >= HISTORY_UNCONDITIONAL_INTERVAL);
+    let changed = pre_stamp != state.outbox_stamp;
+    if !(hint || changed || unconditional_due) {
+        return;
+    }
+    match outbox {
+        Ok(records) => match crate::recorded_send::recover_history(context, records) {
+            Ok(()) => {
+                // Advance cached checkpoint strictly after successful processing of this exact snapshot.
+                state.initialized = true;
+                state.outbox_stamp = pre_stamp;
+                if unconditional_due {
+                    state.last_unconditional = Some(std::time::Instant::now());
+                }
+            }
+            Err(error) => {
+                crate::recorded_send::mark_history_pending();
+                crate::safe_println!("[recovery] 已确认回复的历史记录待重试：{error}");
+            }
+        },
+        Err(_) => {
+            crate::recorded_send::mark_history_pending();
+        }
+    }
+}
+
+pub(crate) fn run_history_maintenance_step(
+    context: &RuntimeContext,
+    state: &mut HistoryMaintenanceState,
+) {
+    if crate::restore::recovery_pending(context) {
+        return;
+    }
+    let Ok(_restore_gate) = crate::restore::writer_gate_shared(context) else {
+        return;
+    };
+    if crate::restore::recovery_pending(context) {
+        return;
+    }
+    if let Err(error) = crate::social_state::recover_global_reset(context) {
+        crate::safe_println!("[recovery] 全局重置的状态待核对：{error}");
+        return;
+    }
+    if let Err(error) = crate::social_state::recover_history_clear(context) {
+        crate::safe_println!("[recovery] 清除历史记录的状态待核对：{error}");
+        return;
+    }
+    let pre_stamp = crate::send_outbox::file_stamp(context);
+    let hint = crate::recorded_send::history_pending();
+    let unconditional_due = !state.initialized
+        || state
+            .last_unconditional
+            .is_none_or(|t| t.elapsed() >= HISTORY_UNCONDITIONAL_INTERVAL);
+    let changed = pre_stamp != state.outbox_stamp;
+    if !(hint || changed || unconditional_due) {
+        return;
+    }
+    let outbox =
+        crate::recorded_send::off_worker(|| crate::send_outbox::read_records_waiting(context));
+    if hint {
+        crate::recorded_send::mark_history_pending();
+    }
+    reconcile_outbox_with_state(context, state, pre_stamp, &outbox);
+}
+
+/// Start periodic durable history maintenance (clears + confirmed outbox projection)
+/// independently of WebSocket connectivity or Rust rollout (`pipeline.is_some()`).
+pub(crate) fn spawn_history_maintenance(context: RuntimeContext) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if STARTED.set(()).is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut state = HistoryMaintenanceState::default();
+        loop {
+            tokio::time::sleep(PASS_INTERVAL).await;
+            if TURN_RECOVERY_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            let ctx = context.clone();
+            if let Ok(next_state) = tokio::task::spawn_blocking(move || {
+                run_history_maintenance_step(&ctx, &mut state);
+                state
+            })
+            .await
+            {
+                state = next_state;
+            } else {
+                state = HistoryMaintenanceState::default();
+            }
+        }
+    });
 }
 
 async fn reconcile_startup_turns(
@@ -1325,6 +1484,17 @@ async fn reconcile_startup_turns(
 }
 
 async fn run_recovery_pass(context: &RuntimeContext, started_at: i64, state: &mut RecoveryState) {
+    if crate::restore::recovery_pending(context) {
+        return;
+    }
+    if let Err(error) = crate::social_state::recover_global_reset(context) {
+        crate::safe_println!("[recovery] 全局重置的状态待核对：{error}");
+        return;
+    }
+    if let Err(error) = crate::social_state::recover_history_clear(context) {
+        crate::safe_println!("[recovery] 清除历史记录的状态待核对：{error}");
+        return;
+    }
     if let (Ok(cfg), Ok(journal), Ok(turns)) =
         (context.load_config(), Journal::open(context), turn_ledger::read_turns(context))
     {
@@ -1370,7 +1540,9 @@ async fn run_recovery_pass(context: &RuntimeContext, started_at: i64, state: &mu
         } else {
             turns
         };
+        let pre_stamp = crate::send_outbox::file_stamp(context);
         let outbox = crate::recorded_send::off_worker(|| crate::send_outbox::read_records_waiting(context));
+        reconcile_outbox_with_state(context, &mut state.history, pre_stamp, &outbox);
         let pass = Pass { context, cfg: &cfg };
         rearm_startup_terminal_sleeps(
             context,
@@ -1429,6 +1601,269 @@ mod tests {
 
     fn begun() -> Value {
         json!({"k":"begun","turn":"t1","t":10,"key":"group:1","epoch":"e1","inbound":["group:1|message:7"],"reason":"atMention"})
+    }
+
+    #[tokio::test]
+    async fn verbatim_confirmation_recovery_only_publishes_the_local_projection() {
+        use crate::harness::store::{verbatim::read::Reader, Store};
+        use crate::recorded_send::{History, Proof, Recorded};
+        let root = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-verbatim-confirm-")),
+            &json!({"consoleToken":"fixture-token"}),
+            &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let key = "group:41";
+        let mem = crate::onebot::MemoryOneBot::new();
+        let ob = crate::onebot::OneBot::in_memory(mem.clone());
+        let history = History {
+            ob: &ob,
+            kind: "group",
+            id_s: "41",
+        };
+        let cfg = json!({});
+        let projection = || {
+            Reader::open(&context, key, &cfg)
+                .unwrap()
+                .range(1, 20, 20)
+                .unwrap()
+                .messages
+        };
+        drop(Store::open(&context).unwrap());
+        for record in [
+            json!({"k":"intent","batch":"legacy","key":key,"messages":["legacy"],"t":1}),
+            json!({"k":"confirmed","batch":"legacy","idx":0,"t":2}),
+        ] {
+            crate::send_outbox::append_record(&context, &record).unwrap();
+        }
+        {
+            let batch = Recorded::begin(
+                &context,
+                now,
+                now(),
+                json!({"key":key,"purpose":"reply","messages":["recover"]}),
+            )
+            .unwrap();
+            let db = rusqlite::Connection::open(root.0.join("data/conversations.db")).unwrap();
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let settled = batch.settle(
+                0,
+                batch.attempt(0, None).unwrap(),
+                Ok(json!({})),
+                &history,
+                Proof::Text("recover"),
+                &[],
+            );
+            assert!(settled.record_error.is_none());
+            assert!(matches!(
+                settled.state,
+                crate::send_outbox::ItemState::Confirmed { .. }
+            ));
+            assert!(projection().is_empty());
+        }
+        let records = crate::send_outbox::read_records(&context).unwrap();
+        for _ in 0..2 {
+            let reopened = RuntimeContext::from_root(&root.0).unwrap();
+            run_recovery_pass(&reopened, now(), &mut RecoveryState::default()).await;
+            let rows = projection();
+            assert_eq!(
+                rows.len(),
+                1,
+                "a durable confirmation must recover without resending"
+            );
+            assert_eq!(rows[0].text, "recover");
+            assert_eq!(rows[0].seq, 1);
+        }
+        assert!(mem.calls().is_empty());
+        assert_eq!(crate::send_outbox::read_records(&context).unwrap(), records);
+    }
+
+    #[tokio::test]
+    async fn wave_b_cross_process_clear_and_outbox_recovery_without_local_hints() {
+        use crate::harness::store::{verbatim::read::Reader, Store};
+        let root = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-wave-b-cross-proc-")),
+            &json!({"consoleToken":"fixture-token"}),
+            &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let key = "group:42";
+        let cfg = json!({});
+        drop(Store::open(&context).unwrap());
+        let mut state = RecoveryState {
+            startup: Some(HashSet::new()),
+            ..Default::default()
+        };
+        // First pass establishes initialized/checked state with nothing pending.
+        run_recovery_pass(&context, now(), &mut state).await;
+        assert!(state.history.initialized);
+
+        // Simulate another process crashing right after SQLite clear commit and social intent mark,
+        // plus appending a confirmed outbox batch without touching local process atomics.
+        let epoch = "cross-epoch".to_string();
+        crate::turn_ledger::record_session_reset(&context, key, 10, Some((&epoch, &[]))).unwrap();
+        let mut doc = crate::conversation_state::read_document(&context).unwrap_or_else(|_| json!({"conversations":{}}));
+        doc["conversations"][key] = json!({"agentToken":"tok-old","recentMessages":[{"seq":1,"text":"old"}]});
+        doc["pendingHistoryClear"] = json!({"key":key,"epoch":epoch,"historyOnly":false});
+        std::fs::write(root.0.join("data/social-v2.json"), doc.to_string()).unwrap();
+
+        let confirm_key = "group:43";
+        let confirm_epoch = crate::harness::store::verbatim::begin_reply(&context, confirm_key).unwrap();
+        crate::send_outbox::append_record(
+            &context,
+            &json!({"k":"intent","batch":"cross-b","key":confirm_key,"purpose":"reply","messages":["cross-msg"],"historyEpoch":confirm_epoch,"t":10}),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &context,
+            &json!({"k":"confirmed","batch":"cross-b","idx":0,"historyEpoch":confirm_epoch,"t":11}),
+        )
+        .unwrap();
+        let _ = crate::recorded_send::history_pending();
+
+        // Next recovery pass must finish both without local atomics or restart.
+        run_recovery_pass(&context, now(), &mut state).await;
+        let updated = crate::conversation_state::read_document(&context).unwrap();
+        assert!(updated.get("pendingHistoryClear").is_none());
+        assert_eq!(updated["conversations"][key]["recentMessages"], json!([]));
+        let rows = Reader::open(&context, confirm_key, &cfg)
+            .unwrap()
+            .range(1, 10, 10)
+            .unwrap()
+            .messages;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "cross-msg");
+    }
+
+    #[test]
+    fn wave_b_delayed_confirmation_across_soft_reset_preserves_history_without_social_repop() {
+        use crate::harness::store::{verbatim::read::Reader, Store};
+        let root = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-wave-b-soft-reset-")),
+            &json!({"consoleToken":"fixture-token"}),
+            &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let key = "group:44";
+        let cfg = json!({"socialV2":{"enabled":true}});
+        drop(Store::open(&context).unwrap());
+        let old_token = crate::social_state::ensure_or_rotate(&context, key, false).unwrap();
+        let old_epoch = crate::conversation_state::token_epoch(&old_token);
+        let reply_epoch = crate::harness::store::verbatim::begin_reply(&context, key).unwrap();
+
+        // Confirmed send whose verbatim projection was delayed until after a soft reset.
+        crate::send_outbox::append_record(
+            &context,
+            &json!({"k":"intent","batch":"soft-b","key":key,"purpose":"reply","messages":["historical-only"],"historyEpoch":reply_epoch,"t":10}),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &context,
+            &json!({"k":"confirmed","batch":"soft-b","idx":0,"historyEpoch":reply_epoch,"t":11}),
+        )
+        .unwrap();
+
+        // Soft reset rotates the session token while keeping history intact.
+        crate::social_state::reset_conversation(&context, key).unwrap();
+
+        // Recovery preserves the historical fact in conversations.db above reset_through.
+        recover_history_pass(&context).unwrap();
+        let rows = Reader::open(&context, key, &cfg)
+            .unwrap()
+            .range(1, 20, 20)
+            .unwrap()
+            .messages;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "historical-only");
+
+        // Late settlement bound to the original session epoch must NOT repopulate the fresh session.
+        crate::console::test_finish_send_batch(
+            &context,
+            &cfg,
+            key,
+            Some(&old_epoch),
+            now(),
+            0,
+            &[("soft-b", 0)],
+            true,
+            None,
+        )
+        .unwrap();
+        let conv = crate::conversation_state::ConversationState::for_runtime(&context)
+            .read(key)
+            .unwrap()
+            .unwrap()
+            .to_value();
+        assert!(
+            conv.get("recentMessages")
+                .and_then(Value::as_array)
+                .is_none_or(|a| a.is_empty()),
+            "late settlement must not repopulate post-reset recentMessages: {conv}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verbatim_interrupted_clear_uses_the_committed_boundary_not_a_stale_projection() {
+        use crate::conversation_state::read_document;
+        use crate::harness::store::verbatim::{clear_epoch, read::Reader};
+        let root = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-verbatim-cutover-")),
+            &json!({"consoleToken":"fixture-token"}),
+            &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
+        );
+        let key = "group:41";
+        let cfg = json!({});
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        crate::social_state::record_reserved2_incoming(
+            &context,
+            &cfg,
+            key,
+            "first",
+            json!({"messageId":"7","text":"river","time":42}),
+        )
+        .unwrap();
+        let token = crate::social_state::ensure_or_rotate(&context, key, false).unwrap();
+        let old = read_document(&context).unwrap();
+        for committed in [false, true] {
+            let epoch = if committed {
+                let (status, body) = crate::console::admin_request(
+                    &context,
+                    "POST",
+                    "/api/session/clear-history",
+                    Some(&json!({"key":key,"confirm":true})),
+                );
+                assert_eq!(status, 200, "{body}");
+                clear_epoch(&context, key).unwrap()
+            } else {
+                crate::turn_ledger::mint_id("")
+            };
+            // A crash leaves the prior social document plus a non-text cutover marker.
+            let mut interrupted = old.clone();
+            interrupted["pendingHistoryClear"] = json!({"key":key,"epoch":epoch});
+            std::fs::write(root.0.join("data/social-v2.json"), interrupted.to_string()).unwrap();
+            let reopened = RuntimeContext::from_root(&root.0).unwrap();
+            assert!(
+                read_document(&reopened).is_err(),
+                "the old generation cannot be used during a pending clear"
+            );
+            assert!(Reader::open(&reopened, key, &cfg).is_err());
+            run_recovery_pass(&reopened, now(), &mut RecoveryState::default()).await;
+            let state = read_document(&reopened).unwrap();
+            assert!(state.get("pendingHistoryClear").is_none());
+            let available = Reader::open(&reopened, key, &cfg)
+                .unwrap()
+                .search("river", 20)
+                .unwrap();
+            if committed {
+                assert!(!state.to_string().contains("river"));
+                assert!(!state.to_string().contains(&token));
+                assert!(available.messages.is_empty() && available.availability.cleared);
+            } else {
+                assert_eq!(old, state);
+                assert_eq!(available.messages.len(), 1);
+            }
+        }
+        assert_eq!(crate::turn_ledger::reset_count(&context, key).unwrap(), 1);
     }
 
     #[test]
@@ -1810,6 +2245,25 @@ mod tests {
             epoch,
             input,
         }
+    }
+
+    #[test]
+    fn recovery_requires_the_current_harness_session_and_social_epoch_even_when_history_disagrees() {
+        let fx = setup_submitted_harness_turn("current-session", "chatonly", false, None, true);
+        let id = crate::social_state::live_sessions(&fx.context).unwrap().remove("group:1").unwrap();
+        let mut turn = turn_ledger::read_turn(&fx.context, &fx.turn_id).unwrap().unwrap();
+        turn.session_id = id;
+        let historical = fx.context.data_dir().join("sessions.json");
+        let stale = json!({"sessions":{"group:1":"stale"}}).to_string();
+        std::fs::write(&historical, &stale).unwrap();
+        assert!(validity(&fx.context, &fx.cfg, &turn).is_ok());
+        turn.session_id = "stale".into();
+        assert!(validity(&fx.context, &fx.cfg, &turn).is_err());
+        assert_eq!(std::fs::read_to_string(historical).unwrap(), stale);
+        assert!(!fx.context.data_dir().join("locks/sessions.lock").exists());
+        turn.session_id.clear();
+        crate::social_state::ensure_or_rotate(&fx.context, "group:1", true).unwrap();
+        assert!(validity(&fx.context, &fx.cfg, &turn).is_err());
     }
 
     fn record_settled_tool(store: &crate::harness::store::Store, turn_id: &str, name: &str, state: &str) {
@@ -3834,5 +4288,62 @@ mod tests {
             paused.pause_reason, "dsh-unreachable",
             "retired DSH must fail closed locally without attempting DSH RPC"
         );
+    }
+
+    #[test]
+    fn wave_c_orphans_validate_persisted_admission_legacy_rows_and_defer_unreadable() {
+        let fx = setup_submitted_harness_turn("her-wave-c-orphans-", "chat", false, None, false);
+        let close = Recorder::attach(&fx.context, &fx.turn_id, "group:1");
+        close.verified("unsubmitted", "done").unwrap();
+        close.end("completed", "ok").unwrap();
+
+        let adm = crate::social_state::capture_admission(&fx.context, "group:1").unwrap();
+        let reset_at = now() + 50;
+        let pre_adm_key = "group:1|message:701";
+        let pre_legacy_key = "group:1|message:702";
+        fx.journal
+            .record_received_with_admission_sync(pre_adm_key, "group:1", "{}", 10, Some(&adm))
+            .unwrap();
+        fx.journal
+            .record_received_with_admission_sync(pre_legacy_key, "group:1", "{}", 10, None)
+            .unwrap();
+
+        // Same-mode session reset advances reset_count without changing ModeStamp.
+        crate::turn_ledger::record_reset_why(&fx.context, "group:1", "manual-reset").unwrap();
+        let fresh_legacy_key = "group:1|message:703";
+        fx.journal
+            .record_received_with_admission_sync(fresh_legacy_key, "group:1", "{}", reset_at + 100_000, None)
+            .unwrap();
+        fx.journal
+            .mark_processing(
+                &[
+                    pre_adm_key.to_string(),
+                    pre_legacy_key.to_string(),
+                    fresh_legacy_key.to_string(),
+                ],
+                now(),
+            )
+            .unwrap();
+        fx.journal.recover_interrupted(now()).unwrap();
+        let _ = take_resumable();
+
+        // Temporarily unreadable mode.json must DEFER instead of settling.
+        let mode_path = fx.context.runtime_root().join("data/mode.json");
+        let saved_mode = std::fs::read_to_string(&mode_path).unwrap();
+        std::fs::write(&mode_path, "{invalid-json").unwrap();
+        let turns = turn_ledger::read_turns(&fx.context).unwrap();
+        Pass { context: &fx.context, cfg: &fx.cfg }.orphans(&fx.journal, &turns);
+        for key in [pre_adm_key, fresh_legacy_key] {
+            assert_eq!(fx.journal.stage_of(key).unwrap().as_deref(), Some("interrupted"));
+        }
+
+        // Restore mode.json: stale Admission & pre-reset legacy settle to "handled",
+        // while post-reset legacy row without intervening reset is handed back to "received".
+        std::fs::write(&mode_path, saved_mode).unwrap();
+        Pass { context: &fx.context, cfg: &fx.cfg }.orphans(&fx.journal, &turns);
+        assert_eq!(fx.journal.stage_of(pre_adm_key).unwrap().as_deref(), Some("handled"));
+        assert_eq!(fx.journal.stage_of(pre_legacy_key).unwrap().as_deref(), Some("handled"));
+        assert_eq!(fx.journal.stage_of(fresh_legacy_key).unwrap().as_deref(), Some("received"));
+        let _ = take_resumable();
     }
 }

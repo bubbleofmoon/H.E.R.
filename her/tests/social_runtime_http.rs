@@ -15,8 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SESSION_KEY: &str = "private:7001";
 const OWNER_ID: i64 = 7001;
-const ACTIVE_MEMORY_PATH: &str = "/api/socialV2/memory?key=private%3A7001&category=activeTopic";
-const FULL_MEMORY_PATH: &str = "/api/socialV2/memory?key=private%3A7001";
+const RECENT_PATH: &str = "/api/socialV2/recent?key=private%3A7001";
 
 struct FixtureWorkspace(PathBuf);
 
@@ -71,8 +70,8 @@ fn prepare_runtime_root(
         "enabled": true,
         "customRootMarker": format!("{marker}-config"),
         "tools": {
-            "memory": true,
-            "sendMessage": false
+            "sendMessage": false,
+            "getRecent": true
         },
         "wake": {
             "sleepMinMs": initial_sleep_min_ms,
@@ -366,37 +365,13 @@ fn assert_http_error(response: HttpResponse, status: u16, error: &str, context: 
     assert_eq!(body, json!({ "ok": false, "error": error }), "{context}");
 }
 
-fn topic_texts(body: &Value) -> Vec<String> {
-    body["raw"]["activeTopics"]
-        .as_array()
-        .expect("inline activeTopics is an array")
-        .iter()
-        .filter_map(|topic| topic["text"].as_str().map(str::to_owned))
-        .collect()
-}
-
-fn assert_selected_memory(
-    body: &Value,
-    marker: &str,
-    foreign_marker: &str,
-    expected_topics: &[String],
-) {
-    assert_eq!(body["ok"], true);
-    assert_eq!(body["key"], SESSION_KEY);
-    assert_eq!(body["category"], "activeTopic");
-    assert_eq!(topic_texts(body), expected_topics);
-    assert!(body["formatted"].as_str().is_some());
-    assert!(!body.to_string().contains(foreign_marker));
-    assert!(body.to_string().contains(marker));
-}
-
 fn read_json_file(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).expect("read selected fixture JSON"))
         .expect("parse selected fixture JSON")
 }
 
 #[test]
-fn social_memory_and_config_use_each_selected_runtime_root() {
+fn social_config_and_recent_reads_use_each_selected_root_and_retired_routes_are_closed() {
     let workspace = FixtureWorkspace::new();
     let root_a = workspace.root("selected social root A");
     let root_b = workspace.root("selected social root B");
@@ -427,7 +402,7 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
     let wrong_console_read = http_request(
         port_a,
         "GET",
-        ACTIVE_MEMORY_PATH,
+        RECENT_PATH,
         Some(console_token_b),
         None,
         None,
@@ -442,14 +417,13 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
     let wrong_console_write = http_request(
         port_a,
         "POST",
-        "/api/socialV2/memory-append",
+        "/api/socialV2/mark-read",
         Some(console_token_b),
         None,
         Some(
             &json!({
                 "key": SESSION_KEY,
-                "category": "activeTopic",
-                "content": "must-not-write-through-foreign-console-token"
+                "throughSeq": 1
             })
             .to_string(),
         ),
@@ -485,38 +459,46 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
     assert_eq!(fs::read(&config_a_path).unwrap(), config_a_initial);
     assert_eq!(fs::read(&config_b_path).unwrap(), config_b_initial);
 
-    let memory_a = get_json(
-        port_a,
-        console_token_a,
-        Some(agent_token_a),
-        ACTIVE_MEMORY_PATH,
-        200,
-    );
-    let memory_b = get_json(
-        port_b,
-        console_token_b,
-        Some(agent_token_b),
-        ACTIVE_MEMORY_PATH,
-        200,
-    );
-    assert_selected_memory(
-        &memory_a,
-        "alpha",
-        "beta-",
-        &["alpha-seed-topic".to_string()],
-    );
-    assert_selected_memory(
-        &memory_b,
-        "beta",
-        "alpha-",
-        &["beta-seed-topic".to_string()],
-    );
+    for (method, path) in [
+        ("GET", "/api/socialV2/memory?key=private%3A7001"),
+        ("POST", "/api/socialV2/memory-append"),
+        ("POST", "/api/socialV2/memory-update"),
+        ("POST", "/api/socialV2/memory-remove"),
+        ("POST", "/api/socialV2/memory-clear"),
+    ] {
+        let body =
+            json!({"key":SESSION_KEY,"category":"activeTopic","content":"retired"}).to_string();
+        let response = http_request(
+            port_a,
+            method,
+            path,
+            Some(console_token_a),
+            None,
+            (method == "POST").then_some(body.as_str()),
+        )
+        .unwrap();
+        assert_eq!(response.status, 404, "{method} {path}: {}", response.body);
+    }
+    for (port, token, agent) in [
+        (port_a, console_token_a, agent_token_a),
+        (port_b, console_token_b, agent_token_b),
+    ] {
+        let prompt = get_json(
+            port,
+            token,
+            Some(agent),
+            "/api/socialV2/prompt?key=private%3A7001",
+            200,
+        );
+        assert!(prompt.get("memory").is_none(), "retired memory exposed");
+        assert!(!prompt.to_string().contains("-trait"));
+    }
 
     // A valid console token must not make a foreign session agent token valid.
     let foreign_agent_read = http_request(
         port_a,
         "GET",
-        ACTIVE_MEMORY_PATH,
+        RECENT_PATH,
         Some(console_token_a),
         Some(agent_token_b),
         None,
@@ -531,14 +513,13 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
     let foreign_agent_write = http_request(
         port_a,
         "POST",
-        "/api/socialV2/memory-append",
+        "/api/socialV2/mark-read",
         Some(console_token_a),
         Some(agent_token_b),
         Some(
             &json!({
                 "key": SESSION_KEY,
-                "category": "activeTopic",
-                "content": "must-not-write-through-foreign-agent-token"
+                "throughSeq": 1
             })
             .to_string(),
         ),
@@ -562,7 +543,7 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
     let disallowed_agent_read = http_request(
         port_b,
         "GET",
-        ACTIVE_MEMORY_PATH,
+        RECENT_PATH,
         Some(console_token_b),
         Some(agent_token_b),
         None,
@@ -579,172 +560,25 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
     assert_eq!(fs::read(&config_b_path).unwrap(), config_b_initial);
     store_b.set_value("allow.private", &original_allow);
 
-    // A valid, allowed A agent token cannot append when the selected tool flag is false.
     let store_a = probe::StoreProbe::at(&root_a);
-    let original_tool = store_a.value("socialV2.tools.memory").unwrap();
-    store_a.set_value("socialV2.tools.memory", "false");
-    let disabled_tool_append = http_request(
+    let original_tool = store_a.value("socialV2.tools.getRecent").unwrap();
+    store_a.set_value("socialV2.tools.getRecent", "false");
+    let disabled = http_request(
         port_a,
-        "POST",
-        "/api/socialV2/memory-append",
+        "GET",
+        RECENT_PATH,
         Some(console_token_a),
         Some(agent_token_a),
-        Some(
-            &json!({
-                "key": SESSION_KEY,
-                "category": "activeTopic",
-                "content": "must-not-write-when-selected-memory-tool-disabled"
-            })
-            .to_string(),
-        ),
-    )
-    .unwrap_or_else(|error| panic!("tool-disabled append failed at transport: {error}"));
-    assert_http_error(
-        disabled_tool_append,
-        403,
-        "工具未启用：qq_memory_append",
-        "selected memory tool disabled",
-    );
-    assert_eq!(fs::read(&state_a_path).unwrap(), state_a_initial);
-    assert_eq!(fs::read(&state_b_path).unwrap(), state_b_initial);
-    assert_eq!(fs::read(&config_a_path).unwrap(), config_a_initial);
-    assert_eq!(fs::read(&config_b_path).unwrap(), config_b_initial);
-    store_a.set_value("socialV2.tools.memory", &original_tool);
-
-    // Invalid category is a real handler error and must not persist partial state.
-    let invalid_append = post_json(
-        port_a,
-        console_token_a,
         None,
-        "/api/socialV2/memory-append",
-        &json!({
-            "key": SESSION_KEY,
-            "category": "not-a-memory-category",
-            "content": "invalid-category-must-not-persist"
-        }),
-        400,
+    )
+    .unwrap();
+    assert_http_error(
+        disabled,
+        403,
+        "工具未启用：qq_get_recent_messages",
+        "selected read tool disabled",
     );
-    assert_eq!(
-        invalid_append["error"],
-        "所填类别参数取值无效，目前只支持如下三种短时备忘条目类别：正在聊的话题（对应 activeTopic）、尚未开口讲的念头（对应 pendingThought）或有关群友个人的观感随笔（对应 memberImpression），请按规范核实后重新提交"
-    );
-    assert_eq!(fs::read(&state_a_path).unwrap(), state_a_initial);
-    assert_eq!(fs::read(&state_b_path).unwrap(), state_b_initial);
-
-    for (port, console_token, agent_token, marker, foreign) in [
-        (port_a, console_token_a, agent_token_a, "alpha", "beta-"),
-        (port_b, console_token_b, agent_token_b, "beta", "alpha-"),
-    ] {
-        let appended = post_json(
-            port,
-            console_token,
-            Some(agent_token),
-            "/api/socialV2/memory-append",
-            &json!({
-                "key": SESSION_KEY,
-                "category": "activeTopic",
-                "content": format!("{marker}-appended-topic")
-            }),
-            200,
-        );
-        assert_eq!(appended["ok"], true);
-        assert_eq!(appended["key"], SESSION_KEY);
-        assert_eq!(appended["category"], "activeTopic");
-        assert_eq!(appended["content"], format!("{marker}-appended-topic"));
-        assert!(appended["memory"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("{marker}-appended-topic")));
-        assert!(!appended.to_string().contains(foreign));
-
-        let updated = post_json(
-            port,
-            console_token,
-            Some(agent_token),
-            "/api/socialV2/memory-update",
-            &json!({
-                "key": SESSION_KEY,
-                "category": "activeTopic",
-                "oldContent": format!("{marker}-appended-topic"),
-                "newContent": format!("{marker}-updated-topic")
-            }),
-            200,
-        );
-        assert_eq!(updated["ok"], true);
-        assert_eq!(updated["key"], SESSION_KEY);
-        assert_eq!(updated["category"], "activeTopic");
-        assert!(updated["memory"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("{marker}-updated-topic")));
-        assert!(!updated.to_string().contains(foreign));
-
-        let removed = post_json(
-            port,
-            console_token,
-            Some(agent_token),
-            "/api/socialV2/memory-remove",
-            &json!({
-                "key": SESSION_KEY,
-                "category": "activeTopic",
-                "content": format!("{marker}-updated-topic")
-            }),
-            200,
-        );
-        assert_eq!(removed["ok"], true);
-        assert_eq!(removed["key"], SESSION_KEY);
-        assert_eq!(removed["category"], "activeTopic");
-        assert!(!removed["memory"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("{marker}-updated-topic")));
-        assert!(!removed.to_string().contains(foreign));
-
-        let clear_fixture = post_json(
-            port,
-            console_token,
-            Some(agent_token),
-            "/api/socialV2/memory-append",
-            &json!({
-                "key": SESSION_KEY,
-                "category": "activeTopic",
-                "content": format!("{marker}-clear-fixture")
-            }),
-            200,
-        );
-        assert_eq!(clear_fixture["ok"], true);
-        let cleared = post_json(
-            port,
-            console_token,
-            Some(agent_token),
-            "/api/socialV2/memory-clear",
-            &json!({ "key": SESSION_KEY, "category": "activeTopic" }),
-            200,
-        );
-        assert_eq!(cleared["ok"], true);
-        assert_eq!(cleared["key"], SESSION_KEY);
-        assert_eq!(cleared["category"], "activeTopic");
-        assert!(!cleared.to_string().contains(foreign));
-    }
-
-    for (port, console_token, marker, foreign) in [
-        (port_a, console_token_a, "alpha", "beta-"),
-        (port_b, console_token_b, "beta", "alpha-"),
-    ] {
-        let full = get_json(port, console_token, None, FULL_MEMORY_PATH, 200);
-        assert_eq!(full["ok"], true);
-        assert_eq!(full["key"], SESSION_KEY);
-        assert_eq!(full["category"], "");
-        assert_eq!(full["raw"]["activeTopics"], json!([]));
-        assert!(full["raw"]["pendingThoughts"]
-            .to_string()
-            .contains(&format!("{marker}-pending-thought")));
-        assert!(full["raw"]["memberImpressions"]
-            .to_string()
-            .contains(&format!("{marker}-trait")));
-        assert!(!full.to_string().contains(foreign));
-        assert!(full["formatted"].as_str().is_some());
-    }
+    store_a.set_value("socialV2.tools.getRecent", &original_tool);
 
     let initial_config_a = get_json(port_a, console_token_a, None, "/api/socialV2/config", 200);
     let initial_config_b = get_json(port_b, console_token_b, None, "/api/socialV2/config", 200);
@@ -937,8 +771,8 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
             agent_token
         );
         assert_eq!(
-            state["conversations"][SESSION_KEY]["activeTopics"],
-            json!([])
+            state["conversations"][SESSION_KEY]["activeTopics"][0]["text"],
+            format!("{marker}-seed-topic")
         );
         assert_eq!(
             state["conversations"][SESSION_KEY]["pendingThoughts"][0]["text"],
@@ -949,17 +783,6 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
             .contains(&format!("{marker}-trait")));
         assert!(!state.to_string().contains(foreign));
     }
-    assert_ne!(
-        fs::read(&state_a_path).unwrap(),
-        state_a_initial,
-        "A social state must be persisted inside A's selected root"
-    );
-    assert_ne!(
-        fs::read(&state_b_path).unwrap(),
-        state_b_initial,
-        "B social state must be persisted inside B's selected root"
-    );
-
     console_a
         .stop()
         .expect("stop selected A console process before the mode probe");
@@ -984,7 +807,7 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
     let mode_rejected_agent_read = http_request(
         port_a,
         "GET",
-        ACTIVE_MEMORY_PATH,
+        RECENT_PATH,
         Some(console_token_a),
         Some(agent_token_a),
         None,
@@ -994,7 +817,7 @@ fn social_memory_and_config_use_each_selected_runtime_root() {
         mode_rejected_agent_read,
         403,
         "当前接口仅限 mimic 模式调用",
-        "agent memory request while selected mode is chat",
+        "agent recent message read while selected mode is chat",
     );
     assert_eq!(fs::read(&state_a_path).unwrap(), state_a_before_mode_probe);
     assert_eq!(

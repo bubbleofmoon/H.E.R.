@@ -110,9 +110,8 @@ pub(crate) fn tool_action_with_status(
     action: &str,
     args: &Value,
 ) -> Result<Value, (u16, String)> {
-    let cfg = action_config(context, action)?;
     let (body, headers) = normalize_tool_call(action, args);
-    handle_inner(action, &headers, &HashMap::new(), &body, &cfg, context,
+    handle_inner(action, &headers, &HashMap::new(), &body, &Value::Null, context,
         ConsoleCapability::Conversation, None, &mut None)
 }
 
@@ -213,6 +212,9 @@ pub(crate) fn prepare_tool_action(
     } else {
         None
     };
+    if crate::restore::recovery_pending(context) {
+        return Err((503, crate::restore::RECOVERY_REASON.into()));
+    }
     let _gate = crate::conversation_state::acquire(context)?;
     let fresh_cfg = action_config(context, action)?;
     let (body, headers) = normalize_tool_call(action, args);
@@ -238,6 +240,12 @@ pub(crate) fn execute_tool_action_with_store(
     store: &MemoryStore,
     op: PreparedMemoryOp,
 ) -> Result<Value, (u16, String)> {
+    if !store.has_guard() {
+        return Err((503, "missing restore gate for memory action".to_string()));
+    }
+    if crate::restore::recovery_pending(context) {
+        return Err((503, crate::restore::RECOVERY_REASON.into()));
+    }
     execute_memory_op(context, store, op)
 }
 
@@ -340,17 +348,17 @@ fn handle_inner(
     browser_acl: Option<BrowserAcl>,
     config_diff: &mut Option<crate::config_tx::ConfigDiff>,
 ) -> Result<Value, (u16, String)> {
-    // Block/defer unstopped memory.db and chat-tool settings.db/config.json writers during an
+    // Block/defer unstopped memory.db and chat-tool settings.db/config.json access during an
     // active restore before acquiring the social/configuration gate.
-    let mut restore_gate = if browser_acl.is_some() || action != "settings-get" {
-        Some(crate::restore::writer_gate_shared(context).map_err(|error| (503, error))?)
-    } else {
-        None
-    };
+    let mut restore_gate =
+        Some(crate::restore::writer_gate_shared(context).map_err(|error| (503, error))?);
+    if crate::restore::recovery_pending(context) {
+        return Err((503, crate::restore::RECOVERY_REASON.into()));
+    }
+    let fresh_cfg = action_config(context, action)?;
     // Serialize with session reset/token rotation, and re-read configuration after waiting.
     // SQLite writers and ACL revocation below share this gate with MCP calls.
     let _gate = crate::conversation_state::acquire(context)?;
-    let fresh_cfg = action_config(context, action)?;
     let cfg = &fresh_cfg;
     match parse_and_authorize(
         action,
@@ -871,8 +879,16 @@ pub(crate) fn handle_person_card_route(
     req: &Request,
     context: &RuntimeContext,
 ) -> Result<Value, (u16, String)> {
+    if crate::restore::recovery_pending(context) {
+        return Err((503, crate::restore::RECOVERY_REASON.into()));
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/memory/migration") => {
+            let _restore_gate =
+                crate::restore::writer_gate_shared(context).map_err(|e| (503, e))?;
+            if crate::restore::recovery_pending(context) {
+                return Err((503, crate::restore::RECOVERY_REASON.into()));
+            }
             let (db_exists, status) =
                 crate::memory::migration_status(context).map_err(|e| (503, e))?;
             return Ok(json!({
@@ -908,6 +924,9 @@ pub(crate) fn handle_person_card_route(
         _ => {}
     }
     let restore_gate = crate::restore::writer_gate_shared(context).map_err(|e| (503, e))?;
+    if crate::restore::recovery_pending(context) {
+        return Err((503, crate::restore::RECOVERY_REASON.into()));
+    }
     let _gate = crate::conversation_state::acquire(context)?;
     let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
     let store = open_store_under_gate(context, &cfg, restore_gate)?;

@@ -775,13 +775,11 @@ struct Seed {
     /// `(name, content)` role cards under `resources/roles`.
     roles: Vec<(&'static str, &'static str)>,
     current_role: Option<Value>,
-    /// Initial `sessions.json`.
-    sessions: Option<Value>,
 }
 
 impl Default for Seed {
     fn default() -> Self {
-        Seed { mode: "chat", config: json!({}), roles: Vec::new(), current_role: None, sessions: None }
+        Seed { mode: "chat", config: json!({}), roles: Vec::new(), current_role: None }
     }
 }
 
@@ -851,9 +849,6 @@ impl Rig {
         }
         if let Some(current) = &seed.current_role {
             fs::write(root.join("data/current-role.json"), current.to_string()).unwrap();
-        }
-        if let Some(sessions) = &seed.sessions {
-            fs::write(root.join("data/sessions.json"), sessions.to_string()).unwrap();
         }
         drop(reservation);
         let console = spawn_console(&root, console_port);
@@ -1012,7 +1007,7 @@ impl Rig {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
-        if version != 3 {
+        if !matches!(version, 3 | 4) {
             return self.data_lines("turn-ledger.jsonl");
         }
         let mut records = Vec::new();

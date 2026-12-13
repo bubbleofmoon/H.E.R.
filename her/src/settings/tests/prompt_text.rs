@@ -14,7 +14,7 @@ fn set_text(context: &RuntimeContext, key: &str, value: Value) -> (u16, Value) {
 
 /// What the next compatibility render of a group conversation sends; it carries the behaviour and sticker rules.
 fn next_render(context: &RuntimeContext) -> String {
-    crate::prompt::build_with_runtime(context, "group:101", "atMention", "小鲸鱼", "9001")
+    crate::prompt::preview_fixture(context, "group:101", "atMention")
 }
 
 #[test]
@@ -26,7 +26,6 @@ fn prompt_text_edit_is_live_on_the_next_wake_as_a_section_replacement() {
             "unread":[{"seq":1,"sender":"甲","userId":"1001","text":"今天天气不错","time":1_000,"isSelf":false}],
             "recentMessages":[],"wakeConfig":{"mode":"diving","infinite":true,"confirmedAt":1,"triggers":{"atMention":true}}}}})
         .to_string().as_bytes()).unwrap();
-    crate::session_map::bind(&context, key, "sid-140", None).unwrap();
     let mut allowed = context.load_config().unwrap();
     allowed["allow"]["groups"] = json!([101]);
     context.write_atomic(RuntimeArea::Config, "config.json", allowed.to_string().as_bytes()).unwrap();
@@ -37,9 +36,9 @@ fn prompt_text_edit_is_live_on_the_next_wake_as_a_section_replacement() {
     crate::persona::approve(&context, &json!({"id": id, "version": 1}), open).unwrap();
     crate::persona::assign(&context, &json!({"default": id}), open).unwrap();
     let briefing = crate::prompt::prepare_test_wake(&context, &context.load_config().unwrap(), key, "sid-140", "epoch-140",
-        "atMention", "rpc-140-1", "").unwrap().text;
-    assert!(briefing.contains("【简报节 behaviour】\n【在群里怎么说话】"), "{briefing}");
-    crate::prompt::deliver_test_wake(&context, key, "sid-140", "epoch-140", "rpc-140-1", 1).unwrap();
+        "atMention", "rpc-140-1", "").unwrap();
+    assert!(briefing.text.contains("【简报节 behaviour】\n【在群里怎么说话】"), "{briefing:?}");
+    crate::prompt::deliver_test_wake(&context, &briefing, 1);
     let edited = "【别像客服】改过的规则 140";
     crate::settings::apply(&context, "prompt.notAClerk", &json!(edited), "administrator", "console").unwrap();
     let delta = crate::prompt::prepare_test_wake(&context, &context.load_config().unwrap(), key, "sid-140", "epoch-140",
@@ -295,18 +294,18 @@ fn prompt_text_strip_joining_rules_across_their_boundary_never_makes_a_denied_te
 }
 
 #[test]
-fn model_strip_join_regression_preserves_rule_boundary_when_memory_holds_term() {
-    let (root, context) = prompt_fixture("prompt text boundary with memory");
+fn model_strip_join_regression_preserves_rule_boundary_when_operator_note_holds_term() {
+    let (root, context) = prompt_fixture("prompt text boundary with operator note");
     let (status, body) = set_text(&context, "prompt.notAClerk", json!("【别像客服】D"));
     assert_eq!(status, 200, "{body}");
     let (status, body) = set_text(&context, "prompt.proactive", json!("SH【积极性】"));
     assert_eq!(status, 200, "{body}");
-    context.write_atomic(RuntimeArea::Data, "social-v2.json", br#"{"conversations":{"group:101":{"activeTopics":[{"text":"DSH"}]}}}"#).unwrap();
+    context.write_atomic(RuntimeArea::Data, "initial-prompts.json", br#"{"group:101":{"text":"fixture DSH"}}"#).unwrap();
     write_config(&root, |config| config["socialV2"]["context"] = json!({"stripFromModelText": ["\n\n"]}));
 
     let render = next_render(&context);
     let delivered = render;
-    assert!(delivered.contains("- DSH（"), "the memory topic must reach the model");
+    assert!(delivered.contains("fixture DSH"), "the operator note must reach the model");
     assert!(delivered.contains("【别像客服】D\n\nSH【积极性】"), "the strip must preserve the boundary between the two rules");
 }
 

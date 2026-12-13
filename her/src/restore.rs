@@ -52,6 +52,7 @@ struct Prepared {
     files: BTreeMap<String, (RuntimeArea, String)>,
     sizes: BTreeMap<String, u64>,
     state_included: bool,
+    history_epochs: BTreeMap<String, String>,
     has_publication: bool,
     config: Option<Vec<u8>>,
     configured_token: Option<String>,
@@ -276,6 +277,12 @@ impl Prepared {
             )?;
             state_included = config["backup"]["includeState"] != false
                 || manifest.files.keys().any(|name| name.starts_with("state/"));
+            if !state_included && check_destination {
+                crate::harness::store::verbatim::restore::check_retained_projection(
+                    context,
+                    &verified.history_epochs,
+                )?;
+            }
             let archive_token = token_from_canonical_config(&config);
             context.read_protected_data_file(console_auth::TOKEN_FILE, 1024 * 1024)?;
             if check_destination && archive_token.is_none() {
@@ -348,6 +355,7 @@ impl Prepared {
             files,
             sizes,
             state_included,
+            history_epochs: verified.history_epochs,
             has_publication: verified.has_publication,
             config: config_bytes,
             configured_token,
@@ -408,6 +416,39 @@ pub fn operation_gate(context: &RuntimeContext) -> Result<File, String> {
 /// owners, and releases it with `Stopped` before `resume`/health.
 const WRITER_RESTORE_GATE: &str = "locks/restore-writers.lock";
 const WRITER_RESTORE_WAIT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+static WRITER_GATE_CONTENDED_THREADS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn note_writer_gate_contended() {
+    WRITER_GATE_CONTENDED_THREADS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap()
+        .insert(std::thread::current().id());
+}
+
+#[cfg(test)]
+fn wait_until_writer_gate_contended(ids: &[std::thread::ThreadId]) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let ready = WRITER_GATE_CONTENDED_THREADS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+            .lock()
+            .unwrap();
+        if ids.iter().all(|id| ready.contains(id)) {
+            return;
+        }
+        drop(ready);
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for writer threads to contend on writer_gate_shared"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
 pub(crate) fn writer_gate_shared(context: &RuntimeContext) -> Result<Option<File>, String> {
     let deadline = Instant::now() + WRITER_RESTORE_WAIT;
@@ -417,6 +458,8 @@ pub(crate) fn writer_gate_shared(context: &RuntimeContext) -> Result<Option<File
             Err(error)
                 if error == "runtime file is already locked" && Instant::now() < deadline =>
             {
+                #[cfg(test)]
+                note_writer_gate_contended();
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(error) if error == "runtime file is already locked" => {
@@ -984,6 +1027,32 @@ fn rollback_artifacts(
     Ok((prepared, RestorePair { config, token: token.effective }, live_snapshot))
 }
 
+/// The private staging directory and ZIP belong to the verified pre-restore
+/// archive. Keep its database only for the duration of forward publication.
+fn prior_history(rollback: &Prepared) -> Result<PathBuf, String> {
+    let name = "conversations.db";
+    let expected = rollback
+        .sizes
+        .get(name)
+        .copied()
+        .ok_or("missing pre-restore history")?;
+    let path = rollback._staging.0.join("prior-conversations.db");
+    let mut archive = zip::ZipArchive::new(File::open(&rollback.zip).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let source = archive.by_name(name).map_err(|e| e.to_string())?;
+    let mut out = File::create_new(&path).map_err(|e| e.to_string())?;
+    crate::backup::stream_bounded_zip_entry(
+        source,
+        expected,
+        crate::backup::MAX_TOTAL_ARCHIVE_BYTES,
+        name,
+        &|| Ok(()),
+        |chunk| out.write_all(chunk).map_err(|e| e.to_string()),
+    )?;
+    out.sync_all().map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
 enum FullPublication<'a> {
     Forward(&'a Prepared),
     Rollback(&'a RestorePair),
@@ -1024,6 +1093,13 @@ fn stop_and_replace(
         ReplaceMode::Rollback { pair: Some((_, persisted)) } => Some((*persisted).clone()),
         _ => None,
     };
+    let live_ambiguities = if matches!(mode, ReplaceMode::Forward { memory_only: true, .. }) {
+        crate::memory::legacy_impressions::read_ambiguity_fingerprints(context)
+            .map_err(Step::Refused)?
+    } else {
+        Vec::new()
+    };
+    let mut history = None;
     let rollback_pair = match mode {
         ReplaceMode::Forward {
             memory_only,
@@ -1031,6 +1107,14 @@ fn stop_and_replace(
             previous_path,
             rollback,
         } => {
+            // Revalidate after stopping the writers. A clear can race preview and confirmation.
+            if !memory_only && !prepared.state_included {
+                crate::harness::store::verbatim::restore::check_retained_projection(
+                    context,
+                    &prepared.history_epochs,
+                )
+                .map_err(Step::Refused)?;
+            }
             let prev = crate::backup::create_pre_restore_scoped(context, memory_only, &|| Ok(()))
                 .map_err(Step::Refused)?;
             *pre_restore_archive = prev
@@ -1043,6 +1127,14 @@ fn stop_and_replace(
                 return Err(Step::Refused(
                     "resolve the unfinished persona approval before restoring without state".into(),
                 ));
+            }
+            if !memory_only {
+                history = Some(
+                    crate::harness::store::verbatim::restore::Boundary::capture(context, || {
+                        prior_history(&rb)
+                    })
+                    .map_err(Step::Refused)?,
+                );
             }
             *previous_path = Some(prev);
             *rollback = Some(rb);
@@ -1104,13 +1196,51 @@ fn stop_and_replace(
         control.replace(context, RuntimeArea::Data, console_auth::TOKEN_FILE, &mut pair.token.as_bytes(), Some(&authority))?;
         control.replace(context, RuntimeArea::Config, "config.json", &mut pair.config.as_slice(), Some(&authority))?;
     } else {
-        apply(
+        let mut staged_memory_db = None;
+        if !live_ambiguities.is_empty() {
+            let staged_path = prepared._staging.0.join("staged-memory.db");
+            if let Some(expected_size) = prepared.sizes.get("memory.db").copied() {
+                let mut archive =
+                    zip::ZipArchive::new(File::open(&prepared.zip).map_err(|e| e.to_string())?)
+                        .map_err(|e| Step::Failed(e.to_string()))?;
+                let source = archive
+                    .by_name("memory.db")
+                    .map_err(|e| Step::Failed(e.to_string()))?;
+                if source.is_symlink() || source.is_dir() || source.size() != expected_size {
+                    return Err(Step::Failed("backup memory size or entry invalid".into()));
+                }
+                let mut out =
+                    File::create(&staged_path).map_err(|e| Step::Failed(e.to_string()))?;
+                let mut bounded = source.take(expected_size.saturating_add(1));
+                let copied =
+                    std::io::copy(&mut bounded, &mut out).map_err(|e| Step::Failed(e.to_string()))?;
+                if copied != expected_size {
+                    return Err(Step::Failed("backup memory size mismatch".into()));
+                }
+            }
+            crate::memory::legacy_impressions::merge_ambiguity_fingerprints_in_file(
+                &staged_path,
+                &live_ambiguities,
+            )
+            .map_err(Step::Failed)?;
+            staged_memory_db = Some(staged_path);
+        }
+        apply_with_staged_memory(
             context,
             prepared,
             crate::backup::ArchiveScope::MemoryOnly,
             control,
             None,
+            staged_memory_db.as_deref(),
         )?;
+        if let Some(staged_path) = staged_memory_db.as_deref() {
+            if !prepared.files.contains_key("memory.db") {
+                let mut source = File::open(staged_path).map_err(|e| Step::Failed(e.to_string()))?;
+                control
+                    .replace(context, RuntimeArea::Data, "memory.db", &mut source, None)
+                    .map_err(Step::Failed)?;
+            }
+        }
     }
     control.store_replaced(context);
     if !memory_only {
@@ -1122,6 +1252,9 @@ fn stop_and_replace(
             live_snapshot,
             prepared.files.contains_key("conversations.db"),
         )?;
+        if let Some(history) = history {
+            history.merge(context)?;
+        }
         if prepared.files.contains_key("conversations.db") {
             reconcile_conversations(context)?;
         }
@@ -1136,6 +1269,17 @@ fn apply(
     scope: crate::backup::ArchiveScope,
     control: &mut dyn Control,
     authority: Option<&AuthorityGuard<'_>>,
+) -> Result<(), String> {
+    apply_with_staged_memory(context, prepared, scope, control, authority, None)
+}
+
+fn apply_with_staged_memory(
+    context: &RuntimeContext,
+    prepared: &Prepared,
+    scope: crate::backup::ArchiveScope,
+    control: &mut dyn Control,
+    authority: Option<&AuthorityGuard<'_>>,
+    staged_memory_db: Option<&Path>,
 ) -> Result<(), String> {
     // A stopped writer must not leave an old WAL to replay against the replacement database. A reader in a process
     // the restore does not stop may hold a file open for a moment; removals retry that (`remove_runtime_file`).
@@ -1155,6 +1299,20 @@ fn apply(
         .map_err(|e| e.to_string())?;
     for (name, (area, relative)) in &prepared.files {
         if name == "config.json" { continue; }
+        if name == "memory.db" {
+            if let Some(staged_db) = staged_memory_db {
+                let mut source = File::open(staged_db).map_err(|e| e.to_string())?;
+                control
+                    .replace(context, *area, relative, &mut source, authority)
+                    .map_err(|e| {
+                        format!(
+                            "restore replacement failed for {}: {e}",
+                            label(*area, relative)
+                        )
+                    })?;
+                continue;
+            }
+        }
         if name == "settings.db" {
             if let Some(staged_db) = &prepared.scrubbed_settings_db {
                 let mut source = File::open(staged_db).map_err(|e| e.to_string())?;
@@ -2030,6 +2188,7 @@ mod tests {
         generation_fault: Option<&'static str>,
         on_stop: Option<Box<dyn FnMut(&RuntimeContext, usize) -> Result<(), String> + Send>>,
         on_after_snapshot: Option<Box<dyn FnMut(&RuntimeContext) -> Result<(), String> + Send>>,
+        on_health: Option<Box<dyn FnMut(&RuntimeContext) -> Result<(), String> + Send>>,
     }
     impl Control for FakeControl {
         fn preflight(&mut self, _: &RuntimeContext) -> Result<(), String> {
@@ -2058,6 +2217,9 @@ mod tests {
         }
         fn health(&mut self, context: &RuntimeContext, budget: Duration) -> Result<(), String> {
             assert_eq!(budget, Duration::from_secs(120));
+            if let Some(hook) = self.on_health.as_mut() {
+                hook(context)?;
+            }
             if self.observe_generation {
                 let _config = crate::social_state::acquire_config_gate(context)?;
                 self.generation_at_health = console_auth::restore_generation(context)?;
@@ -2218,6 +2380,54 @@ mod tests {
             serde_json::to_vec(&cfg).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn migration_during_backup_never_loses_a_trait_and_full_restore_retries_exactly_once() {
+        use std::cell::Cell;
+        use std::sync::atomic::AtomicBool;
+        for (during, copied_rows) in [("memory.db", 1), ("conversations.db", 0)] {
+            let f = Fixture::new();
+            let context = f.context();
+            drop(crate::memory::open_ready_for_runtime(&context).unwrap());
+            let migrate = || crate::memory::run_migration_once(&context, &AtomicBool::new(false), None).unwrap();
+            migrate();
+            let original = json!({"conversations": {"group:101": {
+                "memberImpressions": {"1001": {"traits": ["violet"], "lastSeenAt": 42}}
+            }}});
+            let path = f.0.join("data/social-v2.json");
+            fs::write(&path, original.to_string()).unwrap();
+            let ran = Cell::new(false);
+            let archive = crate::backup::create(&context, &|| {
+                // The first cancellation check with this destination open precedes its first SQLite step.
+                if !ran.get() && fs::read_dir(f.0.join("backups")).is_ok_and(|mut files| {
+                    files.any(|entry| entry.unwrap().path().join(during).is_file())
+                }) {
+                    ran.set(true);
+                    migrate();
+                }
+                Ok(())
+            }).unwrap();
+            assert!(ran.get(), "migration did not interleave with {during}");
+            let rows = || crate::memory::open_read_only_for_runtime(&context).unwrap()
+                .query_row("SELECT count(*) FROM memory WHERE owner_id='group:101' AND subject='1001' AND content='violet'", [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(rows(), 1);
+            let cleaned = fs::read(&path).unwrap();
+            let restore = |memory_only| {
+                let plan = preview(&context, &archive, memory_only).unwrap();
+                execute_with(&context, &archive, memory_only, plan["confirmation"].as_str().unwrap(),
+                    "fixture-admin", &mut FakeControl::default()).unwrap();
+            };
+            restore(false);
+            assert_eq!(rows(), copied_rows);
+            assert_eq!(context.read_social_state().unwrap(), original, "retain the source before taking the SQL snapshot");
+            migrate();
+            assert_eq!(rows(), 1);
+            assert_eq!(fs::read(&path).unwrap(), cleaned);
+            restore(true);
+            assert_eq!(rows(), copied_rows, "memory-only restores exactly the archived database");
+            assert_eq!(fs::read(&path).unwrap(), cleaned, "memory-only must not restore social input");
+        }
     }
 
     #[test]
@@ -3690,8 +3900,8 @@ mod tests {
     fn restore_gate_blocks_and_defers_unstopped_memory_and_chat_settings_writers() {
         use std::sync::mpsc;
 
-        // 1. Active restore defers concurrent unstopped memory.db and chat-tool settings.db writers
-        //    until replacement/quiesce finishes, then lets them proceed on the restored state.
+        // 1. Active memory-only restore defers concurrent unstopped memory.db writers/openers
+        //    until replacement finishes, then lets them proceed on the restored state.
         let f = Fixture::new();
         setup_owner_chat_fixture(&f);
         let context = f.context();
@@ -3699,7 +3909,7 @@ mod tests {
         set_quiet(&f, 4000);
         let archive = f.backup();
         set_quiet(&f, 5000);
-        let plan = preview(&context, &archive, false).unwrap();
+        let plan = preview(&context, &archive, true).unwrap();
         let confirmation = plan["confirmation"].as_str().unwrap().to_string();
 
         let (entered_tx, entered_rx) = mpsc::channel();
@@ -3720,7 +3930,7 @@ mod tests {
                 execute_with(
                     &restore_ctx,
                     &restore_archive,
-                    false,
+                    true,
                     &confirmation,
                     "gate-admin",
                     &mut control,
@@ -3728,8 +3938,10 @@ mod tests {
             });
 
             entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let (mem_id_tx, mem_id_rx) = std::sync::mpsc::channel();
             let mem_ctx = context.clone();
             let mem_writer = scope.spawn(move || {
+                mem_id_tx.send(std::thread::current().id()).unwrap();
                 crate::memory_actions::tool_action(
                     &mem_ctx,
                     "write",
@@ -3740,8 +3952,10 @@ mod tests {
                     }),
                 )
             });
+            let (settings_id_tx, settings_id_rx) = std::sync::mpsc::channel();
             let settings_ctx = context.clone();
             let settings_writer = scope.spawn(move || {
+                settings_id_tx.send(std::thread::current().id()).unwrap();
                 crate::memory_actions::tool_action(
                     &settings_ctx,
                     "settings-set",
@@ -3753,12 +3967,18 @@ mod tests {
                     }),
                 )
             });
+            let (opener_id_tx, opener_id_rx) = std::sync::mpsc::channel();
             let store_ctx = context.clone();
             let store_cfg = cfg.clone();
-            let direct_opener =
-                scope.spawn(move || crate::memory::open_store(&store_ctx, &store_cfg).map(|_| ()));
+            let direct_opener = scope.spawn(move || {
+                opener_id_tx.send(std::thread::current().id()).unwrap();
+                crate::memory::open_store(&store_ctx, &store_cfg).map(|_| ())
+            });
 
-            std::thread::sleep(Duration::from_millis(250));
+            let mem_id = mem_id_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+            let settings_id = settings_id_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+            let opener_id = opener_id_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+            wait_until_writer_gate_contended(&[mem_id, settings_id, opener_id]);
             assert!(
                 !mem_writer.is_finished(),
                 "memory tool writer must block while restore holds the writer gate"
@@ -3774,9 +3994,12 @@ mod tests {
 
             release_tx.send(()).unwrap();
             restore_handle.join().unwrap().unwrap();
-            assert!(mem_writer.join().unwrap().is_ok());
-            assert!(settings_writer.join().unwrap().is_ok());
-            assert!(direct_opener.join().unwrap().is_ok());
+            let mem_res = mem_writer.join().unwrap();
+            assert!(mem_res.is_ok(), "mem_writer failed: {mem_res:?}");
+            let settings_res = settings_writer.join().unwrap();
+            assert!(settings_res.is_ok(), "settings_writer failed: {settings_res:?}");
+            let direct_res = direct_opener.join().unwrap();
+            assert!(direct_res.is_ok(), "direct_opener failed: {direct_res:?}");
         });
 
         assert_eq!(quiet(&f), Some(6543));
@@ -3787,6 +4010,93 @@ mod tests {
         )
         .unwrap();
         assert_eq!(search["count"], 1, "{search}");
+
+        // 1b. Full restore also holds WRITER_RESTORE_GATE during snapshot/replacement and keeps
+        //     RECOVERY_INTENT refusing unstopped writers/openers during Verifying until
+        //     finish_recovery clears the intent.
+        set_quiet(&f, 5000);
+        let full_archive = f.backup();
+        set_quiet(&f, 6543);
+        let full_plan = preview(&context, &full_archive, false).unwrap();
+        let full_conf = full_plan["confirmation"].as_str().unwrap().to_string();
+        let (f_entered_tx, f_entered_rx) = mpsc::channel();
+        let (f_release_tx, f_release_rx) = mpsc::channel();
+        let (h_entered_tx, h_entered_rx) = mpsc::channel();
+        let (h_release_tx, h_release_rx) = mpsc::channel();
+        let mut full_control = FakeControl {
+            on_after_snapshot: Some(Box::new(move |_| {
+                f_entered_tx.send(()).unwrap();
+                f_release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            })),
+            on_health: Some(Box::new(move |_| {
+                h_entered_tx.send(()).unwrap();
+                h_release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        std::thread::scope(|scope| {
+            let restore_ctx = context.clone();
+            let restore_archive = full_archive.clone();
+            let restore_handle = scope.spawn(move || {
+                execute_with(
+                    &restore_ctx,
+                    &restore_archive,
+                    false,
+                    &full_conf,
+                    "gate-admin",
+                    &mut full_control,
+                )
+            });
+            f_entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let (verify_id_tx, verify_id_rx) = std::sync::mpsc::channel();
+            let mem_ctx = context.clone();
+            let during_verify = scope.spawn(move || {
+                verify_id_tx.send(std::thread::current().id()).unwrap();
+                crate::memory_actions::tool_action(
+                    &mem_ctx,
+                    "write",
+                    &json!({
+                        "key": "private:7001",
+                        "token": "tok-216",
+                        "content": "blocked during verify"
+                    }),
+                )
+            });
+            let verify_id = verify_id_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+            wait_until_writer_gate_contended(&[verify_id]);
+            assert!(!during_verify.is_finished(), "must block on writer_gate_exclusive");
+            f_release_tx.send(()).unwrap();
+            h_entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let during_err = during_verify.join().unwrap().unwrap_err();
+            assert_eq!(during_err, RECOVERY_REASON);
+            h_release_tx.send(()).unwrap();
+            restore_handle.join().unwrap().unwrap();
+        });
+        assert_eq!(quiet(&f), Some(5000));
+        assert!(crate::memory_actions::tool_action(
+            &context,
+            "write",
+            &json!({
+                "key": "private:7001",
+                "token": "tok-216",
+                "content": "allowed after finish_recovery"
+            }),
+        )
+        .is_ok());
+        assert_eq!(quiet(&f), Some(5000));
+        crate::memory_actions::tool_action(
+            &context,
+            "settings-set",
+            &json!({
+                "key": "private:7001",
+                "token": "tok-216",
+                "settingKey": "socialV2.reply.wakeQuietMs",
+                "value": 6543
+            }),
+        )
+        .unwrap();
 
         // 2. When restore holds the writer gate past the bounded wait, writers refuse cleanly
         //    without mutating memory.db or settings.db.
@@ -3866,7 +4176,11 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(f.0.join("data/conversations.db")).unwrap();
             conn.execute_batch(
-                "DROP TABLE IF EXISTS turn_ledger_notes;
+                "DROP TABLE verbatim_messages;
+                 DROP TABLE verbatim_receipts;
+                 DROP TABLE verbatim_state;
+                 DROP TABLE verbatim_fts;
+                 DROP TABLE IF EXISTS turn_ledger_notes;
                  DROP TABLE IF EXISTS turn_ledger_attempts;
                  DROP TABLE IF EXISTS turn_ledger_turns;
                  DROP TABLE IF EXISTS turn_ledger_replacements;
@@ -3887,7 +4201,7 @@ mod tests {
         .unwrap();
         let archive = f.backup();
 
-        // Live destination advances to v3 with live turns and live recovery_reported.
+        // Live destination upgrades with live turns and live recovery_reported.
         fs::remove_file(f.0.join("data/recovery-reported.json")).unwrap();
         {
             let conn = rusqlite::Connection::open(f.0.join("data/conversations.db")).unwrap();
@@ -3949,6 +4263,457 @@ mod tests {
         let conn = rusqlite::Connection::open(f.0.join("data/conversations.db")).unwrap();
         let reported: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM recovery_reported WHERE event_key='group:1|message:live-no-db')", [], |r| r.get(0)).unwrap();
         assert!(reported, "live recovery_reported must survive restore without conversations.db");
+    }
+
+
+    #[test]
+    fn verbatim_state_excluded_restore_rejects_a_clear_mismatch_in_either_direction() {
+        let f = Fixture::new();
+        let context = f.context();
+        let config = f.0.join("config/config.json");
+        let mut cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        cfg["backup"] = json!({"includeState":false});
+        fs::write(config, cfg.to_string()).unwrap();
+        let key = "group:41";
+        let social = f.0.join("data/social-v2.json");
+        let db = f.0.join("data/conversations.db");
+        let receive = |event: &str| {
+            crate::social_state::record_reserved2_incoming(
+                &context,
+                &cfg,
+                key,
+                event,
+                json!({"text":event,"time":42}),
+            )
+            .unwrap()
+        };
+        assert_eq!(receive("old"), 1);
+        let old_social = fs::read(&social).unwrap();
+        let before = f.backup();
+        let confirmed = preview(&context, &before, false).unwrap();
+        assert_eq!(confirmed["includesState"], false);
+        let (status, body) = crate::console::admin_request(
+            &context,
+            "POST",
+            "/api/session/clear-history",
+            Some(&json!({"key":key,"confirm":true})),
+        );
+        assert_eq!(status, 200, "{body}");
+        let cleared = f.backup();
+        let cleared_social = fs::read(&social).unwrap();
+        let mut control = FakeControl::default();
+        let result = execute_with(
+            &context,
+            &before,
+            false,
+            confirmed["confirmation"].as_str().unwrap(),
+            "fixture-admin",
+            &mut control,
+        );
+        assert!(
+            result.is_err(),
+            "a state-excluded restore would undo the clear"
+        );
+        assert!(result.unwrap_err().contains("backup that includes state"));
+        assert_eq!((control.stops, control.writes), (0, 0));
+        assert_eq!(fs::read(&social).unwrap(), cleared_social);
+        assert!(preview(&context, &before, true).is_ok());
+
+        let apply = |archive: &Path| {
+            let plan = preview(&context, archive, false).unwrap();
+            execute_with(
+                &context,
+                archive,
+                false,
+                plan["confirmation"].as_str().unwrap(),
+                "fixture-admin",
+                &mut FakeControl::default(),
+            )
+            .unwrap();
+        };
+        // A matching clear epoch leaves newer social state in place and still advances the floor.
+        assert_eq!(receive("new"), 2);
+        let matching = fs::read(&social).unwrap();
+        apply(&cleared);
+        assert_eq!(fs::read(&social).unwrap(), matching);
+        assert_eq!(receive("later"), 3);
+
+        // A legacy destination with a projection has no SQL proof of the same clear.
+        fs::remove_file(&db).unwrap();
+        fs::write(&social, &old_social).unwrap();
+        let refused = preview(&context, &cleared, false);
+        assert!(
+            refused.is_err(),
+            "an old projection must not accompany a restored clear"
+        );
+        assert!(refused.unwrap_err().contains("backup that includes state"));
+        assert_eq!(fs::read(&social).unwrap(), old_social);
+        assert!(!db.exists());
+        // With no surviving projection there is nothing to conflict with a restored boundary.
+        fs::write(&social, "{}").unwrap();
+        apply(&cleared);
+        assert_eq!(receive("fresh"), 2);
+    }
+
+    #[test]
+    fn verbatim_older_full_restore_preserves_live_floor_identity_and_archived_text_only() {
+        use crate::harness::store::verbatim::read::{Detail, Reader};
+        let f = Fixture::new();
+        let context = f.context();
+        let cfg = json!({});
+        let key = "group:41";
+        let peer = "group:42";
+        let receive = |key: &str, event: &str, id: Option<&str>, text: &str| {
+            crate::social_state::record_mimic_incoming(
+                &context,
+                &cfg,
+                &crate::social_state::mode_stamp(&context).unwrap(),
+                key,
+                event,
+                json!({"messageId":id,"text":text,"time":42,"userId":"41"}),
+                None,
+            )
+            .unwrap()
+        };
+        for scope in [key, peer] {
+            assert_eq!(receive(scope, "first", Some("8"), "river"), Some(1));
+        }
+        let rows = |scope: &str| {
+            Reader::open(&context, scope, &cfg)
+                .unwrap()
+                .range(1, 20, 20)
+                .unwrap()
+                .messages
+        };
+        let archived = rows(key);
+        let backup = f.backup();
+        let restore = |memory_only| {
+            let plan = preview(&context, &backup, memory_only).unwrap();
+            execute_with(
+                &context,
+                &backup,
+                memory_only,
+                plan["confirmation"].as_str().unwrap(),
+                "fixture-admin",
+                &mut FakeControl::default(),
+            )
+            .unwrap();
+        };
+        assert_eq!(receive(key, "idless", None, "branch"), Some(2));
+        assert_eq!(receive(key, "more", Some("9"), "newer"), Some(3));
+        let live = rows(key);
+        restore(true);
+        assert_eq!(
+            rows(key),
+            live,
+            "memory-only restore must not change conversation state"
+        );
+        let (status, body) = crate::console::admin_request(
+            &context,
+            "POST",
+            "/api/session/clear-history",
+            Some(&json!({"key":key,"confirm":true})),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(rows(key).is_empty());
+        assert_eq!(receive(key, "post", None, "postclear"), Some(4));
+        restore(false);
+        assert_eq!(
+            rows(key),
+            archived,
+            "a full restore can bring back earlier exact text and citations"
+        );
+        assert_eq!(rows(peer).len(), 1);
+        let reopened = f.context();
+        let r = Reader::open(&reopened, key, &cfg).unwrap();
+        assert!(r.search("branch", 20).unwrap().messages.is_empty());
+        assert!(r.search("postclear", 20).unwrap().messages.is_empty());
+        assert_eq!(
+            receive(key, "fresh", None, "new"),
+            Some(5),
+            "never reuse the newer destination's sequence numbers"
+        );
+        for (event, id) in [("more", Some("9")), ("idless", None), ("post", None)] {
+            assert!(
+                receive(key, event, id, "branch").is_none(),
+                "live receipts must remain retired"
+            );
+        }
+        assert_eq!(receive(peer, "peer-next", None, "new"), Some(2));
+        assert!(matches!(r.transport("9").unwrap(), Detail::Unavailable(_)));
+        assert!(matches!(r.sequence(2).unwrap(), Detail::Unavailable(_)));
+        let after = rows(key);
+        assert_eq!(after.len(), 2);
+        assert!(live.iter().all(|old| old.source != after[1].source));
+        let again = f.context();
+        assert_eq!(
+            Reader::open(&again, key, &cfg)
+                .unwrap()
+                .range(1, 8, 20)
+                .unwrap()
+                .messages,
+            after
+        );
+    }
+
+    #[test]
+    fn verbatim_backup_refuses_a_social_snapshot_crossing_a_clear() {
+        let f = Fixture::new();
+        let context = f.context();
+        let key = "group:41";
+        crate::social_state::record_reserved2_incoming(
+            &context,
+            &json!({}),
+            key,
+            "first",
+            json!({"messageId":"8","text":"river","time":42}),
+        )
+        .unwrap();
+        let crossed = std::cell::Cell::new(false);
+        let backup = crate::backup::create(&context, &|| {
+            if !crossed.get()
+                && fs::read_dir(f.0.join("backups"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".her-backup-")
+                            && entry.path().join("memory.db").is_file()
+                    })
+            {
+                crossed.set(true);
+                let (status, body) = crate::console::admin_request(
+                    &context,
+                    "POST",
+                    "/api/session/clear-history",
+                    Some(&json!({"key":key,"confirm":true})),
+                );
+                assert_eq!(status, 200, "{body}");
+            }
+            Ok(())
+        });
+        assert!(
+            crossed.get(),
+            "the clear must run after the social snapshot"
+        );
+        assert!(
+            backup.is_err(),
+            "must not publish pre-clear social text beside post-clear SQL"
+        );
+        let clean = f.backup();
+        assert!(clean.is_file());
+        let mut interrupted = crate::conversation_state::read_document(&context).unwrap();
+        interrupted["pendingHistoryClear"] = json!({"key":key,"epoch":"pending"});
+        fs::write(f.0.join("data/social-v2.json"), interrupted.to_string()).unwrap();
+        assert!(crate::backup::create(&context, &|| Ok(())).is_err());
+    }
+
+    #[test]
+    fn verbatim_legacy_archive_over_a_v3_destination_keeps_live_projection_and_ledger() {
+        use crate::harness::store::verbatim::read::Reader;
+        use crate::turn_ledger::{read_turns, Recorder};
+        let f = Fixture::new();
+        let context = f.context();
+        let key = "private:41";
+        let social = f.0.join("data/social-v2.json");
+        let db_path = f.0.join("data/conversations.db");
+        let write_projection = |seq: i64| {
+            fs::write(
+                &social,
+                json!({"conversations":{key:{"lastUnreadSeq":seq}}}).to_string(),
+            )
+            .unwrap()
+        };
+        write_projection(5);
+        let first = Recorder::begin(&context, key, "harness", "first", "early", &[], None).unwrap();
+        first.end("completed", "done").unwrap();
+        // The prior ledger schema and its migration marker, without v4 tables or FTS.
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "DROP TABLE verbatim_messages; DROP TABLE verbatim_receipts;
+            DROP TABLE verbatim_state; DROP TABLE verbatim_fts; PRAGMA user_version=3;",
+        )
+        .unwrap();
+        drop(db);
+        let archive = f.backup();
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute(
+            "UPDATE turn_ledger_turns SET reason='newer' WHERE id=?1",
+            [&first.id],
+        )
+        .unwrap();
+        drop(db);
+        write_projection(42);
+        fs::write(f.0.join("data/turn-ledger.jsonl"), "malformed legacy file").unwrap();
+        assert_eq!(read_turns(&context).unwrap()[0].reason, "newer");
+        let cfg = json!({});
+        assert!(
+            Reader::open(&context, key, &cfg)
+                .unwrap()
+                .range(1, 2, 2)
+                .unwrap()
+                .availability
+                .uncaptured
+        );
+        let plan = preview(&context, &archive, false).unwrap();
+        execute_with(
+            &context,
+            &archive,
+            false,
+            plan["confirmation"].as_str().unwrap(),
+            "fixture-admin",
+            &mut FakeControl::default(),
+        )
+        .unwrap();
+        let reopened = f.context();
+        assert_eq!(read_turns(&reopened).unwrap()[0].reason, "newer");
+        let seq = crate::social_state::record_reserved2_incoming(
+            &reopened,
+            &cfg,
+            key,
+            "new",
+            json!({"text":"fresh","time":42,"userId":"41"}),
+        )
+        .unwrap();
+        assert_eq!(
+            seq, 43,
+            "the migrated v3 destination has an independent projection floor"
+        );
+        let w = Reader::open(&reopened, key, &cfg)
+            .unwrap()
+            .range(40, 43, 4)
+            .unwrap();
+        assert!(w.availability.uncaptured);
+        assert_eq!(w.messages.len(), 1);
+        assert_eq!(w.earliest, Some(43));
+    }
+
+    #[test]
+    fn verbatim_restore_never_relinks_a_different_source_at_the_same_number() {
+        use crate::harness::store::verbatim::read::{Detail, Reader};
+        let f = Fixture::new();
+        let context = f.context();
+        let key = "group:41";
+        let cfg = json!({});
+        let receive = |event: &str, id: Option<&str>, text: &str| {
+            crate::social_state::record_mimic_incoming(
+                &context,
+                &cfg,
+                &crate::social_state::mode_stamp(&context).unwrap(),
+                key,
+                event,
+                json!({"messageId":id,"text":text,"time":42,"userId":"41"}),
+                None,
+            )
+            .unwrap()
+        };
+        let row = || {
+            let Detail::Found(m) = Reader::open(&context, key, &cfg)
+                .unwrap()
+                .transport("8")
+                .unwrap()
+            else {
+                panic!("missing message")
+            };
+            m
+        };
+        receive("archive-id", Some("8"), "archived").unwrap();
+        let archived = row();
+        let backup = f.backup();
+        // An independent lineage has the same sequence and transport but different admission.
+        fs::remove_file(f.0.join("data/conversations.db")).unwrap();
+        fs::write(f.0.join("data/social-v2.json"), "{}").unwrap();
+        receive("live-id", Some("8"), "live").unwrap();
+        let live = row();
+        assert_eq!(live.seq, archived.seq);
+        assert_ne!(live.source, archived.source);
+        receive("live-second", Some("9"), "second").unwrap();
+        let plan = preview(&context, &backup, false).unwrap();
+        execute_with(
+            &context,
+            &backup,
+            false,
+            plan["confirmation"].as_str().unwrap(),
+            "fixture-admin",
+            &mut FakeControl::default(),
+        )
+        .unwrap();
+        assert_eq!(row(), archived);
+        assert!(
+            receive("live-id", None, "live").is_none(),
+            "a transport collision must not erase the discarded branch's admission identity"
+        );
+        assert!(receive("live-second", Some("9"), "second").is_none());
+        assert_eq!(receive("new", None, "next"), Some(3));
+        assert_eq!(row(), archived);
+    }
+
+    #[test]
+    fn verbatim_full_restore_does_not_republish_a_post_backup_confirmation_awaiting_projection() {
+        use crate::harness::store::verbatim::read::Reader;
+        use crate::recorded_send::{recover_history, History, Proof, Recorded};
+        let f = Fixture::new();
+        let context = f.context();
+        let key = "group:41";
+        let cfg = json!({});
+        crate::social_state::record_reserved2_incoming(
+            &context,
+            &cfg,
+            key,
+            "old",
+            json!({"text":"archived","time":42}),
+        )
+        .unwrap();
+        let backup = f.backup();
+        let mem = crate::onebot::MemoryOneBot::new();
+        let ob = crate::onebot::OneBot::in_memory(mem.clone());
+        let history = History {
+            ob: &ob,
+            kind: "group",
+            id_s: "41",
+        };
+        {
+            let batch = Recorded::begin(
+                &context,
+                crate::turn_ledger::now_ms,
+                43,
+                json!({"key":key,"purpose":"reply","messages":["pending"]}),
+            )
+            .unwrap();
+            let blocker = rusqlite::Connection::open(f.0.join("data/conversations.db")).unwrap();
+            blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let settled = batch.settle(
+                0,
+                batch.attempt(0, None).unwrap(),
+                Ok(json!({})),
+                &history,
+                Proof::Text("pending"),
+                &[],
+            );
+            assert!(settled.record_error.is_none());
+        }
+        let records = crate::send_outbox::read_records(&context).unwrap();
+        let plan = preview(&context, &backup, false).unwrap();
+        execute_with(
+            &context,
+            &backup,
+            false,
+            plan["confirmation"].as_str().unwrap(),
+            "fixture-admin",
+            &mut FakeControl::default(),
+        )
+        .unwrap();
+        recover_history(&context, &records).unwrap();
+        let r = Reader::open(&context, key, &cfg).unwrap();
+        assert!(
+            r.search("pending", 20).unwrap().messages.is_empty(),
+            "a discarded branch cannot be reimported from its operational outbox"
+        );
+        assert_eq!(r.search("archived", 20).unwrap().messages.len(), 1);
+        assert!(mem.calls().is_empty());
     }
 
     #[test]
@@ -4361,6 +5126,146 @@ mod tests {
         let err = preview(&ctx, &oversized, false)
             .expect_err("oversized config.json in archive must be rejected");
         assert!(err.contains("size limit"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn wave_c_empty_destination_v3_archive_preserves_projection_floors_without_prior_state() {
+        let scenarios: Vec<(&str, Value, i64)> = vec![
+            (
+                "read-through-only",
+                json!({ "agentToken": "tok-v3-rt", "lastReadThroughSeq": 9 }),
+                9,
+            ),
+            (
+                "unread-rows-only",
+                json!({
+                    "agentToken": "tok-v3-unr",
+                    "unread": [{ "seq": 11, "sender": "Alice", "userId": "1001", "text": "hi", "time": 1000 }]
+                }),
+                11,
+            ),
+            (
+                "recent-messages-only",
+                json!({
+                    "agentToken": "tok-v3-rec",
+                    "recentMessages": [{ "seq": 13, "sender": "Bob", "userId": "1002", "text": "hey", "time": 1001 }]
+                }),
+                13,
+            ),
+        ];
+
+        for (label, conv_doc, expected_floor) in scenarios {
+            let key = "group:88";
+            let src = Fixture::new();
+            let src_ctx = src.context();
+            fs::write(
+                src.0.join("data/social-v2.json"),
+                json!({ "conversations": { key: conv_doc } }).to_string(),
+            )
+            .unwrap();
+            let seed = crate::turn_ledger::Recorder::begin(
+                &src_ctx,
+                key,
+                "harness",
+                "seed",
+                "early",
+                &[],
+                None,
+            )
+            .unwrap();
+            seed.end("completed", "done").unwrap();
+            {
+                let db = rusqlite::Connection::open(src.0.join("data/conversations.db")).unwrap();
+                db.execute_batch(
+                    "DROP TABLE verbatim_messages; DROP TABLE verbatim_receipts;
+                     DROP TABLE verbatim_state; DROP TABLE verbatim_fts; PRAGMA user_version=3;",
+                )
+                .unwrap();
+            }
+            let archive = src.backup();
+
+            // Completely empty destination: fresh Fixture without conversations.db or social-v2.json rows for `key`.
+            let dst = Fixture::new();
+            let dst_ctx = dst.context();
+            let db_file = dst.0.join("data/conversations.db");
+            if db_file.exists() {
+                fs::remove_file(&db_file).unwrap();
+            }
+            fs::write(dst.0.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+
+            let plan = preview(&dst_ctx, &archive, false).unwrap();
+            execute_with(
+                &dst_ctx,
+                &archive,
+                false,
+                plan["confirmation"].as_str().unwrap(),
+                "fixture-admin",
+                &mut FakeControl::default(),
+            )
+            .unwrap();
+
+            let reopened = dst.context();
+            let db = rusqlite::Connection::open(reopened.runtime_root().join("data/conversations.db"))
+                .unwrap();
+            let (high_water, uncaptured): (i64, i64) = db
+                .query_row(
+                    "SELECT high_water, uncaptured_through FROM verbatim_state WHERE conversation=?1",
+                    [key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(high_water, expected_floor, "{label}: high_water mismatch");
+            assert_eq!(uncaptured, expected_floor, "{label}: uncaptured_through mismatch");
+
+            let cfg = json!({"consoleToken":"fixture","allow":{"groups":[88],"private":[]}});
+            let seq = crate::social_state::record_reserved2_incoming(
+                &reopened,
+                &cfg,
+                key,
+                "post-v3",
+                json!({"sender":"Carol","userId":"1003","text":"after","time":2000,"isSelf":false}),
+            )
+            .unwrap();
+            assert_eq!(seq, expected_floor + 1, "{label}: next seq must follow restored floor");
+        }
+    }
+
+    #[test]
+    fn wave_e_forward_memory_only_restore_preserves_ambiguity_union() {
+        let src = Fixture::new();
+        let src_ctx = src.context();
+        let fp_archive = vec![0x11u8; 32];
+        crate::memory::legacy_impressions::merge_ambiguity_fingerprints(
+            &src_ctx,
+            std::slice::from_ref(&fp_archive),
+        )
+        .unwrap();
+        let archive = src.backup();
+
+        let dst = Fixture::new();
+        let dst_ctx = dst.context();
+        let fp_live = vec![0x22u8; 32];
+        crate::memory::legacy_impressions::merge_ambiguity_fingerprints(
+            &dst_ctx,
+            std::slice::from_ref(&fp_live),
+        )
+        .unwrap();
+
+        let plan = preview(&dst_ctx, &archive, true).unwrap();
+        execute_with(
+            &dst_ctx,
+            &archive,
+            true,
+            plan["confirmation"].as_str().unwrap(),
+            "fixture-admin",
+            &mut FakeControl::default(),
+        )
+        .unwrap();
+
+        let mut merged =
+            crate::memory::legacy_impressions::read_ambiguity_fingerprints(&dst_ctx).unwrap();
+        merged.sort();
+        assert_eq!(merged, vec![fp_archive, fp_live]);
     }
 
     include!("restore_settings_tests.rs");

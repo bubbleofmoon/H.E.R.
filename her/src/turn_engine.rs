@@ -147,6 +147,7 @@ pub(crate) const UNSUPPORTED_MODE: &str =
     "harness supports chatonly, owner-private closed-agent and mimic modes only";
 
 pub(crate) const ADMISSION_CHANGED: &str = "turn engine changed before admission";
+pub(crate) const ADMISSION_DEFERRED_PREFIX: &str = "admission-deferred:";
 
 /// The adapter that runs one admitted turn.
 #[derive(Clone)]
@@ -375,6 +376,7 @@ pub(crate) enum FailureAttribution {
     PolicyRefusal { summary: String },
     BridgeFailure { message: String },
     AdmissionChanged,
+    AdmissionDeferred(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -433,7 +435,14 @@ impl TurnOutcome {
     }
 
     pub(crate) fn is_deferred(&self) -> bool {
-        matches!(self.disposition, TurnDisposition::Deferred { .. })
+        matches!(
+            self.disposition,
+            TurnDisposition::Deferred { .. }
+                | TurnDisposition::Failed {
+                    attribution: FailureAttribution::AdmissionDeferred(_),
+                    ..
+                }
+        )
     }
 
     pub(crate) fn is_model_error(&self) -> bool {
@@ -472,6 +481,7 @@ impl TurnOutcome {
                 | FailureAttribution::PolicyRefusal { summary } => Some(summary.as_str()),
                 FailureAttribution::BridgeFailure { message } => Some(message.as_str()),
                 FailureAttribution::AdmissionChanged => Some(ADMISSION_CHANGED),
+                FailureAttribution::AdmissionDeferred(message) => Some(message.as_str()),
             },
         }
     }
@@ -523,6 +533,10 @@ pub(crate) struct TurnEngine {
         Arc<Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>>,
     #[cfg(test)]
     rotation_locked_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    #[cfg(test)]
+    after_preliminary_admission_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    #[cfg(test)]
+    before_ledger_begin_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
 }
 
 impl TurnEngine {
@@ -531,7 +545,7 @@ impl TurnEngine {
         cfg: &Value,
         live: bool,
     ) -> Result<Self, String> {
-        let _ = crate::pipeline::SessionStore::load(context)?;
+        crate::social_state::live_sessions(context)?;
         let http_url = context
             .dependency_url("onebot")
             .ok_or_else(|| "runtime OneBot dependency is unavailable".to_string())?
@@ -542,7 +556,7 @@ impl TurnEngine {
             .resolve_path(RuntimeArea::Data, "agents", PathIntent::CreateDirectory)
             .map_err(str::to_string)?;
 
-        let ob = OneBot::try_new_url(&http_url, token)?;
+        let ob = OneBot::for_runtime_url(context, &http_url, token)?;
 
         Ok(Self {
             context: context.clone(),
@@ -560,6 +574,10 @@ impl TurnEngine {
             harness_cap_poll_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             rotation_locked_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            after_preliminary_admission_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_ledger_begin_hook: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -620,6 +638,22 @@ impl TurnEngine {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_after_preliminary_admission_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self
+            .after_preliminary_admission_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_ledger_begin_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self
+            .before_ledger_begin_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_rotate_turn_token(&self, control: &TurnControl, key: &str) -> Result<String, String> {
         let before = self
             .rotation_locked_hook
@@ -630,7 +664,15 @@ impl TurnEngine {
     }
 
     pub(crate) async fn run(&self, request: TurnRequest) -> TurnOutcome {
-        self.run_inner(request).await
+        self.run_admitted(request, None).await
+    }
+
+    pub(crate) async fn run_admitted(
+        &self,
+        request: TurnRequest,
+        admission: Option<crate::social_state::Admission>,
+    ) -> TurnOutcome {
+        self.run_inner(request, admission).await
     }
 
     pub(crate) fn cancel_reserved2_cap(
@@ -737,7 +779,11 @@ impl TurnEngine {
         ))
     }
 
-    async fn run_inner(&self, request: TurnRequest) -> TurnOutcome {
+    async fn run_inner(
+        &self,
+        request: TurnRequest,
+        admission: Option<crate::social_state::Admission>,
+    ) -> TurnOutcome {
         let TurnRequest {
             key,
             reason,
@@ -749,6 +795,7 @@ impl TurnEngine {
         } = request;
 
         let mut active = ActiveTurn::new(&key, &reason, &cfg, &payload, control.clone());
+        active.admission = admission;
 
         match payload {
             TurnPayload::Reserved2 {
@@ -895,6 +942,19 @@ impl TurnEngine {
             Err(LedgerAdmissionError::Cancelled(reason)) => {
                 return TurnOutcome::cancelled(adapter_id, None, None, reason);
             }
+            Err(LedgerAdmissionError::Deferred(message)) => {
+                return TurnOutcome {
+                    disposition: TurnDisposition::Failed {
+                        attribution: FailureAttribution::AdmissionDeferred(message),
+                        unsubmitted: true,
+                        owner_interaction_closed: false,
+                    },
+                    adapter: adapter_id,
+                    turn_id: None,
+                    admitted_token: None,
+                    end_kind: None,
+                };
+            }
             Err(LedgerAdmissionError::Failed(error)) => {
                 if harness && self.dispatch_expired(active.dispatch_deadline) {
                     active.control.set_route(TurnRoute::ExpiredBeforeAdmission);
@@ -982,96 +1042,58 @@ impl TurnEngine {
             );
         }
 
-        let harness_prompt = match &adapter {
-            Adapter::Harness => {
-                if !prompt_refs.is_empty() {
-                    active.carried_messages = prompt_refs;
-                }
-                if harness_prompt.is_empty() {
-                    if let Some((nick, self_id)) = self_identity.as_ref() {
-                        if active.reason == "wakeReminder" {
-                            let context = self.context.clone();
-                            let key = active.key.clone();
-                            let nick = nick.clone();
-                            let self_id = self_id.clone();
-                            match tokio::task::spawn_blocking(move || {
-                                crate::prompt::build_reminder_with_runtime(
-                                    &context, &key, &nick, &self_id,
-                                )
-                            })
-                            .await
-                            {
-                                Ok(p) => p,
-                                Err(_) => {
-                                    let error = "wake reminder prompt worker stopped".to_owned();
-                                    if active.unsubmitted
-                                        && !active.turn_final
-                                        && self.admission_expired(active)
-                                    {
-                                        let _ = self.expire_unadmitted_harness(active);
-                                        return TurnOutcome {
-                                            disposition: TurnDisposition::ExpiredBeforeAdmission,
-                                            adapter: adapter_id,
-                                            turn_id: active.turn_id(),
-                                            admitted_token: Some(token),
-                                            end_kind: None,
-                                        };
-                                    }
-                                    self.finish_turn(active, "failed", &error);
-                                    return TurnOutcome::bridge_failure(
-                                        adapter_id,
-                                        active.turn_id(),
-                                        Some(token),
-                                        active.unsubmitted,
-                                        error,
-                                    );
-                                }
-                            }
-                        } else {
-                            crate::prompt::identity_line(nick, self_id)
-                        }
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    harness_prompt.to_owned()
-                }
+        let harness_prompt = {
+            if !prompt_refs.is_empty() {
+                active.carried_messages = prompt_refs;
             }
-            #[cfg(test)]
-            Adapter::Scripted(_) => {
-                let (built, built_refs) = if harness_prompt.is_empty() {
-                    if let Some((nick, self_id)) = self_identity.as_ref() {
-                        if active.reason == "wakeReminder" {
-                            (
-                                crate::prompt::build_reminder_with_runtime(
-                                    &self.context,
-                                    &active.key,
-                                    nick,
-                                    self_id,
-                                ),
-                                Vec::new(),
+            if harness_prompt.is_empty() {
+                if let Some((nick, self_id)) = self_identity.as_ref() {
+                    if active.reason == "wakeReminder" {
+                        let context = self.context.clone();
+                        let key = active.key.clone();
+                        let nick = nick.clone();
+                        let self_id = self_id.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            crate::prompt::build_reminder_with_runtime(
+                                &context, &key, &nick, &self_id,
                             )
-                        } else {
-                            crate::prompt::build_with_runtime_refs(
-                                &self.context,
-                                &active.key,
-                                &active.reason,
-                                nick,
-                                self_id,
-                            )
+                        })
+                        .await
+                        {
+                            Ok(p) => p,
+                            Err(_) => {
+                                let error = "wake reminder prompt worker stopped".to_owned();
+                                if active.unsubmitted
+                                    && !active.turn_final
+                                    && self.admission_expired(active)
+                                {
+                                    let _ = self.expire_unadmitted_harness(active);
+                                    return TurnOutcome {
+                                        disposition: TurnDisposition::ExpiredBeforeAdmission,
+                                        adapter: adapter_id,
+                                        turn_id: active.turn_id(),
+                                        admitted_token: Some(token),
+                                        end_kind: None,
+                                    };
+                                }
+                                self.finish_turn(active, "failed", &error);
+                                return TurnOutcome::bridge_failure(
+                                    adapter_id,
+                                    active.turn_id(),
+                                    Some(token),
+                                    active.unsubmitted,
+                                    error,
+                                );
+                            }
                         }
                     } else {
-                        (String::new(), Vec::new())
+                        crate::prompt::identity_line(nick, self_id)
                     }
                 } else {
-                    (harness_prompt.to_owned(), Vec::new())
-                };
-                if !prompt_refs.is_empty() {
-                    active.carried_messages = prompt_refs;
-                } else if !built_refs.is_empty() {
-                    active.carried_messages = built_refs;
+                    String::new()
                 }
-                built
+            } else {
+                harness_prompt.to_owned()
             }
         };
 
@@ -1152,6 +1174,8 @@ impl TurnEngine {
         if let Some(reason) = before_turn.and_then(|check| check()) {
             let attribution = if reason == ADMISSION_CHANGED {
                 FailureAttribution::AdmissionChanged
+            } else if let Some(msg) = reason.strip_prefix(ADMISSION_DEFERRED_PREFIX) {
+                FailureAttribution::AdmissionDeferred(msg.to_string())
             } else {
                 FailureAttribution::BridgeFailure { message: reason }
             };
@@ -1180,6 +1204,19 @@ impl TurnEngine {
             }
             Err(LedgerAdmissionError::Cancelled(reason)) => {
                 return TurnOutcome::cancelled(adapter_id, None, None, reason);
+            }
+            Err(LedgerAdmissionError::Deferred(message)) => {
+                return TurnOutcome {
+                    disposition: TurnDisposition::Failed {
+                        attribution: FailureAttribution::AdmissionDeferred(message),
+                        unsubmitted: true,
+                        owner_interaction_closed: false,
+                    },
+                    adapter: adapter_id,
+                    turn_id: None,
+                    admitted_token: None,
+                    end_kind: None,
+                };
             }
             Err(LedgerAdmissionError::Failed(message)) => {
                 return TurnOutcome::bridge_failure(adapter_id, None, None, true, message);
@@ -1226,32 +1263,95 @@ impl TurnEngine {
                     .map(|(_, id)| serde_json::json!({ "messageId": id }))
             })
             .collect();
+        if let Some(ref adm) = active.admission {
+            match crate::social_state::validate_admission_now(&self.context, &active.key, Some(adm), 0) {
+                crate::social_state::AdmissionVerdict::Valid
+                | crate::social_state::AdmissionVerdict::LegacyAllowed => {}
+                crate::social_state::AdmissionVerdict::Mismatch(why) => {
+                    return Err(LedgerAdmissionError::Cancelled(why.to_string()));
+                }
+                crate::social_state::AdmissionVerdict::Defer(why) => {
+                    return Err(LedgerAdmissionError::Deferred(why));
+                }
+            }
+        }
+        #[cfg(test)]
+        if let Some(hook) = self
+            .after_preliminary_admission_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            hook();
+        }
+        let expected_resets = active.admission.as_ref().map(|adm| adm.reset_count as usize);
         if let Some(blocking) = crate::turn_ledger::blocking_turn_for(&self.context, &active.key)? {
-            crate::turn_ledger::record_held(&self.context, &active.key, &inbound)?;
+            crate::turn_ledger::record_held_checked(
+                &self.context,
+                &active.key,
+                &inbound,
+                expected_resets,
+            )
+            .map_err(|err| {
+                if err == crate::turn_ledger::ADMISSION_RESET_STALE_ERR {
+                    LedgerAdmissionError::Cancelled("会话已被重置或授权变更".to_string())
+                } else {
+                    LedgerAdmissionError::Failed(err)
+                }
+            })?;
             return Err(LedgerAdmissionError::Held {
                 blocking_turn: blocking.id,
                 inbound,
             });
         }
-        let token = crate::social_state::ensure_or_rotate(&self.context, &active.key, false)
-            .map_err(String::from)?;
+        let token = crate::social_state::ensure_or_rotate_admitted(
+            &self.context,
+            &active.key,
+            false,
+            active.admission.as_ref(),
+        )
+        .map_err(|err| match err {
+            crate::social_state::SocialError::Conflict(why) => LedgerAdmissionError::Cancelled(why),
+            crate::social_state::SocialError::Unavailable(why) => {
+                LedgerAdmissionError::Deferred(why)
+            }
+            other => LedgerAdmissionError::Failed(other.to_string()),
+        })?;
         if dispatch_token.is_some_and(|expected| expected != token) {
             return Err(LedgerAdmissionError::Cancelled(
                 "queued wake token invalidated".to_string(),
             ));
         }
+        #[cfg(test)]
+        if let Some(hook) = self
+            .before_ledger_begin_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            hook();
+        }
         let epoch = crate::send_outbox::token_epoch(&token);
+        let map_begin_err = |err: String| {
+            if err == crate::turn_ledger::ADMISSION_RESET_STALE_ERR {
+                LedgerAdmissionError::Cancelled("会话已被重置或授权变更".to_string())
+            } else {
+                LedgerAdmissionError::Failed(err)
+            }
+        };
         let recorder = if reserved2 {
-            crate::turn_ledger::Recorder::begin_reserved2(
+            crate::turn_ledger::Recorder::begin_reserved2_with_admission(
                 &self.context,
                 &active.key,
                 backend,
                 &active.reason,
                 &epoch,
                 &inbound,
-            )?
+                expected_resets,
+            )
+            .map_err(map_begin_err)?
         } else {
-            crate::turn_ledger::Recorder::begin(
+            crate::turn_ledger::Recorder::begin_with_admission(
                 &self.context,
                 &active.key,
                 backend,
@@ -1259,7 +1359,9 @@ impl TurnEngine {
                 &epoch,
                 &inbound,
                 None,
-            )?
+                expected_resets,
+            )
+            .map_err(map_begin_err)?
         };
         active.recorder = Some(recorder);
         active.turn_final = false;
@@ -1973,7 +2075,7 @@ impl TurnEngine {
             }
             crate::chat::Reply::Stopped => {
                 println!("[chat] {key} 回合被中止");
-                let report = self.send_chat_text(active, "reply", "⏹️ 已停止").await;
+                let report = self.send_chat_text(active, "stopped", "⏹️ 已停止").await;
                 if report.unknown {
                     self.pause_unknown(active, "send-unresolved", "reply delivery is unverified");
                     return DeliveryOutcome::PausedUnknown("reply delivery is unverified".into());
@@ -1991,7 +2093,12 @@ impl TurnEngine {
                     println!("[chat] {key} 处于静默状态，截停在途回复");
                 } else {
                     self.log_reply_activity(active, &plain);
-                    let report = self.send_chat_text(active, "reply", &plain).await;
+                    let purpose = if active.mode == crate::config::Mode::ClosedAgent {
+                        "closed-agent"
+                    } else {
+                        "reply"
+                    };
+                    let report = self.send_chat_text(active, purpose, &plain).await;
                     if report.unknown {
                         self.pause_unknown(
                             active,
@@ -2208,6 +2315,7 @@ impl TurnEngine {
                         crate::harness::PromptSource::Rendered {
                             snapshot: false,
                             briefing: false,
+                            history_slot: None,
                             instruction_spans: Vec::new(),
                         },
                         crate::harness::PromptSource::Chat,
@@ -2293,6 +2401,7 @@ impl TurnEngine {
                 delivery.prompt = Some(crate::harness::PromptSource::Rendered {
                     snapshot: wake.has_snapshot,
                     briefing: true,
+                    history_slot: Some(wake.history_slot),
                     instruction_spans: wake.instruction_spans,
                 });
                 delivery.self_identity_line = prebuilt_identity_line.or_else(|| {
@@ -2702,10 +2811,12 @@ impl TurnEngine {
         let failures = turn.route_failures();
         let count = failures.len();
         for (index, failure) in failures.iter().enumerate() {
-            println!(
-                "[failover] {key} harness route {} failed ({})",
-                failure.route, failure.summary
-            );
+            if self.context.shadow.is_none() {
+                println!(
+                    "[failover] {key} harness route {} failed ({})",
+                    failure.route, failure.summary
+                );
+            }
             let classified = crate::model_failure::Failure::classify("", &failure.summary);
             let call = crate::model_failure::RefusalCall {
                 turn_id: &recorder.id,
@@ -2831,14 +2942,16 @@ impl TurnEngine {
                 self.log_internal_output(&key, trimmed);
             }
             let before_reply = last_ai_reply_at(&self.context, &key);
-            println!(
-                "[pipeline] {key}：harness 回合结束（输出 {n} 字，{}）｜{preview}",
-                if before_reply > 0 && sent_tool_reply {
-                    "模型自己发过"
-                } else {
-                    "模型选择不说"
-                }
-            );
+            if self.context.shadow.is_none() {
+                println!(
+                    "[pipeline] {key}：harness 回合结束（输出 {n} 字，{}）｜{preview}",
+                    if before_reply > 0 && sent_tool_reply {
+                        "模型自己发过"
+                    } else {
+                        "模型选择不说"
+                    }
+                );
+            }
             let observation_sleep = self.finish_turn(active, "completed", "ok");
             return TurnOutcome {
                 disposition: TurnDisposition::Completed {
@@ -3318,6 +3431,7 @@ const RESERVED2_CAP_BEFORE_ADMISSION: &str = "mimic wake reached turnTimeout bef
 
 enum LedgerAdmissionError {
     Failed(String),
+    Deferred(String),
     Held {
         blocking_turn: String,
         inbound: Vec<String>,
@@ -3392,6 +3506,7 @@ struct ActiveTurn {
     ack: Option<String>,
     media_parts: Vec<Value>,
     chat_prompt: Option<crate::chat::Prompt>,
+    admission: Option<crate::social_state::Admission>,
     control: TurnControl,
 }
 
@@ -3432,6 +3547,7 @@ impl ActiveTurn {
             ack: None,
             media_parts: Vec::new(),
             chat_prompt: None,
+            admission: None,
             control,
         }
     }
@@ -3464,7 +3580,7 @@ impl ActiveTurn {
 }
 
 impl TurnOutcome {
-    fn cancelled(
+    pub(crate) fn cancelled(
         adapter: &'static str,
         turn_id: Option<String>,
         admitted_token: Option<String>,
@@ -6077,5 +6193,140 @@ mod tests {
             Some("persona failure line blocked by outbound policy"),
             "expected config/harness-api-key leak to be blocked: {report_disk:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn wave_c_begin_ledger_turn_fences_stale_admission_before_social_state_and_on_begun_and_held() {
+        let fix = EngineFixture::new(
+            "wave-c-stale-adm",
+            "chat",
+            json!({
+                "consoleToken": "synthetic-wave-c-eng",
+                "ownerQQ": 7001,
+                "allow": { "groups": [91], "private": [7001] }
+            }),
+        );
+        let cfg = fix.cfg();
+        let key = "group:91";
+        let adm = crate::social_state::capture_admission(&fix.context, key).unwrap();
+        assert!(crate::social_state::token(&fix.context, key).unwrap().is_none());
+
+        // (a) Inject reset BEFORE ensure_or_rotate_admitted: stale admission cancels before
+        // initializing social-v2 state or creating any turn row.
+        let engine = TurnEngine::new(&fix.context, &cfg, false).unwrap();
+        let reset_ctx = fix.context.clone();
+        engine.set_after_preliminary_admission_hook(Box::new(move || {
+            crate::turn_ledger::record_session_reset(&reset_ctx, key, 0, None).unwrap();
+        }));
+        let outcome_pre_social = engine
+            .run_admitted(
+                TurnRequest {
+                    key: key.to_string(),
+                    reason: "chat".to_string(),
+                    inbound: vec!["group:91|message:1".to_string()],
+                    prompt_refs: vec![],
+                    cfg: cfg.clone(),
+                    control: TurnControl::default_harness(),
+                    payload: TurnPayload::Chat {
+                        prompt: crate::chat::Prompt::from("stale"),
+                        mode: Mode::ChatOnly,
+                        media: vec![],
+                        ack: None,
+                        before_turn: None,
+                    },
+                },
+                Some(adm.clone()),
+            )
+            .await;
+        assert!(
+            matches!(outcome_pre_social.disposition, TurnDisposition::Cancelled { .. }),
+            "stale admission must cancel before creating social state or begun turn: {:?}",
+            outcome_pre_social.disposition
+        );
+        assert!(
+            crate::social_state::token(&fix.context, key).unwrap().is_none(),
+            "stale admission must not initialize social-v2 conversation"
+        );
+        assert!(fix.turns().is_empty(), "stale admission must not insert begun row");
+
+        // (b) Inject reset AFTER ensure_or_rotate_admitted and right BEFORE Recorder::begin_with_admission:
+        // proves the SQL transactional check inside begin_with_admission catches the reset directly.
+        let adm_tx = crate::social_state::capture_admission(&fix.context, key).unwrap();
+        let reset_ctx_tx = fix.context.clone();
+        engine.set_before_ledger_begin_hook(Box::new(move || {
+            crate::turn_ledger::record_session_reset(&reset_ctx_tx, key, 0, None).unwrap();
+        }));
+        let outcome_begun = engine
+            .run_admitted(
+                TurnRequest {
+                    key: key.to_string(),
+                    reason: "chat".to_string(),
+                    inbound: vec!["group:91|message:1b".to_string()],
+                    prompt_refs: vec![],
+                    cfg: cfg.clone(),
+                    control: TurnControl::default_harness(),
+                    payload: TurnPayload::Chat {
+                        prompt: crate::chat::Prompt::from("stale tx"),
+                        mode: Mode::ChatOnly,
+                        media: vec![],
+                        ack: None,
+                        before_turn: None,
+                    },
+                },
+                Some(adm_tx),
+            )
+            .await;
+        assert!(
+            matches!(outcome_begun.disposition, TurnDisposition::Cancelled { .. }),
+            "before_ledger_begin SQL TX fence must cancel stale admission: {:?}",
+            outcome_begun.disposition
+        );
+        assert!(fix.turns().is_empty(), "stale admission must not insert begun row on TX fence");
+
+        // (c) Reset again only AFTER preliminary validation passes while a blocking turn exists,
+        // proving record_held_checked enforces the SQL TX check.
+        let adm2 = crate::social_state::capture_admission(&fix.context, key).unwrap();
+        let blocking = crate::turn_ledger::Recorder::begin(
+            &fix.context,
+            key,
+            "harness",
+            "mention",
+            "active-ep",
+            &[],
+            None,
+        )
+        .unwrap();
+        let reset_ctx2 = fix.context.clone();
+        engine.set_after_preliminary_admission_hook(Box::new(move || {
+            crate::turn_ledger::record_session_reset(&reset_ctx2, key, 0, None).unwrap();
+        }));
+        let outcome_held = engine
+            .run_admitted(
+                TurnRequest {
+                    key: key.to_string(),
+                    reason: "chat".to_string(),
+                    inbound: vec!["group:91|message:2".to_string()],
+                    prompt_refs: vec![],
+                    cfg,
+                    control: TurnControl::default_harness(),
+                    payload: TurnPayload::Chat {
+                        prompt: crate::chat::Prompt::from("stale held"),
+                        mode: Mode::ChatOnly,
+                        media: vec![],
+                        ack: None,
+                        before_turn: None,
+                    },
+                },
+                Some(adm2),
+            )
+            .await;
+        assert!(matches!(outcome_held.disposition, TurnDisposition::Cancelled { .. }));
+        assert!(
+            crate::turn_ledger::held_events_of(&fix.context, key)
+                .unwrap()
+                .is_empty(),
+            "stale admission must not write turn_ledger_held"
+        );
+        blocking.end("completed", "done").unwrap();
     }
 }

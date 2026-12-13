@@ -361,6 +361,10 @@ impl MemoryStore {
         self
     }
 
+    pub fn has_guard(&self) -> bool {
+        self._guard.is_some()
+    }
+
     pub fn for_reader(&self, conversation: &str) -> Reader<'_> {
         Reader {
             conn: &self.conn,

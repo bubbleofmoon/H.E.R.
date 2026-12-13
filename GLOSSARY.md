@@ -163,6 +163,12 @@ _Avoid_: context limit, compaction
 A durable mark in a harness session's history: a summary of the older rounds and where the rounds kept verbatim begin. Later turns replay the newest checkpoint and the rounds after it; the stored facts never change.
 _Avoid_: compaction, autocompact, snapshot
 
+**Verbatim log (原文记录)**:
+The local record of messages admitted from one QQ conversation and HER’s confirmed replies there. The bridge assigns a permanent sequence number within that conversation. A session reset or rotation keeps the log. Retention and an administrator’s explicit clear determine which messages can still be read.
+
+**History anchor (历史锚点)**:
+A reference from a Checkpoint to the messages the bridge actually supplied for its summary. The bridge shows local sequence numbers and dates and verifies the original conversation and message identities before reuse. Missing material leaves a gap.
+
 **One-shot job (单次模型作业, `harness::one_shot`)**:
 A harness job that asks for one answer, with no tools and no history: the digest (walking the model routes as a turn does) and slang learning (the first route only).
 _Avoid_: turn, agent run, session
@@ -229,7 +235,7 @@ An add-on from outside HER, such as a community package, that brings new abiliti
 _Avoid_: hand, skill, extension
 
 **Memory layers (记忆分层)**:
-The four parts of what HER is given about the past, each with its own budget: **Identity** (her persona and red lines, always present), **Relationship** (impression cards and shared history with the people in the conversation, always present), **Conversation** (this chat's ongoing topics, norms and pending thoughts) and **Material** (stored records retrieved only when relevant).
+Each layer has its own budget. The bridge always includes **Identity** (HER’s persona and red lines) and **Relationship** (impression cards and shared history with the people in the conversation). **Conversation** holds the current Checkpoint summary, recent verbatim rounds, History anchors and confirmed slang. **Material** supplies stored records only when relevant.
 _Avoid_: memory tiers, context blocks
 
 **Persona (人设)**:

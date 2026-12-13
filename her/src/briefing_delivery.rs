@@ -1,7 +1,6 @@
 //! Briefing delivery (ADR 0007): what a conversation's session already holds of its briefing and what the next
-//! wake must carry. The state is keyed by conversation and session: the engine's store keeps one record per
-//! conversation for the session it runs (the DSH route: `briefings.<key>` in sessions.json, through
-//! `session_map::update_context`, checked against the engine's session id and the conversation's epoch). Within
+//! wake must carry. Harness reads the last completed wake_briefing event for the conversation
+//! and the SHA-256 generation of its active token from conversations.db. Within
 //! that session a counted generation starts at 0. The record holds the generation, the pending and the installed
 //! briefing (receipt id, revision, section hashes, carried recall ids) and "needs a full briefing again"
 //! (`needsBriefing`). The stored field names are format 1 (`FORMAT`); the receipt id is stored as `rpcId`.
@@ -11,30 +10,17 @@
 //! - `history_gap`: the engine's history has a gap the bridge never observed, through `through`;
 //! - `next_generation`: the session's history was compacted, or the persona switched.
 //!
-//! Every new session (rotation, reset, and the engine switch of #10) starts its record with `begin`.
+//! Each new token generation starts with a fresh record.
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-/// The stored record's format; a record of another format is started again.
+/// The stored record format.
 pub(crate) const FORMAT: u64 = 1;
 
 /// The record a new session starts with: generation 0, nothing pending or installed.
 pub(crate) fn fresh(sid: &str, epoch: &str) -> Value {
     json!({"sid": sid, "epoch": epoch, "format": FORMAT, "generation": 0})
-}
-
-/// Whether `record` is the record of session `sid` in epoch `epoch`.
-pub(crate) fn belongs(record: &Value, sid: &str, epoch: &str) -> bool {
-    record["sid"] == sid && record["epoch"] == epoch && record["format"] == FORMAT
-}
-
-/// Start the record of session (`sid`, `epoch`) unless `record` already is it. Every new session starts this way:
-/// its next wake carries a full briefing and no recall is held.
-pub(crate) fn begin(record: &mut Value, sid: &str, epoch: &str) {
-    if !belongs(record, sid, epoch) {
-        *record = fresh(sid, epoch);
-    }
 }
 
 /// What the next wake of a session must carry, read from its record.
@@ -306,41 +292,6 @@ mod tests {
     }
 
     #[test]
-    fn rotation_reset_and_an_engine_switch_all_start_the_new_session_the_same_way() {
-        let running = || {
-            let mut record = fresh("dsh-1", "epoch-1");
-            prepare(&mut record, "rpc-1", &[("identity", "h1")], &[7]);
-            assert!(delivered(&mut record, "rpc-1", 1));
-            next_generation(&mut record);
-            assert!(history_gap(&mut record, 5));
-            record["rotation"] = json!({"phase": "rotate", "turnSeq": 3});
-            record
-        };
-        // Rotation and reset retire the DSH session and replace the epoch; an engine switch moves the conversation to
-        // the other engine's session, with its epoch replaced or kept.
-        for (what, sid, epoch) in [
-            ("rotation", "dsh-2", "epoch-2"),
-            ("reset", "dsh-3", "epoch-3"),
-            ("engine switch", "harness-1", "epoch-4"),
-            ("engine switch keeping the epoch", "harness-1", "epoch-1"),
-        ] {
-            let mut record = running();
-            begin(&mut record, sid, epoch);
-            assert_eq!(record, fresh(sid, epoch), "{what}");
-            let next = plan(&record);
-            assert_eq!((next.generation, next.full, next.held), (0, true, vec![]), "{what}");
-        }
-        let mut same = running();
-        let before = same.clone();
-        begin(&mut same, "dsh-1", "epoch-1");
-        assert_eq!(same, before, "the running session keeps its record");
-        let mut other_format = running();
-        other_format["format"] = json!(0);
-        begin(&mut other_format, "dsh-1", "epoch-1");
-        assert_eq!(other_format, fresh("dsh-1", "epoch-1"), "a record of another format is started again");
-    }
-
-    #[test]
     fn a_stale_generation_alone_refuses_to_hold_a_wake_prepared_for_it() {
         let mut record = fresh("sid", "epoch");
         next_generation(&mut record);
@@ -349,18 +300,6 @@ mod tests {
         assert!(record["needsBriefing"] == true && stale.needs_briefing, "both refresh flags stay set across the two generations");
         assert!(!hold(&mut record, &stale, "rpc-1", "revision", &sections(&[]), &[]), "the generation moved since the plan, and nothing else did");
         assert!(record["pending"].is_null());
-    }
-
-    #[test]
-    fn a_new_epoch_alone_starts_a_fresh_record_with_nothing_installed() {
-        let mut record = fresh("dsh-1", "epoch-1");
-        prepare(&mut record, "rpc-1", &[("identity", "h1")], &[7]);
-        assert!(delivered(&mut record, "rpc-1", 1));
-        begin(&mut record, "dsh-1", "epoch-2");
-        assert_eq!(record, fresh("dsh-1", "epoch-2"));
-        assert!(record["installed"].is_null(), "{record}");
-        let next = plan(&record);
-        assert_eq!((next.generation, next.full, next.held), (0, true, vec![]), "the same session under a new epoch holds no recall");
     }
 
     #[test]

@@ -208,15 +208,11 @@ fn t186_cli_entry_uses_the_same_write_and_revocation() {
         json!({"conversations": {GROUP: {"agentToken": "old-cli-token-abcdefghij", "bootstrapSent": true}}}).to_string(),
     )
     .unwrap();
-    std::fs::write(
-        root.0.join("data/sessions.json"),
-        json!({"sessions": {GROUP: "dsh-old-session"}, "sessionPolicies": {GROUP: "[\"reserved2\",\"qq-chat-v2\",null]"}}).to_string(),
-    )
-    .unwrap();
+    crate::harness::store::seed_session(&context, GROUP, "old-session", "old-cli-token-abcdefghij");
     let reply = conversation_scope_change(&context, GROUP, "remove").expect("the CLI entry applies the change");
     assert_eq!(reply["changed"], json!(["allow.groups", "rollout.rustGroups"]), "{reply}");
     assert_eq!(reply["revoked"], json!([GROUP]));
-    assert_eq!(crate::session_map::lookup(&context, GROUP).unwrap(), None, "the DSH mapping is retired");
+    assert_eq!(crate::social_state::live_sessions(&context).unwrap().remove(GROUP), None, "the active session is retired");
     assert!(
         !root.0.join("data/audit/audit.jsonl").exists(),
         "CLI scope change does not write an HTTP audit record"

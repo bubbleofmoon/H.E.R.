@@ -1,0 +1,533 @@
+use crate::{
+    recall, DenseModel, FileStamp, MemoryMigrator, MemoryStore, ModelResources, SemanticQuery,
+    VerifiedMessage,
+};
+use rusqlite::Connection;
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
+
+#[derive(Default)]
+struct Absent(AtomicUsize);
+
+impl ModelResources for Absent {
+    fn resources_dir(&self) -> &Path {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Path::new("absent")
+    }
+    fn read_model_file(&self, _: &str) -> Option<Vec<u8>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+    fn model_file_stamp(&self, _: &str) -> Option<FileStamp> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
+fn store_with_fact(text: &str) -> MemoryStore {
+    let store = MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), None).unwrap();
+    store
+        .for_reader("private:7001")
+        .write_message(
+            VerifiedMessage {
+                id: "fact",
+                text,
+                author_id: "7001",
+                position: (10, 0),
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    store
+}
+
+#[test]
+fn model_loading_rejects_every_bad_pin_and_revision_before_inference() {
+    use crate::MULTILINGUAL_E5_SMALL;
+    use fastembed::{AutoDevicePolicy, Pooling, QuantizationMode};
+
+    struct Bundle {
+        metadata: Option<&'static str>,
+        corrupt: Option<&'static str>,
+    }
+    impl ModelResources for Bundle {
+        fn resources_dir(&self) -> &Path {
+            Path::new("fixture")
+        }
+        fn read_model_file(&self, relative: &str) -> Option<Vec<u8>> {
+            let name = relative.strip_prefix("recall/multilingual-e5-small/")?;
+            if name == "revision" {
+                return self.metadata.map(|v| v.as_bytes().to_vec());
+            }
+            Some(
+                if Some(name) == self.corrupt {
+                    b"bad"
+                } else {
+                    b"abc"
+                }
+                .to_vec(),
+            )
+        }
+        fn model_file_stamp(&self, _: &str) -> Option<FileStamp> {
+            None
+        }
+    }
+    let mut spec = MULTILINGUAL_E5_SMALL;
+    let options = spec.options();
+    assert_eq!(options.intra_threads, Some(2));
+    assert_eq!(options.max_length, 512);
+    assert_eq!(options.auto_device, Some(AutoDevicePolicy::PreferCPU));
+    assert_eq!(spec.inference_budget, std::time::Duration::from_millis(250));
+    assert_eq!(spec.max_distance, 0.18);
+    let mut bundle = Bundle {
+        metadata: Some("761b726dd34fb83930e26aab4e9ac3899aa1fa78\r\n"),
+        corrupt: None,
+    };
+    // Independent SHA-256 test vector for the three bytes "abc".
+    for (_, digest) in &mut spec.artifacts {
+        *digest = "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+    }
+    let model = spec.verified_model(&bundle).expect("all pins match");
+    assert_eq!(model.pooling, Some(Pooling::Mean));
+    assert_eq!(model.quantization, QuantizationMode::Dynamic);
+    let mut accepted = Vec::new();
+    for (name, _) in spec.artifacts {
+        bundle.corrupt = Some(name);
+        if spec.verified_model(&bundle).is_some() {
+            accepted.push(name);
+        }
+    }
+    bundle.corrupt = None;
+    for metadata in [
+        None,
+        Some(""),
+        Some("different"),
+        Some("761b726dd34fb83930e26aab4e9ac3899aa1fa78\n\n"),
+    ] {
+        bundle.metadata = metadata;
+        if spec.verified_model(&bundle).is_some() {
+            accepted.push("revision");
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted invalid model files: {accepted:?}"
+    );
+}
+
+#[test]
+fn resources_without_model_never_trigger_discovery_during_migration_or_recall() {
+    let store = store_with_fact("blueberries in autumn");
+    let reader = store.for_reader("private:7001");
+    let resources = Arc::new(Absent::default());
+    let status = MemoryMigrator::new(reader.conn)
+        .unwrap()
+        .with_model_resources(resources.clone())
+        .run_to_completion()
+        .unwrap();
+    assert!(status.complete);
+    let after_migration = resources.0.load(Ordering::Relaxed);
+    let hits = recall(
+        &reader,
+        "blueberries",
+        Some(SemanticQuery {
+            query: "autumn fruit",
+            resources: resources.clone(),
+            model: None,
+        }),
+        5,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(hits[0].message_id.as_deref(), Some("fact"));
+    assert_eq!(
+        (after_migration, resources.0.load(Ordering::Relaxed)),
+        (0, 0),
+        "disabled migration and recall must not inspect local model files"
+    );
+}
+
+fn dense_hits(store: &MemoryStore, model: &DenseModel) -> usize {
+    recall(
+        &store.for_reader("private:7001"),
+        "autumn fruit",
+        Some(SemanticQuery {
+            query: "autumn fruit",
+            model: Some(model),
+            resources: Arc::new(Absent::default()),
+        }),
+        5,
+        &[],
+    )
+    .unwrap()
+    .len()
+}
+
+#[test]
+fn warm_recall_repairs_corrupt_width_and_refuses_legacy_probe_hits() {
+    let store = store_with_fact("蓝莓");
+    let reader = store.for_reader("private:7001");
+    let model = DenseModel::with_loader(|_| Some(Box::new(|_| Some(vec![vec![1.0; 384]]))));
+    assert_eq!(dense_hits(&store, &model), 1);
+    let current = crate::MULTILINGUAL_E5_SMALL.fingerprint();
+    reader
+        .conn
+        .execute(
+            "UPDATE memory_embedding_cache SET model=?1, embedding=zeroblob(8)",
+            [current],
+        )
+        .unwrap();
+    let repaired = dense_hits(&store, &model);
+    let probe = vec![1.0f32; 384];
+    let bytes = probe
+        .iter()
+        .flat_map(|v| v.to_ne_bytes())
+        .collect::<Vec<_>>();
+    reader
+        .conn
+        .execute(
+            "UPDATE memory_embedding_cache SET model=?1, embedding=?2",
+            rusqlite::params![[42u8; 32], bytes],
+        )
+        .unwrap();
+    let probe = crate::DenseProbe::new(&crate::MULTILINGUAL_E5_SMALL, probe).unwrap();
+    let evaluate = || {
+        crate::recall_with_config(
+            &reader,
+            "autumn fruit",
+            None,
+            Some(&probe),
+            5,
+            &[],
+            &crate::RecallConfig::default(),
+        )
+        .unwrap()
+        .len()
+    };
+    let stale = evaluate();
+    reader
+        .conn
+        .execute("UPDATE memory_embedding_cache SET model=?1", [current])
+        .unwrap();
+    assert_eq!(
+        (repaired, stale, evaluate()),
+        (1, 0, 1),
+        "repair wrong widths and only rank matching probe artifacts"
+    );
+}
+
+#[test]
+fn activating_after_sparse_migration_repairs_stale_rows_and_later_imports() {
+    let store = store_with_fact("蓝莓");
+    let reader = store.for_reader("private:7001");
+    let add = |id, text| {
+        reader
+            .write_message(
+                VerifiedMessage {
+                    id,
+                    text,
+                    author_id: "7001",
+                    position: (20, 1),
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap()
+            .id
+    };
+    let legacy = add("wide", "旧模型");
+    let stale = add("stale", "同宽不同版本");
+    let corrupt = add("short", "错误维度");
+    let matching = add("good", "有效向量");
+    let spec = crate::MULTILINGUAL_E5_SMALL;
+    let current = spec.fingerprint();
+    for (id, key, dims) in [
+        (legacy, [1u8; 32], 512),
+        (stale, [2u8; 32], 384),
+        (corrupt, current, 8),
+        (matching, current, 384),
+    ] {
+        let mut blob = vec![0u8; 4 * dims];
+        blob[..4].copy_from_slice(&1f32.to_ne_bytes());
+        reader
+            .conn
+            .execute(
+                "INSERT INTO memory_embedding_cache VALUES(?1, ?2, ?3)",
+                rusqlite::params![id, key, blob],
+            )
+            .unwrap();
+    }
+    let initial = store.migrator().unwrap().run_to_completion().unwrap();
+    assert!(initial.complete);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let model = DenseModel::with_loader(move |_| {
+        let tx = tx.clone();
+        Some(Box::new(move |texts| {
+            tx.send(texts[0].clone()).unwrap();
+            Some(vec![vec![1.0; 384]])
+        }))
+    });
+    let activate = || {
+        store
+            .migrator()
+            .unwrap()
+            .with_model_resources(Arc::new(Absent::default()))
+            .with_dense_model(Some(&model))
+            .with_embedding_batch_size(2)
+            .run_to_completion()
+            .unwrap()
+    };
+    let first = activate();
+    let calls: Vec<_> = rx.try_iter().collect();
+    add("imported", "后来导入");
+    let second = activate();
+    let later: Vec<_> = rx.try_iter().collect();
+    assert_eq!(
+        calls,
+        [
+            "passage: \n7001说：蓝莓",
+            "passage: \n7001说：旧模型",
+            "passage: \n7001说：同宽不同版本",
+            "passage: \n7001说：错误维度",
+        ],
+        "repair every missing or incompatible row and leave matching rows untouched"
+    );
+    assert_eq!(later, ["passage: \n7001说：后来导入"]);
+    assert_eq!(first.embeddings.status, crate::migrate::STATUS_COMPLETED);
+    assert_eq!(second.embeddings.status, crate::migrate::STATUS_COMPLETED);
+    assert_eq!(reader.conn.query_row("SELECT COUNT(*) FROM memory_embedding_cache WHERE model=?1 AND length(embedding)=1536", [current], |r| r.get::<_, i64>(0)).unwrap(), 6);
+    assert!(activate().complete);
+    assert!(rx.try_iter().next().is_none());
+}
+
+#[test]
+fn failed_load_only_suppresses_retries_for_the_same_spec_at_that_root() {
+    let store = store_with_fact("蓝莓");
+    let loads = Arc::new(AtomicUsize::new(0));
+    let n = loads.clone();
+    let model = DenseModel::with_loader(move |_| {
+        if n.fetch_add(1, Ordering::Relaxed) == 0 {
+            return None;
+        }
+        Some(Box::new(|_| Some(vec![vec![1.0; 384]])))
+    });
+    assert_eq!(dense_hits(&store, &model), 0);
+    assert_eq!(dense_hits(&store, &model), 0);
+    assert_eq!(loads.load(Ordering::Relaxed), 1);
+    let replacement = model.with_spec(crate::DenseModelSpec {
+        revision: "different",
+        ..crate::MULTILINGUAL_E5_SMALL
+    });
+    assert_eq!(
+        dense_hits(&store, &replacement),
+        1,
+        "a valid revision must get its own load attempt"
+    );
+    assert_eq!(dense_hits(&store, &model), 0);
+    assert_eq!(loads.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn same_root_reuses_matching_rows_and_isolates_each_embedding_contract() {
+    use crate::{DenseModelSpec, MULTILINGUAL_E5_SMALL as E5};
+    use fastembed::{Pooling, QuantizationMode};
+
+    let mut changed_weights = E5;
+    changed_weights.artifacts[0].1 = "other weights";
+    let variants = [
+        changed_weights,
+        DenseModelSpec {
+            revision: "other",
+            ..E5
+        },
+        DenseModelSpec {
+            pooling: Pooling::Cls,
+            ..E5
+        },
+        DenseModelSpec {
+            normalize: false,
+            ..E5
+        },
+        DenseModelSpec {
+            query_prefix: "find: ",
+            ..E5
+        },
+        DenseModelSpec {
+            passage_prefix: "document: ",
+            ..E5
+        },
+        DenseModelSpec {
+            max_length: 256,
+            ..E5
+        },
+        DenseModelSpec {
+            passage_chars: 512,
+            ..E5
+        },
+        DenseModelSpec {
+            quantization: QuantizationMode::Static,
+            ..E5
+        },
+        DenseModelSpec {
+            dimensions: 512,
+            ..E5
+        },
+    ];
+    let mut stale_hits = Vec::new();
+    for (i, spec) in variants.into_iter().enumerate() {
+        let store = store_with_fact("蓝莓");
+        let loads = Arc::new(AtomicUsize::new(0));
+        let n = loads.clone();
+        let width = spec.dimensions;
+        let model = DenseModel::with_loader(move |_| {
+            let original = n.fetch_add(1, Ordering::Relaxed) == 0;
+            let mut written = false;
+            Some(Box::new(move |texts| {
+                if texts[0].contains("蓝莓") {
+                    if !original || written {
+                        return None;
+                    }
+                    written = true;
+                }
+                Some(vec![vec![1.0; if original { 384 } else { width }]])
+            }))
+        });
+        assert_eq!(dense_hits(&store, &model), 1);
+        assert_eq!(
+            dense_hits(&store, &model),
+            1,
+            "matching rows must remain reusable"
+        );
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+        if dense_hits(&store, &model.with_spec(spec)) != 0 || loads.load(Ordering::Relaxed) != 2 {
+            stale_hits.push(i);
+        }
+    }
+    assert!(
+        stale_hits.is_empty(),
+        "stale model or vectors reused for variant indices {stale_hits:?}"
+    );
+}
+
+#[test]
+fn bilingual_recall_prefixes_before_truncation_and_caches_normalized_vectors() {
+    let store = store_with_fact(&"莓".repeat(2_100));
+    let reader = store.for_reader("private:7001");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let model = DenseModel::with_loader(move |_| {
+        let tx = tx.clone();
+        Some(Box::new(move |texts| {
+            tx.send(texts.to_vec()).unwrap();
+            let mut v = vec![0.0; 384];
+            v[..2].copy_from_slice(&[3.0, 4.0]);
+            Some(vec![v])
+        }))
+    });
+    let hits = recall(
+        &reader,
+        "autumn fruit",
+        Some(SemanticQuery {
+            query: "autumn fruit",
+            resources: Arc::new(Absent::default()),
+            model: Some(&model),
+        }),
+        5,
+        &[],
+    )
+    .unwrap();
+    let inputs = rx.try_iter().collect::<Vec<_>>();
+    assert_eq!(inputs[0], ["query: autumn fruit"]);
+    assert_eq!(inputs.len(), 2);
+    let prefix = "passage: \n7001说：";
+    assert_eq!(
+        inputs[1],
+        [format!(
+            "{prefix}{}",
+            "莓".repeat(2_000 - prefix.chars().count())
+        )]
+    );
+    assert_eq!(hits[0].message_id.as_deref(), Some("fact"));
+    let bytes: Vec<u8> = reader
+        .conn
+        .query_row("SELECT embedding FROM memory_embedding_cache", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(bytes.len(), 1_536);
+    assert_eq!(
+        &bytes[..8],
+        &[0.6f32.to_ne_bytes(), 0.8f32.to_ne_bytes()].concat()
+    );
+}
+
+pub(super) fn e5_bundle() -> impl ModelResources {
+    struct Bundle(std::path::PathBuf);
+    impl Bundle {
+        fn file(&self, relative: &str) -> Option<std::path::PathBuf> {
+            let name = relative
+                .strip_prefix(super::MULTILINGUAL_E5_SMALL.directory)?
+                .strip_prefix('/')?;
+            let path = name.split('/').fold(self.0.clone(), |p, part| p.join(part));
+            (path.canonicalize().ok()? == path && path.is_file()).then_some(path)
+        }
+    }
+    impl ModelResources for Bundle {
+        fn resources_dir(&self) -> &Path {
+            &self.0
+        }
+        fn read_model_file(&self, relative: &str) -> Option<Vec<u8>> {
+            std::fs::read(self.file(relative)?).ok()
+        }
+        fn model_file_stamp(&self, relative: &str) -> Option<FileStamp> {
+            Some(FileStamp::from_metadata(
+                &std::fs::metadata(self.file(relative)?).ok()?,
+            ))
+        }
+    }
+    Bundle(
+        std::path::PathBuf::from(
+            std::env::var_os("HER_E5_DIR")
+                .expect("set HER_E5_DIR to the pinned local model directory"),
+        )
+        .canonicalize()
+        .unwrap(),
+    )
+}
+
+#[test]
+#[ignore = "requires a staged E5 INT8 bundle and a trusted local CPU ONNX Runtime"]
+fn offline_multilingual_e5_cpu_embeddings_are_independent_of_batch_position() {
+    let bundle = e5_bundle();
+    let model = DenseModel::shared();
+    let text = "passage: 日落时分，湖边有一艘小船。".to_string();
+    let (_, single) = model
+        .encode_batch(&bundle, std::slice::from_ref(&text))
+        .expect("the verified E5 CPU model must load from the local bundle");
+    assert_eq!(single[0].len(), 1_536);
+    let norm = single[0]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_ne_bytes(*bytes).powi(2))
+        .sum::<f32>();
+    assert!((norm - 1.0).abs() < 1e-5);
+    let others = [
+        "passage: tree".into(),
+        text.clone(),
+        "passage: 素描".into(),
+        "passage: rain ".repeat(600),
+        "passage: yellow".into(),
+        text,
+    ];
+    let (_, vectors) = model.encode_batch(&bundle, &others).unwrap();
+    assert!(vectors.iter().all(|v| v.len() == 1_536));
+    assert_eq!(single[0], vectors[1]);
+    assert_eq!(single[0], vectors[5]);
+    assert_ne!(single[0], vectors[0]);
+}

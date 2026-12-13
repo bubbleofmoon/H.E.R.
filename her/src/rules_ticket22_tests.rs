@@ -241,7 +241,6 @@ fn seam1_admit_ai_one_turn_and_boundary_lines_follow_switches() {
             .as_bytes(),
         )
         .unwrap();
-    crate::session_map::bind(&context, key, "sid-s1-22", None).unwrap();
     let mut cfg = context.load_config().unwrap();
     cfg["allow"]["groups"] = json!([101]);
     cfg["socialV2"]["context"]["stripFromModelText"] = json!(["谎称", "回怼"]);
@@ -282,7 +281,7 @@ fn seam1_admit_ai_one_turn_and_boundary_lines_follow_switches() {
     assert!(redacted.contains("不要声称自己是人类或真人"), "{redacted}");
     assert!(redacted.contains("回怼"), "{redacted}");
 
-    crate::prompt::deliver_test_wake(&context, key, "sid-s1-22", "epoch-s1-22", "rpc-s1-1", 1).unwrap();
+    crate::prompt::deliver_test_wake(&context, &turn1, 1);
 
     // Turn 2: Non-matching message must NOT have the one-turn admitAi instruction.
     context
@@ -327,7 +326,7 @@ fn seam1_admit_ai_one_turn_and_boundary_lines_follow_switches() {
         "admitAi instruction must be absent on subsequent non-matching turn:\n{}",
         turn2.text
     );
-    crate::prompt::deliver_test_wake(&context, key, "sid-s1-22", "epoch-s1-22", "rpc-s1-2", 2).unwrap();
+    crate::prompt::deliver_test_wake(&context, &turn2, 2);
 
     // Turn 3: Toggle boundary lines off -> omitted on next wake.
     assert_eq!(
@@ -540,7 +539,6 @@ fn seam1_crisis_one_turn_briefing_and_prompt_paths_preserve_spans_and_switches()
             .as_bytes(),
         )
         .unwrap();
-    crate::session_map::bind(&context, key, "sid-c1-23", None).unwrap();
     let mut cfg = context.load_config().unwrap();
     cfg["allow"]["private"] = json!([1001]);
     cfg["socialV2"]["context"]["stripFromModelText"] = json!(["傲娇", "求助热线"]);
@@ -577,12 +575,8 @@ fn seam1_crisis_one_turn_briefing_and_prompt_paths_preserve_spans_and_switches()
         "instruction_spans must protect crisis instruction from stripFromModelText:\n{redacted}"
     );
 
-    // Compat prompt path also injects crisis instruction on Turn 1.
-    let compat = crate::prompt::build_with_runtime(&context, key, "private", "小鲸鱼", "9001");
-    assert!(compat.contains("绝不当作开玩笑"), "compat prompt must carry crisis instruction:\n{compat}");
-
     // Deliver Turn 1 -> crisisThroughSeq advances to 1.
-    crate::prompt::deliver_test_wake(&context, key, "sid-c1-23", "epoch-c1-23", "rpc-c1-1", 1).unwrap();
+    crate::prompt::deliver_test_wake(&context, &turn1, 1);
 
     // Turn 2: Even if seq=1 stays in unread (lastReadThroughSeq still 0), seq=2 normal message must NOT trigger crisis!
     context

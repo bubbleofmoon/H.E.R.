@@ -41,7 +41,7 @@ export const MemoryPage: React.FC = () => {
     <div className="space-y-4">
       <PageHeader
         title="记忆与知识"
-        description="检索与维护长期记忆、会话轻记忆、黑话词库、QQ 表情包与语音素材库。"
+        description="检索与维护长期记忆、黑话词库、QQ 表情包与语音素材库。"
       />
 
       <Tabs tabs={MEMORY_TABS} active={currentTab} onChange={handleTabChange} />

@@ -1,23 +1,18 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
-  ArrowUpRight,
   BookOpen,
-  Brain,
   Database,
   Eye,
   Plus,
-  RefreshCw,
   Search,
   Trash2,
 } from 'lucide-react';
 import { ApiRequestError } from '../../api/client';
 import {
-  LightMemorySnapshot,
   LongTermMemoryHit,
   archiveMemory,
-  fetchLightMemory,
   fetchMemoryIndex,
   forgetMemory,
   previewMemory,
@@ -31,7 +26,6 @@ import {
   Callout,
   Card,
   CardHeader,
-  IconButton,
   Select,
   SettingField,
   TextInput,
@@ -43,7 +37,7 @@ import { useSettingsDrafts } from '../../utils/herHelpers';
 import { MemoryMigrationCard } from './MemoryMigrationCard';
 
 export const MemoryLibraryTab: React.FC = () => {
-  const { settings, conversations, setInspector, openConfirm, pushToast } = useConsole();
+  const { settings, conversations, openConfirm, pushToast } = useConsole();
 
   const [manualSelectedKey, setManualSelectedKey] = useState('');
   const selectedKey = manualSelectedKey || conversations[0]?.key || '';
@@ -70,13 +64,7 @@ export const MemoryLibraryTab: React.FC = () => {
   const [archiveIdInput, setArchiveIdInput] = useState('');
   const [forgetIdInput, setForgetIdInput] = useState('');
 
-  // Read-only light memory snapshot (mutations live in ConversationInspector per spec)
-  const [lightLoading, setLightLoading] = useState(false);
-  const [lightError, setLightError] = useState<string | null>(null);
-  const [lightMemory, setLightMemory] = useState<LightMemorySnapshot | null>(null);
-
   const mountedRef = useRef(true);
-  const lightGenRef = useRef(0);
   const searchGenRef = useRef(0);
 
   useEffect(() => {
@@ -108,7 +96,6 @@ export const MemoryLibraryTab: React.FC = () => {
   const handleSelectKey = (nextKey: string) => {
     if (nextKey === selectedKey) return;
     searchGenRef.current += 1;
-    lightGenRef.current += 1;
     setManualSelectedKey(nextKey);
     setLongTermBusy(false);
     setHits(null);
@@ -122,54 +109,14 @@ export const MemoryLibraryTab: React.FC = () => {
     setWriteTags('');
     setWriteScope('');
     setForgetIdInput('');
-    setLightMemory(null);
-    setLightError(null);
   };
-
-  const loadLight = useCallback(async (key: string) => {
-    const trimmed = key.trim();
-    const gen = ++lightGenRef.current;
-    setLightMemory(null);
-    setLightError(null);
-    if (!trimmed) {
-      setLightLoading(false);
-      return;
-    }
-    setLightLoading(true);
-    try {
-      const res = await fetchLightMemory(trimmed);
-      if (!mountedRef.current || gen !== lightGenRef.current) return;
-      setLightMemory(res);
-    } catch (err) {
-      if (!mountedRef.current || gen !== lightGenRef.current) return;
-      setLightMemory(null);
-      setLightError(formatErrorMessage(err, '加载对话轻记忆失败'));
-    } finally {
-      if (mountedRef.current && gen === lightGenRef.current) {
-        setLightLoading(false);
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!selectedKey) return;
-    let cancelled = false;
-    void Promise.resolve().then(() => {
-      if (!cancelled) {
-        void loadLight(selectedKey);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedKey, loadLight]);
 
   const explainLongTermRestriction = (err: unknown, fallback: string) => {
     if (err instanceof ApiRequestError && err.status === 403) {
       const msg = err.message || '';
       if (msg.includes('会话令牌校验失败') || msg.includes('专属 token')) {
         setLongTermNotice(
-          '长期记忆检索/写入/预览/索引/遗忘在后端限定由对应对话的会话令牌调用，浏览器会话未携带该会话令牌；上方可直接执行按 ID 归档、在会话抽屉中编辑轻记忆及调整记忆参数。',
+          '长期记忆检索/写入/预览/索引/遗忘在后端限定由对应对话的会话令牌调用，浏览器会话未携带该会话令牌；上方可直接执行按 ID 归档及调整记忆参数。',
         );
       } else {
         setLongTermNotice(msg || '当前会话无权访问或删除该条记忆（不在可见范围）');
@@ -411,8 +358,6 @@ export const MemoryLibraryTab: React.FC = () => {
       return true;
     });
   }, [hits, provenanceFilter, scopeFilter]);
-
-  const lightMatched = lightMemory !== null && lightMemory.key === selectedKey;
 
   return (
     <div className="space-y-4">
@@ -750,125 +695,7 @@ export const MemoryLibraryTab: React.FC = () => {
         </div>
       </Card>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Card>
-          <CardHeader
-            title={
-              <span className="flex items-center gap-2">
-                <Brain className="h-4 w-4 text-accent-fg" aria-hidden={true} />
-                <span>对话轻记忆总览 ({selectedKey || '未选'})</span>
-              </span>
-            }
-            subtitle="单会话轻记忆的唯一编辑入口位于「会话」右侧抽屉；此处仅提供只读查看与直达入口。"
-            actions={
-              <div className="flex items-center gap-1.5">
-                <IconButton
-                  size="sm"
-                  variant="ghost"
-                  label="刷新对话轻记忆"
-                  disabled={lightLoading || !selectedKey}
-                  onClick={() => void loadLight(selectedKey)}
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${lightLoading ? 'animate-spin' : ''}`} aria-hidden={true} />
-                </IconButton>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={!selectedKey}
-                  onClick={() =>
-                    selectedKey && setInspector({ kind: 'conversation', id: selectedKey })
-                  }
-                >
-                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden={true} />
-                  在会话抽屉中编辑轻记忆
-                </Button>
-              </div>
-            }
-          />
-          <div className="space-y-3 p-4 text-compact">
-            {lightError && (
-              <Callout tone="danger" role="alert" compact>
-                {lightError}
-              </Callout>
-            )}
-
-            {lightLoading && !lightMatched && <SkeletonLines lines={3} />}
-
-            {lightMatched && lightMemory && (
-              <div className="space-y-2.5">
-                <div>
-                  <div className="mb-1 text-micro font-semibold text-fg-secondary">
-                    活跃话题 ({lightMemory.raw.activeTopics.length})
-                  </div>
-                  {lightMemory.raw.activeTopics.length === 0 ? (
-                    <div className="text-micro text-fg-muted">无</div>
-                  ) : (
-                    lightMemory.raw.activeTopics.map((t) => (
-                      <div
-                        key={t.text}
-                        className="mb-1 rounded-md border border-hairline px-2.5 py-1.5"
-                      >
-                        <div className="text-fg">{t.text}</div>
-                        {t.pendingQuestion && (
-                          <div className="mt-0.5 text-micro text-fg-muted">
-                            待跟进：{t.pendingQuestion}
-                          </div>
-                        )}
-                      </div>
-                    ))
-                  )}
-                </div>
-
-                <div>
-                  <div className="mb-1 text-micro font-semibold text-fg-secondary">
-                    待处理想法 ({lightMemory.raw.pendingThoughts.length})
-                  </div>
-                  {lightMemory.raw.pendingThoughts.length === 0 ? (
-                    <div className="text-micro text-fg-muted">无</div>
-                  ) : (
-                    lightMemory.raw.pendingThoughts.map((t) => (
-                      <div
-                        key={t.text}
-                        className="mb-1 rounded-md border border-hairline px-2.5 py-1.5"
-                      >
-                        <div className="text-fg">{t.text}</div>
-                        {t.motivation && (
-                          <div className="mt-0.5 text-micro text-fg-muted">
-                            动机：{t.motivation}
-                          </div>
-                        )}
-                      </div>
-                    ))
-                  )}
-                </div>
-
-                <div>
-                  <div className="mb-1 text-micro font-semibold text-fg-secondary">
-                    成员印象 ({Object.keys(lightMemory.raw.memberImpressions).length})
-                  </div>
-                  {Object.keys(lightMemory.raw.memberImpressions).length === 0 ? (
-                    <div className="text-micro text-fg-muted">无</div>
-                  ) : (
-                    Object.entries(lightMemory.raw.memberImpressions).map(([member, info]) => (
-                      <div
-                        key={member}
-                        className="mb-1 flex items-center justify-between gap-2 rounded-md border border-hairline px-2.5 py-1.5"
-                      >
-                        <span className="font-mono font-medium">{member}</span>
-                        <span className="truncate text-fg-secondary">
-                          {(info.traits ?? []).join(', ') || '（无特征）'}
-                        </span>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-        </Card>
-
-        <MemoryMigrationCard />
-      </div>
+      <MemoryMigrationCard />
 
       <Card>
         <CardHeader

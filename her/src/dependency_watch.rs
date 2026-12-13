@@ -215,7 +215,7 @@ pub fn install_crash_marker(context: &RuntimeContext) {
         let safe = crate::activity::mask_log_text(&format!("{message}{location}"), &known);
         let marker = json!({
             "time": crate::parity_clock::now_ms(),
-            "message": crate::social_mem::truncate_text(&safe, 300),
+            "message": crate::text_util::truncate_text(&safe, 300),
         });
         let _ = context.write_atomic(RuntimeArea::Data, CRASH_FILE, marker.to_string().as_bytes());
         // The default hook formats the original payload directly to stderr, bypassing
@@ -421,7 +421,7 @@ fn gap_notice(
     }
     let mut keep = lines[0].encode_utf16().count();
     loop {
-        let cut = crate::social_mem::truncate_text(&lines[0], keep as i64);
+        let cut = crate::text_util::truncate_text(&lines[0], keep as i64);
         let text = gap_notice_with_lines(gaps.len(), &[cut], gaps.len() - groups[0].len());
         if keep == 0 || fits(&text) {
             return (text, 1);

@@ -589,8 +589,7 @@ pub fn decide_with_group_admin(f: &Facts, allow_group_admin: bool) -> Decision {
             _ => {}
         }
     }
-    // A member's unrecognized slash text is never input: DSH executes leading-slash prompts as its
-    // own commands, so it is dropped here even when allow_group_admin is true.
+    // Unrecognized member commands never reach the model, even when allow_group_admin is true.
     if !f.is_owner && f.plain.trim_start().starts_with('/') {
         return Decision::Ignore("member-slash");
     }
@@ -601,6 +600,8 @@ pub fn decide_with_group_admin(f: &Facts, allow_group_admin: bool) -> Decision {
 #[derive(Default, Clone, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Prompt {
     pub prefix: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub(crate) inbound_receipt: Option<[u8;32]>,
     sender: Option<String>,
     text: String,
     suffix: String,
@@ -685,6 +686,7 @@ pub(crate) fn build_prompt_with_spans(
     }
     Prompt {
         prefix,
+        inbound_receipt:None,
         sender: group_sender.map(str::to_owned),
         text: text.to_owned(),
         suffix: media_hint.to_owned(),
@@ -729,7 +731,7 @@ pub(crate) fn build_companion_role_hint_with_spans(
 pub enum Reply {
     /// Nothing is sent (reason for the local log).
     Silent(&'static str),
-    /// The turn was stopped on the DSH side.
+    /// The engine stopped the turn.
     Stopped,
     Send(String),
     /// The reply is held back by the outbound sentinel; the reason stays local.
@@ -1106,6 +1108,7 @@ fn send_recorded_inline<Locks>(
 
 /// Group member names and quoted messages through the OneBot HTTP API, cached like the old bridge.
 pub struct Lookups {
+    context: Option<RuntimeContext>,
     ob: OneBot,
     names: HashMap<String, (String, Instant)>,
     replies: HashMap<String, (Option<ReplyInfo>, Instant)>,
@@ -1120,8 +1123,20 @@ fn data_of(response: Option<Value>) -> Option<Value> {
 }
 
 impl Lookups {
-    pub fn new(ob: OneBot) -> Self {
-        Self { ob, names: HashMap::new(), replies: HashMap::new() }
+    pub fn new(context: &RuntimeContext, ob: OneBot) -> Self {
+        Self {
+            context: Some(context.clone()),
+            ..Self::names_only(ob)
+        }
+    }
+
+    pub fn names_only(ob: OneBot) -> Self {
+        Self {
+            context: None,
+            ob,
+            names: HashMap::new(),
+            replies: HashMap::new(),
+        }
     }
 
     fn display(info: &Value) -> Option<String> {
@@ -1159,7 +1174,15 @@ impl Lookups {
 
     /// `resolveReplyInfo`: only messages that belong to this conversation are readable.
     pub fn reply_info(&mut self, kind: &str, conv: &str, message_id: &str, self_id: i64) -> Option<ReplyInfo> {
-        let cache_key = format!("{kind}:{conv}:{message_id}");
+        crate::console::agent::parse_safe_onebot_id(message_id)?;
+        let context=self.context.clone()?;
+        let key=format!("{kind}:{conv}");
+        let available=||crate::harness::store::verbatim::read::available(&context,&key,Some(message_id),None);
+        let cache_key = format!("{key}:{self_id}:{message_id}");
+        if !available().ok()? {
+            self.replies.remove(&cache_key);
+            return None;
+        }
         if let Some((info, at)) = self.replies.get(&cache_key) {
             let ttl = if info.is_some() { REPLY_TTL } else { REPLY_NEGATIVE_TTL };
             if at.elapsed() < ttl {
@@ -1167,6 +1190,7 @@ impl Lookups {
             }
         }
         let info = self.fetch_reply(kind, conv, message_id, self_id);
+        if !available().ok()? {return None}
         self.replies.insert(cache_key, (info.clone(), Instant::now()));
         if self.replies.len() > 1000 {
             self.replies.retain(|_, (info, at)| at.elapsed() < if info.is_some() { REPLY_TTL } else { REPLY_NEGATIVE_TTL });
@@ -1175,27 +1199,13 @@ impl Lookups {
     }
 
     fn fetch_reply(&mut self, kind: &str, conv: &str, message_id: &str, self_id: i64) -> Option<ReplyInfo> {
-        // JS Number.isSafeInteger
-        let numeric = message_id.trim().parse::<i64>().ok().filter(|n| n.abs() <= 9_007_199_254_740_991)?;
+        // JS Number.isSafeInteger with strict canonical decimal spelling.
+        let numeric = crate::console::agent::parse_safe_onebot_id(message_id)?;
         let raw = data_of(self.ob.request("get_msg", json!({"message_id": numeric})))?;
-        if raw.is_null() {
+        if !raw.is_object() {
             return None;
         }
-        let raw_group = raw.get("group_id").or_else(|| raw.get("groupId")).filter(|v| !v.is_null());
-        if kind == "group" {
-            if scalar_raw(raw_group) != conv || raw_group.is_none() {
-                return None;
-            }
-        } else {
-            let raw_user = raw.get("user_id").or_else(|| raw.get("userId")).or_else(|| raw.pointer("/sender/user_id")).filter(|v| !v.is_null());
-            if raw_group.is_some() {
-                return None;
-            }
-            let user = scalar_raw(raw_user);
-            if raw_user.is_none() || (user != conv && user != self_id.to_string()) {
-                return None;
-            }
-        }
+        crate::console::agent::validate_quote_scope(&raw, kind, conv, message_id, Some(self_id), false).ok()?;
         let sender_obj = raw.get("sender").cloned().unwrap_or(Value::Null);
         let sender = Self::display(&sender_obj)
             .unwrap_or_else(|| {
@@ -1207,7 +1217,14 @@ impl Lookups {
             segments_to_text(raw.get("message").unwrap_or(&Value::Null), &mut res, false)
         };
         let user_id = sender_obj.get("user_id").or_else(|| raw.get("user_id")).filter(|v| !v.is_null()).map(|v| scalar_raw(Some(v)));
-        Some(ReplyInfo { sender, text: crate::text_util::utf16_take(&text, 200), user_id })
+        // Mask the complete field. Clipping first could retain a credential prefix.
+        let credentials =
+            crate::harness::store::verbatim::Credentials::load(self.context.as_ref()?).ok()?;
+        Some(ReplyInfo {
+            sender: credentials.mask(&sender),
+            text: crate::text_util::utf16_take(&credentials.mask(&text), 200),
+            user_id,
+        })
     }
 }
 
@@ -1246,7 +1263,10 @@ pub struct Inbound {
     pub message: Value,
 }
 
+#[derive(Debug)]
 pub enum Outcome {
+    /// The durable receipt stays open for recovery. Nothing has been dispatched.
+    Pending(String),
     /// Nothing more to do for the event (it is settled in the journal).
     Done,
     /// The message went to the conversation's turn worker; `plain` feeds the slang window.
@@ -1264,6 +1284,7 @@ struct Job {
     resets: Option<usize>,
     /// `mode.json` as seen at dispatch: a mode transition (even away and back) discards the job.
     mode_stamp: crate::social_state::ModeStamp,
+    admission: Option<crate::social_state::Admission>,
     admission_retries: u8,
 }
 
@@ -1289,7 +1310,7 @@ impl Hub {
             context: context.clone(),
             journal: journal.clone(),
             ob: onebot_of(context, cfg)?,
-            lookups: Lookups::new(onebot_of(context, cfg)?),
+            lookups: Lookups::new(context, onebot_of(context, cfg)?),
             voice_stt: crate::voice_stt::VoiceTranscriber::new(context.clone(), journal),
             workers: HashMap::new(),
             interactions,
@@ -1324,11 +1345,82 @@ impl Hub {
         self.journal.mark_handled(vec![inbound_key.to_string()], now_ms()).await
     }
 
+    #[cfg(test)]
+    async fn handle(
+        &mut self,
+        cfg: &Value,
+        inb: &Inbound,
+        inbound_key: &str,
+    ) -> Result<Outcome, String> {
+        self.handle_received(cfg, inb, inbound_key, now_ms()).await
+    }
+
     /// Handle one allowed, non-self, journaled chat message.
-    pub async fn handle(&mut self, cfg: &Value, inb: &Inbound, inbound_key: &str) -> Result<Outcome, String> {
+    #[cfg(test)]
+    pub async fn handle_received(
+        &mut self,
+        cfg: &Value,
+        inb: &Inbound,
+        inbound_key: &str,
+        at_ms: i64,
+    ) -> Result<Outcome, String> {
+        self.handle_received_admitted(cfg, inb, inbound_key, at_ms, None)
+            .await
+    }
+
+    pub(crate) async fn handle_received_admitted(
+        &mut self,
+        cfg: &Value,
+        inb: &Inbound,
+        inbound_key: &str,
+        at_ms: i64,
+        admission: Option<crate::social_state::Admission>,
+    ) -> Result<Outcome, String> {
         let key = format!("{}:{}", inb.kind, inb.id);
         let conv = inb.id.to_string();
         let group = (inb.kind == "group").then(|| conv.clone());
+        let sender_str = inb.user_id.to_string();
+        let sender = if !inb.card.is_empty() {
+            inb.card.clone()
+        } else if !inb.nickname.is_empty() {
+            inb.nickname.clone()
+        } else {
+            sender_str.clone()
+        };
+        let admission_ref = admission.as_ref();
+        let record = |text: &str, initialize: bool| {
+            crate::social_state::record_chat_incoming_admitted(
+                &self.context,
+                initialize.then_some(cfg),
+                &inb.mode_stamp,
+                admission_ref,
+                &key,
+                crate::harness::store::verbatim::Entry {
+                    identity: &format!("in:{inbound_key}"),
+                    message_id: inb.message_id.as_deref(),
+                    sender_id: Some(&sender_str),
+                    sender: &sender,
+                    text,
+                    at_ms,
+                    direction: "inbound",
+                },
+            )
+        };
+        // Muted groups are still history. Do not contact quote or speech services.
+        if group.is_some() && crate::group_mute::active(&self.context, &key).is_some() {
+            if inb.mode_stamp.mode == crate::config::Mode::ChatOnly {
+                let text = segments_to_text(
+                    &inb.message,
+                    &mut crate::inbound_text::NoLookups,
+                    true,
+                );
+                if let Err(error) = record(&text, false) {
+                    return Ok(Outcome::Pending(error.to_string()));
+                }
+            }
+            self.settle(inbound_key).await?;
+            return Ok(Outcome::Done);
+        }
         let mut res = GroupResolver { lookups: &mut self.lookups, group: group.clone(), kind: inb.kind.to_string(), conv: conv.clone(), self_id: inb.self_id };
         let mut text = segments_to_text(&inb.message, &mut res, true);
         let mut plain = segments_to_text(&inb.message, &mut res, false);
@@ -1362,13 +1454,38 @@ impl Hub {
                 }
             }
         }
+        if let Some(ref adm) = admission {
+            match crate::social_state::validate_admission_now(&self.context, &key, Some(adm), at_ms)
+            {
+                crate::social_state::AdmissionVerdict::Valid
+                | crate::social_state::AdmissionVerdict::LegacyAllowed => {}
+                crate::social_state::AdmissionVerdict::Mismatch(_) => {
+                    self.settle(inbound_key).await?;
+                    return Ok(Outcome::Done);
+                }
+                crate::social_state::AdmissionVerdict::Defer(error) => {
+                    return Ok(Outcome::Pending(error));
+                }
+            }
+        }
         if inb.mode_stamp.mode == crate::config::Mode::Mimic
             || crate::social_state::mode_stamp(&self.context)? != inb.mode_stamp
         {
             self.settle(inbound_key).await?;
             return Ok(Outcome::Done);
         }
-        let sender_str = inb.user_id.to_string();
+        if inb.mode_stamp.mode == crate::config::Mode::ChatOnly {
+            // Archiving a reset must not create the session it is about to look up.
+            let reset = plain.eq_ignore_ascii_case("/reset") || plain.eq_ignore_ascii_case("/new");
+            match record(&text, !reset) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.settle(inbound_key).await?;
+                    return Ok(Outcome::Done);
+                }
+                Err(error) => return Ok(Outcome::Pending(error.to_string())),
+            }
+        }
         let is_owner = crate::config::owner_id(cfg).is_some_and(|id| id.matches_sender(&sender_str));
         if is_owner && inb.kind == "private" && crate::schedule::is_approval_command(&plain) {
             let ctx = self.context.clone();
@@ -1399,6 +1516,20 @@ impl Hub {
             && !plain.is_empty()
             && inb.mode_stamp.mode == crate::config::Mode::ClosedAgent
         {
+            if let Some(ref adm) = admission {
+                match crate::social_state::validate_admission_now(&self.context, &key, Some(adm), at_ms)
+                {
+                    crate::social_state::AdmissionVerdict::Valid
+                    | crate::social_state::AdmissionVerdict::LegacyAllowed => {}
+                    crate::social_state::AdmissionVerdict::Mismatch(_) => {
+                        self.settle(inbound_key).await?;
+                        return Ok(Outcome::Done);
+                    }
+                    crate::social_state::AdmissionVerdict::Defer(error) => {
+                        return Ok(Outcome::Pending(error));
+                    }
+                }
+            }
             if let Some(interactions) = &self.interactions {
                 let reset = matches!(plain.to_ascii_lowercase().as_str(), "/reset" | "/new");
                 use crate::harness::interactions::Answer;
@@ -1432,7 +1563,11 @@ impl Hub {
         let role_state = crate::social_state::role_state(&self.context)?;
         let role = role_state.get("role").and_then(Value::as_str).map(str::to_string);
         let role_mode = role_state.get("mode").and_then(Value::as_str).unwrap_or("active").to_string();
-        let session = crate::session_map::lookup(&self.context, &key)?;
+        let session = if plain.eq_ignore_ascii_case("/status") {
+            crate::social_state::live_sessions(&self.context)?.remove(&key)
+        } else {
+            None
+        };
         let facts = Facts { plain: &plain, is_owner, quote_self, role: role.clone(), role_mode: role_mode.clone(), session, allowed: allowed(cfg, inb.kind, &conv) };
         let allow_group_admin = group.is_some() && !crate::rules::no_group_admin_enabled(cfg);
         let decision = decide_with_group_admin(&facts, allow_group_admin);
@@ -1482,13 +1617,7 @@ impl Hub {
                     ),
                 );
                 let message_ref = inb.message_id.clone().unwrap_or_default();
-                let sender = if !inb.card.is_empty() {
-                    inb.card.clone()
-                } else if !inb.nickname.is_empty() {
-                    inb.nickname.clone()
-                } else {
-                    inb.user_id.to_string()
-                };
+
                 let base_hint = crate::prompt::identity_hint_v1(&self.context, cfg, &key);
                 let (hint, prefix_instruction_spans) = if crate::persona::applies(&self.context) {
                     let admit = crate::rules::admit_ai_instruction_for_messages(cfg, [plain.as_str()]);
@@ -1511,7 +1640,7 @@ impl Hub {
                 } else {
                     (base_hint, Vec::new())
                 };
-                let prompt = build_prompt_with_spans(
+                let mut prompt = build_prompt_with_spans(
                     &hint,
                     prefix_instruction_spans,
                     is_owner,
@@ -1519,18 +1648,49 @@ impl Hub {
                     &text,
                     &media_hint(&message_ref, media_count(&inb.message)),
                 );
+                if let Some(ref adm) = admission {
+                    match crate::social_state::validate_admission_now(
+                        &self.context,
+                        &key,
+                        Some(adm),
+                        at_ms,
+                    ) {
+                        crate::social_state::AdmissionVerdict::Valid
+                        | crate::social_state::AdmissionVerdict::LegacyAllowed => {}
+                        crate::social_state::AdmissionVerdict::Mismatch(_) => {
+                            self.settle(inbound_key).await?;
+                            return Ok(Outcome::Done);
+                        }
+                        crate::social_state::AdmissionVerdict::Defer(error) => {
+                            return Ok(Outcome::Pending(error));
+                        }
+                    }
+                }
                 if crate::social_state::mode_stamp(&self.context)? != inb.mode_stamp {
                     self.settle(inbound_key).await?;
                     return Ok(Outcome::Done);
                 }
+                let resets = match crate::turn_ledger::reset_count(&self.context, &key) {
+                    Ok(count) => count,
+                    Err(error) => match admission {
+                        Some(ref adm) => adm.reset_count as usize,
+                        None => {
+                            return Ok(Outcome::Pending(format!(
+                                "读取会话重置记录失败：{error}"
+                            )))
+                        }
+                    },
+                };
+                prompt.inbound_receipt = Some(crate::harness::store::verbatim::inbound_receipt(inbound_key));
                 self.dispatch(&key, Job {
                     prompt,
                     media: crate::forward_fmt::collect_segment_meta(inb.message.as_array().map(Vec::as_slice).unwrap_or(&[])).0,
                     ack: ack_message(cfg),
                     inbound: vec![inbound_key.to_string()],
                     owner: is_owner,
-                    resets: crate::turn_ledger::reset_count(&self.context, &key).ok(),
+                    resets: Some(resets),
                     mode_stamp: inb.mode_stamp.clone(),
+                    admission,
                     admission_retries: 0,
                 });
                 Ok(Outcome::Dispatched { plain, sender })
@@ -1555,31 +1715,48 @@ impl Hub {
     }
 }
 
-/// Why a queued job must not run any more (its epoch ended), or `None` when it is still current.
-fn stale_job(context: &RuntimeContext, cfg: &Value, key: &str, job: &Job) -> Option<&'static str> {
-    let Ok(current) = crate::social_state::mode_stamp(context) else {
-        return Some("读取模式记录失败，丢弃排队的指令");
-    };
-    if current.mode != job.mode_stamp.mode || !allowed_in_mode(cfg, current.mode, key) {
-        return Some("");
+#[derive(Debug, PartialEq, Eq)]
+enum JobCheck {
+    Valid,
+    Stale(&'static str),
+    Defer(&'static str),
+}
+
+/// Drop stale work if mode/access/session-token/reset/mute changed while queued; defer temporarily
+/// unreadable generations for bounded retry instead of settling them as handled.
+fn stale_job(context: &RuntimeContext, cfg: &Value, key: &str, job: &Job) -> JobCheck {
+    match crate::social_state::mode_stamp(context) {
+        Ok(current) if current == job.mode_stamp => {}
+        Ok(_) => return JobCheck::Stale("运行模式已切换，丢弃排队的指令"),
+        Err(_) => return JobCheck::Defer("读取运行模式状态失败，稍后重试"),
     }
-    if current != job.mode_stamp {
-        return Some("模式已切换，丢弃排队的指令");
+    if !allowed_in_mode(cfg, job.mode_stamp.mode, key) {
+        return JobCheck::Stale("当前不再服务该对话，丢弃排队的指令");
     }
     if key.starts_with("group:") && crate::group_mute::active(context, key).is_some() {
-        return Some("群聊当前处于禁言状态，丢弃排队的指令");
+        return JobCheck::Stale("群聊当前处于禁言状态，丢弃排队的指令");
     }
     // Fail closed: a job whose epoch cannot be proven current (not read at dispatch, or not
     // readable now) is dropped like a stale one.
     let Some(seen) = job.resets else {
-        return Some("排队时未能读取会话重置记录，丢弃排队的指令");
+        return JobCheck::Stale("排队时未能读取会话重置记录，丢弃排队的指令");
     };
     match crate::turn_ledger::reset_count(context, key) {
         Ok(now) if now == seen => {}
-        Ok(_) => return Some("会话已被重置或授权变更，丢弃排队的指令"),
-        Err(_) => return Some("读取会话重置记录失败，丢弃排队的指令"),
+        Ok(_) => return JobCheck::Stale("会话已被重置或授权变更，丢弃排队的指令"),
+        Err(_) => return JobCheck::Defer("读取会话重置记录失败，稍后重试"),
     }
-    None
+    if let Some(ref adm) = job.admission {
+        match crate::social_state::validate_admission_now(context, key, Some(adm), 0) {
+            crate::social_state::AdmissionVerdict::Valid
+            | crate::social_state::AdmissionVerdict::LegacyAllowed => {}
+            crate::social_state::AdmissionVerdict::Mismatch(why) => return JobCheck::Stale(why),
+            crate::social_state::AdmissionVerdict::Defer(_) => {
+                return JobCheck::Defer("读取会话状态失败，稍后重试")
+            }
+        }
+    }
+    JobCheck::Valid
 }
 
 /// One conversation's turns, strictly one after the other (a reply never overtakes the next
@@ -1588,8 +1765,28 @@ async fn worker(
     context: RuntimeContext,
     journal: SharedJournal,
     key: String,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Job>,
+    mailbox: Option<std::sync::Arc<crate::harness::interactions::Mailbox>>,
+) {
+    worker_with_defer_counter(
+        context,
+        journal,
+        key,
+        rx,
+        mailbox,
+        #[cfg(test)]
+        None,
+    )
+    .await;
+}
+
+async fn worker_with_defer_counter(
+    context: RuntimeContext,
+    journal: SharedJournal,
+    key: String,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Job>,
     mailbox: Option<std::sync::Arc<crate::harness::interactions::Mailbox>>,
+    #[cfg(test)] defer_counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 ) {
     use crate::gateway_health::{BoundedQueue, QUEUE_MAX};
     use crate::turn_engine::{
@@ -1610,6 +1807,25 @@ async fn worker(
                 crate::recovery_log::record(&context, crate::run_record::Trigger::Turn, crate::run_record::Component::Queue, "dropped-oldest", crate::run_record::Outcome::Failed, &format!("{key}: queue of {QUEUE_MAX} waiting messages is full"));
                 let _ = journal.mark_handled(old.inbound, now_ms()).await;
             }
+        }};
+    }
+    macro_rules! defer_retry {
+        ($job:expr, $reason:expr) => {{
+            let delay_ms = (ADMISSION_RETRY_MS << $job.admission_retries.min(5)).min(5_000);
+            let reason_owned = $reason;
+            let reason: &str = reason_owned.as_ref();
+            if !reason.is_empty() {
+                println!("[chat] {key} {reason}");
+            }
+            if let Err(error) = journal.requeue_unsubmitted($job.inbound.clone(), now_ms()).await {
+                println!("[chat] ❌ {key} 事件状态写入失败：{error}");
+            }
+            #[cfg(test)]
+            if let Some(ref counter) = defer_counter {
+                counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            $job.admission_retries = $job.admission_retries.saturating_add(1);
+            switch_retry = Some((crate::parity_clock::now_ms().saturating_add(delay_ms), $job));
         }};
     }
     loop {
@@ -1643,15 +1859,21 @@ async fn worker(
         let cfg = match context.load_config() {
             Ok(cfg) => cfg,
             Err(error) => {
-                println!("[chat] ❌ {key} 读取配置失败：{error}");
-                let _ = journal.mark_handled(job.inbound, now_ms()).await;
+                defer_retry!(job, format!("❌ 读取配置失败，稍后重试：{error}"));
                 continue;
             }
         };
-        if let Some(reason) = stale_job(&context, &cfg, &key, &job) {
-            println!("[chat] {key} {}", if reason.is_empty() { "模式或权限已变化，丢弃排队的指令" } else { reason });
-            let _ = journal.mark_handled(job.inbound, now_ms()).await;
-            continue;
+        match stale_job(&context, &cfg, &key, &job) {
+            JobCheck::Valid => {}
+            JobCheck::Stale(reason) => {
+                println!("[chat] {key} {}", if reason.is_empty() { "模式或权限已变化，丢弃排队的指令" } else { reason });
+                let _ = journal.mark_handled(job.inbound, now_ms()).await;
+                continue;
+            }
+            JobCheck::Defer(reason) => {
+                defer_retry!(job, reason);
+                continue;
+            }
         }
         if engine.is_none() {
             match TurnEngine::new(&context, &cfg, true) {
@@ -1671,32 +1893,53 @@ async fn worker(
         let epoch = Job {
             prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(),
             owner: job.owner, resets: job.resets, mode_stamp: job.mode_stamp.clone(),
-            admission_retries: 0,
+            admission: job.admission.clone(), admission_retries: 0,
         };
         let before_turn: Box<dyn FnOnce() -> Option<String> + Send> = Box::new(move || {
             let cfg = match check_context.load_config() {
                 Ok(cfg) => cfg,
-                Err(_) => return Some("读取配置失败，丢弃排队的指令".to_string()),
+                Err(_) => {
+                    return Some(format!(
+                        "{}读取配置失败，稍后重试",
+                        crate::turn_engine::ADMISSION_DEFERRED_PREFIX
+                    ))
+                }
             };
-            stale_job(&check_context, &cfg, &check_key, &epoch)
-                .map(|reason| if reason.is_empty() { "模式或权限已变化，丢弃排队的指令" } else { reason }.to_string())
+            match stale_job(&check_context, &cfg, &check_key, &epoch) {
+                JobCheck::Valid => None,
+                JobCheck::Stale(reason) => Some(
+                    if reason.is_empty() {
+                        "模式或权限已变化，丢弃排队的指令"
+                    } else {
+                        reason
+                    }
+                    .to_string(),
+                ),
+                JobCheck::Defer(reason) => Some(format!(
+                    "{}{reason}",
+                    crate::turn_engine::ADMISSION_DEFERRED_PREFIX
+                )),
+            }
         });
         let outcome = engine
-            .run(TurnRequest {
-                key: key.clone(),
-                reason: "chat".into(),
-                inbound: job.inbound.clone(),
-                prompt_refs: Vec::new(),
-                cfg: cfg.clone(),
-                control: TurnControl::default_harness(),
-                payload: TurnPayload::Chat {
-                    prompt: job.prompt.clone(),
-                    mode: job.mode_stamp.mode,
-                    media: job.media.clone(),
-                    ack: job.ack.clone(),
-                    before_turn: Some(before_turn),
+            .run_admitted(
+                TurnRequest {
+                    key: key.clone(),
+                    reason: "chat".into(),
+                    inbound: job.inbound.clone(),
+                    prompt_refs: Vec::new(),
+                    cfg: cfg.clone(),
+                    control: TurnControl::default_harness(),
+                    payload: TurnPayload::Chat {
+                        prompt: job.prompt.clone(),
+                        mode: job.mode_stamp.mode,
+                        media: job.media.clone(),
+                        ack: job.ack.clone(),
+                        before_turn: Some(before_turn),
+                    },
                 },
-            })
+                job.admission.clone(),
+            )
             .await;
         match outcome.disposition {
             TurnDisposition::Completed { .. } => println!("[chat] {key} 回合完成"),
@@ -1725,17 +1968,30 @@ async fn worker(
                     | FailureAttribution::PolicyRefusal { summary } => summary.as_str(),
                     FailureAttribution::BridgeFailure { message } => message.as_str(),
                     FailureAttribution::AdmissionChanged => crate::turn_engine::ADMISSION_CHANGED,
+                    FailureAttribution::AdmissionDeferred(message) => message.as_str(),
                 };
                 println!("[chat] ❌ {key} 回合失败：{error}");
-                if matches!(attribution, FailureAttribution::AdmissionChanged)
-                    && job.admission_retries < ADMISSION_RETRY_CAP
-                {
-                    if let Err(error) = journal.requeue_unsubmitted(job.inbound.clone(), now_ms()).await {
-                        println!("[chat] ❌ {key} 事件状态写入失败：{error}");
+                match &attribution {
+                    FailureAttribution::AdmissionDeferred(_) => {
+                        defer_retry!(job, "");
+                        continue;
                     }
-                    job.admission_retries += 1;
-                    switch_retry = Some((crate::parity_clock::now_ms().saturating_add(ADMISSION_RETRY_MS), job));
-                    continue;
+                    FailureAttribution::AdmissionChanged
+                        if job.admission_retries < ADMISSION_RETRY_CAP =>
+                    {
+                        if let Err(error) =
+                            journal.requeue_unsubmitted(job.inbound.clone(), now_ms()).await
+                        {
+                            println!("[chat] ❌ {key} 事件状态写入失败：{error}");
+                        }
+                        job.admission_retries += 1;
+                        switch_retry = Some((
+                            crate::parity_clock::now_ms().saturating_add(ADMISSION_RETRY_MS),
+                            job,
+                        ));
+                        continue;
+                    }
+                    _ => {}
                 }
                 // Model errors, refusals and confirmed interaction closures already told the owner.
                 if let FailureAttribution::BridgeFailure { message } = &attribution {
@@ -1822,14 +2078,14 @@ mod tests {
         let key = "group:42";
         let job = |resets: Option<usize>, mode_stamp| Job {
             prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), owner: false, resets, mode_stamp,
-            admission_retries: 0,
+            admission: None, admission_retries: 0,
         };
         let stamp = crate::social_state::mode_stamp(&context).unwrap();
-        assert_eq!(stale_job(&context, &cfg, key, &job(Some(0), stamp.clone())), None, "a current job runs");
+        assert_eq!(stale_job(&context, &cfg, key, &job(Some(0), stamp.clone())), JobCheck::Valid, "a current job runs");
         let queued = job(Some(0), stamp.clone());
         let mode_file = root.join("data/mode.json");
         std::fs::write(&mode_file, r#"{ "closedAgentPreset": "other", "mode": "chatonly", "revision": "" }"#).unwrap();
-        assert_eq!(stale_job(&context, &cfg, key, &queued), None, "alias-only writes preserve queued work");
+        assert_eq!(stale_job(&context, &cfg, key, &queued), JobCheck::Valid, "alias-only writes preserve queued work");
         let target = mode_file.clone();
         crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move |_| {
@@ -1838,8 +2094,8 @@ mod tests {
         });
         let verdict = stale_job(&context, &cfg, key, &queued);
         crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
-        assert_eq!(verdict, None, "one decision uses a single validated document");
-        assert!(stale_job(&context, &cfg, key, &queued).is_some(), "a switch back ends the queued epoch");
+        assert_eq!(verdict, JobCheck::Valid, "one decision uses a single validated document");
+        assert!(matches!(stale_job(&context, &cfg, key, &queued), JobCheck::Stale(_)), "a switch back ends the queued epoch");
         std::fs::write(&mode_file, r#"{"mode":"chat"}"#).unwrap();
         let unproven = [
             ("no reset count at dispatch", stale_job(&context, &cfg, key, &job(None, stamp.clone()))),
@@ -1854,9 +2110,9 @@ mod tests {
         let unreadable = stale_job(&context, &cfg, key, &job(Some(0), stamp));
         std::fs::remove_dir_all(&root).unwrap();
         for (case, verdict) in unproven {
-            assert!(verdict.is_some(), "{case}: the job ran without a provable epoch");
+            assert_ne!(verdict, JobCheck::Valid, "{case}: the job ran without a provable epoch");
         }
-        assert!(unreadable.is_some(), "an unreadable reset count let the queued job run");
+        assert!(matches!(unreadable, JobCheck::Defer(_)), "an unreadable reset count must defer rather than run: {unreadable:?}");
     }
 
     /// Ticket 24 second fix round (Codex 6): under `allowAllWhenEmpty` a first-contact conversation
@@ -1881,7 +2137,7 @@ mod tests {
             prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), owner: false,
             resets: crate::turn_ledger::reset_count(&context, key).ok(),
             mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
-            admission_retries: 0,
+            admission: None, admission_retries: 0,
         };
         let (status, reply) = crate::console::admin_request(&context, "POST", "/api/whitelist", Some(&serde_json::json!({"allow": {"groups": [42]}, "confirm": true})));
         assert_eq!(status, 200, "{reply}");
@@ -1894,7 +2150,7 @@ mod tests {
         let verdict = stale_job(&context, &cfg, key, &job);
         std::fs::remove_dir_all(&root).unwrap();
         assert!(regranted, "the undo restores allow-all");
-        assert!(verdict.is_some(), "a job queued before the narrowing ran after the re-grant");
+        assert!(matches!(verdict, JobCheck::Stale(_)), "a job queued before the narrowing ran after the re-grant: {verdict:?}");
     }
 
     #[test]
@@ -2005,7 +2261,7 @@ mod tests {
         assert_eq!(decide(&facts("/role  小鲸鱼 ", true)), Decision::Say(crate::persona_command::ROLE_RETIRED.into()));
         assert_eq!(decide(&facts("/role 没有", true)), Decision::Say(crate::persona_command::ROLE_RETIRED.into()));
         assert_eq!(decide(&facts("/roles", true)), Decision::Forward, "only `/role` and `/role <name>` are commands");
-        assert_eq!(decide(&facts("/model", true)), Decision::Forward, "other slash text goes to DSH");
+        assert_eq!(decide(&facts("/model", true)), Decision::Forward, "other owner slash text reaches the model");
         assert_eq!(decide(&facts("/update 一下进度", true)), Decision::Forward, "only the whole-message update forms are commands");
         for slash in ["/reset", "/status", "/silent", "/role 小鲸鱼", "/model", "/update", "/usr/bin/env"] {
             assert_eq!(decide(&facts(slash, false)), Decision::Ignore("member-slash"), "{slash}: a member's slash text is dropped, not forwarded");
@@ -2042,7 +2298,7 @@ mod tests {
             }
         }
         for text in ["/usr/bin/env", "/resetting the router", "/status page is down", "/roles", "/model", "  /reset"] {
-            assert_eq!(decide(&facts(text, true)), Decision::Forward, "owner slash text goes on to DSH: {text}");
+            assert_eq!(decide(&facts(text, true)), Decision::Forward, "owner slash text reaches the model: {text}");
         }
         for text in slash {
             assert_eq!(decide(&facts(text, false)), Decision::Ignore("member-slash"), "a member never runs or forwards {text}");
@@ -2694,6 +2950,291 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verbatim_silent_chatonly_uses_mimic_floor_and_preserves_media_and_idless_replay() {
+        use crate::harness::store::verbatim::read::Reader;
+        let (root, context, journal) =
+            t249_setup_runtime("verbatim", "chatonly", json!({}), "http://127.0.0.1:1");
+        let cfg = context.load_config().unwrap();
+        let key = "group:420042";
+        std::fs::write(
+            root.join("data/social-v2.json"),
+            json!({"conversations":{key:{"lastUnreadSeq":38}}}).to_string(),
+        )
+        .unwrap();
+        crate::social_state::write_role_state(&context, None, "silent").unwrap();
+        let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        let inb = Inbound {
+            mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
+            kind: "group",
+            id: 420042,
+            user_id: 1001,
+            self_id: 9001,
+            card: "card".into(),
+            nickname: "name".into(),
+            message_id: None,
+            message: json!([{"type":"image","data":{}},{"type":"face","data":{"id":13}}]),
+        };
+        for _ in 0..2 {
+            let event = crate::inbound::event_key(key, "message", None, "same");
+            journal
+                .record_received(event.clone(), key.into(), "{}".into(), now_ms())
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                assert!(matches!(
+                    hub.handle(&cfg, &inb, &event).await.unwrap(),
+                    Outcome::Done
+                ));
+            }
+        }
+        assert!(hub.workers.is_empty());
+        let window = Reader::open(&context, key, &cfg)
+            .unwrap()
+            .range(39, 40, 20)
+            .unwrap();
+        assert_eq!(
+            window.messages.len(),
+            2,
+            "silent media arrivals belong to chat history"
+        );
+        assert_eq!(window.messages[0].seq, 39);
+        assert_eq!(window.messages[0].sender, "card");
+        assert_eq!(window.messages[0].text, "[图片][表情13]");
+        assert_eq!(window.messages[1].seq, 40);
+        assert!(window.messages[1].message_id.is_none());
+        assert!(journal.run(|j| j.replayable()).await.unwrap().is_empty());
+        drop(hub);
+        drop(journal);
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"mimic"}"#).unwrap();
+        let reopened = RuntimeContext::from_root(&root).unwrap();
+        let seq = crate::social_state::record_reserved2_incoming(
+            &reopened,
+            &cfg,
+            key,
+            "next",
+            json!({"text":"new","userId":"1001","time":41}),
+        )
+        .unwrap();
+        assert_eq!(seq, 41);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn verbatim_quote_checks_every_scope_before_render_and_cache() {
+        use crate::onebot::{MemoryOneBot, MemoryReply};
+        for mode in ["chatonly", "mimic"] {
+            let (root, context, journal) =
+                t249_setup_runtime("quote-scope", mode, json!({}), "http://127.0.0.1:1");
+            let mem = MemoryOneBot::new();
+            let mut lookups = Lookups::new(&context, OneBot::in_memory(mem.clone()));
+            for (index, (kind, mut row, allowed)) in [
+                (
+                    "private",
+                    json!({"user_id":9001,"target_id":43,"sender":{"user_id":9001}}),
+                    false,
+                ),
+                ("private", json!({"user_id":9001}), false),
+                (
+                    "private",
+                    json!({"user_id":42,"sender":{"user_id":43}}),
+                    false,
+                ),
+                (
+                    "private",
+                    json!({"userId":42,"self_id":9001,"targetId":43}),
+                    false,
+                ),
+                ("private", json!({"user_id":42,"self_id":9002}), false),
+                ("private", json!({"user_id":42,"groupId":42}), false),
+                (
+                    "private",
+                    json!({"user_id":42,"message_type":"group"}),
+                    false,
+                ),
+                ("private", json!({"user_id":42,"messageId":77}), false),
+                ("group", json!({"group_id":42,"groupId":43}), false),
+                (
+                    "group",
+                    json!({"groupId":42,"userId":1001,"sender":{"user_id":1002}}),
+                    false,
+                ),
+                (
+                    "group",
+                    json!({"groupId":42,"messageType":"private"}),
+                    false,
+                ),
+                (
+                    "private",
+                    json!({"user_id":9001,"target_id":42,"sender":{"userId":9001}}),
+                    true,
+                ),
+                ("private", json!({"userId":42,"targetId":9001}), true),
+                ("private", json!({"sender":{"user_id":42}}), true),
+                ("group", json!({"user_id":9001,"groupId":42}), true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = (index + 10).to_string();
+                row["message_id"] = json!(id);
+                row["message"] = json!([{"type":"text","data":{"text":"protected quote"}}]);
+                mem.push_reply("get_msg", MemoryReply::Ok(row));
+                for _ in 0..2 {
+                    let mut resolver = GroupResolver {
+                        lookups: &mut lookups,
+                        group: None,
+                        kind: kind.into(),
+                        conv: "42".into(),
+                        self_id: 9001,
+                    };
+                    let rendered = segments_to_text(
+                        &json!([{"type":"reply","data":{"id":id}}]),
+                        &mut resolver,
+                        true,
+                    );
+                    assert_eq!(
+                        rendered.contains("protected quote"),
+                        allowed,
+                        "{mode} case {index}"
+                    );
+                }
+                assert_eq!(mem.count("get_msg"), index + 1);
+            }
+            drop(journal);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn verbatim_quote_rejects_numeric_aliases_before_lookup() {
+        use crate::onebot::{MemoryOneBot, MemoryReply};
+        let (root, context, journal) =
+            t249_setup_runtime("quote-alias", "chatonly", json!({}), "http://127.0.0.1:1");
+        let mem = MemoryOneBot::new();
+        mem.set_default_reply(
+            "get_msg",
+            MemoryReply::Ok(json!({"message_id":8,"group_id":42,"user_id":9001})),
+        );
+        let mut lookups = Lookups::new(&context, OneBot::in_memory(mem.clone()));
+        for id in [
+            "08",
+            " 8",
+            "8 ",
+            "+8",
+            "-0",
+            "8.0",
+            "8e0",
+            &i64::MIN.to_string(),
+            &i64::MAX.to_string(),
+        ] {
+            assert!(
+                lookups.reply_info("group", "42", id, 9001).is_none(),
+                "unexpected alias"
+            );
+        }
+        assert!(mem.calls().is_empty());
+        assert!(lookups.reply_info("group", "42", "8", 9001).is_some());
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn verbatim_quoted_reply_masks_credentials_before_utf16_preview_and_cache() {
+        let (root, context, journal) =
+            t249_setup_runtime("quoted-secret", "mimic", json!({}), "http://127.0.0.1:1");
+        let cfg = context.load_config().unwrap();
+        let mut hub = Hub::new(&context, journal, &cfg, None).unwrap();
+        let mem = crate::onebot::MemoryOneBot::new();
+        let card = "fixture-token-t249";
+        mem.push_reply(
+            "get_msg",
+            crate::onebot::MemoryReply::Ok(json!({
+                "group_id":420042,
+                "sender":{"card":card,"user_id":42},
+                "message":[{"type":"text","data":{"text":format!("{} {card}", "甲".repeat(192))}}]
+            })),
+        );
+        hub.lookups.ob = OneBot::in_memory(mem.clone());
+        let replies = (0..2)
+            .map(|_| {
+                hub.lookups
+                    .reply_info("group", "420042", "8", 9001)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        drop(hub);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(mem.count("get_msg"), 1);
+        for reply in replies {
+            assert!(
+                reply.text.contains('甲') && !reply.text.contains("fixture"),
+                "quote clipped before masking"
+            );
+            assert!(!reply.sender.contains(card));
+        }
+    }
+
+    #[tokio::test]
+    async fn verbatim_clear_rejects_stale_cached_quote_without_recontacting_the_gateway() {
+        let (root, context, journal) =
+            t249_setup_runtime("verbatim-cache", "mimic", json!({}), "http://127.0.0.1:1");
+        let cfg = context.load_config().unwrap();
+        let key = "group:420042";
+        let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        let mem = crate::onebot::MemoryOneBot::new();
+        hub.lookups.ob = OneBot::in_memory(mem.clone());
+        crate::social_state::record_reserved2_incoming(
+            &context,
+            &cfg,
+            key,
+            "first",
+            json!({"messageId":"8","userId":"42","text":"river","time":42}),
+        )
+        .unwrap();
+        hub.lookups.replies.insert(
+            format!("{key}:9001:8"),
+            (
+                Some(ReplyInfo {
+                    sender: "member".into(),
+                    text: "river".into(),
+                    user_id: Some("42".into()),
+                }),
+                Instant::now(),
+            ),
+        );
+        assert_eq!(
+            hub.lookups
+                .reply_info("group", "420042", "8", 9001)
+                .unwrap()
+                .text,
+            "river"
+        );
+        let (status, body) = crate::console::admin_request(
+            &context,
+            "POST",
+            "/api/session/clear-history",
+            Some(&json!({"key":key,"confirm":true})),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            hub.lookups
+                .reply_info("group", "420042", "8", 9001)
+                .is_none(),
+            "a cache hit must recheck the clear boundary"
+        );
+        assert!(hub
+            .lookups
+            .reply_info("group", "420042", "9", 9001)
+            .is_none());
+        assert!(
+            mem.calls().is_empty(),
+            "retired or unknown old IDs cannot consult the gateway after clear"
+        );
+        drop(hub);
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
     async fn chat_ingress_cannot_adopt_a_new_mode_or_revision_during_handling() {
         let (root, context, journal) = t249_setup_runtime(
             "route-flip", "chat", json!({}), "http://127.0.0.1:1",
@@ -2801,7 +3342,7 @@ mod tests {
             Outcome::Dispatched { plain, .. } => {
                 assert_eq!(plain, "[语音转文字] 你是不是真人 SECRET249 BLACKLIST249");
             }
-            Outcome::Done => panic!("expected Dispatched outcome"),
+            Outcome::Pending(_) | Outcome::Done => panic!("expected Dispatched outcome"),
         }
         assert!(
             prompts[0].contains("[语音转文字] 你是不是【已隐藏】 【已隐藏】 【已隐藏】"),
@@ -2879,7 +3420,7 @@ mod tests {
 
         match outcome {
             Outcome::Dispatched { plain, .. } => assert_eq!(plain, "[语音转文字] 帮我查一下今天日程"),
-            Outcome::Done => panic!("expected Dispatched outcome"),
+            Outcome::Pending(_) | Outcome::Done => panic!("expected Dispatched outcome"),
         }
         assert!(
             prompts[0].contains("【管理员】[语音转文字] 帮我查一下今天日程"),
@@ -2939,7 +3480,7 @@ mod tests {
 
         match outcome {
             Outcome::Dispatched { plain, .. } => assert_eq!(plain, "[语音]"),
-            Outcome::Done => panic!("expected Dispatched outcome"),
+            Outcome::Pending(_) | Outcome::Done => panic!("expected Dispatched outcome"),
         }
         assert!(prompts[0].contains("tester：[语音]"), "opted-out prompt must keep [语音]: {}", prompts[0]);
         assert_eq!(stt_calls, 0, "opted-out conversation must never call helper");
@@ -3020,7 +3561,9 @@ mod tests {
 
             match outcome {
                 Outcome::Dispatched { plain, .. } => assert_eq!(plain, "[语音]", "{label}"),
-                Outcome::Done => panic!("{label}: expected Dispatched outcome"),
+                Outcome::Pending(_) | Outcome::Done => {
+                    panic!("{label}: expected Dispatched outcome")
+                }
             }
             assert!(prompts[0].contains("tester：[语音]"), "{label}: prompt must fall back to [语音]: {}", prompts[0]);
         }
@@ -3101,7 +3644,7 @@ mod tests {
         for (tag, outcome) in [("first", first), ("replay", replay)] {
             match outcome {
                 Outcome::Dispatched { plain, .. } => assert_eq!(plain, "[语音转文字] 重放只转写一次", "{tag}"),
-                Outcome::Done => panic!("{tag}: expected Dispatched"),
+                Outcome::Pending(_) | Outcome::Done => panic!("{tag}: expected Dispatched"),
             }
         }
         assert!(prompts1[0].contains("[语音转文字] 重放只转写一次"));
@@ -3248,7 +3791,7 @@ mod tests {
 
         match outcome {
             Outcome::Dispatched { plain, .. } => assert_eq!(plain, "[语音转文字] /reset /approve rem-1 我想死"),
-            Outcome::Done => panic!("voice transcript starting with /reset /approve must dispatch, not run command"),
+            Outcome::Pending(_) | Outcome::Done => panic!("voice transcript starting with /reset /approve must dispatch, not run command"),
         }
         assert!(prompts[0].contains("[语音转文字] /reset /approve rem-1 我想死"), "{}", prompts[0]);
         assert!(
@@ -3290,16 +3833,17 @@ mod tests {
             owner: false,
             resets: crate::turn_ledger::reset_count(&context, key).ok(),
             mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
+            admission: None,
             admission_retries: 0,
         };
-        assert_eq!(stale_job(&context, &cfg, key, &job), None);
+        assert_eq!(stale_job(&context, &cfg, key, &job), JobCheck::Valid);
         let now = crate::parity_clock::now_ms();
         crate::group_mute::apply_at(&context, key, crate::group_mute::Change::Learned, None, now)
             .unwrap();
         let verdict = stale_job(&context, &cfg, key, &job);
         let _ = std::fs::remove_dir_all(&root);
         assert!(
-            verdict.is_some(),
+            matches!(verdict, JobCheck::Stale(_)),
             "armed/queued chat job must drop once the group is muted"
         );
     }
@@ -3552,5 +4096,163 @@ mod tests {
             assert_eq!(mem.count("send_group_forward_msg"), 0);
             assert_eq!(mem.count("send_group_msg"), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn wave_d_quote_cache_separates_self_id() {
+        use crate::onebot::{MemoryOneBot, MemoryReply};
+        let (root, context, journal) =
+            t249_setup_runtime("quote-self-id", "chatonly", json!({}), "http://127.0.0.1:1");
+        let mem = MemoryOneBot::new();
+        mem.push_reply(
+            "get_msg",
+            MemoryReply::Ok(json!({
+                "message_id": 8,
+                "user_id": 9001,
+                "target_id": 42,
+                "sender": {"user_id": 9001},
+                "message": [{"type": "text", "data": {"text": "bot1 quote"}}]
+            })),
+        );
+        mem.push_reply(
+            "get_msg",
+            MemoryReply::Ok(json!({
+                "message_id": 8,
+                "user_id": 9001,
+                "target_id": 42,
+                "sender": {"user_id": 9001},
+                "message": [{"type": "text", "data": {"text": "bot1 quote"}}]
+            })),
+        );
+        let mut lookups = Lookups::new(&context, OneBot::in_memory(mem.clone()));
+        assert!(lookups.reply_info("private", "42", "8", 9001).is_some());
+        assert!(
+            lookups.reply_info("private", "42", "8", 9002).is_none(),
+            "changing self_id must not reuse another bot identity's cached quote"
+        );
+        assert_eq!(mem.count("get_msg"), 2);
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn s3_transient_deferrals_stay_open_and_recover_without_settling() {
+        let model = t249_start_fake_model();
+        let (root, context, journal) =
+            t249_setup_runtime("s3-reset-defer", "chat", json!({}), &model.url);
+        let cfg = context.load_config().unwrap();
+        let mode_stamp = crate::social_state::mode_stamp(&context).unwrap();
+
+        // Part A: reset_count read failure without prior admission keeps inbound open as Pending.
+        let inbound_pending = "private:8808|message:s3-reset-err".to_string();
+        journal
+            .record_received(
+                inbound_pending.clone(),
+                "private:8808".into(),
+                "{}".into(),
+                now_ms(),
+            )
+            .await
+            .unwrap();
+        std::fs::write(root.join("data/turn-ledger.jsonl"), b"{broken").unwrap();
+        let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        let inb_a = Inbound {
+            mode_stamp: mode_stamp.clone(),
+            kind: "private",
+            id: 8808,
+            user_id: 8808,
+            self_id: 9001,
+            card: String::new(),
+            nickname: "owner".into(),
+            message_id: Some("s3-a".into()),
+            message: json!([{"type": "text", "data": {"text": "hello"}}]),
+        };
+        let outcome = hub.handle(&cfg, &inb_a, &inbound_pending).await.unwrap();
+        assert!(
+            matches!(outcome, Outcome::Pending(_)),
+            "reset_count failure without admission must stay Pending: {outcome:?}"
+        );
+        let replayable_after_pending = journal.run(|j| Ok(j.replayable().unwrap())).await.unwrap();
+        assert!(
+            replayable_after_pending
+                .iter()
+                .any(|item| item.event_key == inbound_pending),
+            "pending inbound must remain open in journal"
+        );
+        drop(hub);
+        std::fs::remove_file(root.join("data/turn-ledger.jsonl")).unwrap();
+
+        // Part B: transient JobCheck::Defer in worker survives >3 retry cycles without mark_handled
+        // and recovers once mode.json heals.
+        let inbound_defer = "private:8808|message:s3-worker-defer".to_string();
+        journal
+            .record_received(
+                inbound_defer.clone(),
+                "private:8808".into(),
+                "{}".into(),
+                now_ms(),
+            )
+            .await
+            .unwrap();
+        let defers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker_with_defer_counter(
+            context.clone(),
+            journal.clone(),
+            "private:8808".to_string(),
+            rx,
+            None,
+            Some(defers.clone()),
+        ));
+        std::fs::write(root.join("data/mode.json"), "{broken").unwrap();
+        tx.send(Job {
+            prompt: Prompt {
+                sender: Some("owner".into()),
+                text: "retry me cleanly".into(),
+                ..Prompt::default()
+            },
+            media: Vec::new(),
+            ack: None,
+            inbound: vec![inbound_defer.clone()],
+            owner: true,
+            resets: Some(0),
+            mode_stamp,
+            admission: None,
+            admission_retries: 0,
+        })
+        .unwrap();
+
+        // Directly observe >= 4 deferrals (past ADMISSION_RETRY_CAP == 3) while keeping the event open.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let k = inbound_defer.clone();
+            let stage = journal.run(move |j| j.stage_of(&k)).await.unwrap();
+            assert!(
+                matches!(stage.as_deref(), Some("received") | Some("processing")),
+                "transient deferrals past 3 cycles must stay open instead of mark_handled: {stage:?}"
+            );
+            assert!(
+                model.prompts.lock().unwrap().is_empty(),
+                "deferred job must not reach model before mode.json recovers"
+            );
+            if defers.load(std::sync::atomic::Ordering::Acquire) >= 4 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for >= 4 transient deferrals (observed {})",
+                defers.load(std::sync::atomic::Ordering::Acquire)
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        std::fs::write(root.join("data/mode.json"), json!({"mode": "chat"}).to_string()).unwrap();
+        let prompts =
+            t249_wait_prompt_and_settled(&journal, &model.prompts, 1, &inbound_defer).await;
+        assert_eq!(prompts.len(), 1);
+        drop(tx);
+        let _ = worker_handle.await;
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

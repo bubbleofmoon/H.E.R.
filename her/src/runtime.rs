@@ -96,6 +96,8 @@ pub struct RuntimeContext {
     config: Option<Value>,
     pub(crate) browser_anchors: std::sync::Arc<crate::console_auth::BrowserAnchors>,
     pub(crate) console_authority: Option<crate::console_auth::ConsoleAuthority>,
+    /// Only the shadow evaluator can construct this binding for its throwaway runtime.
+    pub(crate) shadow: Option<std::sync::Arc<crate::eval::shadow::ShadowCapture>>,
     /// Only an offline persona evaluator can attach a disposable scenario.
     pub(crate) scenario: Option<std::sync::Weak<crate::faithfulness::ScenarioContext>>,
     #[cfg(test)]
@@ -391,6 +393,7 @@ impl RuntimeContext {
             config: None,
             browser_anchors: Default::default(),
             console_authority: None,
+            shadow: None,
             scenario: None,
             #[cfg(test)]
             test_one_shots: Default::default(),
@@ -478,6 +481,7 @@ impl RuntimeContext {
     pub(crate) fn refreshed(&self) -> Result<Self, &'static str> {
         let mut next = Self::from_root(self.runtime_root())?;
         next.console_port = self.console_port;
+        next.shadow = self.shadow.clone();
         next.scenario = self.scenario.clone();
         #[cfg(test)]
         {

@@ -313,7 +313,7 @@ fn ticket17_new_database_and_failed_index_write_are_atomic() {
     let args = json!({"key":"group:101","token":"group-token","content":"first-memory"});
     crate::mcp::call_tool("memory_write", &args, &context).unwrap();
     assert!(
-        crate::mcp::call_tool("memory_index", &args, &context)
+        crate::mcp::call_tool("memory_search", &json!({"key":"group:101","token":"group-token","directory":true}), &context)
             .unwrap()
             .contains("共 1 条")
     );
@@ -529,7 +529,6 @@ fn recall_wake_fixture(label: &str) -> (FixtureRoot, RuntimeContext, Value, rusq
         "unread":[{"seq":1,"sender":"甲","userId":"1001","text":"deepseek-v4.1-flash v0.2.1","time":1_000,"isSelf":false}],
         "recentMessages":[],"wakeConfig":{"mode":"diving","infinite":true,"confirmedAt":1,"triggers":{"atMention":true}}}}});
     context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
-    crate::session_map::bind(&context, key, "sid-148", None).unwrap();
     let mut allowed = context.load_config().unwrap();
     allowed["allow"]["groups"] = json!([101]);
     context.write_atomic(RuntimeArea::Config, "config.json", allowed.to_string().as_bytes()).unwrap();
@@ -552,7 +551,7 @@ fn recall_hits(conn: &rusqlite::Connection) -> i64 {
 
 #[test]
 fn a_wake_whose_snapshot_cannot_be_fetched_counts_no_recall_hit() {
-    let (_root, context, _state, conn, cfg) = recall_wake_fixture("dsh recall snapshot failure");
+    let (_root, context, _state, conn, cfg) = recall_wake_fixture("harness recall snapshot failure");
     let failing = crate::briefing::InMemoryWakeSnapshot::fixed(Err("wake snapshot unavailable".into()));
     let error = crate::briefing::assemble_test_wake(&crate::briefing::WakeRequest {
         context: &context,
@@ -576,8 +575,8 @@ fn a_wake_whose_snapshot_cannot_be_fetched_counts_no_recall_hit() {
 }
 
 #[test]
-fn the_dsh_wake_delivers_the_recall_the_preview_shows_and_counts_a_hit_only_when_delivered() {
-    let (_root, context, state, conn, _) = recall_wake_fixture("dsh recall delivery");
+fn the_harness_wake_delivers_the_recall_the_preview_shows_and_counts_a_hit_only_when_delivered() {
+    let (_root, context, state, conn, _) = recall_wake_fixture("harness recall delivery");
     let cfg = context.load_config().unwrap();
     let key = RECALL_KEY;
     let st = &state["conversations"][key];
@@ -588,67 +587,56 @@ fn the_dsh_wake_delivers_the_recall_the_preview_shows_and_counts_a_hit_only_when
     let preview = crate::prompt::recall_block_with_runtime(&context, &cfg, st, key);
     assert!(preview.contains("评测记录"), "{preview}");
     assert_eq!(preview.matches("\n- [推断·fact").count(), 1, "relatedTopK is honoured: {preview}");
-    // Rendering (the preview and the compatibility render that precedes a delivery) counts nothing.
-    let _ = crate::prompt::build_with_runtime(&context, key, "atMention", "bot", "9001");
     assert_eq!(recall_hits(&conn), 0, "reading recall for preview or for a later delivery is not a use");
 
     let w = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-148", "").unwrap();
     let (delivered, recalled) = (w.text, w.recalled);
     assert!(delivered.contains(preview.trim_end()), "the wake carries exactly the previewed recall:\n{delivered}");
     assert_eq!(recalled.len(), 1, "the ids of the one memory sent are returned");
-    assert_eq!(recall_hits(&conn), 0, "preparing the wake counts nothing: DSH has not accepted it");
+    assert_eq!(recall_hits(&conn), 0, "preparing the wake counts nothing: Harness has not accepted it");
     crate::prompt::record_recall_hits(&context, &recalled);
     assert_eq!(recall_hits(&conn), 1, "delivery counts one hit for the one memory sent");
 }
 
 #[test]
 fn a_session_generation_never_receives_the_same_recalled_memory_twice() {
-    let (_root, context, _state, conn, cfg) = recall_wake_fixture("dsh recall no repeat");
+    let (_root, context, _state, conn, cfg) = recall_wake_fixture("harness recall no repeat");
     let key = RECALL_KEY;
-    let accept = |rpc: &str, seq: i64| {
-        crate::prompt::deliver_test_wake(&context, key, "sid-148", "epoch-148", rpc, seq).unwrap();
-    };
     let wake = |rpc: &str| {
-        let w = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", rpc, "").unwrap();
-        (w.text, w.recalled)
+        crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", rpc, "").unwrap()
     };
-    let (_, unaccepted) = wake("rpc-1");
-    assert_eq!(unaccepted.len(), 1, "relatedTopK is 1");
-    // A wake DSH never accepted holds nothing back: the next wake carries the same memory.
-    let (first_text, first) = wake("rpc-1b");
-    assert_eq!(first, unaccepted, "an unaccepted recall is carried again");
-    accept("rpc-1b", 1);
-    let (second_text, second) = wake("rpc-2");
-    assert_eq!(second.len(), 1, "the other matching memory is next");
-    assert_ne!(first, second, "an installed recall is not repeated in the generation");
+    let unaccepted = wake("rpc-1");
+    assert_eq!(unaccepted.recalled.len(), 1, "relatedTopK is 1");
+    let first = wake("rpc-1b");
+    assert_eq!(first.recalled, unaccepted.recalled, "an unaccepted recall is carried again");
+    crate::prompt::deliver_test_wake(&context, &first, 1);
+    let second = wake("rpc-2");
+    assert_eq!(second.recalled.len(), 1, "the other matching memory is next");
+    assert_ne!(first.recalled, second.recalled, "an installed recall is not repeated in the generation");
     let which = |text: &str| ["评测记录一", "评测记录二"].iter().position(|mark| text.contains(mark));
-    assert!(which(&first_text).is_some() && which(&second_text).is_some() && which(&first_text) != which(&second_text),
-        "each wake renders a different memory:\n{first_text}\n{second_text}");
-    accept("rpc-2", 2);
-    let (_, third) = wake("rpc-3");
-    assert!(third.is_empty(), "both memories were delivered in this generation: {third:?}");
+    assert!(which(&first.text).is_some() && which(&second.text).is_some());
+    assert_ne!(which(&first.text), which(&second.text));
+    crate::prompt::deliver_test_wake(&context, &second, 2);
+    assert!(wake("rpc-3").recalled.is_empty(), "both memories were delivered in this generation");
     assert_eq!(recall_hits(&conn), 0, "preparing wakes counts nothing");
 
     // Compaction starts a new generation: the briefing is full again and the memories return.
-    crate::session_map::update_context(&context, key, "sid-148", "epoch-148", crate::briefing_delivery::next_generation).unwrap();
+    crate::prompt::update_test_briefing(&context, key, "epoch-148", crate::briefing_delivery::next_generation);
     let fresh = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-5", "").unwrap().recalled;
     assert_eq!(fresh.len(), 1, "a new generation recalls again");
 }
 
-fn accept_wake(context: &RuntimeContext, rpc: &str, seq: i64) {
-    crate::prompt::deliver_test_wake(context, RECALL_KEY, "sid-148", "epoch-148", rpc, seq).unwrap();
-}
-
 #[test]
 fn a_history_gap_refresh_within_a_generation_keeps_the_memories_already_carried() {
-    let (_root, context, _state, _conn, cfg) = recall_wake_fixture("dsh recall gap refresh");
+    let (_root, context, _state, _conn, cfg) = recall_wake_fixture("harness recall gap refresh");
     let key = RECALL_KEY;
-    let first = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-1", "").unwrap().recalled;
-    accept_wake(&context, "rpc-1", 1);
+    let first = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-1", "").unwrap();
+    crate::prompt::deliver_test_wake(&context, &first, 1);
+    let first = first.recalled;
     // A gap in the observed history demands a full briefing without starting a new generation.
-    crate::session_map::update_context(&context, key, "sid-148", "epoch-148", |r| {
+    crate::prompt::update_test_briefing(&context, key, "epoch-148", |r| {
         crate::briefing_delivery::history_gap(r, 5);
-    }).unwrap();
+    });
     let w2 = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-2", "").unwrap();
     let (text, second) = (w2.text, w2.recalled);
     assert!(text.contains("以下各节是本代会话的当前完整简报"), "the refresh is a full briefing:\n{text}");
@@ -659,24 +647,24 @@ fn a_history_gap_refresh_within_a_generation_keeps_the_memories_already_carried(
 
 #[test]
 fn the_console_preview_shows_what_the_next_wake_would_deliver_after_an_accepted_wake() {
-    let (_root, context, state, _conn, cfg) = recall_wake_fixture("dsh recall preview held");
+    let (_root, context, state, _conn, cfg) = recall_wake_fixture("harness recall preview held");
     let key = RECALL_KEY;
     let st = &state["conversations"][key];
     let which = |text: &str| ["评测记录一", "评测记录二"].iter().position(|mark| text.contains(mark));
     let before = crate::prompt::recall_block_with_runtime(&context, &cfg, st, key);
     assert!(which(&before).is_some(), "{before}");
-    let delivered = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-1", "").unwrap().text;
-    assert_eq!(which(&delivered), which(&before));
+    let delivered = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-1", "").unwrap();
+    assert_eq!(which(&delivered.text), which(&before));
     // Prepared but not accepted: the preview is unchanged.
     assert_eq!(which(&crate::prompt::recall_block_with_runtime(&context, &cfg, st, key)), which(&before));
-    accept_wake(&context, "rpc-1", 1);
+    crate::prompt::deliver_test_wake(&context, &delivered, 1);
     let after = crate::prompt::recall_block_with_runtime(&context, &cfg, st, key);
     assert!(which(&after).is_some() && which(&after) != which(&before), "the preview skips the memory the generation holds:\n{after}");
 }
 
 #[test]
 fn a_message_that_matches_no_memory_renders_no_recalled_memory() {
-    let (_root, context, state, _conn, cfg) = recall_wake_fixture("dsh recall unrelated");
+    let (_root, context, state, _conn, cfg) = recall_wake_fixture("harness recall unrelated");
     let key = RECALL_KEY;
     let mut st = state["conversations"][key].clone();
     st["unread"][0]["text"] = json!("今天中午吃什么好呢，想不出来");
@@ -840,11 +828,11 @@ fn hybrid_preview(context: RuntimeContext) -> String {
 fn hybrid_fixture_embeddings(texts: &[String]) -> Option<Vec<Vec<f32>>> {
     Some(texts.iter().map(|text| {
         let semantic_match = if text.contains(HYBRID_QUESTION) {
-            text.contains("青竹") && text.contains("天气") && !text.contains("阅读")
+            text.contains("青竹") && !text.contains("天气") && !text.contains("阅读")
         } else {
             text.contains("幼童遇到风暴")
         };
-        let mut vector = vec![0.0; 512];
+        let mut vector = vec![0.0; her_memory::MULTILINGUAL_E5_SMALL.dimensions];
         vector[if semantic_match { 0 } else { 1 }] = 1.0;
         vector
     }).collect())
@@ -966,7 +954,7 @@ fn hybrid_preview_retries_failed_load_after_model_files_change() {
     context
         .write_atomic(
             RuntimeArea::Resources,
-            "recall/bge-small-zh-v1.5/tokenizer.json",
+            "recall/multilingual-e5-small/tokenizer.json",
             b"new artifact",
         )
         .unwrap();

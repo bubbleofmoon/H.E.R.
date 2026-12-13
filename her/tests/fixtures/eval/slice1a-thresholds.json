@@ -15,7 +15,6 @@
     "maxIdentityDrops": 0,
     "maxUnexpectedDeferrals": 0,
     "maxDuplicateRecallsPerGen": 0,
-    "maxRecalledItemsPerTurn": 5,
-    "requireStrictRecallGainOverLegacy": true
+    "maxRecalledItemsPerTurn": 5
   }
 }

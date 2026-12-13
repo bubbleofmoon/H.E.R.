@@ -6,7 +6,7 @@ const GROUP: &str = "group:420042";
 const OLD_TOKEN: &str = "old-pending-token-abcdefghij";
 
 /// A selected reserved2 fixture runtime: `allow.groups` and `rollout.rustGroups` list `GROUP`, which has an agent
-/// token and a DSH mapping.
+/// token and a live session.
 fn admitted(label: &str) -> (FixtureRoot, RuntimeContext) {
     let (root, _) = fixture_runtime(label, "fixture-t192-pending-token-abcdefghij");
     let path = root.0.join("config/config.json");
@@ -20,12 +20,8 @@ fn admitted(label: &str) -> (FixtureRoot, RuntimeContext) {
         json!({"conversations": {GROUP: {"agentToken": OLD_TOKEN, "bootstrapSent": true}}}).to_string(),
     )
     .unwrap();
-    std::fs::write(
-        root.0.join("data/sessions.json"),
-        json!({"sessions": {GROUP: "dsh-old-session"}, "sessionPolicies": {GROUP: "[\"reserved2\",\"qq-chat-v2\",null]"}}).to_string(),
-    )
-    .unwrap();
     let context = RuntimeContext::from_root(&root.0).unwrap();
+    crate::harness::store::seed_session(&context, GROUP, "old-session", OLD_TOKEN);
     (root, context)
 }
 
@@ -84,7 +80,7 @@ fn t192_a_crash_between_the_write_and_the_revocation_is_finished_at_console_star
     assert_eq!((revoked, failures), (vec![GROUP.to_string()], Vec::<String>::new()));
     let rotated = conversation_token(&context, GROUP).unwrap();
     assert_ne!(rotated.as_deref(), Some(OLD_TOKEN), "the conversation token is rotated");
-    assert_eq!(crate::session_map::lookup(&context, GROUP).unwrap(), None, "the DSH mapping is retired");
+    assert_eq!(crate::social_state::live_sessions(&context).unwrap().remove(GROUP), None, "the active session is retired");
     assert!(pending(&root).is_empty(), "a finished revocation is no longer pending");
     // Running it again changes nothing.
     assert_eq!(
@@ -112,7 +108,7 @@ fn t192_a_whitelist_write_and_an_audit_undo_cut_off_after_their_write_are_finish
     let reply = conversation_scope_change(&context, "group:420043", "admit").expect("the next change applies");
     assert_eq!(reply["changed"], json!(["allow.groups", "rollout.rustGroups"]), "{reply}");
     assert_ne!(conversation_token(&context, GROUP).unwrap().as_deref(), Some(OLD_TOKEN), "the earlier revocation ran first");
-    assert_eq!(crate::session_map::lookup(&context, GROUP).unwrap(), None);
+    assert_eq!(crate::social_state::live_sessions(&context).unwrap().remove(GROUP), None);
     assert!(pending(&root).is_empty());
 
     // An audited admit, then its undo cut off after the restored configuration was written.
@@ -173,9 +169,9 @@ fn t192_a_crash_before_the_write_revokes_with_a_fresh_epoch_and_keeps_the_access
 fn t192_a_change_is_refused_while_an_earlier_revocation_cannot_finish() {
     let (root, context) = admitted("t192 refused");
     assert!(crash_after_write(&context, || conversation_scope_change(&context, GROUP, "remove")));
-    // A damaged session map stops the revocation: its mappings cannot be read or retired.
-    let sessions = root.0.join("data/sessions.json");
-    let mapping = std::fs::read(&sessions).unwrap();
+    // A damaged session inventory prevents recovery from claiming success.
+    let sessions = root.0.join("data/conversations.db");
+    let original = std::fs::read(&sessions).unwrap();
     std::fs::write(&sessions, "{ damaged").unwrap();
     let before = std::fs::read(root.0.join("config/config.json")).unwrap();
     let (status, reply) =
@@ -190,10 +186,10 @@ fn t192_a_change_is_refused_while_an_earlier_revocation_cannot_finish() {
     assert!(!failures.is_empty(), "console start reports the failure");
     assert_eq!(pending(&root).len(), 1);
     // Repaired, the next change finishes it first and then applies.
-    std::fs::write(&sessions, &mapping).unwrap();
+    std::fs::write(&sessions, &original).unwrap();
     let reply = conversation_scope_change(&context, GROUP, "admit").expect("the change applies once the revocation finished");
     assert_eq!(reply["changed"], json!(["allow.groups", "rollout.rustGroups"]), "{reply}");
-    assert_eq!(crate::session_map::lookup(&context, GROUP).unwrap(), None, "the earlier revocation retired the mapping first");
+    assert_eq!(crate::social_state::live_sessions(&context).unwrap().remove(GROUP), None, "the earlier revocation retired the session first");
     assert_ne!(conversation_token(&context, GROUP).unwrap().as_deref(), Some(OLD_TOKEN));
     assert!(pending(&root).is_empty());
     // A record file that is not a pending-revocation record refuses every access change.
@@ -287,7 +283,7 @@ fn stops(root: &FixtureRoot) -> Vec<Value> {
 
 #[test]
 fn t192_a_retired_session_stays_recorded_until_its_stop_finished() {
-    const SESSION: &str = "dsh-t192-recorded-stop";
+    const SESSION: &str = "old-session";
     struct LocalStopper(std::sync::atomic::AtomicBool);
     impl crate::social_state::SessionStopper for LocalStopper {
         fn stop_and_archive(
@@ -306,11 +302,6 @@ fn t192_a_retired_session_stays_recorded_until_its_stop_finished() {
         }
     }
     let (root, context) = admitted("t192 recorded stop");
-    std::fs::write(
-        root.0.join("data/sessions.json"),
-        json!({"sessions": {GROUP: SESSION}, "sessionPolicies": {GROUP: "[\"reserved2\",\"qq-chat-v2\",null]"}}).to_string(),
-    )
-    .unwrap();
     let tracker = std::sync::Arc::new(crate::social_state::StopTracker::new());
     let stopper: std::sync::Arc<LocalStopper> =
         std::sync::Arc::new(LocalStopper(std::sync::atomic::AtomicBool::new(false)));
@@ -327,7 +318,7 @@ fn t192_a_retired_session_stays_recorded_until_its_stop_finished() {
     .expect("the remove applies");
     assert_eq!(reply["revoked"], json!([GROUP]), "{reply}");
     assert!(pending(&root).is_empty(), "the revocation itself finished");
-    assert_eq!(crate::session_map::lookup(&context, GROUP).unwrap(), None, "the mapping is retired");
+    assert_eq!(crate::social_state::live_sessions(&context).unwrap().remove(GROUP), None, "the session is retired");
     assert_eq!(stops(&root), [json!({"key": GROUP, "session": SESSION})], "the failed stop stays recorded");
     // Console start runs it again; once it succeeds, the record is gone.
     stopper.0.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -341,10 +332,36 @@ fn t192_a_retired_session_stays_recorded_until_its_stop_finished() {
 }
 
 #[test]
-fn t192_an_owner_change_retried_after_a_crash_still_selects_a_retired_mapping() {
+fn an_owner_change_fences_valid_credentials_even_if_another_token_is_malformed() {
+    let (root, context) = admitted("owner partial inventory");
+    let key = "group:420046";
+    std::fs::write(
+        root.0.join("data").join(crate::social_state::PENDING_REVOCATIONS),
+        json!({"pending":[{"id":"partial-inventory","why":"access-revoked","mode":"closed-agent",
+            "before":{"ownerQQ":8808},"after":{"ownerQQ":8809}}]}).to_string(),
+    ).unwrap();
+    mutate_social_state_for(&context, |state| {
+        state["conversations"][key] = json!({"agentToken":false});
+        Ok(())
+    }).unwrap();
+    assert!(crate::social_state::live_sessions(&context).is_err());
+    let (_, failures) = crate::social_state::finish_pending_revocations(&context).unwrap();
+    assert!(!failures.is_empty());
+    assert_ne!(conversation_token(&context, GROUP).unwrap().as_deref(), Some(OLD_TOKEN));
+    assert!(!pending(&root).is_empty());
+    mutate_social_state_for(&context, |state| {
+        state["conversations"][key]["agentToken"] = Value::Null;
+        Ok(())
+    }).unwrap();
+    let (_, failures) = crate::social_state::finish_pending_revocations(&context).unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    assert!(pending(&root).is_empty());
+}
+
+#[test]
+fn t192_an_owner_change_retried_after_a_crash_still_revokes_a_recorded_stop() {
     let (root, context) = admitted("t192 owner retry");
-    // State a crash leaves between `retire_if` and the token rotation: an owner change in closed-agent mode, the other
-    // conversation's mapping already retired and its stop recorded, its token still the old one.
+    // The stop was recorded before a crash. The original token is still in the social document.
     std::fs::write(
         root.0.join("data").join(crate::social_state::PENDING_REVOCATIONS),
         json!({
@@ -376,14 +393,14 @@ fn t192_revocation_targets_are_recorded_before_the_steps_and_kept_until_all_succ
     let (root, context) = admitted("t192 targets kept");
     assert!(crash_after_write(&context, || conversation_scope_change(&context, GROUP, "remove")));
     assert!(pending(&root)[0].get("targets").is_none(), "no revocation attempt ran yet");
-    // A damaged session map makes the attempt fail after its selection.
-    let sessions = root.0.join("data/sessions.json");
-    let mapping = std::fs::read(&sessions).unwrap();
+    // A damaged session inventory makes the attempt fail after its selection.
+    let sessions = root.0.join("data/conversations.db");
+    let original = std::fs::read(&sessions).unwrap();
     std::fs::write(&sessions, "{ damaged").unwrap();
     let (_, failures) = crate::social_state::finish_pending_revocations(&context).unwrap();
     assert!(!failures.is_empty(), "the attempt failed");
     assert_eq!(pending(&root)[0]["targets"], json!([GROUP]), "its targets were recorded before its steps and stay after the failure");
-    std::fs::write(&sessions, &mapping).unwrap();
+    std::fs::write(&sessions, &original).unwrap();
     let (revoked, failures) = crate::social_state::finish_pending_revocations(&context).unwrap();
     assert_eq!((revoked, failures), (vec![GROUP.to_string()], Vec::<String>::new()));
     assert!(pending(&root).is_empty(), "every step succeeded: the entry and its targets are gone");
@@ -392,8 +409,7 @@ fn t192_revocation_targets_are_recorded_before_the_steps_and_kept_until_all_succ
 #[test]
 fn t192_a_retried_owner_change_selects_its_recorded_targets_after_the_stop_cleared() {
     let (root, context) = admitted("t192 owner targets");
-    // What the gate review describes: an attempt recorded `group:420046` as a target, retired its mapping, failed to
-    // rotate its token, and its DSH stop then finished, so neither a mapping nor a stop names it any more.
+    // The target remains durable after its stop finished but before token rotation succeeded.
     std::fs::write(
         root.0.join("data").join(crate::social_state::PENDING_REVOCATIONS),
         json!({"pending": [{"id": "revoke-t192-targets", "why": "access-revoked", "mode": "closed-agent",

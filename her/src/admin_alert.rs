@@ -104,7 +104,7 @@ impl AlertLimiter {
 
 /// The alert body: redacted first (a secret must never be cut in half and so escape the redactor), then cut to 800.
 pub fn prepare_body(text: &str, redact: impl Fn(&str) -> String) -> String {
-    crate::social_mem::truncate_text(&redact(text), BODY_MAX_CHARS)
+    crate::text_util::truncate_text(&redact(text), BODY_MAX_CHARS)
 }
 
 // ---- the process-wide notifier -------------------------------------------------------------------
@@ -625,12 +625,23 @@ fn notify_with(
     target: AlertTarget,
 ) -> bool {
     let Some(owner) = owner_id(cfg) else {
-        crate::safe_println!("[notify] 未配置 ownerQQ，只写日志：{}", crate::activity::slice(&crate::activity::redact(context, text), 160));
+        if context.shadow.is_none() {
+            crate::safe_println!("[notify] 未配置 ownerQQ，只写日志：{}", crate::activity::slice(&crate::activity::redact(context, text), 160));
+        }
         return false;
     };
     let now = crate::parity_clock::now_ms();
     let limits = Limits::current(context, cfg);
-    match admit_with_limits(context, budget, &scope_of(context), dedupe_key, now, limits) {
+    let verdict = admit_with_limits(context, budget, &scope_of(context), dedupe_key, now, limits);
+    if let Some(shadow) = &context.shadow {
+        // Admission, including deduplication, is real. Count synchronously before queueing any job.
+        if matches!(verdict, AlertVerdict::Send) {
+            shadow.qq_send();
+            return true;
+        }
+        return false;
+    }
+    match verdict {
         AlertVerdict::ScenarioEnded => return false,
         AlertVerdict::Send => {}
         AlertVerdict::SkipKeyWindow => {

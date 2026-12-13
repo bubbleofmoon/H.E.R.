@@ -1,12 +1,6 @@
 import { SLOW_API_TIMEOUT_MS, apiRequest } from './client';
 export {
-  appendLightMemory,
-  clearLightMemory,
-  fetchLightMemory,
   fetchPersonasList,
-  removeLightMemory,
-  updateLightMemory,
-  type LightMemorySnapshot,
   type PersonaListResponse,
 } from './run';
 

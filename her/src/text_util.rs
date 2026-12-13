@@ -61,6 +61,63 @@ pub fn apply_inject_limit(value: Option<&Value>) -> usize {
     (n.round() as i64).clamp(1000, 20000) as usize
 }
 
+/// JS 的 `truncateText(value, max)`：按 UTF-16 码元截断，且不切出孤立代理。
+pub fn truncate_text(value: &str, max: i64) -> String {
+    let limit = if max <= 0 { 0 } else { max as usize };
+    if limit == 0 {
+        return String::new();
+    }
+    let units: Vec<u16> = value.encode_utf16().collect();
+    if units.len() <= limit {
+        return value.to_string();
+    }
+    let mut cut = limit;
+    let code = units[cut - 1];
+    if (0xd800..=0xdbff).contains(&code) {
+        cut -= 1; // Back up one code unit when landing on a high surrogate.
+    }
+    if cut == 0 {
+        // With limit=1 and a leading surrogate pair, retain one complete scalar.
+        let first = units[0];
+        let second = *units.get(1).unwrap_or(&0);
+        cut = if (0xd800..=0xdbff).contains(&first) && (0xdc00..=0xdfff).contains(&second) {
+            2
+        } else {
+            1
+        };
+    }
+    String::from_utf16_lossy(&units[..cut])
+}
+
+/// Retain the trailing `max` UTF-16 code units, preserving a complete surrogate pair if `start` falls in the middle.
+pub fn truncate_text_tail(value: &str, max: i64) -> String {
+    let limit = if max <= 0 { 0 } else { max as usize };
+    if limit == 0 {
+        return String::new();
+    }
+    let units: Vec<u16> = value.encode_utf16().collect();
+    if units.len() <= limit {
+        return value.to_string();
+    }
+    let mut start = units.len() - limit;
+    if (0xdc00..=0xdfff).contains(&units[start]) {
+        // &str 里没有孤儿低代理：前一个码元必然是同一对的高代理
+        start -= 1;
+    }
+    String::from_utf16_lossy(&units[start..])
+}
+
+/// JS 的 `redactKnownTokensOnly`：把已知会话令牌替换成 `***`。
+pub fn redact_tokens(text: &str, tokens: &[String]) -> String {
+    let mut s = text.to_string();
+    for token in tokens {
+        if !token.is_empty() && s.contains(token.as_str()) {
+            s = s.replace(token.as_str(), "***");
+        }
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +154,32 @@ mod tests {
     #[test]
     fn js_trim_handles_ecmascript_whitespace() {
         assert_eq!(js_trim("\u{FEFF}\u{3000} hello \u{2028}"), "hello");
+    }
+
+    #[test]
+    fn truncate_text_matches_js_semantics() {
+        assert_eq!(truncate_text("abcdef", 3), "abc");
+        assert_eq!(truncate_text("abc", 3), "abc");
+        assert_eq!(truncate_text("abc", 0), "");
+        // Split mid-surrogate: step back one unit to avoid an unpaired high surrogate.
+        assert_eq!(truncate_text("a🐟b", 2), "a");
+        // Keep one full scalar when limit=1 starts on a surrogate pair.
+        assert_eq!(truncate_text("🐟b", 1), "🐟");
+    }
+
+    #[test]
+    fn truncate_text_tail_matches_js_semantics() {
+        assert_eq!(truncate_text_tail("abcdef", 3), "def");
+        assert_eq!(truncate_text_tail("abc", 3), "abc");
+        assert_eq!(truncate_text_tail("abc", 0), "");
+        // Mid-surrogate split: keep the full pair.
+        assert_eq!(truncate_text_tail("a🐟b", 2), "🐟b");
+    }
+
+    #[test]
+    fn redact_replaces_known_tokens_only() {
+        let out = redact_tokens("我的令牌是 abc123，别外传", &["abc123".to_string()]);
+        assert_eq!(out, "我的令牌是 ***，别外传");
+        assert_eq!(redact_tokens("无关内容", &["abc123".to_string()]), "无关内容");
     }
 }

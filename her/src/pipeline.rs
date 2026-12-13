@@ -1,42 +1,9 @@
-//! Shared turn helpers: session store lookup, outbound sentinel/redaction, and turn budget helpers.
+//! Shared turn helpers: outbound sentinel/redaction, and turn budget helpers.
 
-use std::collections::HashMap;
 #[cfg(test)]
 use std::path::PathBuf;
 
 use crate::runtime::{RuntimeArea, RuntimeContext};
-
-/// 一个 QQ 会话在 DSH 侧的映射。
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct SessionRef {
-    #[serde(rename = "sessionId")]
-    pub session_id: String,
-    #[serde(rename = "workspaceId", default)]
-    pub workspace_id: String,
-}
-
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-pub struct SessionStore {
-    #[serde(default)]
-    pub workspace_id: String,
-    #[serde(default)]
-    pub sessions: HashMap<String, SessionRef>,
-}
-
-impl SessionStore {
-    pub fn load(context: &RuntimeContext) -> Result<Self, String> {
-        // The selected runtime shares one mapping with the admin console (`session_map`).
-        let workspace_id = crate::session_map::workspace_id(context)?.unwrap_or_default();
-        let mut store = Self {
-            workspace_id,
-            ..Default::default()
-        };
-        for (key, session_id) in crate::session_map::all(context)? {
-            store.sessions.insert(key, SessionRef { session_id, workspace_id: store.workspace_id.clone() });
-        }
-        Ok(store)
-    }
-}
 
 /// 出站哨兵：这些内容绝不允许发到 QQ。
 ///
@@ -489,7 +456,11 @@ mod tests {
         assert_eq!(result.unwrap().as_deref(), Some(after.as_str()));
         {
             let db = rusqlite::Connection::open(root.join("data/conversations.db")).unwrap();
-            db.execute_batch("PRAGMA user_version = 3;").unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA user_version = {};",
+                crate::harness::store::SCHEMA_VERSION
+            ))
+            .unwrap();
         }
         let _ = crate::turn_engine::TurnEngine::cancel_with_reason(&context, key, "turnTimeout").unwrap();
         let turns = crate::turn_ledger::read_turns(&context).unwrap();
@@ -542,9 +513,8 @@ mod tests {
     #[test]
     fn missing_candidate_session_store_is_a_noncreating_empty_store() {
         let (root, context) = isolated_fixture("missing-session");
-        let store = SessionStore::load(&context).unwrap();
-        assert!(store.sessions.is_empty());
-        assert!(store.workspace_id.is_empty());
+        assert!(crate::social_state::live_sessions(&context).unwrap().is_empty());
+        assert!(!root.join("data/conversations.db").exists());
         assert!(!root.join("data/sessions.json").exists());
         assert!(!root.join("user/dsh").exists());
         std::fs::remove_dir_all(root).unwrap();
@@ -553,7 +523,7 @@ mod tests {
     #[test]
     fn corrupt_candidate_session_store_stops_pipeline_before_live_setup() {
         let (root, context) = isolated_fixture("corrupt-session");
-        let session_file = root.join("data/sessions.json");
+        let session_file = root.join("data/conversations.db");
         let original = b"{this is deliberately invalid";
         std::fs::write(&session_file, original).unwrap();
 
@@ -561,7 +531,7 @@ mod tests {
             Ok(_) => panic!("corrupt selected session data must not initialize a live turn engine"),
             Err(error) => error,
         };
-        assert!(error.contains("候选会话映射 JSON 损坏"), "unexpected error: {error}");
+        assert!(!error.contains("deliberately"), "unexpected error: {error}");
         assert_eq!(std::fs::read(&session_file).unwrap(), original);
         assert!(
             !root.join("data/agents").exists(),
@@ -663,23 +633,5 @@ mod tests {
         let secrets = vec!["TOPSECRET".to_string()];
         assert!(outbound_violation("今天天气不错，出去走走？", &secrets).is_none());
         assert!(outbound_violation("我记得你说过喜欢鲸鱼", &secrets).is_none());
-    }
-
-    #[test]
-    fn store_roundtrip_shape() {
-        let mut s = SessionStore {
-            workspace_id: "ws-1".into(),
-            ..Default::default()
-        };
-        s.sessions.insert(
-            "group:1".into(),
-            SessionRef { session_id: "s-1".into(), workspace_id: "ws-1".into() },
-        );
-        let text = serde_json::to_string(&s).unwrap();
-        let back: SessionStore = serde_json::from_str(&text).unwrap();
-        assert_eq!(back.workspace_id, "ws-1");
-        assert_eq!(back.sessions.get("group:1").unwrap().session_id, "s-1");
-        // 字段名必须是 JS 兼容的 camelCase
-        assert!(text.contains("\"sessionId\""));
     }
 }

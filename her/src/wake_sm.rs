@@ -28,7 +28,7 @@ pub(crate) struct ReachOutTarget {
 /// Select a specific recently active or known member for a `proactiveCheck` wake.
 /// Groups prefer v5 impression-card holders (visible under `MemoryStore::for_reader(key)`) when
 /// available (`select_reach_out_target_with_cards`), else select the most recent non-bot speaker from
-/// `recentMessages`/`unread`, falling back to `memberImpressions`; empty groups return `None`.
+/// `recentMessages`/`unread`, falling back to last-seen QQ ids; empty groups return `None`.
 pub(crate) fn select_reach_out_target(conv: &Conversation, key: &str) -> Option<ReachOutTarget> {
     select_reach_out_target_with_cards(conv, key, &[])
 }
@@ -198,28 +198,13 @@ pub(crate) fn select_reach_out_target_with_cards_and_affinity(
         };
         return Some(ReachOutTarget { match_id, display });
     }
-    conv.impressions()
-        .iter()
-        .filter(|(name, _)| !name.trim().is_empty())
-        .max_by(|a, b| {
-            let aff_a = affinities
-                .get(a.0.as_str())
-                .copied()
-                .unwrap_or(her_memory::DEFAULT_AFFINITY_SCORE);
-            let aff_b = affinities
-                .get(b.0.as_str())
-                .copied()
-                .unwrap_or(her_memory::DEFAULT_AFFINITY_SCORE);
-            let ta = a.1.last_seen_at.unwrap_or(0);
-            let tb = b.1.last_seen_at.unwrap_or(0);
-            aff_a
-                .cmp(&aff_b)
-                .then_with(|| ta.cmp(&tb))
-                .then_with(|| a.1.interaction_count.cmp(&b.1.interaction_count))
+    conv.member_last_seen()
+        .max_by_key(|(id, at)| {
+            (affinities.get(*id).copied().unwrap_or(her_memory::DEFAULT_AFFINITY_SCORE), *at)
         })
-        .map(|(name, _)| ReachOutTarget {
-            match_id: name.clone(),
-            display: name.clone(),
+        .map(|(id, _)| ReachOutTarget {
+            match_id: id.to_string(),
+            display: format!("QQ {id}"),
         })
 }
 
@@ -282,10 +267,9 @@ pub(crate) fn collect_reach_out_candidate_ids(
                 }
             }
         }
-        for name in conv.impressions().keys() {
-            let name = name.trim();
-            if !name.is_empty() && !ids.iter().any(|x| x == name) {
-                ids.push(name.to_string());
+        for (id, _) in conv.member_last_seen() {
+            if !ids.iter().any(|x| x == id) {
+                ids.push(id.to_string());
             }
         }
     }
@@ -317,24 +301,6 @@ pub(crate) fn proactive_target_label_with_store(
     select_reach_out_target_with_cards_and_affinity(conv, key, &visible_cards, &affinities)
         .map(|target| target.display)
         .or_else(|| conv.last_reach_out_target().map(str::to_string))
-}
-
-#[cfg(test)]
-pub(crate) fn proactive_target_label_for_runtime(
-    context: &RuntimeContext,
-    cfg: &Value,
-    conv: &Conversation,
-    key: &str,
-) -> Option<String> {
-    if !key.starts_with("group:") {
-        return None;
-    }
-    let store = if crate::memory::db_path_for_runtime(context).is_ok_and(|p| p.exists()) {
-        crate::memory::open_store(context, cfg).ok()
-    } else {
-        None
-    };
-    proactive_target_label_with_store(conv, key, store.as_ref())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1961,7 +1927,7 @@ mod tests {
     }
 
     #[test]
-    fn select_reach_out_target_prefers_recent_then_impressions_and_skips_empty_group() {
+    fn select_reach_out_target_prefers_recent_then_verified_last_seen_and_skips_empty_group() {
         let empty_group = Conversation::from_value(&json!({})).unwrap();
         assert_eq!(select_reach_out_target(&empty_group, "group:1"), None);
 
@@ -1974,26 +1940,21 @@ mod tests {
         .unwrap();
         assert_eq!(select_reach_out_target(&bot_only, "group:1"), None);
 
-        // Falls back to memberImpressions (ready for #26 cards) when no non-bot recent message exists
-        let impression_group = Conversation::from_value(&json!({
-            "memberImpressions": {
-                "阿强": {"summary": "喜欢打球", "updatedAt": 500}
-            }
-        }))
-        .unwrap();
+        let inactive_group = Conversation::from_value(&json!({
+            "memberImpressions": {"甲": {"traits": ["unused"], "lastSeenAt": 9999}},
+            "memberLastSeenAt": {"1003": 500, "1004": 900, "01004": 999, "甲": 1000}
+        })).unwrap();
         assert_eq!(
-            select_reach_out_target(&impression_group, "group:1"),
+            select_reach_out_target(&inactive_group, "group:1"),
             Some(ReachOutTarget {
-                match_id: "阿强".to_string(),
-                display: "阿强".to_string(),
+                match_id: "1004".to_string(),
+                display: "QQ 1004".to_string(),
             })
         );
+        assert_eq!(collect_reach_out_candidate_ids(Some(&inactive_group), &[]), vec!["1003", "1004"]);
 
-        // Recent non-bot message wins over impression cards and uses most recent timestamp
         let active_group = Conversation::from_value(&json!({
-            "memberImpressions": {
-                "阿强": {"summary": "喜欢打球", "updatedAt": 9999}
-            },
+            "memberLastSeenAt": {"1003": 9999},
             "recentMessages": [
                 {"sender": "小红", "userId": "1002", "text": "早", "isSelf": false, "time": 2000},
                 {"sender": "阿明", "userId": "1001", "text": "午安", "isSelf": false, "time": 3000}

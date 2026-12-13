@@ -1369,11 +1369,8 @@ fn optional_sqlite_path(
 /// Validate the optional conversation database and every sidecar SQLite may open.
 /// ReadOptionalFile preserves runtimes that have never opened the harness.
 pub(crate) fn conversation_db_path(context: &RuntimeContext) -> Result<PathBuf, String> {
-    optional_sqlite_path(
-        context,
-        "conversations.db",
-        "selected conversation database is unavailable",
-    )
+    crate::harness::store::database_path(context, PathIntent::ReadOptionalFile)
+        .map_err(|_| "selected conversation database is unavailable".to_owned())
 }
 
 fn check_optional_single_link(path: &Path, unavailable_msg: &str) -> Result<(), String> {
@@ -1780,7 +1777,50 @@ fn create_snapshot(
     ensure_destination(&destination)?;
     let _ = sweep_stale_scratch_in(&destination);
     let scratch = Scratch::new(&destination)?;
-    let inventory = runtime_inventory(context, scope, check)?;
+    let history_boundary = || {
+        crate::harness::store::verbatim::restore::clear_epochs(context)
+            .map_err(|e| format!("selected conversation database is unavailable: {e}"))
+    };
+    let before = (!scope.is_memory_only())
+        .then(history_boundary)
+        .transpose()?;
+    let mut inventory = runtime_inventory(context, scope, check)?;
+    let candidate = scratch.0.join("archive.zip");
+    let mut archive = ZipWriter::new(File::create(&candidate).map_err(|e| e.to_string())?);
+    let mut manifest = Manifest {
+        version: 1,
+        files: BTreeMap::new(),
+        memory_fingerprint: None,
+    };
+    let source = |name: &str, area: RuntimeArea, relative: &str| -> Result<File, String> {
+        let path = context.resolve_path(area, relative, PathIntent::ReadFile)?;
+        crate::guarded_file::open_no_follow_regular(&path, true)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("backup source missing: {name}"))
+    };
+    // The importer commits memory.db before atomically replacing social state. Capturing
+    // the guarded JSON first ensures a full archive always has the source or the SQL commit.
+    let social = "state/social-v2.json";
+    if let Some((area, relative)) = inventory.remove(social) {
+        let mut projection = source(social, area, &relative)?;
+        #[derive(Deserialize)]
+        struct Header {
+            #[serde(rename = "pendingHistoryClear")]
+            pending: Option<serde::de::IgnoredAny>,
+            #[serde(rename = "pendingGlobalReset")]
+            pending_global_reset: Option<serde::de::IgnoredAny>,
+        }
+        let header: Header = serde_json::from_reader(std::io::BufReader::new(&projection))
+            .map_err(|_| "invalid social projection")?;
+        if header.pending.is_some() {
+            return Err("history clear is in progress, retry backup".into());
+        }
+        if header.pending_global_reset.is_some() {
+            return Err("global reset is in progress, retry backup".into());
+        }
+        projection.rewind().map_err(|e| e.to_string())?;
+        add(&mut archive, &mut manifest, social, projection, check)?;
+    }
     online_snapshot(
         crate::memory::open_read_only_for_runtime(context)?,
         &scratch.0.join("memory.db"),
@@ -1810,6 +1850,9 @@ fn create_snapshot(
                 check,
             )?;
             databases.push("conversations.db");
+        }
+        if before != Some(history_boundary()?) {
+            return Err("history changed during backup, retry backup".into());
         }
         // The settings store is optional too. One that cannot be read safely fails the backup, as a damaged conversation
         // database does, so no archive silently lacks it.
@@ -1845,13 +1888,6 @@ fn create_snapshot(
             databases.push("evolution.db");
         }
     }
-    let candidate = scratch.0.join("archive.zip");
-    let mut archive = ZipWriter::new(File::create(&candidate).map_err(|e| e.to_string())?);
-    let mut manifest = Manifest {
-        version: 1,
-        files: BTreeMap::new(),
-        memory_fingerprint: None,
-    };
     for name in databases {
         add(
             &mut archive,
@@ -1877,10 +1913,7 @@ fn create_snapshot(
         ) {
             continue;
         }
-        let path = context.resolve_path(*area, relative, PathIntent::ReadFile)?;
-        let file = crate::guarded_file::open_no_follow_regular(&path, true)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("backup source missing: {name}"))?;
+        let file = source(name, *area, relative)?;
         add(&mut archive, &mut manifest, name, file, check)?;
     }
     if include_library {
@@ -1984,6 +2017,7 @@ fn copy_digest(
 
 pub(crate) struct VerifiedArchive {
     pub manifest: Manifest,
+    pub history_epochs: BTreeMap<String, String>,
     pub has_publication: bool,
     pub credentials: crate::console_auth::ArchivedCredentials,
     pub archive_model_endpoint: Option<crate::settings::StoredEndpointOverride>,
@@ -2233,6 +2267,7 @@ fn verify_payload_with_limits(
     let mut archive_scrubbed_hashes = Vec::new();
     let mut has_publication = false;
     let mut settings_overlay = Vec::new();
+    let mut history_epochs = BTreeMap::new();
     for &name in ArchiveScope::for_restore(false).databases() {
         if !manifest.files.contains_key(name) {
             continue;
@@ -2258,6 +2293,11 @@ fn verify_payload_with_limits(
         }
         if !ok {
             return Err("backup database integrity check returned no result".into());
+        }
+        if matches!(verification, Verification::Restore { memory_only: false })
+            && name == "conversations.db"
+        {
+            history_epochs = crate::harness::store::verbatim::restore::archived_epochs(&db)?;
         }
         if name == "evolution.db"
             && !matches!(verification, Verification::Restore { memory_only: true })
@@ -2308,6 +2348,7 @@ fn verify_payload_with_limits(
     check()?;
     Ok(VerifiedArchive {
         manifest,
+        history_epochs,
         has_publication,
         credentials,
         archive_model_endpoint,

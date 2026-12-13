@@ -69,8 +69,8 @@ Production runs the Rust bridge. For day-to-day operation on Windows, see the [ä
 - HER's own agent loop against any OpenAI-compatible streaming endpoint, chosen per conversation instead of the agent host: stored conversation history, HER's tools, step, token and time limits, and crash recovery that never repeats a send. Simulation mode, summaries and full failover are still being built.
 
 ### Tools the model can use
-- QQ: status, groups and members, history, unread and recent messages with read receipts, message details, active members, sending (text, replies, bursts, pokes, stickers, voice), waiting for messages, wake settings, images, forwarded records, stickers and their notes, lightweight memory, slang, feedback, and her own portrait.
-- Long-term memory: write, search, index, forget and access rules. Administrator only: read and change selected settings.
+- QQ: status, groups and members, history, unread and recent messages with read receipts, message details, active members, sending (text, replies, bursts, pokes, stickers, voice), waiting for messages, wake settings, images, forwarded records, stickers and their notes, slang, feedback, and her own portrait.
+- Long-term memory supports writing, searching by text or listing topics with `memory_search`, forgetting and access rules. Administrators can also read and change selected settings.
 - Web search and fetching public pages, and a read-only gateway status check.
 
 ## Planned

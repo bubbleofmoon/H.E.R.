@@ -65,7 +65,6 @@ pub struct ShadowRunThresholds {
     pub max_unexpected_deferrals: usize,
     pub max_duplicate_recalls_per_gen: usize,
     pub max_recalled_items_per_turn: usize,
-    pub require_strict_recall_gain_over_legacy: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

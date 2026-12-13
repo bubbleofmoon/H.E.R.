@@ -202,35 +202,6 @@ export interface ConversationStateDetail {
   lastAiReplyAt: number;
 }
 
-export interface LightMemorySnapshot {
-  ok: boolean;
-  key: string;
-  category: string;
-  formatted: string;
-  raw: {
-    activeTopics: {
-      text: string;
-      lastMentionAt?: number;
-      participants?: string[];
-      pendingQuestion?: string;
-    }[];
-    pendingThoughts: {
-      text: string;
-      createdAt?: number;
-      expiresAt?: number;
-      motivation?: string;
-    }[];
-    memberImpressions: Record<
-      string,
-      {
-        traits?: string[];
-        interactionCount?: number;
-        lastSeenAt?: number;
-      }
-    >;
-  };
-}
-
 export interface SendOutboxBatch {
   batchId: string;
   key: string;
@@ -434,16 +405,20 @@ export async function fetchAllStates(): Promise<{ conversations: ConversationSum
 
 export async function fetchSessions(): Promise<{
   sessions: SessionEntry[];
-  rotationFailures: Record<string, unknown>;
 }> {
   const res = await apiRequest<{
     sessions?: SessionEntry[];
-    rotationFailures?: Record<string, unknown>;
   }>('/api/sessions', { method: 'GET' });
   return {
     sessions: Array.isArray(res.sessions) ? res.sessions : [],
-    rotationFailures: res.rotationFailures ?? {},
   };
+}
+
+export async function clearConversationHistory(key: string): Promise<{ ok: boolean; key: string }> {
+  return apiRequest('/api/session/clear-history', {
+    method: 'POST',
+    body: { key, confirm: true },
+  });
 }
 
 export async function resetSession(key: string): Promise<{ ok: boolean; archived: string }> {
@@ -509,61 +484,6 @@ export async function saveInitialPrompt(key: string, text: string): Promise<{ ok
   return apiRequest('/api/socialV2/initial-prompt', {
     method: 'POST',
     body: { key, text },
-  });
-}
-
-export async function fetchLightMemory(key: string): Promise<LightMemorySnapshot> {
-  return apiRequest<LightMemorySnapshot>(
-    `/api/socialV2/memory?key=${encodeURIComponent(key)}`,
-    { method: 'GET' },
-  );
-}
-
-export async function appendLightMemory(payload: {
-  key: string;
-  category: 'activeTopic' | 'pendingThought' | 'memberImpression';
-  content: string;
-  extra?: Record<string, unknown>;
-}): Promise<{ ok: boolean }> {
-  return apiRequest('/api/socialV2/memory-append', {
-    method: 'POST',
-    body: payload,
-  });
-}
-
-export async function updateLightMemory(payload: {
-  key: string;
-  category: 'activeTopic' | 'pendingThought' | 'memberImpression';
-  oldContent?: string;
-  target?: string;
-  newContent?: string | null;
-  newExtra?: Record<string, unknown>;
-}): Promise<{ ok: boolean }> {
-  return apiRequest('/api/socialV2/memory-update', {
-    method: 'POST',
-    body: payload,
-  });
-}
-
-export async function removeLightMemory(payload: {
-  key: string;
-  category: 'activeTopic' | 'pendingThought' | 'memberImpression';
-  content?: string;
-  target?: string;
-}): Promise<{ ok: boolean }> {
-  return apiRequest('/api/socialV2/memory-remove', {
-    method: 'POST',
-    body: payload,
-  });
-}
-
-export async function clearLightMemory(
-  key: string,
-  category?: 'activeTopic' | 'pendingThought' | 'memberImpression',
-): Promise<{ ok: boolean }> {
-  return apiRequest('/api/socialV2/memory-clear', {
-    method: 'POST',
-    body: category ? { key, category } : { key },
   });
 }
 

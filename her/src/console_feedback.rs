@@ -77,10 +77,10 @@ fn post_inner(
         return Err((429, "触发反馈频率上限，请稍后再试".to_string()));
     }
     let max_length = agent::js_number_or(cfg.pointer("/socialV2/feedback/maxLength"), 500.0).max(1.0);
-    let message = crate::social_mem::truncate_text(&raw, max_length as i64);
+    let message = crate::text_util::truncate_text(&raw, max_length as i64);
     // Keep the response's JS text contract, but mask the complete source before
     // cutting the copy retained in feedback, diagnostics or owner notices.
-    let safe_message = crate::social_mem::truncate_text(&crate::activity::redact(context, &raw), max_length as i64);
+    let safe_message = crate::text_util::truncate_text(&crate::activity::redact(context, &raw), max_length as i64);
     crate::feedback::append(
         context,
         json!({

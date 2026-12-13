@@ -3,7 +3,7 @@ use super::*;
 const KEY: &str = "group:101";
 
 /// A DSH-ready group whose briefing fills every layer: bot identity (optional), operator background, one
-/// member impression, a topic, a pending thought, participation, and one memory the unread message recalls.
+/// versioned card, retired fields, participation, and one memory the unread message recalls.
 fn layered_wake_fixture(label: &str, identity: bool) -> (FixtureRoot, RuntimeContext, Value) {
     let (root, context) = fixture_runtime(label, "fixture-console-token-18");
     let state = json!({"conversations":{KEY:{
@@ -12,14 +12,13 @@ fn layered_wake_fixture(label: &str, identity: bool) -> (FixtureRoot, RuntimeCon
         "recentMessages":[],
         "activeTopics":[{"text":"层级话题甲","lastMentionAt":1_000}],
         "pendingThoughts":[{"text":"层级想法乙"}],
-        "memberImpressions":{"甲":{"traits":["层级印象丙"],"lastSeenAt":1_000,"interactionCount":0}},
+        "memberImpressions":{"甲":{"traits":["旧印象己"],"lastSeenAt":1_000,"interactionCount":0}},
         "wakeConfig":{"mode":"diving","infinite":true,"confirmedAt":1,"triggers":{"atMention":true}}}}});
     context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
     context.write_atomic(RuntimeArea::Data, "initial-prompts.json", json!({KEY:{"text":"层级背景丁"}}).to_string().as_bytes()).unwrap();
     if identity {
         context.write_atomic(RuntimeArea::Data, "identity.json", r#"{"nickname":"小鲸鱼","userId":"9001"}"#.as_bytes()).unwrap();
     }
-    crate::session_map::bind(&context, KEY, "sid-18", None).unwrap();
     let mut allowed = context.load_config().unwrap();
     allowed["allow"]["groups"] = json!([101]);
     context.write_atomic(RuntimeArea::Config, "config.json", allowed.to_string().as_bytes()).unwrap();
@@ -31,6 +30,28 @@ fn layered_wake_fixture(label: &str, identity: bool) -> (FixtureRoot, RuntimeCon
     }).unwrap();
     let mut cfg = context.load_config().unwrap();
     cfg["memory"] = json!({"enabled":true,"inject":{"relatedTopK":1}});
+    drop(conn);
+    let store = crate::memory::open_store(&context, &cfg).unwrap();
+    store
+        .for_reader(KEY)
+        .save_card_version(&crate::memory::DigestCardWrite {
+            person_id: "1001",
+            scope: KEY,
+            summary: "层级印象丙 OLD_SECRET NEW_SECRET",
+            provenance: "inference",
+            pending: false,
+            source_run: None,
+            evidence: &[crate::memory::CardEvidenceInput {
+                conversation: KEY.into(),
+                scope: "group".into(),
+                message_seq: Some(1),
+                quote: "fixture".into(),
+                owner_fact: false,
+            }],
+            superseded_evidence_ids: &[],
+            clear_active: false,
+        })
+        .unwrap();
     (root, context, cfg)
 }
 
@@ -136,8 +157,8 @@ fn wake_bookkeeping_stays_out_of_model_output_and_tool_input() {
     }
     context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
 
-    let _ = wake(&context, &cfg, "rpc-bookkeeping-full");
-    crate::prompt::deliver_test_wake(&context, KEY, "sid-18", "epoch-18", "rpc-bookkeeping-full", 1).unwrap();
+    let full = wake(&context, &cfg, "rpc-bookkeeping-full");
+    crate::prompt::deliver_test_wake(&context, &full, 1);
     let delta = wake(&context, &cfg, "rpc-bookkeeping-delta");
     let omit = |text: &str| {
         for (name, _) in &bookkeeping {
@@ -199,11 +220,12 @@ fn every_briefing_section_belongs_to_its_memory_layer_and_the_wake_reports_count
     assert!(section(&w.text, "identity").contains("小鲸鱼"), "{}", w.text);
     assert!(section(&w.text, "operator").contains("层级背景丁"), "{}", w.text);
     assert!(section(&w.text, "impressions").contains("层级印象丙"), "impressions are Relationship's own section:\n{}", w.text);
-    let memory = section(&w.text, "memory");
-    assert!(memory.contains("层级话题甲") && memory.contains("层级想法乙") && !memory.contains("层级印象丙"), "{memory}");
+    for retired in ["层级话题甲", "层级想法乙", "旧印象己"] {
+        assert!(!w.text.contains(retired), "retired social field reached wake: {retired}");
+    }
     assert!(section(&w.text, "participation").contains("参与参考基准"), "{}", w.text);
     assert!(w.text.contains("层级材料戊"), "the recalled memory is Material in the wake delta");
-    assert_eq!(w.layers, crate::briefing::Counts { identity: 1, relationship: 2, conversation: 3, material: 1 });
+    assert_eq!(w.layers, crate::briefing::Counts { identity: 1, relationship: 2, conversation: 1, material: 1 });
     assert_eq!(w.cut, crate::briefing::Counts::default());
     assert!(w.alerted.is_empty());
 }
@@ -217,7 +239,7 @@ fn under_budget_pressure_material_is_cut_first_then_conversation_and_identity_re
     assert!(!w.text.contains("层级材料戊"), "material is cut first:\n{}", w.text);
     assert!(w.recalled.is_empty(), "a cut memory is not carried, so it is never counted as a hit");
     assert_eq!((w.layers.material, w.cut.material), (0, 1));
-    assert!(w.text.contains("小鲸鱼") && w.text.contains("层级背景丁") && w.text.contains("层级印象丙") && w.text.contains("层级话题甲"));
+    assert!(w.text.contains("小鲸鱼") && w.text.contains("层级背景丁") && w.text.contains("层级印象丙"));
     // Budgets are runtime configuration: the next wake reads the edited value.
     cfg["memory"]["layers"] = json!({"conversationTokens":1});
     let w = wake(&context, &cfg, "rpc-18b");
@@ -227,7 +249,7 @@ fn under_budget_pressure_material_is_cut_first_then_conversation_and_identity_re
     assert!(w.text.contains("小鲸鱼") && w.text.contains("层级背景丁") && w.text.contains("层级印象丙"), "identity and relationship are never cut");
     assert!(w.text.contains("层级材料戊"), "material fits its own budget again");
     assert_eq!(w.layers, crate::briefing::Counts { identity: 1, relationship: 2, conversation: 0, material: 1 });
-    assert_eq!(w.cut.conversation, 3);
+    assert_eq!(w.cut.conversation, 1);
 }
 
 #[test]
@@ -299,7 +321,7 @@ fn a_redacted_slang_field_retains_the_conversation_item() {
     let w = wake(&context, &cfg, "rpc-18g");
     assert!(!w.text.contains("层级黑话戊"), "the redaction must cover the slang text:\n{}", w.text);
     assert!(w.text.contains("【已隐藏】：层级含义己"));
-    assert_eq!(w.layers.conversation, 4);
+    assert_eq!(w.layers.conversation, 2);
 }
 
 #[test]
@@ -315,8 +337,28 @@ fn a_redacted_recall_retains_the_material_item_and_its_id() {
     assert!(w.text.contains("【已隐藏】"));
     assert_eq!(w.layers.material, 1);
     assert_eq!(w.recalled.len(), 1);
-    let record = crate::session_map::context_record(&context, KEY, "sid-18", "epoch-18").unwrap();
-    assert_eq!(record["pending"]["recalled"], json!(w.recalled));
+    assert_eq!(w.record["pending"]["recalled"], json!(w.recalled));
+}
+
+#[test]
+fn recall_masks_a_term_crossing_the_visible_character_limit_before_budgeting() {
+    let (_root, context, mut cfg) = layered_wake_fixture("recall clipping", true);
+    cfg.as_object_mut().unwrap().remove("ownerQQ");
+    cfg["socialV2"]["context"]["stripFromModelText"] = json!(["MASK_SPLIT"]);
+    let start = "deepseek-v4.1-flash v0.2.1 ";
+    let prefix = format!("{start}{}", "界".repeat(115 - start.chars().count()));
+    let conn = crate::memory::open_for_runtime(&context).unwrap();
+    assert_eq!(conn.execute("UPDATE memory SET content=?1", [format!("{prefix}MASK_SPLIT trailing")]).unwrap(), 1);
+    let state = context.read_social_state().unwrap();
+    let preview = crate::prompt::recall_block_with_runtime(&context, &cfg, &state["conversations"][KEY], KEY);
+    let turn = wake(&context, &cfg, "rpc-masked-recall");
+    for text in [&preview, &turn.text] {
+        assert!(!text.contains("MASK_"), "clipping exposed a fragment of a masked term");
+        assert!(text.contains(&format!("{prefix}【已隐藏】")));
+        assert!(!text.contains("trailing"));
+    }
+    assert_eq!(turn.layers.material, 1);
+    assert_eq!(turn.recalled.len(), 1);
 }
 
 #[test]
@@ -339,8 +381,6 @@ fn single_pass_blacklist_keeps_one_consistent_view_across_sections_and_snapshot(
         "time": 1_000,
         "isSelf": false
     }]);
-    state["conversations"][KEY]["activeTopics"] =
-        json!([{"text": "OLD_SECRET topic NEW_SECRET", "lastMentionAt": 1_000}]);
     context
         .write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes())
         .unwrap();
@@ -359,7 +399,7 @@ fn single_pass_blacklist_keeps_one_consistent_view_across_sections_and_snapshot(
     });
     let rendered = wake(&context, &cfg, "rpc-single-pass-blacklist");
 
-    let memory = section(&rendered.text, "memory");
+    let memory = section(&rendered.text, "impressions");
     assert!(
         !memory.contains("OLD_SECRET") && memory.contains("NEW_SECRET"),
         "sections used the initial blacklist: {memory}"
@@ -511,13 +551,12 @@ fn preview_wake_shares_delta_fallback_alert_and_recall_rules_without_receipts_or
         Vec::<i64>::new(),
         "preview must never grant snapshot receipts"
     );
-    let rec_before = crate::session_map::context_record(&context, KEY, "sid-18", "epoch-18").unwrap();
-    assert!(rec_before["pending"].is_null() && rec_before["installed"].is_null());
+    assert!(!crate::harness::has_briefing(&context, KEY, &crate::social_state::generation("epoch-18")).unwrap());
 
     // Deliver a wake through the assembler, then confirm preview switches to delta and skips held recall.
     let w1 = wake(&context, &cfg, "rpc-preview-1");
     assert_eq!(w1.alerted, vec![crate::briefing::Layer::Identity]);
-    crate::prompt::deliver_test_wake(&context, KEY, "sid-18", "epoch-18", "rpc-preview-1", 1).unwrap();
+    crate::prompt::deliver_test_wake(&context, &w1, 1);
     let delta_preview = crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
         context: &context,
         cfg: &cfg,
@@ -536,10 +575,9 @@ fn preview_wake_shares_delta_fallback_alert_and_recall_rules_without_receipts_or
     assert_eq!(hits(), 0, "delta preview must never count recall hits");
 
     // A history gap in this generation switches preview back to full fallback while keeping held recall.
-    crate::session_map::update_context(&context, KEY, "sid-18", "epoch-18", |r| {
+    crate::prompt::update_test_briefing(&context, KEY, "epoch-18", |r| {
         crate::briefing_delivery::history_gap(r, 5);
-    })
-    .unwrap();
+    });
     let gap_preview = crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
         context: &context,
         cfg: &cfg,
@@ -767,9 +805,18 @@ fn identity_unavailable_alert_deduplicates_per_conv_session_epoch_and_generation
     assert_eq!(sent.borrow().len(), 4);
 }
 
+// Card and shared history checks need a real owner scope. Supply a synthetic
+// identity so missing setup cannot enqueue an unrelated asynchronous notification.
+fn card_wake_fixture(label: &str, token: &str) -> (FixtureRoot, RuntimeContext) {
+    let (root, context) = fixture_runtime(label, token);
+    context.write_atomic(RuntimeArea::Data, "identity.json",
+        br#"{"nickname":"Orchard","userId":"9001"}"#).unwrap();
+    (root, context)
+}
+
 #[test]
 fn seam1_owner_private_briefing_injects_owner_card_with_model_view_redaction() {
-    let (_root, context) = fixture_runtime("seam1 owner private card", "fixture-console-token-26");
+    let (_root, context) = card_wake_fixture("seam1 owner private card", "fixture-console-token-26");
     let owner_key = "private:8808";
     let state = json!({"conversations":{owner_key:{
         "agentToken":"epoch-owner-26","bootstrapSent":true,"lastUnreadSeq":1,"lastReadThroughSeq":0,"lastIncomingAt":1_000,
@@ -778,7 +825,6 @@ fn seam1_owner_private_briefing_injects_owner_card_with_model_view_redaction() {
         "wakeConfig":{"mode":"active","infinite":true,"confirmedAt":1,"triggers":{"private":true}}}}});
     context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
     context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved2"}"#).unwrap();
-    crate::session_map::bind(&context, owner_key, "sid-owner-26", None).unwrap();
     let mut cfg = context.load_config().unwrap();
     cfg["ownerQQ"] = json!(8808);
     cfg["allow"]["private"] = json!([8808]);
@@ -828,6 +874,7 @@ fn seam1_owner_private_briefing_injects_owner_card_with_model_view_redaction() {
         memory_store: Some(&turn_store),
     })
     .unwrap();
+    assert!(w.alerted.is_empty(), "card fixture triggered owner alerts: {:?}", w.alerted);
     let imp = section(&w.text, "impressions");
     assert!(imp.contains("喜欢喝冰美式"), "owner card must appear in Relationship layer:\n{}", w.text);
     assert!(!imp.contains("SECRETWORD"), "model_view redaction must apply to Relationship card:\n{}", imp);
@@ -838,7 +885,7 @@ fn seam1_owner_private_briefing_injects_owner_card_with_model_view_redaction() {
 
 #[test]
 fn seam1_group_briefing_injects_newest_speakers_and_hides_private_evidence_card() {
-    let (_root, context) = fixture_runtime("seam1 group speaker cards", "fixture-console-token-26b");
+    let (_root, context) = card_wake_fixture("seam1 group speaker cards", "fixture-console-token-26b");
     let group_key = "group:202";
     let state = json!({"conversations":{group_key:{
         "agentToken":"epoch-g-26","bootstrapSent":true,"lastUnreadSeq":4,"lastReadThroughSeq":0,"lastIncomingAt":4_000,
@@ -852,7 +899,6 @@ fn seam1_group_briefing_injects_newest_speakers_and_hides_private_evidence_card(
         "wakeConfig":{"mode":"diving","infinite":true,"confirmedAt":1,"triggers":{"atMention":true}}}}});
     context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
     context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved2"}"#).unwrap();
-    crate::session_map::bind(&context, group_key, "sid-g-26", None).unwrap();
     let mut cfg = context.load_config().unwrap();
     cfg["ownerQQ"] = json!(8808);
     cfg["allow"]["groups"] = json!([202]);
@@ -938,6 +984,7 @@ fn seam1_group_briefing_injects_newest_speakers_and_hides_private_evidence_card(
         memory_store: Some(&turn_store),
     })
     .unwrap();
+    assert!(w.alerted.is_empty(), "card fixture triggered owner alerts: {:?}", w.alerted);
     let imp = section(&w.text, "impressions");
     assert!(!imp.contains("老四私聊秘密"), "private-evidence card MUST NEVER appear in group:\n{}", w.text);
     assert!(imp.contains("老三爱吃抹茶"), "newest visible speaker 1003 must appear:\n{}", imp);
@@ -947,7 +994,7 @@ fn seam1_group_briefing_injects_newest_speakers_and_hides_private_evidence_card(
 
 #[test]
 fn seam1_owner_private_briefing_injects_bounded_redacted_shared_history_via_single_store() {
-    let (_root, context) = fixture_runtime("seam1 owner shared history", "fixture-console-token-27");
+    let (_root, context) = card_wake_fixture("seam1 owner shared history", "fixture-console-token-27");
     let owner_key = "private:8808";
     let group_key = "group:202";
     let state = json!({"conversations":{
@@ -966,8 +1013,6 @@ fn seam1_owner_private_briefing_injects_bounded_redacted_shared_history_via_sing
     }});
     context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
     context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved2"}"#).unwrap();
-    crate::session_map::bind(&context, owner_key, "sid-owner-27", None).unwrap();
-    crate::session_map::bind(&context, group_key, "sid-g-27", None).unwrap();
     let mut cfg = context.load_config().unwrap();
     cfg["ownerQQ"] = json!(8808);
     cfg["allow"]["private"] = json!([8808]);
@@ -1036,6 +1081,7 @@ fn seam1_owner_private_briefing_injects_bounded_redacted_shared_history_via_sing
         memory_store: Some(&turn_store),
     })
     .unwrap();
+    assert!(w.alerted.is_empty(), "history fixture triggered owner alerts: {:?}", w.alerted);
     let sh = section(&w.text, "shared_history");
     assert!(sh.contains("2025-10-10"), "shared_history must appear in owner private briefing:\n{}", w.text);
     assert!(sh.contains("第10次海边散步"), "newest event expected:\n{}", sh);
@@ -1063,5 +1109,6 @@ fn seam1_owner_private_briefing_injects_bounded_redacted_shared_history_via_sing
         memory_store: Some(&turn_store),
     })
     .unwrap();
+    assert!(gw.alerted.is_empty(), "history fixture triggered owner alerts: {:?}", gw.alerted);
     assert!(!gw.text.contains("海边散步"), "private shared_history must never appear in group briefing:\n{}", gw.text);
 }

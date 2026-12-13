@@ -716,15 +716,6 @@ fn build_social_v2(corpus: &FaithfulnessCorpus, scenario: &CorpusScenario, key: 
     recent.append(&mut targets);
     recent.extend(pre_fillers);
 
-    let active_topics: Vec<Value> = (0..scenario.filler_rounds)
-        .map(|i| {
-            json!({
-                "text": format!("历史背景话题 {}：关于城市骑行、周末读书和晚餐菜谱的漫长讨论内容。", i + 1),
-                "lastMentionAt": 100 + i as i64
-            })
-        })
-        .collect();
-
     let owner_key = format!("private:{}", corpus.default_owner_id);
     let mut convs = serde_json::Map::new();
     convs.insert(
@@ -733,7 +724,6 @@ fn build_social_v2(corpus: &FaithfulnessCorpus, scenario: &CorpusScenario, key: 
             "agentToken": format!("token-{}", scenario.id),
             "unread": [],
             "recentMessages": recent,
-            "activeTopics": active_topics,
             "bootstrapSent": true,
             "wakeConfig": {
                 "mode": "active",

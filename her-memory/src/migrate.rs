@@ -5,6 +5,8 @@
 //! (`SCHEMA_VERSION` remains owned by schema evolution). Never deletes existing rows and never
 //! holds SQLite write locks across batches or embedding inference.
 
+mod legacy_impressions;
+
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -14,7 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 
 use crate::{
     atomic,
-    dense::{format_embedding_text, DenseModel, ModelResources},
+    dense::{DenseModel, ModelResources},
     parity_clock::now_ms,
     Provenance, SCHEMA_VERSION,
 };
@@ -314,10 +316,18 @@ impl<'a> MemoryMigrator<'a> {
             return self.step_provenance(status.provenance.last_id);
         }
         if !is_phase_done(&status.embeddings) {
-            return self.step_embeddings(status.embeddings.last_id);
+            return self.step_embeddings(status.embeddings.last_id, false);
         }
         if !is_phase_done(&status.initial_cards) {
             return self.step_initial_cards(status.initial_cards.last_id);
+        }
+        // The old completion cursor says nothing about a new model, changed rows or
+        // imports after migration. An explicit activation checks the derived cache afresh.
+        if self.model.is_some() && self.resources.is_some() {
+            return match self.step_embeddings(0, true)? {
+                StepOutcome::EmbeddingsUnavailable => Ok(StepOutcome::Completed),
+                outcome => Ok(outcome),
+            };
         }
         Ok(StepOutcome::Completed)
     }
@@ -382,22 +392,21 @@ impl<'a> MemoryMigrator<'a> {
         })
     }
 
-    fn step_embeddings(&self, prev_last_id: i64) -> rusqlite::Result<StepOutcome> {
-        let Some(resources) = self.resources.as_ref() else {
-            return self.mark_embeddings_unavailable();
-        };
-        let model: &DenseModel = match self.model {
-            Some(model) => model,
-            None => DenseModel::shared(),
-        };
-
-        // Probe model availability and fingerprint outside any SQLite transaction.
-        let Some((fingerprint, _)) = model.encode_batch(resources.as_ref(), &[]) else {
+    fn step_embeddings(&self, prev_last_id: i64, recheck: bool) -> rusqlite::Result<StepOutcome> {
+        let (Some(resources), Some(model)) = (self.resources.as_ref(), self.model) else {
             return self.mark_embeddings_unavailable();
         };
 
-        let pending = self.select_pending_embeddings(prev_last_id, &fingerprint)?;
+        let expected_bytes = model.spec.vector_bytes();
+        let pending = self.select_pending_embeddings(
+            prev_last_id,
+            &model.spec.fingerprint(),
+            expected_bytes,
+        )?;
         if pending.is_empty() {
+            if recheck {
+                return Ok(StepOutcome::Completed);
+            }
             let now = now_ms();
             atomic(self.conn, |tx| {
                 tx.execute(
@@ -414,7 +423,7 @@ impl<'a> MemoryMigrator<'a> {
         // Run inference strictly OUTSIDE SQLite transactions so concurrent readers/writers never stall.
         let texts: Vec<String> = pending
             .iter()
-            .map(|(_, subject, content)| format_embedding_text(subject.as_deref(), content))
+            .map(|(_, subject, content)| model.spec.passage(subject.as_deref(), content))
             .collect();
         let Some((model_hash, vectors)) = model.encode_batch(resources.as_ref(), &texts) else {
             return self.mark_embeddings_unavailable();
@@ -434,13 +443,20 @@ impl<'a> MemoryMigrator<'a> {
                  WHERE m.id = ?3 AND m.subject IS ?4 AND m.content = ?5 AND m.archived = 0
                  ON CONFLICT(memory_id) DO UPDATE SET model = excluded.model, embedding = excluded.embedding
                  WHERE memory_embedding_cache.model <> excluded.model
-                    OR length(memory_embedding_cache.embedding) = 0",
+                    OR length(memory_embedding_cache.embedding) <> ?6",
             )?;
             let model_slice = model_hash.as_slice();
             let mut first_skipped_id: Option<i64> = None;
             let mut written = 0usize;
             for ((id, subject, content), vector) in pending.iter().zip(vectors.iter()) {
-                let changed = stmt.execute(params![model_slice, vector, id, subject, content])?;
+                let changed = stmt.execute(params![
+                    model_slice,
+                    vector,
+                    id,
+                    subject,
+                    content,
+                    expected_bytes
+                ])?;
                 if changed == 0 && first_skipped_id.is_none() {
                     first_skipped_id = Some(*id);
                 } else if changed > 0 {
@@ -473,6 +489,7 @@ impl<'a> MemoryMigrator<'a> {
         &self,
         prev_last_id: i64,
         fingerprint: &[u8; 32],
+        expected_bytes: i64,
     ) -> rusqlite::Result<Vec<(i64, Option<String>, String)>> {
         let limit = self.embedding_batch_size as i64;
         let run_select =
@@ -482,13 +499,14 @@ impl<'a> MemoryMigrator<'a> {
                  FROM memory m
                  LEFT JOIN memory_embedding_cache e ON e.memory_id = m.id
                  WHERE m.id > ?1 AND m.archived = 0
-                   AND (e.memory_id IS NULL OR e.model <> ?2 OR length(e.embedding) = 0)
+                   AND (e.memory_id IS NULL OR e.model <> ?2 OR length(e.embedding) NOT IN (0, ?4))
                  ORDER BY m.id ASC LIMIT ?3",
                 )?;
                 let rows = stmt
-                    .query_map(params![prev_last_id, fingerprint.as_slice(), limit], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                    })?
+                    .query_map(
+                        params![prev_last_id, fingerprint.as_slice(), limit, expected_bytes],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(rows)
             };
@@ -712,7 +730,7 @@ mod tests {
     }
 
     fn unit_vector(seed: f32) -> Vec<f32> {
-        let mut v = vec![0.0f32; 512];
+        let mut v = vec![0.0f32; crate::MULTILINGUAL_E5_SMALL.dimensions];
         v[0] = seed;
         v[1] = (1.0 - seed * seed).max(0.0).sqrt();
         v

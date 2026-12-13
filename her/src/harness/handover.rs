@@ -6,8 +6,9 @@
 //! after it; canonical facts are never rewritten. The system instruction is never summarised and the current turn is
 //! never covered. A summary is made only of the model-view copy of the facts and is refused when it names a #142
 //! denied term the chat it summarises does not name.
-use super::store::{History, Round};
-use super::{budget, check_bound, filter_model_messages, preview_tool_results, rotation, store, Failure, PromptSource, TurnRequest, PROMPT_SOURCE_TYPE};
+use super::store::{History, Round, verbatim::read::Anchor};
+use super::history::anchor;
+use super::{budget, check_bound, filter_model_messages_for, preview_tool_results, rotation, store, Failure, PromptSource, TurnRequest, PROMPT_SOURCE_TYPE};
 use crate::run_record::{Component, Outcome, Trigger};
 use crate::runtime::RuntimeContext;
 use genai::chat::{ChatMessage, ChatRole, ContentPart};
@@ -40,6 +41,40 @@ pub(crate) const CHAT_LABEL: &str = "【要并入的聊天记录】";
 /// The replayed form of a checkpoint's summary: a user message, so model-view filtering applies to it like any chat.
 pub(crate) fn summary_message(summary: &str) -> ChatMessage {
     ChatMessage::user(format!("{SUMMARY_LABEL}\n{summary}"))
+}
+
+pub(super) const SUMMARY_RECEIPTS: &str = "her_summary_receipts";
+
+/// The marker travels only on a prepared turn. It is consumed before budget
+/// fitting, including a later retry on another route.
+pub(super) fn refresh_summary_with_view(
+    context: &RuntimeContext,
+    key: &str,
+    view: &Value,
+    message: &mut ChatMessage,
+) -> Result<(), String> {
+    let Some(ContentPart::Custom(meta)) = message.content.iter().last() else {
+        return Ok(());
+    };
+    if meta.typ() != Some(SUMMARY_RECEIPTS) {
+        return Ok(());
+    }
+    let invalid = "invalid summary receipt";
+    let anchors: Vec<Anchor> =
+        serde_json::from_value(meta.data["anchors"].clone()).map_err(|_| invalid)?;
+    let text = message
+        .content
+        .first_text()
+        .and_then(|s| s.strip_prefix(SUMMARY_LABEL))
+        .ok_or(invalid)?;
+    let links = anchor::available_with_view(context, key, view, &anchors)?;
+    *message = summary_message(&anchor::summary(
+        text,
+        &links,
+        view,
+        links.len() != anchors.len(),
+    ));
+    Ok(())
 }
 
 /// Why a checkpoint is written.
@@ -79,6 +114,10 @@ pub(super) async fn prepare(
 ) -> Result<(Vec<ChatMessage>, Vec<Range<usize>>, bool), Failure> {
     let first_round = history.rounds.first().map(|round| round.through);
     let cfg = context.load_config()?;
+    if let Some(previous)=&history.summary {
+        let links=anchor::available(context,&request.conversation,&cfg,&history.anchors)?;
+        history.summary=Some(anchor::summary(previous,&links,&cfg,links.len()!=history.anchors.len()));
+    }
     let route = request.route.routes[request.route.start].spec.id.clone();
     let summaries = crate::settings::HARNESS_SUMMARIES.switch(&cfg);
     let current = current(user, &instruction);
@@ -144,7 +183,11 @@ pub(super) fn assemble(history: History, mut current: Vec<ChatMessage>) -> (Vec<
     let mut rounds = Vec::new();
     if let Some(summary) = &history.summary {
         rounds.push(messages.len()..messages.len() + 1);
-        messages.push(summary_message(summary));
+        let mut message=summary_message(summary);
+        if !history.anchors.is_empty() {
+            message.content.push(ContentPart::from_custom(json!({"type":SUMMARY_RECEIPTS,"anchors":history.anchors}),None));
+        }
+        messages.push(message);
     }
     for round in history.rounds {
         let start = messages.len();
@@ -211,21 +254,67 @@ async fn checkpoint(
     let mut failed = None;
     if summarise {
         check_bound(request, cancelled, deadline)?;
-        let transcript = transcript(context, history.summary.as_deref(), &history.rounds[..split])?;
+        let transcript = transcript(
+            context,
+            request,
+            cfg,
+            history.summary.as_deref(),
+            &history.rounds[..split],
+        )?;
         match summarise_with_events_for(
             context,
             cfg,
             &request.conversation,
             crate::harness::usage::SUMMARY,
-            &transcript,
+            &transcript.text,
             cancelled,
             deadline,
         )
         .await?
         {
-            Ok((text, events)) => {
-                summary = Some(text);
-                compaction_events = events;
+            Ok((text, mut events)) => {
+                let links =
+                    anchor::available(context, &request.conversation, cfg, &transcript.anchors)?;
+                let clean = anchor::citations(&text, &links);
+                match accept(&transcript.text, &clean) {
+                    Ok(prose) => {
+                        summary = Some(anchor::summary(
+                            &prose,
+                            &links,
+                            cfg,
+                            links.len() != transcript.anchors.len(),
+                        ));
+                        for event in &mut events {
+                            event
+                                .source_seqs
+                                .retain(|seq| links.iter().any(|link| link.seq == *seq));
+                            event.source_seqs.sort_unstable();
+                            event.source_seqs.dedup();
+                            event.summary = anchor::citations(&event.summary, &links);
+                            event.quote = event
+                                .quote
+                                .as_deref()
+                                .map(|quote| anchor::citations(quote, &links));
+                            if let Some(link) = links
+                                .iter()
+                                .find(|link| event.source_seqs.contains(&link.seq))
+                            {
+                                if event.occurred_at.is_empty() {
+                                    event.occurred_at = crate::local_time::at(
+                                        link.at_ms,
+                                        &crate::local_time::configured_zone(cfg),
+                                    )
+                                    .date()
+                                    .to_string();
+                                }
+                            }
+                        }
+                        events.retain(|event| accept(&transcript.text, &event.summary).is_ok());
+                        compaction_events = events;
+                        history.anchors = links;
+                    }
+                    Err(class) => failed = Some(class),
+                }
             }
             Err(class) => failed = Some(class),
         }
@@ -244,7 +333,13 @@ async fn checkpoint(
             );
             return Ok(false);
         }
-        let plain = json!({"purpose": purpose.name(), "through": through, "summary": summary});
+        let plain = checkpoint_payload(
+            purpose,
+            through,
+            summary.as_deref(),
+            &history.anchors,
+            false,
+        );
         store.checkpoint(&request.id, Some(failure), Some(plain))?;
         record(
             context,
@@ -257,7 +352,8 @@ async fn checkpoint(
         return Ok(false);
     }
     let made = summarise && summary.is_some();
-    let checkpoint = json!({"purpose": purpose.name(), "through": through, "summary": summary});
+    let checkpoint =
+        checkpoint_payload(purpose, through, summary.as_deref(), &history.anchors, made);
     store.checkpoint(&request.id, None, Some(checkpoint))?;
     if !compaction_events.is_empty() {
         record_compaction_events(
@@ -265,7 +361,6 @@ async fn checkpoint(
             cfg,
             memory_store,
             &request.conversation,
-            through,
             &compaction_events,
         );
     }
@@ -286,12 +381,28 @@ async fn checkpoint(
 }
 
 /// One run-record entry of the handover (component `model-chain`); `detail` carries no chat text.
+fn checkpoint_payload(
+    purpose: Purpose,
+    through: i64,
+    summary: Option<&str>,
+    anchors: &[Anchor],
+    fresh: bool,
+) -> Value {
+    let mut packet = json!({"purpose":purpose.name(),"through":through,"summary":summary});
+    if !anchors.is_empty() {
+        packet["anchors"] = json!(anchors);
+        packet["newSummary"] = json!(fresh);
+    }
+    packet
+}
+
 fn record(context: &RuntimeContext, request: &TurnRequest, event: &str, outcome: Outcome, detail: String) {
     let reason = format!("{}: {detail}", request.conversation);
     crate::recovery_log::record(context, Trigger::Turn, Component::ModelChain, event, outcome, &reason);
 }
 
-const ALL_BRIEFING_SECTIONS: [&str; 15] = [
+const ALL_BRIEFING_SECTIONS: [&str; 16] = [
+    "history",
     "behaviour",
     "identity",
     "impressions",
@@ -309,7 +420,8 @@ const ALL_BRIEFING_SECTIONS: [&str; 15] = [
     "wakeWords",
 ];
 
-const PROTECTED_BRIEFING_SECTIONS: [&str; 12] = [
+const PROTECTED_BRIEFING_SECTIONS: [&str; 13] = [
+    "history",
     "identity",
     "operator",
     "impressions",
@@ -403,7 +515,6 @@ pub(crate) fn strip_protected_from_transcript_text(text: &str) -> String {
 fn prepare_round_for_transcript(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     messages
         .into_iter()
-        .filter(|message| message.role != ChatRole::System)
         .map(|mut message| {
             if message.role == ChatRole::User {
                 let mut parts: Vec<ContentPart> = message.content.into_iter().collect();
@@ -426,94 +537,141 @@ fn prepare_round_for_transcript(messages: Vec<ChatMessage>) -> Vec<ChatMessage> 
         .collect()
 }
 
-fn sanitize_filtered_transcript_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
-    messages
-        .into_iter()
-        .filter(|message| message.role != ChatRole::System)
-        .filter_map(|mut message| {
-            if message.role == ChatRole::User {
-                let parts: Vec<ContentPart> = message
-                    .content
-                    .into_iter()
-                    .filter_map(|part| match part {
-                        ContentPart::Text(text) => {
-                            let stripped = strip_protected_from_transcript_text(&text);
-                            (!stripped.is_empty()).then_some(ContentPart::Text(stripped))
-                        }
-                        other => Some(other),
-                    })
-                    .collect();
-                if parts.is_empty() {
-                    return None;
-                }
-                message.content = parts.into();
-            }
-            Some(message)
-        })
-        .collect()
+/// The summary input and exactly the identities that survived the cuts.
+/// Source positions are byte offsets into the same rendered lines that the
+/// summariser receives. Previous summaries do not introduce new evidence.
+struct Transcript {
+    text: String,
+    anchors: Vec<Anchor>,
 }
 
-/// The summary request's input: the earlier summary, then the covered rounds' model-view copy as labelled lines, newest
-/// rounds first to fit `SUMMARY_INPUT_TOKENS` and then put back in order. A single round over the bound keeps its end.
-pub(crate) fn transcript(context: &RuntimeContext, previous: Option<&str>, covered: &[Round]) -> Result<String, String> {
-    let mut parts: Vec<String> = Vec::new();
-    let mut used = 0u64;
+fn transcript(
+    context: &RuntimeContext,
+    request: &TurnRequest,
+    cfg: &Value,
+    previous: Option<&str>,
+    covered: &[Round],
+) -> Result<Transcript, String> {
+    let mut parts = Vec::new();
+    let mut anchors = Vec::new();
+    let mut used = 0;
     for round in covered.iter().rev() {
         let prepared = prepare_round_for_transcript(round.messages.clone());
-        let filtered = sanitize_filtered_transcript_messages(filter_model_messages(context, prepared)?);
-        let text = render(&filtered);
+        let filtered = filter_model_messages_for(
+            context,
+            &request.conversation,
+            request.limits.tool_result_chars,
+            None,
+            prepared,
+        )?;
+        let (text, pieces) = render(&filtered, &round.pieces);
         if text.is_empty() {
             continue;
         }
         let cost = budget::text_tokens(&text);
         if used + cost > SUMMARY_INPUT_TOKENS {
             if parts.is_empty() {
-                parts.push(tail(&text, SUMMARY_INPUT_TOKENS as usize));
+                let end = tail(&text, SUMMARY_INPUT_TOKENS as usize);
+                let start = text.len() - end.len();
+                anchors.extend(
+                    pieces
+                        .into_iter()
+                        .filter_map(|(pos, link)| (pos >= start).then_some(link)),
+                );
+                parts.push(end);
             }
             break;
         }
         used += cost;
+        anchors.extend(pieces.into_iter().map(|(_, link)| link));
         parts.push(text);
     }
     parts.reverse();
     let chat = parts.join("\n");
-    Ok(match previous {
-        Some(previous) => format!("{PREVIOUS_LABEL}\n{previous}\n\n{CHAT_LABEL}\n{chat}"),
+    let text = match previous {
+        Some(previous) => {
+            let view = crate::model_view::with_blacklist(context, cfg);
+            let tokens = crate::activity::known_session_tokens(context);
+            let previous = super::history::anchor::redact_preserving_citations(previous, &view, &tokens);
+            format!("{PREVIOUS_LABEL}\n{previous}\n\n{CHAT_LABEL}\n{chat}")
+        }
         None => format!("{CHAT_LABEL}\n{chat}"),
+    };
+    Ok(Transcript {
+        text,
+        anchors: anchor::available(context, &request.conversation, cfg, &anchors)?,
     })
 }
 
-/// The last `chars` characters of `text` (each counts at most one estimated token).
+/// The last chars of text (each counts at most one estimated token).
 fn tail(text: &str, chars: usize) -> String {
     let skip = text.chars().count().saturating_sub(chars);
     text.chars().skip(skip).collect()
 }
 
-/// The first `chars` characters of `text`.
 fn clip(text: &str, chars: usize) -> String {
     text.chars().take(chars).collect()
 }
 
-/// Facts as labelled lines (model-visible labels: `model_text_guard_tests`). Reasoning and signatures are left out.
-fn render(messages: &[ChatMessage]) -> String {
-    let mut lines = Vec::new();
-    for message in messages {
-        for part in message.content.iter() {
+/// Facts as labelled lines. System instructions, protected briefing sections,
+/// reasoning and signatures are never evidence or part of the transcript.
+fn render(
+    messages: &[ChatMessage],
+    pieces: &[Vec<anchor::Piece>],
+) -> (String, Vec<(usize, Anchor)>) {
+    let mut text = String::new();
+    let mut positions = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role == ChatRole::System {
+            continue;
+        }
+        let links = pieces.get(index).map(Vec::as_slice).unwrap_or_default();
+        for (part_index, part) in message.content.iter().enumerate() {
+            let start = text.len() + usize::from(!text.is_empty());
             let line = match (&message.role, part) {
-                (ChatRole::User, ContentPart::Text(text)) => format!("〔对方〕{text}"),
-                (ChatRole::Assistant, ContentPart::Text(text)) => format!("〔我〕{text}"),
+                (ChatRole::User, ContentPart::Text(raw)) => {
+                    let clean = strip_protected_from_transcript_text(raw);
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    if part_index == 0 {
+                        anchor::positions(
+                            links,
+                            &clean,
+                            false,
+                            clean.len(),
+                            start + "〔对方〕".len(),
+                            &mut positions,
+                        );
+                    }
+                    format!("〔对方〕{clean}")
+                }
+                (ChatRole::Assistant, ContentPart::Text(raw)) => format!("〔我〕{raw}"),
                 (_, ContentPart::ToolCall(call)) => budget::call_text(call),
-                (_, ContentPart::ToolResponse(response)) => budget::result_text(
-                    response.fn_name.as_deref().unwrap_or("工具"),
-                    &clip(&response.content, TRANSCRIPT_TOOL_CHARS),
-                ),
+                (_, ContentPart::ToolResponse(response)) => {
+                    let shown = clip(&response.content, TRANSCRIPT_TOOL_CHARS);
+                    let line =
+                        budget::result_text(response.fn_name.as_deref().unwrap_or("工具"), &shown);
+                    anchor::positions(
+                        links,
+                        &response.content,
+                        true,
+                        shown.len(),
+                        start + line.len() - shown.len(),
+                        &mut positions,
+                    );
+                    line
+                }
                 (_, ContentPart::Binary(_)) => "〔图片〕".to_string(),
                 _ => continue,
             };
-            lines.push(line);
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&line);
         }
     }
-    lines.join("\n")
+    (text, positions)
 }
 
 /// One summary of `transcript` from `harness::one_shot::digest_summarise_async` (a route walk
@@ -587,13 +745,7 @@ fn parse_compaction_events_array(values: &[Value], transcript: &str) -> Vec<Comp
     values
         .iter()
         .filter_map(|value| {
-            let summary: String = value
-                .get("summary")?
-                .as_str()?
-                .trim()
-                .chars()
-                .take(200)
-                .collect();
+            let summary = anchor::bounded(value.get("summary")?.as_str()?.trim(),200);
             if summary.is_empty() {
                 return None;
             }
@@ -644,7 +796,7 @@ fn parse_compaction_events_array(values: &[Value], transcript: &str) -> Vec<Comp
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| s.chars().take(240).collect());
+                .map(|s| anchor::bounded(s,240));
             Some(CompactionEvent {
                 occurred_at,
                 participants,
@@ -729,7 +881,6 @@ fn record_compaction_events(
     cfg: &Value,
     memory_store: &super::TurnMemoryStore,
     conversation: &str,
-    through: i64,
     events: &[CompactionEvent],
 ) {
     let now = crate::social_state::now_ms();
@@ -766,7 +917,7 @@ fn record_compaction_events(
             if sources.is_empty() {
                 sources.push(crate::memory::EventSourceLink {
                     conversation: conversation.to_string(),
-                    message_seq: (through > 0).then_some(through),
+                    message_seq: None,
                     message_id: None,
                     quote: ev.quote.clone(),
                 });
@@ -878,7 +1029,7 @@ pub(crate) fn accept(transcript: &str, summary: &str) -> Result<String, &'static
     {
         return Err("wording");
     }
-    Ok(summary.chars().take(SUMMARY_MAX_CHARS).collect())
+    Ok(anchor::bounded(summary,SUMMARY_MAX_CHARS))
 }
 
 /// Every model-visible text of the handover, for the #142 guard (`model_text_guard_tests`).
@@ -903,7 +1054,7 @@ pub(crate) fn label_sample() -> String {
         replayed,
         PREVIOUS_LABEL.to_string(),
         CHAT_LABEL.to_string(),
-        render(&messages),
+        render(&messages,&[]).0,
         budget::call_text(&call),
         budget::result_text("web_search", "晴"),
     ]

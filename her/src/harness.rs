@@ -2,6 +2,7 @@
 pub(crate) mod budget;
 pub(crate) mod decision;
 pub(crate) mod handover;
+pub(crate) mod history;
 pub(crate) mod interactions;
 pub(crate) mod one_shot;
 pub(crate) mod profile;
@@ -182,6 +183,8 @@ pub(crate) enum PromptSource {
         snapshot: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         briefing: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_slot: Option<history::index::Slot>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         instruction_spans: Vec<(usize, usize)>,
     },
@@ -487,17 +490,7 @@ impl Harness {
         conversation: &str,
         generation: &str,
     ) -> Result<Option<Value>, String> {
-        let Ok(path) = context.resolve_path(
-            crate::runtime::RuntimeArea::Data,
-            store::DB,
-            crate::runtime::PathIntent::ReadOptionalFile,
-        ) else {
-            return Ok(None);
-        };
-        if !path.exists() {
-            return Ok(None);
-        }
-        Self::open(context)?.wake_briefing(conversation, generation).map(Some)
+        store::Store::wake_briefing_if_present(context, conversation, generation)
     }
 
     #[cfg(test)]
@@ -757,16 +750,6 @@ fn turn_owner(context: &RuntimeContext, turn: &str) -> Result<std::fs::File, Str
 
 fn turn_is_live(context: &RuntimeContext, turn: &str) -> bool {
     matches!(turn_owner(context, turn), Err(error) if error == "runtime file is already locked")
-}
-
-/// Whether the harness store already holds any session generation for `conversation`.
-pub(crate) fn has_session(context: &RuntimeContext, conversation: &str) -> Result<bool, String> {
-    store::Store::has_session(context, conversation)
-}
-
-/// Distinct conversations recorded in the harness sessions table.
-pub(crate) fn conversations(context: &RuntimeContext) -> Result<Vec<String>, String> {
-    store::Store::conversations(context)
 }
 
 /// Whether `(conversation, generation)` already completed at least one wake briefing.
@@ -1275,31 +1258,37 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 Err(reason) => return abort(Failure::Failed(reason.into())),
             };
             let limit = budget::turn_limit(&cfg, &ctx.route.spec.id, self.request.limits);
+            let current = self.rounds.last().map_or_else(
+                || usize::from(self.messages.first().is_some_and(|message| message.role == ChatRole::System)),
+                |last| last.end,
+            );
             let fit = |messages| -> Result<_, String> {
-                Ok(budget::fit(
-                    filter_model_messages(self.context, messages)?,
+                let (filtered, projection_view) = filter_model_messages_with_snapshot(
+                    self.context, &self.request.conversation,
+                    self.request.limits.tool_result_chars, Some(current), messages,
+                )?;
+                let (kept, delivered) = budget::fit(
+                    filtered,
                     self.rounds,
                     &offered,
                     self.request.limits,
                     limit,
-                ))
+                );
+                Ok((kept, delivered, projection_view))
             };
-            let (mut kept, mut delivered) = match fit(self.messages.to_vec()) {
+            let (mut kept, mut delivered, mut projection_view) = match fit(self.messages.to_vec()) {
                 Ok(fitted) => fitted,
                 Err(reason) => return abort(Failure::Failed(reason)),
             };
             if let Some(full) = self.delivery.full_prompt.as_ref().filter(|_| {
                 self.checkpoint_clipped || kept.len() != self.messages.len()
             }) {
-                let current = self.rounds.last().map_or_else(
-                    || usize::from(self.messages.first().is_some_and(|message| message.role == ChatRole::System)),
-                    |last| last.end,
-                );
                 let mut with_full = self.messages.to_vec();
                 let user = user_message(full, &self.request.media);
                 let full_source = self.delivery.prompt.as_ref().map(|source| match source {
-                    PromptSource::Rendered { snapshot, briefing, .. } => PromptSource::Rendered {
+                    PromptSource::Rendered { snapshot, briefing, history_slot, .. } => PromptSource::Rendered {
                         snapshot: *snapshot,
+                        history_slot: *history_slot,
                         briefing: *briefing,
                         instruction_spans: self.delivery.full_instruction_spans.clone(),
                     },
@@ -1311,12 +1300,20 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     user
                 };
                 match fit(with_full) {
-                    Ok(fitted) => (kept, delivered) = fitted,
+                    Ok((k, d, v)) => {
+                        kept = k;
+                        delivered = d;
+                        projection_view = v;
+                    }
                     Err(reason) => return abort(Failure::Failed(reason)),
                 }
             }
             let max_tokens = ctx.max_tokens;
-            let mut delivered = match finalize_model_messages(self.context, delivered) {
+            let mut delivered = match finalize_model_messages_with_expected(
+                self.context,
+                delivered,
+                Some(&projection_view),
+            ) {
                 Ok(finalized) => finalized,
                 Err(reason) => return abort(Failure::Failed(reason)),
             };
@@ -1436,21 +1433,12 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                             &mut spans,
                             |text| self.request.route.redact(text),
                         );
-                        let current = self.rounds.last().map_or_else(
-                            || {
-                                usize::from(
-                                    self.messages
-                                        .first()
-                                        .is_some_and(|message| message.role == ChatRole::System),
-                                )
-                            },
-                            |last| last.end,
-                        );
                         let rebuilt_user = bridge_user_message(
                             user_message(&redacted, &self.request.media),
                             &PromptSource::Rendered {
                                 snapshot: wake.has_snapshot,
                                 briefing: true,
+                                history_slot: Some(wake.history_slot),
                                 instruction_spans: spans,
                             },
                         );
@@ -1463,11 +1451,15 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                             return abort(Failure::Failed(reason));
                         }
                         self.messages[current] = rebuilt_user;
-                        let (_, refitted) = match fit(self.messages.to_vec()) {
+                        let (_, refitted, refit_view) = match fit(self.messages.to_vec()) {
                             Ok(fitted) => fitted,
                             Err(reason) => return abort(Failure::Failed(reason)),
                         };
-                        delivered = match finalize_model_messages(self.context, refitted) {
+                        delivered = match finalize_model_messages_with_expected(
+                            self.context,
+                            refitted,
+                            Some(&refit_view),
+                        ) {
                             Ok(finalized) => finalized,
                             Err(reason) => return abort(Failure::Failed(reason)),
                         };
@@ -1510,18 +1502,30 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     }
                 }
             }
-            let outcome = model_step(
-                self.context,
-                self.client,
-                ctx.route,
-                ctx.credentials,
-                delivered,
-                offered,
-                max_tokens,
-                self.request.limits.image_input,
-                self.cancelled,
-            )
-            .await;
+            let outcome = if let Some(shadow) = &self.context.shadow {
+                let messages = model_messages(delivered, self.request.limits.image_input);
+                shadow.model_request(messages.iter()
+                    .filter_map(|m| m.content.joined_texts())
+                    .collect::<Vec<_>>().join("\n"));
+                Ok((StreamEnd {
+                    captured_content: Some(ChatMessage::assistant("[SILENT]").content),
+                    captured_stop_reason: Some(StopReason::Completed("stop".into())),
+                    ..Default::default()
+                }, None))
+            } else {
+                model_step(
+                    self.context,
+                    self.client,
+                    ctx.route,
+                    ctx.credentials,
+                    delivered,
+                    offered,
+                    max_tokens,
+                    self.request.limits.image_input,
+                    self.cancelled,
+                )
+                .await
+            };
             let (end, quota_signal) = match outcome {
                 Ok(result) => result,
                 Err(ModelFailure::Cancelled(end)) => {
@@ -1897,7 +1901,8 @@ pub(crate) fn filter_tool_outcome_for_model(
         fn_arguments: Value::Object(Default::default()),
         thought_signatures: None,
     };
-    let filtered = filter_model_messages(context, vec![tool_message(&call, outcome)])?;
+    let key = outcome["_meta"]["herHistory"]["key"].as_str().unwrap_or("");
+    let filtered = filter_model_messages_for(context, key, usize::MAX, None, vec![tool_message(&call, outcome)])?;
     let content = filtered[0]
         .content
         .iter()
@@ -1909,18 +1914,37 @@ pub(crate) fn filter_tool_outcome_for_model(
     serde_json::from_str(content).map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
+fn filter_model_messages(context: &RuntimeContext, messages: Vec<ChatMessage>) -> Result<Vec<ChatMessage>, String> {
+    filter_model_messages_for(context, "", usize::MAX, None, messages)
+}
+
 /// Filter delivery copies after history replay; never rewrite canonical conversation facts.
-fn filter_model_messages(
+fn filter_model_messages_for(
     context: &RuntimeContext,
+    conversation: &str,
+    cap: usize,
+    current: Option<usize>,
     messages: Vec<ChatMessage>,
 ) -> Result<Vec<ChatMessage>, String> {
+    filter_model_messages_with_snapshot(context, conversation, cap, current, messages)
+        .map(|(msgs, _)| msgs)
+}
+
+fn filter_model_messages_with_snapshot(
+    context: &RuntimeContext,
+    conversation: &str,
+    cap: usize,
+    current: Option<usize>,
+    messages: Vec<ChatMessage>,
+) -> Result<(Vec<ChatMessage>, Value), String> {
     let raw_cfg = context.load_config()?;
-    let cfg = crate::model_view::with_blacklist(context, &raw_cfg);
-    let blacklist_only = crate::model_view::with_blacklist(context, &serde_json::json!({}));
+    let (cfg, blacklist_only, blacklist_items) =
+        crate::model_view::with_blacklist_snapshot(context, &raw_cfg);
     let tokens = crate::activity::known_session_tokens(context);
     let mask = |text: &str| crate::activity::mask_session_tokens(text, &tokens);
     let mut result = Vec::new();
-    for mut message in messages {
+    for (position, mut message) in messages.into_iter().enumerate() {
         if message.role == ChatRole::System {
             let parts: Vec<_> = message
                 .content
@@ -1934,8 +1958,11 @@ fn filter_model_messages(
             result.push(message);
             continue;
         }
+        if message.role == ChatRole::User {
+            handover::refresh_summary_with_view(context, conversation, &cfg, &mut message)?;
+        }
         let mut content: Vec<_> = message.content.into_iter().collect();
-        let source = match content.last() {
+        let mut source = match content.last() {
             Some(ContentPart::Custom(meta)) if message.role == ChatRole::User && meta.typ() == Some(PROMPT_SOURCE_TYPE) => {
                 let source = serde_json::from_value(meta.data["source"].clone())
                     .map_err(|_| "harness prompt source is invalid")?;
@@ -1947,11 +1974,22 @@ fn filter_model_messages(
         let mut parts = Vec::with_capacity(content.len());
         for (index, part) in content.into_iter().enumerate() {
             parts.push(match part {
-                ContentPart::Text(text) if message.role == ChatRole::User && index == 0 => {
+                ContentPart::Text(mut text) if message.role == ChatRole::User && index == 0 => {
+                    if let Some(PromptSource::Rendered {
+                        briefing: true, history_slot: Some(slot), instruction_spans, ..
+                    }) = &mut source {
+                        let replacement = if Some(position) == current {
+                            let capacity = slot.capacity.min(crate::briefing::Budgets::from_cfg(&cfg).conversation);
+                            history::index::current(context, conversation, &cfg, capacity)?.text
+                        } else {
+                            String::new()
+                        };
+                        text = slot.replace(&text, instruction_spans, &replacement)?;
+                    }
                     let delivered = match &source {
-                        Some(PromptSource::Chat(prompt)) => prompt.render(&cfg),
+                        Some(PromptSource::Chat(prompt)) => mask(&prompt.render(&cfg)),
                         Some(PromptSource::Rendered { snapshot: true, instruction_spans, .. }) => {
-                            crate::model_view::redact_snapshot_with_instructions(
+                            let stripped = crate::model_view::redact_snapshot_with_instructions(
                                 &text,
                                 &cfg,
                                 instruction_spans,
@@ -1962,53 +2000,64 @@ fn filter_model_messages(
                                     &cfg,
                                     instruction_spans,
                                 )
-                            })
+                            });
+                            mask(&stripped)
                         }
                         Some(PromptSource::Rendered {
                             snapshot: false,
                             briefing: true,
                             instruction_spans,
-                        }) => crate::model_view::strip_from_model_text_with_instructions(
+                            ..
+                        }) => mask(&crate::model_view::strip_from_model_text_with_instructions(
                             &text,
                             &cfg,
                             instruction_spans,
-                        ),
+                        )),
                         Some(PromptSource::Rendered {
                             snapshot: false,
                             briefing: false,
                             ..
-                        }) => crate::model_view::strip_from_model_text(&text, &blacklist_only),
-                        None => crate::model_view::strip_text(&text, &cfg),
+                        }) => crate::model_view::redact_tokens_then_blacklist(
+                            &text,
+                            &blacklist_only,
+                            &tokens,
+                        ),
+                        None if text.starts_with(handover::SUMMARY_LABEL)
+                            || text.starts_with('〔') =>
+                        {
+                            history::anchor::redact_preserving_citations(&text, &cfg, &tokens)
+                        }
+                        None => mask(&crate::model_view::strip_text(&text, &cfg)),
                     };
-                    ContentPart::Text(mask(&delivered))
+                    ContentPart::Text(delivered)
                 }
-                ContentPart::Text(text) => ContentPart::Text(mask(&crate::model_view::strip_from_model_text(&text, &cfg))),
+                ContentPart::Text(text) => ContentPart::Text(
+                    crate::model_view::redact_tokens_then_blacklist(&text, &cfg, &tokens),
+                ),
                 ContentPart::ReasoningContent(text) => ContentPart::ReasoningContent(
-                    mask(&crate::model_view::strip_from_model_text(&text, &cfg)),
+                    crate::model_view::redact_tokens_then_blacklist(&text, &cfg, &tokens),
                 ),
                 ContentPart::ToolCall(mut call) => {
-                    call.fn_arguments = mask_json_strings(
-                        crate::model_view::strip_model_chat_data(&call.fn_arguments, &cfg),
-                        &tokens,
-                    );
-                    if call.fn_name == interactions::ASK {
-                        let filter = |value: &mut Value| {
-                            if let Some(text) = value.as_str() {
-                                *value = Value::String(mask(&crate::model_view::strip_from_model_text(text, &cfg)));
-                            }
-                        };
-                        if let Some(question) = call.fn_arguments.get_mut("question") {
-                            filter(question);
-                        }
-                        if let Some(options) = call.fn_arguments.get_mut("options").and_then(Value::as_array_mut) {
-                            options.iter_mut().for_each(filter);
-                        }
-                    }
+                    call.fn_arguments = filter_tool_call_arguments(&call.fn_arguments, &cfg, &tokens);
                     ContentPart::ToolCall(call)
                 }
                 ContentPart::ToolResponse(mut response) => {
-                    response.content =
-                        mask(&filter_tool_text(&response.content, &cfg, response.fn_name.as_deref())?);
+                    response.content = if let Some(name @ ("history_lookup" | "qq_get_message_detail")) = response.fn_name.as_deref() {
+                        history::replay_with_view(
+                            context,
+                            conversation,
+                            name,
+                            Some(&raw_cfg),
+                            Some(&blacklist_items),
+                            &cfg,
+                            &response.content,
+                            cap,
+                        )
+                            .unwrap_or_else(|_| tools::error("当前无法读取这段记录。"))
+                            .to_string()
+                    } else {
+                        mask(&filter_tool_text(&response.content, &cfg, response.fn_name.as_deref())?)
+                    };
                     ContentPart::ToolResponse(response)
                 }
                 other => other,
@@ -2017,32 +2066,77 @@ fn filter_model_messages(
         message.content = parts.into();
         result.push(message);
     }
-    Ok(result)
+    Ok((result, cfg))
 }
 
-fn mask_json_strings(value: Value, tokens: &[String]) -> Value {
-    if tokens.is_empty() {
-        return value;
-    }
+fn filter_tool_call_arguments(value: &Value, cfg: &Value, tokens: &[String]) -> Value {
     match value {
-        Value::String(s) => Value::String(crate::activity::mask_session_tokens(&s, tokens)),
-        Value::Array(items) => Value::Array(items.into_iter().map(|v| mask_json_strings(v, tokens)).collect()),
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, v)| (k, mask_json_strings(v, tokens)))
+        Value::String(s) => Value::String(crate::model_view::redact_tokens_then_blacklist(
+            s, cfg, tokens,
+        )),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| filter_tool_call_arguments(v, cfg, tokens))
                 .collect(),
         ),
-        other => other,
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            let mut collided = std::collections::HashSet::new();
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "unansweredReachOuts"
+                        | "lastReachOutTarget"
+                        | "reachOutPending"
+                        | "memberImpressions"
+                        | "memberLastSeenAt"
+                        | "activeTopics"
+                        | "pendingThoughts"
+                ) {
+                    continue;
+                }
+                let masked_k = crate::model_view::redact_tokens_then_blacklist(k, cfg, tokens);
+                if collided.contains(&masked_k) {
+                    continue;
+                }
+                if out.contains_key(&masked_k) {
+                    out.shift_remove(&masked_k);
+                    collided.insert(masked_k);
+                    continue;
+                }
+                out.insert(masked_k, filter_tool_call_arguments(v, cfg, tokens));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
     }
 }
 
-/// Apply final-copy session-token masking and `model_view` filtering AFTER `budget::fit`
-/// (`preview_tool_results` / `off_menu_as_text`).
+#[cfg(test)]
 fn finalize_model_messages(
     context: &RuntimeContext,
     messages: Vec<ChatMessage>,
 ) -> Result<Vec<ChatMessage>, String> {
-    let cfg = crate::model_view::with_blacklist(context, &context.load_config()?);
+    finalize_model_messages_with_expected(context, messages, None)
+}
+
+/// Apply final-copy session-token masking and `model_view` filtering AFTER `budget::fit`
+/// (`preview_tool_results` / `off_menu_as_text`), failing closed if the merged blacklist
+/// drifted since the preceding replay projection phase.
+fn finalize_model_messages_with_expected(
+    context: &RuntimeContext,
+    messages: Vec<ChatMessage>,
+    expected_view: Option<&Value>,
+) -> Result<Vec<ChatMessage>, String> {
+    let raw_cfg = context.load_config()?;
+    let (cfg, _, _) = crate::model_view::with_blacklist_snapshot(context, &raw_cfg);
+    if expected_view.is_some_and(|expected| {
+        expected["socialV2"]["context"]["stripFromModelText"]
+            != cfg["socialV2"]["context"]["stripFromModelText"]
+    }) {
+        return Err("model blacklist changed during projection".into());
+    }
     let tokens = crate::activity::known_session_tokens(context);
     let mask = |text: &str| crate::activity::mask_session_tokens(text, &tokens);
     let mut result = Vec::with_capacity(messages.len());
@@ -2052,23 +2146,30 @@ fn finalize_model_messages(
         for (index, part) in message.content.into_iter().enumerate() {
             parts.push(match part {
                 ContentPart::Text(text) => {
-                    let filtered = if role == ChatRole::Assistant
-                        || (role == ChatRole::User && (index > 0 || text.starts_with('〔')))
+                    if role == ChatRole::User
+                        && (text.starts_with(handover::SUMMARY_LABEL) || text.starts_with('〔'))
                     {
-                        crate::model_view::strip_from_model_text(&text, &cfg)
+                        ContentPart::Text(history::anchor::redact_preserving_citations(
+                            &text,
+                            &cfg,
+                            &tokens,
+                        ))
+                    } else if role == ChatRole::Assistant
+                        || (role == ChatRole::User && index > 0)
+                    {
+                        ContentPart::Text(crate::model_view::redact_tokens_then_blacklist(
+                            &text, &cfg, &tokens,
+                        ))
                     } else {
-                        text
-                    };
-                    ContentPart::Text(mask(&filtered))
+                        ContentPart::Text(mask(&text))
+                    }
                 }
-                ContentPart::ReasoningContent(text) => ContentPart::ReasoningContent(mask(
-                    &crate::model_view::strip_from_model_text(&text, &cfg),
-                )),
+                ContentPart::ReasoningContent(text) => ContentPart::ReasoningContent(
+                    crate::model_view::redact_tokens_then_blacklist(&text, &cfg, &tokens),
+                ),
                 ContentPart::ToolCall(mut call) => {
-                    call.fn_arguments = mask_json_strings(
-                        crate::model_view::strip_model_chat_data(&call.fn_arguments, &cfg),
-                        &tokens,
-                    );
+                    call.fn_arguments =
+                        filter_tool_call_arguments(&call.fn_arguments, &cfg, &tokens);
                     ContentPart::ToolCall(call)
                 }
                 ContentPart::ToolResponse(mut response) => {
@@ -2092,8 +2193,7 @@ fn filter_tool_text(text: &str, cfg: &Value, tool: Option<&str>) -> Result<Strin
         if !tool.starts_with("memory_") || source["v"] != 1 || source["name"] != tool {
             return Err("harness memory result source is invalid".into());
         }
-        let filtered = crate::model_view::strip_model_chat_data(&source["data"], cfg);
-        let rendered = crate::mcp::format_tool_result(tool, &source["args"], &filtered)
+        let rendered = crate::mcp::format_tool_result(tool, &source["args"], &source["data"], cfg)
             .map_err(|_| "harness memory result could not be formatted")?;
         data["content"] = serde_json::json!([{"type":"text","text":rendered}]);
         if let Some(meta) = data.get_mut("_meta").and_then(Value::as_object_mut) {
@@ -2347,7 +2447,7 @@ mod tests {
             ),
             bridge_user_message(
                 ChatMessage::user("【别像客服】D\n\nSH"),
-                &PromptSource::Rendered { snapshot: false, briefing: false, instruction_spans: Vec::new() },
+                &PromptSource::Rendered { snapshot: false, briefing: false, history_slot: None, instruction_spans: Vec::new() },
             ),
             ChatMessage::assistant("a鲸鱼b"),
         ];
@@ -2695,7 +2795,7 @@ mod tests {
         // PromptSource::Rendered { snapshot: false } preserves "\n\n" in role_prefix while stripping blacklist terms.
         let rendered_msg = bridge_user_message(
             ChatMessage::user("role_prefix\n\nBLACKLISTED"),
-            &PromptSource::Rendered { snapshot: false, briefing: false, instruction_spans: Vec::new() },
+            &PromptSource::Rendered { snapshot: false, briefing: false, history_slot: None, instruction_spans: Vec::new() },
         );
         let filtered = filter_model_messages(&context, vec![rendered_msg]).unwrap();
         let text = filtered[0].content.joined_texts().unwrap_or_default();
@@ -2703,6 +2803,34 @@ mod tests {
             text, "role_prefix\n\n【已隐藏】",
             "PromptSource::Rendered without snapshot must preserve \\n\\n and strip blacklist: {text}"
         );
+
+        let lookup = ToolCall {
+            call_id: "history-call".into(),
+            fn_name: "history_lookup".into(),
+            fn_arguments: json!({
+                "keyword":"CFGSECRET", "speaker":"BLACKLISTED", "limit":7,
+                "unexpected":{"BLACKLISTED":["CFGSECRET","known-sess-tok-abcdef123456"]}
+            }),
+            thought_signatures: None,
+        };
+        let message = ChatMessage::assistant(vec![ContentPart::ToolCall(lookup.clone())]);
+        for filtered in [
+            filter_model_messages(&context, vec![message.clone()]).unwrap(),
+            finalize_model_messages(&context, vec![message]).unwrap(),
+        ] {
+            let Some(ContentPart::ToolCall(call)) = filtered[0].content.iter().next() else {
+                panic!("history call missing")
+            };
+            let viewed = call.fn_arguments.to_string();
+            assert_eq!(call.fn_arguments["limit"], 7);
+            assert!(
+                !viewed.contains("CFGSECRET")
+                    && !viewed.contains("BLACKLISTED")
+                    && !viewed.contains("known-sess-tok-abcdef123456"),
+                "history tool arguments bypassed model filtering"
+            );
+        }
+        assert_eq!(lookup.fn_arguments["keyword"], "CFGSECRET");
 
         // Post-fit final-copy filtering & masking after preview_tool_results + off_menu_as_text.
         let off_menu_call = ToolCall {
@@ -2775,7 +2903,7 @@ mod tests {
         let context = RuntimeContext::from_root(&root).unwrap();
         let msg = bridge_user_message(
             ChatMessage::user("header CFGSECRET\n【本次消息快照】\n12345 CFGSECRET"),
-            &PromptSource::Rendered { snapshot: true, briefing: true, instruction_spans: Vec::new() },
+            &PromptSource::Rendered { snapshot: true, briefing: true, history_slot: None, instruction_spans: Vec::new() },
         );
         let filtered = filter_model_messages(&context, vec![msg]).unwrap();
         let text = filtered[0].content.joined_texts().unwrap_or_default();
@@ -2835,6 +2963,7 @@ mod tests {
             &PromptSource::Rendered {
                 snapshot: true,
                 briefing: true,
+                history_slot: None,
                 instruction_spans: spans,
             },
         );
@@ -2889,6 +3018,7 @@ mod tests {
             &PromptSource::Rendered {
                 snapshot: false,
                 briefing: true,
+                history_slot: None,
                 instruction_spans: vec![(start, end)],
             },
         );
@@ -2897,6 +3027,7 @@ mod tests {
             &PromptSource::Rendered {
                 snapshot: false,
                 briefing: true,
+                history_slot: None,
                 instruction_spans: Vec::new(),
             },
         );
@@ -2907,6 +3038,243 @@ mod tests {
         assert!(!full_out.contains("CFGSECRET") && !full_out.contains("BLACKLISTED"), "{full_out}");
         assert!(!full_out.contains("tail 不能"), "outside spans must still strip 不能: {full_out}");
         assert_eq!(delta_out, "delta 【已隐藏】 【已隐藏】");
+    }
+
+    #[test]
+    fn wave_d_tool_call_collision_empty_tokens_single_blacklist_read_and_citations() {
+        let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-wave-d-proj-{}",
+            crate::turn_ledger::mint_id("")
+        )));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "fixture-console-token-wd",
+            "socialV2": { "context": { "stripFromModelText": ["23", "SEC"] } }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("config/model-text-blacklist.json"), r#"{"strip":["BL"]}"#).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+
+        // 1. Key collision in ToolCall arguments drops colliding masked keys fail-closed;
+        //    empty known session tokens still mask 48-hex shapes in ToolCall arguments.
+        let hex48 = "ab".repeat(24);
+        let call = ToolCall {
+            call_id: "c-col".into(),
+            fn_name: "any_tool".into(),
+            fn_arguments: json!({
+                "SECa": "v1",
+                "BL": "v2",
+                "SEC": "first",
+                "k2": format!("tok={hex48}"),
+            }),
+            thought_signatures: None,
+        };
+        let call2 = ToolCall {
+            call_id: "c-col2".into(),
+            fn_name: "any_tool".into(),
+            fn_arguments: json!({
+                "SEC": "keep-or-drop",
+                "BL": "collides-with-SEC-after-strip",
+                "hex": hex48,
+            }),
+            thought_signatures: None,
+        };
+        let mut summary1 = handover::summary_message("〔记录 #123–#123｜2026-01-01〕\n讨论 #123 和 #45 和 BL");
+        let summary2 = handover::summary_message("〔记录 #45–#45｜2026-01-01〕\n再次提到 #45 和 #123");
+        let _ = &mut summary1;
+
+        let probe = crate::model_view::install_blacklist_read_probe(&context);
+        let filtered = filter_model_messages(
+            &context,
+            vec![
+                summary1,
+                ChatMessage::assistant(vec![ContentPart::ToolCall(call), ContentPart::ToolCall(call2)]),
+                summary2,
+            ],
+        )
+        .unwrap();
+        assert_eq!(probe.reads(), 1, "projection phase must read model-text-blacklist.json once");
+
+        let s1_text = filtered[0].content.joined_texts().unwrap_or_default();
+        assert!(!s1_text.contains("#123") && !s1_text.contains("#1【"), "hit citation must not truncate digits: {s1_text}");
+        assert!(s1_text.contains("〔编号不可用〕"), "{s1_text}");
+        assert!(s1_text.contains("#45"), "unrelated citation must stay intact: {s1_text}");
+        assert!(!s1_text.contains("BL"), "{s1_text}");
+
+        let parts: Vec<_> = filtered[1].content.iter().collect();
+        let ContentPart::ToolCall(c1) = parts[0] else { panic!("missing call1") };
+        let ContentPart::ToolCall(c2) = parts[1] else { panic!("missing call2") };
+        assert!(!c1.fn_arguments.to_string().contains(&hex48));
+        assert!(!c2.fn_arguments.to_string().contains(&hex48));
+        assert!(
+            c2.fn_arguments.get("【已隐藏】").is_none(),
+            "colliding masked keys must be dropped fail-closed: {}",
+            c2.fn_arguments
+        );
+    }
+
+    #[test]
+    fn filter_tool_call_arguments_masks_token_before_blacklist() {
+        let tok = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6";
+        assert_eq!(tok.len(), 48);
+        let cfg = json!({"socialV2":{"context":{"stripFromModelText":["c3d4e5f6"]}}});
+        let filtered = filter_tool_call_arguments(
+            &json!({"arg": format!("token={tok}"), format!("k={tok}"): "ok"}),
+            &cfg,
+            &[tok.to_string()],
+        );
+        assert_eq!(filtered["arg"], json!("token=***"));
+        assert_eq!(filtered["k=***"], json!("ok"));
+    }
+
+    #[test]
+    fn replay_with_view_rejects_drifted_cfg_or_view() {
+        let cfg = json!({
+            "consoleToken": "fixture-token-s6-abcdefghijabcdef",
+            "allow": {"groups": [42]},
+            "socialV2": {
+                "enabled": true,
+                "context": {
+                    "recentLimit": 20,
+                    "allowHistoryTools": true,
+                    "stripFromModelText": ["secret"]
+                }
+            }
+        });
+        let fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-s6-replay-")),
+            &cfg,
+            &json!({"dsh": "http://127.0.0.1:1", "model": "http://127.0.0.1:1", "onebot": "http://127.0.0.1:1"}),
+        );
+        std::fs::write(fixture.0.join("data/mode.json"), r#"{"mode":"mimic"}"#).unwrap();
+        let key = "group:42";
+        std::fs::write(
+            fixture.0.join("data/social-v2.json"),
+            json!({"conversations":{(key):{"agentToken":"tok-s6"}}})
+            .to_string(),
+        )
+        .unwrap();
+        let context = crate::runtime::RuntimeContext::from_root(&fixture.0).unwrap();
+        let loaded_cfg = context.load_config().unwrap();
+        let seq = crate::social_state::record_reserved2_incoming(
+            &context,
+            &loaded_cfg,
+            key,
+            "in:s6-1",
+            json!({"messageId": "101", "userId": "1001", "sender": "alice", "text": "replayed-verbatim-s6 secret", "time": 1_000}),
+        )
+        .unwrap();
+        assert_eq!(seq, 1);
+        let token = crate::social_state::token(&context, key).unwrap().unwrap();
+        let (view, _, blacklist_items) =
+            crate::model_view::with_blacklist_snapshot(&context, &loaded_cfg);
+        let mut stale_raw = loaded_cfg.clone();
+        stale_raw["socialV2"]["context"]["stripFromModelText"] = json!(["other"]);
+        let drifted_view = crate::model_view::with_blacklist(&context, &stale_raw);
+        let payload = history::lookup(
+            &context,
+            &json!({"key": key, "token": token, "fromSeq": 1, "toSeq": 1}),
+            true,
+        )
+        .unwrap()
+        .to_string();
+        assert!(
+            history::replay_with_view(
+                &context,
+                key,
+                "history_lookup",
+                Some(&loaded_cfg),
+                Some(&blacklist_items),
+                &view,
+                &payload,
+                500,
+            )
+            .is_ok(),
+            "matching raw cfg and merged view must replay cleanly"
+        );
+        assert!(history::replay_with_view(
+            &context,
+            key,
+            "history_lookup",
+            Some(&stale_raw),
+            Some(&blacklist_items),
+            &view,
+            &payload,
+            500,
+        )
+        .is_err());
+        assert!(history::replay_with_view(
+            &context,
+            key,
+            "history_lookup",
+            Some(&loaded_cfg),
+            Some(&blacklist_items),
+            &drifted_view,
+            &payload,
+            500,
+        )
+        .is_err());
+        let probe = crate::model_view::install_blacklist_read_probe(&context);
+        let msg = ChatMessage::tool(ToolResponse::from_tool_call(
+            &ToolCall {
+                call_id: "c-replay".into(),
+                fn_name: "history_lookup".into(),
+                fn_arguments: Value::Object(Default::default()),
+                thought_signatures: None,
+            },
+            payload,
+        ));
+        let (projected, captured_view) =
+            filter_model_messages_with_snapshot(&context, key, 500, None, vec![msg]).unwrap();
+        let projected_text = projected[0]
+            .content
+            .iter()
+            .find_map(|part| match part {
+                ContentPart::ToolResponse(resp) => Some(resp.content.as_str()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert!(
+            projected_text.contains("replayed-verbatim-s6") && !projected_text.contains("secret"),
+            "projected ToolResponse must contain redacted replayed verbatim entry: {projected_text}"
+        );
+        assert_eq!(probe.reads(), 1, "projection with history replay must read blacklist only once");
+        assert!(
+            finalize_model_messages_with_expected(
+                &context,
+                projected.clone(),
+                Some(&captured_view),
+            )
+            .is_ok(),
+            "matching finalization snapshot must succeed with one blacklist read"
+        );
+        assert_eq!(probe.reads(), 2);
+        std::fs::write(
+            fixture.0.join("config/model-text-blacklist.json"),
+            r#"{"strip":["replayed-verbatim-s6"]}"#,
+        )
+        .unwrap();
+        assert!(
+            finalize_model_messages_with_expected(&context, projected, Some(&captured_view))
+                .is_err(),
+            "file-only blacklist change between projection phases must fail closed"
+        );
+        assert_eq!(probe.reads(), 3, "each phase must read blacklist at most once");
     }
 }
 

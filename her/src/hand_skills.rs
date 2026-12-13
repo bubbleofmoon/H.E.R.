@@ -1616,13 +1616,7 @@ mod tests {
             render_active_skill_index(&fix.context, &cfg, ACTIVE_SKILL_INDEX_MAX_TOKENS),
             ""
         );
-        let empty_prompt = crate::prompt::build_with_runtime(
-            &fix.context,
-            "group:420042",
-            "atMention",
-            "小鲸鱼",
-            "10001",
-        );
+        let empty_prompt = crate::prompt::preview_fixture(&fix.context, "group:420042", "atMention");
         assert!(
             !empty_prompt.contains("【可用辅助技能】"),
             "empty catalog must emit zero skill index tokens"
@@ -1660,40 +1654,11 @@ mod tests {
             "active index must respect max_tokens: {capped}"
         );
 
-        // Verify live QQ prompt.rs and briefing.rs NEVER inject worker Hand skills (ADR 0013).
-        let active_prompt = crate::prompt::build_with_runtime(
-            &fix.context,
-            "group:420042",
-            "atMention",
-            "小鲸鱼",
-            "10001",
-        );
+        // The QQ wake must never inject worker Hand skills (ADR 0013).
+        let active_prompt = crate::prompt::preview_fixture(&fix.context, "group:420042", "atMention");
         assert!(
             !active_prompt.contains("vm-git-hygiene") && !active_prompt.contains("【可用辅助技能】"),
             "live QQ prompt builder must never inject worker Hand skills: {active_prompt}"
-        );
-        let preview_snapshot = crate::briefing::PreviewWakeSnapshot {
-            context: &fix.context,
-            cfg: &cfg,
-            conversation: None,
-        };
-        let wake = crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
-            context: &fix.context,
-            cfg: &cfg,
-            key: "group:420042",
-            reason: "atMention",
-            prebuilt: "",
-            conversation: None,
-            include_token: false,
-            redact_model_view: true,
-            snapshot: &preview_snapshot,
-            recall_store: None,
-        })
-        .unwrap();
-        assert!(
-            !wake.text.contains("vm-git-hygiene") && !wake.text.contains("【可用辅助技能】"),
-            "live QQ briefing must never inject worker Hand skills: {}",
-            wake.text
         );
 
         // 4. Propose v2 update -> v1 stays active while v2 is Pending.

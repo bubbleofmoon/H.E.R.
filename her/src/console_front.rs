@@ -281,6 +281,11 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
         "/api/memory/migration/run",
         RoutePolicy::admin_bounded(MEMORY_CARDS_ERR),
     ),
+    (
+        "POST",
+        "/api/session/clear-history",
+        RoutePolicy::admin_bounded("清除本地聊天记录仅限管理员"),
+    ),
     // Session reset & machine token rotation.
     (
         "POST",
@@ -406,31 +411,6 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
     (
         "GET",
         "/api/socialV2/message-detail",
-        RoutePolicy::v2_agent(KeyPreflight::SessionKeyDeferAgentHeader),
-    ),
-    (
-        "GET",
-        "/api/socialV2/memory",
-        RoutePolicy::v2_agent(KeyPreflight::SessionKeyDeferAgentHeader),
-    ),
-    (
-        "POST",
-        "/api/socialV2/memory-append",
-        RoutePolicy::v2_agent(KeyPreflight::SessionKeyDeferAgentHeader),
-    ),
-    (
-        "POST",
-        "/api/socialV2/memory-update",
-        RoutePolicy::v2_agent(KeyPreflight::SessionKeyDeferAgentHeader),
-    ),
-    (
-        "POST",
-        "/api/socialV2/memory-remove",
-        RoutePolicy::v2_agent(KeyPreflight::SessionKeyDeferAgentHeader),
-    ),
-    (
-        "POST",
-        "/api/socialV2/memory-clear",
         RoutePolicy::v2_agent(KeyPreflight::SessionKeyDeferAgentHeader),
     ),
     (
@@ -2880,11 +2860,6 @@ mod tests {
             ("GET", "/api/tokens/series"),
             ("GET", "/api/tokens/turns"),
             ("GET", "/api/tokens/recent"),
-            ("GET", "/api/socialV2/memory"),
-            ("POST", "/api/socialV2/memory-append"),
-            ("POST", "/api/socialV2/memory-update"),
-            ("POST", "/api/socialV2/memory-remove"),
-            ("POST", "/api/socialV2/memory-clear"),
             ("GET", "/api/socialV2/config"),
             ("POST", "/api/socialV2/config"),
             ("GET", "/api/socialV2/state"),
@@ -2930,6 +2905,11 @@ mod tests {
             ("GET", "/api/tokens/summary/"),
             ("GET", "/api/tokens/unknown"),
             ("GET", "/api/usage/attribution/extra"),
+            ("GET", "/api/socialV2/memory"),
+            ("POST", "/api/socialV2/memory-append"),
+            ("POST", "/api/socialV2/memory-update"),
+            ("POST", "/api/socialV2/memory-remove"),
+            ("POST", "/api/socialV2/memory-clear"),
             ("POST", "/api/socialV2/memory"),
             ("GET", "/api/socialV2/memory-append"),
             ("POST", "/api/socialV2/memory-append/"),

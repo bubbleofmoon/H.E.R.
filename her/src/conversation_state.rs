@@ -3,7 +3,6 @@
 
 use crate::console_auth::{credential_digest, credential_eq, decode_digest, digests_equal};
 use crate::runtime::{runtime_io_error, PathIntent, RuntimeArea, RuntimeContext};
-use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -16,7 +15,6 @@ pub(crate) const FILE: &str = "social-v2.json";
 const CONVERSATIONS: &str = "conversations";
 const AGENT_TOKEN: &str = "agentToken";
 const UNREAD: &str = "unread";
-const IMPRESSIONS: &str = "memberImpressions";
 const MODEL_SEEN_SEQS: &str = "modelSeenSeqs";
 const WAKE_CONFIG: &str = "wakeConfig";
 const ENGAGED_AT: &str = "engagedAt";
@@ -65,9 +63,10 @@ pub(crate) const SOCIAL_STATE_GATE: &str = "locks/social-v2.lock";
 /// 2. Per-request unique `locks/observation-wait-*.lock` (`WaitLease::live` in `console.rs`,
 ///    acquired before `WaitLease::publish` enters `update_document`; unique per wait generation
 ///    so no writer blocks on it, and `observation_wait_turn` only performs a non-blocking probe)
-/// 3. `SOCIAL_STATE_GATE` (`locks/social-v2.lock`)
+/// 3. `SOCIAL_STATE_GATE` (`locks/social-v2.lock`). Trait migration takes the migration
+///    and shared restore gates first, drops its memory connection, then tries this gate once.
 /// 4. Selected store/coordination locks and in-process leaf mutexes: `locks/authority.lock`,
-///    `locks/settings-store.lock`, `locks/sessions.lock`, `locks/personas.lock`, `data/evolution.db`,
+///    `locks/settings-store.lock`, `locks/personas.lock`, `data/evolution.db`,
 ///    `locks/schedule.lock`, `wait_leases()` (inspected only as a non-I/O
 ///    leaf check via `WaitLease::still_current()` inside `WaitLease::publish`; `WaitLease::drop`
 ///    drops both `live` and the social gate before taking `wait_leases()`), and in-process agent
@@ -83,7 +82,7 @@ pub(crate) const SOCIAL_STATE_GATE_WAIT: Duration = Duration::from_secs(5);
 fn is_reserved_typed_field(name: &str) -> bool {
     matches!(
         name,
-        AGENT_TOKEN | UNREAD | IMPRESSIONS | MODEL_SEEN_SEQS | WAKE_CONFIG
+        AGENT_TOKEN | UNREAD | MODEL_SEEN_SEQS | WAKE_CONFIG
     ) || WAKE_LIFECYCLE_FIELDS.contains(&name)
 }
 
@@ -260,86 +259,33 @@ impl UnreadMessage {
     }
 }
 
-/// Typed impression entry inside a conversation's `memberImpressions` map, tolerating legacy
-/// scalar spellings, keeping missing `lastSeenAt` distinct from `0`, and preserving unknown fields
-/// and insertion order on serialization.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct MemberImpression {
-    pub traits: Vec<String>,
-    pub interaction_count: i64,
-    pub last_seen_at: Option<i64>,
-    pub extra: Map<String, Value>,
-    key_order: Vec<String>,
+/// A principal must be the exact decimal spelling that the bridge uses for QQ ids.
+pub(crate) fn canonical_member_id(id: &str) -> bool {
+    !id.starts_with('0')
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && id.parse::<i64>().is_ok_and(|n| (1..=MAX_SAFE_INTEGER).contains(&n))
 }
 
-impl PartialEq for MemberImpression {
-    fn eq(&self, other: &Self) -> bool {
-        self.traits == other.traits
-            && self.interaction_count == other.interaction_count
-            && self.last_seen_at == other.last_seen_at
-            && self.extra == other.extra
+/// Reach-out keeps only the most recently observed ids and times, independent of affinity.
+pub(crate) fn record_member_seen(fields: &mut Map<String, Value>, id: &str, at: i64) {
+    if !canonical_member_id(id) || at <= 0 {
+        return;
     }
-}
-
-impl MemberImpression {
-    pub(crate) fn new(
-        traits: Vec<String>,
-        interaction_count: i64,
-        last_seen_at: Option<i64>,
-    ) -> Self {
-        Self {
-            traits,
-            interaction_count,
-            last_seen_at,
-            extra: Map::new(),
-            key_order: Vec::new(),
-        }
+    let Some(seen) = fields
+        .entry("memberLastSeenAt")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+    else {
+        return;
+    };
+    if seen.get(id).and_then(Value::as_i64).is_none_or(|prev| prev < at) {
+        seen.insert(id.to_string(), json!(at));
     }
-
-    pub(crate) fn from_value(value: &Value) -> Option<Self> {
-        let obj = value.as_object()?;
-        let key_order: Vec<String> = obj.keys().cloned().collect();
-        let mut extra = obj.clone();
-        let traits = extra
-            .remove("traits")
-            .and_then(|v| match v {
-                Value::Array(items) => {
-                    Some(items.iter().map(|x| str_of(Some(x))).collect::<Vec<_>>())
-                }
-                _ => None,
-            })
-            .unwrap_or_default();
-        let interaction_count = num_of(extra.remove("interactionCount").as_ref());
-        let last_seen_at = extra
-            .remove("lastSeenAt")
-            .filter(|v| !v.is_null())
-            .map(|v| num_of(Some(&v)));
-        Some(Self {
-            traits,
-            interaction_count,
-            last_seen_at,
-            extra,
-            key_order,
-        })
-    }
-
-    pub(crate) fn to_value(&self) -> Value {
-        let mut out = Map::new();
-        out.insert(
-            "traits".to_string(),
-            Value::Array(self.traits.iter().cloned().map(Value::String).collect()),
-        );
-        out.insert(
-            "interactionCount".to_string(),
-            json!(self.interaction_count),
-        );
-        if let Some(last_seen_at) = self.last_seen_at {
-            out.insert("lastSeenAt".to_string(), json!(last_seen_at));
-        }
-        for (k, v) in &self.extra {
-            out.insert(k.clone(), v.clone());
-        }
-        Value::Object(reorder_map(&self.key_order, out))
+    while seen.len() > 50 {
+        let Some(oldest) = seen.iter().min_by_key(|(_, at)| at.as_i64()).map(|(id, _)| id.clone()) else {
+            break;
+        };
+        seen.shift_remove(&oldest);
     }
 }
 
@@ -996,7 +942,7 @@ impl WakeLifecycleState {
 }
 
 /// Typed conversation record from `social-v2.json` owning `token` (`agentToken`), `generation`
-/// (SHA-256 token epoch), `unread` (`unread`), `impressions` (`memberImpressions`), `wake_config`
+/// (SHA-256 token epoch), `unread` (`unread`), `wake_config`
 /// (`wakeConfig`), and `wake_lifecycle` (wake/engagement timestamps and counters), while preserving
 /// every other field and insertion order on atomic write.
 #[derive(Debug, Clone, Default)]
@@ -1005,9 +951,6 @@ pub(crate) struct Conversation {
     unread: Vec<UnreadMessage>,
     unread_dirty: bool,
     unread_raw: Option<Value>,
-    impressions: IndexMap<String, MemberImpression>,
-    impressions_dirty: bool,
-    impressions_raw: Option<Value>,
     wake_config: Option<WakeConfigRecord>,
     wake_config_dirty: bool,
     wake_config_raw: Option<Value>,
@@ -1022,9 +965,6 @@ impl PartialEq for Conversation {
             && self.unread == other.unread
             && self.unread_dirty == other.unread_dirty
             && self.unread_raw == other.unread_raw
-            && self.impressions == other.impressions
-            && self.impressions_dirty == other.impressions_dirty
-            && self.impressions_raw == other.impressions_raw
             && self.wake_config == other.wake_config
             && self.wake_config_dirty == other.wake_config_dirty
             && self.wake_config_raw == other.wake_config_raw
@@ -1056,15 +996,6 @@ impl Conversation {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let impressions_raw = obj.remove(IMPRESSIONS);
-        let mut impressions = IndexMap::new();
-        if let Some(map) = impressions_raw.as_ref().and_then(Value::as_object) {
-            for (name, entry) in map {
-                if let Some(imp) = MemberImpression::from_value(entry) {
-                    impressions.insert(name.clone(), imp);
-                }
-            }
-        }
         let wake_config_raw = obj.remove(WAKE_CONFIG);
         let wake_config = wake_config_raw
             .as_ref()
@@ -1075,9 +1006,6 @@ impl Conversation {
             unread,
             unread_dirty: false,
             unread_raw,
-            impressions,
-            impressions_dirty: false,
-            impressions_raw,
             wake_config,
             wake_config_dirty: false,
             wake_config_raw,
@@ -1101,15 +1029,6 @@ impl Conversation {
         } else if let Some(raw) = &self.unread_raw {
             out.insert(UNREAD.to_string(), raw.clone());
         }
-        if self.impressions_dirty {
-            let mut map = Map::new();
-            for (name, imp) in &self.impressions {
-                map.insert(name.clone(), imp.to_value());
-            }
-            out.insert(IMPRESSIONS.to_string(), Value::Object(map));
-        } else if let Some(raw) = &self.impressions_raw {
-            out.insert(IMPRESSIONS.to_string(), raw.clone());
-        }
         if self.wake_config_dirty {
             if let Some(wc) = &self.wake_config {
                 out.insert(WAKE_CONFIG.to_string(), wc.to_value());
@@ -1130,7 +1049,7 @@ impl Conversation {
         Self::new_with_config(&cfg)
     }
 
-    fn new_with_config(cfg: &Value) -> Self {
+    pub(crate) fn new_with_config(cfg: &Value) -> Self {
         let random = u64::from_str_radix(&crate::turn_ledger::mint_id("")[..8], 16).unwrap_or(0)
             as f64
             / 4_294_967_296.0;
@@ -1154,9 +1073,6 @@ impl Conversation {
             unread: Vec::new(),
             unread_dirty: true,
             unread_raw: None,
-            impressions: IndexMap::new(),
-            impressions_dirty: false,
-            impressions_raw: None,
             wake_config,
             wake_config_dirty: true,
             wake_config_raw: None,
@@ -1330,53 +1246,20 @@ impl Conversation {
         before.saturating_sub(self.unread.len())
     }
 
-    pub(crate) fn impressions(&self) -> &IndexMap<String, MemberImpression> {
-        &self.impressions
+    pub(crate) fn member_last_seen(&self) -> impl Iterator<Item = (&str, i64)> {
+        self.extra
+            .get("memberLastSeenAt")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, time)| {
+                let at = time.as_i64()?;
+                (canonical_member_id(id) && at > 0).then_some((id.as_str(), at))
+            })
     }
 
-    pub(crate) fn impressions_mut(&mut self) -> &mut IndexMap<String, MemberImpression> {
-        self.impressions_dirty = true;
-        &mut self.impressions
-    }
-
-    pub(crate) fn clear_impressions(&mut self) {
-        self.impressions_dirty = true;
-        self.impressions.clear();
-    }
-
-    pub(crate) fn impressions_to_value(&self) -> Value {
-        let mut map = Map::new();
-        for (name, imp) in &self.impressions {
-            map.insert(name.clone(), imp.to_value());
-        }
-        Value::Object(map)
-    }
-
-    /// Record an observed interaction by an existing impression member (matched by QQ id or name).
-    pub(crate) fn note_member_seen(
-        &mut self,
-        user_id: Option<&str>,
-        sender: Option<&str>,
-        now: i64,
-    ) {
-        if self.impressions.is_empty() {
-            return;
-        }
-        let mut matched = false;
-        for (name, entry) in self.impressions.iter_mut() {
-            if [user_id, sender]
-                .into_iter()
-                .flatten()
-                .any(|id| !id.is_empty() && id == name)
-            {
-                entry.interaction_count += 1;
-                entry.last_seen_at = Some(now);
-                matched = true;
-            }
-        }
-        if matched {
-            self.impressions_dirty = true;
-        }
+    pub(crate) fn note_member_seen(&mut self, id: &str, at: i64) {
+        record_member_seen(&mut self.extra, id, at);
     }
 
     pub(crate) fn field(&self, name: &str) -> Option<&Value> {
@@ -1527,6 +1410,25 @@ impl SocialDocument {
 
     pub(crate) fn set_conversation(&mut self, key: impl Into<String>, conv: Conversation) {
         self.conversations.insert(key.into(), conv.to_value());
+    }
+
+    /// Inventory reads must not treat a malformed conversation or token as a revoked one.
+    pub(crate) fn session_generations(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
+        let mut generations = std::collections::BTreeMap::new();
+        for (key, value) in &self.conversations {
+            let Some(conv) = value.as_object() else {
+                return Err("invalid conversation state".into());
+            };
+            if let Some(value) = conv.get(AGENT_TOKEN).filter(|v| !v.is_null()) {
+                let Some(token) = value.as_str() else {
+                    return Err("invalid conversation token".into());
+                };
+                if !token.is_empty() {
+                    generations.insert(key.clone(), token_epoch(token));
+                }
+            }
+        }
+        Ok(generations)
     }
 
     pub(crate) fn active_tokens(&self) -> Vec<String> {
@@ -1727,34 +1629,6 @@ pub(crate) fn read_active_tokens(context: &RuntimeContext) -> Result<Vec<String>
         .active_tokens())
 }
 
-/// Acquire a bounded runtime data lock with retries until `SOCIAL_STATE_GATE_WAIT`.
-fn acquire_file_lock<F>(
-    context: &RuntimeContext,
-    relative: &str,
-    sleep_step: Duration,
-    mut on_busy: F,
-    busy_message: &str,
-    error_prefix: &str,
-) -> Result<File, Failure>
-where
-    F: FnMut(),
-{
-    let deadline = Instant::now() + SOCIAL_STATE_GATE_WAIT;
-    loop {
-        match context.open_locked_file(RuntimeArea::Data, relative) {
-            Ok(file) => return Ok(file),
-            Err(error) if error == "runtime file is already locked" => {
-                on_busy();
-                if Instant::now() >= deadline {
-                    return Err((503, busy_message.to_string()));
-                }
-                std::thread::sleep(sleep_step);
-            }
-            Err(error) => return Err((503, format!("{error_prefix}: {error}"))),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Document I/O, startup validation, and gate
 // ---------------------------------------------------------------------------
@@ -1777,6 +1651,21 @@ pub(crate) fn validate_startup_document(path: &Path) -> Result<(), &'static str>
     Ok(())
 }
 
+pub(crate) const PENDING_HISTORY_CLEAR: &str = "pendingHistoryClear";
+pub(crate) const PENDING_GLOBAL_RESET: &str = "pendingGlobalReset";
+
+fn published(state: Value) -> Result<Value, String> {
+    if state.get(PENDING_HISTORY_CLEAR).is_some() {
+        return Err("history clear is still in progress".into());
+    }
+    if let Some(pending) = state.get(PENDING_GLOBAL_RESET) {
+        if pending.get("wiped").and_then(Value::as_bool) != Some(true) {
+            return Err("global reset is still in progress".into());
+        }
+    }
+    Ok(state)
+}
+
 pub(crate) fn read_document(context: &RuntimeContext) -> Result<Value, String> {
     let text = read_text(context)?;
     serde_json::from_str(&text).map_err(|e| {
@@ -1785,10 +1674,15 @@ pub(crate) fn read_document(context: &RuntimeContext) -> Result<Value, String> {
             e.line(),
             e.column()
         )
-    })
+    }).and_then(published)
 }
 
 pub(crate) fn read_optional_document(context: &RuntimeContext) -> Result<Value, String> {
+    pending_clear_document(context).and_then(published)
+}
+
+/// Only the clear recovery path may inspect an unpublished projection.
+pub(crate) fn pending_clear_document(context: &RuntimeContext) -> Result<Value, String> {
     match context.read_optional_text(RuntimeArea::Data, FILE)? {
         Some(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
         None => Ok(empty_document()),
@@ -1855,22 +1749,26 @@ pub(crate) fn on_gate_contention(notify: impl FnOnce() + 'static) {
 
 /// Acquire `locks/social-v2.lock` with bounded retry. If `context.console_authority` is present,
 /// recheck it under the gate so a request whose credential rotated while waiting commits nothing.
-fn acquire_social_state_lock(context: &RuntimeContext) -> Result<File, Failure> {
-    let file = acquire_file_lock(
-        context,
-        SOCIAL_STATE_GATE,
-        Duration::from_millis(5),
-        || {
-            #[cfg(test)]
-            ON_GATE_CONTENTION.with(|hook| {
-                if let Some(notify) = hook.take() {
-                    notify();
+fn acquire_social_state_lock(context: &RuntimeContext, wait: Duration) -> Result<File, Failure> {
+    let deadline = Instant::now() + wait;
+    let file = loop {
+        match context.open_locked_file(RuntimeArea::Data, SOCIAL_STATE_GATE) {
+            Ok(file) => break file,
+            Err(error) if error == "runtime file is already locked" => {
+                #[cfg(test)]
+                ON_GATE_CONTENTION.with(|hook| {
+                    if let Some(notify) = hook.take() {
+                        notify();
+                    }
+                });
+                if Instant::now() >= deadline {
+                    return Err((503, "selected runtime social state is busy".into()));
                 }
-            });
-        },
-        "selected runtime social state is busy",
-        "social-state/gate",
-    )?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err((503, format!("social-state/gate: {error}"))),
+        }
+    };
     if let Some(proof) = &context.console_authority {
         let cfg = context
             .load_console_proof_config()
@@ -1882,7 +1780,14 @@ fn acquire_social_state_lock(context: &RuntimeContext) -> Result<File, Failure> 
 
 /// Acquire the selected runtime's social gate (`locks/social-v2.lock`).
 pub(crate) fn acquire(context: &RuntimeContext) -> Result<Gate, Failure> {
-    let file = acquire_social_state_lock(context)?;
+    let file = acquire_social_state_lock(context, SOCIAL_STATE_GATE_WAIT)?;
+    Ok(Gate { _file: file })
+}
+
+/// Trait cleanup must not queue behind another social writer while holding the restore gate.
+/// Keep the same console authority recheck as a normal acquisition.
+pub(crate) fn try_acquire(context: &RuntimeContext) -> Result<Gate, Failure> {
+    let file = acquire_social_state_lock(context, Duration::ZERO)?;
     Ok(Gate { _file: file })
 }
 
@@ -2096,11 +2001,6 @@ mod tests {
         assert_eq!(conv.unread()[0].safe_seq(), Some(1));
         assert_eq!(conv.unread()[1].safe_seq(), None);
         assert_eq!(conv.unread()[1].raw_i64_seq(), Some(unsafe_seq));
-        let alice = conv.impressions().get("alice").unwrap();
-        assert_eq!(alice.traits, vec!["42".to_string(), "calm".to_string()]);
-        assert_eq!(alice.interaction_count, 3);
-        assert_eq!(alice.last_seen_at, Some(500));
-        assert!(!conv.impressions().contains_key("badScalar"));
 
         // Update only token: unread, impressions, and unknown fields stay untouched.
         state
@@ -2125,13 +2025,13 @@ mod tests {
             json!("keep-me")
         );
 
-        // Update unread and impressions via typed mutators.
+        // A timestamp update must leave malformed legacy values untouched.
         state
             .update("group:1", |c| {
                 c.set_field("lastUnreadSeq", json!(1));
                 let acknowledged = c.acknowledge_unread(Some(1));
                 assert_eq!(acknowledged, 1);
-                c.note_member_seen(None, Some("alice"), 999);
+                c.note_member_seen("1001", 999);
                 Ok(())
             })
             .unwrap();
@@ -2139,14 +2039,13 @@ mod tests {
         assert_eq!(after_mut.token(), Some("tok-2"));
         assert_eq!(after_mut.unread_count(), 1, "unsafe seq entry is retained");
         assert_eq!(after_mut.unread()[0].raw_i64_seq(), Some(unsafe_seq));
-        let alice = after_mut.impressions().get("alice").unwrap();
-        assert_eq!(alice.interaction_count, 4);
-        assert_eq!(alice.last_seen_at, Some(999));
-        assert_eq!(alice.extra.get("customImpField"), Some(&json!("keep-me")));
+        assert_eq!(after_mut.member_last_seen().collect::<Vec<_>>(), vec![("1001", 999)]);
+        assert_eq!(after_mut.field("memberImpressions"), conv.field("memberImpressions"));
+        assert_eq!(after_mut.field("memberImpressions").unwrap()["alice"]["traits"], json!([42, "calm"]));
     }
 
     #[test]
-    fn unread_and_impression_transitions_on_typed_interface() {
+    fn unread_and_last_seen_transitions_on_typed_interface() {
         let fixture = state_fixture();
         let context = RuntimeContext::from_root(&fixture.0).unwrap();
         let state = ConversationState::for_runtime(&context);
@@ -2173,16 +2072,7 @@ mod tests {
                     UnreadMessage::from_value(&json!({"seq": 3, "text": "three"})).unwrap(),
                     2,
                 );
-                c.impressions_mut().insert(
-                    "bob".to_string(),
-                    MemberImpression {
-                        traits: vec!["funny".to_string()],
-                        interaction_count: 1,
-                        last_seen_at: Some(200),
-                        extra: Map::new(),
-                        ..Default::default()
-                    },
-                );
+                c.note_member_seen("1002", 200);
                 Ok(tok)
             })
             .unwrap();
@@ -2193,7 +2083,7 @@ mod tests {
         assert_eq!(conv.unread_count(), 2);
         assert_eq!(conv.unread()[0].safe_seq(), Some(2));
         assert_eq!(conv.unread()[1].safe_seq(), Some(3));
-        assert_eq!(conv.impressions().get("bob").unwrap().traits, vec!["funny"]);
+        assert_eq!(conv.member_last_seen().next(), Some(("1002", 200)));
 
         // Verify fullText is stripped when pushed to unread.
         state
@@ -2208,7 +2098,6 @@ mod tests {
                     .unwrap(),
                     5,
                 );
-                c.clear_impressions();
                 Ok(())
             })
             .unwrap();
@@ -2216,7 +2105,7 @@ mod tests {
         let last = conv.unread().last().unwrap();
         assert!(last.field("fullText").is_none());
         assert_eq!(last.field("keepTag"), Some(&json!("yes")));
-        assert!(conv.impressions().is_empty());
+        assert_eq!(conv.member_last_seen().next(), Some(("1002", 200)));
 
         state
             .update(key, |c| {
@@ -2264,16 +2153,7 @@ mod tests {
                     *hook.borrow_mut() = Some(Box::new(move || second_waiting.send(()).unwrap()));
                 });
                 state.update(key, |c| {
-                    c.impressions_mut().insert(
-                        "alice".to_string(),
-                        MemberImpression {
-                            traits: vec!["kind".to_string()],
-                            interaction_count: 1,
-                            last_seen_at: Some(42),
-                            extra: Map::new(),
-                            ..Default::default()
-                        },
-                    );
+                    c.note_member_seen("1003", 42);
                     Ok(())
                 })
             });
@@ -2289,10 +2169,7 @@ mod tests {
         assert_eq!(final_conv.field("untouched"), Some(&json!(true)));
         assert_eq!(final_conv.token(), Some("token-from-first"));
         assert_eq!(final_conv.unread_count(), 1);
-        assert_eq!(
-            final_conv.impressions().get("alice").map(|i| &i.traits),
-            Some(&vec!["kind".to_string()])
-        );
+        assert_eq!(final_conv.member_last_seen().next(), Some(("1003", 42)));
     }
 
     #[test]
@@ -2342,11 +2219,6 @@ mod tests {
                     UnreadMessage::from_value(&json!({ "seq": 2, "text": "next" })).unwrap(),
                     10,
                 );
-                let alice = c.impressions().get("alice").unwrap();
-                assert_eq!(alice.last_seen_at, Some(0));
-                let bob = c.impressions().get("bob").unwrap();
-                assert_eq!(bob.last_seen_at, None);
-                c.note_member_seen(None, Some("alice"), 555);
                 Ok(())
             })
             .unwrap();
@@ -2409,7 +2281,6 @@ mod tests {
         for key in [
             AGENT_TOKEN,
             UNREAD,
-            IMPRESSIONS,
             MODEL_SEEN_SEQS,
             WAKE_CONFIG,
             ENGAGED_AT,
@@ -2427,6 +2298,16 @@ mod tests {
         let serialized = conv.to_value();
         assert_eq!(serialized[AGENT_TOKEN], json!("live-token"));
         assert_eq!(serialized[UNREAD].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn session_inventory_omits_empty_null_and_missing_tokens() {
+        let doc = SocialDocument::from_value(json!({"conversations":{
+            "group:1":{}, "group:2":{"agentToken":null}, "group:3":{"agentToken":""},
+            "group:4":{"agentToken":"known"}
+        }})).unwrap();
+        let generations = doc.session_generations().unwrap();
+        assert_eq!(generations, std::collections::BTreeMap::from([("group:4".into(), token_epoch("known"))]));
     }
 
     #[test]

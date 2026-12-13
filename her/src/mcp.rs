@@ -1,6 +1,5 @@
-//! Stdio JSON-RPC MCP server. QQ definitions come from the frozen snowluma server;
-//! the seven memory/settings tools come from its separate `mcp-memory.js` server.
-//! Memory calls share the console action handler without supplying a console credential.
+//! Stdio JSON-RPC MCP server. Harness and stdio share tool definitions and the conversation-bound
+//! memory action handler. Neither supplies an administrator credential.
 
 use std::io::{BufRead, Write};
 
@@ -48,7 +47,7 @@ fn set_path(cfg: &mut Value, path: &str, value: Value) -> bool {
     false
 }
 
-/// The memory / settings tools of the JS `mcp-memory.js` server, served on the same server (ticket 17 owns them).
+/// Shared memory and settings definitions.
 fn memory_tools() -> Value {
     json!({
         "tools": [
@@ -91,26 +90,40 @@ fn memory_tools() -> Value {
             },
             {
                 "name": "memory_search",
-                "description": "按关键词检索长期记忆；若出现指代含糊（如之前聊过的某个事），先尝试用主题词搜索，再决定是否回想不起。",
+                "description": "用 query 检索长期记忆，或仅传 directory=true 列出有权读取的记忆主题（无正文）。两者只能选一。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "key": {"type": "string"},
                         "token": {"type": "string"},
                         "query": {"type": "string", "description": "关键词或主题词，避免填入长整句"},
+                        "directory": {"type": "boolean", "enum": [true], "description": "仅列主题，不能同时提供 query、limit 或 kinds"},
                         "limit": {"type": "number", "minimum": 1, "maximum": 50, "description": "返回条数上限，默认 8"},
                         "kinds": {"type": "string", "description": "逗号分隔的类型过滤列表"}
                     },
-                    "required": ["key", "token", "query"]
+                    "additionalProperties": false,
+                    "required": ["key", "token"]
                 }
             },
             {
-                "name": "memory_index",
-                "description": "列举当前会话及已授权范围内已记录的记忆主题清单（不含具体正文）。",
+                "name": "history_lookup",
+                "description": "只读当前对话的原文记录。三选一：以 aroundSeq 为中心查看前后消息，按 fromSeq 到 toSeq 闭区间读取，或用 keyword、speaker、fromDate、toDate 任意组合查找。序号为本地记录编号。内容缺失时请勿猜测。",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {"key": {"type": "string"}, "token": {"type": "string"}},
-                    "required": ["key", "token"]
+                    "properties": {
+                        "key": {"type": "string", "description": "当前对话标识"},
+                        "token": {"type": "string", "description": "留空，由当前对话绑定"},
+                        "aroundSeq": {"type": "integer", "minimum": 1},
+                        "radius": {"type": "integer", "minimum": 0, "maximum": 9, "description": "仅用于 aroundSeq，默认前后各 3 条"},
+                        "fromSeq": {"type": "integer", "minimum": 1},
+                        "toSeq": {"type": "integer", "minimum": 1},
+                        "keyword": {"type": "string", "minLength": 1, "description": "正文关键词"},
+                        "speaker": {"type": "string", "minLength": 1, "description": "发言人的账号或显示名，完全匹配"},
+                        "fromDate": {"type": "string", "description": "起始日期 YYYY-MM-DD（含）"},
+                        "toDate": {"type": "string", "description": "结束日期 YYYY-MM-DD（含）"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 20}
+                    },
+                    "additionalProperties": false
                 }
             },
             {
@@ -179,7 +192,7 @@ pub fn tool_list(cfg: &Value) -> Value {
     json!({ "tools": tools })
 }
 
-/// The model-visible snowluma-safe tools for the selected mode. DSH's shared server can
+/// The model-visible snowluma-safe tools for the selected mode. The shared server can
 /// serve several conversations, so without a bound key it offers the mode's union.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn discovered_tools(
@@ -246,11 +259,27 @@ pub fn call_tool(
     call_tool_with_source(name, args, context).map(|(text, _)| text).map_err(|(_, error)| error)
 }
 
-fn memory_tool_action_name(name: &str) -> Result<&'static str, (u16, String)> {
+/// Check the original fields before generic MCP validation drops unknown keys. Both the
+/// direct and turn-local dispatch paths use the same selector and live token check.
+fn search_action(args: &Value) -> Result<&'static str, (u16, String)> {
+    let invalid = || (400, "请提供 query 或单独使用 directory=true".to_string());
+    let fields = args.as_object().ok_or_else(invalid)?;
+    if fields.keys().any(|key| !matches!(key.as_str(), "key" | "token" | "query" | "directory" | "limit" | "kinds")) {
+        return Err(invalid());
+    }
+    match (args.get("query"), args.get("directory")) {
+        (Some(Value::String(_)), None)
+            if args.get("kinds").is_none_or(Value::is_string)
+                && args.get("limit").is_none_or(|v| v.as_f64().is_some_and(|limit| (1.0..=50.0).contains(&limit))) => Ok("search"),
+        (None, Some(Value::Bool(true))) if !fields.contains_key("kinds") && !fields.contains_key("limit") => Ok("index"),
+        _ => Err(invalid()),
+    }
+}
+
+fn memory_tool_action_name(name: &str, args: &Value) -> Result<&'static str, (u16, String)> {
     match name {
         "memory_write" => Ok("write"),
-        "memory_search" => Ok("search"),
-        "memory_index" => Ok("index"),
+        "memory_search" => search_action(args),
         "memory_forget" => Ok("forget"),
         "memory_acl" => Ok("acl"),
         "settings_get" => Ok("settings-get"),
@@ -265,13 +294,13 @@ fn format_tool_with_source(
     context: &RuntimeContext,
     source: Value,
 ) -> Result<(String, Value), (u16, String)> {
-    let result = if matches!(name, "memory_search" | "memory_index") {
+    let cfg = if name == "memory_search" {
         let cfg = context.load_config().map_err(|error| (503, error.to_string()))?;
-        crate::model_view::strip_chat_with_runtime(context, &source, &cfg)
+        crate::model_view::with_blacklist(context, &cfg)
     } else {
-        source.clone()
+        Value::Null
     };
-    let text = format_tool_result(name, args, &result).map_err(|error| (500, error))?;
+    let text = format_tool_result(name, args, &source, &cfg).map_err(|error| (500, error))?;
     Ok((text, source))
 }
 
@@ -280,7 +309,7 @@ fn call_tool_with_source(
     args: &Value,
     context: &RuntimeContext,
 ) -> Result<(String, Value), (u16, String)> {
-    let action = memory_tool_action_name(name)?;
+    let action = memory_tool_action_name(name, args)?;
     let source = crate::memory_actions::tool_action_with_status(context, action, args)?;
     format_tool_with_source(name, args, context, source)
 }
@@ -292,7 +321,7 @@ fn call_tool_with_source_and_store(
     cfg: &Value,
     turn_store: &crate::harness::TurnMemoryStore,
 ) -> Result<(String, Value), (u16, String)> {
-    let action = memory_tool_action_name(name)?;
+    let action = memory_tool_action_name(name, args)?;
     turn_store
         .ensure_open(context, cfg)
         .map_err(|e| (500, format!("打开记忆库失败：{e}")))?;
@@ -304,7 +333,8 @@ fn call_tool_with_source_and_store(
 }
 
 /// Render generated IDs/counters only after filtering the structured chat fields.
-pub(crate) fn format_tool_result(name: &str, args: &Value, result: &Value) -> Result<String, String> {
+pub(crate) fn format_tool_result(name: &str, args: &Value, source: &Value, cfg: &Value) -> Result<String, String> {
+    let result = crate::model_view::strip_model_chat_data(source, cfg);
     Ok(match name {
         "memory_write" => {
             if result["deduped"] == true {
@@ -318,6 +348,25 @@ pub(crate) fn format_tool_result(name: &str, args: &Value, result: &Value) -> Re
                 }
             } else {
                 format!("已记住（#{}）。", result["id"])
+            }
+        }
+        // Older canonical tool facts retain their original name solely for replay.
+        "memory_index" | "memory_search" if result.get("terms").is_some() => {
+            if result["total"] == 0 {
+                "记忆库还是空的。".to_string()
+            } else {
+                let terms = result["terms"]
+                    .as_array()
+                    .ok_or("invalid memory index result")?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let terms = crate::model_view::strip_from_model_text(&terms, cfg);
+                format!(
+                    "共 {} 条，覆盖主题：{terms}（查阅正文请调用检索工具）",
+                    result["total"]
+                )
             }
         }
         "memory_search" => {
@@ -345,23 +394,6 @@ pub(crate) fn format_tool_result(name: &str, args: &Value, result: &Value) -> Re
                     })
                     .collect::<Vec<_>>()
                     .join("\n")
-            }
-        }
-        "memory_index" => {
-            if result["total"] == 0 {
-                "记忆库还是空的。".to_string()
-            } else {
-                let terms = result["terms"]
-                    .as_array()
-                    .ok_or("invalid memory index result")?
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join("、");
-                format!(
-                    "共 {} 条，覆盖主题：{terms}（查阅正文请调用检索工具）",
-                    result["total"]
-                )
             }
         }
         "memory_forget" => format!("已删除 #{}。", args["id"]),
@@ -576,12 +608,27 @@ pub(crate) fn prepare_call(name: &str, arguments: Option<&Value>, tools: &[Value
         .get("inputSchema")
         .cloned()
         .unwrap_or_else(|| json!({"type": "object"}));
-    crate::mcp_validate::validate(&schema, arguments).map_err(|issues| {
+    if name == "memory_search" {
+        if let Some(args) = arguments {
+            search_action(args).map_err(|(_, message)| {
+                text_outcome(format!("MCP error -32602: Input validation error: Invalid arguments for tool {name}: {message}"), true)
+            })?;
+        }
+    }
+    let args = crate::mcp_validate::validate(&schema, arguments).map_err(|issues| {
         text_outcome(
             format!("MCP error -32602: Input validation error: Invalid arguments for tool {name}: {}", issues.join("\n")),
             true,
         )
-    })
+    })?;
+    // These selectors are exclusive. Reject fields discarded by the generic SDK-compatible parser.
+    if name == "qq_get_message_detail" && (Some(&args) != arguments || !crate::harness::history::detail::valid(&args)) {
+        return Err(text_outcome("请仅指定一个有效的本地记录编号或 QQ 消息编号。".into(), true));
+    }
+    if name == "history_lookup" && (Some(&args) != arguments || !crate::harness::history::valid(&args)) {
+        return Err(text_outcome("请仅指定一个有效的记录范围、中心序号或检索条件。".into(), true));
+    }
+    Ok(args)
 }
 
 /// `tools/call` for a registered tool: validation, session defaults, dispatch, result shape.
@@ -590,13 +637,25 @@ fn call_registered(
     arguments: Option<&Value>,
     tools: &[Value],
     context: &RuntimeContext,
+    bound_key: &str,
 ) -> Value {
     let mut args = match prepare_call(name, arguments, tools) {
         Ok(args) => args,
         Err(outcome) => return outcome,
     };
+    if matches!(name, "memory_search" | "history_lookup" | "qq_get_message_detail") {
+        let bound_token = std::env::var("QQ_SESSION_TOKEN").unwrap_or_default();
+        for (field, bound) in [("key", bound_key), ("token", bound_token.trim())] {
+            if !bound.is_empty() {
+                if args[field].as_str().is_some_and(|s| !s.is_empty() && s != bound) {
+                    return text_outcome("工具会话与当前会话不符".to_string(), true);
+                }
+                args[field] = json!(bound);
+            }
+        }
+    }
     if name.starts_with("qq_") {
-        // Callers that cannot know the session (non-DSH clients) inject it through the environment.
+        // Clients may supply session defaults through the environment.
         let env_key = std::env::var("QQ_SESSION_KEY")
             .unwrap_or_default()
             .trim()
@@ -686,6 +745,14 @@ fn format_memory_tool_outcome(
 }
 
 fn call_prepared_inner(name: &str, args: &Value, context: &RuntimeContext, recorded: bool) -> Value {
+    if recorded && name == "qq_get_message_detail" {
+        return crate::harness::history::detail::lookup(context, args, true)
+            .unwrap_or_else(|_| text_outcome("当前无法读取这条消息。".into(), true));
+    }
+    if name == "history_lookup" {
+        return crate::harness::history::lookup(context, args, recorded)
+            .unwrap_or_else(|_| text_outcome("当前无法读取这段记录。".into(), true));
+    }
     if name.starts_with("qq_") {
         let outcome = if recorded {
             crate::qq_tools::call_tool_recorded(name, args, context)
@@ -738,7 +805,7 @@ fn serve_handlers(context: &RuntimeContext, key: &str) -> (ToolDiscovery, ToolDi
                 .unwrap_or_default(),
             Err(_) => Vec::new(),
         };
-        call_registered(name, arguments, &current_tools, &dispatch_context)
+        call_registered(name, arguments, &current_tools, &dispatch_context, key)
     });
     (tools, dispatch)
 }
@@ -868,7 +935,7 @@ mod tests {
             .count();
         let qq = names.iter().filter(|n| n.starts_with("qq_")).count();
         let expected_qq = crate::qq_tools::registered_tools(&cfg).len();
-        assert_eq!(mem, 7, "memory 系列应有 7 个工具");
+        assert_eq!(mem, 6, "memory 系列应有 6 个工具");
         assert_eq!(qq, expected_qq, "qq_* 工具数应与 registered_tools 一致");
         assert_eq!(tools.len(), mem + qq, "合计应等于 mem + qq");
         let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
@@ -903,6 +970,28 @@ mod tests {
         );
         let context = RuntimeContext::from_root(&fixture.0).unwrap();
         assert!(!token_ok(&context, "group:1", ""));
+    }
+
+    #[test]
+    fn memory_search_bound_server_refuses_other_live_keys_and_invalid_direct_selectors() {
+        let fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-directory-")),
+            &json!({"consoleToken":"fixture-mcp-token", "allow":{"groups":[101,202]}}),
+            &json!({"model":"http://127.0.0.1:1", "onebot":"http://127.0.0.1:1"}),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        let token = crate::social_state::ensure_or_rotate(&context, "group:202", false).unwrap();
+        let (_, dispatch) = serve_handlers(&context, "group:101");
+        let mut args = json!({"key":"group:202","token":token,"query":"unrelated"});
+        let response = dispatch("memory_search", Some(&args));
+        assert_eq!(response["isError"], true, "bound key was overridden: {response}");
+        args["directory"] = json!(true);
+        assert!(call_tool("memory_search", &args, &context).is_err());
+        args.as_object_mut().unwrap().remove("query");
+        assert_eq!(dispatch("memory_search", Some(&args))["isError"], true);
+        assert!(call_tool("memory_search", &args, &context).unwrap().contains("空"));
+        args["token"] = json!("stale");
+        assert!(call_tool("memory_search", &args, &context).is_err());
     }
 
     #[test]

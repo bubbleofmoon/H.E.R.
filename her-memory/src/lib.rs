@@ -8,7 +8,10 @@ pub mod migrate;
 pub mod parity_clock;
 mod store;
 
-pub use dense::{DenseModel, EmbeddingFn, FileStamp, ModelResources, SemanticQuery};
+pub use dense::{
+    DenseModel, DenseModelSpec, DenseProbe, EmbeddingFn, FileStamp, ModelResources, SemanticQuery,
+    MULTILINGUAL_E5_SMALL,
+};
 pub use migrate::{
     MemoryMigrator, MigrationPhase, MigrationPhaseState, MigrationPrecheck, MigrationStatus,
     StepOutcome,
@@ -596,12 +599,6 @@ fn search(
 
 /// 同 `search`；`count_hits=false` 只读（唤醒提示词渲染用），不改 `hits` / `last_used_at`；
 /// 内容真正送达后由 `record_hits` 按送达的 id 计数。
-#[derive(Clone, Copy)]
-struct SearchOptions {
-    count_hits: bool,
-    allow_fallback: bool,
-}
-
 fn search_with(
     conn: &Connection,
     reader_key: &str,
@@ -610,66 +607,6 @@ fn search_with(
     kinds: &[String],
     limit: usize,
     count_hits: bool,
-) -> rusqlite::Result<Vec<Hit>> {
-    search_with_options(
-        conn,
-        reader_key,
-        is_owner,
-        query,
-        kinds,
-        limit,
-        SearchOptions {
-            count_hits,
-            allow_fallback: true,
-        },
-    )
-}
-
-#[cfg(test)]
-fn legacy_search(reader: &Reader<'_>, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
-    search_with_options(
-        reader.conn,
-        &reader.key,
-        reader.is_owner,
-        query,
-        &[],
-        limit,
-        SearchOptions {
-            count_hits: false,
-            allow_fallback: true,
-        },
-    )
-}
-
-/// Pre-Recall all-terms FTS5 search without pinned/recent fallback padding.
-/// Used by offline benchmark comparisons (`calibration` / `shadow`).
-pub fn legacy_fts_search(
-    reader: &Reader<'_>,
-    query: &str,
-    limit: usize,
-) -> rusqlite::Result<Vec<Hit>> {
-    search_with_options(
-        reader.conn,
-        &reader.key,
-        reader.is_owner,
-        query,
-        &[],
-        limit,
-        SearchOptions {
-            count_hits: false,
-            allow_fallback: false,
-        },
-    )
-}
-
-fn search_with_options(
-    conn: &Connection,
-    reader_key: &str,
-    is_owner: bool,
-    query: &str,
-    kinds: &[String],
-    limit: usize,
-    options: SearchOptions,
 ) -> rusqlite::Result<Vec<Hit>> {
     let (where_sql, args) = visibility_filter(conn, reader_key, is_owner, kinds)?;
 
@@ -714,7 +651,7 @@ fn search_with_options(
         }
     }
 
-    if rows.is_empty() && options.allow_fallback {
+    if rows.is_empty() {
         let sql = format!(
             "SELECT m.id, m.owner_id, m.scope, m.kind, m.subject, m.content, 0 AS rank,
                     m.pinned, m.importance, m.hits, m.created_at,
@@ -761,7 +698,7 @@ fn search_with_options(
     scored.truncate(limit);
 
     // 命中计数（与 JS 一致：只对最终 top N 自增）
-    if options.count_hits {
+    if count_hits {
         record_hits(conn, &scored.iter().map(|h| h.id).collect::<Vec<_>>())?;
     }
     Ok(scored)
@@ -912,7 +849,7 @@ pub struct RecallConfig {
 impl Default for RecallConfig {
     fn default() -> Self {
         Self {
-            max_distance: dense::MAX_DISTANCE,
+            max_distance: MULTILINGUAL_E5_SMALL.max_distance,
             rank_offset: 60.0,
             sparse_weight: 1.0,
             dense_weight: 1.0,
@@ -941,15 +878,11 @@ pub fn recall(
     limit: usize,
     exclude: &[i64],
 ) -> rusqlite::Result<Vec<Hit>> {
-    recall_with_config(
-        reader,
-        text,
-        semantic,
-        None,
-        limit,
-        exclude,
-        &RecallConfig::default(),
-    )
+    let mut config = RecallConfig::default();
+    if let Some(model) = semantic.as_ref().and_then(|s| s.model) {
+        config.max_distance = model.spec.max_distance;
+    }
+    recall_with_config(reader, text, semantic, None, limit, exclude, &config)
 }
 
 /// Parameterized recall used by offline `Dream-RSI` threshold sweeps.
@@ -957,7 +890,7 @@ pub fn recall_with_config(
     reader: &Reader<'_>,
     text: &str,
     semantic: Option<SemanticQuery<'_>>,
-    probe_vector: Option<&[f32]>,
+    probe_vector: Option<&DenseProbe>,
     limit: usize,
     exclude: &[i64],
     config: &RecallConfig,
@@ -974,28 +907,24 @@ pub fn recall_with_config(
         format!(" AND m.id NOT IN ({})", ids.join(","))
     };
 
-    let dense = semantic
-        .and_then(|query| {
-            dense::rank_with_ceiling(
-                query,
-                reader,
-                &excluded,
-                config.fusion_depth,
-                config.max_distance,
-            )
-        })
-        .or_else(|| {
-            probe_vector.and_then(|probe| {
-                dense::rank_cached_probe(
-                    reader,
-                    probe,
-                    &excluded,
-                    config.fusion_depth,
-                    config.max_distance,
-                )
-            })
-        })
-        .unwrap_or_default();
+    let dense = match (semantic, probe_vector) {
+        (Some(query), _) => dense::rank_with_ceiling(
+            query,
+            reader,
+            &excluded,
+            config.fusion_depth,
+            config.max_distance,
+        ),
+        (None, Some(probe)) => dense::rank_cached_probe(
+            reader,
+            probe,
+            &excluded,
+            config.fusion_depth,
+            config.max_distance,
+        ),
+        (None, None) => None,
+    }
+    .unwrap_or_default();
     let sparse_depth = if dense.is_empty() {
         limit
     } else {
@@ -2396,7 +2325,7 @@ mod tests {
                     texts
                         .iter()
                         .map(|t| {
-                            let mut v = vec![0.0f32; 512];
+                            let mut v = vec![0.0f32; crate::MULTILINGUAL_E5_SMALL.dimensions];
                             v[if t.contains("小孩") || t.contains("幼童") {
                                 0
                             } else {
@@ -2532,7 +2461,7 @@ mod tests {
                 .unwrap();
         }
         // Dense hit with cosine distance ~0.29 (1 - cos(theta) = 1 - 0.7071 = 0.2929),
-        // which exceeds default MAX_DISTANCE (0.22) but passes ceiling 0.35.
+        // which exceeds default cosine ceiling (0.18) but passes ceiling 0.35.
         reader
             .write_message(
                 VerifiedMessage {
@@ -2551,7 +2480,7 @@ mod tests {
                     texts
                         .iter()
                         .map(|t| {
-                            let mut v = vec![0.0f32; 512];
+                            let mut v = vec![0.0f32; crate::MULTILINGUAL_E5_SMALL.dimensions];
                             if t.contains("纯语义") {
                                 v[0] = std::f32::consts::FRAC_1_SQRT_2;
                                 v[1] = std::f32::consts::FRAC_1_SQRT_2;
@@ -2581,7 +2510,7 @@ mod tests {
         .unwrap();
         assert!(
             default_hits.is_empty(),
-            "default max_distance=0.22 must exclude distance ~0.29"
+            "default max_distance=0.18 must exclude distance ~0.29"
         );
 
         let wider = RecallConfig {
@@ -2633,7 +2562,7 @@ mod tests {
         );
 
         // Probe-vector dense recall + weighted RRF fusion must respond to sparse_weight / dense_weight.
-        let mut probe = vec![0.0f32; 512];
+        let mut probe = vec![0.0f32; crate::MULTILINGUAL_E5_SMALL.dimensions];
         probe[0] = 1.0;
         let dense_id = reader
             .conn
@@ -2647,10 +2576,11 @@ mod tests {
         reader
             .conn
             .execute(
-                "INSERT OR REPLACE INTO memory_embedding_cache(memory_id, model, embedding) VALUES(?1, X'01', ?2)",
-                rusqlite::params![dense_id, unit_bytes],
+                "INSERT OR REPLACE INTO memory_embedding_cache(memory_id, model, embedding) VALUES(?1, ?2, ?3)",
+                rusqlite::params![dense_id, crate::MULTILINGUAL_E5_SMALL.fingerprint(), unit_bytes],
             )
             .unwrap();
+        let probe = crate::DenseProbe::new(&crate::MULTILINGUAL_E5_SMALL, probe).unwrap();
         let sparse_heavy = RecallConfig {
             sparse_weight: 2.0,
             dense_weight: 0.2,

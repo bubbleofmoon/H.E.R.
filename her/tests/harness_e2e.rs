@@ -28,7 +28,7 @@ fn dropped_stream_before_tools_retries_once_with_a_fresh_durable_attempt() {
     let model = FakeModel::script(vec![
         ModelReply::Truncated("discard this partial answer".into()),
         ModelReply::ToolCalls(vec![
-            json!({"id":"after-retry","name":"memory_index","arguments":{"key":GROUP_KEY,"token":""}}),
+            json!({"id":"after-retry","name":"memory_search","arguments":{"directory":true,"key":GROUP_KEY,"token":""}}),
         ]),
         ModelReply::Text("recovered answer".into()),
     ]);
@@ -149,7 +149,7 @@ fn harness_group_chat_streams_one_reply_through_the_guarded_outbox_without_dsh()
         .expect("HER tools must be offered");
     assert!(tools
         .iter()
-        .any(|t| t["function"]["name"] == "memory_index"));
+        .any(|t| t["function"]["name"] == "memory_search"));
     for forbidden in [
         "bash",
         "read",
@@ -159,7 +159,8 @@ fn harness_group_chat_streams_one_reply_through_the_guarded_outbox_without_dsh()
     ] {
         assert!(!tools.iter().any(|t| t["function"]["name"] == forbidden));
     }
-    assert!(rig.data_json("sessions.json")["sessions"][GROUP_KEY].is_null());
+    assert!(!rig.root.join("data/sessions.json").exists());
+    assert!(!rig.root.join("data/locks/sessions.lock").exists());
     let intents: Vec<_> = rig
         .data_lines("send-outbox.jsonl")
         .into_iter()
@@ -618,7 +619,8 @@ fn reset_harness_history(command: &str) {
     says(&rig, GROUP_KEY, 1001, "tester", "in flight before reset");
     assert!(wait_for(LONG, || lock(&model.requests).len() == 2));
     rig.wait_texts(GROUP_KEY, 3);
-    assert!(rig.data_json("sessions.json")["sessions"][GROUP_KEY].is_null());
+    assert!(!rig.root.join("data/sessions.json").exists());
+    assert!(!rig.root.join("data/locks/sessions.lock").exists());
     says(&rig, GROUP_KEY, OWNER, "owner", command);
     assert!(
         wait_for(Duration::from_secs(8), || rig
@@ -833,7 +835,7 @@ fn harness_completion_updates_only_its_active_model_attempt() {
 fn streamed_memory_tool_result_is_returned_to_the_model_before_the_final_reply() {
     let model = FakeModel::script(vec![
         ModelReply::ToolCalls(vec![
-            json!({"id":"memory-1","name":"memory_index","arguments":{"key":GROUP_KEY,"token":""}}),
+            json!({"id":"memory-1","name":"memory_search","arguments":{"directory":true,"key":GROUP_KEY,"token":""}}),
         ]),
         ModelReply::Text("memory checked".into()),
     ]);
@@ -867,7 +869,7 @@ fn owner_qq_tool_sends_once_with_durable_intent_before_effect_and_result_before_
     let model = FakeModel::script(vec![
         ModelReply::ToolCalls(vec![
             json!({"id":"send-68","name":"qq_send_private_message","arguments":{"userId":OWNER,"message":"one tool send"}}),
-            json!({"id":"after-send-memory","name":"memory_index","arguments":{"key":OWNER_KEY,"token":""}}),
+            json!({"id":"after-send-memory","name":"memory_search","arguments":{"directory":true,"key":OWNER_KEY,"token":""}}),
         ]),
         ModelReply::Text("final answer after tool send".into()),
     ]);
@@ -1312,7 +1314,7 @@ fn harness_loop_wall_deadline_covers_tool_continuation_and_records_why_it_stoppe
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let model = FakeModel::script(vec![
         ModelReply::ToolCalls(vec![
-            json!({"id":"before-timeout","name":"memory_index","arguments":{"key":GROUP_KEY,"token":""}}),
+            json!({"id":"before-timeout","name":"memory_search","arguments":{"directory":true,"key":GROUP_KEY,"token":""}}),
         ]),
         ModelReply::Active {
             text: "late continuation must not send".into(),
@@ -1349,7 +1351,7 @@ fn harness_loop_wall_deadline_covers_tool_continuation_and_records_why_it_stoppe
 
 #[test]
 fn canonical_tool_rounds_and_reasoning_replay_after_restart_with_attempt_scoped_call_ids() {
-    let call = json!({"id":"provider-call-0","name":"memory_index","arguments":{"key":GROUP_KEY,"token":""}});
+    let call = json!({"id":"provider-call-0","name":"memory_search","arguments":{"directory":true,"key":GROUP_KEY,"token":""}});
     let model = FakeModel::script(vec![
         ModelReply::ToolCalls(vec![call.clone()]),
         ModelReply::ToolCalls(vec![call]),
@@ -1377,7 +1379,7 @@ fn canonical_tool_rounds_and_reasoning_replay_after_restart_with_attempt_scoped_
         .as_array()
         .unwrap()
         .iter()
-        .any(|tool| tool["function"]["name"] == "memory_index"));
+        .any(|tool| tool["function"]["name"] == "memory_search"));
     let rounds: Vec<_> = request["messages"]
         .as_array()
         .unwrap()
@@ -1859,7 +1861,7 @@ fn version_one_plain_chat_history_migrates_without_rewriting_its_append_only_fac
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
     let old_payloads: Vec<String> = db
         .prepare("SELECT payload FROM events WHERE turn_id='legacy-turn' ORDER BY seq")
@@ -2092,7 +2094,7 @@ fn malformed_json_arguments_are_a_recorded_refusal_without_effects() {
             json!({"id":"broken-json","name":"memory_write","raw_arguments":"{\"key\":\"group:420042\",\"token\":\"\",\"content\":\"must not persist\""}),
         ]),
         ModelReply::ToolCalls(vec![
-            json!({"id":"check-after-broken-json","name":"memory_index","arguments":{"key":GROUP_KEY,"token":""}}),
+            json!({"id":"check-after-broken-json","name":"memory_search","arguments":{"directory":true,"key":GROUP_KEY,"token":""}}),
         ]),
         ModelReply::Text("malformed arguments refused".into()),
     ]);
@@ -2679,7 +2681,7 @@ fn hotfix82_harness_memory_filter_preserves_generated_ids() {
             json!({"id":"read-82","name":"memory_search","arguments":{"key":OWNER_KEY,"token":"","query":"WORD82"}}),
         ]),
         ModelReply::ToolCalls(vec![
-            json!({"id":"index-82","name":"memory_index","arguments":{"key":OWNER_KEY,"token":""}}),
+            json!({"id":"index-82","name":"memory_search","arguments":{"directory":true,"key":OWNER_KEY,"token":""}}),
         ]),
         ModelReply::Text("memory done".into()),
         ModelReply::Text("memory reviewed".into()),
@@ -3258,7 +3260,7 @@ fn hotfix128_harness_tool_record_copies_are_masked_while_wire_call_ids_stay_orig
     let shape = "0123456789abcdef0123456789abcdef0123456789abcdef";
     let model = FakeModel::script(vec![
         ModelReply::ToolCalls(vec![
-            json!({"id":shape,"name":"memory_index","arguments":{"key":GROUP_KEY,"token":"","probe":"K128session\nVALUExyz"}}),
+            json!({"id":shape,"name":"memory_search","arguments":{"key":GROUP_KEY,"token":"","query":"K128session\nVALUExyz"}}),
         ]),
         ModelReply::Text("ordinary final reply".into()),
     ]);
@@ -3319,9 +3321,9 @@ fn hotfix128_recorded_tool_id_masks_keep_distinct_calls_paired_on_restart_replay
     let reserved = "her_call_l9qsDumZjfytbJwJcNpcpBHIYjOpRMJbR1ZvanvB3dU";
     let model = FakeModel::script(vec![
         ModelReply::ToolCalls(vec![
-            json!({"id":first,"name":"memory_index","arguments":{"key":GROUP_KEY,"token":""}}),
-            json!({"id":second,"name":"memory_index","arguments":{"key":GROUP_KEY,"token":""}}),
-            json!({"id":reserved,"name":"memory_index","arguments":{"key":GROUP_KEY,"token":""}}),
+            json!({"id":first,"name":"memory_search","arguments":{"directory":true,"key":GROUP_KEY,"token":""}}),
+            json!({"id":second,"name":"memory_search","arguments":{"directory":true,"key":GROUP_KEY,"token":""}}),
+            json!({"id":reserved,"name":"memory_search","arguments":{"directory":true,"key":GROUP_KEY,"token":""}}),
         ]),
         ModelReply::Text("first final".into()),
         ModelReply::Text("second final".into()),
@@ -3494,7 +3496,7 @@ const CHAT_MENU: [&str; 9] = [
     "qq_status",
     "memory_write",
     "memory_search",
-    "memory_index",
+    "history_lookup",
     "memory_forget",
     "web_search",
     "web_fetch",
@@ -3507,7 +3509,7 @@ const OWNER_CHAT_MENU: [&str; 12] = [
     "qq_status",
     "memory_write",
     "memory_search",
-    "memory_index",
+    "history_lookup",
     "memory_forget",
     "memory_acl",
     "settings_get",
@@ -3519,7 +3521,7 @@ const OWNER_CHAT_MENU: [&str; 12] = [
 ];
 
 /// The owner's private chat in closed-agent mode (#160).
-const CLOSED_AGENT_MENU: [&str; 18] = [
+const CLOSED_AGENT_MENU: [&str; 17] = [
     "qq_status",
     "qq_list_groups",
     "qq_get_group_members",
@@ -3529,7 +3531,6 @@ const CLOSED_AGENT_MENU: [&str; 18] = [
     "qq_get_message_images",
     "memory_write",
     "memory_search",
-    "memory_index",
     "memory_forget",
     "memory_acl",
     "settings_get",

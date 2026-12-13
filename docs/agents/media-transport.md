@@ -2,6 +2,10 @@
 
 Read for model media acquisition, normalization, self-avatar fetch, stickers, voice libraries/STT or QQ face transport.
 
+## Confirmed history and quotes
+
+Media placeholders and confirmed text, forward, sticker and voice items take the same conversation sequence as ordinary admissions. Only a matching durable confirmation can publish a recent-message sequence. Inbound voice completion updates the original text and search terms in one transaction. Voice and quote adapters mask credentials before clipping or caching text. Both the in-memory quote cache and transport fallback recheck scoped history availability. Retired, pruned and unknown pre-clear IDs must not fetch or reveal old content.
+
 ## Images, normalization and self-avatar
 
 - **Media acquisition:** order is safe gateway cache -> bounded base64/local files (must be inside both configured home and selected root; missing selected self portrait = 404, redirected/invalid/I/O = 503 with pre-read containment) -> URL/CDN -> face fallback. When a `multimedia.nt.qq.com.cn/download` URL with `spec=0` fails `safe_fetch` with `fetch_body_too_large`, acquisition retries once with `spec=720` via `safe_fetch`. Originals stay unchanged. Global `socialV2.media` caps: 20 MiB default byte allowance (256 KiB-20 MiB), 64 MP pixel allowance (1-64 MP), 5-item batch (1-8). Original bytes consume budget pre-compaction; animation uses 1 source slot.

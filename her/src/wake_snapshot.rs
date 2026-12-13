@@ -297,8 +297,8 @@ pub(crate) fn write_state_receipts(state: &mut Value, key: &str, seen: Vec<i64>)
     }
 }
 
-/// Compute `readThroughSeq`: advance from `lastReadThroughSeq` while the next seq is either
-/// seen (`modelSeenSeqs`) or evicted below the lowest buffered unread seq (`<= lastUnreadSeq`).
+/// Compute `readThroughSeq`: advance past any evicted or non-unread sequence
+/// gap until reaching the first buffered unseen sequence (or `lastUnreadSeq`).
 pub(crate) fn read_through_seq(st: &Value) -> i64 {
     let seen: HashSet<i64> = st
         .get("modelSeenSeqs")
@@ -318,7 +318,6 @@ pub(crate) fn read_through_seq(st: &Value) -> i64 {
                 .collect()
         })
         .unwrap_or_default();
-    let lowest_buffered = unread.iter().copied().min().unwrap_or(i64::MAX);
     let last_unread = st
         .get("lastUnreadSeq")
         .and_then(js_safe_integer)
@@ -327,10 +326,14 @@ pub(crate) fn read_through_seq(st: &Value) -> i64 {
         .get("lastReadThroughSeq")
         .and_then(js_safe_integer)
         .unwrap_or(0);
-    let reachable =
-        |seq: i64| seen.contains(&seq) || (seq < lowest_buffered && seq <= last_unread);
-    while through < last_unread && reachable(through + 1) {
-        through += 1;
+    let first_unseen_buffered = unread
+        .iter()
+        .copied()
+        .filter(|&seq| seq > through && !seen.contains(&seq))
+        .min();
+    match first_unseen_buffered {
+        Some(stop) => through = through.max((stop - 1).min(last_unread)),
+        None => through = through.max(last_unread),
     }
     through
 }
@@ -695,5 +698,32 @@ mod tests {
         assert_eq!(fetched, direct);
         assert_eq!(receipts_for(&context, key, &conv_val), Vec::<i64>::new());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_through_seq_advances_past_outbound_reply_gaps_when_buffered_unread_is_seen() {
+        let with_gap_all_seen = json!({
+            "unread": [
+                { "seq": 1 },
+                { "seq": 3 },
+                { "seq": 5 }
+            ],
+            "modelSeenSeqs": [1, 3, 5],
+            "lastUnreadSeq": 5,
+            "lastReadThroughSeq": 0
+        });
+        assert_eq!(read_through_seq(&with_gap_all_seen), 5);
+
+        let with_unseen_after_gap = json!({
+            "unread": [
+                { "seq": 1 },
+                { "seq": 3 },
+                { "seq": 5 }
+            ],
+            "modelSeenSeqs": [1, 5],
+            "lastUnreadSeq": 5,
+            "lastReadThroughSeq": 0
+        });
+        assert_eq!(read_through_seq(&with_unseen_after_gap), 2);
     }
 }

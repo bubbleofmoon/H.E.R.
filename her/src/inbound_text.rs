@@ -3,7 +3,7 @@
 //! quote addresses the bot (`isQuoteTargetSelf`), and the stored 200-unit forms (`appendSocialV2Message`).
 
 use crate::chat::{self, Resolver};
-use crate::social_mem::{truncate_text, truncate_text_tail};
+use crate::text_util::{truncate_text, truncate_text_tail};
 use serde_json::Value;
 
 /// Pure media/emoji arrivals remain in unread, but do not extend reply/wake quiet.

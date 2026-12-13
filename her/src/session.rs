@@ -94,8 +94,6 @@ pub struct Driver {
     unread_seqs: Vec<i64>,
     /// 可复现的伪随机源（离线重放必须确定，所以不用线程随机数）。
     rng_state: u64,
-    /// 待说未说的条数（JS 的 pendingThoughts）；主动发言概率要用它。
-    pending_thoughts: usize,
     /// 上一次决策是否触发了「打断回合」。主循环读到它就先取消 DSH 回合。
     pub preempted: Option<String>,
     /// 最近一次被唤醒限频压住的记录 (时刻, 重试间隔)，用于日志/对拍取证。
@@ -140,7 +138,6 @@ impl Driver {
             at_ms:m["time"].as_i64().unwrap_or(0), text:m["text"].as_str().unwrap_or("").to_string()
         }).filter(|m| now - m.at_ms < 3_600_000).collect()).unwrap_or_default();
         self.sched.turn_has_sent = self.sched.turn_started_at.is_some_and(|start| self.sched.last_ai_reply_at >= start);
-        self.pending_thoughts = conv["pendingThoughts"].as_array().map(|a| a.iter().filter(|t| t["expiresAt"].as_i64().is_none_or(|at| at == 0 || at > now)).count()).unwrap_or(0);
         if self.sched.last_ai_reply_at > previous_reply {
             let reply_anchor = self.sched.last_ai_reply_at.min(now);
             self.sched.schedule_reply_check(reply_anchor, &self.recent_self);
@@ -152,7 +149,6 @@ impl Driver {
             recent_self: Vec::new(),
             unread_seqs: Vec::new(),
             rng_state: seed | 1,
-            pending_thoughts: 0,
             preempted: None,
             last_rate_limited: None,
             adopted_wake: None,
@@ -223,13 +219,6 @@ impl Driver {
         self.sched.last_unread_seq
     }
 
-    /// 挂上「主动机会」定时器。离线重放必须在起点调一次，
-    /// 否则 proactiveCheck 永远不会到点（JS 是在会话初始化时就 schedule 的）。
-    /// 待说未说的条数（由调用方从会话状态注入；主动发言概率要用它）。
-    pub fn set_pending_thoughts(&mut self, n: usize) {
-        self.pending_thoughts = n;
-    }
-
     /// 立刻把主动检查排到当前时刻。
     pub fn arm_proactive_now(&mut self, now: i64) {
         if self.sched.proactive_at.is_some() {
@@ -262,7 +251,6 @@ impl Driver {
                     self.sched.proactive_at = None;
                     // 待说未说的条数会抬高主动概率（JS: prob *= 1.4）；最近一小时自己说太多则压低。
                     // 这两个值以前一个写死 0、一个根本没传 —— 概率就永远比 JS 高。
-                    let thoughts = self.pending_thoughts;
                     let self_msgs_last_hour = self
                         .recent_self
                         .iter()
@@ -270,7 +258,7 @@ impl Driver {
                         .count();
                     let roll_fire = self.next_rand01();
                     if !self.sched.is_proactive_quiet_hour(now)
-                        && self.sched.proactive_should_fire(at, roll_fire, thoughts, self_msgs_last_hour)
+                        && self.sched.proactive_should_fire(at, roll_fire, self_msgs_last_hour)
                         && self.sched.admit_wake("proactiveCheck".into(), at).is_some() {
                         self.sched.pending_wake_key_at = Some(at);
                         out.push(WakeEvent {
