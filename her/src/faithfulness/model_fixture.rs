@@ -23,7 +23,10 @@ impl CapturedModelRequest {
                 .to_string(),
             joined_text,
             is_summary,
-            streamed: !matches!(body.get("stream"), None | Some(Value::Null | Value::Bool(false))),
+            streamed: !matches!(
+                body.get("stream"),
+                None | Some(Value::Null | Value::Bool(false))
+            ),
         }
     }
 }
