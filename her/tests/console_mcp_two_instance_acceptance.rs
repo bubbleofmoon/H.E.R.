@@ -618,7 +618,10 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
     let tools_b = mcp_b.request("tools/list", json!({}));
     assert_eq!(tools_a["result"]["tools"], tools_b["result"]["tools"]);
     // Both runtimes leave the voice and sticker remark tool switches at their off defaults.
-    assert_eq!(tools_a["result"]["tools"].as_array().unwrap().len(), 28 + 6);
+    assert_eq!(
+        tools_a["result"]["tools"].as_array().unwrap().len(),
+        28 + 6 + 1
+    );
 
     // 1. Config writes, interleaved with MCP memory writes on the other root.
     let saved_a = call(

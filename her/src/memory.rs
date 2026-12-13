@@ -134,6 +134,7 @@ fn validated_db_path_for_runtime(context: &RuntimeContext) -> Result<PathBuf, St
         // Windows can report access denied, delete pending or zero links
         // while the last SQLite handle unlinks a sidecar. Revalidate the
         // entire path on each attempt. Never excuse a failed check.
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut result = checked_candidate(suffix);
         #[cfg(windows)]
         {

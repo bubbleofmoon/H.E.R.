@@ -2200,15 +2200,17 @@ pub(crate) mod tests {
         let turn = crate::turn_ledger::Recorder::begin(
             &context, "group:1", "dsh", "message", "epoch", &[], None,
         ).unwrap();
-        {
+        let orig_version: i64 = {
             let db = rusqlite::Connection::open(root.join("data/conversations.db")).unwrap();
+            let orig: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
             db.execute_batch("PRAGMA user_version = 99;").unwrap();
-        }
+            orig
+        };
         let error = turn.end("completed", "private completion contents").unwrap_err();
         assert!(!error.contains("private completion contents") && !error.contains(&root.to_string_lossy().to_string()), "{error}");
         {
             let db = rusqlite::Connection::open(root.join("data/conversations.db")).unwrap();
-            db.execute_batch("PRAGMA user_version = 3;").unwrap();
+            db.execute_batch(&format!("PRAGMA user_version = {orig_version};")).unwrap();
         }
         turn.end("completed", "verified completion").unwrap();
         let turns = crate::turn_ledger::read_turns(&context).unwrap();

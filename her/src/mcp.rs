@@ -934,10 +934,16 @@ mod tests {
             .filter(|n| n.starts_with("memory_") || n.starts_with("settings_"))
             .count();
         let qq = names.iter().filter(|n| n.starts_with("qq_")).count();
+        let history = names.iter().filter(|n| **n == "history_lookup").count();
         let expected_qq = crate::qq_tools::registered_tools(&cfg).len();
         assert_eq!(mem, 6, "memory 系列应有 6 个工具");
         assert_eq!(qq, expected_qq, "qq_* 工具数应与 registered_tools 一致");
-        assert_eq!(tools.len(), mem + qq, "合计应等于 mem + qq");
+        assert_eq!(history, 1, "应注册 history_lookup 工具");
+        assert_eq!(
+            tools.len(),
+            mem + qq + history,
+            "合计应等于 mem + qq + history"
+        );
         let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
         assert_eq!(unique.len(), names.len(), "工具名不得重复");
     }

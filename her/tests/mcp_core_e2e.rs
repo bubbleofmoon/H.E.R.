@@ -2877,14 +2877,19 @@ fn revoking_a_target_keeps_the_confirmed_quoted_item_and_cancels_the_rest_of_the
             .len(),
         1
     );
-    assert_eq!(
-        state["conversations"][GROUP_KEY]["recentMessages"]
-            .as_array()
-            .expect("recent")
-            .last()
-            .expect("sent record")["text"],
-        "已发送"
-    );
+    let db = rusqlite::Connection::open_with_flags(
+        f.root.path().join("data/conversations.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("conversations db");
+    let recorded_text: String = db
+        .query_row(
+            "SELECT text FROM verbatim_messages WHERE conversation = ?1 ORDER BY seq DESC LIMIT 1",
+            [GROUP_KEY],
+            |r| r.get(0),
+        )
+        .expect("verbatim reply recorded");
+    assert_eq!(recorded_text, "已发送");
     assert_eq!(
         state["conversations"][OWNER_KEY]["sendTimes"],
         json!([]),

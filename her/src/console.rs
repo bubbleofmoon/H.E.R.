@@ -6036,17 +6036,14 @@ fn finish_send_batch(
         let Some(conv_typed) = doc.conversation(key) else {
             return Err((404, format!("会话不存在：{key}")));
         };
-        if let Some(expected) = expected_epoch {
-            if conv_typed
+        let epoch_matches = expected_epoch.is_none_or(|expected| {
+            conv_typed
                 .token()
                 .map(crate::conversation_state::token_epoch)
                 .as_deref()
                 .unwrap_or("")
-                != expected
-            {
-                return Ok(());
-            }
-        }
+                == expected
+        });
         let mut conv_value = conv_typed.to_value();
         if conv_value.get("sendTimes").is_some_and(|v| !v.is_array())
             || !conv_typed.has_valid_wake_config_shape()
@@ -6054,6 +6051,13 @@ fn finish_send_batch(
             return Err((503, "selected runtime social state is invalid".to_string()));
         }
         release_reserved_times(&mut conv_value, now, release);
+        if !epoch_matches {
+            doc.set_conversation(
+                key,
+                Conversation::from_value(&conv_value).unwrap_or(conv_typed),
+            );
+            return Ok(());
+        }
         let replies: Vec<_> = sent_items
             .iter()
             .filter_map(|(batch, idx)| {
