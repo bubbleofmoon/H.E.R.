@@ -311,6 +311,7 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
                 let body: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
                 let captured = CapturedModelRequest::read(&body);
                 let is_summary = captured.is_summary;
+                let stream_ok = captured.matches_expected_stream();
                 let model = captured.model.clone();
                 let failure_status = {
                     let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
@@ -326,6 +327,13 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
                         json!({"error": {"message": "eval route failover", "type": "fixture"}})
                             .to_string();
                     write_http_json(&mut socket, code, &err_body).await;
+                    return;
+                }
+                if !stream_ok {
+                    let err_body =
+                        json!({"error": {"message": "unexpected stream mode", "type": "fixture"}})
+                            .to_string();
+                    write_http_json(&mut socket, 400, &err_body).await;
                     return;
                 }
                 if is_summary {
@@ -1987,12 +1995,16 @@ mod tests {
         db.execute("INSERT INTO events VALUES(1,1,'checkpoint',?1)", [&content])
             .unwrap();
         assert!(
-            check(&[summary, req("no handover", true), next.clone()]).is_err(),
+            check(&[summary.clone(), req("no handover", true), next.clone()]).is_err(),
             "late delivery"
         );
         assert!(
-            check(&[req("较早的聊天记录", true), next]).is_err(),
+            check(&[req("较早的聊天记录", true), next.clone()]).is_err(),
             "streaming summary"
+        );
+        assert!(
+            check(&[summary, req(SUMMARY_MARKER, false)]).is_err(),
+            "non-streaming next turn"
         );
         check(&delivered).unwrap();
         db.execute(

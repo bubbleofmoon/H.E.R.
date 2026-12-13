@@ -4,17 +4,29 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamMode {
+    NonStreaming,
+    Streaming,
+    Invalid,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct CapturedModelRequest {
     pub model: String,
     pub joined_text: String,
     pub is_summary: bool,
-    streamed: bool,
+    stream: StreamMode,
 }
 
 impl CapturedModelRequest {
     pub(super) fn read(body: &Value) -> Self {
         let (joined_text, is_summary) = extract_messages_joined_text(body);
+        let stream = match body.get("stream") {
+            None | Some(Value::Null | Value::Bool(false)) => StreamMode::NonStreaming,
+            Some(Value::Bool(true)) => StreamMode::Streaming,
+            Some(_) => StreamMode::Invalid,
+        };
         Self {
             model: body
                 .get("model")
@@ -23,10 +35,15 @@ impl CapturedModelRequest {
                 .to_string(),
             joined_text,
             is_summary,
-            streamed: !matches!(
-                body.get("stream"),
-                None | Some(Value::Null | Value::Bool(false))
-            ),
+            stream,
+        }
+    }
+
+    pub(super) fn matches_expected_stream(&self) -> bool {
+        if self.is_summary {
+            self.stream == StreamMode::NonStreaming
+        } else {
+            self.stream == StreamMode::Streaming
         }
     }
 }
@@ -83,8 +100,17 @@ pub(super) fn check_checkpoint(
         .iter()
         .position(|r| r.is_summary)
         .ok_or_else(|| format!("{purpose} did not request a summary"))?;
-    if requests.iter().any(|r| r.is_summary && r.streamed) {
+    if requests
+        .iter()
+        .any(|r| r.is_summary && r.stream != StreamMode::NonStreaming)
+    {
         return Err(format!("{purpose} requested a streamed summary"));
+    }
+    if requests
+        .iter()
+        .any(|r| !r.is_summary && r.stream != StreamMode::Streaming)
+    {
+        return Err(format!("{purpose} requested a non-streaming turn"));
     }
     let db = Connection::open_with_flags(
         path,
@@ -126,9 +152,9 @@ pub(super) fn check_checkpoint(
         return Err(format!("{purpose} did not persist its summary"));
     }
     if purpose == "rotation"
-        && !requests
-            .get(index + 1)
-            .is_some_and(|r| !r.is_summary && r.joined_text.contains(marker))
+        && !requests.get(index + 1).is_some_and(|r| {
+            !r.is_summary && r.stream == StreamMode::Streaming && r.joined_text.contains(marker)
+        })
     {
         return Err("the first model turn after rotation omitted its summary".into());
     }

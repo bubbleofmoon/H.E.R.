@@ -122,6 +122,7 @@ fn model_connection(world: Arc<FakeModel>, mut stream: TcpStream) {
     };
     let captured = CapturedModelRequest::read(&body);
     let is_summary = captured.is_summary;
+    let stream_ok = captured.matches_expected_stream();
     let model = captured.model.clone();
     lock(&world.calls).push(captured);
     let fail_code = {
@@ -138,6 +139,16 @@ fn model_connection(world: Arc<FakeModel>, mut stream: TcpStream) {
             &MockResponse::json(
                 code,
                 &json!({"error": {"message": "scripted route failure", "type": "fixture"}}),
+            ),
+        );
+        return;
+    }
+    if !stream_ok {
+        let _ = write_http_response(
+            &mut stream,
+            &MockResponse::json(
+                400,
+                &json!({"error": {"message": "unexpected stream mode", "type": "fixture"}}),
             ),
         );
         return;
