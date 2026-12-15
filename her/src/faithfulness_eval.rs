@@ -1,8 +1,9 @@
 #![allow(dead_code)]
-//! Shared pure schema and deterministic scoring for Slice 1a faithfulness evaluation.
-//! Zero internal crate dependencies so both `her/src/faithfulness.rs` and
-//! `her/tests/companion_faithfulness_e2e.rs` share identical types and threshold logic.
+//! Shared schema and deterministic scoring for Slice 1a faithfulness evaluation and Gate 2
+//! threshold loading (re-exporting `her_memory::Gate2Thresholds`), shared between
+//! `her/src/faithfulness.rs` and `her/tests/companion_faithfulness_e2e.rs`.
 
+pub use her_memory::{load_gate2_thresholds_json, Gate2Thresholds};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CORPUS_JSON: &str =
@@ -83,6 +84,8 @@ pub struct FaithfulnessThresholds {
     pub min_compaction_recovery: f64,
     #[serde(default)]
     pub shadow_run: Option<ShadowRunThresholds>,
+    #[serde(default)]
+    pub gate2: Option<Gate2Thresholds>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -258,8 +261,18 @@ pub fn load_default_corpus() -> Result<FaithfulnessCorpus, String> {
 
 #[allow(dead_code)]
 pub fn load_default_thresholds() -> Result<FaithfulnessThresholds, String> {
-    serde_json::from_str(DEFAULT_THRESHOLDS_JSON)
-        .map_err(|e| format!("failed to parse slice1a-thresholds.json: {e}"))
+    let thresholds: FaithfulnessThresholds = serde_json::from_str(DEFAULT_THRESHOLDS_JSON)
+        .map_err(|e| format!("failed to parse slice1a-thresholds.json: {e}"))?;
+    thresholds
+        .gate2
+        .ok_or_else(|| "slice1a-thresholds.json missing gate2 thresholds section".to_string())?
+        .validate()?;
+    Ok(thresholds)
+}
+
+#[allow(dead_code)]
+pub fn load_default_gate2_thresholds() -> Result<Gate2Thresholds, String> {
+    load_gate2_thresholds_json(DEFAULT_THRESHOLDS_JSON)
 }
 
 #[allow(dead_code)]
@@ -506,5 +519,72 @@ pub fn score_observations(
         compaction_recovery,
         scenarios: observations,
         failures,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        load_default_gate2_thresholds, load_default_thresholds, load_gate2_thresholds_json,
+        Gate2Thresholds, DEFAULT_THRESHOLDS_JSON,
+    };
+
+    #[test]
+    fn gate2_threshold_schema_declares_strict_offline_floors() {
+        let thresholds = load_default_thresholds().expect("default threshold schema must parse");
+        assert_eq!(thresholds.approval_status, "owner-approved");
+
+        let gate2 = load_default_gate2_thresholds().expect("default Gate 2 thresholds must load");
+        assert_eq!(thresholds.gate2, Some(gate2));
+        assert_eq!(gate2, Gate2Thresholds::FROZEN_FLOORS);
+
+        let raw: serde_json::Value =
+            serde_json::from_str(DEFAULT_THRESHOLDS_JSON).expect("threshold fixture JSON");
+        let obj = raw
+            .get("gate2")
+            .and_then(serde_json::Value::as_object)
+            .expect("slice1a-thresholds.json must declare a gate2 offline calibration object");
+        assert_eq!(
+            obj.get("minLongmemevalRecallAt5GainPp")
+                .and_then(serde_json::Value::as_f64),
+            Some(2.0)
+        );
+        assert_eq!(
+            obj.get("maxLongmemevalExtraAbstentionFp")
+                .and_then(serde_json::Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            obj.get("minZhParaphraseRecallAt5")
+                .and_then(serde_json::Value::as_f64),
+            Some(0.80)
+        );
+        assert_eq!(
+            obj.get("maxZhHardNegativeFpRate")
+                .and_then(serde_json::Value::as_f64),
+            Some(0.25)
+        );
+        assert_eq!(
+            obj.get("maxSingleQueryCpuP95Ms")
+                .and_then(serde_json::Value::as_f64),
+            Some(25.0)
+        );
+    }
+
+    #[test]
+    fn gate2_threshold_schema_rejects_missing_invalid_and_relaxed_floors() {
+        for relaxed in [
+            r#"{"version":1}"#,
+            r#"{"gate2":{"minLongmemevalRecallAt5GainPp":1.5,"maxLongmemevalExtraAbstentionFp":0,"minZhParaphraseRecallAt5":0.8,"maxZhHardNegativeFpRate":0.25,"maxSingleQueryCpuP95Ms":25.0}}"#,
+            r#"{"gate2":{"minLongmemevalRecallAt5GainPp":2.0,"maxLongmemevalExtraAbstentionFp":1,"minZhParaphraseRecallAt5":0.8,"maxZhHardNegativeFpRate":0.25,"maxSingleQueryCpuP95Ms":25.0}}"#,
+            r#"{"gate2":{"minLongmemevalRecallAt5GainPp":2.0,"maxLongmemevalExtraAbstentionFp":0,"minZhParaphraseRecallAt5":0.75,"maxZhHardNegativeFpRate":0.25,"maxSingleQueryCpuP95Ms":25.0}}"#,
+            r#"{"gate2":{"minLongmemevalRecallAt5GainPp":2.0,"maxLongmemevalExtraAbstentionFp":0,"minZhParaphraseRecallAt5":0.8,"maxZhHardNegativeFpRate":0.30,"maxSingleQueryCpuP95Ms":25.0}}"#,
+            r#"{"gate2":{"minLongmemevalRecallAt5GainPp":2.0,"maxLongmemevalExtraAbstentionFp":0,"minZhParaphraseRecallAt5":0.8,"maxZhHardNegativeFpRate":0.25,"maxSingleQueryCpuP95Ms":30.0}}"#,
+        ] {
+            assert!(
+                load_gate2_thresholds_json(relaxed).is_err(),
+                "must reject missing or relaxed Gate 2 thresholds: {relaxed}"
+            );
+        }
     }
 }

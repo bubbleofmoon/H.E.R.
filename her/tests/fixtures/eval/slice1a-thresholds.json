@@ -16,5 +16,12 @@
     "maxUnexpectedDeferrals": 0,
     "maxDuplicateRecallsPerGen": 0,
     "maxRecalledItemsPerTurn": 5
+  },
+  "gate2": {
+    "minLongmemevalRecallAt5GainPp": 2.0,
+    "maxLongmemevalExtraAbstentionFp": 0,
+    "minZhParaphraseRecallAt5": 0.8,
+    "maxZhHardNegativeFpRate": 0.25,
+    "maxSingleQueryCpuP95Ms": 25.0
   }
 }

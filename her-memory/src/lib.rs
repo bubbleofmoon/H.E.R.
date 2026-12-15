@@ -4,6 +4,7 @@
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
 
 mod dense;
+pub mod gate2;
 pub mod migrate;
 pub mod parity_clock;
 mod store;
@@ -12,6 +13,7 @@ pub use dense::{
     DenseModel, DenseModelSpec, DenseProbe, EmbeddingFn, FileStamp, ModelResources, SemanticQuery,
     MULTILINGUAL_E5_SMALL,
 };
+pub use gate2::{load_gate2_thresholds_json, Gate2Thresholds};
 pub use migrate::{
     MemoryMigrator, MigrationPhase, MigrationPhaseState, MigrationPrecheck, MigrationStatus,
     StepOutcome,
@@ -820,12 +822,28 @@ fn default_channel_weight() -> f64 {
     1.0
 }
 
+fn default_dense_only_max_distance() -> f64 {
+    MULTILINGUAL_E5_SMALL.max_distance
+}
+
+fn default_dense_only_min_gap() -> f64 {
+    MULTILINGUAL_E5_SMALL.max_distance
+}
+
 /// Parameterization seam for `Dream-RSI` offline recall threshold sweeps.
 /// `Default` matches the frozen runtime constants verbatim.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecallConfig {
     pub max_distance: f64,
+    /// Absolute cosine distance ceiling for admitting the rank-1 dense-only candidate
+    /// when no candidate is corroborated by sparse recall.
+    #[serde(default = "default_dense_only_max_distance")]
+    pub dense_only_max_distance: f64,
+    /// Minimum cosine distance gap `(d_2 - d_1)` to the in-scope runner-up within `max_distance`
+    /// required to admit the rank-1 dense-only candidate.
+    #[serde(default = "default_dense_only_min_gap")]
+    pub dense_only_min_gap: f64,
     pub rank_offset: f64,
     #[serde(default = "default_channel_weight")]
     pub sparse_weight: f64,
@@ -850,6 +868,8 @@ impl Default for RecallConfig {
     fn default() -> Self {
         Self {
             max_distance: MULTILINGUAL_E5_SMALL.max_distance,
+            dense_only_max_distance: MULTILINGUAL_E5_SMALL.max_distance,
+            dense_only_min_gap: MULTILINGUAL_E5_SMALL.max_distance,
             rank_offset: 60.0,
             sparse_weight: 1.0,
             dense_weight: 1.0,
@@ -868,6 +888,50 @@ impl Default for RecallConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DenseCandidate {
+    pub(crate) hit: Hit,
+    pub(crate) distance: f64,
+}
+
+#[derive(Default)]
+pub(crate) struct SparseRecall {
+    pub(crate) fallback: Vec<Hit>,
+    pub(crate) fusion: Vec<Hit>,
+}
+
+/// Deterministic dense-only admission predicate over scoped dense candidates ordered by ascending
+/// finite cosine distance `(d_1 <= d_2 <= ...)` within `max_distance`.
+pub(crate) fn dense_only_admits(
+    d1: f64,
+    d2: Option<f64>,
+    max_distance: f64,
+    dense_only_max_distance: f64,
+    dense_only_min_gap: f64,
+) -> bool {
+    if !max_distance.is_finite()
+        || !(0.0..=2.0).contains(&max_distance)
+        || !dense_only_max_distance.is_finite()
+        || dense_only_max_distance < 0.0
+        || !dense_only_min_gap.is_finite()
+        || dense_only_min_gap <= 0.0
+    {
+        return false;
+    }
+    if !d1.is_finite() || d1 < 0.0 || d1 > max_distance || d1 > dense_only_max_distance {
+        return false;
+    }
+    match d2 {
+        None => true,
+        Some(second) => {
+            second.is_finite()
+                && second >= d1
+                && second <= max_distance
+                && (second - d1) >= dense_only_min_gap
+        }
+    }
+}
+
 /// Automatic recall fuses applicable local semantic and sparse ranks. Both channels
 /// filter by reader scope and the ids already held by this session generation.
 /// Hits are not counted here: the caller counts the items it actually delivered with `record_hits`.
@@ -881,8 +945,24 @@ pub fn recall(
     let mut config = RecallConfig::default();
     if let Some(model) = semantic.as_ref().and_then(|s| s.model) {
         config.max_distance = model.spec.max_distance;
+        config.dense_only_max_distance =
+            config.dense_only_max_distance.min(model.spec.max_distance);
     }
     recall_with_config(reader, text, semantic, None, limit, exclude, &config)
+}
+
+impl RecallConfig {
+    fn channel_policy(&self) -> (bool, bool) {
+        let sparse = self.sparse_weight.is_finite() && self.sparse_weight > 0.0;
+        let dense = self.dense_weight.is_finite()
+            && self.dense_weight > 0.0
+            && self.max_distance.is_finite()
+            && (0.0..=2.0).contains(&self.max_distance)
+            && self.fusion_depth > 0
+            && self.rank_offset.is_finite()
+            && self.rank_offset >= 0.0;
+        (sparse, dense)
+    }
 }
 
 /// Parameterized recall used by offline `Dream-RSI` threshold sweeps.
@@ -900,6 +980,10 @@ pub fn recall_with_config(
     if limit == 0 || text.chars().filter(|c| recall_counts(*c)).count() < config.min_shared_chars {
         return Ok(Vec::new());
     }
+    let (sparse_enabled, dense_enabled) = config.channel_policy();
+    if !sparse_enabled && !dense_enabled {
+        return Ok(Vec::new());
+    }
     let excluded = if exclude.is_empty() {
         String::new()
     } else {
@@ -907,98 +991,127 @@ pub fn recall_with_config(
         format!(" AND m.id NOT IN ({})", ids.join(","))
     };
 
-    let dense = match (semantic, probe_vector) {
-        (Some(query), _) => dense::rank_with_ceiling(
-            query,
-            reader,
-            &excluded,
-            config.fusion_depth,
-            config.max_distance,
-        ),
-        (None, Some(probe)) => dense::rank_cached_probe(
-            reader,
-            probe,
-            &excluded,
-            config.fusion_depth,
-            config.max_distance,
-        ),
-        (None, None) => None,
-    }
-    .unwrap_or_default();
-    let sparse_depth = if dense.is_empty() {
-        limit
-    } else {
-        config.fusion_depth
-    };
-    let sparse = match sparse_recall_with_config(reader, text, &excluded, sparse_depth, config) {
-        Ok(hits) => hits,
-        Err(error) if dense.is_empty() => return Err(error),
-        Err(error) => {
-            eprintln!(
-                "memory recall sparse search failed: {}",
-                search_error_message(&error)
-            );
-            Vec::new()
+    let dense = if dense_enabled {
+        // Fetch at least two in-scope candidates within `max_distance` so dense-only gap
+        // gating inspects the runner-up before any output or fusion-depth truncation.
+        let dense_fetch = config.fusion_depth.max(2);
+        match (semantic, probe_vector) {
+            (Some(query), _) => {
+                dense::rank_with_ceiling(query, reader, &excluded, dense_fetch, config.max_distance)
+            }
+            (None, Some(probe)) => {
+                dense::rank_cached_probe(reader, probe, &excluded, dense_fetch, config.max_distance)
+            }
+            (None, None) => None,
         }
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    // Propagate sparse read errors directly: never infer "no overlap" or admit dense-only results
+    // when sparse could not be evaluated.
+    let sparse = if sparse_enabled {
+        let fusion_depth = (!dense.is_empty()).then_some(config.fusion_depth);
+        sparse_recall_candidates(reader, text, &excluded, limit, fusion_depth, config)?
+    } else {
+        SparseRecall::default()
     };
     let mut hits = if dense.is_empty() {
-        sparse
+        sparse.fallback
     } else {
-        fuse_recall_with_offset(
-            sparse,
-            dense,
-            limit,
-            config.rank_offset,
-            config.sparse_weight,
-            config.dense_weight,
-        )
+        fuse_two_tier_recall(sparse.fallback, sparse.fusion, dense, limit, config)
     };
     reader.attach_provenance(&mut hits)?;
     Ok(hits)
 }
 
-#[cfg(test)]
-fn fuse_recall(sparse: Vec<Hit>, dense: Vec<Hit>, limit: usize) -> Vec<Hit> {
-    fuse_recall_with_offset(sparse, dense, limit, 60.0, 1.0, 1.0)
+fn rank_and_truncate(mut hits: Vec<Hit>, cap: usize) -> Vec<Hit> {
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
+    hits.truncate(cap);
+    hits
 }
 
-fn sanitize_rrf_weight(weight: f64) -> f64 {
-    if weight.is_finite() && weight >= 0.0 {
-        weight
-    } else {
-        1.0
-    }
-}
-
-fn fuse_recall_with_offset(
-    sparse: Vec<Hit>,
-    dense: Vec<Hit>,
+/// Production two-tier sparse + dense recall gating and RRF fusion shared with offline calibration.
+pub(crate) fn fuse_two_tier_recall(
+    sparse_fallback: Vec<Hit>,
+    sparse_fusion: Vec<Hit>,
+    dense: Vec<DenseCandidate>,
     limit: usize,
-    rank_offset: f64,
-    sparse_weight: f64,
-    dense_weight: f64,
+    config: &RecallConfig,
 ) -> Vec<Hit> {
-    let offset = if rank_offset.is_finite() && rank_offset >= 0.0 {
-        rank_offset
-    } else {
-        60.0
+    if limit == 0 {
+        return Vec::new();
+    }
+    let (sparse_enabled, dense_enabled) = config.channel_policy();
+    let fallback = |mut hits: Vec<Hit>| -> Vec<Hit> {
+        if sparse_enabled {
+            hits.truncate(limit);
+            hits
+        } else {
+            Vec::new()
+        }
     };
-    let sw = sanitize_rrf_weight(sparse_weight);
-    let dw = sanitize_rrf_weight(dense_weight);
-    let mut fused = std::collections::HashMap::<i64, Hit>::new();
-    for (weight, ranking) in [(sw, sparse), (dw, dense)] {
-        for (position, mut hit) in ranking.into_iter().enumerate() {
-            hit.score = weight / (offset + 1.0 + position as f64);
-            fused
-                .entry(hit.id)
-                .and_modify(|existing| existing.score += hit.score)
-                .or_insert(hit);
+    if !dense_enabled || dense.is_empty() {
+        return fallback(sparse_fallback);
+    }
+
+    let rrf_dense_len = dense.len().min(config.fusion_depth);
+    let has_overlap = sparse_enabled
+        && dense[..rrf_dense_len]
+            .iter()
+            .any(|c| sparse_fusion.iter().any(|s| s.id == c.hit.id));
+
+    if has_overlap {
+        let mut hits = sparse_fusion;
+        let fusion_len = hits.len();
+        for hit in sparse_fallback {
+            if !hits.iter().any(|existing| existing.id == hit.id) {
+                hits.push(hit);
+            }
+        }
+        for (pos, hit) in hits.iter_mut().enumerate() {
+            hit.score = config.sparse_weight / (config.rank_offset + 1.0 + pos as f64);
+        }
+        for (pos, candidate) in dense.into_iter().take(rrf_dense_len).enumerate() {
+            if let Some(existing) = hits[..fusion_len]
+                .iter_mut()
+                .find(|h| h.id == candidate.hit.id)
+            {
+                existing.score += config.dense_weight / (config.rank_offset + 1.0 + pos as f64);
+            }
+        }
+        return rank_and_truncate(hits, limit);
+    }
+
+    let d1 = dense[0].distance;
+    let d2 = dense.get(1).map(|c| c.distance);
+    if !dense_only_admits(
+        d1,
+        d2,
+        config.max_distance,
+        config.dense_only_max_distance,
+        config.dense_only_min_gap,
+    ) {
+        return fallback(sparse_fallback);
+    }
+
+    let mut hits = if sparse_enabled {
+        let mut base = sparse_fallback;
+        for (pos, hit) in base.iter_mut().enumerate() {
+            hit.score = config.sparse_weight / (config.rank_offset + 1.0 + pos as f64);
+        }
+        base
+    } else {
+        Vec::new()
+    };
+    if let Some(candidate) = dense.into_iter().next() {
+        if !hits.iter().any(|h| h.id == candidate.hit.id) {
+            let mut winner = candidate.hit;
+            winner.score = config.dense_weight / (config.rank_offset + 1.0);
+            hits.push(winner);
         }
     }
-    let mut hits: Vec<_> = fused.into_values().collect();
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
-    hits.truncate(limit);
-    hits
+    rank_and_truncate(hits, limit)
 }
 
 #[cfg(test)]
@@ -1008,21 +1121,34 @@ fn sparse_recall(
     excluded: &str,
     limit: usize,
 ) -> rusqlite::Result<Vec<Hit>> {
-    sparse_recall_with_config(reader, text, excluded, limit, &RecallConfig::default())
+    sparse_recall_candidates(
+        reader,
+        text,
+        excluded,
+        limit,
+        None,
+        &RecallConfig::default(),
+    )
+    .map(|candidates| candidates.fallback)
 }
 
-fn sparse_recall_with_config(
+pub(crate) fn sparse_recall_candidates(
     reader: &Reader<'_>,
     text: &str,
     excluded: &str,
     limit: usize,
+    fusion_depth: Option<usize>,
     config: &RecallConfig,
-) -> rusqlite::Result<Vec<Hit>> {
+) -> rusqlite::Result<SparseRecall> {
+    let target_depth = fusion_depth.map_or(limit, |fd| limit.max(fd));
+    if target_depth == 0 {
+        return Ok(SparseRecall::default());
+    }
     let (conn, reader_key, is_owner) = (reader.conn, reader.key.as_str(), reader.is_owner);
     let spans = recall_term_spans(text);
     let terms: Vec<String> = spans.iter().map(|(term, _)| term.clone()).collect();
     if terms.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SparseRecall::default());
     }
     let (where_sql, args) = visibility_filter(conn, reader_key, is_owner, &[])?;
     let sql = format!(
@@ -1038,9 +1164,10 @@ fn sparse_recall_with_config(
     let mut stmt = conn.prepare(&sql)?;
 
     let now = config.reference_now_ms.unwrap_or_else(now_ms);
+    let mut fallback: Option<Vec<Hit>> = None;
     let mut scored: Vec<Hit> = Vec::new();
     let mut offset = 0usize;
-    while offset < RECALL_MAX_CANDIDATES && scored.len() < limit {
+    while offset < RECALL_MAX_CANDIDATES && scored.len() < target_depth {
         let offset_arg = offset as i64;
         let mut refs: Vec<&dyn ToSql> = vec![&expression as &dyn ToSql];
         for a in &args {
@@ -1087,21 +1214,45 @@ fn sparse_recall_with_config(
                 + config.sparse_importance_boost * importance.clamp(0.0, 1.0)
                 + config.sparse_recency_boost * (-age_days / 30.0).exp()
                 + config.sparse_hits_boost * ((hits as f64) / 5.0).tanh();
-            scored.push(hit_from_row(row, relevance + boost));
+            let score = relevance + boost;
+            if score.is_finite() {
+                scored.push(hit_from_row(row, score));
+            }
+        }
+        if fallback.is_none() && scored.len() >= limit {
+            if target_depth == limit {
+                break;
+            }
+            fallback = Some(scored.clone());
         }
         if last_page {
             break;
         }
         offset += RECALL_PAGE;
     }
-    scored.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.id.cmp(&b.id))
-    });
-    scored.truncate(limit);
-    Ok(scored)
+    match fusion_depth {
+        None => Ok(SparseRecall {
+            fallback: rank_and_truncate(scored, limit),
+            fusion: Vec::new(),
+        }),
+        Some(fd) if fd <= limit => {
+            let fallback_hits = rank_and_truncate(scored, limit);
+            let fusion_hits = fallback_hits[..fallback_hits.len().min(fd)].to_vec();
+            Ok(SparseRecall {
+                fallback: fallback_hits,
+                fusion: fusion_hits,
+            })
+        }
+        Some(fd) => {
+            let fallback_hits =
+                rank_and_truncate(fallback.unwrap_or_else(|| scored.clone()), limit);
+            let fusion_hits = rank_and_truncate(scored, fd);
+            Ok(SparseRecall {
+                fallback: fallback_hits,
+                fusion: fusion_hits,
+            })
+        }
+    }
 }
 
 /// 每条记忆计一次命中（`hits` +1，`last_used_at` 更新）。
@@ -2515,6 +2666,7 @@ mod tests {
 
         let wider = RecallConfig {
             max_distance: 0.35,
+            dense_only_max_distance: 0.35,
             max_items: 2,
             ..RecallConfig::default()
         };
@@ -2615,5 +2767,923 @@ mod tests {
             sh_hits[0].id, dh_hits[0].id,
             "channel weights must change top hit"
         );
+    }
+
+    fn synthetic_unit_vector(cosine_distance: f64, ortho_axis: usize) -> Vec<f32> {
+        let mut vector = vec![0.0f32; crate::MULTILINGUAL_E5_SMALL.dimensions];
+        let cos = 1.0 - cosine_distance;
+        let sin = (1.0 - cos * cos).max(0.0).sqrt();
+        vector[0] = cos as f32;
+        vector[ortho_axis] = sin as f32;
+        vector
+    }
+
+    fn insert_cached_memory(
+        reader: &Reader<'_>,
+        msg_id: &str,
+        text: &str,
+        position: i64,
+        vector: &[f32],
+    ) -> i64 {
+        let row_id = reader
+            .write_message(
+                VerifiedMessage {
+                    id: msg_id,
+                    text,
+                    author_id: "7001",
+                    position: (position, 0),
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap()
+            .id;
+        let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        reader
+            .conn
+            .execute(
+                "INSERT OR REPLACE INTO memory_embedding_cache(memory_id, model, embedding) VALUES(?1, ?2, ?3)",
+                rusqlite::params![row_id, crate::MULTILINGUAL_E5_SMALL.fingerprint(), bytes],
+            )
+            .unwrap();
+        row_id
+    }
+
+    #[test]
+    fn two_tier_dense_gating_mixed_pool_excludes_closer_uncorroborated_dense_leader() {
+        let store = MemoryStore::open_prepared(
+            Connection::open_in_memory().unwrap(),
+            Some("private:7001".to_string()),
+        )
+        .unwrap();
+        let reader = store.for_reader("private:7001");
+        let sparse_only_id = insert_cached_memory(
+            &reader,
+            "m-sparse-only",
+            "咖啡烘焙笔记",
+            10,
+            &synthetic_unit_vector(1.0, 5),
+        );
+        let corroborated_id = insert_cached_memory(
+            &reader,
+            "m-corroborated",
+            "咖啡烘焙记录",
+            11,
+            &synthetic_unit_vector(0.14, 3),
+        );
+        let uncorroborated_leader_id = insert_cached_memory(
+            &reader,
+            "m-uncorroborated-leader",
+            "天文望远镜观测日志",
+            12,
+            &synthetic_unit_vector(0.01, 4),
+        );
+        let probe =
+            crate::DenseProbe::new(&crate::MULTILINGUAL_E5_SMALL, synthetic_unit_vector(0.0, 1))
+                .unwrap();
+
+        let hits = super::recall_with_config(
+            &reader,
+            "咖啡烘焙笔记",
+            None,
+            Some(&probe),
+            5,
+            &[],
+            &RecallConfig::default(),
+        )
+        .unwrap();
+        let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
+        assert_eq!(
+            ids,
+            vec![corroborated_id, sparse_only_id],
+            "mixed pool must exclude closer uncorroborated dense leader ({uncorroborated_leader_id}), boost corroborated hit, and preserve sparse-only hits"
+        );
+    }
+
+    #[test]
+    fn two_tier_dense_gating_no_overlap_rejects_bunched_dense_cluster() {
+        let store = MemoryStore::open_prepared(
+            Connection::open_in_memory().unwrap(),
+            Some("private:7001".to_string()),
+        )
+        .unwrap();
+        let reader = store.for_reader("private:7001");
+        let _cluster_a = insert_cached_memory(
+            &reader,
+            "m-cluster-a",
+            "天文望远镜观测日志甲",
+            10,
+            &synthetic_unit_vector(0.05, 1),
+        );
+        let _cluster_b = insert_cached_memory(
+            &reader,
+            "m-cluster-b",
+            "天文望远镜观测日志乙",
+            11,
+            &synthetic_unit_vector(0.05, 2),
+        );
+        let probe =
+            crate::DenseProbe::new(&crate::MULTILINGUAL_E5_SMALL, synthetic_unit_vector(0.0, 1))
+                .unwrap();
+
+        let zero_sparse_hits = super::recall_with_config(
+            &reader,
+            "海洋生态珊瑚研究",
+            None,
+            Some(&probe),
+            5,
+            &[],
+            &RecallConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            zero_sparse_hits.is_empty(),
+            "zero-sparse bunched dense cluster with zero gap must admit no candidates, got {:?}",
+            zero_sparse_hits.iter().map(|h| h.id).collect::<Vec<_>>()
+        );
+
+        let sparse_only_id = insert_cached_memory(
+            &reader,
+            "m-sparse-only",
+            "海洋生态珊瑚研究记录",
+            12,
+            &synthetic_unit_vector(1.0, 5),
+        );
+        let no_overlap_hits = super::recall_with_config(
+            &reader,
+            "海洋生态珊瑚研究",
+            None,
+            Some(&probe),
+            5,
+            &[],
+            &RecallConfig::default(),
+        )
+        .unwrap();
+        let no_overlap_ids: Vec<i64> = no_overlap_hits.iter().map(|h| h.id).collect();
+        assert_eq!(
+            no_overlap_ids,
+            vec![sparse_only_id],
+            "zero-overlap bunched dense cluster must be rejected while preserving sparse hits"
+        );
+    }
+
+    fn exact_unit_vector(numerator_64ths: &[f32], tail_offset: usize) -> Vec<f32> {
+        let mut vector = vec![0.0f32; crate::MULTILINGUAL_E5_SMALL.dimensions];
+        vector[0] = numerator_64ths[0] / 64.0;
+        for (i, &num) in numerator_64ths[1..].iter().enumerate() {
+            vector[tail_offset + i] = num / 64.0;
+        }
+        vector
+    }
+
+    #[test]
+    fn two_tier_dense_gating_boundaries_equalities_runner_up_outside_and_near_duplicates() {
+        // Exact binary-fraction unit vectors (sum of squares = 64^2 = 4096):
+        // d = 0.0625 (60/64), d = 0.125 (56/64), d = 0.1875 (52/64, just outside 0.18).
+        let v_0625_a = exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 1);
+        let v_0625_b = exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 10);
+        let v_1250 = exact_unit_vector(&[56.0, 30.0, 6.0, 4.0, 2.0, 2.0], 20);
+        let v_1875 = exact_unit_vector(&[52.0, 36.0, 8.0, 4.0, 4.0], 30);
+        let probe =
+            crate::DenseProbe::new(&crate::MULTILINGUAL_E5_SMALL, synthetic_unit_vector(0.0, 1))
+                .unwrap();
+
+        // 1) One neighbor inside ceiling + runner-up just outside 0.18: evaluates d1 alone.
+        let store = MemoryStore::open_prepared(
+            Connection::open_in_memory().unwrap(),
+            Some("private:7001".to_string()),
+        )
+        .unwrap();
+        let reader = store.for_reader("private:7001");
+        let leader = insert_cached_memory(&reader, "m-lead", "天文观测记录甲", 10, &v_0625_a);
+        let _outside = insert_cached_memory(&reader, "m-out", "天文观测记录乙", 11, &v_1875);
+
+        let exact_ceiling = RecallConfig {
+            dense_only_max_distance: 0.0625,
+            dense_only_min_gap: 0.15,
+            ..RecallConfig::default()
+        };
+        let hits = super::recall_with_config(
+            &reader,
+            "海洋生态珊瑚研究",
+            None,
+            Some(&probe),
+            5,
+            &[],
+            &exact_ceiling,
+        )
+        .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![leader],
+            "exact d1 equality with runner-up outside 0.18 must admit leader"
+        );
+
+        let tighter_ceiling = RecallConfig {
+            dense_only_max_distance: 0.0625 - 1e-6,
+            dense_only_min_gap: 0.15,
+            ..RecallConfig::default()
+        };
+        assert!(
+            super::recall_with_config(
+                &reader,
+                "海洋生态珊瑚研究",
+                None,
+                Some(&probe),
+                5,
+                &[],
+                &tighter_ceiling,
+            )
+            .unwrap()
+            .is_empty(),
+            "d1 just above dense_only_max_distance must reject"
+        );
+
+        // 2) Runner-up inside 0.18 at d2 = 0.125 (exact gap = 0.0625): equality admits leader only.
+        let _runner_up = insert_cached_memory(&reader, "m-run", "天文观测记录丙", 12, &v_1250);
+        let exact_gap = RecallConfig {
+            dense_only_max_distance: 0.0625,
+            dense_only_min_gap: 0.0625,
+            ..RecallConfig::default()
+        };
+        let gap_hits = super::recall_with_config(
+            &reader,
+            "海洋生态珊瑚研究",
+            None,
+            Some(&probe),
+            5,
+            &[],
+            &exact_gap,
+        )
+        .unwrap();
+        assert_eq!(
+            gap_hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![leader],
+            "exact gap equality must admit only rank-1 leader even when limit=5"
+        );
+
+        let stricter_gap = RecallConfig {
+            dense_only_max_distance: 0.0625,
+            dense_only_min_gap: 0.0625 + 1e-6,
+            ..RecallConfig::default()
+        };
+        assert!(
+            super::recall_with_config(
+                &reader,
+                "海洋生态珊瑚研究",
+                None,
+                Some(&probe),
+                5,
+                &[],
+                &stricter_gap,
+            )
+            .unwrap()
+            .is_empty(),
+            "gap just below dense_only_min_gap must reject"
+        );
+
+        // 3) Near-duplicate / tied runner-up at d2 = 0.0625 must reject.
+        let _near_dup = insert_cached_memory(&reader, "m-dup", "天文观测记录丁", 13, &v_0625_b);
+        assert!(
+            super::recall_with_config(
+                &reader,
+                "海洋生态珊瑚研究",
+                None,
+                Some(&probe),
+                5,
+                &[],
+                &exact_gap,
+            )
+            .unwrap()
+            .is_empty(),
+            "tied/near-duplicate runner-up inside 0.18 must reject"
+        );
+    }
+
+    #[test]
+    fn two_tier_dense_gating_examines_runner_up_before_limit_one_truncation() {
+        let store = MemoryStore::open_prepared(
+            Connection::open_in_memory().unwrap(),
+            Some("private:7001".to_string()),
+        )
+        .unwrap();
+        let reader = store.for_reader("private:7001");
+        let v_a = exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 1);
+        let v_b = exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 10);
+        insert_cached_memory(&reader, "m-1", "天文观测甲", 10, &v_a);
+        insert_cached_memory(&reader, "m-2", "天文观测乙", 11, &v_b);
+        let probe =
+            crate::DenseProbe::new(&crate::MULTILINGUAL_E5_SMALL, synthetic_unit_vector(0.0, 1))
+                .unwrap();
+        let cfg = RecallConfig {
+            dense_only_max_distance: 0.12,
+            dense_only_min_gap: 0.02,
+            fusion_depth: 1,
+            max_items: 1,
+            ..RecallConfig::default()
+        };
+        let hits = super::recall_with_config(
+            &reader,
+            "海洋生态珊瑚研究",
+            None,
+            Some(&probe),
+            1,
+            &[],
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            hits.is_empty(),
+            "limit=1 and fusion_depth=1 must still inspect d2 before truncation and reject tied pair"
+        );
+    }
+
+    #[test]
+    fn two_tier_dense_gating_respects_acl_exclusions_and_invisible_cross_scope_neighbors() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), None).unwrap();
+        let reader_a = store.for_reader("private:7001");
+        let reader_b = store.for_reader("private:9999");
+
+        let v_0625_a = exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 1);
+        let v_0625_b = exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 10);
+        let v_0625_c = exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 20);
+        // Cross-scope neighbors in private:9999 are closer / tied, but invisible to private:7001.
+        insert_cached_memory(
+            &reader_b,
+            "m-foreign-close",
+            "他方私密记忆甲",
+            10,
+            &synthetic_unit_vector(0.01, 4),
+        );
+        insert_cached_memory(&reader_b, "m-foreign-tie", "他方私密记忆乙", 11, &v_0625_c);
+
+        let visible_hit =
+            insert_cached_memory(&reader_a, "m-visible", "己方观测记录甲", 12, &v_0625_a);
+        let excluded_tie =
+            insert_cached_memory(&reader_a, "m-excluded", "己方观测记录乙", 13, &v_0625_b);
+
+        let probe =
+            crate::DenseProbe::new(&crate::MULTILINGUAL_E5_SMALL, synthetic_unit_vector(0.0, 1))
+                .unwrap();
+        let cfg = RecallConfig {
+            dense_only_max_distance: 0.10,
+            dense_only_min_gap: 0.05,
+            ..RecallConfig::default()
+        };
+
+        // Excluding `excluded_tie` leaves `visible_hit` isolated in scope: invisible foreign
+        // neighbors must neither leak nor block `visible_hit` as fake runner-ups.
+        let hits = super::recall_with_config(
+            &reader_a,
+            "海洋生态珊瑚研究",
+            None,
+            Some(&probe),
+            5,
+            &[excluded_tie],
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![visible_hit],
+            "cross-scope and excluded neighbors must not leak or distort dense-only gating"
+        );
+
+        // Without excluding `excluded_tie`, the in-scope tied runner-up rejects admission.
+        assert!(
+            super::recall_with_config(
+                &reader_a,
+                "海洋生态珊瑚研究",
+                None,
+                Some(&probe),
+                5,
+                &[],
+                &cfg,
+            )
+            .unwrap()
+            .is_empty(),
+            "in-scope non-excluded tied neighbor must still block admission"
+        );
+    }
+
+    #[test]
+    fn two_tier_dense_gating_preserves_sparse_page_depth_and_order_on_fallback() {
+        let conn = Connection::open_in_memory().unwrap();
+        let conn = prepare_connection(conn).unwrap();
+        // Seed background docs so IDF(alpha) is high, then page 1 (60 FTS hits) with 6 short
+        // qualifying rows + 54 short non-qualifying single-word rows, plus a page-2 row with
+        // worse BM25 (longer doc) but higher final sparse score (more shared chars + pinned).
+        for i in 0..500 {
+            write_memory(
+                &conn,
+                &MemoryInput {
+                    owner_type: "session",
+                    owner_id: "group:101",
+                    scope: "group",
+                    kind: "fact",
+                    subject: None,
+                    content: &format!("zz{i}"),
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.0,
+                },
+            )
+            .unwrap();
+        }
+        for _ in 0..54 {
+            write_memory(
+                &conn,
+                &MemoryInput {
+                    owner_type: "session",
+                    owner_id: "group:101",
+                    scope: "group",
+                    kind: "fact",
+                    subject: None,
+                    content: "alpha",
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.0,
+                },
+            )
+            .unwrap();
+        }
+        for _ in 0..6 {
+            write_memory(
+                &conn,
+                &MemoryInput {
+                    owner_type: "session",
+                    owner_id: "group:101",
+                    scope: "group",
+                    kind: "fact",
+                    subject: None,
+                    content: "bravo delta",
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.0,
+                },
+            )
+            .unwrap();
+        }
+        let filler = " pad".repeat(35);
+        let page2_high_id = write_memory(
+            &conn,
+            &MemoryInput {
+                owner_type: "session",
+                owner_id: "group:101",
+                scope: "group",
+                kind: "fact",
+                subject: None,
+                content: &format!("alpha bravo charl delta echoo{filler}"),
+                tags: None,
+                source: "fixture",
+                importance: 1.0,
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE memory SET pinned = 1 WHERE id = ?1",
+            [page2_high_id],
+        )
+        .unwrap();
+        conn.execute("UPDATE memory SET created_at = 0", [])
+            .unwrap();
+
+        let store = MemoryStore::from_connection(conn, None);
+        let reader = store.for_reader("group:101");
+        let query = "alpha bravo charl delta echoo";
+        let cfg = RecallConfig {
+            reference_now_ms: Some(0),
+            ..RecallConfig::default()
+        };
+
+        let sparse_absent =
+            super::recall_with_config(&reader, query, None, None, 5, &[], &cfg).unwrap();
+        let sparse_absent_ids: Vec<i64> = sparse_absent.iter().map(|h| h.id).collect();
+        assert_eq!(sparse_absent_ids.len(), 5);
+        assert!(
+            !sparse_absent_ids.contains(&page2_high_id),
+            "fixture precondition: dense-absent recall stops after page 1"
+        );
+        let deep_sparse = super::sparse_recall(&reader, query, "", 20).unwrap();
+        assert_eq!(
+            deep_sparse.first().map(|h| h.id),
+            Some(page2_high_id),
+            "fixture precondition: depth-20 sparse scan reaches page-2 highest scorer"
+        );
+
+        // Add bunched uncorroborated dense distractors that fail dense-only gating.
+        let v_a = exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 1);
+        let v_b = exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 10);
+        for (idx, vec) in [v_a, v_b].iter().enumerate() {
+            let id = write_memory(
+                reader.conn,
+                &MemoryInput {
+                    owner_type: "session",
+                    owner_id: "group:101",
+                    scope: "group",
+                    kind: "fact",
+                    subject: None,
+                    content: &format!("天文望远镜日志{idx}"),
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.5,
+                },
+            )
+            .unwrap();
+            let bytes: Vec<u8> = vec.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            reader
+                .conn
+                .execute(
+                    "INSERT INTO memory_embedding_cache(memory_id, model, embedding) VALUES(?1, ?2, ?3)",
+                    rusqlite::params![id, crate::MULTILINGUAL_E5_SMALL.fingerprint(), bytes],
+                )
+                .unwrap();
+        }
+        let probe =
+            crate::DenseProbe::new(&crate::MULTILINGUAL_E5_SMALL, synthetic_unit_vector(0.0, 1))
+                .unwrap();
+        let dense_rejected =
+            super::recall_with_config(&reader, query, None, Some(&probe), 5, &[], &cfg).unwrap();
+        assert_eq!(
+            dense_rejected.iter().map(|h| h.id).collect::<Vec<_>>(),
+            sparse_absent_ids,
+            "rejected dense candidates must preserve exact sparse-only page depth and order"
+        );
+    }
+
+    #[test]
+    fn two_tier_dense_gating_zero_weights_invalid_config_and_legacy_json() {
+        let store = MemoryStore::open_prepared(
+            Connection::open_in_memory().unwrap(),
+            Some("private:7001".to_string()),
+        )
+        .unwrap();
+        let reader = store.for_reader("private:7001");
+        let sparse_id = insert_cached_memory(
+            &reader,
+            "m-sparse",
+            "咖啡烘焙笔记",
+            10,
+            &synthetic_unit_vector(1.0, 5),
+        );
+        let dense_id = insert_cached_memory(
+            &reader,
+            "m-dense",
+            "天文望远镜观测日志",
+            11,
+            &exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 1),
+        );
+        let probe =
+            crate::DenseProbe::new(&crate::MULTILINGUAL_E5_SMALL, synthetic_unit_vector(0.0, 1))
+                .unwrap();
+
+        // Zero dense weight grants no dense results.
+        let zero_dense = RecallConfig {
+            dense_weight: 0.0,
+            ..RecallConfig::default()
+        };
+        let zd_hits = super::recall_with_config(
+            &reader,
+            "海洋生态珊瑚研究",
+            None,
+            Some(&probe),
+            5,
+            &[],
+            &zero_dense,
+        )
+        .unwrap();
+        assert!(
+            zd_hits.is_empty(),
+            "zero dense_weight must grant no dense hits"
+        );
+
+        // Zero sparse weight grants no sparse results, while dense-only still works.
+        let zero_sparse = RecallConfig {
+            sparse_weight: 0.0,
+            dense_only_max_distance: 0.10,
+            dense_only_min_gap: 0.02,
+            ..RecallConfig::default()
+        };
+        let zs_hits = super::recall_with_config(
+            &reader,
+            "咖啡烘焙笔记",
+            None,
+            Some(&probe),
+            5,
+            &[],
+            &zero_sparse,
+        )
+        .unwrap();
+        assert_eq!(
+            zs_hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![dense_id],
+            "zero sparse_weight must exclude sparse hits and evaluate dense-only cleanly"
+        );
+
+        // Both weights zero returns empty.
+        let both_zero = RecallConfig {
+            sparse_weight: 0.0,
+            dense_weight: 0.0,
+            ..RecallConfig::default()
+        };
+        assert!(super::recall_with_config(
+            &reader,
+            "咖啡烘焙笔记",
+            None,
+            Some(&probe),
+            5,
+            &[],
+            &both_zero,
+        )
+        .unwrap()
+        .is_empty());
+
+        // Malformed / non-positive / non-finite gate parameters fail closed rather than relaxing.
+        for bad in [
+            RecallConfig {
+                dense_only_min_gap: 0.0,
+                ..RecallConfig::default()
+            },
+            RecallConfig {
+                dense_only_min_gap: -0.01,
+                ..RecallConfig::default()
+            },
+            RecallConfig {
+                dense_only_min_gap: f64::NAN,
+                ..RecallConfig::default()
+            },
+            RecallConfig {
+                dense_only_max_distance: -0.01,
+                ..RecallConfig::default()
+            },
+            RecallConfig {
+                dense_only_max_distance: f64::INFINITY,
+                ..RecallConfig::default()
+            },
+            RecallConfig {
+                max_distance: f64::NAN,
+                ..RecallConfig::default()
+            },
+            RecallConfig {
+                rank_offset: -1.0,
+                ..RecallConfig::default()
+            },
+        ] {
+            let dense_only = super::recall_with_config(
+                &reader,
+                "海洋生态珊瑚研究",
+                None,
+                Some(&probe),
+                5,
+                &[],
+                &bad,
+            )
+            .unwrap();
+            assert!(
+                dense_only.is_empty(),
+                "invalid RecallConfig must fail closed on dense-only recall: {bad:?}"
+            );
+            let sparse_fallback = super::recall_with_config(
+                &reader,
+                "咖啡烘焙笔记",
+                None,
+                Some(&probe),
+                5,
+                &[],
+                &bad,
+            )
+            .unwrap();
+            assert_eq!(
+                sparse_fallback.iter().map(|h| h.id).collect::<Vec<_>>(),
+                vec![sparse_id],
+                "invalid dense gate config must still preserve sparse fallback: {bad:?}"
+            );
+        }
+
+        // Legacy RecallConfig JSON without denseOnly* fields keeps strict 0.18 defaults.
+        let legacy_json = r#"{
+            "maxDistance": 0.18,
+            "rankOffset": 60.0,
+            "minSharedChars": 4,
+            "longTermChars": 6,
+            "fusionDepth": 20,
+            "maxItems": 5,
+            "sparseSharedWeight": 0.5,
+            "sparseBm25Weight": 0.5,
+            "sparsePinnedBoost": 0.02,
+            "sparseImportanceBoost": 0.015,
+            "sparseRecencyBoost": 0.01,
+            "sparseHitsBoost": 0.005
+        }"#;
+        let parsed: RecallConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            parsed.dense_only_max_distance,
+            crate::MULTILINGUAL_E5_SMALL.max_distance
+        );
+        assert_eq!(
+            parsed.dense_only_min_gap,
+            crate::MULTILINGUAL_E5_SMALL.max_distance
+        );
+
+        // A sparse read error must propagate and never infer "no overlap" to admit dense-only hits.
+        let valid_dense_only = RecallConfig {
+            dense_only_max_distance: 0.10,
+            dense_only_min_gap: 0.02,
+            ..RecallConfig::default()
+        };
+        reader.conn.execute_batch("DROP TABLE memory_fts").unwrap();
+        assert!(
+            super::recall_with_config(
+                &reader,
+                "海洋生态珊瑚研究",
+                None,
+                Some(&probe),
+                5,
+                &[],
+                &valid_dense_only,
+            )
+            .is_err(),
+            "sparse read error must fail closed without inferring no-overlap dense admission"
+        );
+    }
+
+    #[test]
+    fn two_tier_dense_gating_review_red_fusion_depth_le_limit_and_disjoint_admit_or_reject() {
+        let probe =
+            crate::DenseProbe::new(&crate::MULTILINGUAL_E5_SMALL, synthetic_unit_vector(0.0, 1))
+                .unwrap();
+        let v_0625 = exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 1);
+        let v_1250 = exact_unit_vector(&[56.0, 30.0, 6.0, 4.0, 2.0, 2.0], 20);
+
+        // 1) Mixed pool with fusion_depth (2) <= max_items/limit (5):
+        // sparse_only + corroborated (d=0.125) + closer uncorroborated dense leader (d=0.0625).
+        // Corroboration MUST NOT be lost when fusion_depth <= limit.
+        let store = MemoryStore::open_prepared(
+            Connection::open_in_memory().unwrap(),
+            Some("private:7001".to_string()),
+        )
+        .unwrap();
+        let reader = store.for_reader("private:7001");
+        let sparse_only_id = insert_cached_memory(
+            &reader,
+            "m-fd-sparse",
+            "咖啡烘焙笔记",
+            10,
+            &synthetic_unit_vector(1.0, 5),
+        );
+        let corroborated_id =
+            insert_cached_memory(&reader, "m-fd-corr", "咖啡烘焙记录", 11, &v_1250);
+        let uncorroborated_id = insert_cached_memory(
+            &reader,
+            "m-fd-dense-only",
+            "天文望远镜观测日志",
+            12,
+            &v_0625,
+        );
+        let small_depth_cfg = RecallConfig {
+            fusion_depth: 2,
+            max_items: 5,
+            dense_only_max_distance: 0.10,
+            dense_only_min_gap: 0.02,
+            ..RecallConfig::default()
+        };
+        let mixed_hits = super::recall_with_config(
+            &reader,
+            "咖啡烘焙笔记",
+            None,
+            Some(&probe),
+            5,
+            &[],
+            &small_depth_cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            mixed_hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![corroborated_id, sparse_only_id],
+            "fusion_depth <= limit must retain sparse corroboration and exclude closer uncorroborated dense leader ({uncorroborated_id})"
+        );
+
+        // 2) Non-empty disjoint sparse + genuinely admitted rank-1 dense-only vs rejected fallback.
+        let disjoint_store = MemoryStore::open_prepared(
+            Connection::open_in_memory().unwrap(),
+            Some("private:7001".to_string()),
+        )
+        .unwrap();
+        let d_reader = disjoint_store.for_reader("private:7001");
+        let d_sparse = insert_cached_memory(
+            &d_reader,
+            "m-disj-sparse",
+            "咖啡烘焙笔记",
+            10,
+            &synthetic_unit_vector(1.0, 5),
+        );
+        let d_leader = insert_cached_memory(&d_reader, "m-disj-lead", "天文观测甲", 11, &v_0625);
+        let _d_runner = insert_cached_memory(&d_reader, "m-disj-run", "天文观测乙", 12, &v_1250);
+
+        let admit_cfg = RecallConfig {
+            dense_only_max_distance: 0.10,
+            dense_only_min_gap: 0.05,
+            ..RecallConfig::default()
+        };
+        let admitted = super::recall_with_config(
+            &d_reader,
+            "咖啡烘焙笔记",
+            None,
+            Some(&probe),
+            5,
+            &[],
+            &admit_cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            admitted.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![d_sparse, d_leader],
+            "genuinely admitted rank-1 dense candidate must combine with non-empty disjoint sparse hits without admitting runner-up"
+        );
+
+        let reject_cfg = RecallConfig {
+            dense_only_max_distance: 0.10,
+            dense_only_min_gap: 0.10,
+            ..RecallConfig::default()
+        };
+        let rejected = super::recall_with_config(
+            &d_reader,
+            "咖啡烘焙笔记",
+            None,
+            Some(&probe),
+            5,
+            &[],
+            &reject_cfg,
+        )
+        .unwrap();
+        let sparse_only =
+            super::recall_with_config(&d_reader, "咖啡烘焙笔记", None, None, 5, &[], &reject_cfg)
+                .unwrap();
+        assert_eq!(
+            rejected.iter().map(|h| h.id).collect::<Vec<_>>(),
+            sparse_only.iter().map(|h| h.id).collect::<Vec<_>>(),
+            "rejected dense-only with non-empty disjoint sparse hits must match sparse-only fallback"
+        );
+    }
+
+    #[test]
+    fn risk601_corroborated_overlap_preserves_all_sparse_candidates_up_to_limit() {
+        let store = MemoryStore::open_prepared(
+            Connection::open_in_memory().unwrap(),
+            Some("private:7001".to_string()),
+        )
+        .unwrap();
+        let reader = store.for_reader("private:7001");
+        let v_0625 = exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 1);
+        let v_orth = synthetic_unit_vector(1.0, 5);
+
+        let mut sparse_ids = Vec::new();
+        for (idx, suffix) in ["一", "二", "三", "四", "五"].iter().enumerate() {
+            let vec = if idx == 1 { &v_0625 } else { &v_orth };
+            sparse_ids.push(insert_cached_memory(
+                &reader,
+                &format!("m-sp-{idx}"),
+                &format!("咖啡烘焙笔记{suffix}"),
+                10 + idx as i64,
+                vec,
+            ));
+        }
+        let corroborated_id = sparse_ids[1];
+        let probe =
+            crate::DenseProbe::new(&crate::MULTILINGUAL_E5_SMALL, synthetic_unit_vector(0.0, 1))
+                .unwrap();
+        let cfg = RecallConfig {
+            fusion_depth: 2,
+            max_items: 5,
+            reference_now_ms: Some(0),
+            ..RecallConfig::default()
+        };
+        let sparse_before: Vec<i64> =
+            super::recall_with_config(&reader, "咖啡烘焙笔记", None, None, 5, &[], &cfg)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.id)
+                .collect();
+        assert_eq!(
+            sparse_before, sparse_ids,
+            "pre-fusion sparse order must keep corroborated row inside fusion_depth=2"
+        );
+        let hits =
+            super::recall_with_config(&reader, "咖啡烘焙笔记", None, Some(&probe), 5, &[], &cfg)
+                .unwrap();
+        let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
+        assert_eq!(
+            ids.len(),
+            5,
+            "corroborated overlap with fusion_depth=2 and limit=5 must preserve all 5 sparse hits, got {ids:?}"
+        );
+        assert_eq!(
+            ids[0], corroborated_id,
+            "corroborated sparse candidate must rank first"
+        );
+        for id in sparse_ids {
+            assert!(ids.contains(&id), "missing sparse hit {id} in {ids:?}");
+        }
     }
 }

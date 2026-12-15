@@ -1036,38 +1036,36 @@ mod tests {
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
         }
 
-        // Seed memory_embedding_cache with normalized 384-d vectors at distinct cosine distances
-        // from e0 = (1, 0, ...) so max_distance 0.18 vs 0.28 must admit different memories.
+        // Seed memory_embedding_cache so widening max_distance from 0.18 to 0.28 brings the
+        // sparse-matching memory (d = 0.24) into the dense pool, creating corroboration that
+        // suppresses the closer uncorroborated dense leader (d = 0.0) under two-tier gating.
         {
             let conn = her_memory::prepare_connection(
                 Connection::open(root.join("data/memory.db")).unwrap(),
             )
             .unwrap();
-            let mut extra_ids = Vec::new();
-            for (idx, content) in [
-                "纯向量邻近记忆一号完全不重叠词汇",
-                "纯向量边界记忆二号完全不重叠词汇",
-            ]
-            .iter()
-            .enumerate()
-            {
-                let id = write_memory(
-                    &conn,
-                    &MemoryInput {
-                        owner_type: "session",
-                        owner_id: "group:420042",
-                        scope: "group",
-                        kind: "fact",
-                        subject: Some(&format!("向量-{idx}")),
-                        content,
-                        tags: Some("向量"),
-                        source: "fixture",
-                        importance: 0.7,
-                    },
+            let sparse_match_id: i64 = conn
+                .query_row(
+                    "SELECT id FROM memory WHERE content = '咖啡烘焙温度记录在九十二度最香'",
+                    [],
+                    |r| r.get(0),
                 )
                 .unwrap();
-                extra_ids.push(id);
-            }
+            let uncorroborated_id = write_memory(
+                &conn,
+                &MemoryInput {
+                    owner_type: "session",
+                    owner_id: "group:420042",
+                    scope: "group",
+                    kind: "fact",
+                    subject: Some("向量-0"),
+                    content: "纯向量邻近记忆一号完全不重叠词汇",
+                    tags: Some("向量"),
+                    source: "fixture",
+                    importance: 0.7,
+                },
+            )
+            .unwrap();
             let model = her_memory::MULTILINGUAL_E5_SMALL.fingerprint();
             let encode_unit = |cos_theta: f32| -> Vec<u8> {
                 let mut v = vec![0.0f32; 384];
@@ -1075,16 +1073,18 @@ mod tests {
                 v[1] = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
                 v.into_iter().flat_map(f32::to_ne_bytes).collect()
             };
-            // Distance 0.0 -> admitted by 0.18, 0.22, 0.28.
+            // Uncorroborated leader at distance 0.0 from e0: admitted alone at 0.18,
+            // suppressed when sparse_match_id enters at 0.28.
             conn.execute(
                 "INSERT INTO memory_embedding_cache(memory_id, model, embedding) VALUES(?1, ?2, ?3)",
-                rusqlite::params![extra_ids[0], model.as_slice(), encode_unit(1.0)],
+                rusqlite::params![uncorroborated_id, model.as_slice(), encode_unit(1.0)],
             )
             .unwrap();
-            // Distance 1 - 0.76 = 0.24 -> excluded by 0.18 & 0.22, admitted by 0.28.
+            // Sparse-matching memory at distance 1 - 0.76 = 0.24 from e0: excluded at 0.18 & 0.22,
+            // corroborated at 0.28.
             conn.execute(
                 "INSERT INTO memory_embedding_cache(memory_id, model, embedding) VALUES(?1, ?2, ?3)",
-                rusqlite::params![extra_ids[1], model.as_slice(), encode_unit(0.76)],
+                rusqlite::params![sparse_match_id, model.as_slice(), encode_unit(0.76)],
             )
             .unwrap();
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
@@ -1101,20 +1101,36 @@ mod tests {
         let tight_dist = report
             .memory_sweep
             .iter()
-            .filter(|p| (p.max_distance - 0.18).abs() < 1e-6 && p.max_items == 5)
-            .map(|p| p.total_hits)
-            .max()
-            .unwrap_or(0);
+            .find(|p| {
+                (p.max_distance - 0.18).abs() < 1e-6
+                    && (p.rank_offset - 10.0).abs() < 1e-6
+                    && (p.sparse_weight - 1.0).abs() < 1e-6
+                    && (p.dense_weight - 1.0).abs() < 1e-6
+                    && p.max_items == 5
+            })
+            .expect("0.18 sweep point");
         let wide_dist = report
             .memory_sweep
             .iter()
-            .filter(|p| (p.max_distance - 0.28).abs() < 1e-6 && p.max_items == 5)
-            .map(|p| p.total_hits)
-            .max()
-            .unwrap_or(0);
+            .find(|p| {
+                (p.max_distance - 0.28).abs() < 1e-6
+                    && (p.rank_offset - 10.0).abs() < 1e-6
+                    && (p.sparse_weight - 1.0).abs() < 1e-6
+                    && (p.dense_weight - 1.0).abs() < 1e-6
+                    && p.max_items == 5
+            })
+            .expect("0.28 sweep point");
         assert!(
-            wide_dist > tight_dist,
-            "expected max_distance=0.28 ({wide_dist}) to admit more dense hits than 0.18 ({tight_dist})"
+            tight_dist.total_hits > wide_dist.total_hits,
+            "widening max_distance to 0.28 must corroborate the sparse hit and suppress the uncorroborated leader (0.18 hits={} vs 0.28 hits={})",
+            tight_dist.total_hits,
+            wide_dist.total_hits
+        );
+        assert!(
+            wide_dist.mean_top_score > tight_dist.mean_top_score + 1e-6,
+            "corroboration at 0.28 must boost top RRF score over uncorroborated 0.18 ({} vs {})",
+            wide_dist.mean_top_score,
+            tight_dist.mean_top_score
         );
         assert!(report.dense_evaluated, "expected dense_evaluated=true when embeddings exist");
 

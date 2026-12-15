@@ -11,7 +11,7 @@ use std::{
 use fastembed::{OutputKey, TextEmbedding};
 use rusqlite::{ffi, Connection, ToSql, Transaction, TransactionBehavior};
 
-use super::{atomic, hit_from_row, read_row, visibility_filter, Hit, Reader};
+use super::{atomic, hit_from_row, read_row, visibility_filter, DenseCandidate, Reader};
 
 #[cfg(test)]
 #[path = "calibration.rs"]
@@ -416,7 +416,7 @@ pub(super) fn rank_cached_probe(
     excluded: &str,
     limit: usize,
     ceiling: f64,
-) -> Option<Vec<Hit>> {
+) -> Option<Vec<DenseCandidate>> {
     if !reader.conn.is_autocommit() {
         return None;
     }
@@ -437,7 +437,7 @@ pub(super) fn rank_with_ceiling(
     excluded: &str,
     limit: usize,
     ceiling: f64,
-) -> Option<Vec<Hit>> {
+) -> Option<Vec<DenseCandidate>> {
     if !reader.conn.is_autocommit() {
         return None;
     }
@@ -485,7 +485,10 @@ fn rank_cached(
     limit: usize,
     model: &[u8],
     ceiling: f64,
-) -> Option<Vec<Hit>> {
+) -> Option<Vec<DenseCandidate>> {
+    if limit == 0 || !ceiling.is_finite() || !(0.0..=2.0).contains(&ceiling) {
+        return Some(Vec::new());
+    }
     // Resolve grants and read ranked rows in the same snapshot. A previously indexed memory
     // must still pass the current reader's ACL before it can compete for a dense rank.
     let tx = Transaction::new_unchecked(reader.conn, TransactionBehavior::Deferred).ok()?;
@@ -507,16 +510,26 @@ fn rank_cached(
     refs.extend(args.iter().map(|arg| arg as &dyn ToSql));
     refs.push(&ceiling);
     let mut stmt = tx.prepare(&sql).ok()?;
-    let hits = stmt
+    let mut candidates = stmt
         .query_map(refs.as_slice(), |row| {
             let row = read_row(row)?;
-            let similarity = 1.0 - row.6;
-            Ok(hit_from_row(row, similarity))
+            let distance = row.6;
+            let similarity = 1.0 - distance;
+            Ok(DenseCandidate {
+                hit: hit_from_row(row, similarity),
+                distance,
+            })
         })
         .ok()?
         .collect::<rusqlite::Result<Vec<_>>>()
         .ok()?;
-    Some(hits)
+    candidates.retain(|c| c.distance.is_finite() && c.distance >= 0.0 && c.distance <= ceiling);
+    candidates.sort_by(|a, b| {
+        a.distance
+            .total_cmp(&b.distance)
+            .then(a.hit.id.cmp(&b.hit.id))
+    });
+    Some(candidates)
 }
 
 fn scope(conn: &Connection, reader: &Reader<'_>) -> rusqlite::Result<(String, Vec<String>)> {
