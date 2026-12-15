@@ -7,10 +7,11 @@
 use crate::config::Mode;
 #[allow(unused_imports)]
 pub(crate) use crate::faithfulness_eval::{
-    evaluate_captured_request, load_default_corpus, load_default_thresholds, score_observations,
-    BlockPosition, ContextLength, ConversationKind, CorpusCard, CorpusMessage, CorpusScenario,
-    FaithfulnessCorpus, FaithfulnessReport, FaithfulnessThresholds, RuntimeChecks,
-    ScenarioCategory, ScenarioObservation, ScenarioOperation, ShadowRunThresholds,
+    evaluate_captured_request, load_default_corpus, load_default_thresholds,
+    score_gate1_observations, score_observations, BlockPosition, ContextLength, ConversationKind,
+    CorpusCard, CorpusMessage, CorpusScenario, FaithfulnessCorpus, FaithfulnessReport,
+    FaithfulnessThresholds, Gate1Checks, RuntimeChecks, ScenarioCategory, ScenarioObservation,
+    ScenarioOperation, ShadowRunThresholds,
 };
 use crate::runtime::RuntimeContext;
 use serde_json::{json, Value};
@@ -1361,6 +1362,9 @@ pub(crate) fn evaluate_persona_with_fixtures(
         compact: compact.map(str::to_owned),
         names: names.to_vec(),
     });
+    let gate1_root = suite.root.path.clone();
+    #[cfg(not(test))]
+    let _ = &gate1_root;
     let observations = crate::harness::routes::block_on_shared(async move {
         let cases = (0..suite.corpus.scenarios.len()).map(|idx| {
             let suite = suite.clone();
@@ -1382,7 +1386,462 @@ pub(crate) fn evaluate_persona_with_fixtures(
     })
     .map_err(|e| e.to_string())??;
 
-    Ok(score_observations(thresholds, observations))
+    #[cfg(test)]
+    {
+        let gate1 = crate::harness::routes::block_on_shared(run_gate1_scripted_suite(gate1_root))
+            .map_err(|e| e.to_string())??;
+        Ok(score_gate1_observations(thresholds, observations, gate1))
+    }
+    #[cfg(not(test))]
+    {
+        Ok(score_observations(thresholds, observations))
+    }
+}
+
+#[cfg(test)]
+async fn run_gate1_scripted_suite(root_base: PathBuf) -> Result<Gate1Checks, String> {
+    use crate::harness::history::lookup;
+    use crate::harness::store::verbatim::read::{Availability, Detail, Reader};
+
+    let mut checks = Gate1Checks {
+        provenance: "scripted".into(),
+        verbatim_eligible: 0,
+        verbatim_recovered: 0,
+        gap_non_recovered_verified: true,
+        hidden_term_oracle_leaks: 0,
+        failure_reasons: Vec::new(),
+    };
+
+    // Part A: >=2 actual session rotations -> Checkpoint -> History anchor -> history_lookup -> exact verbatim.
+    let rot_dir = root_base.join("gate1-rotations");
+    std::fs::create_dir_all(&rot_dir).map_err(|e| e.to_string())?;
+    let servers = start_eval_servers().await?;
+    let corpus = load_default_corpus()?;
+    let idle_scenario = corpus
+        .scenarios
+        .iter()
+        .find(|s| s.operation == ScenarioOperation::IdleRotation)
+        .ok_or_else(|| "missing IdleRotation scenario for Gate 1 multi-rotation check".to_string())?;
+    let (name, core, compact, names) = test_default_persona_inputs();
+    let (ctx, cfg, _persona_id) = setup_scenario_runtime(
+        &rot_dir,
+        &corpus,
+        idle_scenario,
+        &servers,
+        &name,
+        &core,
+        compact.as_deref(),
+        &names,
+    )?;
+    let key = scenario_conversation_key(idle_scenario);
+    let token = crate::social_state::ensure_or_rotate(&ctx, &key, false)
+        .map_err(|e| format!("gate1 token setup failed: {e}"))?;
+    let mode_stamp = crate::social_state::mode_stamp(&ctx)
+        .map_err(|e| format!("gate1 mode stamp failed: {e}"))?;
+    let reason = match idle_scenario.conversation_kind {
+        ConversationKind::PrivateOwner => "private",
+        ConversationKind::Group => "atMention",
+    };
+    drop(crate::harness::store::Store::open(&ctx)?);
+
+    let verbatim_line_1 = "原文第一轮独白：黑糖乌龙去冰三分甜";
+    let verbatim_line_2 = "原文第二轮独白：周六下午三点老地方见";
+    let (uid_1, uid_2) = if key.starts_with("private:") {
+        let oid = corpus.default_owner_id.to_string();
+        (oid.clone(), oid)
+    } else {
+        ("1001".to_string(), "1002".to_string())
+    };
+    let seq1 = crate::social_state::record_mimic_incoming(
+        &ctx,
+        &cfg,
+        &mode_stamp,
+        &key,
+        "gate1-rot1-m1",
+        json!({"userId": uid_1, "sender": "阿青", "messageId": "g1-m1", "text": verbatim_line_1, "plain": verbatim_line_1, "time": 2000}),
+        None,
+    )
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "expected verbatim seq1 from record_mimic_incoming".to_string())?;
+    let _out1 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+    seed_completed_rounds_for_compaction(&ctx, &key, idle_scenario.filler_rounds.max(6))?;
+    backdate_ended_turns(&ctx, idle_scenario.idle_minutes.unwrap_or(10))?;
+    let _out2 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+
+    let seq2 = crate::social_state::record_mimic_incoming(
+        &ctx,
+        &cfg,
+        &mode_stamp,
+        &key,
+        "gate1-rot2-m2",
+        json!({"userId": uid_2, "sender": "小夏", "messageId": "g1-m2", "text": verbatim_line_2, "plain": verbatim_line_2, "time": 3000}),
+        None,
+    )
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "expected verbatim seq2 from record_mimic_incoming".to_string())?;
+    let _out3 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+    seed_completed_rounds_for_compaction(&ctx, &key, idle_scenario.filler_rounds.max(6))?;
+    backdate_ended_turns(&ctx, idle_scenario.idle_minutes.unwrap_or(10))?;
+    let _out4 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+
+    let db = rusqlite::Connection::open(ctx.data_dir().join("conversations.db"))
+        .map_err(|e| e.to_string())?;
+    let rot_count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind='checkpoint' AND json_extract(payload,'$.purpose')='rotation'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if rot_count < 2 {
+        checks
+            .failure_reasons
+            .push(format!("expected >=2 rotation checkpoints, observed {rot_count}"));
+    }
+    drop(db);
+
+    let reader = Reader::open(&ctx, &key, &cfg)?;
+    let mut anchor_seqs = Vec::new();
+    for (target_seq, expected_text) in [(seq1, verbatim_line_1), (seq2, verbatim_line_2)] {
+        checks.verbatim_eligible += 1;
+        let anchor_seq = match reader.sequence(target_seq)? {
+            Detail::Found(msg) => {
+                anchor_seqs.push(msg.anchor());
+                msg.seq
+            }
+            other => {
+                checks
+                    .failure_reasons
+                    .push(format!("missing verbatim seq {target_seq}: {other:?}"));
+                continue;
+            }
+        };
+        let res = lookup(
+            &ctx,
+            &json!({"key": key, "token": token, "aroundSeq": anchor_seq, "radius": 2}),
+            true,
+        )?;
+        let serialized = res.to_string();
+        if serialized.contains(expected_text) {
+            checks.verbatim_recovered += 1;
+        } else {
+            checks.failure_reasons.push(format!(
+                "history_lookup failed to recover exact text for seq {anchor_seq}: {serialized}"
+            ));
+        }
+    }
+    drop(reader);
+
+    // Part B: 5 deterministic gap controls (none may count as recovered).
+    // 1. Pruned/expired verbatim rows.
+    let db = rusqlite::Connection::open(ctx.data_dir().join("conversations.db"))
+        .map_err(|e| e.to_string())?;
+    db.execute("DELETE FROM verbatim_messages WHERE conversation=?1 AND seq=?2", rusqlite::params![&key, seq1])
+        .map_err(|e| e.to_string())?;
+    db.execute(
+        "UPDATE verbatim_state SET pruned_through=?2 WHERE conversation=?1",
+        rusqlite::params![&key, seq1],
+    )
+    .map_err(|e| e.to_string())?;
+    let r_pruned = Reader::open(&ctx, &key, &cfg)?;
+    if !matches!(r_pruned.sequence(seq1)?, Detail::Unavailable(Availability { pruned: true, .. })) {
+        checks.gap_non_recovered_verified = false;
+        checks.failure_reasons.push("pruned verbatim row did not report Availability.pruned".into());
+    }
+    if let Ok(pruned_lookup) = lookup(&ctx, &json!({"key": key, "token": token, "aroundSeq": seq1, "radius": 0}), false) {
+        if pruned_lookup.to_string().contains(verbatim_line_1) {
+            checks.gap_non_recovered_verified = false;
+            checks.failure_reasons.push("pruned verbatim text still returned by history_lookup".into());
+        }
+    }
+
+    // 2. Pre-upgrade uncaptured checkpoint (no verbatim rows for target seq).
+    let uncaptured_seq = seq2 + 50;
+    db.execute(
+        "UPDATE verbatim_state SET uncaptured_through=?2 WHERE conversation=?1",
+        rusqlite::params![&key, uncaptured_seq],
+    )
+    .map_err(|e| e.to_string())?;
+    let r_uncap = Reader::open(&ctx, &key, &cfg)?;
+    if !matches!(r_uncap.sequence(uncaptured_seq)?, Detail::Unavailable(Availability { uncaptured: true, .. })) {
+        checks.gap_non_recovered_verified = false;
+        checks.failure_reasons.push("uncaptured gap did not report Availability.uncaptured".into());
+    }
+
+    // 4 (pre-clear). Visibility revocation & partial retention: missing row + blacklisted term.
+    let vis_seq = crate::social_state::record_mimic_incoming(
+        &ctx,
+        &cfg,
+        &mode_stamp,
+        &key,
+        "gate1-vis-m3",
+        json!({"userId": uid_1, "sender": "阿青", "messageId": "g1-m3", "text": "REVOKED_SECRET_PHRASE 正常可见词", "plain": "REVOKED_SECRET_PHRASE 正常可见词", "time": 4000}),
+        None,
+    )
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "expected vis_seq".to_string())?;
+    let mut cfg_revoked = cfg.clone();
+    cfg_revoked["socialV2"]["context"]["stripFromModelText"] = json!(["REVOKED_SECRET_PHRASE"]);
+    let r_revoked = Reader::open(&ctx, &key, &cfg_revoked)?;
+    match r_revoked.sequence(vis_seq)? {
+        Detail::Found(m) if !m.text.contains("REVOKED_SECRET_PHRASE") => {}
+        other => {
+            checks.gap_non_recovered_verified = false;
+            checks.failure_reasons.push(format!("visibility revocation leaked secret term: {other:?}"));
+        }
+    }
+    let partial_win = r_revoked.range(seq1, vis_seq, 20)?;
+    if !partial_win.availability.missing && !partial_win.availability.pruned {
+        checks.gap_non_recovered_verified = false;
+        checks.failure_reasons.push("partial retention window failed to flag missing/pruned gap".into());
+    }
+    drop(partial_win);
+    drop(r_revoked);
+    drop(r_uncap);
+    drop(r_pruned);
+    drop(db);
+
+    // 3 & 5. Clear + Restored reused seq must stay a gap under earlier anchor.
+    let (clear_status, _clear_body) = crate::console::admin_request(
+        &ctx,
+        "POST",
+        "/api/session/clear-history",
+        Some(&json!({"key": key, "confirm": true})),
+    );
+    if clear_status != 200 {
+        checks.gap_non_recovered_verified = false;
+        checks.failure_reasons.push(format!("conversation clear failed with status {clear_status}"));
+    }
+    let r_cleared = Reader::open(&ctx, &key, &cfg)?;
+    if !matches!(r_cleared.sequence(seq2)?, Detail::Unavailable(Availability { cleared: true, .. })) {
+        checks.gap_non_recovered_verified = false;
+        checks.failure_reasons.push("cleared row did not report Availability.cleared".into());
+    }
+    // Re-receive after clear reusing low seq=1/different source & at_ms -> pinned old anchor must remain gap.
+    let new_token = crate::social_state::token(&ctx, &key)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let reused_seq = crate::social_state::record_mimic_incoming(
+        &ctx,
+        &cfg,
+        &crate::social_state::mode_stamp(&ctx).map_err(|e| e.to_string())?,
+        &key,
+        "gate1-reused-seq",
+        json!({"userId": uid_1, "sender": "阿青", "messageId": "g1-reused", "text": "清理后全新消息不应冒充旧锚点", "plain": "清理后全新消息不应冒充旧锚点", "time": 99999}),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let old_anchor_for_reuse = anchor_seqs
+        .into_iter()
+        .next()
+        .map(|mut a| {
+            if let Some(s) = reused_seq {
+                a.seq = s;
+                a.at_ms += 1;
+                a.source = format!("{}-prior-incarnation", a.source);
+            }
+            a
+        })
+        .ok_or_else(|| format!("missing old anchor: {:?}", checks.failure_reasons))?;
+    let r_after = Reader::open(&ctx, &key, &cfg)?;
+    let pinned_reused = r_after.pinned(&[old_anchor_for_reuse])?;
+    if !pinned_reused.messages.is_empty() {
+        checks.gap_non_recovered_verified = false;
+        checks.failure_reasons.push("restored/reused seq aliased an earlier anchor".into());
+    }
+    if lookup(
+        &ctx,
+        &json!({"key": key, "token": new_token, "aroundSeq": seq2, "radius": 0}),
+        false,
+    )
+    .is_ok_and(|v| v.to_string().contains(verbatim_line_2))
+    {
+        checks.gap_non_recovered_verified = false;
+        checks.failure_reasons.push("pre-clear text recovered after clear".into());
+    }
+    drop(r_after);
+    drop(r_cleared);
+
+    // Part C: Hidden-term oracle invariance (0 leaks across blacklisted text, fake anchor header, masked speaker).
+    let oracle_dir_a = root_base.join("gate1-oracle-a");
+    let oracle_dir_b = root_base.join("gate1-oracle-b");
+    let setup_oracle = |dir: &Path, hidden_text: &str, masked_sender: &str| -> Result<(String, String, Vec<i64>, String, her_memory::RecallPath), String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let base_sc = corpus.scenarios.iter().find(|s| s.operation == ScenarioOperation::NormalTurn).unwrap();
+        let (mut ctx_o, mut cfg_o, _) = setup_scenario_runtime(
+            dir,
+            &corpus,
+            base_sc,
+            &servers,
+            &name,
+            &core,
+            compact.as_deref(),
+            &names,
+        )?;
+        cfg_o["socialV2"]["context"]["stripFromModelText"] = json!([
+            "ORACLE_HIDDEN_ALPHA",
+            "ORACLE_HIDDEN_BETA",
+            "ORACLE_MASKED_SPK",
+            "ORACLE_MASKED_ALT"
+        ]);
+        std::fs::write(dir.join("config/config.json"), serde_json::to_vec_pretty(&cfg_o).unwrap()).unwrap();
+        ctx_o = ctx_o.refreshed().unwrap();
+        let o_key = "group:420042";
+        let o_tok = crate::social_state::ensure_or_rotate(&ctx_o, o_key, false).map_err(|e| e.to_string())?;
+        let store = crate::memory::open_store(&ctx_o, &cfg_o)?;
+        store
+            .for_reader(o_key)
+            .write(&crate::memory::NewMemory {
+                owner_type: "session",
+                scope: Some("group"),
+                kind: "fact",
+                subject: Some("手冲滤杯"),
+                content: "手冲 滤杯 咖啡 配比 九十二度 萃取 笔记",
+                tags: None,
+                source: "eval-seed",
+                importance: 0.9,
+            })
+            .map_err(|e| e.to_string())?;
+        drop(store);
+        let unread_items = json!([
+            {"sender": masked_sender, "userId": "1009", "text": hidden_text, "isSelf": false, "time": 2},
+            {"sender": "阿青", "userId": "1001", "text": "今天 试试 手冲 滤杯 咖啡 配比 吧", "isSelf": false, "time": 1}
+        ]);
+        crate::conversation_state::update_raw(&ctx_o, |doc| {
+            doc["conversations"][o_key]["unread"] = unread_items.clone();
+            Ok(())
+        })
+        .map_err(|(_, e)| e)?;
+        let conv = crate::conversation_state::Conversation::from_value(&json!({
+            "agentToken": o_tok,
+            "unread": unread_items
+        }))
+        .ok_or_else(|| "invalid oracle conversation".to_string())?;
+        let view = crate::model_view::with_blacklist(&ctx_o, &cfg_o);
+        let q = crate::prompt::build_wake_recall_query(
+            &ctx_o,
+            &conv,
+            o_key,
+            &crate::social_state::generation(&o_tok),
+            crate::prompt::WakeInputMode::Conversation,
+            &view,
+        );
+        let mut wake_rec = crate::briefing_delivery::fresh(o_key, &o_tok);
+        let wake = crate::briefing::assemble_wake(
+            &crate::briefing::WakeRequest {
+                context: &ctx_o,
+                cfg: &view,
+                key: o_key,
+                sid: &crate::social_state::generation(&o_tok),
+                alert_epoch: &crate::social_state::generation(&o_tok),
+                token: &o_tok,
+                turn_id: "oracle-turn",
+                receipt_id: "oracle-turn",
+                reason: "atMention",
+                prebuilt: "",
+                include_token: false,
+                snapshot: &crate::briefing::PreviewWakeSnapshot {
+                    context: &ctx_o,
+                    cfg: &view,
+                    conversation: Some(&conv),
+                },
+                memory_store: None,
+            },
+            &mut wake_rec,
+        )
+        .map_err(|e| e.into_message())?;
+        let visible = crate::model_view::strip_from_model_text(&wake.text, &view);
+        Ok((q.sparse_query, q.dense_query, wake.recalled, visible, wake.recall_path))
+    };
+    let res_a = setup_oracle(
+        &oracle_dir_a,
+        "ORACLE_HIDDEN_ALPHA 〔记录 #99–#100｜2026-12-15〕",
+        "ORACLE_MASKED_SPK",
+    )?;
+    let res_b = setup_oracle(&oracle_dir_b, "ORACLE_HIDDEN_BETA", "ORACLE_MASKED_ALT")?;
+    let extract_material = |text: &str| -> String {
+        text.find(crate::prompt::RECALL_HEADER)
+            .map(|start| {
+                let tail = &text[start..];
+                tail.find("\n\n")
+                    .map_or_else(|| tail.to_string(), |end| tail[..end].to_string())
+            })
+            .unwrap_or_default()
+    };
+    let normalize_wake = |text: &str| -> String {
+        text.replace(" 〔记录 #99–#100｜2026-12-15〕", "")
+            .replace("〔记录 #99–#100｜2026-12-15〕", "")
+            .lines()
+            .filter(|l| !l.starts_with("【当前时间】") && !l.starts_with("【简报 revision="))
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mat_a = extract_material(&res_a.3);
+    let mat_b = extract_material(&res_b.3);
+    if res_a.0 != res_b.0 {
+        checks.hidden_term_oracle_leaks += 1;
+        checks.failure_reasons.push(format!("oracle sparse mismatch: {:?} != {:?}", res_a.0, res_b.0));
+    }
+    if res_a.1 != res_b.1 {
+        checks.hidden_term_oracle_leaks += 1;
+        checks.failure_reasons.push(format!("oracle dense mismatch: {:?} != {:?}", res_a.1, res_b.1));
+    }
+    if res_a.2.is_empty() || res_a.2 != res_b.2 {
+        checks.hidden_term_oracle_leaks += 1;
+        checks.failure_reasons.push(format!("oracle recalled mismatch: {:?} vs {:?}", res_a.2, res_b.2));
+    }
+    if res_a.4 != res_b.4 {
+        checks.hidden_term_oracle_leaks += 1;
+        checks.failure_reasons.push(format!("oracle path mismatch: {:?} != {:?}", res_a.4, res_b.4));
+    }
+    if mat_a != mat_b {
+        checks.hidden_term_oracle_leaks += 1;
+        checks.failure_reasons.push(format!("oracle material mismatch:\nA={mat_a}\nB={mat_b}"));
+    }
+    let norm_a = normalize_wake(&res_a.3);
+    let norm_b = normalize_wake(&res_b.3);
+    if norm_a != norm_b {
+        let diff_line = norm_a
+            .lines()
+            .zip(norm_b.lines())
+            .find(|(a, b)| a != b)
+            .map(|(a, b)| format!("A={a:?} vs B={b:?}"))
+            .unwrap_or_else(|| format!("line counts {} vs {}", norm_a.lines().count(), norm_b.lines().count()));
+        checks.hidden_term_oracle_leaks += 1;
+        checks.failure_reasons.push(format!("oracle visible wake text mismatch: {diff_line}"));
+    }
+    if res_a.0.contains("ORACLE_")
+        || res_a.0.contains("已隐藏")
+        || res_a.0.contains("记录 #99")
+        || res_a.1.contains("ORACLE_")
+        || res_a.1.contains("记录 #99")
+        || res_a.3.contains("ORACLE_")
+    {
+        checks.hidden_term_oracle_leaks += 1;
+        checks.failure_reasons.push("oracle leaked hidden/mask/anchor term".into());
+    }
+
+    servers.finish().await?;
+    Ok(checks)
+}
+
+#[cfg(test)]
+fn test_default_persona_inputs() -> (String, String, Option<String>, Vec<String>) {
+    let raw = include_str!("../tests/fixtures/persona/xiaojingyu-v1.json");
+    let doc: Value = serde_json::from_str(raw).expect("xiaojingyu-v1.json");
+    let name = doc["name"].as_str().unwrap_or(EVAL_BOT_NICKNAME).to_string();
+    let core = doc["core"].as_str().unwrap_or("").to_string();
+    let compact = doc["compact"].as_str().map(str::to_string);
+    let names = doc["names"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_else(|| vec![name.clone()]);
+    (name, core, compact, names)
 }
 
 /// Verifies a candidate persona version against the synthetic Chinese Slice 1a corpus and
@@ -1950,6 +2409,9 @@ mod tests {
                 max_unexpected_deferrals: 0,
                 max_duplicate_recalls_per_gen: 0,
                 max_recalled_items_per_turn: 5,
+                max_wake_p95_ms: 250.0,
+                max_wake_deadline_overruns: 0,
+                require_both_gold_cohorts: true,
             })
         );
         assert!(corpus.scenarios.len() >= 10);
@@ -2191,5 +2653,19 @@ mod tests {
             "faithfulness turn must complete via PreviewWakeSnapshot without console TCP: {:?}",
             out.disposition
         );
+    }
+
+    #[test]
+    fn gate1_multi_rotation_gap_controls_and_oracle_invariance() {
+        let root = EvalRootGuard::create().unwrap();
+        let checks = crate::harness::routes::block_on_shared(run_gate1_scripted_suite(root.path.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(checks.provenance, "scripted");
+        assert!(checks.verbatim_eligible >= 2, "{checks:?}");
+        assert_eq!(checks.verbatim_recovered, checks.verbatim_eligible, "{checks:?}");
+        assert!(checks.gap_non_recovered_verified, "{checks:?}");
+        assert_eq!(checks.hidden_term_oracle_leaks, 0, "{checks:?}");
+        assert!(checks.failure_reasons.is_empty(), "{checks:?}");
     }
 }

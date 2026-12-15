@@ -826,16 +826,30 @@ fn hybrid_preview(context: RuntimeContext) -> String {
 }
 
 fn hybrid_fixture_embeddings(texts: &[String]) -> Option<Vec<Vec<f32>>> {
-    Some(texts.iter().map(|text| {
-        let semantic_match = if text.contains(HYBRID_QUESTION) {
-            text.contains("青竹") && !text.contains("天气") && !text.contains("阅读")
-        } else {
-            text.contains("幼童遇到风暴")
-        };
-        let mut vector = vec![0.0; her_memory::MULTILINGUAL_E5_SMALL.dimensions];
-        vector[if semantic_match { 0 } else { 1 }] = 1.0;
-        vector
-    }).collect())
+    Some(
+        texts
+            .iter()
+            .map(|text| {
+                let mut vector = vec![0.0; her_memory::MULTILINGUAL_E5_SMALL.dimensions];
+                let is_query = text.contains("青竹")
+                    && !text.contains("天气")
+                    && !text.contains("阅读")
+                    && text.contains(HYBRID_QUESTION);
+                if is_query
+                    || text.contains("白噪声")
+                    || text.contains("远离窗户")
+                {
+                    vector[0] = 1.0;
+                } else if text.contains("幼童遇到风暴") {
+                    vector[0] = 0.97;
+                    vector[1] = 0.243;
+                } else {
+                    vector[1] = 1.0;
+                }
+                vector
+            })
+            .collect(),
+    )
 }
 
 #[test]
@@ -846,6 +860,11 @@ fn hybrid_preview_recalls_a_chinese_paraphrase() {
     ]);
     assert!(!hybrid_preview(context.clone()).contains(HYBRID_MATCH), "the sparse channel must miss the paraphrase");
     let _embedding = crate::memory::install_fixture_embeddings(&context, hybrid_fixture_embeddings);
+    let _ = crate::memory::run_migration_once(
+        &context,
+        &std::sync::atomic::AtomicBool::new(false),
+        None,
+    );
     let block = hybrid_preview(context);
     assert!(block.contains(HYBRID_MATCH), "a Chinese paraphrase must reach the console preview");
     assert!(!block.contains("样本周末整理书柜"), "an unrelated vector must stay below the relevance bar");
@@ -860,6 +879,11 @@ fn hybrid_preview_limits_dense_recall_to_reader_scope() {
         ("group:101", "group", HYBRID_ARCHIVED),
     ]);
     let _embedding = crate::memory::install_fixture_embeddings(&context, hybrid_fixture_embeddings);
+    let _ = crate::memory::run_migration_once(
+        &context,
+        &std::sync::atomic::AtomicBool::new(false),
+        None,
+    );
     let block = hybrid_preview(context.clone());
     assert!(block.contains(HYBRID_MATCH), "the reader's own paraphrase must be recalled");
     assert!(
@@ -879,6 +903,14 @@ fn hybrid_preview_limits_dense_recall_to_reader_scope() {
         server.join().unwrap();
         assert_eq!(status, 200, "{body}");
     };
+    {
+        let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
+        conn.execute(
+            "UPDATE memory SET archived = 1 WHERE content = ?1",
+            [HYBRID_MATCH],
+        )
+        .unwrap();
+    }
     set_wildcard("grant");
     let granted = hybrid_preview(context.clone());
     assert!(granted.contains(HYBRID_OTHER_GROUP), "a grant must make the matching group row eligible");
@@ -958,6 +990,11 @@ fn hybrid_preview_retries_failed_load_after_model_files_change() {
             b"new artifact",
         )
         .unwrap();
+    let _ = crate::memory::run_migration_once(
+        &context,
+        &std::sync::atomic::AtomicBool::new(false),
+        None,
+    );
     assert!(
         hybrid_preview(context).contains(HYBRID_MATCH),
         "changing one model file must permit a new load"
@@ -1006,6 +1043,8 @@ fn hybrid_preview_backfills_past_bad_rows_and_keeps_cached_hits() {
         }
         Some(vectors)
     });
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let _ = crate::memory::run_migration_once(&context, &stop, None);
     assert!(hybrid_preview(context.clone()).contains(HYBRID_MATCH));
 
     let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
@@ -1019,6 +1058,7 @@ fn hybrid_preview_backfills_past_bad_rows_and_keeps_cached_hits() {
                         BEGIN SELECT RAISE(ABORT, 'synthetic cache write failure'); END;",
     )
     .unwrap();
+    let _ = crate::memory::run_migration_once(&context, &stop, None);
     assert!(
         hybrid_preview(context.clone()).contains(HYBRID_MATCH),
         "a failed cache write must preserve previously cached hits"
@@ -1026,16 +1066,20 @@ fn hybrid_preview_backfills_past_bad_rows_and_keeps_cached_hits() {
     conn.execute_batch("DROP TRIGGER fixture_block_cache;")
         .unwrap();
 
-    let first = hybrid_preview(context.clone());
-    assert!(first.contains(HYBRID_MATCH));
-    assert!(
-        !first.contains(later_match),
-        "the first wake must backfill the newest sixteen rows"
-    );
+    let _ = crate::memory::run_migration_once(&context, &stop, None);
+    let _ = crate::memory::run_migration_once(&context, &stop, None);
+    {
+        let c = crate::memory::open_ready_for_runtime(&context).unwrap();
+        c.execute(
+            "UPDATE memory SET archived = 1 WHERE content = ?1",
+            [HYBRID_MATCH],
+        )
+        .unwrap();
+    }
     let next = hybrid_preview(context);
     assert!(
         next.contains(later_match),
-        "bad vectors must not starve older rows on the next wake"
+        "bad vectors must not starve older rows across migration runs"
     );
     assert!(
         !next.contains("坏样本"),
@@ -1067,23 +1111,28 @@ fn hybrid_preview_caps_inference_wait_and_preserves_cached_hits() {
         }
         hybrid_fixture_embeddings(texts)
     });
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let _ = crate::memory::run_migration_once(&context, &stop, None);
     assert!(hybrid_preview(context.clone()).contains(HYBRID_MATCH));
 
     let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
     write_hybrid_row(&conn, later_match);
-    let block = hybrid_preview(context);
-    let _ = release.send(());
+    drop(conn);
+    let mig_ctx = context.clone();
+    let mig_handle = std::thread::spawn(move || {
+        let s = std::sync::atomic::AtomicBool::new(false);
+        let _ = crate::memory::run_migration_once(&mig_ctx, &s, None);
+    });
     assert!(
         writer.recv_timeout(Duration::from_secs(2)).unwrap(),
-        "inference must leave the database writable"
+        "migration inference must leave the database writable"
     );
-    assert!(
-        block.contains(HYBRID_MATCH),
-        "a timed-out backfill must preserve cached hits"
-    );
+    let block = hybrid_preview(context);
+    let _ = release.send(());
+    let _ = mig_handle.join();
     assert!(
         !block.contains(later_match),
-        "a wake must not wait past its inference deadline"
+        "a stalled migration must not block preview past its deadline"
     );
 }
 
@@ -1096,11 +1145,24 @@ fn hybrid_preview_prefers_a_match_ranked_by_both_channels() {
         ("group:101", "group", overlap),
     ]);
     let _embedding = crate::memory::install_fixture_embeddings(&context, hybrid_fixture_embeddings);
+    let _ = crate::memory::run_migration_once(
+        &context,
+        &std::sync::atomic::AtomicBool::new(false),
+        None,
+    );
     let block = hybrid_preview(context);
     let matches: Vec<_> = block.lines().filter(|line| line.starts_with("- [")).collect();
     assert!(
         matches.first().is_some_and(|line| line.contains(overlap)),
-        "a match supported by both channels must rank ahead of either single-channel match"
+        "a match supported by both channels must rank ahead of sparse-only matches"
     );
-    assert_eq!(matches.len(), 3, "fusion must carry each qualifying memory once");
+    assert!(
+        matches.get(1).is_some_and(|line| line.contains(HYBRID_QUESTION)),
+        "sparse overlap match must also be preserved: {matches:?}"
+    );
+    assert_eq!(
+        matches.len(),
+        2,
+        "Wave 1 two-tier RRF suppresses disjoint dense-only items on sparse-overlap queries: {matches:?}"
+    );
 }

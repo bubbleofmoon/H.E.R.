@@ -602,6 +602,8 @@ pub(crate) struct Prompt {
     pub prefix: String,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub(crate) inbound_receipt: Option<[u8;32]>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub material: String,
     sender: Option<String>,
     text: String,
     suffix: String,
@@ -617,10 +619,24 @@ impl Prompt {
             view,
             &self.prefix_instruction_spans,
         );
+        let material = redact(&self.material);
+        let (prefix_head, owner_tag) = if let Some(head) = prefix.strip_suffix("【管理员】") {
+            (head, "【管理员】")
+        } else {
+            (prefix.as_str(), "")
+        };
+        let mat_sep = if material.is_empty() || material.ends_with("\n\n") {
+            ""
+        } else {
+            "\n\n"
+        };
         let sender = self.sender.as_deref().map(|sender| format!("{}：", redact(sender)));
         format!(
-            "{}{}{}{}",
-            prefix,
+            "{}{}{}{}{}{}{}",
+            prefix_head,
+            material,
+            mat_sep,
+            owner_tag,
             sender.as_deref().unwrap_or(""),
             redact(&self.text),
             redact(&self.suffix),
@@ -633,6 +649,7 @@ impl Prompt {
             &mut self.prefix_instruction_spans,
             &map,
         );
+        self.material = map(&self.material);
         self.sender = self.sender.as_deref().map(&map);
         self.text = map(&self.text);
         self.suffix = map(&self.suffix);
@@ -653,6 +670,10 @@ impl Prompt {
     pub(crate) fn clear_prefix(&mut self) {
         self.prefix.clear();
         self.prefix_instruction_spans.clear();
+    }
+
+    pub(crate) fn raw_text(&self) -> &str {
+        &self.text
     }
 }
 
@@ -687,6 +708,7 @@ pub(crate) fn build_prompt_with_spans(
     Prompt {
         prefix,
         inbound_receipt:None,
+        material: String::new(),
         sender: group_sender.map(str::to_owned),
         text: text.to_owned(),
         suffix: media_hint.to_owned(),

@@ -10,13 +10,13 @@ pub mod parity_clock;
 mod store;
 
 pub use dense::{
-    DenseModel, DenseModelSpec, DenseProbe, EmbeddingFn, FileStamp, ModelResources, SemanticQuery,
-    MULTILINGUAL_E5_SMALL,
+    BatchEncodeResult, DenseModel, DenseModelSpec, DenseProbe, DenseUnavailableReason, EmbeddingFn,
+    FileStamp, ModelResources, PendingQueryEmbed, SemanticQuery, MULTILINGUAL_E5_SMALL,
 };
 pub use gate2::{load_gate2_thresholds_json, Gate2Thresholds};
 pub use migrate::{
     MemoryMigrator, MigrationPhase, MigrationPhaseState, MigrationPrecheck, MigrationStatus,
-    StepOutcome,
+    PendingEmbeddingBatch, StepOutcome,
 };
 use parity_clock::now_ms;
 pub use store::{
@@ -139,10 +139,86 @@ CREATE TABLE IF NOT EXISTS affinity_scope_generations (
   updated_at INTEGER NOT NULL
 );";
 
-/// Prepare an opened memory connection for the current schema. A newer version refuses to open.
-pub fn prepare_connection(conn: Connection) -> Result<Connection, String> {
-    conn.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
+const RUNTIME_META_DDL: &str = "CREATE TABLE IF NOT EXISTS memory_runtime_meta (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  incarnation TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_hit_receipts (
+  receipt_id TEXT PRIMARY KEY,
+  applied_at INTEGER NOT NULL
+);";
+
+static INCARNATION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn mint_incarnation() -> String {
+    let seq = INCARNATION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("inc-{}-{nanos}-{seq}", std::process::id())
+}
+
+pub(crate) fn ensure_runtime_meta(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(RUNTIME_META_DDL)?;
+    let inc = mint_incarnation();
+    conn.execute(
+        "INSERT OR IGNORE INTO memory_runtime_meta(id, incarnation) VALUES(1, ?1)",
+        [&inc],
+    )?;
+    Ok(())
+}
+
+/// Returns the current database incarnation token, initializing runtime metadata if absent.
+pub fn db_incarnation(conn: &Connection) -> rusqlite::Result<String> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_runtime_meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_meta {
+        if let Some(inc) = conn
+            .query_row(
+                "SELECT incarnation FROM memory_runtime_meta WHERE id = 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(inc);
+        }
+    }
+    atomic(conn, |tx| {
+        ensure_runtime_meta(tx)?;
+        tx.query_row(
+            "SELECT incarnation FROM memory_runtime_meta WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+    })
+}
+
+/// Rotates the database incarnation token (e.g. after restore replaces `memory.db`) so any detached
+/// backfill, migration batch, or hit-recording job from a prior incarnation fails closed.
+pub fn rotate_incarnation(conn: &Connection) -> rusqlite::Result<String> {
+    let inc = mint_incarnation();
+    atomic(conn, |tx| {
+        tx.execute_batch(RUNTIME_META_DDL)?;
+        tx.execute(
+            "INSERT INTO memory_runtime_meta(id, incarnation) VALUES(1, ?1)
+             ON CONFLICT(id) DO UPDATE SET incarnation = excluded.incarnation",
+            [&inc],
+        )?;
+        Ok(())
+    })?;
+    Ok(inc)
+}
+
+/// Prepare an opened memory connection for the current schema with a caller-supplied SQLite busy timeout.
+pub fn prepare_connection_with_timeout(
+    conn: Connection,
+    busy_timeout: std::time::Duration,
+) -> Result<Connection, String> {
+    conn.busy_timeout(busy_timeout).map_err(|e| e.to_string())?;
     // A newer schema is refused before the first write: the journal_mode change below rewrites the header.
     let stored: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -150,15 +226,49 @@ pub fn prepare_connection(conn: Connection) -> Result<Connection, String> {
     if stored > SCHEMA_VERSION {
         return Err("unsupported memory database version".to_string());
     }
-    // journal_mode cannot change in a transaction. Set it first; the schema's same-mode
-    // PRAGMA is then harmless inside the transaction containing every DDL/seed operation.
-    conn.pragma_update(None, "journal_mode", "WAL")
+    let journal: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    let version = atomic(&conn, migrate).map_err(|e| e.to_string())?;
-    if version != SCHEMA_VERSION {
-        return Err("unsupported memory database version".to_string());
+    if !journal.eq_ignore_ascii_case("wal") {
+        // journal_mode cannot change in a transaction. Set it first; the schema's same-mode
+        // PRAGMA is then harmless inside the transaction containing every DDL/seed operation.
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| e.to_string())?;
+    }
+    let has_meta: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_runtime_meta')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let has_incarnation = if has_meta {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_runtime_meta WHERE id = 1)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        false
+    };
+    if stored < SCHEMA_VERSION || !has_incarnation {
+        let version = atomic(&conn, |tx| {
+            let v = migrate(tx)?;
+            ensure_runtime_meta(tx)?;
+            Ok(v)
+        })
+        .map_err(|e| e.to_string())?;
+        if version != SCHEMA_VERSION {
+            return Err("unsupported memory database version".to_string());
+        }
     }
     Ok(conn)
+}
+
+/// Prepare an opened memory connection for the current schema. A newer version refuses to open.
+pub fn prepare_connection(conn: Connection) -> Result<Connection, String> {
+    prepare_connection_with_timeout(conn, std::time::Duration::from_secs(5))
 }
 
 /// Bring the schema to `SCHEMA_VERSION` inside one IMMEDIATE transaction and return the version
@@ -587,6 +697,53 @@ fn visibility_filter(
     Ok((where_parts.join(" AND "), args))
 }
 
+/// Same visibility guarantees as `recall` for an explicit set of candidate `ids` without
+/// counting search hits, preserving the caller's ranking order.
+pub(crate) fn visible_hits_by_ids(
+    conn: &Connection,
+    reader_key: &str,
+    is_owner: bool,
+    ids: &[i64],
+    now_ms: i64,
+) -> rusqlite::Result<Vec<Hit>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (where_sql, args) = visibility_filter(conn, reader_key, is_owner, &[])?;
+    let id_placeholders = vec!["?"; ids.len()].join(",");
+    let sql = format!(
+        "SELECT m.id, m.owner_id, m.scope, m.kind, m.subject, m.content,
+                0 AS rank, m.pinned, m.importance, m.hits, m.created_at,
+                m.tags, m.source, m.last_used_at, m.owner_type, m.archived, m.expires_at
+         FROM memory m
+         WHERE {where_sql}
+           AND (m.expires_at IS NULL OR m.expires_at > ?)
+           AND m.id IN ({id_placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut refs: Vec<&dyn ToSql> = Vec::with_capacity(args.len() + 1 + ids.len());
+    for a in &args {
+        refs.push(a as &dyn ToSql);
+    }
+    refs.push(&now_ms as &dyn ToSql);
+    for id in ids {
+        refs.push(id as &dyn ToSql);
+    }
+    let mut by_id = std::collections::HashMap::new();
+    let mapped = stmt.query_map(refs.as_slice(), read_row)?;
+    for row in mapped {
+        let hit = hit_from_row(row?, 0.0);
+        by_id.insert(hit.id, hit);
+    }
+    let mut ordered = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(hit) = by_id.remove(id) {
+            ordered.push(hit);
+        }
+    }
+    Ok(ordered)
+}
+
 /// 检索记忆（对应 JS 的 searchMemory）。命中会自增 `hits`。
 fn search(
     conn: &Connection,
@@ -808,6 +965,11 @@ fn recall_terms(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether `text` yields at least one qualifying sparse recall term.
+pub fn has_qualifying_sparse_terms(text: &str) -> bool {
+    !recall_term_spans(text).is_empty()
+}
+
 /// An FTS5 expression that matches a row holding any of the terms. Each term is a quoted FTS5
 /// string, so punctuation and operator words in the message are data, never syntax.
 fn recall_match_expression(terms: &[String]) -> String {
@@ -952,12 +1114,16 @@ pub fn recall(
 }
 
 impl RecallConfig {
-    fn channel_policy(&self) -> (bool, bool) {
+    pub fn channel_policy(&self) -> (bool, bool) {
         let sparse = self.sparse_weight.is_finite() && self.sparse_weight > 0.0;
         let dense = self.dense_weight.is_finite()
             && self.dense_weight > 0.0
             && self.max_distance.is_finite()
             && (0.0..=2.0).contains(&self.max_distance)
+            && self.dense_only_max_distance.is_finite()
+            && self.dense_only_max_distance >= 0.0
+            && self.dense_only_min_gap.is_finite()
+            && self.dense_only_min_gap > 0.0
             && self.fusion_depth > 0
             && self.rank_offset.is_finite()
             && self.rank_offset >= 0.0;
@@ -1023,6 +1189,135 @@ pub fn recall_with_config(
     };
     reader.attach_provenance(&mut hits)?;
     Ok(hits)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DenseFallbackReason {
+    Disabled,
+    NotConfigured,
+    Busy,
+    DeadlineExceeded,
+    Unavailable,
+    SnapshotChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecallPath {
+    VerifiedEmpty,
+    SparseSuccess,
+    HybridSuccess,
+    DenseFallback(DenseFallbackReason),
+    SparseTimeout,
+    SparseUnavailable,
+}
+
+#[derive(Debug, Clone)]
+pub struct SparseSnapshot {
+    pub incarnation: String,
+    pub eligible: bool,
+    pub fallback: Vec<Hit>,
+    pub fusion: Vec<Hit>,
+    pub excluded_sql: String,
+}
+
+/// Captures exact sparse fallback candidates (with provenance attached) and optional fusion pool
+/// alongside the database incarnation so a sparse result can be rendered and kept intact if dense
+/// fails, stalls, or misses the 250 ms budget.
+pub fn prepare_sparse_snapshot(
+    reader: &Reader<'_>,
+    text: &str,
+    limit: usize,
+    exclude: &[i64],
+    config: &RecallConfig,
+    with_fusion: bool,
+) -> rusqlite::Result<SparseSnapshot> {
+    let incarnation = db_incarnation(reader.conn)?;
+    let limit = limit.min(config.max_items);
+    if limit == 0 || text.chars().filter(|c| recall_counts(*c)).count() < config.min_shared_chars {
+        return Ok(SparseSnapshot {
+            incarnation,
+            eligible: false,
+            fallback: Vec::new(),
+            fusion: Vec::new(),
+            excluded_sql: String::new(),
+        });
+    }
+    let (sparse_enabled, dense_enabled) = config.channel_policy();
+    if !sparse_enabled && !dense_enabled {
+        return Ok(SparseSnapshot {
+            incarnation,
+            eligible: false,
+            fallback: Vec::new(),
+            fusion: Vec::new(),
+            excluded_sql: String::new(),
+        });
+    }
+    let excluded_sql = if exclude.is_empty() {
+        String::new()
+    } else {
+        let ids: Vec<String> = exclude.iter().map(i64::to_string).collect();
+        format!(" AND m.id NOT IN ({})", ids.join(","))
+    };
+    let mut sparse = if sparse_enabled {
+        let fusion_depth = (with_fusion && dense_enabled).then_some(config.fusion_depth);
+        sparse_recall_candidates(reader, text, &excluded_sql, limit, fusion_depth, config)?
+    } else {
+        SparseRecall::default()
+    };
+    reader.attach_provenance(&mut sparse.fallback)?;
+    Ok(SparseSnapshot {
+        incarnation,
+        eligible: true,
+        fallback: sparse.fallback,
+        fusion: sparse.fusion,
+        excluded_sql,
+    })
+}
+
+/// Completes hybrid two-tier ranking from a previously captured `SparseSnapshot` using a precomputed
+/// query vector, failing back cleanly if the database incarnation changed or dense ranking failed.
+pub fn complete_hybrid_from_snapshot(
+    reader: &Reader<'_>,
+    snapshot: &SparseSnapshot,
+    query_vec: &[u8],
+    model_fingerprint: &[u8; 32],
+    limit: usize,
+    config: &RecallConfig,
+) -> rusqlite::Result<Result<Vec<Hit>, DenseFallbackReason>> {
+    if db_incarnation(reader.conn)? != snapshot.incarnation {
+        return Ok(Err(DenseFallbackReason::SnapshotChanged));
+    }
+    if !snapshot.eligible {
+        return Ok(Ok(Vec::new()));
+    }
+    let (_, dense_enabled) = config.channel_policy();
+    if !dense_enabled {
+        return Ok(Err(DenseFallbackReason::Disabled));
+    }
+    let limit = limit.min(config.max_items);
+    let dense_fetch = config.fusion_depth.max(2);
+    let Some(dense) = dense::rank_cached_vector(
+        reader,
+        query_vec,
+        &snapshot.excluded_sql,
+        dense_fetch,
+        model_fingerprint,
+        config.max_distance,
+    ) else {
+        return Ok(Err(DenseFallbackReason::Unavailable));
+    };
+    if dense.is_empty() {
+        return Ok(Ok(snapshot.fallback.clone()));
+    }
+    let mut hits = fuse_two_tier_recall(
+        snapshot.fallback.clone(),
+        snapshot.fusion.clone(),
+        dense,
+        limit,
+        config,
+    );
+    reader.attach_provenance(&mut hits)?;
+    Ok(Ok(hits))
 }
 
 fn rank_and_truncate(mut hits: Vec<Hit>, cap: usize) -> Vec<Hit> {
@@ -1267,6 +1562,38 @@ pub fn record_hits(conn: &Connection, ids: &[i64]) -> rusqlite::Result<()> {
         bump.execute(params![now, id])?;
     }
     Ok(())
+}
+
+/// Applies delivered recall hit increments idempotently inside a single immediate transaction keyed
+/// by `receipt_id`, refusing if `expected_incarnation` does not match the current database.
+/// Returns `Ok(true)` if applied (or already previously applied), `Ok(false)` on incarnation mismatch.
+pub fn record_hits_idempotent(
+    conn: &Connection,
+    receipt_id: &str,
+    expected_incarnation: Option<&str>,
+    ids: &[i64],
+) -> rusqlite::Result<bool> {
+    atomic(conn, |tx| {
+        ensure_runtime_meta(tx)?;
+        if let Some(expected) = expected_incarnation {
+            let current: String = tx.query_row(
+                "SELECT incarnation FROM memory_runtime_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            if current != expected {
+                return Ok(false);
+            }
+        }
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO memory_hit_receipts(receipt_id, applied_at) VALUES(?1, ?2)",
+            params![receipt_id, now_ms()],
+        )?;
+        if inserted == 1 && !ids.is_empty() {
+            record_hits(tx, ids)?;
+        }
+        Ok(true)
+    })
 }
 
 // ── 写路径（与 memory-store.mjs / schema.mjs 对齐）────────────────────────────
@@ -3685,5 +4012,121 @@ mod tests {
         for id in sparse_ids {
             assert!(ids.contains(&id), "missing sparse hit {id} in {ids:?}");
         }
+    }
+
+    #[test]
+    fn w2_invalid_dense_only_settings_fail_closed_on_overlap_disjoint_and_disabled_channels() {
+        let store = MemoryStore::open_prepared(
+            Connection::open_in_memory().unwrap(),
+            Some("private:7001".to_string()),
+        )
+        .unwrap();
+        let reader = store.for_reader("private:7001");
+        let v_0625 = exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 1);
+        let v_orth = synthetic_unit_vector(1.0, 5);
+
+        let first_sparse = insert_cached_memory(&reader, "m-inv-1", "咖啡烘焙笔记甲", 10, &v_orth);
+        let second_corroborated =
+            insert_cached_memory(&reader, "m-inv-2", "咖啡烘焙笔记乙", 11, &v_0625);
+        let _disjoint_dense =
+            insert_cached_memory(&reader, "m-inv-3", "远古地质化石记录", 12, &v_0625);
+
+        let probe =
+            crate::DenseProbe::new(&crate::MULTILINGUAL_E5_SMALL, synthetic_unit_vector(0.0, 1))
+                .unwrap();
+
+        let valid_cfg = RecallConfig {
+            reference_now_ms: Some(0),
+            ..RecallConfig::default()
+        };
+        let baseline_sparse: Vec<i64> =
+            super::recall_with_config(&reader, "咖啡烘焙笔记", None, None, 5, &[], &valid_cfg)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.id)
+                .collect();
+        assert_eq!(baseline_sparse, vec![first_sparse, second_corroborated]);
+
+        for bad in [
+            RecallConfig {
+                dense_only_min_gap: f64::NAN,
+                reference_now_ms: Some(0),
+                ..RecallConfig::default()
+            },
+            RecallConfig {
+                dense_only_min_gap: 0.0,
+                reference_now_ms: Some(0),
+                ..RecallConfig::default()
+            },
+            RecallConfig {
+                dense_only_max_distance: -0.01,
+                reference_now_ms: Some(0),
+                ..RecallConfig::default()
+            },
+            RecallConfig {
+                dense_only_max_distance: f64::INFINITY,
+                reference_now_ms: Some(0),
+                ..RecallConfig::default()
+            },
+        ] {
+            // Overlap query: invalid dense_only_* must disable dense RRF reranking and preserve sparse order.
+            let overlap_hits: Vec<i64> = super::recall_with_config(
+                &reader,
+                "咖啡烘焙笔记",
+                None,
+                Some(&probe),
+                5,
+                &[],
+                &bad,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+            assert_eq!(
+                overlap_hits, baseline_sparse,
+                "invalid dense-only config must not rerank corroborated sparse hits: {bad:?}"
+            );
+
+            // Disjoint query: must return empty instead of dense-only.
+            let disjoint_hits = super::recall_with_config(
+                &reader,
+                "海洋生态珊瑚研究",
+                None,
+                Some(&probe),
+                5,
+                &[],
+                &bad,
+            )
+            .unwrap();
+            assert!(disjoint_hits.is_empty());
+
+            // Disabled sparse channel + invalid dense-only config: must return empty.
+            let disabled_sparse = RecallConfig {
+                sparse_weight: 0.0,
+                ..bad
+            };
+            assert!(super::recall_with_config(
+                &reader,
+                "咖啡烘焙笔记",
+                None,
+                Some(&probe),
+                5,
+                &[],
+                &disabled_sparse,
+            )
+            .unwrap()
+            .is_empty());
+        }
+    }
+
+    #[test]
+    fn has_qualifying_sparse_terms_matches_recall_term_spans() {
+        assert!(!super::has_qualifying_sparse_terms(""));
+        assert!(!super::has_qualifying_sparse_terms("   \t\n  "));
+        assert!(!super::has_qualifying_sparse_terms("。。。！？，"));
+        assert!(!super::has_qualifying_sparse_terms("你好 谢谢 请问"));
+        assert!(super::has_qualifying_sparse_terms("咖啡烘焙"));
+        assert!(super::has_qualifying_sparse_terms("rust benchmark"));
     }
 }

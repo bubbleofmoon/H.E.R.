@@ -841,6 +841,8 @@ fn collect_case_rankings(
     }
 
     register_sqlite_vec(reader.conn).map_err(|e| format!("register sqlite-vec: {e}"))?;
+    let incarnation =
+        memory::db_incarnation(reader.conn).map_err(|e| format!("read incarnation: {e}"))?;
     for _ in case.haystack_sessions.chunks(BACKFILL_BATCH) {
         let pending = pending_rows(
             &reader,
@@ -864,6 +866,7 @@ fn collect_case_rankings(
             .collect::<Result<Vec<_>, _>>()?;
         publish(
             &reader,
+            &incarnation,
             model_fingerprint,
             MULTILINGUAL_E5_SMALL.vector_bytes(),
             &pending,
@@ -1692,7 +1695,7 @@ fn evaluate_gate2_decision(
     let min_zh_hits = min_required_zh_hits(zh_answerable, thresholds.min_zh_paraphrase_recall_at_5);
     let max_zh_neg_fp =
         max_allowed_zh_neg_fp(zh_negatives, thresholds.max_zh_hard_negative_fp_rate);
-    let max_p95_ns = (thresholds.max_single_query_cpu_p95_ms * 1_000_000.0) as u64;
+    let max_p95_ns = thresholds.max_single_query_cpu_p95_ns()?;
 
     let checks = Gate2Checks {
         development_passed: !sel.diagnostic,
@@ -1788,8 +1791,54 @@ fn evaluate_gate2_decision(
     })
 }
 
-fn run_regression_from_receipt(
+/// Host-local replay ledger: prevents consuming the same audited `receipt_sha256_b64` across
+/// copied output directories on this host via an exclusive `create_new` marker before inference.
+/// Cross-host replay remains outside filesystem locks and requires coordinator receipt tracking.
+fn resolve_consumed_ledger_dir(out_dir: &Path) -> Result<PathBuf, String> {
+    if let Some(raw) = std::env::var_os("HER_GATE2_CONSUMED_DIR") {
+        return resolve_existing_output_dir(Path::new(&raw));
+    }
+    let default_dir = out_dir.parent().unwrap_or(out_dir).join(".gate2-consumed");
+    if fs::symlink_metadata(&default_dir).is_err() {
+        fs::create_dir_all(&default_dir)
+            .map_err(|e| format!("create Gate 2 consumed ledger dir: {e}"))?;
+    }
+    resolve_existing_output_dir(&default_dir)
+}
+
+fn claim_consumed_receipt(
+    ledger_dir: &Path,
+    receipt_sha256_b64: &str,
     out_dir: &Path,
+) -> Result<(), String> {
+    let ledger_dir = resolve_existing_output_dir(ledger_dir)?;
+    let digest = Sha256::digest(receipt_sha256_b64.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    let marker = ledger_dir.join(format!("gate2-{hex}.consumed"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+        .map_err(|e| {
+            format!(
+                "refusing regression replay: audited receipt already consumed in {}: {e}",
+                ledger_dir.display()
+            )
+        })?;
+    writeln!(file, "pid={} out={}", std::process::id(), out_dir.display())
+        .map_err(|e| format!("write consumed ledger marker: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("sync consumed ledger marker: {e}"))?;
+    Ok(())
+}
+
+fn run_regression_from_receipt_with_ledger(
+    out_dir: &Path,
+    ledger_dir: Option<&Path>,
     reg_cases: &[Case],
     model_fingerprint: &[u8; 32],
     embed: &mut impl FnMut(&[String]) -> Option<Vec<Vec<f32>>>,
@@ -1797,17 +1846,23 @@ fn run_regression_from_receipt(
     expected_pinned_cohorts: Option<(usize, usize, usize, usize)>,
 ) -> Result<Gate2Report, String> {
     let out_dir = resolve_existing_output_dir(out_dir)?;
+    let ledger_dir = match ledger_dir {
+        Some(dir) => resolve_existing_output_dir(dir)?,
+        None => resolve_consumed_ledger_dir(&out_dir)?,
+    };
     let (receipt, dev_timings) =
         verify_development_receipt(&out_dir, expected_identities, expected_pinned_cohorts)?;
     if reg_cases.is_empty() {
         return Err("regression split is empty".to_string());
     }
-    // Claim regression phase before running any embeddings; refuse repeats/partials untouched.
+    // Claim regression phase in both the output dir and the host-local receipt-digest ledger
+    // before running any embeddings; refuses repeats, copies, and interrupted claims untouched.
     claim_phase_file(
         &out_dir,
         REG_CLAIM_FILE,
         &[REG_CLAIM_FILE, REG_TIMINGS_FILE, REG_REPORT_FILE],
     )?;
+    claim_consumed_receipt(&ledger_dir, &receipt.receipt_sha256_b64, &out_dir)?;
 
     // Reconstruct frozen thresholds strictly from verified integer thousandths.
     let frozen_cfg = RecallConfig {
@@ -1867,6 +1922,26 @@ fn run_regression_from_receipt(
     write_new_durable_json(&out_dir, REG_TIMINGS_FILE, &reg_timings_file)?;
     write_new_durable_json(&out_dir, REG_REPORT_FILE, &report)?;
     Ok(report)
+}
+
+#[cfg(test)]
+fn run_regression_from_receipt(
+    out_dir: &Path,
+    reg_cases: &[Case],
+    model_fingerprint: &[u8; 32],
+    embed: &mut impl FnMut(&[String]) -> Option<Vec<Vec<f32>>>,
+    expected_identities: &RunIdentities,
+    expected_pinned_cohorts: Option<(usize, usize, usize, usize)>,
+) -> Result<Gate2Report, String> {
+    run_regression_from_receipt_with_ledger(
+        out_dir,
+        None,
+        reg_cases,
+        model_fingerprint,
+        embed,
+        expected_identities,
+        expected_pinned_cohorts,
+    )
 }
 
 fn read_ordinary_file(path: &Path, label: &str) -> Result<Vec<u8>, String> {
@@ -2561,8 +2636,10 @@ mod synthetic_tests {
         assert_eq!(receipt.body.selected.zh_hits, 20);
         assert_eq!(receipt.body.selected.zh_neg_fp, 0);
 
-        let pass_report = run_regression_from_receipt(
+        let pass_ledger = TempOutDir::new("pass-ledger");
+        let pass_report = run_regression_from_receipt_with_ledger(
             &pass_dir.0,
+            Some(&pass_ledger.0),
             &reg_pass,
             &[9u8; 32],
             &mut embed,
@@ -2601,8 +2678,10 @@ mod synthetic_tests {
                 &["d1"],
             ),
         ];
-        let fail_report = run_regression_from_receipt(
+        let fail_ledger = TempOutDir::new("fail-ledger");
+        let fail_report = run_regression_from_receipt_with_ledger(
             &fail_dir.0,
+            Some(&fail_ledger.0),
             &reg_fail,
             &[9u8; 32],
             &mut embed,
@@ -2710,9 +2789,17 @@ mod synthetic_tests {
             identities.clone(),
         )
         .unwrap();
-        let first =
-            run_regression_from_receipt(&dir.0, &reg, &[9u8; 32], &mut embed, &identities, None)
-                .unwrap();
+        let rereg_ledger = TempOutDir::new("rereg-ledger");
+        let first = run_regression_from_receipt_with_ledger(
+            &dir.0,
+            Some(&rereg_ledger.0),
+            &reg,
+            &[9u8; 32],
+            &mut embed,
+            &identities,
+            None,
+        )
+        .unwrap();
         assert!(first.passed);
 
         let receipt_before = fs::read(dir.0.join(DEV_RECEIPT_FILE)).unwrap();
@@ -2720,8 +2807,15 @@ mod synthetic_tests {
         let report_before = fs::read(dir.0.join(REG_REPORT_FILE)).unwrap();
 
         calls.set(0);
-        let second =
-            run_regression_from_receipt(&dir.0, &reg, &[9u8; 32], &mut embed, &identities, None);
+        let second = run_regression_from_receipt_with_ledger(
+            &dir.0,
+            Some(&rereg_ledger.0),
+            &reg,
+            &[9u8; 32],
+            &mut embed,
+            &identities,
+            None,
+        );
         assert!(
             second.is_err(),
             "second regression run on same receipt/dir must fail before scoring"
@@ -2774,8 +2868,10 @@ mod synthetic_tests {
         .unwrap();
         assert!(receipt.body.selected.diagnostic && receipt.body.selected.misses >= 16);
 
-        let report = run_regression_from_receipt(
+        let diag_ledger = TempOutDir::new("diag-ledger");
+        let report = run_regression_from_receipt_with_ledger(
             &dir.0,
+            Some(&diag_ledger.0),
             &reg,
             &[9u8; 32],
             &mut diag_embed,
@@ -2973,5 +3069,241 @@ mod synthetic_tests {
             );
             assert_eq!(reg_timing.is_some(), grid_obs.timing_ns.is_some());
         }
+    }
+
+    #[test]
+    fn w2_gate2_exact_latency_boundary_at_fractional_ms() {
+        let thresholds = Gate2Thresholds {
+            max_single_query_cpu_p95_ms: 8.001,
+            ..Gate2Thresholds::FROZEN_FLOORS
+        };
+        assert!(thresholds.validate().is_ok());
+
+        let fake_receipt = DevelopmentReceipt {
+            body: DevelopmentReceiptBody {
+                schema_version: 1,
+                replacement_notice: REPLACEMENT_NOTICE.into(),
+                identities: build_identities(IdentityInputs {
+                    model_fingerprint: &[1u8; 32],
+                    ort_dylib_sha256_b64: "ort-sha",
+                    ort_runtime_version: "1.24.0",
+                    thresholds_raw: "{}",
+                    thresholds,
+                    public_sha256_b64: "pub",
+                    cal_split_sha256_b64: "cal",
+                    reg_split_sha256_b64: "reg",
+                    zh_sha256_b64: "zh",
+                }),
+                sparse_baseline: SparseDevelopmentSummary {
+                    public_cal: ExactRecall {
+                        units_60: 5064,
+                        den_60: 5640,
+                        answerable: 94,
+                        abstentions: 6,
+                        abstention_fp: 6,
+                    },
+                    public_cal_mean: 5064.0 / 5640.0,
+                    zh_answerable: 20,
+                    zh_hits: 0,
+                    zh_negatives: 4,
+                    zh_neg_fp: 0,
+                },
+                selected: SelectedTuple {
+                    dense_only_max_distance_milli: 153,
+                    dense_only_min_gap_milli: 10,
+                    dense_only_max_distance: 0.153,
+                    dense_only_min_gap: 0.010,
+                    cal_units_60: 5166,
+                    cal_den_60: 5640,
+                    cal_mean: 5166.0 / 5640.0,
+                    cal_abstention_fp: 6,
+                    zh_hits: 17,
+                    zh_neg_fp: 0,
+                    misses: 0,
+                    diagnostic: false,
+                },
+                timing: PhaseTimingSummary {
+                    query_count: 124,
+                    ineligible_queries: 0,
+                    p95_ns: 8_001_000,
+                    p95_index_1based: 118,
+                },
+                grid_sha256_b64: "grid".into(),
+                timings_sha256_b64: "tim".into(),
+            },
+            receipt_sha256_b64: "rec".into(),
+        };
+        let reg_sparse = ExactRecall {
+            units_60: 19762,
+            den_60: 22560,
+            answerable: 376,
+            abstentions: 24,
+            abstention_fp: 24,
+        };
+        let reg_hybrid = ExactRecall {
+            units_60: 20940,
+            den_60: 22560,
+            answerable: 376,
+            abstentions: 24,
+            abstention_fp: 24,
+        };
+        let dev_exact = vec![8_001_000; 124];
+        let reg_exact = vec![8_001_000; 400];
+        let pass = evaluate_gate2_decision(
+            &fake_receipt,
+            &dev_exact,
+            reg_sparse,
+            reg_hybrid,
+            &reg_exact,
+            0,
+            &thresholds,
+        )
+        .unwrap();
+        assert!(
+            pass.checks.cpu_p95_passed && pass.passed,
+            "8,001,000 ns must pass exact 8.001 ms boundary: {:?}",
+            pass.failed_criteria
+        );
+
+        let mut over_one_ns = vec![8_000_000; 400];
+        // Combined has 124 + 400 = 524 queries (p95 index 498 -> 27th largest sample).
+        for sample in over_one_ns.iter_mut().take(27) {
+            *sample = 8_001_001;
+        }
+        let fail = evaluate_gate2_decision(
+            &fake_receipt,
+            &dev_exact,
+            reg_sparse,
+            reg_hybrid,
+            &over_one_ns,
+            0,
+            &thresholds,
+        )
+        .unwrap();
+        assert!(
+            !fail.checks.cpu_p95_passed && !fail.passed,
+            "8,001,001 ns must fail 8.001 ms boundary"
+        );
+    }
+
+    #[test]
+    fn w2_gate2_refuses_copied_receipt_across_directories_and_interrupted_claims() {
+        let dir_a = TempOutDir::new("copy-a");
+        let dir_b = TempOutDir::new("copy-b");
+        let dir_c = TempOutDir::new("copy-c");
+        let shared_ledger = TempOutDir::new("shared-ledger");
+        let (cal, zh, reg, identities) = synthetic_fixture_suite();
+        let calls = Cell::new(0usize);
+        let mut embed = |texts: &[String]| {
+            calls.set(calls.get() + texts.len());
+            Some(texts.iter().map(|t| synthetic_embed_vector(t)).collect())
+        };
+
+        let receipt = run_development_freeze(
+            &dir_a.0,
+            &cal,
+            &zh,
+            &[9u8; 32],
+            &mut embed,
+            identities.clone(),
+        )
+        .unwrap();
+
+        // Copy verified Phase 1 artifacts into dir_b and dir_c before running regression.
+        for file in [DEV_GRID_FILE, DEV_TIMINGS_FILE, DEV_RECEIPT_FILE] {
+            fs::copy(dir_a.0.join(file), dir_b.0.join(file)).unwrap();
+            fs::copy(dir_a.0.join(file), dir_c.0.join(file)).unwrap();
+        }
+
+        // First consumption in dir_a succeeds.
+        let first = run_regression_from_receipt_with_ledger(
+            &dir_a.0,
+            Some(&shared_ledger.0),
+            &reg,
+            &[9u8; 32],
+            &mut embed,
+            &identities,
+            None,
+        )
+        .unwrap();
+        assert!(first.passed);
+
+        // Copied receipt in dir_b sharing the same host-local ledger fails closed with 0 embeddings.
+        calls.set(0);
+        let copied_res = run_regression_from_receipt_with_ledger(
+            &dir_b.0,
+            Some(&shared_ledger.0),
+            &reg,
+            &[9u8; 32],
+            &mut embed,
+            &identities,
+            None,
+        );
+        assert!(copied_res.is_err(), "copied receipt replay must be refused");
+        assert_eq!(calls.get(), 0, "refused copied receipt must not embed");
+        assert!(!dir_b.0.join(REG_REPORT_FILE).exists());
+
+        // Concurrent/interrupted claim: pre-existing regression.claim (without report) also fails with 0 embeddings.
+        claim_phase_file(&dir_c.0, REG_CLAIM_FILE, &[REG_CLAIM_FILE]).unwrap();
+        let fresh_ledger = TempOutDir::new("fresh-ledger");
+        let interrupted_res = run_regression_from_receipt_with_ledger(
+            &dir_c.0,
+            Some(&fresh_ledger.0),
+            &reg,
+            &[9u8; 32],
+            &mut embed,
+            &identities,
+            None,
+        );
+        assert!(
+            interrupted_res.is_err(),
+            "interrupted prior claim must refuse second regression"
+        );
+        assert_eq!(calls.get(), 0);
+        assert!(!receipt.receipt_sha256_b64.is_empty());
+    }
+
+    #[test]
+    fn w2_wave1_equivalence_preserved_for_valid_frozen_and_default_configs() {
+        let store = memory::MemoryStore::open_prepared(
+            Connection::open_in_memory().unwrap(),
+            Some(CONVERSATION.to_string()),
+        )
+        .unwrap();
+        let reader = store.for_reader(CONVERSATION);
+        let mut embed =
+            |texts: &[String]| Some(texts.iter().map(|t| synthetic_embed_vector(t)).collect());
+        let fp = [9u8; 32];
+
+        let c_corr = make_synthetic_case(
+            "eq_corr",
+            "海洋生态珊瑚研究",
+            &[("s1", "海洋生态珊瑚研究记录"), ("s2", "无关杂项记录")],
+            &["s1"],
+        );
+        let c_admit = make_synthetic_case(
+            "eq_admit",
+            "海洋生态珊瑚研究",
+            &[("s1", "远古地质化石记录"), ("s2", "山地徒步装备清单")],
+            &["s1"],
+        );
+        let frozen = RecallConfig {
+            dense_only_max_distance: 0.153,
+            dense_only_min_gap: 0.010,
+            reference_now_ms: Some(0),
+            ..RecallConfig::default()
+        };
+        let default_cfg = RecallConfig {
+            reference_now_ms: Some(0),
+            ..RecallConfig::default()
+        };
+        for case in [&c_corr, &c_admit] {
+            let (sp, hy, _) = observe_case_frozen(case, &fp, &mut embed, &frozen).unwrap();
+            let (sp_d, hy_d, _) = observe_case_frozen(case, &fp, &mut embed, &default_cfg).unwrap();
+            assert_eq!(sp, sp_d);
+            assert!(hy.units_60 >= sp.units_60);
+            assert!(hy_d.units_60 >= sp_d.units_60);
+        }
+        assert!(reader.conn.is_autocommit());
     }
 }

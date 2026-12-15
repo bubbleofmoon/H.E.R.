@@ -18,7 +18,7 @@ usage: her-cli eval gauntlet --runtime-root <root> [--input <file>] [--playbook 
        her-cli eval ab create --runtime-root <root> --prompt <text> --a <text> --b <text> [--a-label <label>] [--b-label <label>] [--title <title>] [--seed <u64>] [--json]
        her-cli eval ab vote --runtime-root <root> --session <id> --vote <left|right|tie> [--json]
        her-cli eval ab reveal --runtime-root <root> --session <id> [--json]
-       her-cli eval shadow --runtime-root <root> --history <file.jsonl> [--persona <file.json>] [--thresholds <file.json>] [--turns <N=200>] [--private-target <N=80>] [--group-target <N=120>] [--spot-check-out <file.json>] [--json]";
+       her-cli eval shadow --runtime-root <root> --history <file.jsonl> [--persona <file.json>] [--thresholds <file.json>] [--turns <N=200>] [--private-target <N=80>] [--group-target <N=120>] [--spot-check-out <file.json>] [--paired --gold-labels <file.json> [--provenance <synthetic|private>] [--synthetic-fixture-embeddings <file.json>] [--replay-id <id>]] [--json]";
 
 /// Validates that an endpoint is strictly `http://` loopback (`127.0.0.1`, `[::1]`, or `localhost`
 /// with explicit non-zero port and clean path) using `local_egress::ensure_loopback_only_endpoint`.

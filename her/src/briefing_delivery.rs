@@ -56,7 +56,7 @@ pub(crate) fn plan(record: &Value) -> WakePlan {
     let installed = &record["installed"];
     let current = installed["generation"].as_u64() == Some(generation);
     let needs_briefing = record["needsBriefing"] == true;
-    let held = if current {
+    let mut held: Vec<i64> = if current {
         installed["recalled"]
             .as_array()
             .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
@@ -64,6 +64,15 @@ pub(crate) fn plan(record: &Value) -> WakePlan {
     } else {
         Vec::new()
     };
+    if record["confirmedGeneration"].as_u64() == Some(generation) {
+        if let Some(confirmed) = record["confirmedRecalled"].as_array() {
+            for id in confirmed.iter().filter_map(Value::as_i64) {
+                if !held.contains(&id) {
+                    held.push(id);
+                }
+            }
+        }
+    }
     let sections = installed["sections"]
         .as_object()
         .map(|sections| {
@@ -170,6 +179,8 @@ pub(crate) fn next_generation(record: &mut Value) {
     record["generation"] = json!(record["generation"].as_u64().unwrap_or(0) + 1);
     record["pending"] = Value::Null;
     record["needsBriefing"] = json!(true);
+    record["confirmedRecalled"] = Value::Null;
+    record["confirmedGeneration"] = Value::Null;
 }
 
 #[cfg(test)]

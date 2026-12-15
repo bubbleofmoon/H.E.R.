@@ -92,46 +92,19 @@ impl Limits {
 }
 
 /// Turn-scoped `MemoryStore` shared lazily across wake recall, in-turn `memory_*` tools, and
-/// delivery hit counting.
+/// Short-lived scoped provider for `MemoryStore` operations within a turn. Never caches an open
+/// SQLite handle or `locks/restore-writers.lock` across dense inference waits, `.await`, or model
+/// requests; every operation opens under the restore gate, runs synchronously, and drops immediately.
 ///
 /// Lock order (`restore.rs`):
-/// 1. `locks/restore-writers.lock` (shared, acquired inside `memory::open_store` and held by
-///    the opened `MemoryStore`'s `_guard` for the remainder of the turn)
-/// 2. `locks/social-v2.lock` (NEVER acquired while holding this `Mutex`; callers must release
-///    `locks/social-v2.lock` before locking `TurnMemoryStore`)
-/// 3. `TurnMemoryStore` (`Arc<std::sync::Mutex<Option<MemoryStore>>>`): synchronous SQLite
-///    reads/writes only; NEVER held across `.await`, network I/O, or `locks/social-v2.lock`.
+/// 1. `locks/restore-writers.lock` (shared, held only for the duration of one `with_store` call)
+/// 2. `locks/social-v2.lock` (NEVER acquired while inside `with_store`)
 #[derive(Clone, Default)]
-pub(crate) struct TurnMemoryStore {
-    inner: Arc<std::sync::Mutex<Option<crate::memory::MemoryStore>>>,
-}
+pub(crate) struct TurnMemoryStore;
 
 impl TurnMemoryStore {
     pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn ensure_open(&self, context: &RuntimeContext, cfg: &Value) -> Result<(), String> {
-        {
-            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.is_some() {
-                return Ok(());
-            }
-        }
-        let store = crate::memory::open_store(context, cfg)?;
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.is_none() {
-            *guard = Some(store);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn with_opened<T>(&self, f: impl FnOnce(&crate::memory::MemoryStore) -> T) -> T {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let store = guard
-            .as_ref()
-            .expect("TurnMemoryStore must be opened before calling with_opened");
-        f(store)
+        Self
     }
 
     pub(crate) fn with_store<T>(
@@ -140,22 +113,36 @@ impl TurnMemoryStore {
         cfg: &Value,
         f: impl FnOnce(&crate::memory::MemoryStore) -> T,
     ) -> Result<T, String> {
-        self.ensure_open(context, cfg)?;
-        Ok(self.with_opened(f))
+        let store = crate::memory::open_store(context, cfg)?;
+        Ok(f(&store))
     }
 
-    fn record_recall_hits(&self, context: &RuntimeContext, ids: &[i64]) {
+    pub(crate) fn with_store_within<T>(
+        &self,
+        context: &RuntimeContext,
+        cfg: &Value,
+        deadline: std::time::Instant,
+        f: impl FnOnce(&crate::memory::MemoryStore) -> T,
+    ) -> Result<T, String> {
+        let store = crate::memory::open_store_within(context, cfg, deadline)?;
+        Ok(f(&store))
+    }
+
+    pub(crate) fn record_recall_hits_idempotent(
+        &self,
+        context: &RuntimeContext,
+        receipt_id: &str,
+        expected_incarnation: Option<&str>,
+        ids: &[i64],
+    ) -> Result<bool, String> {
         if ids.is_empty() {
-            return;
+            return Ok(true);
         }
-        if self
-            .with_store(context, &Value::Null, |store| {
-                crate::prompt::record_recall_hits_with_store(store, ids);
-            })
-            .is_err()
-        {
-            eprintln!("memory recall hit count failed (database unavailable or update refused)");
-        }
+        self.with_store(context, &Value::Null, |store| {
+            store
+                .record_hits_idempotent(receipt_id, expected_incarnation, ids)
+                .map_err(|_| "memory recall hit count failed (database unavailable or update refused)".to_string())
+        })?
     }
 }
 
@@ -200,6 +187,303 @@ fn bridge_user_message(mut message: ChatMessage, source: &PromptSource) -> ChatM
         None,
     ));
     message
+}
+
+const RECALL_FOOTER_END_MARKER: &str = "切勿直接回答记不清）";
+
+fn replace_material_in_text(
+    text: &str,
+    mut spans: Option<&mut Vec<(usize, usize)>>,
+    replacement: &str,
+) -> Option<String> {
+    let start = text.find(crate::prompt::RECALL_HEADER)?;
+    let rest = &text[start..];
+    let rel_footer = rest.find(RECALL_FOOTER_END_MARKER)?;
+    let mut end = start + rel_footer + RECALL_FOOTER_END_MARKER.len();
+    if text[end..].starts_with("\n\n") {
+        end += 2;
+    } else if text[end..].starts_with('\n') {
+        end += 1;
+    }
+    let old_len = end - start;
+    let new_len = replacement.len();
+    if &text[start..end] == replacement {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len() - old_len + new_len);
+    out.push_str(&text[..start]);
+    out.push_str(replacement);
+    out.push_str(&text[end..]);
+    if let Some(ref mut spans) = spans {
+        for (s, e) in spans.iter_mut() {
+            if *s >= end {
+                *s = *s - old_len + new_len;
+                *e = *e - old_len + new_len;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn message_has_material(message: &ChatMessage) -> bool {
+    let parts = message.content.iter();
+    let has_chat_material = parts.clone().last().is_some_and(|part| match part {
+        ContentPart::Custom(meta) if meta.typ() == Some(PROMPT_SOURCE_TYPE) => {
+            matches!(
+                serde_json::from_value::<PromptSource>(meta.data["source"].clone()),
+                Ok(PromptSource::Chat(p)) if !p.material.is_empty()
+            )
+        }
+        _ => false,
+    });
+    has_chat_material
+        || message
+            .content
+            .first_text()
+            .is_some_and(|t| t.contains(crate::prompt::RECALL_HEADER))
+}
+
+fn replace_material_in_message(message: &mut ChatMessage, replacement: &str) -> bool {
+    let mut changed = false;
+    let mut parts: Vec<ContentPart> = message.content.clone().into_iter().collect();
+    if let Some((ContentPart::Custom(meta), rest_parts)) = parts.split_last_mut() {
+        if meta.typ() == Some(PROMPT_SOURCE_TYPE) {
+            if let Ok(mut source) =
+                serde_json::from_value::<PromptSource>(meta.data["source"].clone())
+            {
+                match &mut source {
+                    PromptSource::Chat(chat_prompt) => {
+                        if chat_prompt.material != replacement {
+                            chat_prompt.material = replacement.to_string();
+                            if let Ok(value) = serde_json::to_value(&source) {
+                                meta.data["source"] = value;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            message.content = parts.into();
+                        }
+                        return changed;
+                    }
+                    PromptSource::Rendered { instruction_spans, .. } => {
+                        if let Some(ContentPart::Text(text)) = rest_parts
+                            .iter_mut()
+                            .find(|part| matches!(part, ContentPart::Text(_)))
+                        {
+                            if let Some(updated) = replace_material_in_text(
+                                text,
+                                Some(instruction_spans),
+                                replacement,
+                            ) {
+                                *text = updated;
+                                if let Ok(value) = serde_json::to_value(&source) {
+                                    meta.data["source"] = value;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            message.content = parts.into();
+                        }
+                        return changed;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ContentPart::Text(text)) = parts
+        .iter_mut()
+        .find(|part| matches!(part, ContentPart::Text(_)))
+    {
+        if let Some(updated) = replace_material_in_text(text, None, replacement) {
+            *text = updated;
+            changed = true;
+        }
+    }
+    if changed {
+        message.content = parts.into();
+    }
+    changed
+}
+
+fn recover_unapplied_briefing_hits(
+    context: &RuntimeContext,
+    store: &store::Store,
+    memory_store: &TurnMemoryStore,
+    history: &store::History,
+) {
+    for (turn_id, ids) in &history.unapplied_hit_turns {
+        if ids.is_empty() {
+            continue;
+        }
+        if let Ok(true) = memory_store.record_recall_hits_idempotent(context, turn_id, None, ids) {
+            let _ = store.record_wake_briefing_hits_applied(turn_id, ids);
+        }
+    }
+}
+
+fn filter_replay_material(
+    context: &RuntimeContext,
+    request: &TurnRequest,
+    memory_store: &TurnMemoryStore,
+    history: &mut store::History,
+) {
+    let is_closed_agent = request.profile == "closedagent"
+        || request.tools.admitted_mode() == Some(crate::config::Mode::ClosedAgent);
+    let mut all_ids = Vec::new();
+    if !is_closed_agent {
+        for round in &history.rounds {
+            if round.confirmed {
+                for &id in &round.confirmed_recalled {
+                    if !all_ids.contains(&id) {
+                        all_ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+    let cfg = context.load_config_document().unwrap_or_default();
+    let view = crate::model_view::with_blacklist(context, &cfg);
+    let (visible_by_id, hint) = if all_ids.is_empty() {
+        (std::collections::HashMap::new(), (0, Vec::new()))
+    } else {
+        let now = crate::prompt::now_ms();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        memory_store
+            .with_store_within(context, &view, deadline, |store| {
+                let reader = store.for_reader(&request.conversation);
+                let hits = reader.visible_hits_by_ids(&all_ids, now).unwrap_or_default();
+                let hint = crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()));
+                let map: std::collections::HashMap<i64, her_memory::Hit> =
+                    hits.into_iter().map(|h| (h.id, h)).collect();
+                (map, hint)
+            })
+            .unwrap_or_default()
+    };
+    let budgets = crate::briefing::Budgets::from_cfg(&view);
+    for round in &mut history.rounds {
+        if is_closed_agent || !round.confirmed {
+            for msg in &mut round.messages {
+                if msg.role == genai::chat::ChatRole::User {
+                    replace_material_in_message(msg, "");
+                }
+            }
+            continue;
+        }
+        if round.confirmed_recalled.is_empty() {
+            continue;
+        }
+        let surviving: Vec<her_memory::Hit> = round
+            .confirmed_recalled
+            .iter()
+            .filter_map(|id| visible_by_id.get(id).cloned())
+            .collect();
+        if surviving.len() < round.confirmed_recalled.len() {
+            let replacement = if surviving.is_empty() {
+                String::new()
+            } else {
+                let items = crate::prompt::format_recall_items(&surviving, &view);
+                let has_exact_history = round.messages.first().is_some_and(|m| {
+                    m.content.first_text().is_some_and(|t| {
+                        t.contains("【简报节 history】")
+                            || t.contains("〔记录")
+                            || t.contains(crate::prompt::RECALL_FOOTER_EXACT)
+                    })
+                });
+                crate::prompt::render_recall_block(
+                    &surviving,
+                    &items,
+                    surviving.len().min(budgets.material_items),
+                    budgets.material,
+                    (hint.0, &hint.1),
+                    has_exact_history,
+                    &view,
+                )
+                .0
+            };
+            if let Some(msg) = round.messages.first_mut() {
+                if msg.role == genai::chat::ChatRole::User {
+                    replace_material_in_message(msg, &replacement);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn revalidate_submission_material(
+    context: &RuntimeContext,
+    cfg: &Value,
+    request: &TurnRequest,
+    memory_store: &TurnMemoryStore,
+    user_msg: &mut ChatMessage,
+    effective_recalled: &mut Vec<i64>,
+    effective_full_prompt: &mut Option<String>,
+    effective_full_spans: &mut Vec<(usize, usize)>,
+) -> bool {
+    if effective_recalled.is_empty() && !message_has_material(user_msg) {
+        return false;
+    }
+    if effective_recalled.is_empty() {
+        return replace_material_in_message(user_msg, "");
+    }
+    let view = crate::model_view::with_blacklist(context, cfg);
+    let now = crate::prompt::now_ms();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    let Ok((visible_hits, hint)) = memory_store.with_store_within(context, &view, deadline, |store| {
+        let reader = store.for_reader(&request.conversation);
+        let hits = reader
+            .visible_hits_by_ids(effective_recalled, now)
+            .unwrap_or_default();
+        let hint = crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()));
+        (hits, hint)
+    }) else {
+        *effective_recalled = Vec::new();
+        let mut changed = replace_material_in_message(user_msg, "");
+        if let Some(full) = effective_full_prompt.as_mut() {
+            if let Some(updated) = replace_material_in_text(full, Some(effective_full_spans), "") {
+                *full = updated;
+                changed = true;
+            }
+        }
+        return changed;
+    };
+
+    let budgets = crate::briefing::Budgets::from_cfg(&view);
+    let items = crate::prompt::format_recall_items(&visible_hits, &view);
+    let has_exact_history = user_msg.content.first_text().is_some_and(|t| {
+        t.contains("【简报节 history】")
+            || t.contains("〔记录")
+            || t.contains(crate::prompt::RECALL_FOOTER_EXACT)
+    });
+    let (rendered_block, surviving_ids) = crate::prompt::render_recall_block(
+        &visible_hits,
+        &items,
+        visible_hits.len().min(budgets.material_items),
+        budgets.material,
+        (hint.0, &hint.1),
+        has_exact_history,
+        &view,
+    );
+    let mut mask_tokens = crate::activity::known_session_tokens(context);
+    if !request.generation.is_empty() && !mask_tokens.contains(&request.generation) {
+        mask_tokens.push(request.generation.clone());
+    }
+    let sanitized_block = crate::activity::mask_session_tokens(
+        &request.route.redact(&rendered_block),
+        &mask_tokens,
+    );
+    *effective_recalled = surviving_ids;
+    let mut changed = replace_material_in_message(user_msg, &sanitized_block);
+    if let Some(full) = effective_full_prompt.as_mut() {
+        if let Some(updated) =
+            replace_material_in_text(full, Some(effective_full_spans), &sanitized_block)
+        {
+            *full = updated;
+            changed = true;
+        }
+    }
+    changed
 }
 
 impl TurnDelivery {
@@ -582,12 +866,17 @@ impl Harness {
         if let Some(source) = &delivery.prompt {
             user = bridge_user_message(user, source);
         }
-        let history = self.store.admit_with_briefing(&request, &user, delivery.briefing.take())?;
+        let has_briefing_or_recall = delivery.briefing.is_some() || !delivery.recalled.is_empty();
+        let mut history =
+            self.store
+                .admit_with_briefing(&request, &user, delivery.briefing.take())?;
         let instruction = request.tools.instruction();
         let memory_store = delivery
             .memory_store
             .take()
             .unwrap_or_else(|| request.tools.memory_store());
+        recover_unapplied_briefing_hits(&self.context, &self.store, &memory_store, &history);
+        filter_replay_material(&self.context, &request, &memory_store, &mut history);
         let store = self.store.clone();
         let (status_tx, status) = watch::channel(Status::Running);
         let (cancel, cancelled) = watch::channel(false);
@@ -610,7 +899,10 @@ impl Harness {
             let cancellation = cancelled.clone();
             let deadline = tokio::time::Instant::now() + request.deadline;
             let deadline_generation = std::sync::OnceLock::new();
-            let mut recalled = delivery.recalled.as_slice();
+            let mut recalled = delivery.recalled.clone();
+            let mut full_prompt = delivery.full_prompt.clone();
+            let mut full_instruction_spans = delivery.full_instruction_spans.clone();
+            let mut briefing_confirmed = false;
             let execution = tool_loop(
                 &context,
                 &client,
@@ -627,6 +919,10 @@ impl Harness {
                 &deadline_generation,
                 cancellation,
                 &mut recalled,
+                &mut full_prompt,
+                &mut full_instruction_spans,
+                &mut briefing_confirmed,
+                has_briefing_or_recall,
             );
             let (outcome, interrupted) = settle_turn(
                 execution,
@@ -670,10 +966,19 @@ impl Harness {
             {
                 result = Status::ObservationSleep;
             }
-            if let Err(reason) = store.finish(&request.id, &result, assistant.as_ref()) {
+            let reason = matches!(result, Status::ObservationSleep).then_some("observationSleep");
+            let confirm_ids = (assistant.is_some() && !matches!(result, Status::ObservationSleep) && !briefing_confirmed)
+                .then_some(recalled.as_slice());
+            if let Err(err) = store.finish_confirming_briefing(
+                &request.id,
+                &result,
+                assistant.as_ref(),
+                reason,
+                confirm_ids,
+            ) {
                 result = Status::Paused {
                     reason: "send-unresolved".into(),
-                    detail: reason,
+                    detail: err,
                 };
                 assistant = None;
             }
@@ -682,9 +987,15 @@ impl Harness {
                     eprintln!("[harness] {} pause notification failed ({reason}): {err}", request.id);
                 }
             }
-            if assistant.is_some() {
-                // Final text counts only after the runner accepts and persists completion.
-                memory_store.record_recall_hits(&context, recalled);
+            if assistant.is_some() && !recalled.is_empty() && !briefing_confirmed {
+                if let Ok(true) = memory_store.record_recall_hits_idempotent(
+                    &context,
+                    &request.id,
+                    None,
+                    &recalled,
+                ) {
+                    let _ = store.record_wake_briefing_hits_applied(&request.id, &recalled);
+                }
             }
             let _ = status_tx.send(result);
         });
@@ -819,7 +1130,11 @@ async fn tool_loop(
     deadline: tokio::time::Instant,
     deadline_generation: &std::sync::OnceLock<String>,
     mut cancelled: watch::Receiver<bool>,
-    recalled: &mut &[i64],
+    recalled: &mut Vec<i64>,
+    full_prompt: &mut Option<String>,
+    full_instruction_spans: &mut Vec<(usize, usize)>,
+    briefing_confirmed: &mut bool,
+    has_briefing_or_recall: bool,
 ) -> Result<Event, Failure> {
     let session = history.session.clone();
     let mut attempt_id = history.attempt.clone();
@@ -879,6 +1194,10 @@ async fn tool_loop(
                 deadline,
                 cancelled: &cancelled,
                 attempt_id: &mut attempt_id,
+                effective_recalled: recalled,
+                effective_full_prompt: full_prompt,
+                effective_full_spans: full_instruction_spans,
+                has_briefing_or_recall,
             };
             chain.next_answer(&mut turn_step, &mut cancel).await
         };
@@ -925,8 +1244,22 @@ async fn tool_loop(
             // the turn, rather than becoming a refusal with a new durable tool intent.
             check_bound(request, &cancelled, deadline)?;
             delivery.check_deadline(context, &request.conversation)?;
-            let run = store.tool_start(&request.id, &attempt, &call)?;
-            memory_store.record_recall_hits(context, std::mem::take(recalled));
+            let confirm_ids = (!exhausted && !*briefing_confirmed)
+                .then_some(recalled.as_slice());
+            let run = store.tool_start_confirming_briefing(&request.id, &attempt, &call, confirm_ids)?;
+            if confirm_ids.is_some() {
+                *briefing_confirmed = true;
+                if !recalled.is_empty() {
+                    if let Ok(true) = memory_store.record_recall_hits_idempotent(
+                        context,
+                        &request.id,
+                        None,
+                        recalled,
+                    ) {
+                        let _ = store.record_wake_briefing_hits_applied(&request.id, recalled);
+                    }
+                }
+            }
             // Once a validated handler is scheduled, its effects may escape even if
             // it reports an error. Never retry a later model stream in this turn.
             if prepared.is_ok() {
@@ -1213,6 +1546,10 @@ struct TurnStep<'turn> {
     deadline: tokio::time::Instant,
     cancelled: &'turn watch::Receiver<bool>,
     attempt_id: &'turn mut String,
+    effective_recalled: &'turn mut Vec<i64>,
+    effective_full_prompt: &'turn mut Option<String>,
+    effective_full_spans: &'turn mut Vec<(usize, usize)>,
+    has_briefing_or_recall: bool,
 }
 
 impl<'turn> routes::RouteStep for TurnStep<'turn> {
@@ -1280,7 +1617,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 Ok(fitted) => fitted,
                 Err(reason) => return abort(Failure::Failed(reason)),
             };
-            if let Some(full) = self.delivery.full_prompt.as_ref().filter(|_| {
+            if let Some(full) = self.effective_full_prompt.as_ref().filter(|_| {
                 self.checkpoint_clipped || kept.len() != self.messages.len()
             }) {
                 let mut with_full = self.messages.to_vec();
@@ -1290,7 +1627,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         snapshot: *snapshot,
                         history_slot: *history_slot,
                         briefing: *briefing,
-                        instruction_spans: self.delivery.full_instruction_spans.clone(),
+                        instruction_spans: self.effective_full_spans.clone(),
                     },
                     PromptSource::Chat(chat) => PromptSource::Chat(chat.clone()),
                 });
@@ -1451,6 +1788,25 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                             return abort(Failure::Failed(reason));
                         }
                         self.messages[current] = rebuilt_user;
+                        *self.effective_full_prompt = wake.full_text.map(|full| {
+                            let mut f_spans = wake.full_instruction_spans.clone();
+                            let masked_f = crate::model_view::transform_preserving_spans(
+                                &full,
+                                &mut f_spans,
+                                |text| crate::activity::mask_session_tokens(text, &mask_tokens),
+                            );
+                            let redacted_f = crate::model_view::transform_preserving_spans(
+                                &masked_f,
+                                &mut f_spans,
+                                |text| self.request.route.redact(text),
+                            );
+                            *self.effective_full_spans = f_spans;
+                            redacted_f
+                        });
+                        if self.effective_full_prompt.is_none() {
+                            self.effective_full_spans.clear();
+                        }
+                        *self.effective_recalled = wake.recalled;
                         let (_, refitted, refit_view) = match fit(self.messages.to_vec()) {
                             Ok(fitted) => fitted,
                             Err(reason) => return abort(Failure::Failed(reason)),
@@ -1478,6 +1834,67 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     }
                 }
             }
+            if revalidate_submission_material(
+                self.context,
+                &cfg,
+                self.request,
+                self.delivery
+                    .memory_store
+                    .as_ref()
+                    .unwrap_or(self.memory_store),
+                &mut self.messages[current],
+                self.effective_recalled,
+                self.effective_full_prompt,
+                self.effective_full_spans,
+            ) {
+                let (re_kept, mut re_delivered, re_view) = match fit(self.messages.to_vec()) {
+                    Ok(fitted) => fitted,
+                    Err(reason) => return abort(Failure::Failed(reason)),
+                };
+                if let Some(full) = self.effective_full_prompt.as_ref().filter(|_| {
+                    self.checkpoint_clipped || re_kept.len() != self.messages.len()
+                }) {
+                    let mut with_full = self.messages.to_vec();
+                    let user = user_message(full, &self.request.media);
+                    let full_source = self.delivery.prompt.as_ref().map(|source| match source {
+                        PromptSource::Rendered { snapshot, briefing, history_slot, .. } => PromptSource::Rendered {
+                            snapshot: *snapshot,
+                            history_slot: *history_slot,
+                            briefing: *briefing,
+                            instruction_spans: self.effective_full_spans.clone(),
+                        },
+                        PromptSource::Chat(chat) => PromptSource::Chat(chat.clone()),
+                    });
+                    with_full[current] = if let Some(source) = &full_source {
+                        bridge_user_message(user, source)
+                    } else {
+                        user
+                    };
+                    match fit(with_full) {
+                        Ok((_, d, v)) => {
+                            re_delivered = d;
+                            delivered = match finalize_model_messages_with_expected(
+                                self.context,
+                                re_delivered,
+                                Some(&v),
+                            ) {
+                                Ok(finalized) => finalized,
+                                Err(reason) => return abort(Failure::Failed(reason)),
+                            };
+                        }
+                        Err(reason) => return abort(Failure::Failed(reason)),
+                    }
+                } else {
+                    delivered = match finalize_model_messages_with_expected(
+                        self.context,
+                        re_delivered,
+                        Some(&re_view),
+                    ) {
+                        Ok(finalized) => finalized,
+                        Err(reason) => return abort(Failure::Failed(reason)),
+                    };
+                }
+            }
             // #183: a capture the operator armed takes this request as `model_step` hands it to the
             // model client, which adds only the OpenAI wire framing.
             crate::upstream_capture::offer(self.context, crate::upstream_capture::Route::Harness, || {
@@ -1500,6 +1917,15 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     if let Err(reason) = recorder.started() {
                         return abort(Failure::Failed(reason));
                     }
+                }
+            }
+            if self.has_briefing_or_recall {
+                if let Err(reason) = self.store.record_wake_briefing_submitted(
+                    &self.request.id,
+                    self.attempt_id,
+                    self.effective_recalled,
+                ) {
+                    return abort(Failure::Failed(reason));
                 }
             }
             let outcome = if let Some(shadow) = &self.context.shadow {
@@ -3275,6 +3701,234 @@ mod tests {
             "file-only blacklist change between projection phases must fail closed"
         );
         assert_eq!(probe.reads(), 3, "each phase must read blacklist at most once");
+    }
+
+    #[test]
+    fn w2_delivery_lifecycle_interruption_boundaries_observation_sleep_revalidation_and_audit() {
+        let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-w2-lifecycle-{}",
+            crate::turn_ledger::mint_id("")
+        )));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources", "locks"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "fixture-console-token-w2",
+            "ownerQQ": 8808,
+            "allow": {"groups": [101]},
+            "harness": {"model": "fake-m"},
+            "memory": {"enabled": true}
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("config/harness-api-key"), "synthetic-key").unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let key = "group:101";
+        let token = "epoch-w2";
+        let route = ModelRoute::for_conversation(&context, &cfg, key).unwrap();
+        let h_store = store::Store::open(&context).unwrap();
+        let m_conn = crate::memory::open_ready_for_runtime(&context).unwrap();
+        let mem1 = crate::memory::write_memory(
+            &m_conn,
+            &crate::memory::MemoryInput {
+                owner_type: "session",
+                owner_id: key,
+                scope: "group",
+                kind: "fact",
+                subject: Some("主题一"),
+                content: "第一条记忆生命周期测试",
+                tags: None,
+                source: "fixture",
+                importance: 0.7,
+            },
+        )
+        .unwrap();
+        let mem2 = crate::memory::write_memory(
+            &m_conn,
+            &crate::memory::MemoryInput {
+                owner_type: "session",
+                owner_id: key,
+                scope: "group",
+                kind: "fact",
+                subject: Some("主题二"),
+                content: "第二条记忆生命周期测试",
+                tags: None,
+                source: "fixture",
+                importance: 0.6,
+            },
+        )
+        .unwrap();
+        drop(m_conn);
+        let mem_hits = |id: i64| -> i64 {
+            crate::memory::open_ready_for_runtime(&context)
+                .unwrap()
+                .query_row("SELECT hits FROM memory WHERE id=?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        let mk_briefing = |turn: &str, ids: &[i64]| {
+            let mut rec = crate::briefing_delivery::fresh(key, token);
+            let plan = crate::briefing_delivery::plan(&rec);
+            let mut hashes = std::collections::BTreeMap::new();
+            hashes.insert("identity", "h1".to_string());
+            crate::briefing_delivery::hold(&mut rec, &plan, turn, "rev-1", &hashes, ids);
+            rec
+        };
+        let mk_req = |turn: &str, prompt: &str| TurnRequest {
+            id: turn.into(),
+            conversation: key.into(),
+            generation: token.into(),
+            prompt: prompt.into(),
+            media: vec![],
+            profile: MIMIC_PROFILE.into(),
+            route: route.clone(),
+            deadline: Duration::from_secs(30),
+            tools: Tools::empty(),
+            limits: Limits::from_config(&cfg),
+        };
+        let rendered_user = |prompt_text: &str| {
+            bridge_user_message(
+                ChatMessage::user(prompt_text),
+                &PromptSource::Rendered {
+                    snapshot: false,
+                    briefing: true,
+                    history_slot: None,
+                    instruction_spans: vec![(0, 5)],
+                },
+            )
+        };
+        let turn_memory = TurnMemoryStore::new();
+
+        // Boundary 1: admitted + pending wake_briefing, then ObservationSleep without submission/tool -> unconfirmed, stripped on replay.
+        let mat_block = format!(
+            "{}\n- [推断·fact·主题一] 第一条记忆生命周期测试\n{}\n\n",
+            crate::prompt::RECALL_HEADER,
+            crate::prompt::RECALL_FOOTER_SPARSE_ONLY
+        );
+        let r1 = mk_req("t-obs-unconfirmed", &format!("前缀头部\n\n{mat_block}规范事实一"));
+        let _ = h_store
+            .admit_with_briefing(&r1, &rendered_user(&r1.prompt), Some(mk_briefing(&r1.id, &[mem1])))
+            .unwrap();
+        assert!(!store::Store::has_briefing(&context, key, token).unwrap());
+        h_store
+            .finish(&r1.id, &Status::ObservationSleep, None)
+            .unwrap();
+        assert!(!store::Store::has_briefing(&context, key, token).unwrap(), "unconfirmed ObservationSleep must not install briefing");
+        assert_eq!(mem_hits(mem1), 0);
+
+        // Boundary 2: submitted -> failed before model/tool confirmation -> still unconfirmed, previous ObservationSleep Material stripped on replay.
+        let r2 = mk_req("t-sub-fail", &format!("前缀头部\n\n{mat_block}规范事实二"));
+        let mut h2 = h_store
+            .admit_with_briefing(&r2, &rendered_user(&r2.prompt), Some(mk_briefing(&r2.id, &[mem1])))
+            .unwrap();
+        filter_replay_material(&context, &r2, &turn_memory, &mut h2);
+        let replayed_t1 = h2.rounds[0].messages[0].content.first_text().unwrap().to_string();
+        assert!(replayed_t1.contains("规范事实一") && !replayed_t1.contains("第一条记忆"), "unconfirmed replay must keep canonical user facts and strip Material: {replayed_t1}");
+        h_store
+            .record_wake_briefing_submitted(&r2.id, &h2.attempt, &[mem1])
+            .unwrap();
+        h_store
+            .finish(&r2.id, &Status::Failed("interrupted after submit".into()), None)
+            .unwrap();
+        assert!(!store::Store::has_briefing(&context, key, token).unwrap());
+        assert_eq!(mem_hits(mem1), 0);
+
+        // Validated tool step confirms -> subsequent ObservationSleep preserves confirmation.
+        let r3 = mk_req("t-tool-then-obs", &format!("前缀头部\n\n{mat_block}规范事实三"));
+        let h3 = h_store
+            .admit_with_briefing(&r3, &rendered_user(&r3.prompt), Some(mk_briefing(&r3.id, &[mem1])))
+            .unwrap();
+        h_store
+            .tool_start_confirming_briefing(
+                &r3.id,
+                &h3.attempt,
+                &ToolCall {
+                    call_id: "c-valid-1".into(),
+                    fn_name: "qq_wait_for_messages".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+                Some(&[mem1]),
+            )
+            .unwrap();
+        h_store
+            .finish(&r3.id, &Status::ObservationSleep, None)
+            .unwrap();
+        assert!(store::Store::has_briefing(&context, key, token).unwrap(), "validated tool step before ObservationSleep must stay confirmed");
+
+        // Boundary 3 & 4: confirmed on t-tool-then-obs without hits applied yet -> next admit recovers idempotently & never double-counts.
+        let r4 = mk_req("t-recover-hits", "下一轮事实");
+        let h4 = h_store
+            .admit_with_briefing(&r4, &ChatMessage::user("下一轮事实"), None)
+            .unwrap();
+        assert_eq!(h4.unapplied_hit_turns.len(), 1);
+        recover_unapplied_briefing_hits(&context, &h_store, &turn_memory, &h4);
+        assert_eq!(mem_hits(mem1), 1, "unapplied confirmed briefing hits must recover once");
+        assert!(
+            turn_memory.record_recall_hits_idempotent(&context, &r3.id, None, &[mem1]).unwrap(),
+            "Boundary 4 duplicate hit application must return Ok(true) without double-counting"
+        );
+        assert_eq!(mem_hits(mem1), 1);
+        assert!(
+            !turn_memory
+                .record_recall_hits_idempotent(&context, "t-stale-inc", Some("stale-incarnation"), &[mem1])
+                .unwrap(),
+            "stale incarnation must be rejected"
+        );
+        assert_eq!(mem_hits(mem1), 1);
+        h_store.finish(&r4.id, &Status::Completed("ok".into()), None).unwrap();
+
+        // Pre-submission Material & index_hint revalidation: archiving mem2 removes it cleanly and preserves post-span offsets.
+        let pre_msg_text = format!(
+            "头部{}\n- [推断·fact·主题一] 第一条记忆生命周期测试\n- [推断·fact·主题二] 第二条记忆生命周期测试\n{}\n\n尾部指令KEEP",
+            crate::prompt::RECALL_HEADER,
+            crate::prompt::RECALL_FOOTER_SPARSE_ONLY
+        );
+        let tail_start = pre_msg_text.find("尾部指令KEEP").unwrap();
+        let mut sub_msg = bridge_user_message(
+            ChatMessage::user(pre_msg_text.clone()),
+            &PromptSource::Rendered {
+                snapshot: false,
+                briefing: true,
+                history_slot: None,
+                instruction_spans: vec![(tail_start, pre_msg_text.len())],
+            },
+        );
+        let mut eff_recalled = vec![mem1, mem2];
+        let mut eff_full = Some(pre_msg_text.clone());
+        let mut eff_full_spans = vec![(tail_start, pre_msg_text.len())];
+        let mut reval_req = mk_req("t-reval", &pre_msg_text);
+        reval_req.id = "t-reval".into();
+        let mc = crate::memory::open_ready_for_runtime(&context).unwrap();
+        mc.execute("UPDATE memory SET archived=1 WHERE id=?1", [mem2]).unwrap();
+        drop(mc);
+        assert!(revalidate_submission_material(
+            &context,
+            &cfg,
+            &reval_req,
+            &turn_memory,
+            &mut sub_msg,
+            &mut eff_recalled,
+            &mut eff_full,
+            &mut eff_full_spans,
+        ));
+        assert_eq!(eff_recalled, vec![mem1]);
+        let updated_text = sub_msg.content.first_text().unwrap();
+        assert!(updated_text.contains("第一条记忆") && !updated_text.contains("第二条记忆"));
+        let full_now = eff_full.as_ref().unwrap();
+        let (fs, fe) = eff_full_spans[0];
+        assert_eq!(&full_now[fs..fe], "尾部指令KEEP", "instruction span must remain aligned after Material update");
     }
 }
 

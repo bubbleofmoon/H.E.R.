@@ -759,3 +759,344 @@ fn console_http_eval_ab_workflow_and_cli_parity() {
     assert_eq!(cli_val["stats"]["revealedSessions"], 1);
     assert_eq!(cli_val["sessions"][0]["id"], sid);
 }
+
+#[test]
+fn paired_gate3_cli_synthetic_200_turn_and_overrun_floor_controls() {
+    use rusqlite::Connection;
+    use sha2::{Digest, Sha256};
+
+    let root = RuntimeRoot::new("paired-gate3-cli");
+    let source = root.join("snapshot");
+    seed_snapshot_runtime(&source);
+
+    // Seed an extra paraphrase-only memory matching the embedding fixture on axis 1 while sparse
+    // shares zero query tokens.
+    let (priv_id, grp_paraphrase_id) = {
+        let conn = her_memory::prepare_connection(
+            Connection::open(source.join("data/memory.db")).unwrap(),
+        )
+        .unwrap();
+        let pid = her_memory::write_memory(
+            &conn,
+            &her_memory::MemoryInput {
+                owner_type: "session",
+                owner_id: "private:8808",
+                scope: "private",
+                kind: "fact",
+                subject: Some("茶柜"),
+                content: "白桃乌龙茶放在客厅左侧茶柜",
+                tags: None,
+                source: "fixture",
+                importance: 0.9,
+            },
+        )
+        .unwrap();
+        let gid = her_memory::write_memory(
+            &conn,
+            &her_memory::MemoryInput {
+                owner_type: "session",
+                owner_id: "group:420042",
+                scope: "group",
+                kind: "fact",
+                subject: Some("复古相机"),
+                content: "阿青收藏了银色旁轴机械胶片机体",
+                tags: None,
+                source: "fixture",
+                importance: 0.9,
+            },
+        )
+        .unwrap();
+        // Keep owner Relationship non-empty so private wakes trigger 0 alert sends.
+        her_memory::write_memory(
+            &conn,
+            &her_memory::MemoryInput {
+                owner_type: "session",
+                owner_id: "private:8808",
+                scope: "private",
+                kind: "impression",
+                subject: Some("8808"),
+                content: "管理员习惯深夜工作后听轻音乐",
+                tags: None,
+                source: "fixture",
+                importance: 0.8,
+            },
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
+        (pid, gid)
+    };
+
+    let mut hist_lines = Vec::with_capacity(200);
+    let mut gold_turns = Vec::with_capacity(200);
+    for i in 0..80 {
+        let mid = format!("p-{i}");
+        let is_pos = i == 0;
+        let text = if is_pos {
+            "管理员的白桃乌龙茶放在哪里了".to_string()
+        } else {
+            format!("私聊日常第{i}句天气真好。")
+        };
+        let gold_ids = if is_pos { vec![priv_id] } else { vec![] };
+        let cohort = if is_pos { "nonempty" } else { "empty" };
+        gold_turns.push(json!({
+            "turnKey": mid,
+            "conv": format!("private:{OWNER_QQ}"),
+            "goldIds": gold_ids,
+            "cohort": cohort
+        }));
+        hist_lines.push(
+            json!({
+                "v": 1, "src": "snowluma", "conv": format!("private:{OWNER_QQ}"), "dir": "in",
+                "sender": {"id": OWNER_QQ.to_string(), "card": "", "nick": "管理员"},
+                "t": 1_700_000_000_000i64 + (i as i64) * 1000,
+                "mid": mid,
+                "segs": [{"k": "text", "text": text}]
+            })
+            .to_string(),
+        );
+    }
+    for i in 0..120 {
+        let mid = format!("g-{i}");
+        let is_pos = i == 0;
+        let text = if is_pos {
+            "周末拍照携带的复古设备还能用吗".to_string()
+        } else {
+            format!("群聊日常第{i}句晚霞很美。")
+        };
+        let gold_ids = if is_pos {
+            vec![grp_paraphrase_id]
+        } else {
+            vec![]
+        };
+        let cohort = if is_pos { "nonempty" } else { "empty" };
+        gold_turns.push(json!({
+            "turnKey": mid,
+            "conv": format!("group:{GROUP_ID}"),
+            "goldIds": gold_ids,
+            "cohort": cohort
+        }));
+        hist_lines.push(
+            json!({
+                "v": 1, "src": "snowluma", "conv": format!("group:{GROUP_ID}"), "dir": "in",
+                "sender": {"id": "1001", "card": "阿青", "nick": "阿青"},
+                "t": 1_700_000_500_000i64 + (i as i64) * 1000,
+                "mid": mid,
+                "segs": [{"k": "text", "text": text}]
+            })
+            .to_string(),
+        );
+    }
+
+    let history_path = root.join("paired-history.jsonl");
+    fs::write(&history_path, hist_lines.join("\n") + "\n").unwrap();
+
+    let mut hasher = Sha256::new();
+    for t in &gold_turns {
+        hasher.update(t["turnKey"].as_str().unwrap().as_bytes());
+        hasher.update(b"|");
+        hasher.update(t["conv"].as_str().unwrap().as_bytes());
+        hasher.update(b"|");
+        hasher.update(t["cohort"].as_str().unwrap().as_bytes());
+        hasher.update(b"|");
+        for (idx, id) in t["goldIds"].as_array().unwrap().iter().enumerate() {
+            if idx > 0 {
+                hasher.update(b",");
+            }
+            hasher.update(id.as_i64().unwrap().to_string().as_bytes());
+        }
+        hasher.update(b"\n");
+    }
+    let gold_sha: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let gold_path = root.join("paired-gold.json");
+    fs::write(
+        &gold_path,
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "labelSha256": gold_sha,
+            "turns": gold_turns
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let emb_ok_path = root.join("paired-emb.json");
+    fs::write(
+        &emb_ok_path,
+        json!({
+            "dimensions": her_memory::MULTILINGUAL_E5_SMALL.dimensions,
+            "rules": [
+                {"contains": "胶片机体", "axis": 0},
+                {"contains": "复古设备", "axis": 0},
+                {"contains": "白桃乌龙", "axis": 1}
+            ],
+            "defaultDelayMs": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let install_root = root.join("unused-install");
+    let before = inventory(&source);
+    let pass_out = Command::new(env!("CARGO_BIN_EXE_her-cli"))
+        .args([
+            "eval",
+            "shadow",
+            "--paired",
+            "--runtime-root",
+            source.to_str().unwrap(),
+            "--history",
+            history_path.to_str().unwrap(),
+            "--gold-labels",
+            gold_path.to_str().unwrap(),
+            "--synthetic-fixture-embeddings",
+            emb_ok_path.to_str().unwrap(),
+            "--provenance",
+            "synthetic",
+            "--json",
+        ])
+        .env("HER_INSTALL_ROOT", &install_root)
+        .env_remove("HER_RUNTIME_ROOT")
+        .env_remove("HER_DENSE_MODEL")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        pass_out.status.success(),
+        "paired synthetic 200-turn control must exit 0: stderr={}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    assert_eq!(
+        inventory(&source),
+        before,
+        "paired eval must not mutate source runtime root"
+    );
+    let rep: Value = serde_json::from_slice(&pass_out.stdout).expect("paired json");
+    assert_eq!(rep["ok"], true);
+    assert_eq!(rep["provenance"], "synthetic");
+    assert_eq!(rep["satisfiesPrivateGate"], false);
+    assert_eq!(rep["productionDefaultRecallMode"], "sparse-only");
+    assert_eq!(rep["candidate"]["candidateDenseVerified"], true);
+    assert_eq!(rep["candidate"]["latencyNs"]["wakeDeadlineOverruns"], 0);
+    assert!(
+        rep["candidate"]["cohorts"]["nonemptyGoldRecallAt5Mean"]
+            .as_f64()
+            .unwrap()
+            > rep["baseline"]["cohorts"]["nonemptyGoldRecallAt5Mean"]
+                .as_f64()
+                .unwrap()
+    );
+    assert!(rep["candidate"]["contextCosts"]["observedInputTokens"].is_null());
+
+    // Failing control 1: single 280ms query stalls dense on `g-0`; 25ms safety margin aborts
+    // dense cleanly inside the 250ms budget so sparse fallback completes without overrun while
+    // failing to beat baseline recall@5 -> exit 1!
+    let emb_overrun_path = root.join("paired-emb-overrun.json");
+    fs::write(
+        &emb_overrun_path,
+        json!({
+            "dimensions": her_memory::MULTILINGUAL_E5_SMALL.dimensions,
+            "rules": [
+                {"contains": "胶片机体", "axis": 0},
+                {"contains": "复古设备", "axis": 0, "delayMs": 280},
+                {"contains": "白桃乌龙", "axis": 1}
+            ],
+            "defaultDelayMs": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let overrun_out = Command::new(env!("CARGO_BIN_EXE_her-cli"))
+        .args([
+            "eval",
+            "shadow",
+            "--paired",
+            "--runtime-root",
+            source.to_str().unwrap(),
+            "--history",
+            history_path.to_str().unwrap(),
+            "--gold-labels",
+            gold_path.to_str().unwrap(),
+            "--synthetic-fixture-embeddings",
+            emb_overrun_path.to_str().unwrap(),
+            "--json",
+        ])
+        .env("HER_INSTALL_ROOT", &install_root)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(overrun_out.status.code(), Some(1));
+    let overrun_rep: Value = serde_json::from_slice(&overrun_out.stdout).unwrap();
+    assert_eq!(overrun_rep["ok"], false);
+    assert!(
+        overrun_rep["candidate"]["latencyNs"]["p95Ns"]
+            .as_u64()
+            .unwrap()
+            <= 250_000_000
+    );
+    assert_eq!(
+        overrun_rep["candidate"]["latencyNs"]["wakeDeadlineOverruns"],
+        0
+    );
+    assert!(
+        overrun_rep["candidate"]["recallPathCounts"]["DenseFallback(DeadlineExceeded)"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // Failing control 2: relaxed floor and synthetic provenance mislabeling fail closed (exit 2).
+    let bad_thr_path = root.join("relaxed-thresholds.json");
+    let mut relaxed: Value =
+        serde_json::from_str(include_str!("fixtures/eval/slice1a-thresholds.json")).unwrap();
+    relaxed["shadowRun"]["maxWakeP95Ms"] = json!(251.0);
+    fs::write(&bad_thr_path, relaxed.to_string()).unwrap();
+    let floor_out = Command::new(env!("CARGO_BIN_EXE_her-cli"))
+        .args([
+            "eval",
+            "shadow",
+            "--paired",
+            "--runtime-root",
+            source.to_str().unwrap(),
+            "--history",
+            history_path.to_str().unwrap(),
+            "--gold-labels",
+            gold_path.to_str().unwrap(),
+            "--thresholds",
+            bad_thr_path.to_str().unwrap(),
+            "--synthetic-fixture-embeddings",
+            emb_ok_path.to_str().unwrap(),
+            "--json",
+        ])
+        .env("HER_INSTALL_ROOT", &install_root)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(floor_out.status.code(), Some(2));
+
+    let prov_out = Command::new(env!("CARGO_BIN_EXE_her-cli"))
+        .args([
+            "eval",
+            "shadow",
+            "--paired",
+            "--runtime-root",
+            source.to_str().unwrap(),
+            "--history",
+            history_path.to_str().unwrap(),
+            "--gold-labels",
+            gold_path.to_str().unwrap(),
+            "--synthetic-fixture-embeddings",
+            emb_ok_path.to_str().unwrap(),
+            "--provenance",
+            "private",
+            "--json",
+        ])
+        .env("HER_INSTALL_ROOT", &install_root)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(prov_out.status.code(), Some(2));
+}

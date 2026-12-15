@@ -531,3 +531,138 @@ fn offline_multilingual_e5_cpu_embeddings_are_independent_of_batch_position() {
     assert_eq!(single[0], vectors[5]);
     assert_ne!(single[0], vectors[0]);
 }
+
+#[test]
+fn w2_bounded_worker_retains_permit_across_timeout_and_interrupts_batch() {
+    use crate::{
+        complete_hybrid_from_snapshot, db_incarnation, prepare_sparse_snapshot,
+        record_hits_idempotent, rotate_incarnation, BatchEncodeResult, DenseFallbackReason,
+        DenseUnavailableReason, MemoryMigrator, RecallConfig, StepOutcome,
+    };
+    use std::sync::{atomic::AtomicBool, mpsc};
+    use std::time::{Duration, Instant};
+
+    let (enter_tx, enter_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let release_rx_clone = Arc::clone(&release_rx);
+    let model = DenseModel::with_loader(move |_| {
+        let enter_tx = enter_tx.clone();
+        let release_rx = Arc::clone(&release_rx_clone);
+        Some(Box::new(move |texts| {
+            if texts[0].contains("stall") {
+                let _ = enter_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            Some(vec![vec![1.0; 384]])
+        }))
+    });
+    let resources: Arc<dyn ModelResources> = Arc::new(Absent::default());
+
+    let short_deadline = Instant::now() + Duration::from_millis(30);
+    let pending = model
+        .try_start_query(Arc::clone(&resources), "stall".into(), short_deadline)
+        .unwrap();
+    enter_rx.recv().unwrap();
+    assert!(model.is_busy());
+    assert_eq!(
+        pending.recv_before(short_deadline),
+        Err(DenseUnavailableReason::DeadlineExceeded)
+    );
+    // Timeout must NOT release the worker permit while native inference is still running.
+    assert!(model.is_busy());
+    assert!(matches!(
+        model.try_start_query(
+            Arc::clone(&resources),
+            "concurrent".into(),
+            Instant::now() + Duration::from_millis(50)
+        ),
+        Err(DenseUnavailableReason::Busy)
+    ));
+    // Batch migration also defers immediately without marking unavailable while busy.
+    let stop = AtomicBool::new(false);
+    assert_eq!(
+        model.encode_batch_interruptible(resources.as_ref(), &["passage: a".into()], &stop),
+        BatchEncodeResult::DeferredBusy
+    );
+
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while model.is_busy() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!model.is_busy());
+    let ok_pending = model
+        .try_start_query(
+            Arc::clone(&resources),
+            "recover".into(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+    assert!(ok_pending
+        .recv_before(Instant::now() + Duration::from_secs(1))
+        .is_ok());
+
+    // DB incarnation rotation invalidates detached snapshot hybrid completion and hit recording.
+    let store = store_with_fact("蓝莓蛋糕配茶");
+    let reader = store.for_reader("private:7001");
+    let snap = prepare_sparse_snapshot(
+        &reader,
+        "蓝莓蛋糕配茶",
+        5,
+        &[],
+        &RecallConfig::default(),
+        true,
+    )
+    .unwrap();
+    let old_inc = snap.incarnation.clone();
+    let new_inc = rotate_incarnation(reader.conn).unwrap();
+    assert_ne!(old_inc, new_inc);
+    assert_eq!(db_incarnation(reader.conn).unwrap(), new_inc);
+
+    let qvec = vec![1.0f32; 384]
+        .into_iter()
+        .flat_map(f32::to_ne_bytes)
+        .collect::<Vec<_>>();
+    let fp = crate::MULTILINGUAL_E5_SMALL.fingerprint();
+    assert!(matches!(
+        complete_hybrid_from_snapshot(&reader, &snap, &qvec, &fp, 5, &RecallConfig::default(),)
+            .unwrap(),
+        Err(DenseFallbackReason::SnapshotChanged)
+    ));
+
+    // Idempotent hit recording: wrong incarnation refuses, right incarnation applies once only.
+    assert!(!record_hits_idempotent(reader.conn, "r-1", Some(&old_inc), &[1]).unwrap());
+    assert!(record_hits_idempotent(reader.conn, "r-1", Some(&new_inc), &[1]).unwrap());
+    assert!(record_hits_idempotent(reader.conn, "r-1", Some(&new_inc), &[1]).unwrap());
+    let hits_count: i64 = reader
+        .conn
+        .query_row("SELECT hits FROM memory WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(hits_count, 1);
+
+    // 3-phase migration refuses stale incarnation on publish without overwriting cache.
+    let mut mut_migrator = MemoryMigrator::new(reader.conn)
+        .unwrap()
+        .with_model_resources(Arc::clone(&resources))
+        .with_dense_model(Some(&model));
+    while !crate::migrate::status_readonly(reader.conn)
+        .unwrap()
+        .provenance
+        .status
+        .eq(crate::migrate::STATUS_COMPLETED)
+    {
+        assert!(matches!(
+            mut_migrator.step().unwrap(),
+            StepOutcome::Progressed { .. } | StepOutcome::PhaseCompleted { .. }
+        ));
+    }
+    let batch = mut_migrator.select_embedding_batch().unwrap().unwrap();
+    rotate_incarnation(reader.conn).unwrap();
+    assert_eq!(
+        mut_migrator
+            .publish_embedding_batch(&batch, fp, vec![qvec])
+            .unwrap(),
+        StepOutcome::EmbeddingsDeferred
+    );
+}

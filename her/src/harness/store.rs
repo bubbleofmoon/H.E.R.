@@ -25,6 +25,8 @@ const UNSUPPORTED_VERSION_ERROR: &str = "unsupported harness conversation databa
 #[derive(Clone, Debug)]
 pub(crate) struct Round {
     pub through: i64,
+    pub confirmed: bool,
+    pub confirmed_recalled: Vec<i64>,
     pub messages: Vec<ChatMessage>,
     /// Typed receipts parallel to the message facts. A reassembly replaces both.
     pub pieces: Vec<Vec<super::history::anchor::Piece>>,
@@ -41,6 +43,8 @@ pub(crate) struct History {
     pub anchors: Vec<verbatim::read::Anchor>,
     /// The completed turns after that checkpoint, oldest first.
     pub rounds: Vec<Round>,
+    /// Turns whose briefing was durably confirmed without recorded `wake_briefing_hits_applied`.
+    pub unapplied_hit_turns: Vec<(String, Vec<i64>)>,
     /// When the session's last turn ended (ms): the idle start of the idle rotation check. `None`: none ended yet.
     pub idle_from: Option<i64>,
 }
@@ -538,7 +542,37 @@ impl Store {
         Ok(sessions)
     }
 
-    /// Whether the active `(conversation, generation)` already recorded a completed wake briefing.
+    /// Return the newest checkpoint's summary and anchors for `(conversation, generation)` without
+    /// creating `conversations.db`.
+    pub(crate) fn latest_checkpoint_summary_if_present(
+        context: &RuntimeContext,
+        conversation: &str,
+        generation: &str,
+    ) -> Result<Option<(String, Vec<verbatim::read::Anchor>)>, String> {
+        if conversation.is_empty() || generation.is_empty() {
+            return Ok(None);
+        }
+        let Some(conn) = Self::open_read_only(context, TRY_READ_WAIT)? else {
+            return Ok(None);
+        };
+        let mut rows = conn
+            .prepare("SELECT id FROM sessions WHERE conversation=?1 AND generation=?2")
+            .map_err(|_| STORAGE_ERROR)?
+            .query_map(params![conversation, generation], |r| r.get::<_, String>(0))
+            .map_err(|_| STORAGE_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| STORAGE_ERROR)?;
+        if rows.len() > 1 {
+            return Err(STORAGE_ERROR.into());
+        }
+        let Some(session) = rows.pop() else {
+            return Ok(None);
+        };
+        let (_through, summary, anchors) = latest_checkpoint(&conn, &session)?;
+        Ok(summary.map(|text| (text, anchors)))
+    }
+
+    /// Whether the active `(conversation, generation)` already recorded a confirmed full-mode wake briefing.
     pub fn has_briefing(
         context: &RuntimeContext,
         conversation: &str,
@@ -551,7 +585,18 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM events e JOIN turns t ON e.turn_id=t.id
              JOIN sessions s ON s.id=e.session_id
              WHERE s.conversation=?1 AND s.generation=?2 AND e.kind='wake_briefing'
-               AND t.state='completed')",
+               AND COALESCE(json_extract(e.payload,'$.chatOnly'),0)<>1
+               AND (
+                   EXISTS(SELECT 1 FROM events c WHERE c.session_id=e.session_id AND c.turn_id=e.turn_id AND c.kind='wake_briefing_confirmed')
+                   OR (
+                       t.state='completed'
+                       AND json_extract(e.payload,'$.installed') IS NOT NULL
+                       AND NOT (
+                           EXISTS(SELECT 1 FROM events te WHERE te.session_id=e.session_id AND te.turn_id=e.turn_id AND te.kind='turn_ended' AND json_extract(te.payload,'$.reason')='observationSleep')
+                           AND NOT EXISTS(SELECT 1 FROM events a WHERE a.session_id=e.session_id AND a.turn_id=e.turn_id AND a.kind='assistant')
+                       )
+                   )
+               ))",
             params![conversation, generation],
             |r| r.get(0),
         )
@@ -622,7 +667,7 @@ impl Store {
         Self::read_wake_briefing(&conn, conversation, generation)
     }
 
-    pub(super) fn wake_briefing_if_present(
+    pub(crate) fn wake_briefing_if_present(
         context: &RuntimeContext,
         conversation: &str,
         generation: &str,
@@ -641,16 +686,122 @@ impl Store {
             "SELECT e.session_id,e.payload FROM events e JOIN turns t ON e.turn_id=t.id
              JOIN sessions s ON s.id=e.session_id
              WHERE s.conversation=?1 AND s.generation=?2 AND e.kind='wake_briefing'
-               AND t.state='completed' ORDER BY e.seq DESC LIMIT 1",
+               AND COALESCE(json_extract(e.payload,'$.chatOnly'),0)<>1
+               AND (
+                   EXISTS(SELECT 1 FROM events c WHERE c.session_id=e.session_id AND c.turn_id=e.turn_id AND c.kind='wake_briefing_confirmed')
+                   OR (
+                       t.state='completed'
+                       AND json_extract(e.payload,'$.installed') IS NOT NULL
+                       AND NOT (
+                           EXISTS(SELECT 1 FROM events te WHERE te.session_id=e.session_id AND te.turn_id=e.turn_id AND te.kind='turn_ended' AND json_extract(te.payload,'$.reason')='observationSleep')
+                           AND NOT EXISTS(SELECT 1 FROM events a WHERE a.session_id=e.session_id AND a.turn_id=e.turn_id AND a.kind='assistant')
+                       )
+                   )
+               )
+             ORDER BY e.seq DESC LIMIT 1",
             params![conversation, generation], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional().map_err(|_| STORAGE_ERROR)?;
-        let Some((session, payload)) = current else {
-            return Ok(crate::briefing_delivery::fresh(conversation, generation));
+        let mut record = match current {
+            Some((session, payload)) => {
+                let mut record: Value =
+                    serde_json::from_str(&payload).map_err(|_| STORAGE_ERROR)?;
+                let through = latest_checkpoint(conn, &session)?.0;
+                let full_seq = record["fullSeq"].as_i64().unwrap_or(0);
+                if full_seq > 0 && through >= full_seq {
+                    crate::briefing_delivery::history_gap(&mut record, through);
+                }
+                record
+            }
+            None => crate::briefing_delivery::fresh(conversation, generation),
         };
-        let mut record: Value = serde_json::from_str(&payload).map_err(|_| STORAGE_ERROR)?;
-        let through = latest_checkpoint(conn, &session)?.0;
-        if through >= record["fullSeq"].as_i64().ok_or(STORAGE_ERROR)? {
-            crate::briefing_delivery::history_gap(&mut record, through);
+        let record_gen = record["generation"].as_u64().unwrap_or(0);
+        let mut confirmed_recalled = Vec::<i64>::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT e.payload,
+                            (SELECT w.payload FROM events w
+                             WHERE w.session_id=e.session_id AND w.turn_id=e.turn_id AND w.kind='wake_briefing'
+                             ORDER BY w.seq DESC LIMIT 1)
+                     FROM events e
+                     JOIN sessions s ON s.id=e.session_id
+                     WHERE s.conversation=?1 AND s.generation=?2 AND e.kind='wake_briefing_confirmed'
+                     ORDER BY e.seq ASC",
+                )
+                .map_err(|_| STORAGE_ERROR)?;
+            let rows = stmt
+                .query_map(params![conversation, generation], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .map_err(|_| STORAGE_ERROR)?;
+            for row in rows {
+                let (confirmed_raw, wb_raw) = row.map_err(|_| STORAGE_ERROR)?;
+                let Ok(confirmed_val) = serde_json::from_str::<Value>(&confirmed_raw) else {
+                    continue;
+                };
+                let ev_gen = confirmed_val["generation"]
+                    .as_u64()
+                    .or_else(|| {
+                        wb_raw.as_deref().and_then(|s| {
+                            serde_json::from_str::<Value>(s).ok().and_then(|wb| {
+                                wb.pointer("/installed/generation")
+                                    .and_then(Value::as_u64)
+                                    .or_else(|| wb["generation"].as_u64())
+                            })
+                        })
+                    })
+                    .unwrap_or(0);
+                if ev_gen != record_gen {
+                    continue;
+                }
+                if let Some(arr) = confirmed_val["recalled"].as_array() {
+                    for id in arr.iter().filter_map(Value::as_i64) {
+                        if !confirmed_recalled.contains(&id) {
+                            confirmed_recalled.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        {
+            // Fallback only for legacy completed Mimic turns predating `wake_briefing_confirmed`.
+            let mut stmt = conn
+                .prepare(
+                    "SELECT e.payload FROM events e JOIN turns t ON e.turn_id=t.id
+                     JOIN sessions s ON s.id=e.session_id
+                     WHERE s.conversation=?1 AND s.generation=?2 AND e.kind='wake_briefing'
+                       AND COALESCE(json_extract(e.payload,'$.chatOnly'),0)<>1
+                       AND t.state='completed'
+                       AND json_extract(e.payload,'$.installed') IS NOT NULL
+                       AND NOT EXISTS(SELECT 1 FROM events c WHERE c.session_id=e.session_id AND c.turn_id=e.turn_id AND c.kind='wake_briefing_confirmed')
+                       AND NOT (
+                           EXISTS(SELECT 1 FROM events te WHERE te.session_id=e.session_id AND te.turn_id=e.turn_id AND te.kind='turn_ended' AND json_extract(te.payload,'$.reason')='observationSleep')
+                           AND NOT EXISTS(SELECT 1 FROM events a WHERE a.session_id=e.session_id AND a.turn_id=e.turn_id AND a.kind='assistant')
+                       )
+                     ORDER BY e.seq ASC",
+                )
+                .map_err(|_| STORAGE_ERROR)?;
+            let rows = stmt
+                .query_map(params![conversation, generation], |row| row.get::<_, String>(0))
+                .map_err(|_| STORAGE_ERROR)?;
+            for row in rows {
+                let raw = row.map_err(|_| STORAGE_ERROR)?;
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    if val.pointer("/installed/generation").and_then(Value::as_u64) == Some(record_gen) {
+                        if let Some(arr) = val.pointer("/installed/recalled").and_then(Value::as_array) {
+                            for id in arr.iter().filter_map(Value::as_i64) {
+                                if !confirmed_recalled.contains(&id) {
+                                    confirmed_recalled.push(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !confirmed_recalled.is_empty() {
+            record["confirmedGeneration"] = serde_json::json!(record_gen);
+            record["confirmedRecalled"] = serde_json::json!(confirmed_recalled);
         }
         Ok(record)
     }
@@ -711,11 +862,9 @@ impl Store {
             )
             .map_err(|_| STORAGE_ERROR)?;
         if record["pending"]["full"] == true {
-            record["fullSeq"] = json!(user_seq);
+            record["pendingFullSeq"] = json!(user_seq);
         }
-        if !crate::briefing_delivery::delivered(record, turn, user_seq) {
-            return Err(STORAGE_ERROR.into());
-        }
+        record["pendingUserSeq"] = json!(user_seq);
         append(&known, &tx, &session, turn, None, "wake_briefing", record.clone())?;
         append(
             &known,
@@ -788,6 +937,51 @@ impl Store {
                 .map_err(|_| STORAGE_ERROR)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| STORAGE_ERROR)?;
+            let mut confirmed_stmt = tx
+                .prepare("SELECT turn_id, payload FROM events WHERE session_id=?1 AND kind='wake_briefing_confirmed'")
+                .map_err(|_| STORAGE_ERROR)?;
+            let mut confirmed_turns: std::collections::HashMap<String, Vec<i64>> =
+                std::collections::HashMap::new();
+            for row in confirmed_stmt
+                .query_map([&session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|_| STORAGE_ERROR)?
+            {
+                let (t_id, p_str) = row.map_err(|_| STORAGE_ERROR)?;
+                let p_val: Value = serde_json::from_str(&p_str).map_err(|_| STORAGE_ERROR)?;
+                let ids: Vec<i64> = p_val["recalled"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+                    .unwrap_or_default();
+                confirmed_turns.insert(t_id, ids);
+            }
+            drop(confirmed_stmt);
+            let mut legacy_stmt = tx
+                .prepare("SELECT DISTINCT turn_id FROM events WHERE session_id=?1 AND kind='assistant'")
+                .map_err(|_| STORAGE_ERROR)?;
+            let legacy_confirmed: std::collections::HashSet<String> = legacy_stmt
+                .query_map([&session], |r| r.get::<_, String>(0))
+                .map_err(|_| STORAGE_ERROR)?
+                .collect::<Result<_, _>>()
+                .map_err(|_| STORAGE_ERROR)?;
+            drop(legacy_stmt);
+
+            let mut applied_stmt = tx
+                .prepare("SELECT DISTINCT turn_id FROM events WHERE session_id=?1 AND kind='wake_briefing_hits_applied'")
+                .map_err(|_| STORAGE_ERROR)?;
+            let applied_turns: std::collections::HashSet<String> = applied_stmt
+                .query_map([&session], |r| r.get::<_, String>(0))
+                .map_err(|_| STORAGE_ERROR)?
+                .collect::<Result<_, _>>()
+                .map_err(|_| STORAGE_ERROR)?;
+            drop(applied_stmt);
+
+            let mut unapplied_hit_turns: Vec<(String, Vec<i64>)> = confirmed_turns
+                .iter()
+                .filter(|(t_id, ids)| !ids.is_empty() && !applied_turns.contains(*t_id))
+                .map(|(t_id, ids)| (t_id.clone(), ids.clone()))
+                .collect();
+            unapplied_hit_turns.sort_by(|a, b| a.0.cmp(&b.0));
+
             // Facts are grouped by turn: one round each, in event order.
             let mut rounds: Vec<(String, Round)> = Vec::new();
             for (seq, turn, kind, payload) in facts {
@@ -810,6 +1004,8 @@ impl Store {
                 };
                 let pieces = payload.get("historyPieces").map(|v|serde_json::from_value(v.clone()))
                     .transpose().map_err(|_|STORAGE_ERROR)?.unwrap_or_default();
+                let confirmed_recalled = confirmed_turns.get(&turn).cloned().unwrap_or_default();
+                let confirmed = confirmed_turns.contains_key(&turn) || legacy_confirmed.contains(&turn);
                 match rounds.last_mut() {
                     Some((last, round)) if *last == turn => {
                         round.through = seq;
@@ -821,7 +1017,16 @@ impl Store {
                             round.pieces.push(pieces);
                         }
                     }
-                    _ => rounds.push((turn, Round { through: seq, messages: vec![message], pieces:vec![pieces] })),
+                    _ => rounds.push((
+                        turn,
+                        Round {
+                            through: seq,
+                            confirmed,
+                            confirmed_recalled,
+                            messages: vec![message],
+                            pieces: vec![pieces],
+                        },
+                    )),
                 }
             }
             History {
@@ -830,6 +1035,7 @@ impl Store {
                 summary,
                 anchors,
                 rounds: rounds.into_iter().map(|(_, round)| round).collect(),
+                unapplied_hit_turns,
                 idle_from,
             }
         };
@@ -859,14 +1065,13 @@ impl Store {
             json!({"text":request.prompt,"message":user}),
         )?;
         if let Some(mut record) = briefing {
-            // The preceding insert is the canonical user fact. The receipt and fact commit together.
+            // The preceding insert is the canonical user fact. Store the pending briefing receipt
+            // durably without prematurely marking it delivered/installed until model confirmation.
             let seq = tx.last_insert_rowid();
             if record["pending"]["full"] == true {
-                record["fullSeq"] = json!(seq);
+                record["pendingFullSeq"] = json!(seq);
             }
-            if !crate::briefing_delivery::delivered(&mut record, &request.id, seq) {
-                return Err(STORAGE_ERROR.into());
-            }
+            record["pendingUserSeq"] = json!(seq);
             append(&known, &tx, &session, &request.id, None, "wake_briefing", record)?;
         }
         append(
@@ -933,14 +1138,83 @@ impl Store {
         Ok(attempt)
     }
 
-    /// Intent commits before the blocking handler may be scheduled, including refused calls.
-    pub fn tool_start(&self, turn: &str, attempt: &str, call: &ToolCall) -> Result<String, String> {
+    pub(super) fn record_wake_briefing_submitted(
+        &self,
+        turn: &str,
+        attempt: &str,
+        recalled: &[i64],
+    ) -> Result<(), String> {
         let known = record_credentials(&self.context)?;
         let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| STORAGE_ERROR)?;
         let session = running_session(&tx, turn)?;
+        append(
+            &known,
+            &tx,
+            &session,
+            turn,
+            Some(attempt),
+            "wake_briefing_submitted",
+            json!({"recalled": recalled}),
+        )?;
+        tx.commit().map_err(|_| STORAGE_ERROR)?;
+        Ok(())
+    }
+
+    pub(super) fn record_wake_briefing_hits_applied(
+        &self,
+        turn: &str,
+        recalled: &[i64],
+    ) -> Result<(), String> {
+        let known = record_credentials(&self.context)?;
+        let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| STORAGE_ERROR)?;
+        let session: String = tx
+            .query_row(
+                "SELECT session_id FROM turns WHERE id=?1",
+                [turn],
+                |r| r.get(0),
+            )
+            .map_err(|_| STORAGE_ERROR)?;
+        append(
+            &known,
+            &tx,
+            &session,
+            turn,
+            None,
+            "wake_briefing_hits_applied",
+            json!({"recalled": recalled}),
+        )?;
+        tx.commit().map_err(|_| STORAGE_ERROR)?;
+        Ok(())
+    }
+
+    /// Intent commits before the blocking handler may be scheduled, including refused calls.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn tool_start(&self, turn: &str, attempt: &str, call: &ToolCall) -> Result<String, String> {
+        self.tool_start_confirming_briefing(turn, attempt, call, None)
+    }
+
+    pub(super) fn tool_start_confirming_briefing(
+        &self,
+        turn: &str,
+        attempt: &str,
+        call: &ToolCall,
+        confirm_recalled: Option<&[i64]>,
+    ) -> Result<String, String> {
+        let known = record_credentials(&self.context)?;
+        let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| STORAGE_ERROR)?;
+        let session = running_session(&tx, turn)?;
+        if let Some(recalled) = confirm_recalled {
+            confirm_wake_briefing_in_tx(&known, &tx, &session, turn, Some(attempt), Some(recalled))?;
+        }
         let id = crate::turn_ledger::mint_id("tool-run-");
         tx.execute("INSERT INTO tool_runs(id,turn_id,attempt_id,call_id,name,arguments,state,begun_ms) VALUES(?1,?2,?3,?4,?5,?6,'running',?7)",
             params![id,turn,attempt,protocol_label(&known, &call.call_id, "her_call_"),safe_text(&known, &call.fn_name),safe_record(&known, &call.fn_arguments).to_string(),crate::parity_clock::now_ms()]).map_err(|_| STORAGE_ERROR)?;
@@ -1046,6 +1320,17 @@ impl Store {
         assistant: Option<&Event>,
         reason: Option<&str>,
     ) -> Result<(), String> {
+        self.finish_confirming_briefing(turn, status, assistant, reason, None)
+    }
+
+    pub(crate) fn finish_confirming_briefing(
+        &self,
+        turn: &str,
+        status: &Status,
+        assistant: Option<&Event>,
+        reason: Option<&str>,
+        confirm_recalled: Option<&[i64]>,
+    ) -> Result<(), String> {
         let pause;
         let (state, result) = match status {
             Status::Running => return Err("cannot finish a running harness turn".into()),
@@ -1072,6 +1357,9 @@ impl Store {
             )
             .map_err(|_| STORAGE_ERROR)?;
         end_attempt(&known, &tx, &session, turn, state, assistant)?;
+        if assistant.is_some() && !matches!(status, Status::ObservationSleep) {
+            confirm_wake_briefing_in_tx(&known, &tx, &session, turn, None, confirm_recalled)?;
+        }
         let now = crate::parity_clock::now_ms();
         tx.execute(
             "UPDATE turns SET state=?2,ended_ms=?3,result=?4 WHERE id=?1",
@@ -1098,6 +1386,113 @@ impl Store {
         tx.commit().map_err(|_| STORAGE_ERROR)?;
         Ok(())
     }
+}
+
+fn confirm_wake_briefing_in_tx(
+    known: &[String],
+    tx: &Transaction<'_>,
+    session: &str,
+    turn: &str,
+    attempt: Option<&str>,
+    effective_recalled: Option<&[i64]>,
+) -> Result<(), String> {
+    let already_confirmed: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND turn_id=?2 AND kind='wake_briefing_confirmed')",
+            params![session, turn],
+            |r| r.get(0),
+        )
+        .map_err(|_| STORAGE_ERROR)?;
+    if already_confirmed {
+        return Ok(());
+    }
+    let payload: Option<String> = tx
+        .query_row(
+            "SELECT payload FROM events WHERE session_id=?1 AND turn_id=?2 AND kind='wake_briefing' ORDER BY seq DESC LIMIT 1",
+            params![session, turn],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| STORAGE_ERROR)?;
+    let Some(payload) = payload else {
+        return Ok(());
+    };
+    let mut record: Value = serde_json::from_str(&payload).map_err(|_| STORAGE_ERROR)?;
+    let is_chatonly = record["chatOnly"] == true;
+    let resolved_recalled: Vec<i64> = match effective_recalled {
+        Some(ids) => ids.to_vec(),
+        None => record["pending"]["recalled"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+            .unwrap_or_default(),
+    };
+    if is_chatonly {
+        let gen_num = record["generation"].as_u64().unwrap_or(0);
+        append(
+            known,
+            tx,
+            session,
+            turn,
+            attempt,
+            "wake_briefing_confirmed",
+            json!({"chatOnly": true, "generation": gen_num, "recalled": resolved_recalled}),
+        )?;
+        return Ok(());
+    }
+    if !record["pending"].is_object() {
+        return Ok(());
+    }
+    if effective_recalled.is_some() {
+        let mut carried: Vec<i64> = if record["installed"].is_object()
+            && record["installed"]["generation"] == record["generation"]
+        {
+            record["installed"]["recalled"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for id in &resolved_recalled {
+            if !carried.contains(id) {
+                carried.push(*id);
+            }
+        }
+        record["pending"]["recalled"] = json!(carried);
+    }
+    let user_seq = record["pendingFullSeq"]
+        .as_i64()
+        .or_else(|| record["pendingUserSeq"].as_i64())
+        .or_else(|| {
+            tx.query_row(
+                "SELECT seq FROM events WHERE session_id=?1 AND turn_id=?2 AND kind='user' ORDER BY seq DESC LIMIT 1",
+                params![session, turn],
+                |r| r.get(0),
+            )
+            .ok()
+        })
+        .unwrap_or(0);
+    if record["pending"]["full"] == true && user_seq > 0 {
+        record["fullSeq"] = json!(user_seq);
+    }
+    if crate::briefing_delivery::delivered(&mut record, turn, user_seq) {
+        let gen_num = record["generation"].as_u64().unwrap_or(0);
+        if let Some(obj) = record.as_object_mut() {
+            obj.remove("pendingUserSeq");
+            obj.remove("pendingFullSeq");
+        }
+        append(known, tx, session, turn, attempt, "wake_briefing", record)?;
+        append(
+            known,
+            tx,
+            session,
+            turn,
+            attempt,
+            "wake_briefing_confirmed",
+            json!({"chatOnly": false, "generation": gen_num, "recalled": resolved_recalled}),
+        )?;
+    }
+    Ok(())
 }
 
 /// The newest checkpoint of `session` (`Store::checkpoint`): the sequence of the last fact it covers and the summary it

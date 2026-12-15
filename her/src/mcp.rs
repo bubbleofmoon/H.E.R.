@@ -322,13 +322,12 @@ fn call_tool_with_source_and_store(
     turn_store: &crate::harness::TurnMemoryStore,
 ) -> Result<(String, Value), (u16, String)> {
     let action = memory_tool_action_name(name, args)?;
-    turn_store
-        .ensure_open(context, cfg)
-        .map_err(|e| (500, format!("打开记忆库失败：{e}")))?;
     let prepared = crate::memory_actions::prepare_tool_action(context, action, args, false)?;
-    let source = turn_store.with_opened(|store| {
-        crate::memory_actions::execute_tool_action_with_store(context, store, prepared)
-    })?;
+    let source = turn_store
+        .with_store(context, cfg, |store| {
+            crate::memory_actions::execute_tool_action_with_store(context, store, prepared)
+        })
+        .map_err(|e| (500, format!("打开记忆库失败：{e}")))??;
     format_tool_with_source(name, args, context, source)
 }
 

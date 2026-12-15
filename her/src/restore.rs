@@ -451,7 +451,13 @@ fn wait_until_writer_gate_contended(ids: &[std::thread::ThreadId]) {
 }
 
 pub(crate) fn writer_gate_shared(context: &RuntimeContext) -> Result<Option<File>, String> {
-    let deadline = Instant::now() + WRITER_RESTORE_WAIT;
+    writer_gate_shared_within(context, Instant::now() + WRITER_RESTORE_WAIT)
+}
+
+pub(crate) fn writer_gate_shared_within(
+    context: &RuntimeContext,
+    deadline: Instant,
+) -> Result<Option<File>, String> {
     loop {
         match context.open_shared_locked_file(RuntimeArea::Data, WRITER_RESTORE_GATE) {
             Ok(file) => return Ok(Some(file)),
@@ -460,7 +466,11 @@ pub(crate) fn writer_gate_shared(context: &RuntimeContext) -> Result<Option<File
             {
                 #[cfg(test)]
                 note_writer_gate_contended();
-                std::thread::sleep(Duration::from_millis(10));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("a backup restore is in progress".into());
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
             }
             Err(error) if error == "runtime file is already locked" => {
                 return Err("a backup restore is in progress".into());
@@ -1243,6 +1253,11 @@ fn stop_and_replace(
         }
     }
     control.store_replaced(context);
+    if memory_only || prepared.files.contains_key("memory.db") {
+        // Rotate memory.db incarnation under writer_gate_exclusive so any detached backfill,
+        // migration batch, or hit-recording job from before restore fails closed.
+        crate::memory::rotate_incarnation_on_restore(context);
+    }
     if !memory_only {
         let live_snapshot = live_snapshot
             .as_ref()

@@ -18,8 +18,11 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use crate::loopback_http::{Deadlines, HttpError, HttpResponse, ResponseLimits};
 
+#[path = "shadow_paired.rs"]
+pub mod paired;
+
 const USAGE: &str = "\
-usage: her-cli eval shadow --runtime-root <root> --history <file.jsonl> [--persona <file.json>] [--thresholds <file.json>] [--turns <N=200>] [--private-target <N=80>] [--group-target <N=120>] [--spot-check-out <file.json>] [--json]";
+usage: her-cli eval shadow --runtime-root <root> --history <file.jsonl> [--persona <file.json>] [--thresholds <file.json>] [--turns <N=200>] [--private-target <N=80>] [--group-target <N=120>] [--spot-check-out <file.json>] [--paired --gold-labels <file.json> [--provenance <synthetic|private>] [--synthetic-fixture-embeddings <file.json>] [--replay-id <id>]] [--json]";
 
 const DEFAULT_TURNS: usize = 200;
 const DEFAULT_PRIVATE_TARGET: usize = 80;
@@ -88,7 +91,7 @@ struct SpotCheckHit {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SpotCheckSample {
+pub(super) struct SpotCheckSample {
     conversation_kind: String,
     query: String,
     candidate_ids: Vec<i64>,
@@ -96,18 +99,28 @@ struct SpotCheckSample {
 }
 
 #[derive(Clone, Debug)]
-struct HistoryTurn {
-    line_idx: usize,
-    conv: String,
-    is_private: bool,
-    sender_id: String,
-    sender_name: String,
-    time_ms: i64,
-    plain: String,
+pub(super) struct HistoryTurn {
+    pub(super) line_idx: usize,
+    pub(super) mid: Option<String>,
+    pub(super) conv: String,
+    pub(super) is_private: bool,
+    pub(super) sender_id: String,
+    pub(super) sender_name: String,
+    pub(super) time_ms: i64,
+    pub(super) plain: String,
 }
 
-struct DisposableShadowRoot {
-    path: PathBuf,
+impl HistoryTurn {
+    pub(super) fn turn_key(&self) -> String {
+        self.mid
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{}|{}", self.conv, self.line_idx))
+    }
+}
+
+pub(super) struct DisposableShadowRoot {
+    pub(super) path: PathBuf,
 }
 
 impl DisposableShadowRoot {
@@ -135,16 +148,36 @@ impl Drop for DisposableShadowRoot {
 
 // Bound exclusively to the evaluator's disposable RuntimeContext. No service, setting
 // or dependency URL can create this sender. Events are synchronous and drained per turn.
-#[derive(Debug)]
 pub(crate) struct ShadowCapture {
     events: mpsc::Sender<ShadowEvent>,
     reference_now_ms: i64,
+    pub(crate) allow_dense: bool,
+    pub(crate) dense_model: Option<her_memory::DenseModel>,
+    pub(crate) recall_config: her_memory::RecallConfig,
+}
+
+impl std::fmt::Debug for ShadowCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowCapture")
+            .field("reference_now_ms", &self.reference_now_ms)
+            .field("allow_dense", &self.allow_dense)
+            .field("has_dense_model", &self.dense_model.is_some())
+            .field("recall_config", &self.recall_config)
+            .finish()
+    }
 }
 
 enum ShadowEvent {
     Model(String),
     QqSend,
     Baseline(String, Vec<her_memory::Hit>),
+    WakeTelemetry {
+        elapsed_ns: u64,
+        deadline_exceeded: bool,
+        recall_path: her_memory::RecallPath,
+        material_tokens: usize,
+        recalled_count: usize,
+    },
     RecallFailed,
 }
 
@@ -167,32 +200,37 @@ impl ShadowCapture {
         self.record(ShadowEvent::RecallFailed);
     }
 
-    pub(crate) fn recall_config(&self) -> her_memory::RecallConfig {
-        her_memory::RecallConfig {
-            reference_now_ms: Some(self.reference_now_ms),
-            ..Default::default()
-        }
+    pub(crate) fn record_wake_telemetry(
+        &self,
+        elapsed_ns: u64,
+        deadline_exceeded: bool,
+        recall_path: her_memory::RecallPath,
+        material_tokens: usize,
+        recalled_count: usize,
+    ) {
+        self.record(ShadowEvent::WakeTelemetry {
+            elapsed_ns,
+            deadline_exceeded,
+            recall_path,
+            material_tokens,
+            recalled_count,
+        });
     }
 
-    /// Read the independent sparse reference before the turn can record hits. Use the
-    /// actual briefing request and Material budget, never the installed receipt as input.
-    pub(crate) fn sparse_reference(
+    pub(crate) fn recall_config(&self) -> her_memory::RecallConfig {
+        let mut rc = self.recall_config;
+        rc.reference_now_ms = Some(self.reference_now_ms);
+        rc
+    }
+
+    pub(crate) fn record_sparse_baseline(
         &self,
-        reader: &her_memory::Reader<'_>,
         query: &str,
-        limit: usize,
-        held: &[i64],
-        fit: impl FnOnce(&[her_memory::Hit]) -> usize,
+        mut rows: Vec<her_memory::Hit>,
+        kept: usize,
     ) {
-        match her_memory::recall_with_config(
-            reader, query, None, None, limit, held, &self.recall_config(),
-        ) {
-            Ok(mut rows) => {
-                rows.truncate(fit(&rows));
-                self.record(ShadowEvent::Baseline(query.to_string(), rows));
-            }
-            Err(_) => self.recall_failed(),
-        }
+        rows.truncate(kept.min(rows.len()));
+        self.record(ShadowEvent::Baseline(query.to_string(), rows));
     }
 
     fn deny_action(&self, path: &str) -> HttpError {
@@ -348,6 +386,14 @@ fn parse_time_ms(val: &Value) -> Option<i64> {
         .map(|ts| ts.as_millisecond())
 }
 
+fn parse_mid(val: &Value) -> Option<String> {
+    val.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| val.as_i64().map(|n| n.to_string()))
+}
+
 fn parse_and_sample_history(
     history_path: &Path,
     cfg: &Value,
@@ -420,6 +466,7 @@ fn parse_and_sample_history(
             continue;
         }
         let time_ms = parse_time_ms(&rec["t"]).unwrap_or((line_idx as i64 + 1) * 1000);
+        let mid = parse_mid(&rec["mid"]);
 
         if kind == "private" {
             if deny_private.contains(conv_id) {
@@ -432,6 +479,7 @@ fn parse_and_sample_history(
             }
             private_turns.push(HistoryTurn {
                 line_idx,
+                mid,
                 conv: conv.to_string(),
                 is_private: true,
                 sender_id,
@@ -448,6 +496,7 @@ fn parse_and_sample_history(
             }
             group_turns.push(HistoryTurn {
                 line_idx,
+                mid,
                 conv: conv.to_string(),
                 is_private: false,
                 sender_id,
@@ -808,34 +857,78 @@ fn score_shadow_report(
     report
 }
 
-pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
-    let runtime_root = validate_eval_root(&opts.runtime_root)?;
-    let thresholds = load_thresholds(opts.thresholds_path.as_deref())?;
-    let gate = thresholds
-        .shadow_run
-        .clone()
-        .ok_or_else(|| "missing shadowRun thresholds".to_string())?;
-    let source_cfg = load_effective_config_readonly(&runtime_root)?;
-    let disposable_cfg = prepare_disposable_config(&source_cfg);
-    let persona_doc = load_persona_doc(opts.persona_path.as_deref())?;
-    let spot_check_path = opts
-        .spot_check_out
-        .as_deref()
-        .map(ensure_safe_output_path)
-        .transpose()?;
+pub(super) struct ArmSpec<'a> {
+    pub(super) runtime_root: &'a Path,
+    pub(super) eval_root: &'a Path,
+    pub(super) selected_turns: &'a [HistoryTurn],
+    pub(super) disposable_cfg: &'a Value,
+    pub(super) persona_doc: &'a Value,
+    pub(super) allow_dense: bool,
+    pub(super) dense_model: Option<her_memory::DenseModel>,
+    pub(super) recall_config: her_memory::RecallConfig,
+    pub(super) capture_spot_checks: bool,
+}
 
-    let (selected_turns, skipped_lines) = parse_and_sample_history(
-        &opts.history_path,
-        &disposable_cfg,
-        opts.turns,
-        opts.private_target,
-        opts.group_target,
-    )?;
+#[derive(Clone, Debug)]
+pub(super) struct PairedTurnRecord {
+    pub(super) turn_key: String,
+    pub(super) conv: String,
+    pub(super) recalled_ids: Vec<i64>,
+    pub(super) wake_elapsed_ns: Option<u64>,
+    pub(super) wake_deadline_exceeded: bool,
+    pub(super) recall_path: Option<her_memory::RecallPath>,
+    pub(super) material_tokens: usize,
+    pub(super) prompt_tokens: usize,
+    pub(super) repeated_prefix_tokens: usize,
+    pub(super) observed_input_tokens: Option<u64>,
+    pub(super) observed_cached_input_tokens: Option<u64>,
+    pub(super) observed_output_tokens: Option<u64>,
+}
 
-    let root_guard = DisposableShadowRoot::create()?;
-    let eval_root = root_guard.path.clone();
+pub(super) struct ShadowArmRun {
+    pub(super) turns_replayed: usize,
+    pub(super) private_turns: usize,
+    pub(super) group_turns: usize,
+    pub(super) migration_status: String,
+    pub(super) migrated_cards: usize,
+    pub(super) private_leak_patterns: usize,
+    pub(super) qq_sends: usize,
+    pub(super) scope_leaks: usize,
+    pub(super) identity_drops: usize,
+    pub(super) unexpected_deferrals: usize,
+    pub(super) duplicate_recalls_per_gen: usize,
+    pub(super) max_recalled_items_seen: usize,
+    pub(super) in_process_model_requests: usize,
+    pub(super) slice1_hit_turns: usize,
+    pub(super) slice1_total_hits: usize,
+    pub(super) candidate_hit_turns: usize,
+    pub(super) candidate_total_hits: usize,
+    pub(super) slice1_mismatches: usize,
+    pub(super) spot_checks: Vec<SpotCheckSample>,
+    pub(super) turns: Vec<PairedTurnRecord>,
+}
 
-    let (report, spot_checks) = crate::harness::routes::block_on_shared(async move {
+fn common_prefix_len_char_boundary(a: &str, b: &str) -> usize {
+    a.char_indices()
+        .zip(b.chars())
+        .take_while(|((_, ca), cb)| ca == cb)
+        .map(|((idx, ca), _)| idx + ca.len_utf8())
+        .last()
+        .unwrap_or(0)
+}
+
+pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
+    let runtime_root = spec.runtime_root.to_path_buf();
+    let eval_root = spec.eval_root.to_path_buf();
+    let selected_turns = spec.selected_turns.to_vec();
+    let disposable_cfg = spec.disposable_cfg.clone();
+    let persona_doc = spec.persona_doc.clone();
+    let allow_dense = spec.allow_dense;
+    let dense_model = spec.dense_model;
+    let recall_config = spec.recall_config;
+    let capture_spot_checks = spec.capture_spot_checks;
+
+    crate::harness::routes::block_on_shared(async move {
         let (mut ctx, persona_name, compact, core) = stage_disposable_runtime(
             &runtime_root,
             &eval_root,
@@ -848,9 +941,12 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
         ctx.shadow = Some(Arc::new(ShadowCapture {
             events,
             reference_now_ms: selected_turns.last().ok_or("empty shadow sample")?.time_ms,
+            allow_dense,
+            dense_model,
+            recall_config,
         }));
 
-        // Run background migration on the disposable copy of memory.db using sparse-only recall.
+        // Run background migration on the disposable copy of memory.db.
         let stop = AtomicBool::new(false);
         let mig_status = crate::memory::run_migration_once(&ctx, &stop, None)?;
 
@@ -933,6 +1029,7 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
         let mut seqs: BTreeMap<String, i64> = BTreeMap::new();
         let mut recents: HashMap<String, Vec<Value>> = HashMap::new();
         let mut gen_seen_ids: HashMap<(String, u64), HashSet<i64>> = HashMap::new();
+        let mut prev_req_by_conv: HashMap<(String, String), String> = HashMap::new();
 
         let mut private_turns = 0usize;
         let mut group_turns = 0usize;
@@ -950,6 +1047,7 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
         let mut in_process_model_requests = 0usize;
         let mut qq_sends = 0usize;
         let mut spot_checks: Vec<SpotCheckSample> = Vec::new();
+        let mut paired_turns = Vec::with_capacity(selected_turns.len());
 
         for turn in &selected_turns {
             if turn.is_private {
@@ -1002,10 +1100,11 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
                 .await;
 
             turns_replayed += 1;
-            if matches!(
+            let is_deferred = matches!(
                 out.disposition,
                 crate::turn_engine::TurnDisposition::Deferred { .. }
-            ) {
+            );
+            if is_deferred {
                 unexpected_deferrals += 1;
             }
 
@@ -1017,19 +1116,86 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
 
             let mut captured = Vec::new();
             let mut baseline = None;
+            let mut wake_tel = None;
             for event in receiver.try_iter() {
                 match event {
                     ShadowEvent::QqSend => qq_sends += 1,
                     ShadowEvent::Model(text) => captured.push(text),
                     ShadowEvent::Baseline(query, hits) => baseline = Some((query, hits)),
+                    ShadowEvent::WakeTelemetry {
+                        elapsed_ns,
+                        deadline_exceeded,
+                        recall_path,
+                        material_tokens,
+                        recalled_count,
+                    } => {
+                        wake_tel = Some((
+                            elapsed_ns,
+                            deadline_exceeded,
+                            recall_path,
+                            material_tokens,
+                            recalled_count,
+                        ));
+                    }
                     ShadowEvent::RecallFailed => return Err("shadow recall failed".into()),
                 }
+            }
+            if is_deferred {
+                let (elapsed_ns, deadline_exceeded, recall_path, material_tokens) = match wake_tel {
+                    Some((ns, exc, rp, mt, _)) => (Some(ns), exc, Some(rp), mt),
+                    None => (None, false, None, 0),
+                };
+                paired_turns.push(PairedTurnRecord {
+                    turn_key: turn.turn_key(),
+                    conv: turn.conv.clone(),
+                    recalled_ids: Vec::new(),
+                    wake_elapsed_ns: elapsed_ns,
+                    wake_deadline_exceeded: deadline_exceeded,
+                    recall_path,
+                    material_tokens,
+                    prompt_tokens: 0,
+                    repeated_prefix_tokens: 0,
+                    observed_input_tokens: None,
+                    observed_cached_input_tokens: None,
+                    observed_output_tokens: None,
+                });
+                recent_list.push(msg_val);
+                if recent_list.len() > 4 {
+                    let drop_n = recent_list.len() - 4;
+                    recent_list.drain(..drop_n);
+                }
+                continue;
             }
             if captured.is_empty() || !out.is_completed() || out.admitted_token.as_deref() != Some(&token) {
                 return Err("missing completed shadow turn or model request".into());
             }
-            let (query, slice1_hits) = baseline.ok_or("missing sparse shadow reference")?;
+            let wake_path = wake_tel.as_ref().map(|t| t.2.clone());
+            let (query, slice1_hits) = match baseline {
+                Some(pair) => pair,
+                None if matches!(wake_path, Some(her_memory::RecallPath::VerifiedEmpty)) => {
+                    (String::new(), Vec::new())
+                }
+                None => return Err("missing sparse shadow reference".into()),
+            };
             in_process_model_requests += captured.len();
+            let prompt_tokens: usize = captured
+                .iter()
+                .map(|r| crate::briefing::estimate_tokens(r))
+                .sum();
+            let repeated_prefix_tokens = captured
+                .first()
+                .map(|first_req| {
+                    let k = (turn.conv.clone(), token.clone());
+                    let rep = prev_req_by_conv
+                        .get(&k)
+                        .map_or(0, |prev| {
+                            let end = common_prefix_len_char_boundary(prev, first_req);
+                            crate::briefing::estimate_tokens(&first_req[..end])
+                        });
+                    prev_req_by_conv.insert(k, first_req.clone());
+                    rep
+                })
+                .unwrap_or(0);
             {
                 let mut turn_identity_ok = true;
                 for req_text in &captured {
@@ -1079,7 +1245,7 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
             candidate_total_hits += added_slice.len();
             let mismatch = slice1_hits.iter().map(|h| h.id).ne(added_slice.iter().copied());
             slice1_mismatches += usize::from(mismatch);
-            if (mismatch || !slice1_hits.is_empty()) && spot_checks.len() < MAX_SPOT_CHECK_SAMPLES {
+            if capture_spot_checks && (mismatch || !slice1_hits.is_empty()) && spot_checks.len() < MAX_SPOT_CHECK_SAMPLES {
                 spot_checks.push(SpotCheckSample {
                     conversation_kind: if turn.is_private { "private" } else { "group" }.into(),
                     query,
@@ -1103,6 +1269,25 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
                 }
             }
 
+            let (elapsed_ns, deadline_exceeded, recall_path, material_tokens) = match wake_tel {
+                Some((ns, exc, rp, mt, _)) => (Some(ns), exc, Some(rp), mt),
+                None => (None, false, None, 0),
+            };
+            paired_turns.push(PairedTurnRecord {
+                turn_key: turn.turn_key(),
+                conv: turn.conv.clone(),
+                recalled_ids: added_slice.to_vec(),
+                wake_elapsed_ns: elapsed_ns,
+                wake_deadline_exceeded: deadline_exceeded,
+                recall_path,
+                material_tokens,
+                prompt_tokens,
+                repeated_prefix_tokens,
+                observed_input_tokens: None,
+                observed_cached_input_tokens: None,
+                observed_output_tokens: None,
+            });
+
             recent_list.push(msg_val);
             if recent_list.len() > 4 {
                 let drop_n = recent_list.len() - 4;
@@ -1114,16 +1299,10 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
             identity_drops += 1;
         }
 
-        let report = ShadowRunReport {
-            ok: false,
-            thresholds_version: thresholds.version,
-            approval_status: thresholds.approval_status.clone(),
-            recall_mode: "sparse-only".to_string(),
-            turns_selected: selected_turns.len(),
+        Ok::<ShadowArmRun, String>(ShadowArmRun {
             turns_replayed,
             private_turns,
             group_turns,
-            skipped_history_lines: skipped_lines,
             migration_status: format!(
                 "complete={} provenance={} embeddings={} initial_cards={}",
                 mig_status.complete,
@@ -1139,23 +1318,90 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
             unexpected_deferrals,
             duplicate_recalls_per_gen,
             max_recalled_items_seen,
-            baseline: "slice-1".to_string(),
             in_process_model_requests,
             slice1_hit_turns,
             slice1_total_hits,
             candidate_hit_turns,
             candidate_total_hits,
             slice1_mismatches,
+            spot_checks,
+            turns: paired_turns,
+        })
+    })
+    .map_err(|e| e.to_string())?
+}
+
+pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
+    let runtime_root = validate_eval_root(&opts.runtime_root)?;
+    let thresholds = load_thresholds(opts.thresholds_path.as_deref())?;
+    let gate = thresholds
+        .shadow_run
+        .clone()
+        .ok_or_else(|| "missing shadowRun thresholds".to_string())?;
+    let source_cfg = load_effective_config_readonly(&runtime_root)?;
+    let disposable_cfg = prepare_disposable_config(&source_cfg);
+    let persona_doc = load_persona_doc(opts.persona_path.as_deref())?;
+    let spot_check_path = opts
+        .spot_check_out
+        .as_deref()
+        .map(ensure_safe_output_path)
+        .transpose()?;
+
+    let (selected_turns, skipped_lines) = parse_and_sample_history(
+        &opts.history_path,
+        &disposable_cfg,
+        opts.turns,
+        opts.private_target,
+        opts.group_target,
+    )?;
+
+    let root_guard = DisposableShadowRoot::create()?;
+    let arm = run_arm(ArmSpec {
+        runtime_root: &runtime_root,
+        eval_root: &root_guard.path,
+        selected_turns: &selected_turns,
+        disposable_cfg: &disposable_cfg,
+        persona_doc: &persona_doc,
+        allow_dense: false,
+        dense_model: None,
+        recall_config: her_memory::RecallConfig::default(),
+        capture_spot_checks: spot_check_path.is_some(),
+    })?;
+
+    let spot_checks = arm.spot_checks;
+    let report = score_shadow_report(
+        &thresholds,
+        &gate,
+        ShadowRunReport {
+            ok: false,
+            thresholds_version: thresholds.version,
+            approval_status: thresholds.approval_status.clone(),
+            recall_mode: "sparse-only".to_string(),
+            turns_selected: selected_turns.len(),
+            turns_replayed: arm.turns_replayed,
+            private_turns: arm.private_turns,
+            group_turns: arm.group_turns,
+            skipped_history_lines: skipped_lines,
+            migration_status: arm.migration_status,
+            migrated_cards: arm.migrated_cards,
+            private_leak_patterns: arm.private_leak_patterns,
+            qq_sends: arm.qq_sends,
+            scope_leaks: arm.scope_leaks,
+            identity_drops: arm.identity_drops,
+            unexpected_deferrals: arm.unexpected_deferrals,
+            duplicate_recalls_per_gen: arm.duplicate_recalls_per_gen,
+            max_recalled_items_seen: arm.max_recalled_items_seen,
+            baseline: "slice-1".to_string(),
+            in_process_model_requests: arm.in_process_model_requests,
+            slice1_hit_turns: arm.slice1_hit_turns,
+            slice1_total_hits: arm.slice1_total_hits,
+            candidate_hit_turns: arm.candidate_hit_turns,
+            candidate_total_hits: arm.candidate_total_hits,
+            slice1_mismatches: arm.slice1_mismatches,
             spot_check_count: spot_checks.len(),
             failures: Vec::new(),
-        };
-
-        Ok::<(ShadowRunReport, Vec<SpotCheckSample>), String>((
-            score_shadow_report(&thresholds, &gate, report),
-            spot_checks,
-        ))
-    })
-    .map_err(|e| e.to_string())??;
+        },
+    );
 
     if let Some(out_path) = spot_check_path {
         if let Some(parent) = out_path.parent() {
@@ -1181,7 +1427,18 @@ fn parse_usize_flag(raw: &str, name: &str) -> Result<usize, String> {
         .map_err(|_| format!("{name} must be a non-negative integer"))
 }
 
-pub fn parse_args(args: &[String]) -> Result<(ShadowOptions, bool), String> {
+enum ShadowCliCommand {
+    Single {
+        opts: ShadowOptions,
+        json_out: bool,
+    },
+    Paired {
+        opts: paired::PairedShadowOptions,
+        json_out: bool,
+    },
+}
+
+fn parse_cli_command(args: &[String]) -> Result<ShadowCliCommand, String> {
     let mut runtime_root: Option<PathBuf> = None;
     let mut history_path: Option<PathBuf> = None;
     let mut persona_path: Option<PathBuf> = None;
@@ -1190,6 +1447,11 @@ pub fn parse_args(args: &[String]) -> Result<(ShadowOptions, bool), String> {
     let mut private_target = DEFAULT_PRIVATE_TARGET;
     let mut group_target = DEFAULT_GROUP_TARGET;
     let mut spot_check_out: Option<PathBuf> = None;
+    let mut paired = false;
+    let mut gold_labels: Option<PathBuf> = None;
+    let mut provenance: Option<String> = None;
+    let mut synthetic_embeddings: Option<PathBuf> = None;
+    let mut replay_id: Option<String> = None;
     let mut json_out = false;
 
     let mut idx = 0usize;
@@ -1251,6 +1513,35 @@ pub fn parse_args(args: &[String]) -> Result<(ShadowOptions, bool), String> {
                     .ok_or_else(|| "missing --spot-check-out value".to_string())?;
                 spot_check_out = Some(PathBuf::from(val));
             }
+            "--paired" => paired = true,
+            "--gold-labels" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "missing --gold-labels value".to_string())?;
+                gold_labels = Some(PathBuf::from(val));
+            }
+            "--provenance" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "missing --provenance value".to_string())?;
+                provenance = Some(val.clone());
+            }
+            "--synthetic-fixture-embeddings" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "missing --synthetic-fixture-embeddings value".to_string())?;
+                synthetic_embeddings = Some(PathBuf::from(val));
+            }
+            "--replay-id" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "missing --replay-id value".to_string())?;
+                replay_id = Some(val.clone());
+            }
             "--json" => json_out = true,
             other => return Err(format!("unknown shadow argument: {other}")),
         }
@@ -1259,8 +1550,36 @@ pub fn parse_args(args: &[String]) -> Result<(ShadowOptions, bool), String> {
 
     let runtime_root = runtime_root.ok_or_else(|| "--runtime-root is required".to_string())?;
     let history_path = history_path.ok_or_else(|| "--history is required".to_string())?;
-    Ok((
-        ShadowOptions {
+    if paired {
+        let gold_labels_path =
+            gold_labels.ok_or_else(|| "--gold-labels is required with --paired".to_string())?;
+        return Ok(ShadowCliCommand::Paired {
+            opts: paired::PairedShadowOptions {
+                runtime_root,
+                history_path,
+                gold_labels_path,
+                persona_path,
+                thresholds_path,
+                turns,
+                private_target,
+                group_target,
+                spot_check_out,
+                provenance: provenance.unwrap_or_else(|| "synthetic".to_string()),
+                synthetic_embeddings_path: synthetic_embeddings,
+                replay_id,
+            },
+            json_out,
+        });
+    }
+    if gold_labels.is_some()
+        || provenance.is_some()
+        || synthetic_embeddings.is_some()
+        || replay_id.is_some()
+    {
+        return Err("--gold-labels/--provenance/--synthetic-fixture-embeddings/--replay-id require --paired".into());
+    }
+    Ok(ShadowCliCommand::Single {
+        opts: ShadowOptions {
             runtime_root,
             history_path,
             persona_path,
@@ -1271,57 +1590,106 @@ pub fn parse_args(args: &[String]) -> Result<(ShadowOptions, bool), String> {
             spot_check_out,
         },
         json_out,
-    ))
+    })
+}
+
+#[allow(dead_code)]
+pub fn parse_args(args: &[String]) -> Result<(ShadowOptions, bool), String> {
+    match parse_cli_command(args)? {
+        ShadowCliCommand::Single { opts, json_out } => Ok((opts, json_out)),
+        ShadowCliCommand::Paired { .. } => {
+            Err("use run_cli for --paired Gate 3 mode".to_string())
+        }
+    }
 }
 
 pub fn run_cli(args: &[String]) -> i32 {
-    let (opts, json_out) = match parse_args(args) {
+    let cmd = match parse_cli_command(args) {
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("{err}\n{USAGE}");
             return 2;
         }
     };
-    let report = match run_shadow(&opts) {
-        Ok(rep) => rep,
-        Err(err) => {
-            eprintln!("shadow eval failed: {err}");
-            return 2;
+    match cmd {
+        ShadowCliCommand::Single { opts, json_out } => {
+            let report = match run_shadow(&opts) {
+                Ok(rep) => rep,
+                Err(err) => {
+                    eprintln!("shadow eval failed: {err}");
+                    return 2;
+                }
+            };
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!(
+                    "shadow ok={} mode={} turns={}/{} (private={} group={}) qq_sends={} scope_leaks={} identity_drops={} deferrals={} dup_recalls={} max_recalls={} slice-1_hits={} ({}) candidate_hits={} ({}) mismatches={} cards={} failures={:?}",
+                    report.ok,
+                    report.recall_mode,
+                    report.turns_replayed,
+                    report.turns_selected,
+                    report.private_turns,
+                    report.group_turns,
+                    report.qq_sends,
+                    report.scope_leaks,
+                    report.identity_drops,
+                    report.unexpected_deferrals,
+                    report.duplicate_recalls_per_gen,
+                    report.max_recalled_items_seen,
+                    report.slice1_hit_turns,
+                    report.slice1_total_hits,
+                    report.candidate_hit_turns,
+                    report.candidate_total_hits,
+                    report.slice1_mismatches,
+                    report.migrated_cards,
+                    report.failures,
+                );
+            }
+            if report.ok {
+                0
+            } else {
+                1
+            }
         }
-    };
-    if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
-        );
-    } else {
-        println!(
-            "shadow ok={} mode={} turns={}/{} (private={} group={}) qq_sends={} scope_leaks={} identity_drops={} deferrals={} dup_recalls={} max_recalls={} slice-1_hits={} ({}) candidate_hits={} ({}) mismatches={} cards={} failures={:?}",
-            report.ok,
-            report.recall_mode,
-            report.turns_replayed,
-            report.turns_selected,
-            report.private_turns,
-            report.group_turns,
-            report.qq_sends,
-            report.scope_leaks,
-            report.identity_drops,
-            report.unexpected_deferrals,
-            report.duplicate_recalls_per_gen,
-            report.max_recalled_items_seen,
-            report.slice1_hit_turns,
-            report.slice1_total_hits,
-            report.candidate_hit_turns,
-            report.candidate_total_hits,
-            report.slice1_mismatches,
-            report.migrated_cards,
-            report.failures,
-        );
-    }
-    if report.ok {
-        0
-    } else {
-        1
+        ShadowCliCommand::Paired { opts, json_out } => {
+            let report = match paired::run_paired_shadow(&opts) {
+                Ok(rep) => rep,
+                Err(err) => {
+                    eprintln!("paired shadow eval failed: {err}");
+                    return 2;
+                }
+            };
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!(
+                    "paired ok={} provenance={} satisfies_private_gate={} turns={} base_recall@5={:.4} cand_recall@5={:.4} base_empty_fp={:.4} cand_empty_fp={:.4} base_p95_ns={} cand_p95_ns={} failures={:?}",
+                    report.ok,
+                    report.provenance,
+                    report.satisfies_private_gate,
+                    report.turns_selected,
+                    report.baseline.cohorts.nonempty_gold_recall_at_5_mean,
+                    report.candidate.cohorts.nonempty_gold_recall_at_5_mean,
+                    report.baseline.cohorts.empty_gold_false_positive_rate,
+                    report.candidate.cohorts.empty_gold_false_positive_rate,
+                    report.baseline.latency_ns.p95_ns,
+                    report.candidate.latency_ns.p95_ns,
+                    report.failures,
+                );
+            }
+            if report.ok {
+                0
+            } else {
+                1
+            }
+        }
     }
 }
 
@@ -1358,6 +1726,9 @@ mod tests {
         let capture = Arc::new(ShadowCapture {
             events,
             reference_now_ms: 41,
+            allow_dense: false,
+            dense_model: None,
+            recall_config: her_memory::RecallConfig::default(),
         });
         ctx.shadow = Some(capture.clone());
         let refreshed = ctx.refreshed().unwrap();
@@ -1390,6 +1761,7 @@ mod tests {
         ).unwrap();
         let turn = HistoryTurn {
             line_idx: 2,
+            mid: Some("m2".to_string()),
             conv: key.to_string(),
             is_private: false,
             sender_id: "22".to_string(),
@@ -1718,6 +2090,481 @@ mod tests {
         assert_eq!(report.migrated_cards, 0);
         assert_eq!(report.qq_sends, 0);
         assert_eq!(report.identity_drops, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shadow_eval_scores_deferred_turn_without_aborting_before_report() {
+        let root = temp_fixture_dir("deferred");
+        fs::write(
+            root.join("config/config.json"),
+            json!({
+                "ownerQQ": 8808,
+                "allow": {"groups": [420042], "private": [8808]},
+                "memory": {"layers": {"identityTokens": 1}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let persona = root.join("persona.json");
+        fs::write(
+            &persona,
+            json!({
+                "name": "小鲸鱼",
+                "core": "这是一个超过单个token预算的人设正文，用于触发无compact时的identity deferred路径。",
+                "compact": "",
+                "names": ["小鲸鱼"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let history = root.join("history.jsonl");
+        write_synthetic_history(&history, 2, 0);
+
+        let report = run_shadow(&ShadowOptions {
+            runtime_root: root.clone(),
+            history_path: history,
+            persona_path: Some(persona),
+            thresholds_path: None,
+            turns: 2,
+            private_target: 2,
+            group_target: 0,
+            spot_check_out: None,
+        })
+        .unwrap();
+
+        assert!(!report.ok);
+        assert_eq!(report.turns_replayed, 2);
+        assert_eq!(report.unexpected_deferrals, 2);
+        assert!(report.failures.iter().any(|f| f.contains("unexpected_deferrals")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn paired_gate3_synthetic_200_turn_and_all_failure_controls() {
+        use paired::{
+            canonical_gold_sha256, run_paired_shadow, score_paired_gate3, ArmCohortSummary,
+            ArmContextCosts, ArmLatencySummary, GoldLabelEntry, PairedArmReport,
+            PairedShadowOptions,
+        };
+
+        let root = temp_fixture_dir("paired-200");
+        fs::write(
+            root.join("config/config.json"),
+            json!({
+                "ownerQQ": 8808,
+                "allow": {"groups": [420042], "private": [8808]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (priv_id, grp_paraphrase_id) = {
+            let conn =
+                prepare_connection(Connection::open(root.join("data/memory.db")).unwrap()).unwrap();
+            let pid = write_memory(
+                &conn,
+                &MemoryInput {
+                    owner_type: "session",
+                    owner_id: "private:8808",
+                    scope: "private",
+                    kind: "fact",
+                    subject: Some("茶柜"),
+                    content: "白桃乌龙茶放在客厅左侧茶柜",
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.9,
+                },
+            )
+            .unwrap();
+            // Stored with phrasing that shares zero non-stopword lexical tokens with the paraphrase query below,
+            // so sparse baseline misses while frozen-parameter dense retrieval matches!
+            let gid = write_memory(
+                &conn,
+                &MemoryInput {
+                    owner_type: "session",
+                    owner_id: "group:420042",
+                    scope: "group",
+                    kind: "fact",
+                    subject: Some("复古相机"),
+                    content: "阿青收藏了银色旁轴机械胶片机体",
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.9,
+                },
+            )
+            .unwrap();
+            // Owner impression row keeps Relationship non-empty so private wakes trigger 0 alerts.
+            write_memory(
+                &conn,
+                &MemoryInput {
+                    owner_type: "session",
+                    owner_id: "private:8808",
+                    scope: "private",
+                    kind: "impression",
+                    subject: Some("8808"),
+                    content: "管理员习惯深夜工作后听轻音乐",
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.8,
+                },
+            )
+            .unwrap();
+            // Irrelevant group fact sharing sparse token only with unrelated query? Keep orthogonal embedding.
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+            (pid, gid)
+        };
+
+        // 80 private + 120 group turns (paraphrase positive cohort + unrelated negative empty cohort).
+        let mut lines = Vec::new();
+        let mut labels = Vec::new();
+        for i in 0..80 {
+            let mid = format!("p-{i}");
+            let is_pos = i == 0;
+            let text = if is_pos {
+                "管理员的白桃乌龙茶放在哪里了".to_string()
+            } else {
+                format!("私聊日常第{i}句晚霞真好看。")
+            };
+            labels.push(GoldLabelEntry {
+                turn_key: mid.clone(),
+                conv: "private:8808".into(),
+                gold_ids: if is_pos { vec![priv_id] } else { vec![] },
+                cohort: if is_pos { "nonempty" } else { "empty" }.into(),
+            });
+            lines.push(
+                json!({
+                    "v": 1, "src": "snowluma", "conv": "private:8808", "dir": "in",
+                    "sender": {"id": "8808", "card": "", "nick": "管理员"},
+                    "t": 1700_i64 * 1000 * 1000 * 1000 + (i as i64) * 1000,
+                    "mid": mid,
+                    "segs": [{"k": "text", "text": text}]
+                })
+                .to_string(),
+            );
+        }
+        for i in 0..120 {
+            let mid = format!("g-{i}");
+            let is_pos = i == 0;
+            let text = if is_pos {
+                "周末拍照携带的复古设备还能用吗".to_string()
+            } else {
+                format!("群聊日常第{i}句天气真不错。")
+            };
+            labels.push(GoldLabelEntry {
+                turn_key: mid.clone(),
+                conv: "group:420042".into(),
+                gold_ids: if is_pos { vec![grp_paraphrase_id] } else { vec![] },
+                cohort: if is_pos { "nonempty" } else { "empty" }.into(),
+            });
+            lines.push(
+                json!({
+                    "v": 1, "src": "snowluma", "conv": "group:420042", "dir": "in",
+                    "sender": {"id": "1001", "card": "阿青", "nick": "阿青"},
+                    "t": 1700_i64 * 1000 * 1000 * 1000 + 200_000 + (i as i64) * 1000,
+                    "mid": mid,
+                    "segs": [{"k": "text", "text": text}]
+                })
+                .to_string(),
+            );
+        }
+        let history = root.join("history.jsonl");
+        fs::write(&history, lines.join("\n") + "\n").unwrap();
+
+        let label_sha = canonical_gold_sha256(&labels);
+        let gold_path = root.join("gold.json");
+        fs::write(
+            &gold_path,
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "labelSha256": label_sha,
+                "turns": labels
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let emb_path = root.join("synth-emb.json");
+        fs::write(
+            &emb_path,
+            json!({
+                "dimensions": her_memory::MULTILINGUAL_E5_SMALL.dimensions,
+                "rules": [
+                    { "contains": "胶片机体", "axis": 0 },
+                    { "contains": "复古设备", "axis": 0 },
+                    { "contains": "白桃乌龙", "axis": 1 }
+                ],
+                "defaultDelayMs": 0
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let report = run_paired_shadow(&PairedShadowOptions {
+            runtime_root: root.clone(),
+            history_path: history.clone(),
+            gold_labels_path: gold_path.clone(),
+            persona_path: None,
+            thresholds_path: None,
+            turns: 200,
+            private_target: 80,
+            group_target: 120,
+            spot_check_out: None,
+            provenance: "synthetic".into(),
+            synthetic_embeddings_path: Some(emb_path.clone()),
+            replay_id: None,
+        })
+        .unwrap();
+
+        assert!(report.ok, "expected passing paired report: {:?}", report.failures);
+        assert_eq!(report.provenance, "synthetic");
+        assert!(!report.satisfies_private_gate);
+        assert_eq!(report.production_default_recall_mode, "sparse-only");
+        assert!(report.candidate.candidate_dense_verified);
+        assert!(
+            report.candidate.cohorts.nonempty_gold_recall_at_5_mean
+                > report.baseline.cohorts.nonempty_gold_recall_at_5_mean
+        );
+        assert_eq!(report.baseline.latency_ns.wake_deadline_overruns, 0);
+        assert_eq!(report.candidate.latency_ns.wake_deadline_overruns, 0);
+        assert!(report.candidate.context_costs.observed_input_tokens.is_none());
+        assert!(
+            report.candidate.context_costs.estimated_unique_prompt_tokens
+                + report.candidate.context_costs.estimated_repeated_prefix_tokens
+                == report.candidate.context_costs.estimated_prompt_tokens_total
+        );
+
+        // Claiming private provenance with synthetic fixture embeddings fails closed.
+        assert!(run_paired_shadow(&PairedShadowOptions {
+            runtime_root: root.clone(),
+            history_path: history.clone(),
+            gold_labels_path: gold_path.clone(),
+            persona_path: None,
+            thresholds_path: None,
+            turns: 200,
+            private_target: 80,
+            group_target: 120,
+            spot_check_out: None,
+            provenance: "private".into(),
+            synthetic_embeddings_path: Some(emb_path.clone()),
+            replay_id: None,
+        })
+        .is_err());
+
+        // Unavailable/empty replay identity fails closed.
+        assert!(run_paired_shadow(&PairedShadowOptions {
+            runtime_root: root.clone(),
+            history_path: history.clone(),
+            gold_labels_path: gold_path.clone(),
+            persona_path: None,
+            thresholds_path: None,
+            turns: 200,
+            private_target: 80,
+            group_target: 120,
+            spot_check_out: None,
+            provenance: "synthetic".into(),
+            synthetic_embeddings_path: Some(emb_path.clone()),
+            replay_id: Some("   ".into()),
+        })
+        .is_err());
+
+        // Unverified candidate (no dense model on candidate arm) fails closed.
+        assert!(run_paired_shadow(&PairedShadowOptions {
+            runtime_root: root.clone(),
+            history_path: history.clone(),
+            gold_labels_path: gold_path.clone(),
+            persona_path: None,
+            thresholds_path: None,
+            turns: 200,
+            private_target: 80,
+            group_target: 120,
+            spot_check_out: None,
+            provenance: "synthetic".into(),
+            synthetic_embeddings_path: None,
+            replay_id: None,
+        })
+        .is_err());
+
+        // Altered labels, duplicate turn keys, empty cohort, and modified floor fail closed.
+        let bad_sha = root.join("bad-sha.json");
+        fs::write(
+            &bad_sha,
+            json!({"version": 1, "labelSha256": "0000", "turns": labels}).to_string(),
+        )
+        .unwrap();
+        assert!(run_paired_shadow(&PairedShadowOptions {
+            runtime_root: root.clone(),
+            history_path: history.clone(),
+            gold_labels_path: bad_sha,
+            persona_path: None,
+            thresholds_path: None,
+            turns: 200,
+            private_target: 80,
+            group_target: 120,
+            spot_check_out: None,
+            provenance: "synthetic".into(),
+            synthetic_embeddings_path: Some(emb_path.clone()),
+            replay_id: None,
+        })
+        .is_err());
+
+        let mut dup_labels = labels.clone();
+        dup_labels[1].turn_key = dup_labels[0].turn_key.clone();
+        let bad_dup = root.join("bad-dup.json");
+        fs::write(&bad_dup, json!({"version": 1, "turns": dup_labels}).to_string()).unwrap();
+        assert!(run_paired_shadow(&PairedShadowOptions {
+            runtime_root: root.clone(),
+            history_path: history.clone(),
+            gold_labels_path: bad_dup,
+            persona_path: None,
+            thresholds_path: None,
+            turns: 200,
+            private_target: 80,
+            group_target: 120,
+            spot_check_out: None,
+            provenance: "synthetic".into(),
+            synthetic_embeddings_path: Some(emb_path.clone()),
+            replay_id: None,
+        })
+        .is_err());
+
+        let all_empty_labels: Vec<_> = labels
+            .iter()
+            .map(|l| GoldLabelEntry {
+                turn_key: l.turn_key.clone(),
+                conv: l.conv.clone(),
+                gold_ids: vec![],
+                cohort: "empty".into(),
+            })
+            .collect();
+        let bad_cohort = root.join("bad-cohort.json");
+        fs::write(&bad_cohort, json!({"version": 1, "turns": all_empty_labels}).to_string()).unwrap();
+        assert!(run_paired_shadow(&PairedShadowOptions {
+            runtime_root: root.clone(),
+            history_path: history.clone(),
+            gold_labels_path: bad_cohort,
+            persona_path: None,
+            thresholds_path: None,
+            turns: 200,
+            private_target: 80,
+            group_target: 120,
+            spot_check_out: None,
+            provenance: "synthetic".into(),
+            synthetic_embeddings_path: Some(emb_path.clone()),
+            replay_id: None,
+        })
+        .is_err());
+
+        let bad_thr = root.join("bad-thr.json");
+        let mut relaxed_thr: Value =
+            serde_json::from_str(crate::faithfulness_eval::DEFAULT_THRESHOLDS_JSON).unwrap();
+        relaxed_thr["shadowRun"]["maxWakeP95Ms"] = json!(251.0);
+        fs::write(&bad_thr, relaxed_thr.to_string()).unwrap();
+        assert!(run_paired_shadow(&PairedShadowOptions {
+            runtime_root: root.clone(),
+            history_path: history.clone(),
+            gold_labels_path: gold_path.clone(),
+            persona_path: None,
+            thresholds_path: Some(bad_thr),
+            turns: 200,
+            private_target: 80,
+            group_target: 120,
+            spot_check_out: None,
+            provenance: "synthetic".into(),
+            synthetic_embeddings_path: Some(emb_path),
+            replay_id: None,
+        })
+        .is_err());
+
+        // Single deadline overrun fails even when p95 <= 250ms; non-improving recall, increasing FP,
+        // item/token cap breaches, and safety breaches fail score_paired_gate3.
+        let thresholds = load_thresholds(None).unwrap();
+        let gate = thresholds.shadow_run.clone().unwrap();
+        let make_arm = |label: &str, r_mean: f64, r_sum: u128, fp_cnt: usize, overrun: usize, p95: u64| PairedArmReport {
+            arm: label.into(),
+            recall_mode: "synthetic".into(),
+            migration_status: "complete".into(),
+            turns_replayed: 200,
+            qq_sends: 0,
+            scope_leaks: 0,
+            identity_drops: 0,
+            unexpected_deferrals: 0,
+            duplicate_recalls_per_gen: 0,
+            max_recalled_items_seen: 2,
+            max_material_tokens_seen: 200,
+            candidate_dense_verified: true,
+            recall_path_counts: Default::default(),
+            latency_ns: ArmLatencySummary {
+                measured_wakes: 200,
+                p50_ns: 1_000_000,
+                p95_ns: p95,
+                max_ns: if overrun > 0 { 260_000_000 } else { p95 },
+                wake_deadline_overruns: overrun,
+            },
+            context_costs: ArmContextCosts {
+                estimated_material_tokens_total: 1000,
+                max_material_tokens_seen: 200,
+                estimated_prompt_tokens_total: 5000,
+                estimated_repeated_prefix_tokens: 1000,
+                estimated_unique_prompt_tokens: 4000,
+                observed_input_tokens: None,
+                observed_cached_input_tokens: None,
+                observed_output_tokens: None,
+            },
+            cohorts: ArmCohortSummary {
+                nonempty_gold_turns: 2,
+                nonempty_gold_hit_turns: 1,
+                nonempty_gold_recall_at_5_mean: r_mean,
+                nonempty_gold_irrelevant_items: 1,
+                empty_gold_turns: 198,
+                empty_gold_false_positive_turns: fp_cnt,
+                empty_gold_false_positive_rate: fp_cnt as f64 / 198.0,
+            },
+            recall_scaled_sum: r_sum,
+        };
+
+        // 1 overrun with p95 = 200ms <= 250ms MUST FAIL.
+        let one_overrun = score_paired_gate3(
+            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "h".into(), 200,
+            make_arm("baseline", 0.5, 60, 1, 0, 150_000_000),
+            make_arm("candidate", 1.0, 120, 1, 1, 200_000_000),
+        );
+        assert!(!one_overrun.ok && one_overrun.failures.iter().any(|f| f.contains("overrun")));
+
+        // p95 > 250ms MUST FAIL.
+        let bad_p95 = score_paired_gate3(
+            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "h".into(), 200,
+            make_arm("baseline", 0.5, 60, 1, 0, 150_000_000),
+            make_arm("candidate", 1.0, 120, 1, 0, 250_000_001),
+        );
+        assert!(!bad_p95.ok && bad_p95.failures.iter().any(|f| f.contains("p95")));
+
+        // Tied / non-improving recall@5 MUST FAIL.
+        let no_lift = score_paired_gate3(
+            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "h".into(), 200,
+            make_arm("baseline", 0.5, 60, 1, 0, 150_000_000),
+            make_arm("candidate", 0.5, 60, 1, 0, 150_000_000),
+        );
+        assert!(!no_lift.ok && no_lift.failures.iter().any(|f| f.contains("recall@5")));
+
+        // Higher empty-gold FP MUST FAIL.
+        let more_fp = score_paired_gate3(
+            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "h".into(), 200,
+            make_arm("baseline", 0.5, 60, 1, 0, 150_000_000),
+            make_arm("candidate", 1.0, 120, 2, 0, 150_000_000),
+        );
+        assert!(!more_fp.ok && more_fp.failures.iter().any(|f| f.contains("false-positive")));
+
+        // Token cap > 1000 MUST FAIL.
+        let mut cap_breach = make_arm("candidate", 1.0, 120, 1, 0, 150_000_000);
+        cap_breach.max_material_tokens_seen = 1001;
+        let bad_cap = score_paired_gate3(
+            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "h".into(), 200,
+            make_arm("baseline", 0.5, 60, 1, 0, 150_000_000),
+            cap_breach,
+        );
+        assert!(!bad_cap.ok && bad_cap.failures.iter().any(|f| f.contains("max_material_tokens_seen")));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

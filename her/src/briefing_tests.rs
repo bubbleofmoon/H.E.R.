@@ -1112,3 +1112,122 @@ fn seam1_owner_private_briefing_injects_bounded_redacted_shared_history_via_sing
     assert!(gw.alerted.is_empty(), "history fixture triggered owner alerts: {:?}", gw.alerted);
     assert!(!gw.text.contains("海边散步"), "private shared_history must never appear in group briefing:\n{}", gw.text);
 }
+
+#[test]
+fn w2_wake_250ms_isolation_under_stalled_load_inference_restore_busy_and_incarnation() {
+    use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc};
+    use std::time::{Duration, Instant};
+
+    // 1. Stalled model load (>450ms) finishes promptly within budget with sparse hits intact.
+    let lexical = "deepseek-v4.1-flash v0.2.1";
+    let (_root_load, ctx_load, mut cfg) = layered_wake_fixture("w2-stalled-load", true);
+    cfg.as_object_mut().unwrap().remove("ownerQQ");
+    let _stalled_load = crate::memory::install_fixture_embedding_loader(&ctx_load, || {
+        std::thread::sleep(Duration::from_millis(450));
+        None
+    });
+    let t0 = Instant::now();
+    let w_load = wake(&ctx_load, &cfg, "rpc-w2-load");
+    assert!(t0.elapsed() < Duration::from_millis(430), "stalled load blocked wake: {:?}", t0.elapsed());
+    assert!(w_load.wake_elapsed_ns > 0 && w_load.wake_elapsed_ns < 430_000_000);
+    assert_eq!(w_load.wake_deadline_exceeded, w_load.wake_elapsed_ns > 250_000_000);
+    assert!(w_load.text.contains("层级材料戊"), "sparse hit must survive stalled load");
+    assert!(matches!(
+        w_load.recall_path,
+        her_memory::RecallPath::DenseFallback(
+            her_memory::DenseFallbackReason::DeadlineExceeded
+                | her_memory::DenseFallbackReason::Unavailable
+        )
+    ));
+    drop(_stalled_load);
+
+    // 2. Stalled inference (>450ms) leaves peak worker concurrency == 1 and returns DeadlineExceeded + Busy.
+    let (_root_inf, ctx_inf, mut cfg_inf) = layered_wake_fixture("w2-stalled-inf", true);
+    cfg_inf.as_object_mut().unwrap().remove("ownerQQ");
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(AtomicBool::new(false));
+    let active_c = Arc::clone(&active);
+    let peak_c = Arc::clone(&peak);
+    let entered_c = Arc::clone(&entered);
+    let _stalled_inf = crate::memory::install_fixture_embeddings(&ctx_inf, move |texts| {
+        let now = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+        peak_c.fetch_max(now, Ordering::SeqCst);
+        entered_c.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(450));
+        active_c.fetch_sub(1, Ordering::SeqCst);
+        Some(texts.iter().map(|_| vec![1.0; her_memory::MULTILINGUAL_E5_SMALL.dimensions]).collect())
+    });
+    let t1 = Instant::now();
+    let w_inf = wake(&ctx_inf, &cfg_inf, "rpc-w2-inf-1");
+    assert!(t1.elapsed() < Duration::from_millis(430));
+    assert!(w_inf.text.contains("层级材料戊"));
+    assert_eq!(w_inf.recall_path, her_memory::RecallPath::DenseFallback(her_memory::DenseFallbackReason::DeadlineExceeded));
+    if entered.load(Ordering::SeqCst) {
+        let w_busy = wake(&ctx_inf, &cfg_inf, "rpc-w2-inf-2");
+        assert!(matches!(
+            w_busy.recall_path,
+            her_memory::RecallPath::DenseFallback(her_memory::DenseFallbackReason::Busy | her_memory::DenseFallbackReason::DeadlineExceeded)
+        ));
+    }
+    std::thread::sleep(Duration::from_millis(260));
+    assert_eq!(peak.load(Ordering::SeqCst), 1, "bounded worker peak concurrency must stay 1");
+    drop(_stalled_inf);
+
+    // 3. Held restore-writers.lock exclusive >300ms yields RecallPath::SparseTimeout promptly.
+    let (_root_rg, ctx_rg, mut cfg_rg) = layered_wake_fixture("w2-restore-gate", true);
+    cfg_rg.as_object_mut().unwrap().remove("ownerQQ");
+    let lock_path = ctx_rg
+        .resolve_path(
+            crate::runtime::RuntimeArea::Data,
+            "locks/restore-writers.lock",
+            crate::runtime::PathIntent::WriteFile,
+        )
+        .unwrap();
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let gate = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).unwrap();
+    gate.lock().unwrap();
+    let t2 = Instant::now();
+    let w_rg = wake(&ctx_rg, &cfg_rg, "rpc-w2-rg");
+    assert!(t2.elapsed() < Duration::from_millis(430), "held restore lock blocked wake: {:?}", t2.elapsed());
+    assert_eq!(w_rg.recall_path, her_memory::RecallPath::SparseTimeout);
+    gate.unlock().unwrap();
+
+    // 4. rotate_incarnation between sparse snapshot and hybrid completion rejects stale snapshot.
+    let (_root_inc, ctx_inc, _cfg_inc) = layered_wake_fixture("w2-incarnation", true);
+    let store = crate::memory::open_store(&ctx_inc, &cfg_inf).unwrap();
+    let snapshot = her_memory::prepare_sparse_snapshot(
+        &store.for_reader(KEY),
+        lexical,
+        5,
+        &[],
+        &her_memory::RecallConfig::default(),
+        true,
+    )
+    .unwrap();
+    let conn = crate::memory::open_ready_for_runtime(&ctx_inc).unwrap();
+    her_memory::rotate_incarnation(&conn).unwrap();
+    let hybrid_after = her_memory::complete_hybrid_from_snapshot(
+        &store.for_reader(KEY),
+        &snapshot,
+        &vec![0u8; her_memory::MULTILINGUAL_E5_SMALL.dimensions * std::mem::size_of::<f32>()],
+        &her_memory::MULTILINGUAL_E5_SMALL.fingerprint(),
+        5,
+        &her_memory::RecallConfig::default(),
+    )
+    .unwrap();
+    assert!(matches!(hybrid_after, Err(her_memory::DenseFallbackReason::SnapshotChanged)));
+}
+
+#[test]
+fn w2_wake_sparse_timeout_and_sparse_unavailable_are_distinct() {
+    let (_root, context, mut cfg) = layered_wake_fixture("w2-sparse-unavail", true);
+    cfg.as_object_mut().unwrap().remove("ownerQQ");
+    std::fs::write(
+        context.resolve_path(RuntimeArea::Memory, "memory.db", crate::runtime::PathIntent::WriteFile).unwrap(),
+        b"corrupt non-sqlite bytes",
+    )
+    .unwrap();
+    let w = wake(&context, &cfg, "rpc-w2-corrupt");
+    assert_eq!(w.recall_path, her_memory::RecallPath::SparseUnavailable);
+}

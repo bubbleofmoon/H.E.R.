@@ -2,7 +2,12 @@
 //! (`#584` Gate 2, `#601`). Both `her-memory` calibration and `her` threshold loading share this
 //! single definition so missing, malformed, or relaxed floors fail closed identically everywhere.
 
-use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use serde::{
+    de::{self, MapAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 
 pub const GATE2_MIN_LONGMEMEVAL_RECALL_AT_5_GAIN_PP: f64 = 2.0;
 pub const GATE2_MAX_LONGMEMEVAL_EXTRA_ABSTENTION_FP: usize = 0;
@@ -10,14 +15,146 @@ pub const GATE2_MIN_ZH_PARAPHRASE_RECALL_AT_5: f64 = 0.80;
 pub const GATE2_MAX_ZH_HARD_NEGATIVE_FP_RATE: f64 = 0.25;
 pub const GATE2_MAX_SINGLE_QUERY_CPU_P95_MS: f64 = 25.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// Converts a finite positive millisecond threshold to exact integer nanoseconds (`1 ms = 1_000_000 ns`),
+/// rejecting values whose canonical decimal representation requires sub-nanosecond precision.
+pub fn decimal_ms_to_ns(ms: f64) -> Result<u64, String> {
+    if !ms.is_finite() || ms <= 0.0 {
+        return Err(format!("invalid maxSingleQueryCpuP95Ms: {ms}"));
+    }
+    let repr = ms.to_string();
+    if repr.contains(['e', 'E']) {
+        return Err(format!(
+            "unsupported scientific notation for maxSingleQueryCpuP95Ms: {repr}"
+        ));
+    }
+    let (int_str, frac_str) = match repr.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (repr.as_str(), ""),
+    };
+    if frac_str.len() > 6 {
+        return Err(format!(
+            "unsupported sub-nanosecond precision in maxSingleQueryCpuP95Ms: {repr}"
+        ));
+    }
+    let int_part: u64 = int_str
+        .parse()
+        .map_err(|_| format!("invalid maxSingleQueryCpuP95Ms integer part: {repr}"))?;
+    let mut frac_padded = String::from(frac_str);
+    while frac_padded.len() < 6 {
+        frac_padded.push('0');
+    }
+    let frac_ns: u64 = frac_padded
+        .parse()
+        .map_err(|_| format!("invalid maxSingleQueryCpuP95Ms fractional part: {repr}"))?;
+    int_part
+        .checked_mul(1_000_000)
+        .and_then(|base| base.checked_add(frac_ns))
+        .ok_or_else(|| format!("maxSingleQueryCpuP95Ms overflow: {repr}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Gate2Thresholds {
     pub min_longmemeval_recall_at_5_gain_pp: f64,
     pub max_longmemeval_extra_abstention_fp: usize,
     pub min_zh_paraphrase_recall_at_5: f64,
     pub max_zh_hard_negative_fp_rate: f64,
     pub max_single_query_cpu_p95_ms: f64,
+}
+
+impl<'de> Deserialize<'de> for Gate2Thresholds {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Gate2ThresholdsVisitor;
+
+        impl<'de> Visitor<'de> for Gate2ThresholdsVisitor {
+            type Value = Gate2Thresholds;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object defining Gate2Thresholds")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Gate2Thresholds, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut min_gain: Option<f64> = None;
+                let mut max_extra_fp: Option<usize> = None;
+                let mut min_zh_recall: Option<f64> = None;
+                let mut max_zh_fp: Option<f64> = None;
+                let mut max_p95_ms: Option<f64> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "minLongmemevalRecallAt5GainPp" => {
+                            if min_gain.is_some() {
+                                return Err(de::Error::duplicate_field(
+                                    "minLongmemevalRecallAt5GainPp",
+                                ));
+                            }
+                            min_gain = Some(map.next_value()?);
+                        }
+                        "maxLongmemevalExtraAbstentionFp" => {
+                            if max_extra_fp.is_some() {
+                                return Err(de::Error::duplicate_field(
+                                    "maxLongmemevalExtraAbstentionFp",
+                                ));
+                            }
+                            max_extra_fp = Some(map.next_value()?);
+                        }
+                        "minZhParaphraseRecallAt5" => {
+                            if min_zh_recall.is_some() {
+                                return Err(de::Error::duplicate_field("minZhParaphraseRecallAt5"));
+                            }
+                            min_zh_recall = Some(map.next_value()?);
+                        }
+                        "maxZhHardNegativeFpRate" => {
+                            if max_zh_fp.is_some() {
+                                return Err(de::Error::duplicate_field("maxZhHardNegativeFpRate"));
+                            }
+                            max_zh_fp = Some(map.next_value()?);
+                        }
+                        "maxSingleQueryCpuP95Ms" => {
+                            if max_p95_ms.is_some() {
+                                return Err(de::Error::duplicate_field("maxSingleQueryCpuP95Ms"));
+                            }
+                            max_p95_ms = Some(map.next_value()?);
+                        }
+                        other => {
+                            return Err(de::Error::unknown_field(
+                                other,
+                                &[
+                                    "minLongmemevalRecallAt5GainPp",
+                                    "maxLongmemevalExtraAbstentionFp",
+                                    "minZhParaphraseRecallAt5",
+                                    "maxZhHardNegativeFpRate",
+                                    "maxSingleQueryCpuP95Ms",
+                                ],
+                            ));
+                        }
+                    }
+                }
+
+                Ok(Gate2Thresholds {
+                    min_longmemeval_recall_at_5_gain_pp: min_gain
+                        .ok_or_else(|| de::Error::missing_field("minLongmemevalRecallAt5GainPp"))?,
+                    max_longmemeval_extra_abstention_fp: max_extra_fp.ok_or_else(|| {
+                        de::Error::missing_field("maxLongmemevalExtraAbstentionFp")
+                    })?,
+                    min_zh_paraphrase_recall_at_5: min_zh_recall
+                        .ok_or_else(|| de::Error::missing_field("minZhParaphraseRecallAt5"))?,
+                    max_zh_hard_negative_fp_rate: max_zh_fp
+                        .ok_or_else(|| de::Error::missing_field("maxZhHardNegativeFpRate"))?,
+                    max_single_query_cpu_p95_ms: max_p95_ms
+                        .ok_or_else(|| de::Error::missing_field("maxSingleQueryCpuP95Ms"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(Gate2ThresholdsVisitor)
+    }
 }
 
 impl Gate2Thresholds {
@@ -29,7 +166,12 @@ impl Gate2Thresholds {
         max_single_query_cpu_p95_ms: GATE2_MAX_SINGLE_QUERY_CPU_P95_MS,
     };
 
-    /// Rejects non-finite, out-of-range, or relaxed floors (even in custom threshold files).
+    /// Exact integer nanosecond limit derived from `max_single_query_cpu_p95_ms`.
+    pub fn max_single_query_cpu_p95_ns(&self) -> Result<u64, String> {
+        decimal_ms_to_ns(self.max_single_query_cpu_p95_ms)
+    }
+
+    /// Rejects non-finite, out-of-range, sub-nanosecond-precision, or relaxed floors (even in custom threshold files).
     pub fn validate(&self) -> Result<(), String> {
         let gain = self.min_longmemeval_recall_at_5_gain_pp;
         if !gain.is_finite() || gain <= 0.0 || gain > 100.0 {
@@ -77,14 +219,52 @@ impl Gate2Thresholds {
                 "relaxed maxSingleQueryCpuP95Ms {p95_ms} > {GATE2_MAX_SINGLE_QUERY_CPU_P95_MS}"
             ));
         }
+        let _ = decimal_ms_to_ns(p95_ms)?;
 
         Ok(())
     }
 }
 
-#[derive(Deserialize)]
 struct Gate2Document {
     gate2: Gate2Thresholds,
+}
+
+impl<'de> Deserialize<'de> for Gate2Document {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Gate2DocumentVisitor;
+
+        impl<'de> Visitor<'de> for Gate2DocumentVisitor {
+            type Value = Gate2Document;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object containing a \"gate2\" section")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Gate2Document, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut gate2: Option<Gate2Thresholds> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "gate2" {
+                        if gate2.is_some() {
+                            return Err(de::Error::duplicate_field("gate2"));
+                        }
+                        gate2 = Some(map.next_value()?);
+                    } else {
+                        let _: de::IgnoredAny = map.next_value()?;
+                    }
+                }
+                let gate2 = gate2.ok_or_else(|| de::Error::missing_field("gate2"))?;
+                Ok(Gate2Document { gate2 })
+            }
+        }
+
+        deserializer.deserialize_map(Gate2DocumentVisitor)
+    }
 }
 
 /// Parses and validates the required `"gate2"` object directly via typed serde so duplicate
@@ -234,5 +414,35 @@ mod tests {
             load_gate2_thresholds_json(dup_inner).is_err(),
             "repeated inner key inside gate2 must fail closed"
         );
+    }
+
+    #[test]
+    fn w2_gate2_rejects_positional_arrays_and_sub_ns_latency_precision() {
+        for (label, doc) in [
+            (
+                "nested positional array",
+                r#"{"gate2":[2.0,0,0.8,0.25,25.0]}"#,
+            ),
+            ("top-level positional array", r#"[[2.0,0,0.8,0.25,25.0]]"#),
+            (
+                "sub-nanosecond latency precision",
+                concat!(
+                    r#"{"gate2":{"minLongmemevalRecallAt5GainPp":2.0,"maxLongmemevalExtraAbstentionFp":0,"#,
+                    r#""minZhParaphraseRecallAt5":0.8,"maxZhHardNegativeFpRate":0.25,"maxSingleQueryCpuP95Ms":8.000"#,
+                    r#"0001}}"#
+                ),
+            ),
+        ] {
+            assert!(
+                load_gate2_thresholds_json(doc).is_err(),
+                "{label} must be rejected"
+            );
+        }
+
+        let exact = load_gate2_thresholds_json(
+            r#"{"gate2":{"minLongmemevalRecallAt5GainPp":2.0,"maxLongmemevalExtraAbstentionFp":0,"minZhParaphraseRecallAt5":0.8,"maxZhHardNegativeFpRate":0.25,"maxSingleQueryCpuP95Ms":8.001}}"#,
+        )
+        .unwrap();
+        assert_eq!(exact.max_single_query_cpu_p95_ns().unwrap(), 8_001_000);
     }
 }

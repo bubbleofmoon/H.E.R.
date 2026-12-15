@@ -524,6 +524,7 @@ fn prepare_round_for_transcript(messages: Vec<ChatMessage>) -> Vec<ChatMessage> 
                             serde_json::from_value::<PromptSource>(meta.data["source"].clone())
                         {
                             chat_prompt.clear_prefix();
+                            chat_prompt.material.clear();
                             if let Ok(value) = serde_json::to_value(PromptSource::Chat(chat_prompt)) {
                                 meta.data["source"] = value;
                             }

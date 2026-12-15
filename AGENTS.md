@@ -40,6 +40,7 @@ Keep files used by the Rust runtime, build, tests, CI or agent workflow; memory 
 - `docs/adr/0001-cleanup-retention.md`: Repository retention.
 - `docs/adr/0002-public-repo-polyform-noncommercial.md`: Public development repo, vault and license.
 - `docs/adr/0011-gpl-3-0-license.md`: GPL-3.0 license adoption.
+- `docs/adr/README.md`: Architecture Decision Records index.
 - `docs/agents/coordinator.md`: Coordinator workflow, review gates and GitHub API budget.
 - `docs/agents/issue-tracker.md`: GitHub Issues, claims, the scanned-text rule (published text versus numeric relation and state operations), wayfinding operations and ready queries.
 - `docs/agents/implementer-protocol.md`: Subagent worker context, evidence and reports.

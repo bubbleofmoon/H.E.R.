@@ -3,7 +3,10 @@ use std::{
     collections::HashMap,
     panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, LazyLock, Mutex, PoisonError, TryLockError},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc, Arc, LazyLock, Mutex, OnceLock, PoisonError,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -70,6 +73,48 @@ pub struct DenseModel {
     runner: Arc<ModelRunner>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenseUnavailableReason {
+    Busy,
+    DeadlineExceeded,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchEncodeResult {
+    Encoded {
+        fingerprint: [u8; 32],
+        vectors: Vec<Vec<u8>>,
+    },
+    DeferredBusy,
+    Unavailable,
+}
+
+pub struct PendingQueryEmbed {
+    req_id: u64,
+    rx: mpsc::Receiver<(u64, Option<([u8; 32], Vec<u8>)>)>,
+    latest_req_id: Arc<AtomicU64>,
+    _demand: LiveDemandGuard,
+}
+
+impl PendingQueryEmbed {
+    /// Waits for the single-query embedding until `deadline` without holding any store or restore
+    /// lock. Expired or superseded answers are discarded; the worker retains its admission permit
+    /// until the native inference call actually finishes.
+    pub fn recv_before(
+        &self,
+        deadline: Instant,
+    ) -> Result<([u8; 32], Vec<u8>), DenseUnavailableReason> {
+        let Some((req_id, payload)) = receive_before(&self.rx, deadline) else {
+            return Err(DenseUnavailableReason::DeadlineExceeded);
+        };
+        if req_id != self.req_id || self.latest_req_id.load(Ordering::Acquire) != self.req_id {
+            return Err(DenseUnavailableReason::DeadlineExceeded);
+        }
+        payload.ok_or(DenseUnavailableReason::Unavailable)
+    }
+}
+
 impl DenseModel {
     /// Select a model on the same single-worker inference runner.
     pub fn with_spec(&self, spec: DenseModelSpec) -> Self {
@@ -101,36 +146,89 @@ impl DenseModel {
         }
     }
 
-    /// Encode a batch of texts outside any SQLite transaction for background migration.
+    /// Access the selected embedding model specification.
+    pub fn spec(&self) -> &DenseModelSpec {
+        &self.spec
+    }
+
+    /// Returns true while the single bounded worker holds an active inference or load permit.
+    pub fn is_busy(&self) -> bool {
+        self.runner.busy.load(Ordering::Acquire)
+    }
+
+    /// Non-blocking single-query admission for the 250 ms Wake path. Never runs backfill on the
+    /// Wake return path and never spawns a thread per timeout.
+    pub fn try_start_query(
+        &self,
+        resources: Arc<dyn ModelResources>,
+        query: String,
+        deadline: Instant,
+    ) -> Result<PendingQueryEmbed, DenseUnavailableReason> {
+        self.runner
+            .try_start_query(self.spec.clone(), resources, query, deadline)
+    }
+
+    /// Interruptible batch encoding for background migration, strictly outside SQLite and restore
+    /// locks. Defers promptly without marking unavailable when live queries demand the worker.
+    pub fn encode_batch_interruptible(
+        &self,
+        resources: &dyn ModelResources,
+        texts: &[String],
+        stop: &AtomicBool,
+    ) -> BatchEncodeResult {
+        if stop.load(Ordering::Acquire) || self.runner.live_demand.load(Ordering::Acquire) > 0 {
+            return BatchEncodeResult::DeferredBusy;
+        }
+        let Some(_permit) = self.runner.try_acquire_permit() else {
+            return BatchEncodeResult::DeferredBusy;
+        };
+        let mut state = self
+            .runner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(model) = state.model(&self.spec, resources, &*self.runner.load) else {
+            return BatchEncodeResult::Unavailable;
+        };
+        let fingerprint = model.fingerprint;
+        let mut vectors = Vec::with_capacity(texts.len());
+        for text in texts {
+            if stop.load(Ordering::Acquire) || self.runner.live_demand.load(Ordering::Acquire) > 0 {
+                return BatchEncodeResult::DeferredBusy;
+            }
+            vectors
+                .push(encode_one(&self.spec, &mut model.embed, text.clone()).unwrap_or_default());
+        }
+        BatchEncodeResult::Encoded {
+            fingerprint,
+            vectors,
+        }
+    }
+
+    /// Encode a batch of texts outside any SQLite transaction for background migration or tests.
     /// Returns `None` if the local ONNX runtime or model weights are unavailable (or busy).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn encode_batch(
         &self,
         resources: &dyn ModelResources,
         texts: &[String],
     ) -> Option<([u8; 32], Vec<Vec<u8>>)> {
         let deadline = Instant::now() + Duration::from_millis(500);
-        let state = loop {
-            let attempt = match self.runner.state.try_lock() {
-                Ok(mut guard) => guard.take(),
-                Err(TryLockError::Poisoned(error)) => error.into_inner().take(),
-                Err(TryLockError::WouldBlock) => None,
-            };
-            if let Some(state) = attempt {
-                break state;
+        let _permit = loop {
+            if let Some(permit) = self.runner.try_acquire_permit() {
+                break permit;
             }
             if Instant::now() >= deadline {
                 return None;
             }
             thread::sleep(Duration::from_millis(10));
         };
-        let mut lease = ModelLease {
-            runner: Arc::clone(&self.runner),
-            state: Some(state),
-        };
-        let model = lease
+        let mut state = self
+            .runner
             .state
-            .as_mut()?
-            .model(&self.spec, resources, &*lease.runner.load)?;
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let model = state.model(&self.spec, resources, &*self.runner.load)?;
         let fingerprint = model.fingerprint;
         let mut vectors = Vec::with_capacity(texts.len());
         for text in texts {
@@ -247,26 +345,57 @@ impl ModelState {
     }
 }
 
-struct ModelRunner {
-    // This lock only transfers ownership of the model state. It is released before spawning,
-    // reading files, touching SQLite or waiting on a channel. None means one worker owns it.
-    state: Mutex<Option<ModelState>>,
-    load: Box<LoadModel>,
+struct PermitGuard {
+    busy: Arc<AtomicBool>,
 }
 
-struct ModelLease {
-    runner: Arc<ModelRunner>,
-    state: Option<ModelState>,
-}
-
-impl Drop for ModelLease {
+impl Drop for PermitGuard {
     fn drop(&mut self) {
-        *self
-            .runner
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = self.state.take();
+        self.busy.store(false, Ordering::Release);
     }
+}
+
+struct LiveDemandGuard {
+    live_demand: Arc<AtomicUsize>,
+}
+
+impl Drop for LiveDemandGuard {
+    fn drop(&mut self) {
+        self.live_demand.fetch_sub(1, Ordering::Release);
+    }
+}
+
+enum WorkerJob {
+    QueryOnly {
+        req_id: u64,
+        spec: DenseModelSpec,
+        resources: Arc<dyn ModelResources>,
+        query: String,
+        deadline: Instant,
+        reply: mpsc::SyncSender<(u64, Option<([u8; 32], Vec<u8>)>)>,
+        _permit: PermitGuard,
+    },
+    QueryAndBackfill {
+        spec: DenseModelSpec,
+        resources: Arc<dyn ModelResources>,
+        query: String,
+        deadline: Instant,
+        send_query: mpsc::SyncSender<([u8; 32], Vec<u8>)>,
+        receive_rows: mpsc::Receiver<Vec<String>>,
+        send_vector: mpsc::SyncSender<Vec<u8>>,
+        _permit: PermitGuard,
+    },
+}
+
+struct ModelRunner {
+    // Admission permit stays true until the worker finishes; timeouts never free it early.
+    busy: Arc<AtomicBool>,
+    live_demand: Arc<AtomicUsize>,
+    next_req_id: AtomicU64,
+    latest_req_id: Arc<AtomicU64>,
+    state: Arc<Mutex<ModelState>>,
+    load: Arc<LoadModel>,
+    worker: OnceLock<mpsc::SyncSender<WorkerJob>>,
 }
 
 struct Inference {
@@ -288,61 +417,178 @@ impl ModelRunner {
             + 'static,
     ) -> Self {
         Self {
-            state: Mutex::new(Some(ModelState::default())),
-            load: Box::new(load),
+            busy: Arc::new(AtomicBool::new(false)),
+            live_demand: Arc::new(AtomicUsize::new(0)),
+            next_req_id: AtomicU64::new(0),
+            latest_req_id: Arc::new(AtomicU64::new(0)),
+            state: Arc::new(Mutex::new(ModelState::default())),
+            load: Arc::new(load),
+            worker: OnceLock::new(),
         }
     }
 
+    fn try_acquire_permit(&self) -> Option<PermitGuard> {
+        self.busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| PermitGuard {
+                busy: Arc::clone(&self.busy),
+            })
+    }
+
+    fn worker_tx(&self) -> Option<&mpsc::SyncSender<WorkerJob>> {
+        if let Some(tx) = self.worker.get() {
+            return Some(tx);
+        }
+        let (tx, rx) = mpsc::sync_channel::<WorkerJob>(1);
+        let state = Arc::clone(&self.state);
+        let load = Arc::clone(&self.load);
+        let latest_req_id = Arc::clone(&self.latest_req_id);
+        let handle = thread::Builder::new()
+            .name("recall-dense-worker".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        WorkerJob::QueryOnly {
+                            req_id,
+                            spec,
+                            resources,
+                            query,
+                            deadline,
+                            reply,
+                            _permit,
+                        } => {
+                            let res = (|| {
+                                if Instant::now() >= deadline
+                                    || latest_req_id.load(Ordering::Acquire) != req_id
+                                {
+                                    return None;
+                                }
+                                let mut guard =
+                                    state.lock().unwrap_or_else(PoisonError::into_inner);
+                                let model = guard.model(&spec, &*resources, &*load)?;
+                                if Instant::now() >= deadline
+                                    || latest_req_id.load(Ordering::Acquire) != req_id
+                                {
+                                    return None;
+                                }
+                                let qv = encode_query(&spec, &mut model.embed, &query)?;
+                                Some((model.fingerprint, qv))
+                            })();
+                            let _ = reply.try_send((req_id, res));
+                        }
+                        WorkerJob::QueryAndBackfill {
+                            spec,
+                            resources,
+                            query,
+                            deadline,
+                            send_query,
+                            receive_rows,
+                            send_vector,
+                            _permit,
+                        } => {
+                            let _ = (|| {
+                                let mut guard =
+                                    state.lock().unwrap_or_else(PoisonError::into_inner);
+                                let model = guard.model(&spec, &*resources, &*load)?;
+                                if Instant::now() >= deadline {
+                                    return None;
+                                }
+                                let query_vector = encode_query(&spec, &mut model.embed, &query)?;
+                                send_query.send((model.fingerprint, query_vector)).ok()?;
+                                for text in receive_before(&receive_rows, deadline)? {
+                                    if Instant::now() >= deadline {
+                                        break;
+                                    }
+                                    let vector = encode_one(&spec, &mut model.embed, text)
+                                        .unwrap_or_default();
+                                    if Instant::now() >= deadline
+                                        || send_vector.send(vector).is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Some(())
+                            })();
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        let _ = handle;
+        let _ = self.worker.set(tx);
+        self.worker.get()
+    }
+
+    fn try_start_query(
+        &self,
+        spec: DenseModelSpec,
+        resources: Arc<dyn ModelResources>,
+        query: String,
+        deadline: Instant,
+    ) -> Result<PendingQueryEmbed, DenseUnavailableReason> {
+        self.live_demand.fetch_add(1, Ordering::AcqRel);
+        let demand = LiveDemandGuard {
+            live_demand: Arc::clone(&self.live_demand),
+        };
+        if Instant::now() >= deadline {
+            return Err(DenseUnavailableReason::DeadlineExceeded);
+        }
+        let Some(permit) = self.try_acquire_permit() else {
+            return Err(DenseUnavailableReason::Busy);
+        };
+        let Some(tx) = self.worker_tx() else {
+            drop(permit);
+            return Err(DenseUnavailableReason::Unavailable);
+        };
+        let req_id = self.next_req_id.fetch_add(1, Ordering::AcqRel) + 1;
+        self.latest_req_id.store(req_id, Ordering::Release);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if tx
+            .try_send(WorkerJob::QueryOnly {
+                req_id,
+                spec,
+                resources,
+                query,
+                deadline,
+                reply: reply_tx,
+                _permit: permit,
+            })
+            .is_err()
+        {
+            return Err(DenseUnavailableReason::Busy);
+        }
+        Ok(PendingQueryEmbed {
+            req_id,
+            rx: reply_rx,
+            latest_req_id: Arc::clone(&self.latest_req_id),
+            _demand: demand,
+        })
+    }
+
     fn start(
-        self: &Arc<Self>,
+        &self,
         spec: DenseModelSpec,
         resources: Arc<dyn ModelResources>,
         query: String,
         deadline: Instant,
     ) -> Option<Inference> {
-        let state = match self.state.try_lock() {
-            Ok(mut state) => state.take(),
-            Err(TryLockError::Poisoned(error)) => error.into_inner().take(),
-            Err(TryLockError::WouldBlock) => None,
-        }?;
-        let mut lease = ModelLease {
-            runner: Arc::clone(self),
-            state: Some(state),
-        };
-        let (send_query, receive_query) = mpsc::channel();
+        let permit = self.try_acquire_permit()?;
+        let tx = self.worker_tx()?;
+        let (send_query, receive_query) = mpsc::sync_channel(1);
         let (send_rows, receive_rows) = mpsc::channel::<Vec<String>>();
-        let (send_vector, receive_vector) = mpsc::channel();
-        thread::Builder::new()
-            .name("recall-inference".into())
-            .spawn(move || {
-                let _ = (|| {
-                    let model =
-                        lease
-                            .state
-                            .as_mut()?
-                            .model(&spec, &*resources, &*lease.runner.load)?;
-                    if Instant::now() >= deadline {
-                        return None;
-                    }
-                    let query_vector = encode_query(&spec, &mut model.embed, &query)?;
-                    send_query.send((model.fingerprint, query_vector)).ok()?;
-                    for text in receive_before(&receive_rows, deadline)? {
-                        if Instant::now() >= deadline {
-                            break;
-                        }
-                        // Empty blobs record failed rows for this model without entering ranking.
-                        let vector = encode_one(&spec, &mut model.embed, text).unwrap_or_default();
-                        if Instant::now() >= deadline || send_vector.send(vector).is_err() {
-                            break;
-                        }
-                    }
-                    Some(())
-                })();
-                // A completed wake can start another job as soon as either channel disconnects.
-                drop(lease);
-                drop((send_query, send_vector));
-            })
-            .ok()?;
+        let (send_vector, receive_vector) = mpsc::sync_channel(BACKFILL_BATCH.max(1));
+        tx.try_send(WorkerJob::QueryAndBackfill {
+            spec,
+            resources,
+            query,
+            deadline,
+            send_query,
+            receive_rows,
+            send_vector,
+            _permit: permit,
+        })
+        .ok()?;
         Some(Inference {
             query: receive_query,
             rows: send_rows,
@@ -410,6 +656,21 @@ impl Reader<'_> {
     }
 }
 
+pub(super) fn rank_cached_vector(
+    reader: &Reader<'_>,
+    query_vector: &[u8],
+    excluded: &str,
+    limit: usize,
+    model: &[u8],
+    ceiling: f64,
+) -> Option<Vec<DenseCandidate>> {
+    if !reader.conn.is_autocommit() {
+        return None;
+    }
+    register_sqlite_vec(reader.conn).ok()?;
+    rank_cached(reader, query_vector, excluded, limit, model, ceiling)
+}
+
 pub(super) fn rank_cached_probe(
     reader: &Reader<'_>,
     probe: &DenseProbe,
@@ -417,11 +678,7 @@ pub(super) fn rank_cached_probe(
     limit: usize,
     ceiling: f64,
 ) -> Option<Vec<DenseCandidate>> {
-    if !reader.conn.is_autocommit() {
-        return None;
-    }
-    register_sqlite_vec(reader.conn).ok()?;
-    rank_cached(
+    rank_cached_vector(
         reader,
         &probe.vector,
         excluded,
@@ -444,6 +701,7 @@ pub(super) fn rank_with_ceiling(
     let selected = semantic.model?;
     let spec = &selected.spec;
     let deadline = Instant::now().checked_add(spec.inference_budget)?;
+    let incarnation = super::db_incarnation(reader.conn).ok()?;
     let Inference {
         query: result,
         rows,
@@ -464,7 +722,14 @@ pub(super) fn rank_with_ceiling(
         completed.push(vector);
     }
     if !completed.is_empty() {
-        let _ = publish(reader, &model, spec.vector_bytes(), &pending, completed);
+        let _ = publish(
+            reader,
+            &incarnation,
+            &model,
+            spec.vector_bytes(),
+            &pending,
+            completed,
+        );
     }
     rank_cached(reader, &query_vector, excluded, limit, &model, ceiling)
 }
@@ -581,14 +846,18 @@ fn pending_rows(
 
 fn publish(
     reader: &Reader<'_>,
+    expected_incarnation: &str,
     model: &[u8],
     expected_bytes: i64,
     pending: &[PendingRow],
     vectors: Vec<Vec<u8>>,
 ) -> rusqlite::Result<()> {
-    // Inference holds no SQLite transaction. Revalidate each row and the scope when publishing
-    // in case the memory was edited, forgotten, archived, or its grant was revoked meanwhile.
+    // Inference holds no SQLite transaction. Revalidate incarnation, each row, and scope when
+    // publishing in case a restore replaced memory.db or the row/grant changed meanwhile.
     atomic(reader.conn, |conn| {
+        if super::db_incarnation(conn)? != expected_incarnation {
+            return Ok(());
+        }
         let (visibility, args) = scope(conn, reader)?;
         let sql = format!(
             "INSERT INTO memory_embedding_cache(memory_id, model, embedding)

@@ -345,6 +345,43 @@ impl MemoryStore {
         })
     }
 
+    /// Wrap a connection already prepared via `prepare_connection_with_timeout`, enabling provenance.
+    pub fn from_prepared_connection(conn: Connection, owner: Option<String>) -> Self {
+        Self {
+            conn,
+            owner,
+            has_provenance: true,
+            _guard: None,
+        }
+    }
+
+    /// Open a read-only connection to an already-prepared memory database (detecting provenance
+    /// support from `memory_provenance` presence without writing or migrating).
+    pub fn open_read_only_prepared(
+        conn: Connection,
+        owner: Option<String>,
+    ) -> Result<Self, String> {
+        let stored: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if stored > super::SCHEMA_VERSION {
+            return Err("unsupported memory database version".to_string());
+        }
+        let has_provenance: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_provenance')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            conn,
+            owner,
+            has_provenance,
+            _guard: None,
+        })
+    }
+
     /// Bind an initialized connection and the optional owner conversation (probes and tests; no migration runs).
     pub fn from_connection(conn: Connection, owner: Option<String>) -> Self {
         Self {
@@ -353,6 +390,21 @@ impl MemoryStore {
             has_provenance: false,
             _guard: None,
         }
+    }
+
+    /// Current database incarnation token (detects database replacement/restore across detached phases).
+    pub fn incarnation(&self) -> rusqlite::Result<String> {
+        super::db_incarnation(&self.conn)
+    }
+
+    /// Count delivered recall hits idempotently once per `receipt_id` when incarnation matches.
+    pub fn record_hits_idempotent(
+        &self,
+        receipt_id: &str,
+        expected_incarnation: Option<&str>,
+        ids: &[i64],
+    ) -> rusqlite::Result<bool> {
+        super::record_hits_idempotent(&self.conn, receipt_id, expected_incarnation, ids)
     }
 
     /// Attach an opaque lock/resource guard kept alive for the lifetime of this store handle.
@@ -1015,6 +1067,14 @@ impl Reader<'_> {
         limit: usize,
     ) -> rusqlite::Result<Vec<Hit>> {
         let mut hits = super::search(self.conn, &self.key, self.is_owner, query, kinds, limit)?;
+        self.attach_provenance(&mut hits)?;
+        Ok(hits)
+    }
+
+    /// Revalidate visibility and expiration for `ids` preserving order, without counting hits.
+    pub fn visible_hits_by_ids(&self, ids: &[i64], now_ms: i64) -> rusqlite::Result<Vec<Hit>> {
+        let mut hits =
+            super::visible_hits_by_ids(self.conn, &self.key, self.is_owner, ids, now_ms)?;
         self.attach_provenance(&mut hits)?;
         Ok(hits)
     }

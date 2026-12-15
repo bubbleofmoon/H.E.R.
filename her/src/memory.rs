@@ -59,8 +59,26 @@ pub(crate) fn selected_dense_spec() -> Option<her_memory::DenseModelSpec> {
     SELECTION.clone()
 }
 
+pub(crate) fn dense_model_for_wake(context: &RuntimeContext) -> Option<her_memory::DenseModel> {
+    dense_model(context)
+}
+
+pub(crate) fn model_resources(
+    context: &RuntimeContext,
+) -> std::sync::Arc<dyn her_memory::ModelResources> {
+    std::sync::Arc::new(RuntimeModelResources(context.clone()))
+}
+
 fn dense_model(context: &RuntimeContext) -> Option<her_memory::DenseModel> {
-    if context.shadow.is_some() || context.scenario.is_some() {
+    if let Some(shadow) = &context.shadow {
+        if !shadow.allow_dense {
+            return None;
+        }
+        if let Some(model) = &shadow.dense_model {
+            return Some(model.clone());
+        }
+    }
+    if context.scenario.is_some() {
         return None;
     }
     #[cfg(test)]
@@ -70,6 +88,7 @@ fn dense_model(context: &RuntimeContext) -> Option<her_memory::DenseModel> {
     selected_dense_spec().map(|spec| her_memory::DenseModel::shared().with_spec(spec))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn recall(
     reader: &her_memory::Reader<'_>,
     text: &str,
@@ -82,9 +101,11 @@ pub fn recall(
     let semantic = semantic.filter(|(context, _)| context.scenario.is_none());
     if let Some((context, _)) = semantic {
         if let Some(shadow) = &context.shadow {
-            return her_memory::recall_with_config(
-                reader, text, None, None, limit, exclude, &shadow.recall_config(),
-            );
+            if !shadow.allow_dense {
+                return her_memory::recall_with_config(
+                    reader, text, None, None, limit, exclude, &shadow.recall_config(),
+                );
+            }
         }
     }
     let model = semantic.and_then(|(context, _)| dense_model(context));
@@ -114,6 +135,13 @@ pub(crate) fn db_exists_for_runtime(context: &RuntimeContext) -> Result<bool, St
 }
 
 fn validated_db_path_for_runtime(context: &RuntimeContext) -> Result<PathBuf, String> {
+    validated_db_path_for_runtime_within(context, None)
+}
+
+fn validated_db_path_for_runtime_within(
+    context: &RuntimeContext,
+    deadline: Option<std::time::Instant>,
+) -> Result<PathBuf, String> {
     // SQLite opens its own sidecars outside Rust's filesystem wrappers. Validate every
     // existing leaf immediately before opening, then ask SQLite not to follow a reparse
     // point at the database itself. The runtime directory remains a trusted local root;
@@ -142,7 +170,15 @@ fn validated_db_path_for_runtime(context: &RuntimeContext) -> Result<PathBuf, St
                 if result.is_ok() {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                if let Some(limit) = deadline {
+                    let remaining = limit.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
                 result = checked_candidate(suffix);
             }
         }
@@ -160,6 +196,33 @@ pub fn open_read_only_for_runtime(context: &RuntimeContext) -> Result<Connection
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| "cannot open memory backup source".to_string())
+}
+
+/// Rotate the selected `memory.db` incarnation after a restore while the caller holds
+/// `writer_gate_exclusive` (skips missing or uninitialized databases).
+pub(crate) fn rotate_incarnation_on_restore(context: &RuntimeContext) {
+    let Ok(path) = validated_db_path_for_runtime(context) else {
+        return;
+    };
+    if !path.is_file() {
+        return;
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    ) else {
+        return;
+    };
+    let has_memory = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if has_memory {
+        let _ = her_memory::rotate_incarnation(&conn);
+    }
 }
 
 /// Open an existing SQLite database under `root/<area>/<db_name>` strictly read-only without
@@ -234,8 +297,11 @@ pub fn open_for_runtime(context: &RuntimeContext) -> Result<Connection, String> 
     open_for_runtime_unlocked(context)
 }
 
-fn open_for_runtime_unlocked(context: &RuntimeContext) -> Result<Connection, String> {
-    let path = validated_db_path_for_runtime(context)?;
+fn open_for_runtime_unlocked_within(
+    context: &RuntimeContext,
+    deadline: Option<std::time::Instant>,
+) -> Result<Connection, String> {
+    let path = validated_db_path_for_runtime_within(context, deadline)?;
     Connection::open_with_flags(
         &path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -243,6 +309,10 @@ fn open_for_runtime_unlocked(context: &RuntimeContext) -> Result<Connection, Str
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| "cannot open selected memory database".to_string())
+}
+
+fn open_for_runtime_unlocked(context: &RuntimeContext) -> Result<Connection, String> {
+    open_for_runtime_unlocked_within(context, None)
 }
 
 /// Open the selected runtime's database at the current memory schema version.
@@ -254,6 +324,71 @@ pub fn open_ready_for_runtime(context: &RuntimeContext) -> Result<Connection, St
 pub fn open_store(context: &RuntimeContext, cfg: &Value) -> Result<MemoryStore, String> {
     let restore_gate = crate::restore::writer_gate_shared(context)?;
     open_store_under_gate(context, cfg, restore_gate)
+}
+
+/// Open `MemoryStore` for a deadline-bounded Wake operation, capping restore-gate waits,
+/// Windows sidecar retries, and SQLite busy timeout to `deadline`.
+pub(crate) fn open_store_within(
+    context: &RuntimeContext,
+    cfg: &Value,
+    deadline: std::time::Instant,
+) -> Result<MemoryStore, String> {
+    if std::time::Instant::now() >= deadline {
+        return Err("memory wake budget expired before opening store".into());
+    }
+    let restore_gate = crate::restore::writer_gate_shared_within(context, deadline)?;
+    if crate::restore::recovery_pending(context) {
+        return Err(crate::restore::RECOVERY_REASON.into());
+    }
+    let remaining = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .max(std::time::Duration::from_millis(1));
+    #[cfg(test)]
+    fixture::record_open(context);
+    let conn = her_memory::prepare_connection_with_timeout(
+        open_for_runtime_unlocked_within(context, Some(deadline))?,
+        remaining,
+    )?;
+    let store = MemoryStore::from_prepared_connection(
+        conn,
+        crate::social_state::owner_conversation(cfg),
+    );
+    Ok(match restore_gate {
+        Some(guard) => store.with_guard(guard),
+        None => store,
+    })
+}
+
+/// Open an existing `memory.db` strictly read-only (with provenance) for detached Wake dense
+/// ranking, bounding restore-gate and SQLite busy waits to `deadline`.
+pub(crate) fn open_read_only_for_wake(
+    context: &RuntimeContext,
+    cfg: &Value,
+    deadline: std::time::Instant,
+) -> Result<MemoryStore, String> {
+    if std::time::Instant::now() >= deadline {
+        return Err("memory wake budget expired before read-only open".into());
+    }
+    let restore_gate = crate::restore::writer_gate_shared_within(context, deadline)?;
+    if crate::restore::recovery_pending(context) {
+        return Err(crate::restore::RECOVERY_REASON.into());
+    }
+    let path = validated_db_path_for_runtime_within(context, Some(deadline))?;
+    let conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| "cannot open selected memory database".to_string())?;
+    let remaining = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .max(std::time::Duration::from_millis(1));
+    let _ = conn.busy_timeout(remaining);
+    let store =
+        MemoryStore::open_read_only_prepared(conn, crate::social_state::owner_conversation(cfg))?;
+    Ok(match restore_gate {
+        Some(guard) => store.with_guard(guard),
+        None => store,
+    })
 }
 
 /// Open `MemoryStore` using a `locks/restore-writers.lock` shared guard already acquired by the
@@ -448,21 +583,104 @@ fn run_migration_locked(
         std::sync::Arc::new(RuntimeModelResources(context.clone()));
 
     let steps_limit = max_steps.unwrap_or(usize::MAX);
+    let mut deferred_spins = 0usize;
     for _ in 0..steps_limit {
         if migration_permitted(context, stop).is_err() {
             break;
         }
-        let outcome = {
+        // Phase 1: select pending rows under the shared restore gate and short SQLite read,
+        // then drop both connection and restore gate BEFORE any dense inference.
+        enum Phase1 {
+            Done(StepOutcome),
+            Embed(her_memory::PendingEmbeddingBatch),
+        }
+        let phase1 = {
             let _restore_gate = crate::restore::writer_gate_shared(context)?;
             let conn = her_memory::prepare_connection(open_for_runtime_unlocked(context)?)?;
             let mut migrator = MemoryMigrator::new(&conn)
                 .map_err(|e| e.to_string())?
                 .with_model_resources(std::sync::Arc::clone(&resources))
                 .with_dense_model(model.as_ref());
-            migrator.step().map_err(|e| e.to_string())?
+            if let Some(batch) = migrator.select_embedding_batch().map_err(|e| e.to_string())? {
+                Phase1::Embed(batch)
+            } else {
+                Phase1::Done(migrator.step().map_err(|e| e.to_string())?)
+            }
         };
-        if matches!(outcome, StepOutcome::Completed) {
-            break;
+        let outcome = match phase1 {
+            Phase1::Done(step_outcome) => step_outcome,
+            Phase1::Embed(batch) => {
+                if batch.rows.is_empty() {
+                    let _restore_gate = crate::restore::writer_gate_shared(context)?;
+                    let conn = her_memory::prepare_connection(open_for_runtime_unlocked(context)?)?;
+                    let migrator = MemoryMigrator::new(&conn)
+                        .map_err(|e| e.to_string())?
+                        .with_model_resources(std::sync::Arc::clone(&resources))
+                        .with_dense_model(model.as_ref());
+                    migrator
+                        .publish_embedding_batch(&batch, [0u8; 32], Vec::new())
+                        .map_err(|e| e.to_string())?
+                } else if let Some(ref dense) = model {
+                    // Phase 2: inference strictly outside SQLite transactions and restore gate.
+                    let texts: Vec<String> = batch
+                        .rows
+                        .iter()
+                        .map(|(_, subject, content)| {
+                            dense.spec().passage(subject.as_deref(), content)
+                        })
+                        .collect();
+                    match dense.encode_batch_interruptible(resources.as_ref(), &texts, stop) {
+                        her_memory::BatchEncodeResult::Encoded {
+                            fingerprint,
+                            vectors,
+                        } => {
+                            // Phase 3: reacquire restore gate, recheck incarnation & rows, publish atomically.
+                            let _restore_gate = crate::restore::writer_gate_shared(context)?;
+                            let conn = her_memory::prepare_connection(
+                                open_for_runtime_unlocked(context)?,
+                            )?;
+                            let migrator = MemoryMigrator::new(&conn)
+                                .map_err(|e| e.to_string())?
+                                .with_model_resources(std::sync::Arc::clone(&resources))
+                                .with_dense_model(model.as_ref());
+                            migrator
+                                .publish_embedding_batch(&batch, fingerprint, vectors)
+                                .map_err(|e| e.to_string())?
+                        }
+                        her_memory::BatchEncodeResult::DeferredBusy => {
+                            StepOutcome::EmbeddingsDeferred
+                        }
+                        her_memory::BatchEncodeResult::Unavailable => {
+                            let _restore_gate = crate::restore::writer_gate_shared(context)?;
+                            let conn = her_memory::prepare_connection(
+                                open_for_runtime_unlocked(context)?,
+                            )?;
+                            let migrator = MemoryMigrator::new(&conn)
+                                .map_err(|e| e.to_string())?
+                                .with_model_resources(std::sync::Arc::clone(&resources))
+                                .with_dense_model(model.as_ref());
+                            migrator
+                                .mark_embeddings_unavailable()
+                                .map_err(|e| e.to_string())?
+                        }
+                    }
+                } else {
+                    StepOutcome::Completed
+                }
+            }
+        };
+        match outcome {
+            StepOutcome::Completed => break,
+            StepOutcome::EmbeddingsDeferred => {
+                deferred_spins += 1;
+                if deferred_spins >= 16 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                deferred_spins = 0;
+            }
         }
         std::thread::yield_now();
     }

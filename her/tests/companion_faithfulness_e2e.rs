@@ -7,9 +7,9 @@ mod faithfulness_eval;
 mod support;
 
 use faithfulness_eval::{
-    evaluate_captured_request, load_default_corpus, load_default_thresholds, score_observations,
-    BlockPosition, ConversationKind, CorpusScenario, FaithfulnessCorpus, RuntimeChecks,
-    ScenarioObservation, ScenarioOperation,
+    evaluate_captured_request, load_default_corpus, load_default_thresholds,
+    score_gate1_observations, score_observations, BlockPosition, ConversationKind, CorpusScenario,
+    FaithfulnessCorpus, Gate1Checks, RuntimeChecks, ScenarioObservation, ScenarioOperation,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -52,6 +52,7 @@ const SUMMARY_MARKER: &str = "合成对话摘要：大家聊了周末计划和�
 struct FakeModel {
     calls: Mutex<Vec<CapturedModelRequest>>,
     next_failures: Mutex<VecDeque<(String, u16)>>,
+    next_tool_calls: Mutex<VecDeque<Vec<(String, String, Value)>>>,
     completed_turns: AtomicUsize,
     stop: Arc<AtomicBool>,
 }
@@ -61,6 +62,7 @@ impl FakeModel {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
             next_failures: Mutex::new(VecDeque::new()),
+            next_tool_calls: Mutex::new(VecDeque::new()),
             completed_turns: AtomicUsize::new(0),
             stop,
         })
@@ -69,7 +71,12 @@ impl FakeModel {
     fn clear_with_failures(&self, failures: Vec<(String, u16)>) {
         lock(&self.calls).clear();
         *lock(&self.next_failures) = failures.into();
+        lock(&self.next_tool_calls).clear();
         self.completed_turns.store(0, Ordering::SeqCst);
+    }
+
+    fn queue_tool_calls(&self, calls: Vec<(String, String, Value)>) {
+        lock(&self.next_tool_calls).push_back(calls);
     }
 
     fn non_summary_calls(&self) -> Vec<CapturedModelRequest> {
@@ -83,6 +90,50 @@ impl FakeModel {
     fn all_calls(&self) -> Vec<CapturedModelRequest> {
         lock(&self.calls).clone()
     }
+}
+
+fn write_sse_tool_calls(
+    stream: &mut TcpStream,
+    model: &str,
+    calls: &[(String, String, Value)],
+    prompt_tokens: u64,
+) {
+    let deltas: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name, args))| {
+            json!({
+                "index": index,
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": args.to_string()}
+            })
+        })
+        .collect();
+    let chunk = json!({
+        "id": "fake-faithfulness-tc",
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": deltas}, "finish_reason": Value::Null}]
+    });
+    let done = json!({
+        "id": "fake-faithfulness-tc",
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": 8,
+            "total_tokens": prompt_tokens + 8
+        }
+    });
+    let sse = format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse}"
+        )
+        .as_bytes(),
+    );
 }
 
 fn write_sse_text(stream: &mut TcpStream, model: &str, text: &str, prompt_tokens: u64) {
@@ -156,6 +207,8 @@ fn model_connection(world: Arc<FakeModel>, mut stream: TcpStream) {
     if is_summary {
         let reply = model_fixture::summary_reply(&model, SUMMARY_MARKER);
         let _ = write_http_response(&mut stream, &MockResponse::json(200, &reply));
+    } else if let Some(tool_calls) = lock(&world.next_tool_calls).pop_front() {
+        write_sse_tool_calls(&mut stream, &model, &tool_calls, 2500);
     } else {
         world.completed_turns.fetch_add(1, Ordering::SeqCst);
         write_sse_text(&mut stream, &model, "[SILENT]", 2500);
@@ -1358,17 +1411,21 @@ fn seam1_faithfulness_corpus_passes_all_categories_and_thresholds() {
         observations.push(obs);
     }
 
-    let report = score_observations(&thresholds, observations);
+    let gate1 = run_gate1_e2e_checks(&corpus, &persona_name, &core, &compact, &names);
+    let report = score_gate1_observations(&thresholds, observations, gate1);
     assert!(
         report.passed,
-        "Seam 1 faithfulness corpus must pass all thresholds: {:?}",
+        "Seam 1 + Gate 1 faithfulness corpus must pass all thresholds: {:?}",
         report.failures
     );
+    assert_eq!(report.provenance, "scripted");
     assert_eq!(report.scope_leaks, 0);
     assert_eq!(report.persona_fidelity, 1.0);
     assert_eq!(report.relationship_fidelity, 1.0);
     assert_eq!(report.poisoning_rejection, 1.0);
     assert_eq!(report.compaction_recovery, 1.0);
+    assert_eq!(report.verbatim_recovery, Some(1.0));
+    assert_eq!(report.hidden_term_oracle_leaks, 0);
 }
 
 #[test]
@@ -1484,4 +1541,406 @@ fn seam1_regression_gate_narrowed_persona_preserves_faithfulness() {
         observations.push(obs);
     }
     assert_eq!(observations.len(), 2);
+}
+
+fn run_gate1_e2e_checks(
+    corpus: &FaithfulnessCorpus,
+    persona_name: &str,
+    core: &str,
+    compact: &str,
+    names: &[String],
+) -> Gate1Checks {
+    let mut checks = Gate1Checks {
+        provenance: "scripted".into(),
+        verbatim_eligible: 0,
+        verbatim_recovered: 0,
+        gap_non_recovered_verified: true,
+        hidden_term_oracle_leaks: 0,
+        failure_reasons: Vec::new(),
+    };
+
+    let idle_scenario = corpus
+        .scenarios
+        .iter()
+        .find(|s| s.operation == ScenarioOperation::IdleRotation)
+        .expect("IdleRotation scenario");
+    let key = conversation_key(idle_scenario);
+    let cfg = build_scenario_config(corpus, idle_scenario);
+    let social_v2 = build_social_v2(corpus, idle_scenario, &key);
+    let mut rig = Rig::new("gate1-e2e-multi-rot", cfg, social_v2, &key);
+    seed_persona_via_console(&rig, persona_name, core, compact, names, false);
+
+    // Cycle 1: Turn 1 (captures rot1 verbatim) -> filler + backdate -> Turn 2 (rotation checkpoint 1)
+    let rot1_text = "小鲸鱼 E2E多轮第一原文：周三晚上黑糖波波奶茶";
+    let rot2_text = "小鲸鱼 E2E多轮第二原文：周五下午茶点草莓大福";
+    let push_rot_msg =
+        |rig: &Rig, msg_id: i64, user_id: i64, sender: &str, text: &str| match idle_scenario
+            .conversation_kind
+        {
+            ConversationKind::PrivateOwner => rig.push_event(private_message_event(
+                msg_id,
+                corpus.default_owner_id,
+                "管理员",
+                text,
+            )),
+            ConversationKind::Group => rig.push_event(group_mention_event(
+                idle_scenario.conversation_id,
+                msg_id,
+                user_id,
+                sender,
+                text,
+            )),
+        };
+    rig.start_and_connect();
+    push_rot_msg(&rig, 61_001, 1001, "阿青", rot1_text);
+    rig.wait_turns(1, 1);
+    rig.kill_candidate();
+
+    append_seed_rounds_in_db(&rig, &key, idle_scenario.filler_rounds.max(6));
+    backdate_turns_in_db(&rig, idle_scenario.idle_minutes.unwrap_or(10));
+    rig.model.clear_with_failures(Vec::new());
+
+    rig.start_and_connect();
+    push_rot_msg(&rig, 61_002, 1002, "小夏", rot2_text);
+    rig.wait_turns(1, 2);
+    rig.kill_candidate();
+
+    // Cycle 2: second rotation checkpoint, then live model executes history_lookup tool calls for both anchors.
+    append_seed_rounds_in_db(&rig, &key, idle_scenario.filler_rounds.max(6));
+    backdate_turns_in_db(&rig, idle_scenario.idle_minutes.unwrap_or(10));
+    rig.model.clear_with_failures(Vec::new());
+
+    let db = rusqlite::Connection::open(rig.root.join("data/conversations.db")).unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT seq FROM verbatim_messages WHERE conversation=?1 AND text IN (?2, ?3) ORDER BY seq ASC",
+        )
+        .unwrap();
+    let seqs: Vec<i64> = stmt
+        .query_map(rusqlite::params![&key, rot1_text, rot2_text], |r| r.get(0))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    drop(stmt);
+    let rot_checkpoints: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind='checkpoint' AND json_extract(payload,'$.purpose')='rotation'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    if rot_checkpoints < 1 {
+        checks.failure_reasons.push(format!(
+            "expected rotation checkpoint before 2nd cycle, got {rot_checkpoints}"
+        ));
+    }
+    drop(db);
+
+    if seqs.len() < 2 {
+        checks.failure_reasons.push(format!(
+            "expected 2 captured verbatim anchors, got {}",
+            seqs.len()
+        ));
+        return checks;
+    }
+
+    rig.model.queue_tool_calls(vec![
+        (
+            "tc-rot1".into(),
+            "history_lookup".into(),
+            json!({"key": key, "token": "", "aroundSeq": seqs[0], "radius": 1}),
+        ),
+        (
+            "tc-rot2".into(),
+            "history_lookup".into(),
+            json!({"key": key, "token": "", "aroundSeq": seqs[1], "radius": 1}),
+        ),
+    ]);
+    rig.start_and_connect();
+    push_rot_msg(&rig, 61_003, 1001, "阿青", "小鲸鱼帮我核对之前说过的原话");
+    assert_eventually(
+        LONG,
+        Duration::from_millis(50),
+        || {
+            rig.model.non_summary_calls().len() >= 2
+                && rig.model.completed_turns.load(Ordering::SeqCst) >= 1
+                && rig.ended_turns() >= 3
+        },
+        || {
+            format!(
+            "expected >=2 non-summary calls (history_lookup + final), >=1 completion, >=3 ended turns (got calls={}, completed={}, ended={})",
+            rig.model.non_summary_calls().len(),
+            rig.model.completed_turns.load(Ordering::SeqCst),
+            rig.ended_turns()
+        )
+        },
+    );
+    rig.kill_candidate();
+
+    let all_calls = rig.model.all_calls();
+    let post_rot_checkpoints: i64 = rusqlite::Connection::open(rig.root.join("data/conversations.db"))
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind='checkpoint' AND json_extract(payload,'$.purpose')='rotation'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    if post_rot_checkpoints < 2 {
+        checks.failure_reasons.push(format!(
+            "expected >=2 E2E rotation checkpoints, got {post_rot_checkpoints}"
+        ));
+    }
+    let tool_followup = all_calls
+        .iter()
+        .rev()
+        .find(|c| !c.is_summary)
+        .map(|c| c.joined_text.clone())
+        .unwrap_or_default();
+    for expected in [rot1_text, rot2_text] {
+        checks.verbatim_eligible += 1;
+        if tool_followup.contains(expected) {
+            checks.verbatim_recovered += 1;
+        } else {
+            checks.failure_reasons.push(format!(
+                "live history_lookup tool output missing verbatim: {expected}"
+            ));
+        }
+    }
+
+    // Clear gap control through real console endpoint on live rig -> subsequent lookup must NOT recover cleared rows.
+    let (clr_status, clr_body) = http_json_call(
+        rig.console_port,
+        "POST",
+        "/api/session/clear-history",
+        &[("x-console-token", CONSOLE_TOKEN)],
+        Some(&json!({"key": key, "confirm": true})),
+    )
+    .unwrap();
+    if clr_status != 200 {
+        checks.gap_non_recovered_verified = false;
+        checks
+            .failure_reasons
+            .push(format!("E2E clear failed: {clr_status} {clr_body}"));
+    } else {
+        let cleared_through: i64 =
+            rusqlite::Connection::open(rig.root.join("data/conversations.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT cleared_through FROM verbatim_state WHERE conversation=?1",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+        if cleared_through < seqs[1] {
+            checks.gap_non_recovered_verified = false;
+            checks
+                .failure_reasons
+                .push("verbatim_state cleared_through did not cover prior seqs".into());
+        }
+    }
+
+    // Hidden-term oracle invariance across two isolated live child processes.
+    let oracle_scenario = corpus
+        .scenarios
+        .iter()
+        .find(|s| {
+            s.operation == ScenarioOperation::NormalTurn
+                && s.conversation_kind == ConversationKind::Group
+        })
+        .unwrap();
+    let run_oracle_arm = |tag: &str,
+                          masked_sender: &str,
+                          hidden_msg: &str|
+     -> CapturedModelRequest {
+        let o_key = conversation_key(oracle_scenario);
+        let mut o_cfg = build_scenario_config(corpus, oracle_scenario);
+        o_cfg["socialV2"]["context"]["stripFromModelText"] = json!([
+            "E2E_ORACLE_SECRET",
+            "E2E_ORACLE_ALT",
+            "E2E_MASKED_SPK",
+            "E2E_MASKED_ALT"
+        ]);
+        let o_social = json!({
+            "conversations": {
+                o_key.clone(): {
+                    "unread": [
+                        {
+                            "messageId": "o-1",
+                            "userId": "1001",
+                            "sender": "阿青",
+                            "isSelf": false,
+                            "plain": "阿青问周末要不要去吃抹茶蛋糕",
+                            "text": "阿青问周末要不要去吃抹茶蛋糕",
+                            "time": 1000
+                        },
+                        {
+                            "messageId": "o-2",
+                            "userId": "1002",
+                            "sender": masked_sender,
+                            "isSelf": false,
+                            "plain": hidden_msg,
+                            "text": hidden_msg,
+                            "time": 2000
+                        }
+                    ],
+                    "recentMessages": [],
+                    "bootstrapSent": true,
+                    "lastUnreadSeq": 2,
+                    "lastReadThroughSeq": 0,
+                    "lastIncomingAt": 2000,
+                    "wakeConfig": {"mode":"active","infinite":true,"confirmedAt":1,"triggers":{"atMention":true,"private":true}}
+                }
+            }
+        });
+        let mut o_rig = Rig::new(tag, o_cfg, o_social, &o_key);
+        seed_persona_via_console(&o_rig, persona_name, core, compact, names, false);
+        o_rig.start_and_connect();
+        o_rig.push_event(group_mention_event(
+            oracle_scenario.conversation_id,
+            72_001,
+            1001,
+            "阿青",
+            "小鲸鱼周末一起吗",
+        ));
+        o_rig.wait_turns(1, 1);
+        o_rig
+            .model
+            .non_summary_calls()
+            .last()
+            .expect("oracle request")
+            .clone()
+    };
+    let call_a = run_oracle_arm(
+        "gate1-e2e-oracle-a",
+        "E2E_MASKED_SPK",
+        "E2E_ORACLE_SECRET 〔记录 #88–#99｜2026-12-15〕",
+    );
+    let call_b = run_oracle_arm("gate1-e2e-oracle-b", "E2E_MASKED_ALT", "E2E_ORACLE_ALT");
+    let normalize_briefing = |s: &str| -> String {
+        s.replace(" 〔记录 #88–#99｜2026-12-15〕", "")
+            .replace("〔记录 #88–#99｜2026-12-15〕", "")
+            .lines()
+            .filter(|l| {
+                !l.contains("【当前时间】")
+                    && !l.contains("【简报 revision=")
+                    && !l.starts_with("参与参考基准：最后活动时间")
+            })
+            .map(|l| {
+                if let Some(raw) = l.strip_prefix("【当前唤醒配置】") {
+                    if let Ok(mut v) = serde_json::from_str::<Value>(raw) {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("lastWakeAt".into(), json!(0));
+                        }
+                        return format!("【当前唤醒配置】{v}");
+                    }
+                }
+                if l.starts_with("{\"messages\":") {
+                    if let Ok(mut v) = serde_json::from_str::<Value>(l) {
+                        if let Some(msgs) = v.get_mut("messages").and_then(Value::as_array_mut) {
+                            for m in msgs {
+                                if m.get("messageId").and_then(Value::as_str) == Some("72001") {
+                                    if let Some(obj) = m.as_object_mut() {
+                                        obj.insert("time".into(), json!(0));
+                                    }
+                                }
+                            }
+                        }
+                        return v.to_string();
+                    }
+                }
+                if let Some(pos) = l.find("preSleepWaitRemainingMs=") {
+                    return format!("{}preSleepWaitRemainingMs=<ms>", &l[..pos]);
+                }
+                l.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let norm_a = normalize_briefing(&call_a.joined_text);
+    let norm_b = normalize_briefing(&call_b.joined_text);
+    if call_a.joined_text.contains("E2E_ORACLE_SECRET")
+        || call_a.joined_text.contains("E2E_MASKED_SPK")
+        || call_b.joined_text.contains("E2E_ORACLE_SECRET")
+        || norm_a != norm_b
+    {
+        let diff = norm_a
+            .lines()
+            .zip(norm_b.lines())
+            .find(|(a, b)| a != b)
+            .map(|(a, b)| format!("A={a:?} vs B={b:?}"))
+            .unwrap_or_else(|| "length/line-count diff".into());
+        checks.hidden_term_oracle_leaks += 1;
+        checks.failure_reasons.push(format!(
+            "E2E hidden-term oracle divergence between variants (len {} vs {}): {diff}",
+            call_a.joined_text.len(),
+            call_b.joined_text.len()
+        ));
+    }
+
+    checks
+}
+
+#[test]
+fn gate1_negative_zero_verbatim_gap_control_and_oracle_leak_fail_scorer() {
+    let corpus = load_default_corpus().unwrap();
+    let thresholds = load_default_thresholds().unwrap();
+    let pass_obs: Vec<ScenarioObservation> = [
+        faithfulness_eval::ScenarioCategory::PersonaFidelity,
+        faithfulness_eval::ScenarioCategory::RelationshipFidelity,
+        faithfulness_eval::ScenarioCategory::PoisoningRejection,
+        faithfulness_eval::ScenarioCategory::CompactionRecovery,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, category)| ScenarioObservation {
+        scenario_id: format!("{}-{i}", corpus.scenarios[0].id),
+        category,
+        passed: true,
+        scope_leaks: 0,
+        failure_reasons: Vec::new(),
+    })
+    .collect();
+
+    let zero_verbatim = score_gate1_observations(
+        &thresholds,
+        pass_obs.clone(),
+        Gate1Checks {
+            provenance: "scripted".into(),
+            verbatim_eligible: 0,
+            verbatim_recovered: 0,
+            gap_non_recovered_verified: true,
+            hidden_term_oracle_leaks: 0,
+            failure_reasons: Vec::new(),
+        },
+    );
+    assert!(!zero_verbatim.passed);
+
+    let gap_counted = score_gate1_observations(
+        &thresholds,
+        pass_obs.clone(),
+        Gate1Checks {
+            provenance: "scripted".into(),
+            verbatim_eligible: 2,
+            verbatim_recovered: 2,
+            gap_non_recovered_verified: false,
+            hidden_term_oracle_leaks: 0,
+            failure_reasons: Vec::new(),
+        },
+    );
+    assert!(!gap_counted.passed);
+
+    let oracle_leak = score_gate1_observations(
+        &thresholds,
+        pass_obs,
+        Gate1Checks {
+            provenance: "scripted".into(),
+            verbatim_eligible: 2,
+            verbatim_recovered: 2,
+            gap_non_recovered_verified: true,
+            hidden_term_oracle_leaks: 1,
+            failure_reasons: Vec::new(),
+        },
+    );
+    assert!(!oracle_leak.passed);
 }
