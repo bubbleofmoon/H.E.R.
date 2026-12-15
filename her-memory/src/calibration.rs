@@ -112,6 +112,32 @@ enum CaseGridBehavior {
     },
 }
 
+impl CaseGridBehavior {
+    fn score_at(self, d_max: f64, g_min: f64) -> CaseScore {
+        match self {
+            CaseGridBehavior::Fixed(score) => score,
+            CaseGridBehavior::Gated {
+                d1,
+                d2,
+                rejected,
+                admitted,
+            } => {
+                if memory::dense_only_admits(
+                    d1,
+                    d2,
+                    MULTILINGUAL_E5_SMALL.max_distance,
+                    d_max,
+                    g_min,
+                ) {
+                    admitted
+                } else {
+                    rejected
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ObservedCase {
     abstains: bool,
@@ -1136,27 +1162,7 @@ fn evaluate_grid(
             let mut cal_units_60 = 0u64;
             let mut cal_abs_fp = 0usize;
             for item in cal_cases {
-                let score = match item.behavior {
-                    CaseGridBehavior::Fixed(s) => s,
-                    CaseGridBehavior::Gated {
-                        d1,
-                        d2,
-                        rejected,
-                        admitted,
-                    } => {
-                        if memory::dense_only_admits(
-                            d1,
-                            d2,
-                            MULTILINGUAL_E5_SMALL.max_distance,
-                            d_max,
-                            g_min,
-                        ) {
-                            admitted
-                        } else {
-                            rejected
-                        }
-                    }
-                };
+                let score = item.behavior.score_at(d_max, g_min);
                 if item.abstains {
                     cal_abs_fp += usize::from(score.abstention_fp);
                 } else {
@@ -1167,27 +1173,7 @@ fn evaluate_grid(
             let mut zh_hits = 0usize;
             let mut zh_neg_fp = 0usize;
             for item in zh_cases {
-                let score = match item.behavior {
-                    CaseGridBehavior::Fixed(s) => s,
-                    CaseGridBehavior::Gated {
-                        d1,
-                        d2,
-                        rejected,
-                        admitted,
-                    } => {
-                        if memory::dense_only_admits(
-                            d1,
-                            d2,
-                            MULTILINGUAL_E5_SMALL.max_distance,
-                            d_max,
-                            g_min,
-                        ) {
-                            admitted
-                        } else {
-                            rejected
-                        }
-                    }
-                };
+                let score = item.behavior.score_at(d_max, g_min);
                 if item.abstains {
                     zh_neg_fp += usize::from(score.abstention_fp);
                 } else {

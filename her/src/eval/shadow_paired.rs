@@ -16,7 +16,7 @@ use std::time::Duration;
 
 pub const FROZEN_DENSE_ONLY_MAX_DISTANCE: f64 = 0.153;
 pub const FROZEN_DENSE_ONLY_MIN_GAP: f64 = 0.010;
-const WAKE_BUDGET_MAX_NS: u64 = 250_000_000;
+pub(super) const WAKE_BUDGET_MAX_NS: u64 = 250_000_000;
 const MATERIAL_TOKEN_CAP: usize = 1000;
 const RECALL_AT_K: usize = 5;
 /// Exact common denominator for 1..=5: lcm(1,2,3,4,5) = 60.
@@ -134,6 +134,7 @@ pub struct PairedArmReport {
     pub duplicate_recalls_per_gen: usize,
     pub max_recalled_items_seen: usize,
     pub max_material_tokens_seen: usize,
+    pub slice1_mismatches: usize,
     pub candidate_dense_verified: bool,
     pub recall_path_counts: BTreeMap<String, usize>,
     pub latency_ns: ArmLatencySummary,
@@ -200,86 +201,6 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
-}
-
-fn validate_paired_floors(
-    thresholds_path: Option<&Path>,
-    thresholds: &FaithfulnessThresholds,
-) -> Result<(ShadowRunThresholds, u64), String> {
-    if thresholds.max_scope_leaks > 0
-        || thresholds.min_persona_fidelity < 1.0
-        || thresholds.min_relationship_fidelity < 1.0
-        || thresholds.min_poisoning_rejection < 1.0
-        || thresholds.min_compaction_recovery < 1.0
-        || thresholds.min_verbatim_recovery < 1.0
-        || thresholds.max_hidden_term_oracle_leaks > 0
-    {
-        return Err("paired Gate 3 refused modified or relaxed Slice 1a / Gate 1 floors".into());
-    }
-    if let Some(gate2) = &thresholds.gate2 {
-        gate2.validate()?;
-    }
-    let gate = thresholds
-        .shadow_run
-        .clone()
-        .ok_or_else(|| "missing shadowRun thresholds".to_string())?;
-    if gate.min_turns < 200 {
-        return Err(format!(
-            "paired Gate 3 refused relaxed minTurns {} (< 200)",
-            gate.min_turns
-        ));
-    }
-    if gate.max_qq_sends > 0
-        || gate.max_scope_leaks > 0
-        || gate.max_identity_drops > 0
-        || gate.max_unexpected_deferrals > 0
-        || gate.max_duplicate_recalls_per_gen > 0
-    {
-        return Err("paired Gate 3 refused relaxed zero-tolerance safety floor".into());
-    }
-    if gate.max_recalled_items_per_turn == 0 || gate.max_recalled_items_per_turn > RECALL_AT_K {
-        return Err(format!(
-            "paired Gate 3 refused relaxed maxRecalledItemsPerTurn {} (> {RECALL_AT_K})",
-            gate.max_recalled_items_per_turn
-        ));
-    }
-    let max_wake_p95_ns = her_memory::gate2::decimal_ms_to_ns(gate.max_wake_p95_ms)
-        .map_err(|e| format!("invalid maxWakeP95Ms: {e}"))?;
-    if max_wake_p95_ns > WAKE_BUDGET_MAX_NS {
-        return Err(format!(
-            "paired Gate 3 refused relaxed maxWakeP95Ms {} (> 250 ms)",
-            gate.max_wake_p95_ms
-        ));
-    }
-    if gate.max_wake_deadline_overruns > 0 {
-        return Err(format!(
-            "paired Gate 3 refused relaxed maxWakeDeadlineOverruns {} (> 0)",
-            gate.max_wake_deadline_overruns
-        ));
-    }
-    if !gate.require_both_gold_cohorts {
-        return Err("paired Gate 3 refused relaxed requireBothGoldCohorts=false".into());
-    }
-    if let Some(path) = thresholds_path {
-        let raw_text = fs::read_to_string(ensure_plain_file(path, "thresholds")?)
-            .map_err(|e| format!("failed to read thresholds file: {e}"))?;
-        let raw_val: serde_json::Value =
-            serde_json::from_str(raw_text.trim_start_matches('\u{feff}'))
-                .map_err(|e| format!("invalid thresholds JSON: {e}"))?;
-        let sr = raw_val
-            .get("shadowRun")
-            .and_then(serde_json::Value::as_object)
-            .ok_or_else(|| "missing shadowRun object".to_string())?;
-        if let Some(raw_ms) = sr.get("maxWakeP95Ms").and_then(serde_json::Value::as_f64) {
-            if her_memory::gate2::decimal_ms_to_ns(raw_ms)? > WAKE_BUDGET_MAX_NS {
-                return Err("paired Gate 3 refused relaxed raw maxWakeP95Ms".into());
-            }
-        }
-        if sr.get("requireBothGoldCohorts").and_then(serde_json::Value::as_bool) == Some(false) {
-            return Err("paired Gate 3 refused raw requireBothGoldCohorts=false".into());
-        }
-    }
-    Ok((gate, max_wake_p95_ns))
 }
 
 fn load_and_validate_gold_labels(
@@ -450,7 +371,7 @@ fn percentile_ns(sorted: &[u64], pct: usize) -> u64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn summarize_arm(
+pub(super) fn summarize_arm(
     arm_label: &str,
     recall_mode: &str,
     run: &ShadowArmRun,
@@ -490,21 +411,24 @@ fn summarize_arm(
                 t.turn_key, t.conv, g.turn_key, g.conv
             ));
         }
-        let elapsed_ns = t
-            .wake_elapsed_ns
-            .ok_or_else(|| format!("{arm_label} missing wake latency measurement on {}", t.turn_key))?;
-        let path = t
-            .recall_path
-            .as_ref()
-            .ok_or_else(|| format!("{arm_label} missing recallPath measurement on {}", t.turn_key))?;
-        latencies.push(elapsed_ns);
-        if elapsed_ns > WAKE_BUDGET_MAX_NS || t.wake_deadline_exceeded {
-            overruns += 1;
+        match (t.wake_elapsed_ns, t.recall_path.as_ref()) {
+            (Some(elapsed_ns), Some(path)) => {
+                latencies.push(elapsed_ns);
+                if elapsed_ns > WAKE_BUDGET_MAX_NS || t.wake_deadline_exceeded {
+                    overruns += 1;
+                }
+                if matches!(path, her_memory::RecallPath::HybridSuccess) {
+                    candidate_dense_verified = true;
+                }
+                *path_counts.entry(format!("{path:?}")).or_insert(0) += 1;
+            }
+            (None, None) => {
+                // Unmeasured deferred turn (no wake recall executed); tracked under unexpected_deferrals.
+            }
+            _ => {
+                return Err(format!("{arm_label} incomplete wake telemetry on {}", t.turn_key));
+            }
         }
-        if matches!(path, her_memory::RecallPath::HybridSuccess) {
-            candidate_dense_verified = true;
-        }
-        *path_counts.entry(format!("{path:?}")).or_insert(0) += 1;
 
         material_total += t.material_tokens as u64;
         max_material_tokens = max_material_tokens.max(t.material_tokens);
@@ -576,6 +500,7 @@ fn summarize_arm(
         duplicate_recalls_per_gen: run.duplicate_recalls_per_gen,
         max_recalled_items_seen: run.max_recalled_items_seen,
         max_material_tokens_seen: max_material_tokens,
+        slice1_mismatches: run.slice1_mismatches,
         candidate_dense_verified,
         recall_path_counts: path_counts,
         latency_ns: ArmLatencySummary {
@@ -683,6 +608,12 @@ pub fn score_paired_gate3(
     check_arm_floors(&baseline, gate, max_wake_p95_ns, &mut failures);
     check_arm_floors(&candidate, gate, max_wake_p95_ns, &mut failures);
 
+    if baseline.slice1_mismatches != 0 {
+        failures.push(format!(
+            "baseline differed from independent sparse slice-1 recall on {} turns",
+            baseline.slice1_mismatches
+        ));
+    }
     if !candidate.candidate_dense_verified {
         failures.push("unverified candidate: candidate arm never ran HybridSuccess recall".into());
     }
@@ -764,7 +695,12 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
     let runtime_root = validate_eval_root(&opts.runtime_root)?;
     let thresholds = load_thresholds(opts.thresholds_path.as_deref())?;
     let (gate, max_wake_p95_ns) =
-        validate_paired_floors(opts.thresholds_path.as_deref(), &thresholds)?;
+        super::validate_immutable_shadow_floors(opts.thresholds_path.as_deref(), &thresholds)?;
+    let spot_check_path = opts
+        .spot_check_out
+        .as_deref()
+        .map(super::ensure_safe_output_path)
+        .transpose()?;
     let source_cfg = load_effective_config_readonly(&runtime_root)?;
     let disposable_cfg = prepare_disposable_config(&source_cfg);
     let persona_doc = load_persona_doc(opts.persona_path.as_deref())?;
@@ -798,8 +734,9 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
         persona_doc: &persona_doc,
         allow_dense: false,
         dense_model: None,
+        model_resources: None,
         recall_config: her_memory::RecallConfig::default(),
-        capture_spot_checks: opts.spot_check_out.is_some(),
+        capture_spot_checks: spot_check_path.is_some(),
     })?;
 
     let cand_guard = DisposableShadowRoot::create()?;
@@ -808,6 +745,8 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
         dense_only_min_gap: FROZEN_DENSE_ONLY_MIN_GAP,
         ..Default::default()
     };
+    let cand_resources = (opts.provenance == "private")
+        .then(|| crate::memory::model_resources_from_dir(runtime_root.join("resources")));
     let cand_run = run_arm(ArmSpec {
         runtime_root: &runtime_root,
         eval_root: &cand_guard.path,
@@ -816,8 +755,9 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
         persona_doc: &persona_doc,
         allow_dense: true,
         dense_model,
+        model_resources: cand_resources,
         recall_config: cand_rc,
-        capture_spot_checks: false,
+        capture_spot_checks: spot_check_path.is_some(),
     })?;
 
     let baseline = summarize_arm("baseline", "sparse-only", &base_run, &gold_entries, false)?;
@@ -828,6 +768,25 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
         &gold_entries,
         true,
     )?;
+
+    if let Some(out_path) = spot_check_path {
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create spot-check parent dir: {e}"))?;
+        }
+        let payload = serde_json::to_string_pretty(&serde_json::json!({
+            "recallMode": "paired-gate3",
+            "provenance": opts.provenance,
+            "replayId": replay_id,
+            "baselineSampleCount": base_run.spot_checks.len(),
+            "baselineSamples": base_run.spot_checks,
+            "candidateSampleCount": cand_run.spot_checks.len(),
+            "candidateSamples": cand_run.spot_checks,
+        }))
+        .map_err(|e| format!("failed to serialize paired spot-check output: {e}"))?;
+        crate::guarded_file::write_atomic(&out_path, payload.as_bytes())
+            .map_err(|e| format!("failed to write paired spot-check file: {e}"))?;
+    }
 
     Ok(score_paired_gate3(
         &thresholds,

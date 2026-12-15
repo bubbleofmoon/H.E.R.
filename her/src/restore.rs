@@ -1256,7 +1256,7 @@ fn stop_and_replace(
     if memory_only || prepared.files.contains_key("memory.db") {
         // Rotate memory.db incarnation under writer_gate_exclusive so any detached backfill,
         // migration batch, or hit-recording job from before restore fails closed.
-        crate::memory::rotate_incarnation_on_restore(context);
+        crate::memory::rotate_incarnation_on_restore(context).map_err(Step::Failed)?;
     }
     if !memory_only {
         let live_snapshot = live_snapshot

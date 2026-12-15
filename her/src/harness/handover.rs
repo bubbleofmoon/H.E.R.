@@ -509,7 +509,10 @@ pub(crate) fn strip_protected_from_transcript_text(text: &str) -> String {
         kept.push(line);
         i += 1;
     }
-    kept.join("\n").trim().to_string()
+    let joined = kept.join("\n");
+    let stripped = crate::harness::replace_material_in_text(&joined, None, "")
+        .unwrap_or(joined);
+    stripped.trim().to_string()
 }
 
 fn prepare_round_for_transcript(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
@@ -517,6 +520,7 @@ fn prepare_round_for_transcript(messages: Vec<ChatMessage>) -> Vec<ChatMessage> 
         .into_iter()
         .map(|mut message| {
             if message.role == ChatRole::User {
+                crate::harness::replace_material_in_message(&mut message, "");
                 let mut parts: Vec<ContentPart> = message.content.into_iter().collect();
                 if let Some(ContentPart::Custom(meta)) = parts.last_mut() {
                     if meta.typ() == Some(PROMPT_SOURCE_TYPE) {
@@ -1102,5 +1106,55 @@ mod tests {
         let sample = label_sample();
         assert!(denied_terms(&sample).is_empty(), "{:?}\n{sample}", denied_terms(&sample));
         assert!(sample.contains("〔我用了 web_search〕") && sample.contains("〔图片〕"), "{sample}");
+    }
+
+    #[test]
+    fn w2_handover_strips_material_from_rendered_and_chat_transcripts() {
+        let rendered_with_mat = format!(
+            "前缀\n\n{}\n- [手动·fact·秘密] 机密记忆片段\n{}\n\n用户正文第一句",
+            crate::prompt::RECALL_HEADER,
+            crate::prompt::RECALL_FOOTER_SPARSE_ONLY
+        );
+        let stripped = strip_protected_from_transcript_text(&rendered_with_mat);
+        assert!(
+            !stripped.contains("机密记忆片段") && stripped.contains("用户正文第一句"),
+            "rendered text transcript must strip Material: {stripped}"
+        );
+
+        let chat_prompt: crate::chat::Prompt = serde_json::from_value(serde_json::json!({
+            "prefix": "",
+            "material": format!(
+                "{}\n- [手动·fact·秘密] 会话记忆片段\n{}\n",
+                crate::prompt::RECALL_HEADER,
+                crate::prompt::RECALL_FOOTER_SPARSE_ONLY
+            ),
+            "sender": null,
+            "text": "用户正文第二句",
+            "suffix": "",
+            "prefix_instruction_spans": []
+        }))
+        .unwrap();
+        let chat_msg = crate::harness::bridge_user_message(
+            ChatMessage::user("placeholder"),
+            &PromptSource::Chat(chat_prompt),
+        );
+        let prepared = prepare_round_for_transcript(vec![chat_msg]);
+        let prepared_rendered = prepare_round_for_transcript(vec![crate::harness::bridge_user_message(
+            ChatMessage::user(rendered_with_mat.clone()),
+            &PromptSource::Rendered {
+                snapshot: false,
+                briefing: true,
+                history_slot: None,
+                instruction_spans: vec![],
+            },
+        )]);
+        assert!(
+            prepared_rendered[0]
+                .content
+                .first_text()
+                .is_some_and(|t| !t.contains("机密记忆片段") && t.contains("用户正文第一句"))
+        );
+        let raw_custom = serde_json::to_string(&prepared[0]).unwrap();
+        assert!(!raw_custom.contains("会话记忆片段"), "ChatPrompt.material must be cleared before transcript: {raw_custom}");
     }
 }

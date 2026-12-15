@@ -941,6 +941,7 @@ fn paired_gate3_cli_synthetic_200_turn_and_overrun_floor_controls() {
 
     let install_root = root.join("unused-install");
     let before = inventory(&source);
+    let spot_out_path = root.join("paired-spot-checks.json");
     let pass_out = Command::new(env!("CARGO_BIN_EXE_her-cli"))
         .args([
             "eval",
@@ -954,6 +955,8 @@ fn paired_gate3_cli_synthetic_200_turn_and_overrun_floor_controls() {
             gold_path.to_str().unwrap(),
             "--synthetic-fixture-embeddings",
             emb_ok_path.to_str().unwrap(),
+            "--spot-check-out",
+            spot_out_path.to_str().unwrap(),
             "--provenance",
             "synthetic",
             "--json",
@@ -966,7 +969,9 @@ fn paired_gate3_cli_synthetic_200_turn_and_overrun_floor_controls() {
         .unwrap();
     assert!(
         pass_out.status.success(),
-        "paired synthetic 200-turn control must exit 0: stderr={}",
+        "paired synthetic 200-turn control must exit 0 (code={:?}): stdout={} stderr={}",
+        pass_out.status.code(),
+        String::from_utf8_lossy(&pass_out.stdout),
         String::from_utf8_lossy(&pass_out.stderr)
     );
     assert_eq!(
@@ -990,8 +995,14 @@ fn paired_gate3_cli_synthetic_200_turn_and_overrun_floor_controls() {
                 .unwrap()
     );
     assert!(rep["candidate"]["contextCosts"]["observedInputTokens"].is_null());
+    let spot_doc: Value = serde_json::from_str(
+        &fs::read_to_string(&spot_out_path).expect("paired spot-check file written"),
+    )
+    .expect("paired spot-check valid JSON");
+    assert_eq!(spot_doc["recallMode"], "paired-gate3");
+    assert_eq!(spot_doc["provenance"], "synthetic");
 
-    // Failing control 1: single 280ms query stalls dense on `g-0`; 25ms safety margin aborts
+    // Failing control 1: single 280ms query stalls dense on `g-0`; 40ms safety margin aborts
     // dense cleanly inside the 250ms budget so sparse fallback completes without overrun while
     // failing to beat baseline recall@5 -> exit 1!
     let emb_overrun_path = root.join("paired-emb-overrun.json");
@@ -1076,6 +1087,40 @@ fn paired_gate3_cli_synthetic_200_turn_and_overrun_floor_controls() {
         .output()
         .unwrap();
     assert_eq!(floor_out.status.code(), Some(2));
+
+    let raw_epsilon_path = root.join("raw-epsilon-thresholds.json");
+    let raw_thr = include_str!("fixtures/eval/slice1a-thresholds.json").replacen(
+        "\"maxWakeP95Ms\": 250.0",
+        &format!("\"maxWakeP95Ms\": 250.{}1", "0".repeat(15)),
+        1,
+    );
+    fs::write(&raw_epsilon_path, raw_thr).unwrap();
+    let eps_out = Command::new(env!("CARGO_BIN_EXE_her-cli"))
+        .args([
+            "eval",
+            "shadow",
+            "--paired",
+            "--runtime-root",
+            source.to_str().unwrap(),
+            "--history",
+            history_path.to_str().unwrap(),
+            "--gold-labels",
+            gold_path.to_str().unwrap(),
+            "--thresholds",
+            raw_epsilon_path.to_str().unwrap(),
+            "--synthetic-fixture-embeddings",
+            emb_ok_path.to_str().unwrap(),
+            "--json",
+        ])
+        .env("HER_INSTALL_ROOT", &install_root)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        eps_out.status.code(),
+        Some(2),
+        "raw decimal maxWakeP95Ms > 250 ms before f64 rounding must fail closed"
+    );
 
     let prov_out = Command::new(env!("CARGO_BIN_EXE_her-cli"))
         .args([

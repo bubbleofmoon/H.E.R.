@@ -559,14 +559,20 @@ fn w2_bounded_worker_retains_permit_across_timeout_and_interrupts_batch() {
     });
     let resources: Arc<dyn ModelResources> = Arc::new(Absent::default());
 
-    let short_deadline = Instant::now() + Duration::from_millis(30);
     let pending = model
-        .try_start_query(Arc::clone(&resources), "stall".into(), short_deadline)
+        .try_start_query(
+            Arc::clone(&resources),
+            "stall".into(),
+            Instant::now() + Duration::from_secs(5),
+        )
         .unwrap();
-    enter_rx.recv().unwrap();
+    enter_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker must enter native encoder");
     assert!(model.is_busy());
+    let poll_deadline = Instant::now() + Duration::from_millis(30);
     assert_eq!(
-        pending.recv_before(short_deadline),
+        pending.recv_before(poll_deadline),
         Err(DenseUnavailableReason::DeadlineExceeded)
     );
     // Timeout must NOT release the worker permit while native inference is still running.
@@ -658,11 +664,49 @@ fn w2_bounded_worker_retains_permit_across_timeout_and_interrupts_batch() {
         ));
     }
     let batch = mut_migrator.select_embedding_batch().unwrap().unwrap();
+    let old_inc_batch = batch.incarnation.clone();
     rotate_incarnation(reader.conn).unwrap();
     assert_eq!(
         mut_migrator
-            .publish_embedding_batch(&batch, fp, vec![qvec])
+            .publish_embedding_batch(&batch, fp, vec![qvec.clone()])
             .unwrap(),
         StepOutcome::EmbeddingsDeferred
     );
+    assert_eq!(
+        mut_migrator
+            .mark_embeddings_unavailable_for_batch(&batch)
+            .unwrap(),
+        StepOutcome::EmbeddingsDeferred
+    );
+    let fresh_batch = crate::PendingEmbeddingBatch {
+        incarnation: db_incarnation(reader.conn).unwrap(),
+        prev_last_id: batch.prev_last_id,
+        recheck: true,
+        rows: batch.rows.clone(),
+    };
+    assert!(old_inc_batch != fresh_batch.incarnation);
+    assert_eq!(
+        mut_migrator
+            .mark_embeddings_unavailable_for_batch(&fresh_batch)
+            .unwrap(),
+        StepOutcome::Completed
+    );
+
+    // Expired deadline interrupts complete_hybrid_from_snapshot_within with DeadlineExceeded.
+    let expired = Instant::now() - Duration::from_millis(1);
+    let snap_after =
+        prepare_sparse_snapshot(&reader, "alpha", 5, &[], &RecallConfig::default(), false).unwrap();
+    assert!(matches!(
+        crate::complete_hybrid_from_snapshot_within(
+            &reader,
+            &snap_after,
+            &qvec,
+            &fp,
+            5,
+            &RecallConfig::default(),
+            Some(expired),
+        )
+        .unwrap(),
+        Err(DenseFallbackReason::DeadlineExceeded)
+    ));
 }

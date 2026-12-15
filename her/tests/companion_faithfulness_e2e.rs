@@ -1691,24 +1691,46 @@ fn run_gate1_e2e_checks(
             "expected >=2 E2E rotation checkpoints, got {post_rot_checkpoints}"
         ));
     }
-    let tool_followup = all_calls
-        .iter()
-        .rev()
-        .find(|c| !c.is_summary)
-        .map(|c| c.joined_text.clone())
-        .unwrap_or_default();
-    for expected in [rot1_text, rot2_text] {
+    let unwrap_tool_packet = |raw: &str| -> Option<Value> {
+        let env: Value = serde_json::from_str(raw).ok()?;
+        if env.get("messages").is_some() {
+            Some(env)
+        } else {
+            env["content"][0]["text"]
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+        }
+    };
+    let followup_call = all_calls.iter().rev().find(|c| !c.is_summary);
+    for (call_id, expected_seq, expected_text) in [
+        ("tc-rot1", seqs[0], rot1_text),
+        ("tc-rot2", seqs[1], rot2_text),
+    ] {
         checks.verbatim_eligible += 1;
-        if tool_followup.contains(expected) {
+        let matched = followup_call.is_some_and(|c| {
+            c.tool_results
+                .iter()
+                .filter(|(id, _)| id == call_id)
+                .filter_map(|(_, raw)| unwrap_tool_packet(raw))
+                .any(|pkt| {
+                    pkt["messages"].as_array().is_some_and(|arr| {
+                        arr.iter().any(|m| {
+                            m["seq"].as_i64() == Some(expected_seq)
+                                && m["text"].as_str() == Some(expected_text)
+                        })
+                    })
+                })
+        });
+        if matched {
             checks.verbatim_recovered += 1;
         } else {
             checks.failure_reasons.push(format!(
-                "live history_lookup tool output missing verbatim: {expected}"
+                "live history_lookup {call_id} missing exact (seq={expected_seq}, text) in tool result"
             ));
         }
     }
 
-    // Clear gap control through real console endpoint on live rig -> subsequent lookup must NOT recover cleared rows.
+    // Clear gap control through real console endpoint on live rig -> subsequent live history_lookup must report cleared gap and NOT recover cleared rows.
     let (clr_status, clr_body) = http_json_call(
         rig.console_port,
         "POST",
@@ -1737,6 +1759,41 @@ fn run_gate1_e2e_checks(
             checks
                 .failure_reasons
                 .push("verbatim_state cleared_through did not cover prior seqs".into());
+        }
+        rig.model.clear_with_failures(Vec::new());
+        rig.model.queue_tool_calls(vec![(
+            "tc-post-clear".into(),
+            "history_lookup".into(),
+            json!({"key": key, "token": "", "aroundSeq": seqs[1], "radius": 1}),
+        )]);
+        rig.start_and_connect();
+        push_rot_msg(&rig, 61_004, 1001, "阿青", "清空后帮我再查一次刚刚那条原话");
+        assert_eventually(
+            LONG,
+            Duration::from_millis(50),
+            || {
+                rig.model.non_summary_calls().len() >= 2
+                    && rig.model.completed_turns.load(Ordering::SeqCst) >= 1
+            },
+            || "expected post-clear history_lookup follow-up call and completion".into(),
+        );
+        rig.kill_candidate();
+        let post_calls = rig.model.non_summary_calls();
+        let post_clear_pkt = post_calls
+            .last()
+            .and_then(|c| c.tool_results.iter().find(|(id, _)| id == "tc-post-clear"))
+            .and_then(|(_, raw)| unwrap_tool_packet(raw));
+        let ok_post_clear = post_clear_pkt.as_ref().is_some_and(|pkt| {
+            pkt["unavailable"] == Value::Bool(true)
+                && pkt["availability"]["cleared"] == Value::Bool(true)
+                && pkt["messages"].as_array().is_some_and(Vec::is_empty)
+                && !pkt.to_string().contains(rot2_text)
+        });
+        if !ok_post_clear {
+            checks.gap_non_recovered_verified = false;
+            checks.failure_reasons.push(format!(
+                "post-clear E2E history_lookup failed cleared gap verification: {post_clear_pkt:?}"
+            ));
         }
     }
 
@@ -1901,6 +1958,20 @@ fn gate1_negative_zero_verbatim_gap_control_and_oracle_leak_fail_scorer() {
         failure_reasons: Vec::new(),
     })
     .collect();
+
+    let one_verbatim = score_gate1_observations(
+        &thresholds,
+        pass_obs.clone(),
+        Gate1Checks {
+            provenance: "scripted".into(),
+            verbatim_eligible: 1,
+            verbatim_recovered: 1,
+            gap_non_recovered_verified: true,
+            hidden_term_oracle_leaks: 0,
+            failure_reasons: Vec::new(),
+        },
+    );
+    assert!(!one_verbatim.passed);
 
     let zero_verbatim = score_gate1_observations(
         &thresholds,

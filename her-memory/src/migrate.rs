@@ -538,6 +538,38 @@ impl<'a> MemoryMigrator<'a> {
         })
     }
 
+    /// Marks the embeddings phase unavailable only after verifying the detached batch's DB
+    /// incarnation. Unavailable rechecks terminate as `StepOutcome::Completed` (matching
+    /// `MemoryMigrator::step`) while initial unavailable phases skip ahead so later phases run.
+    pub fn mark_embeddings_unavailable_for_batch(
+        &self,
+        batch: &PendingEmbeddingBatch,
+    ) -> rusqlite::Result<StepOutcome> {
+        let now = now_ms();
+        let mut incarnation_ok = true;
+        atomic(self.conn, |tx| {
+            if crate::db_incarnation(tx)? != batch.incarnation {
+                incarnation_ok = false;
+                return Ok(());
+            }
+            if !batch.recheck {
+                tx.execute(
+                    "UPDATE memory_migration_state SET status = ?1, updated_at = ?2 WHERE key = ?3",
+                    params![STATUS_SKIPPED_UNAVAILABLE, now, PHASE_EMBEDDINGS],
+                )?;
+            }
+            Ok(())
+        })?;
+        if !incarnation_ok {
+            return Ok(StepOutcome::EmbeddingsDeferred);
+        }
+        if batch.recheck {
+            Ok(StepOutcome::Completed)
+        } else {
+            Ok(StepOutcome::EmbeddingsUnavailable)
+        }
+    }
+
     /// Marks the embeddings phase skipped/unavailable only on genuine artifact unavailability (never
     /// on transient worker contention).
     pub fn mark_embeddings_unavailable(&self) -> rusqlite::Result<StepOutcome> {

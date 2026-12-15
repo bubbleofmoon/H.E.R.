@@ -158,6 +158,7 @@ fn mint_incarnation() -> String {
     format!("inc-{}-{nanos}-{seq}", std::process::id())
 }
 
+/// Initializes the `memory_runtime_meta` singleton row carrying the current database incarnation.
 pub(crate) fn ensure_runtime_meta(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(RUNTIME_META_DDL)?;
     let inc = mint_incarnation();
@@ -1114,6 +1115,7 @@ pub fn recall(
 }
 
 impl RecallConfig {
+    /// Returns `(sparse_enabled, dense_enabled)` for this recall configuration.
     pub fn channel_policy(&self) -> (bool, bool) {
         let sparse = self.sparse_weight.is_finite() && self.sparse_weight > 0.0;
         let dense = self.dense_weight.is_finite()
@@ -1275,15 +1277,20 @@ pub fn prepare_sparse_snapshot(
 }
 
 /// Completes hybrid two-tier ranking from a previously captured `SparseSnapshot` using a precomputed
-/// query vector, failing back cleanly if the database incarnation changed or dense ranking failed.
-pub fn complete_hybrid_from_snapshot(
+/// query vector, enforcing an optional `deadline` and falling back cleanly on timeout, incarnation
+/// change, or dense unavailability.
+pub fn complete_hybrid_from_snapshot_within(
     reader: &Reader<'_>,
     snapshot: &SparseSnapshot,
     query_vec: &[u8],
     model_fingerprint: &[u8; 32],
     limit: usize,
     config: &RecallConfig,
+    deadline: Option<std::time::Instant>,
 ) -> rusqlite::Result<Result<Vec<Hit>, DenseFallbackReason>> {
+    if deadline.is_some_and(|limit_at| std::time::Instant::now() >= limit_at) {
+        return Ok(Err(DenseFallbackReason::DeadlineExceeded));
+    }
     if db_incarnation(reader.conn)? != snapshot.incarnation {
         return Ok(Err(DenseFallbackReason::SnapshotChanged));
     }
@@ -1296,15 +1303,17 @@ pub fn complete_hybrid_from_snapshot(
     }
     let limit = limit.min(config.max_items);
     let dense_fetch = config.fusion_depth.max(2);
-    let Some(dense) = dense::rank_cached_vector(
+    let dense = match dense::rank_cached_vector_within(
         reader,
         query_vec,
         &snapshot.excluded_sql,
         dense_fetch,
         model_fingerprint,
         config.max_distance,
-    ) else {
-        return Ok(Err(DenseFallbackReason::Unavailable));
+        deadline,
+    ) {
+        Ok(rows) => rows,
+        Err(reason) => return Ok(Err(reason)),
     };
     if dense.is_empty() {
         return Ok(Ok(snapshot.fallback.clone()));
@@ -1318,6 +1327,27 @@ pub fn complete_hybrid_from_snapshot(
     );
     reader.attach_provenance(&mut hits)?;
     Ok(Ok(hits))
+}
+
+/// Completes hybrid two-tier ranking from a previously captured `SparseSnapshot` using a precomputed
+/// query vector, failing back cleanly if the database incarnation changed or dense ranking failed.
+pub fn complete_hybrid_from_snapshot(
+    reader: &Reader<'_>,
+    snapshot: &SparseSnapshot,
+    query_vec: &[u8],
+    model_fingerprint: &[u8; 32],
+    limit: usize,
+    config: &RecallConfig,
+) -> rusqlite::Result<Result<Vec<Hit>, DenseFallbackReason>> {
+    complete_hybrid_from_snapshot_within(
+        reader,
+        snapshot,
+        query_vec,
+        model_fingerprint,
+        limit,
+        config,
+        None,
+    )
 }
 
 fn rank_and_truncate(mut hits: Vec<Hit>, cap: usize) -> Vec<Hit> {
@@ -1427,6 +1457,7 @@ fn sparse_recall(
     .map(|candidates| candidates.fallback)
 }
 
+/// Retrieves lexical sparse fallback and fusion-pool candidates for `text` inside `reader`'s scope.
 pub(crate) fn sparse_recall_candidates(
     reader: &Reader<'_>,
     text: &str,

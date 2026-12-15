@@ -15,41 +15,243 @@ pub const GATE2_MIN_ZH_PARAPHRASE_RECALL_AT_5: f64 = 0.80;
 pub const GATE2_MAX_ZH_HARD_NEGATIVE_FP_RATE: f64 = 0.25;
 pub const GATE2_MAX_SINGLE_QUERY_CPU_P95_MS: f64 = 25.0;
 
-/// Converts a finite positive millisecond threshold to exact integer nanoseconds (`1 ms = 1_000_000 ns`),
-/// rejecting values whose canonical decimal representation requires sub-nanosecond precision.
-pub fn decimal_ms_to_ns(ms: f64) -> Result<u64, String> {
-    if !ms.is_finite() || ms <= 0.0 {
-        return Err(format!("invalid maxSingleQueryCpuP95Ms: {ms}"));
+/// Converts a verbatim positive JSON decimal millisecond token (`<= 6` fractional digits)
+/// to exact integer nanoseconds (`1 ms = 1_000_000 ns`) before any `f64` rounding.
+pub fn parse_decimal_ms_str_to_ns(raw: &str, field: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(format!("invalid {field}: {trimmed}"));
     }
-    let repr = ms.to_string();
-    if repr.contains(['e', 'E']) {
+    if trimmed.contains(['e', 'E']) {
         return Err(format!(
-            "unsupported scientific notation for maxSingleQueryCpuP95Ms: {repr}"
+            "unsupported scientific notation for {field}: {trimmed}"
         ));
     }
-    let (int_str, frac_str) = match repr.split_once('.') {
+    let (int_str, frac_str) = match trimmed.split_once('.') {
         Some((i, f)) => (i, f),
-        None => (repr.as_str(), ""),
+        None => (trimmed, ""),
     };
     if frac_str.len() > 6 {
         return Err(format!(
-            "unsupported sub-nanosecond precision in maxSingleQueryCpuP95Ms: {repr}"
+            "unsupported sub-nanosecond precision in {field}: {trimmed}"
         ));
     }
     let int_part: u64 = int_str
         .parse()
-        .map_err(|_| format!("invalid maxSingleQueryCpuP95Ms integer part: {repr}"))?;
+        .map_err(|_| format!("invalid {field} integer part: {trimmed}"))?;
     let mut frac_padded = String::from(frac_str);
     while frac_padded.len() < 6 {
         frac_padded.push('0');
     }
     let frac_ns: u64 = frac_padded
         .parse()
-        .map_err(|_| format!("invalid maxSingleQueryCpuP95Ms fractional part: {repr}"))?;
-    int_part
+        .map_err(|_| format!("invalid {field} fractional part: {trimmed}"))?;
+    let ns = int_part
         .checked_mul(1_000_000)
         .and_then(|base| base.checked_add(frac_ns))
-        .ok_or_else(|| format!("maxSingleQueryCpuP95Ms overflow: {repr}"))
+        .ok_or_else(|| format!("{field} overflow: {trimmed}"))?;
+    if ns == 0 {
+        return Err(format!("invalid {field}: must be > 0"));
+    }
+    Ok(ns)
+}
+
+struct JsonScanner<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self {
+            src: raw.trim_start_matches('\u{feff}').as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len()
+            && matches!(self.src[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.src.get(self.pos).copied()
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        if self.src.get(self.pos) != Some(&b'"') {
+            return Err("expected JSON string".into());
+        }
+        let start = self.pos;
+        self.pos += 1;
+        while self.pos < self.src.len() {
+            match self.src[self.pos] {
+                b'\\' => {
+                    self.pos += 2;
+                }
+                b'"' => {
+                    self.pos += 1;
+                    let slice = std::str::from_utf8(&self.src[start..self.pos])
+                        .map_err(|e| format!("invalid UTF-8 JSON string: {e}"))?;
+                    return serde_json::from_str::<String>(slice)
+                        .map_err(|e| format!("invalid JSON string escape: {e}"));
+                }
+                _ => self.pos += 1,
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+
+    fn scan_number_token(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        let start = self.pos;
+        if self.src.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        while self.pos < self.src.len()
+            && matches!(
+                self.src[self.pos],
+                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+            )
+        {
+            self.pos += 1;
+        }
+        let slice = std::str::from_utf8(&self.src[start..self.pos])
+            .map_err(|e| format!("invalid numeric UTF-8: {e}"))?;
+        if slice.is_empty() || serde_json::from_str::<serde_json::Value>(slice).is_err() {
+            return Err(format!("invalid JSON number token: {slice}"));
+        }
+        Ok(slice.to_string())
+    }
+
+    fn skip_value(&mut self) -> Result<(), String> {
+        match self.peek() {
+            Some(b'"') => {
+                let _ = self.parse_string()?;
+                Ok(())
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    let _ = self.parse_string()?;
+                    if self.peek() != Some(b':') {
+                        return Err("expected ':' in JSON object".into());
+                    }
+                    self.pos += 1;
+                    self.skip_value()?;
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err("expected ',' or '}' in JSON object".into()),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value()?;
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err("expected ',' or ']' in JSON array".into()),
+                    }
+                }
+            }
+            Some(b't') if self.src[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Ok(())
+            }
+            Some(b'f') if self.src[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Ok(())
+            }
+            Some(b'n') if self.src[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Ok(())
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                let _ = self.scan_number_token()?;
+                Ok(())
+            }
+            other => Err(format!("unexpected JSON token: {other:?}")),
+        }
+    }
+
+    fn find_number_at_path(&mut self, path: &[&str]) -> Result<Option<String>, String> {
+        if path.is_empty() {
+            return Ok(Some(self.scan_number_token()?));
+        }
+        if self.peek() != Some(b'{') {
+            return Ok(None);
+        }
+        self.pos += 1;
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(None);
+        }
+        let target = path[0];
+        let mut found: Option<String> = None;
+        loop {
+            let key = self.parse_string()?;
+            if self.peek() != Some(b':') {
+                return Err("expected ':' in JSON object".into());
+            }
+            self.pos += 1;
+            if key == target {
+                if found.is_some() {
+                    return Err(format!("duplicate JSON key '{target}'"));
+                }
+                found = self.find_number_at_path(&path[1..])?;
+            } else {
+                self.skip_value()?;
+            }
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(found);
+                }
+                _ => return Err("expected ',' or '}' in JSON object".into()),
+            }
+        }
+    }
+}
+
+/// Extracts the verbatim raw JSON number token at `key_path` before floating-point conversion.
+pub fn extract_json_number_token(
+    raw_json: &str,
+    key_path: &[&str],
+) -> Result<Option<String>, String> {
+    let mut scanner = JsonScanner::new(raw_json);
+    scanner.find_number_at_path(key_path)
+}
+
+/// Converts a finite positive millisecond threshold to exact integer nanoseconds (`1 ms = 1_000_000 ns`),
+/// rejecting values whose canonical decimal representation requires sub-nanosecond precision.
+pub fn decimal_ms_to_ns(ms: f64) -> Result<u64, String> {
+    if !ms.is_finite() || ms <= 0.0 {
+        return Err(format!("invalid maxSingleQueryCpuP95Ms: {ms}"));
+    }
+    parse_decimal_ms_str_to_ns(&ms.to_string(), "maxSingleQueryCpuP95Ms")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -270,6 +472,9 @@ impl<'de> Deserialize<'de> for Gate2Document {
 /// Parses and validates the required `"gate2"` object directly via typed serde so duplicate
 /// `"gate2"` sections, repeated inner keys, unknown fields, and relaxed floors all fail closed.
 pub fn load_gate2_thresholds_json(raw: &str) -> Result<Gate2Thresholds, String> {
+    if let Some(raw_ms) = extract_json_number_token(raw, &["gate2", "maxSingleQueryCpuP95Ms"])? {
+        let _ = parse_decimal_ms_str_to_ns(&raw_ms, "maxSingleQueryCpuP95Ms")?;
+    }
     let doc: Gate2Document = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("invalid gate2 thresholds JSON: {e}"))?;
     doc.gate2.validate()?;
@@ -444,5 +649,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exact.max_single_query_cpu_p95_ns().unwrap(), 8_001_000);
+
+        let f64_rounded_sub_ns = format!(
+            r#"{{"gate2":{{"minLongmemevalRecallAt5GainPp":2.0,"maxLongmemevalExtraAbstentionFp":0,"minZhParaphraseRecallAt5":0.8,"maxZhHardNegativeFpRate":0.25,"maxSingleQueryCpuP95Ms":25.{}1}}}}"#,
+            "0".repeat(15)
+        );
+        assert!(
+            load_gate2_thresholds_json(&f64_rounded_sub_ns).is_err(),
+            "raw token with sub-ns precision must fail even if f64 rounds to 25.0"
+        );
     }
 }

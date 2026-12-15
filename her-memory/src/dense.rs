@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc, Arc, LazyLock, Mutex, OnceLock, PoisonError,
+        mpsc, Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError,
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -90,9 +90,12 @@ pub enum BatchEncodeResult {
     Unavailable,
 }
 
+type QueryEmbedReply = (u64, Option<([u8; 32], Vec<u8>)>);
+
+/// Pending single-query embedding computation dispatched to the bounded dense worker.
 pub struct PendingQueryEmbed {
     req_id: u64,
-    rx: mpsc::Receiver<(u64, Option<([u8; 32], Vec<u8>)>)>,
+    rx: mpsc::Receiver<QueryEmbedReply>,
     latest_req_id: Arc<AtomicU64>,
     _demand: LiveDemandGuard,
 }
@@ -176,7 +179,7 @@ impl DenseModel {
         texts: &[String],
         stop: &AtomicBool,
     ) -> BatchEncodeResult {
-        if stop.load(Ordering::Acquire) || self.runner.live_demand.load(Ordering::Acquire) > 0 {
+        if stop.load(Ordering::Acquire) || self.runner.take_live_demand() {
             return BatchEncodeResult::DeferredBusy;
         }
         let Some(_permit) = self.runner.try_acquire_permit() else {
@@ -193,7 +196,7 @@ impl DenseModel {
         let fingerprint = model.fingerprint;
         let mut vectors = Vec::with_capacity(texts.len());
         for text in texts {
-            if stop.load(Ordering::Acquire) || self.runner.live_demand.load(Ordering::Acquire) > 0 {
+            if stop.load(Ordering::Acquire) || self.runner.take_live_demand() {
                 return BatchEncodeResult::DeferredBusy;
             }
             vectors
@@ -372,7 +375,7 @@ enum WorkerJob {
         resources: Arc<dyn ModelResources>,
         query: String,
         deadline: Instant,
-        reply: mpsc::SyncSender<(u64, Option<([u8; 32], Vec<u8>)>)>,
+        reply: mpsc::SyncSender<QueryEmbedReply>,
         _permit: PermitGuard,
     },
     QueryAndBackfill {
@@ -391,6 +394,7 @@ struct ModelRunner {
     // Admission permit stays true until the worker finishes; timeouts never free it early.
     busy: Arc<AtomicBool>,
     live_demand: Arc<AtomicUsize>,
+    demand_latched: Arc<AtomicBool>,
     next_req_id: AtomicU64,
     latest_req_id: Arc<AtomicU64>,
     state: Arc<Mutex<ModelState>>,
@@ -419,12 +423,18 @@ impl ModelRunner {
         Self {
             busy: Arc::new(AtomicBool::new(false)),
             live_demand: Arc::new(AtomicUsize::new(0)),
+            demand_latched: Arc::new(AtomicBool::new(false)),
             next_req_id: AtomicU64::new(0),
             latest_req_id: Arc::new(AtomicU64::new(0)),
             state: Arc::new(Mutex::new(ModelState::default())),
             load: Arc::new(load),
             worker: OnceLock::new(),
         }
+    }
+
+    fn take_live_demand(&self) -> bool {
+        let latched = self.demand_latched.swap(false, Ordering::AcqRel);
+        latched || self.live_demand.load(Ordering::Acquire) > 0
     }
 
     fn try_acquire_permit(&self) -> Option<PermitGuard> {
@@ -528,6 +538,7 @@ impl ModelRunner {
         deadline: Instant,
     ) -> Result<PendingQueryEmbed, DenseUnavailableReason> {
         self.live_demand.fetch_add(1, Ordering::AcqRel);
+        self.demand_latched.store(true, Ordering::Release);
         let demand = LiveDemandGuard {
             live_demand: Arc::clone(&self.live_demand),
         };
@@ -656,6 +667,101 @@ impl Reader<'_> {
     }
 }
 
+struct InterruptDeadlineGuard {
+    state: Arc<(Mutex<bool>, Condvar)>,
+    timed_out: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl InterruptDeadlineGuard {
+    fn arm(conn: &Connection, deadline: Instant) -> Self {
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let handle = conn.get_interrupt_handle();
+        let state_bg = Arc::clone(&state);
+        let timed_out_bg = Arc::clone(&timed_out);
+        let join = thread::Builder::new()
+            .name("memory-sql-deadline".into())
+            .spawn(move || {
+                let (lock, cvar) = &*state_bg;
+                let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*done {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        timed_out_bg.store(true, Ordering::Release);
+                        handle.interrupt();
+                        break;
+                    };
+                    let (guard, wait_res) = cvar
+                        .wait_timeout(done, rem)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    done = guard;
+                    if !*done && wait_res.timed_out() {
+                        timed_out_bg.store(true, Ordering::Release);
+                        handle.interrupt();
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            state,
+            timed_out,
+            join,
+        }
+    }
+}
+
+impl Drop for InterruptDeadlineGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        {
+            let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            *done = true;
+            cvar.notify_all();
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Rank cached embedding vectors visible to `reader` within `ceiling` cosine distance, enforcing
+/// an optional execution `deadline` via SQLite's interrupt handle so long scans fail back cleanly.
+pub(super) fn rank_cached_vector_within(
+    reader: &Reader<'_>,
+    query_vector: &[u8],
+    excluded: &str,
+    limit: usize,
+    model: &[u8],
+    ceiling: f64,
+    deadline: Option<Instant>,
+) -> Result<Vec<DenseCandidate>, super::DenseFallbackReason> {
+    if let Some(limit_at) = deadline {
+        if Instant::now() >= limit_at {
+            return Err(super::DenseFallbackReason::DeadlineExceeded);
+        }
+    }
+    if !reader.conn.is_autocommit() {
+        return Err(super::DenseFallbackReason::Unavailable);
+    }
+    register_sqlite_vec(reader.conn).map_err(|_| super::DenseFallbackReason::Unavailable)?;
+    let guard = deadline.map(|limit_at| InterruptDeadlineGuard::arm(reader.conn, limit_at));
+    let res = rank_cached(reader, query_vector, excluded, limit, model, ceiling);
+    let was_interrupted = guard
+        .as_ref()
+        .is_some_and(|g| g.timed_out.load(Ordering::Acquire));
+    drop(guard);
+    match res {
+        Some(candidates) if !was_interrupted => Ok(candidates),
+        Some(_) => Err(super::DenseFallbackReason::DeadlineExceeded),
+        None if was_interrupted || deadline.is_some_and(|limit_at| Instant::now() >= limit_at) => {
+            Err(super::DenseFallbackReason::DeadlineExceeded)
+        }
+        None => Err(super::DenseFallbackReason::Unavailable),
+    }
+}
+
+/// Rank cached embedding vectors visible to `reader` within `ceiling` cosine distance.
 pub(super) fn rank_cached_vector(
     reader: &Reader<'_>,
     query_vector: &[u8],
@@ -664,13 +770,10 @@ pub(super) fn rank_cached_vector(
     model: &[u8],
     ceiling: f64,
 ) -> Option<Vec<DenseCandidate>> {
-    if !reader.conn.is_autocommit() {
-        return None;
-    }
-    register_sqlite_vec(reader.conn).ok()?;
-    rank_cached(reader, query_vector, excluded, limit, model, ceiling)
+    rank_cached_vector_within(reader, query_vector, excluded, limit, model, ceiling, None).ok()
 }
 
+/// Rank cached embedding vectors using a precomputed `DenseProbe`.
 pub(super) fn rank_cached_probe(
     reader: &Reader<'_>,
     probe: &DenseProbe,

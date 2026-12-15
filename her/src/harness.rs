@@ -107,6 +107,7 @@ impl TurnMemoryStore {
         Self
     }
 
+    /// Run `f` against `memory.db` using default wait bounds.
     pub(crate) fn with_store<T>(
         &self,
         context: &RuntimeContext,
@@ -117,6 +118,7 @@ impl TurnMemoryStore {
         Ok(f(&store))
     }
 
+    /// Run `f` against `memory.db` failing fast if opening exceeds `deadline`.
     pub(crate) fn with_store_within<T>(
         &self,
         context: &RuntimeContext,
@@ -128,6 +130,7 @@ impl TurnMemoryStore {
         Ok(f(&store))
     }
 
+    /// Record confirmed recall hit counts once per turn receipt and expected DB incarnation.
     pub(crate) fn record_recall_hits_idempotent(
         &self,
         context: &RuntimeContext,
@@ -155,6 +158,7 @@ pub(crate) struct TurnDelivery {
     pub full_instruction_spans: Vec<(usize, usize)>,
     pub prompt: Option<PromptSource>,
     pub recalled: Vec<i64>,
+    pub memory_incarnation: Option<String>,
     pub reserved2_budget: Option<crate::pipeline::Reserved2Budget>,
     pub memory_store: Option<TurnMemoryStore>,
     pub wake_reason: Option<String>,
@@ -191,7 +195,7 @@ fn bridge_user_message(mut message: ChatMessage, source: &PromptSource) -> ChatM
 
 const RECALL_FOOTER_END_MARKER: &str = "切勿直接回答记不清）";
 
-fn replace_material_in_text(
+pub(super) fn replace_material_in_text(
     text: &str,
     mut spans: Option<&mut Vec<(usize, usize)>>,
     replacement: &str,
@@ -243,7 +247,7 @@ fn message_has_material(message: &ChatMessage) -> bool {
             .is_some_and(|t| t.contains(crate::prompt::RECALL_HEADER))
 }
 
-fn replace_material_in_message(message: &mut ChatMessage, replacement: &str) -> bool {
+pub(super) fn replace_material_in_message(message: &mut ChatMessage, replacement: &str) -> bool {
     let mut changed = false;
     let mut parts: Vec<ContentPart> = message.content.clone().into_iter().collect();
     if let Some((ContentPart::Custom(meta), rest_parts)) = parts.split_last_mut() {
@@ -312,12 +316,30 @@ fn recover_unapplied_briefing_hits(
     memory_store: &TurnMemoryStore,
     history: &store::History,
 ) {
-    for (turn_id, ids) in &history.unapplied_hit_turns {
+    for (turn_id, expected_inc, ids) in &history.unapplied_hit_turns {
         if ids.is_empty() {
             continue;
         }
-        if let Ok(true) = memory_store.record_recall_hits_idempotent(context, turn_id, None, ids) {
-            let _ = store.record_wake_briefing_hits_applied(turn_id, ids);
+        let Some(expected) = expected_inc.as_deref() else {
+            let _ = store.record_wake_briefing_hits_applied(turn_id, ids, false);
+            continue;
+        };
+        match memory_store.record_recall_hits_idempotent(context, turn_id, Some(expected), ids) {
+            Ok(true) => {
+                let _ = store.record_wake_briefing_hits_applied(turn_id, ids, true);
+            }
+            Ok(false) => {
+                let _ = store.record_wake_briefing_hits_applied(turn_id, ids, false);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+fn strip_user_material(messages: &mut [ChatMessage]) {
+    for msg in messages {
+        if msg.role == genai::chat::ChatRole::User {
+            replace_material_in_message(msg, "");
         }
     }
 }
@@ -362,12 +384,8 @@ fn filter_replay_material(
     };
     let budgets = crate::briefing::Budgets::from_cfg(&view);
     for round in &mut history.rounds {
-        if is_closed_agent || !round.confirmed {
-            for msg in &mut round.messages {
-                if msg.role == genai::chat::ChatRole::User {
-                    replace_material_in_message(msg, "");
-                }
-            }
+        if is_closed_agent || !round.confirmed || (round.tracked_material && round.confirmed_recalled.is_empty()) {
+            strip_user_material(&mut round.messages);
             continue;
         }
         if round.confirmed_recalled.is_empty() {
@@ -378,7 +396,7 @@ fn filter_replay_material(
             .iter()
             .filter_map(|id| visible_by_id.get(id).cloned())
             .collect();
-        if surviving.len() < round.confirmed_recalled.len() {
+        if round.tracked_material || surviving.len() < round.confirmed_recalled.len() {
             let replacement = if surviving.is_empty() {
                 String::new()
             } else {
@@ -413,11 +431,12 @@ fn filter_replay_material(
 #[allow(clippy::too_many_arguments)]
 fn revalidate_submission_material(
     context: &RuntimeContext,
-    cfg: &Value,
+    projection_view: &Value,
     request: &TurnRequest,
     memory_store: &TurnMemoryStore,
     user_msg: &mut ChatMessage,
     effective_recalled: &mut Vec<i64>,
+    effective_incarnation: &mut Option<String>,
     effective_full_prompt: &mut Option<String>,
     effective_full_spans: &mut Vec<(usize, usize)>,
 ) -> bool {
@@ -427,18 +446,19 @@ fn revalidate_submission_material(
     if effective_recalled.is_empty() {
         return replace_material_in_message(user_msg, "");
     }
-    let view = crate::model_view::with_blacklist(context, cfg);
     let now = crate::prompt::now_ms();
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-    let Ok((visible_hits, hint)) = memory_store.with_store_within(context, &view, deadline, |store| {
+    let Ok((visible_hits, hint, inc)) = memory_store.with_store_within(context, projection_view, deadline, |store| {
         let reader = store.for_reader(&request.conversation);
         let hits = reader
             .visible_hits_by_ids(effective_recalled, now)
             .unwrap_or_default();
         let hint = crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()));
-        (hits, hint)
+        let inc = store.incarnation().ok();
+        (hits, hint, inc)
     }) else {
         *effective_recalled = Vec::new();
+        *effective_incarnation = None;
         let mut changed = replace_material_in_message(user_msg, "");
         if let Some(full) = effective_full_prompt.as_mut() {
             if let Some(updated) = replace_material_in_text(full, Some(effective_full_spans), "") {
@@ -448,9 +468,12 @@ fn revalidate_submission_material(
         }
         return changed;
     };
+    if let Some(inc) = inc {
+        *effective_incarnation = Some(inc);
+    }
 
-    let budgets = crate::briefing::Budgets::from_cfg(&view);
-    let items = crate::prompt::format_recall_items(&visible_hits, &view);
+    let budgets = crate::briefing::Budgets::from_cfg(projection_view);
+    let items = crate::prompt::format_recall_items(&visible_hits, projection_view);
     let has_exact_history = user_msg.content.first_text().is_some_and(|t| {
         t.contains("【简报节 history】")
             || t.contains("〔记录")
@@ -463,7 +486,7 @@ fn revalidate_submission_material(
         budgets.material,
         (hint.0, &hint.1),
         has_exact_history,
-        &view,
+        projection_view,
     );
     let mut mask_tokens = crate::activity::known_session_tokens(context);
     if !request.generation.is_empty() && !mask_tokens.contains(&request.generation) {
@@ -900,6 +923,7 @@ impl Harness {
             let deadline = tokio::time::Instant::now() + request.deadline;
             let deadline_generation = std::sync::OnceLock::new();
             let mut recalled = delivery.recalled.clone();
+            let mut memory_incarnation = delivery.memory_incarnation.clone();
             let mut full_prompt = delivery.full_prompt.clone();
             let mut full_instruction_spans = delivery.full_instruction_spans.clone();
             let mut briefing_confirmed = false;
@@ -919,6 +943,7 @@ impl Harness {
                 &deadline_generation,
                 cancellation,
                 &mut recalled,
+                &mut memory_incarnation,
                 &mut full_prompt,
                 &mut full_instruction_spans,
                 &mut briefing_confirmed,
@@ -975,6 +1000,7 @@ impl Harness {
                 assistant.as_ref(),
                 reason,
                 confirm_ids,
+                memory_incarnation.as_deref(),
             ) {
                 result = Status::Paused {
                     reason: "send-unresolved".into(),
@@ -988,13 +1014,23 @@ impl Harness {
                 }
             }
             if assistant.is_some() && !recalled.is_empty() && !briefing_confirmed {
-                if let Ok(true) = memory_store.record_recall_hits_idempotent(
-                    &context,
-                    &request.id,
-                    None,
-                    &recalled,
-                ) {
-                    let _ = store.record_wake_briefing_hits_applied(&request.id, &recalled);
+                if let Some(expected_inc) = memory_incarnation.as_deref() {
+                    match memory_store.record_recall_hits_idempotent(
+                        &context,
+                        &request.id,
+                        Some(expected_inc),
+                        &recalled,
+                    ) {
+                        Ok(true) => {
+                            let _ = store.record_wake_briefing_hits_applied(&request.id, &recalled, true);
+                        }
+                        Ok(false) => {
+                            let _ = store.record_wake_briefing_hits_applied(&request.id, &recalled, false);
+                        }
+                        Err(_) => {}
+                    }
+                } else {
+                    let _ = store.record_wake_briefing_hits_applied(&request.id, &recalled, false);
                 }
             }
             let _ = status_tx.send(result);
@@ -1131,6 +1167,7 @@ async fn tool_loop(
     deadline_generation: &std::sync::OnceLock<String>,
     mut cancelled: watch::Receiver<bool>,
     recalled: &mut Vec<i64>,
+    memory_incarnation: &mut Option<String>,
     full_prompt: &mut Option<String>,
     full_instruction_spans: &mut Vec<(usize, usize)>,
     briefing_confirmed: &mut bool,
@@ -1195,6 +1232,7 @@ async fn tool_loop(
                 cancelled: &cancelled,
                 attempt_id: &mut attempt_id,
                 effective_recalled: recalled,
+                effective_incarnation: memory_incarnation,
                 effective_full_prompt: full_prompt,
                 effective_full_spans: full_instruction_spans,
                 has_briefing_or_recall,
@@ -1244,19 +1282,35 @@ async fn tool_loop(
             // the turn, rather than becoming a refusal with a new durable tool intent.
             check_bound(request, &cancelled, deadline)?;
             delivery.check_deadline(context, &request.conversation)?;
-            let confirm_ids = (!exhausted && !*briefing_confirmed)
+            let confirm_ids = (!exhausted && prepared.is_ok() && !*briefing_confirmed)
                 .then_some(recalled.as_slice());
-            let run = store.tool_start_confirming_briefing(&request.id, &attempt, &call, confirm_ids)?;
+            let run = store.tool_start_confirming_briefing(
+                &request.id,
+                &attempt,
+                &call,
+                confirm_ids,
+                memory_incarnation.as_deref(),
+            )?;
             if confirm_ids.is_some() {
                 *briefing_confirmed = true;
                 if !recalled.is_empty() {
-                    if let Ok(true) = memory_store.record_recall_hits_idempotent(
-                        context,
-                        &request.id,
-                        None,
-                        recalled,
-                    ) {
-                        let _ = store.record_wake_briefing_hits_applied(&request.id, recalled);
+                    if let Some(expected_inc) = memory_incarnation.as_deref() {
+                        match memory_store.record_recall_hits_idempotent(
+                            context,
+                            &request.id,
+                            Some(expected_inc),
+                            recalled,
+                        ) {
+                            Ok(true) => {
+                                let _ = store.record_wake_briefing_hits_applied(&request.id, recalled, true);
+                            }
+                            Ok(false) => {
+                                let _ = store.record_wake_briefing_hits_applied(&request.id, recalled, false);
+                            }
+                            Err(_) => {}
+                        }
+                    } else {
+                        let _ = store.record_wake_briefing_hits_applied(&request.id, recalled, false);
                     }
                 }
             }
@@ -1547,6 +1601,7 @@ struct TurnStep<'turn> {
     cancelled: &'turn watch::Receiver<bool>,
     attempt_id: &'turn mut String,
     effective_recalled: &'turn mut Vec<i64>,
+    effective_incarnation: &'turn mut Option<String>,
     effective_full_prompt: &'turn mut Option<String>,
     effective_full_spans: &'turn mut Vec<(usize, usize)>,
     has_briefing_or_recall: bool,
@@ -1599,59 +1654,80 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 || usize::from(self.messages.first().is_some_and(|message| message.role == ChatRole::System)),
                 |last| last.end,
             );
-            let fit = |messages| -> Result<_, String> {
-                let (filtered, projection_view) = filter_model_messages_with_snapshot(
-                    self.context, &self.request.conversation,
-                    self.request.limits.tool_result_chars, Some(current), messages,
+            let fit_and_finalize = |messages: &[ChatMessage],
+                                    full_prompt: Option<&str>,
+                                    full_spans: &[(usize, usize)]|
+             -> Result<(Vec<ChatMessage>, Vec<ChatMessage>, Value), String> {
+                let (filtered, mut projection_view) = filter_model_messages_with_snapshot(
+                    self.context,
+                    &self.request.conversation,
+                    self.request.limits.tool_result_chars,
+                    Some(current),
+                    messages.to_vec(),
                 )?;
-                let (kept, delivered) = budget::fit(
+                let (mut kept, mut delivered) = budget::fit(
                     filtered,
                     self.rounds,
                     &offered,
                     self.request.limits,
                     limit,
                 );
-                Ok((kept, delivered, projection_view))
-            };
-            let (mut kept, mut delivered, mut projection_view) = match fit(self.messages.to_vec()) {
-                Ok(fitted) => fitted,
-                Err(reason) => return abort(Failure::Failed(reason)),
-            };
-            if let Some(full) = self.effective_full_prompt.as_ref().filter(|_| {
-                self.checkpoint_clipped || kept.len() != self.messages.len()
-            }) {
-                let mut with_full = self.messages.to_vec();
-                let user = user_message(full, &self.request.media);
-                let full_source = self.delivery.prompt.as_ref().map(|source| match source {
-                    PromptSource::Rendered { snapshot, briefing, history_slot, .. } => PromptSource::Rendered {
-                        snapshot: *snapshot,
-                        history_slot: *history_slot,
-                        briefing: *briefing,
-                        instruction_spans: self.effective_full_spans.clone(),
-                    },
-                    PromptSource::Chat(chat) => PromptSource::Chat(chat.clone()),
-                });
-                with_full[current] = if let Some(source) = &full_source {
-                    bridge_user_message(user, source)
-                } else {
-                    user
-                };
-                match fit(with_full) {
-                    Ok((k, d, v)) => {
-                        kept = k;
-                        delivered = d;
-                        projection_view = v;
-                    }
-                    Err(reason) => return abort(Failure::Failed(reason)),
+                if let Some(full) =
+                    full_prompt.filter(|_| self.checkpoint_clipped || kept.len() != messages.len())
+                {
+                    let mut with_full = messages.to_vec();
+                    let user = user_message(full, &self.request.media);
+                    let full_source = self.delivery.prompt.as_ref().map(|source| match source {
+                        PromptSource::Rendered {
+                            snapshot,
+                            briefing,
+                            history_slot,
+                            ..
+                        } => PromptSource::Rendered {
+                            snapshot: *snapshot,
+                            history_slot: *history_slot,
+                            briefing: *briefing,
+                            instruction_spans: full_spans.to_vec(),
+                        },
+                        PromptSource::Chat(chat) => PromptSource::Chat(chat.clone()),
+                    });
+                    with_full[current] = if let Some(source) = &full_source {
+                        bridge_user_message(user, source)
+                    } else {
+                        user
+                    };
+                    let (re_filtered, re_view) = filter_model_messages_with_snapshot(
+                        self.context,
+                        &self.request.conversation,
+                        self.request.limits.tool_result_chars,
+                        Some(current),
+                        with_full,
+                    )?;
+                    let (re_kept, re_delivered) = budget::fit(
+                        re_filtered,
+                        self.rounds,
+                        &offered,
+                        self.request.limits,
+                        limit,
+                    );
+                    kept = re_kept;
+                    delivered = re_delivered;
+                    projection_view = re_view;
                 }
-            }
+                let finalized = finalize_model_messages_with_expected(
+                    self.context,
+                    delivered,
+                    Some(&projection_view),
+                )?;
+                Ok((kept, finalized, projection_view))
+            };
             let max_tokens = ctx.max_tokens;
-            let mut delivered = match finalize_model_messages_with_expected(
-                self.context,
-                delivered,
-                Some(&projection_view),
+            let (mut kept, mut delivered, mut projection_view) = match fit_and_finalize(
+                self.messages,
+                self.effective_full_prompt.as_deref(),
+                self.effective_full_spans,
             ) {
-                Ok(finalized) => finalized,
+                Ok(fitted) => fitted,
                 Err(reason) => return abort(Failure::Failed(reason)),
             };
             if self.request.tools.admitted_mode() == Some(crate::config::Mode::Mimic)
@@ -1807,18 +1883,18 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                             self.effective_full_spans.clear();
                         }
                         *self.effective_recalled = wake.recalled;
-                        let (_, refitted, refit_view) = match fit(self.messages.to_vec()) {
+                        *self.effective_incarnation = wake.memory_incarnation;
+                        let (re_kept, refinalized, re_view) = match fit_and_finalize(
+                            self.messages,
+                            self.effective_full_prompt.as_deref(),
+                            self.effective_full_spans,
+                        ) {
                             Ok(fitted) => fitted,
                             Err(reason) => return abort(Failure::Failed(reason)),
                         };
-                        delivered = match finalize_model_messages_with_expected(
-                            self.context,
-                            refitted,
-                            Some(&refit_view),
-                        ) {
-                            Ok(finalized) => finalized,
-                            Err(reason) => return abort(Failure::Failed(reason)),
-                        };
+                        kept = re_kept;
+                        delivered = refinalized;
+                        projection_view = re_view;
                         if let Err(still_missing) = audit_request_identity(
                             self.context,
                             &cfg,
@@ -1836,7 +1912,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
             }
             if revalidate_submission_material(
                 self.context,
-                &cfg,
+                &projection_view,
                 self.request,
                 self.delivery
                     .memory_store
@@ -1844,56 +1920,20 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     .unwrap_or(self.memory_store),
                 &mut self.messages[current],
                 self.effective_recalled,
+                self.effective_incarnation,
                 self.effective_full_prompt,
                 self.effective_full_spans,
             ) {
-                let (re_kept, mut re_delivered, re_view) = match fit(self.messages.to_vec()) {
+                let (re_kept, refinalized, _) = match fit_and_finalize(
+                    self.messages,
+                    self.effective_full_prompt.as_deref(),
+                    self.effective_full_spans,
+                ) {
                     Ok(fitted) => fitted,
                     Err(reason) => return abort(Failure::Failed(reason)),
                 };
-                if let Some(full) = self.effective_full_prompt.as_ref().filter(|_| {
-                    self.checkpoint_clipped || re_kept.len() != self.messages.len()
-                }) {
-                    let mut with_full = self.messages.to_vec();
-                    let user = user_message(full, &self.request.media);
-                    let full_source = self.delivery.prompt.as_ref().map(|source| match source {
-                        PromptSource::Rendered { snapshot, briefing, history_slot, .. } => PromptSource::Rendered {
-                            snapshot: *snapshot,
-                            history_slot: *history_slot,
-                            briefing: *briefing,
-                            instruction_spans: self.effective_full_spans.clone(),
-                        },
-                        PromptSource::Chat(chat) => PromptSource::Chat(chat.clone()),
-                    });
-                    with_full[current] = if let Some(source) = &full_source {
-                        bridge_user_message(user, source)
-                    } else {
-                        user
-                    };
-                    match fit(with_full) {
-                        Ok((_, d, v)) => {
-                            re_delivered = d;
-                            delivered = match finalize_model_messages_with_expected(
-                                self.context,
-                                re_delivered,
-                                Some(&v),
-                            ) {
-                                Ok(finalized) => finalized,
-                                Err(reason) => return abort(Failure::Failed(reason)),
-                            };
-                        }
-                        Err(reason) => return abort(Failure::Failed(reason)),
-                    }
-                } else {
-                    delivered = match finalize_model_messages_with_expected(
-                        self.context,
-                        re_delivered,
-                        Some(&re_view),
-                    ) {
-                        Ok(finalized) => finalized,
-                        Err(reason) => return abort(Failure::Failed(reason)),
-                    };
-                }
+                kept = re_kept;
+                delivered = refinalized;
             }
             // #183: a capture the operator armed takes this request as `model_step` hands it to the
             // model client, which adds only the OpenAI wire framing.
@@ -1924,6 +1964,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     &self.request.id,
                     self.attempt_id,
                     self.effective_recalled,
+                    self.effective_incarnation.as_deref(),
                 ) {
                     return abort(Failure::Failed(reason));
                 }
@@ -3777,12 +3818,17 @@ mod tests {
                 .query_row("SELECT hits FROM memory WHERE id=?1", [id], |r| r.get(0))
                 .unwrap()
         };
+        let db_inc = {
+            let mc = crate::memory::open_ready_for_runtime(&context).unwrap();
+            her_memory::db_incarnation(&mc).unwrap()
+        };
         let mk_briefing = |turn: &str, ids: &[i64]| {
             let mut rec = crate::briefing_delivery::fresh(key, token);
             let plan = crate::briefing_delivery::plan(&rec);
             let mut hashes = std::collections::BTreeMap::new();
             hashes.insert("identity", "h1".to_string());
             crate::briefing_delivery::hold(&mut rec, &plan, turn, "rev-1", &hashes, ids);
+            rec["pending"]["memoryIncarnation"] = json!(db_inc);
             rec
         };
         let mk_req = |turn: &str, prompt: &str| TurnRequest {
@@ -3836,7 +3882,7 @@ mod tests {
         let replayed_t1 = h2.rounds[0].messages[0].content.first_text().unwrap().to_string();
         assert!(replayed_t1.contains("规范事实一") && !replayed_t1.contains("第一条记忆"), "unconfirmed replay must keep canonical user facts and strip Material: {replayed_t1}");
         h_store
-            .record_wake_briefing_submitted(&r2.id, &h2.attempt, &[mem1])
+            .record_wake_briefing_submitted(&r2.id, &h2.attempt, &[mem1], Some(&db_inc))
             .unwrap();
         h_store
             .finish(&r2.id, &Status::Failed("interrupted after submit".into()), None)
@@ -3860,6 +3906,7 @@ mod tests {
                     thought_signatures: None,
                 },
                 Some(&[mem1]),
+                Some(&db_inc),
             )
             .unwrap();
         h_store
@@ -3906,6 +3953,7 @@ mod tests {
             },
         );
         let mut eff_recalled = vec![mem1, mem2];
+        let mut eff_inc = Some(db_inc.clone());
         let mut eff_full = Some(pre_msg_text.clone());
         let mut eff_full_spans = vec![(tail_start, pre_msg_text.len())];
         let mut reval_req = mk_req("t-reval", &pre_msg_text);
@@ -3915,11 +3963,12 @@ mod tests {
         drop(mc);
         assert!(revalidate_submission_material(
             &context,
-            &cfg,
+            &crate::model_view::with_blacklist(&context, &cfg),
             &reval_req,
             &turn_memory,
             &mut sub_msg,
             &mut eff_recalled,
+            &mut eff_inc,
             &mut eff_full,
             &mut eff_full_spans,
         ));
@@ -3929,6 +3978,287 @@ mod tests {
         let full_now = eff_full.as_ref().unwrap();
         let (fs, fe) = eff_full_spans[0];
         assert_eq!(&full_now[fs..fe], "尾部指令KEEP", "instruction span must remain aligned after Material update");
+    }
+
+    #[test]
+    fn w2_replay_partial_and_empty_confirmed_recalled_and_restore_mismatch() {
+        let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-harness-w2-lifecycle-{}",
+            crate::turn_ledger::mint_id("")
+        )));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources", "locks"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "fixture-console-token-w2-r",
+            "ownerQQ": 8808,
+            "allow": {"groups": [888, 889]},
+            "harness": {"model": "fake-m"},
+            "memory": {"enabled": true}
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("config/harness-api-key"), "synthetic-key").unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:43104","onebot":"http://127.0.0.1:43105"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let key = "group:888";
+        let token = "tok-w2";
+        let route = ModelRoute::for_conversation(&context, &cfg, key).unwrap();
+        let seed_turn_memory = |content_a: &str, content_b: &str| -> (i64, i64, String) {
+            let mc = crate::memory::open_ready_for_runtime(&context).unwrap();
+            let id_a = crate::memory::write_memory(
+                &mc,
+                &crate::memory::MemoryInput {
+                    owner_type: "session",
+                    owner_id: key,
+                    scope: "group",
+                    kind: "fact",
+                    subject: Some("甲"),
+                    content: content_a,
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.7,
+                },
+            )
+            .unwrap();
+            let id_b = crate::memory::write_memory(
+                &mc,
+                &crate::memory::MemoryInput {
+                    owner_type: "session",
+                    owner_id: key,
+                    scope: "group",
+                    kind: "fact",
+                    subject: Some("乙"),
+                    content: content_b,
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.7,
+                },
+            )
+            .unwrap();
+            let inc = her_memory::db_incarnation(&mc).unwrap();
+            (id_a, id_b, inc)
+        };
+        let (mem_a, mem_b, inc_before) =
+            seed_turn_memory("存活记忆条目Alpha", "待撤销记忆条目Beta");
+        let h_store = store::Store::open(&context).unwrap();
+        let turn_memory = TurnMemoryStore::new();
+
+        // (a) Admitted with [mem_a, mem_b] in rendered text, confirmed only [mem_a] after pre-submit revocation.
+        let both_block = format!(
+            "{}\n- [手动·fact·甲] 存活记忆条目Alpha\n- [手动·fact·乙] 待撤销记忆条目Beta\n{}\n\n",
+            crate::prompt::RECALL_HEADER,
+            crate::prompt::RECALL_FOOTER_SPARSE_ONLY
+        );
+        let mk_req = |turn: &str, prompt: &str| TurnRequest {
+            id: turn.into(),
+            conversation: key.into(),
+            generation: token.into(),
+            prompt: prompt.into(),
+            media: vec![],
+            profile: MIMIC_PROFILE.into(),
+            route: route.clone(),
+            deadline: Duration::from_secs(30),
+            tools: Tools::empty(),
+            limits: Limits::from_config(&cfg),
+        };
+        let rendered_user = |prompt_text: &str| {
+            bridge_user_message(
+                ChatMessage::user(prompt_text),
+                &PromptSource::Rendered {
+                    snapshot: false,
+                    briefing: true,
+                    history_slot: None,
+                    instruction_spans: vec![],
+                },
+            )
+        };
+        let mut rec1 = crate::briefing_delivery::fresh(key, token);
+        let plan1 = crate::briefing_delivery::plan(&rec1);
+        let hashes = std::collections::BTreeMap::from([("identity", "h1".to_string())]);
+        crate::briefing_delivery::hold(&mut rec1, &plan1, "t-partial", "rev-1", &hashes, &[mem_a, mem_b]);
+        rec1["pending"]["memoryIncarnation"] = json!(inc_before);
+        let r1 = mk_req("t-partial", &format!("前缀\n\n{both_block}事实Alpha"));
+        let _ = h_store
+            .admit_with_briefing(&r1, &rendered_user(&r1.prompt), Some(rec1))
+            .unwrap();
+        let a1 = Event::Assistant {
+            text: "收到".into(),
+            raw: json!({}),
+            message: ChatMessage::assistant("收到".to_string()),
+        };
+        h_store
+            .finish_confirming_briefing(
+                &r1.id,
+                &Status::Completed("收到".into()),
+                Some(&a1),
+                None,
+                Some(&[mem_a]),
+                Some(&inc_before),
+            )
+            .unwrap();
+
+        // Replay must reconstruct from [mem_a] and strip mem_b even though visible([mem_a]) == len(confirmed_recalled).
+        let r2 = mk_req("t-empty", &format!("前缀\n\n{both_block}事实Beta"));
+        let mut rec2 = crate::briefing_delivery::fresh(key, token);
+        let plan2 = crate::briefing_delivery::plan(&rec2);
+        crate::briefing_delivery::hold(&mut rec2, &plan2, "t-empty", "rev-1", &hashes, &[mem_a, mem_b]);
+        rec2["pending"]["memoryIncarnation"] = json!(inc_before);
+        let mut h2 = h_store
+            .admit_with_briefing(&r2, &rendered_user(&r2.prompt), Some(rec2))
+            .unwrap();
+        filter_replay_material(&context, &r2, &turn_memory, &mut h2);
+        let replay_t1 = h2.rounds[0].messages[0].content.first_text().unwrap();
+        assert!(replay_t1.contains("存活记忆条目Alpha") && !replay_t1.contains("待撤销记忆条目Beta"));
+        assert!(replay_t1.contains("事实Alpha"));
+
+        // Revoke all pre-submission -> confirm_recalled = [] -> replay strips Material completely.
+        let a2 = Event::Assistant {
+            text: "收到二".into(),
+            raw: json!({}),
+            message: ChatMessage::assistant("收到二".to_string()),
+        };
+        h_store
+            .finish_confirming_briefing(
+                &r2.id,
+                &Status::Completed("收到二".into()),
+                Some(&a2),
+                None,
+                Some(&[]),
+                Some(&inc_before),
+            )
+            .unwrap();
+
+        // (c) Tool-confirmed failed turn keeps has_briefing == false while preserving confirmedRecalled.
+        let fail_key = "group:889";
+        let fail_token = "tok-w2-fail";
+        let fail_route = ModelRoute::for_conversation(&context, &cfg, fail_key).unwrap();
+        let r3 = TurnRequest {
+            id: "t-tool-fail".into(),
+            conversation: fail_key.into(),
+            generation: fail_token.into(),
+            prompt: "工具后失败".into(),
+            media: vec![],
+            profile: MIMIC_PROFILE.into(),
+            route: fail_route.clone(),
+            deadline: Duration::from_secs(30),
+            tools: Tools::empty(),
+            limits: Limits::from_config(&cfg),
+        };
+        let mut rec3 = crate::briefing_delivery::fresh(fail_key, fail_token);
+        let plan3 = crate::briefing_delivery::plan(&rec3);
+        crate::briefing_delivery::hold(&mut rec3, &plan3, "t-tool-fail", "rev-2", &hashes, &[mem_b]);
+        rec3["pending"]["memoryIncarnation"] = json!(inc_before);
+        let h3 = h_store
+            .admit_with_briefing(&r3, &rendered_user(&r3.prompt), Some(rec3))
+            .unwrap();
+        h_store
+            .tool_start_confirming_briefing(
+                &r3.id,
+                &h3.attempt,
+                &ToolCall {
+                    call_id: "c-fail-1".into(),
+                    fn_name: "qq_wait_for_messages".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+                Some(&[mem_b]),
+                Some(&inc_before),
+            )
+            .unwrap();
+        h_store
+            .finish_confirming_briefing(
+                &r3.id,
+                &Status::Failed("tool stream failed".into()),
+                None,
+                None,
+                None,
+                Some(&inc_before),
+            )
+            .unwrap();
+        assert!(
+            !store::Store::has_briefing(&context, fail_key, fail_token).unwrap(),
+            "failed turn after tool confirmation must keep has_briefing == false"
+        );
+        let wb_after_fail =
+            store::Store::wake_briefing_if_present(&context, fail_key, fail_token).unwrap().unwrap();
+        let confirmed_arr = wb_after_fail["confirmedRecalled"].as_array().unwrap();
+        assert!(confirmed_arr.iter().any(|v| v.as_i64() == Some(mem_b)));
+
+        // (b) Rotate DB incarnation (simulating restore replacement) -> unapplied hits recover skips cleanly without crediting replacement row or looping on restart.
+        crate::memory::rotate_incarnation_on_restore(&context).unwrap();
+        let r4 = TurnRequest {
+            id: "t-after-restore".into(),
+            conversation: fail_key.into(),
+            generation: fail_token.into(),
+            prompt: "恢复后回合".into(),
+            media: vec![],
+            profile: MIMIC_PROFILE.into(),
+            route: fail_route.clone(),
+            deadline: Duration::from_secs(30),
+            tools: Tools::empty(),
+            limits: Limits::from_config(&cfg),
+        };
+        let h4 = h_store
+            .admit_with_briefing(&r4, &ChatMessage::user("恢复后回合"), None)
+            .unwrap();
+        assert!(!h4.unapplied_hit_turns.is_empty());
+        filter_replay_material(&context, &r4, &turn_memory, &mut h4.clone());
+        recover_unapplied_briefing_hits(&context, &h_store, &turn_memory, &h4);
+        let mc = crate::memory::open_ready_for_runtime(&context).unwrap();
+        let hits_b: i64 = mc
+            .query_row("SELECT hits FROM memory WHERE id=?1", [mem_b], |r| r.get(0))
+            .unwrap();
+        assert_eq!(hits_b, 0, "replacement DB incarnation mismatch must not increment hits");
+        drop(mc);
+        h_store
+            .finish(&r4.id, &Status::Completed("done".into()), None)
+            .unwrap();
+        let r5_fail = TurnRequest {
+            id: "t-restart-after-skip-fail".into(),
+            conversation: fail_key.into(),
+            generation: fail_token.into(),
+            prompt: "再启动检查".into(),
+            media: vec![],
+            profile: MIMIC_PROFILE.into(),
+            route: fail_route,
+            deadline: Duration::from_secs(30),
+            tools: Tools::empty(),
+            limits: Limits::from_config(&cfg),
+        };
+        let h5_fail = h_store
+            .admit_with_briefing(&r5_fail, &ChatMessage::user("再启动检查"), None)
+            .unwrap();
+        assert!(
+            h5_fail.unapplied_hit_turns.is_empty(),
+            "skipped mismatch must record wake_briefing_hits_applied so restart does not loop"
+        );
+        h_store
+            .finish(&r5_fail.id, &Status::Completed("done".into()), None)
+            .unwrap();
+        let r5 = mk_req("t-restart-after-skip", "再启动检查");
+        let mut h5 = h_store
+            .admit_with_briefing(&r5, &ChatMessage::user("再启动检查"), None)
+            .unwrap();
+        filter_replay_material(&context, &r5, &turn_memory, &mut h5);
+        let t2_replay = h5.rounds[1].messages[0].content.first_text().unwrap();
+        assert!(!t2_replay.contains(crate::prompt::RECALL_HEADER), "confirmed empty recalled must strip Material on replay");
+        h_store
+            .finish(&r5.id, &Status::Completed("done".into()), None)
+            .unwrap();
+        drop(h_store);
+        drop(context);
     }
 }
 

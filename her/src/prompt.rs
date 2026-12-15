@@ -508,6 +508,7 @@ fn trailing_chars(text: &str, limit: usize) -> String {
     }
 }
 
+/// Strip bridge record tags (`〔记录...〕` / omission markers) before building sparse/dense queries.
 pub(crate) fn strip_anchor_headers(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -542,6 +543,7 @@ pub(crate) fn strip_anchor_headers(text: &str) -> String {
     out
 }
 
+/// Scrub blacklisted strings, redaction markers, and anchor headers from wake query text.
 pub(crate) fn scrub_for_wake_query(text: &str, view: &Value) -> String {
     let redacted = crate::model_view::strip_from_model_text(text, view);
     let no_marker = redacted.replace(crate::model_view::REDACTION, " ");
@@ -579,6 +581,7 @@ fn recent_full_text_for_seq(conv: &Conversation, seq: i64) -> Option<&str> {
         .flatten()
 }
 
+/// Assemble the 3-slot Wake Recall query (recent messages, durable focus, and session anchors).
 pub(crate) fn build_wake_recall_query(
     context: &RuntimeContext,
     conv: &Conversation,
@@ -708,6 +711,7 @@ pub(crate) fn build_wake_recall_query(
     }
 }
 
+/// Format visible `memory.db` hits as redacted bullet lines (`- [origin·kind·subject] excerpt`).
 pub(crate) fn format_recall_items(rows: &[her_memory::Hit], view: &Value) -> Vec<String> {
     rows.iter()
         .map(|m| {
@@ -726,6 +730,7 @@ pub(crate) fn format_recall_items(rows: &[her_memory::Hit], view: &Value) -> Vec
         .collect()
 }
 
+/// Render the structured `Material` (`【记忆】`) block within token/item budgets and footer rules.
 pub(crate) fn render_recall_block(
     rows: &[her_memory::Hit],
     items: &[String],

@@ -2411,6 +2411,14 @@ impl TurnEngine {
                         .map(str::to_string)
                 });
                 delivery.recalled = wake.recalled;
+                delivery.memory_incarnation = wake.memory_incarnation;
+                if let (Some(inc), Some(ref mut b)) =
+                    (delivery.memory_incarnation.as_deref(), delivery.briefing.as_mut())
+                {
+                    if let Some(pending) = b.get_mut("pending").and_then(Value::as_object_mut) {
+                        pending.insert("memoryIncarnation".into(), serde_json::json!(inc));
+                    }
+                }
                 Ok::<_, crate::briefing::BriefingError>((wake.text, Some(layers)))
             }
             .await;
@@ -2468,45 +2476,57 @@ impl TurnEngine {
                         active.turn_epoch.clone(),
                         memory_store.clone(),
                     );
-                    let conv = crate::conversation_state::ConversationState::for_runtime(&context)
+                    match crate::conversation_state::ConversationState::for_runtime(&context)
                         .read_optional_document()
-                        .ok()
-                        .and_then(|doc| doc.conversation(&wake_key))
-                        .unwrap_or_default();
-                    let raw = chat_prompt.raw_text().to_string();
-                    let wake_outcome = tokio::task::spawn_blocking(move || {
-                        let msgs = [raw.as_str()];
-                        crate::briefing::build_chatonly_material(
-                            &context,
-                            &config,
-                            &wake_key,
-                            &generation,
-                            &conv,
-                            &msgs,
-                            Some(&store_for_task),
-                        )
-                    })
-                    .await;
-                    if let Ok(outcome) = wake_outcome {
-                        if !outcome.recall_block.is_empty() {
-                            chat_prompt.material = outcome.recall_block.clone();
-                            delivery.prompt =
-                                Some(crate::harness::PromptSource::Chat(chat_prompt.clone()));
-                            delivery.recalled = outcome.recalled.clone();
-                            delivery.briefing = Some(serde_json::json!({
-                                "sid": key,
-                                "epoch": active.turn_epoch,
-                                "generation": outcome.briefing_generation,
-                                "full": false,
-                                "chatOnly": true,
-                                "pending": {
-                                    "rpcId": recorder.id,
-                                    "recalled": outcome.recalled,
-                                    "generation": outcome.briefing_generation,
-                                    "full": false,
-                                    "chatOnly": true,
+                    {
+                        Err(err) => {
+                            crate::safe_eprintln!(
+                                "[turn] skipping chatonly Material recall (social state unavailable: {})",
+                                err.1
+                            );
+                        }
+                        Ok(doc) => {
+                            let conv = doc.conversation(&wake_key).unwrap_or_default();
+                            let raw = chat_prompt.raw_text().to_string();
+                            let wake_outcome = tokio::task::spawn_blocking(move || {
+                                let msgs = [raw.as_str()];
+                                crate::briefing::build_chatonly_material(
+                                    &context,
+                                    &config,
+                                    &wake_key,
+                                    &generation,
+                                    &conv,
+                                    &msgs,
+                                    Some(&store_for_task),
+                                )
+                            })
+                            .await;
+                            if let Ok(outcome) = wake_outcome {
+                                if !outcome.recall_block.is_empty() {
+                                    chat_prompt.material = outcome.recall_block.clone();
+                                    delivery.prompt =
+                                        Some(crate::harness::PromptSource::Chat(chat_prompt.clone()));
+                                    delivery.recalled = outcome.recalled.clone();
+                                    delivery.memory_incarnation =
+                                        outcome.memory_incarnation.clone();
+                                    delivery.briefing = Some(serde_json::json!({
+                                        "sid": key,
+                                        "epoch": active.turn_epoch,
+                                        "generation": outcome.briefing_generation,
+                                        "full": false,
+                                        "chatOnly": true,
+                                        "persona": outcome.persona,
+                                        "pending": {
+                                            "rpcId": recorder.id,
+                                            "recalled": outcome.recalled,
+                                            "generation": outcome.briefing_generation,
+                                            "full": false,
+                                            "chatOnly": true,
+                                            "memoryIncarnation": outcome.memory_incarnation,
+                                        }
+                                    }));
                                 }
-                            }));
+                            }
                         }
                     }
                 }

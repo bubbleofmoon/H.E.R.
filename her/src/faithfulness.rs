@@ -1521,12 +1521,23 @@ async fn run_gate1_scripted_suite(root_base: PathBuf) -> Result<Gate1Checks, Str
             &json!({"key": key, "token": token, "aroundSeq": anchor_seq, "radius": 2}),
             true,
         )?;
-        let serialized = res.to_string();
-        if serialized.contains(expected_text) {
+        let packet: Value = res["content"][0]["text"]
+            .as_str()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        let exact_match = packet["messages"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|m| {
+                    m["seq"].as_i64() == Some(anchor_seq)
+                        && m["text"].as_str() == Some(expected_text)
+                })
+            });
+        if exact_match {
             checks.verbatim_recovered += 1;
         } else {
             checks.failure_reasons.push(format!(
-                "history_lookup failed to recover exact text for seq {anchor_seq}: {serialized}"
+                "history_lookup failed exact (seq, text) recovery for seq {anchor_seq}: {res}"
             ));
         }
     }
@@ -1544,14 +1555,32 @@ async fn run_gate1_scripted_suite(root_base: PathBuf) -> Result<Gate1Checks, Str
     )
     .map_err(|e| e.to_string())?;
     let r_pruned = Reader::open(&ctx, &key, &cfg)?;
-    if !matches!(r_pruned.sequence(seq1)?, Detail::Unavailable(Availability { pruned: true, .. })) {
+    if !matches!(
+        r_pruned.sequence(seq1)?,
+        Detail::Unavailable(Availability {
+            pruned: true,
+            uncaptured: false,
+            cleared: false,
+            ..
+        })
+    ) {
         checks.gap_non_recovered_verified = false;
         checks.failure_reasons.push("pruned verbatim row did not report Availability.pruned".into());
     }
     if let Ok(pruned_lookup) = lookup(&ctx, &json!({"key": key, "token": token, "aroundSeq": seq1, "radius": 0}), false) {
-        if pruned_lookup.to_string().contains(verbatim_line_1) {
+        let p_pkt: Value = pruned_lookup["content"][0]["text"]
+            .as_str()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        if pruned_lookup.to_string().contains(verbatim_line_1)
+            || p_pkt["unavailable"] != Value::Bool(true)
+            || p_pkt["availability"]["pruned"] != Value::Bool(true)
+            || !p_pkt["messages"].as_array().is_some_and(Vec::is_empty)
+        {
             checks.gap_non_recovered_verified = false;
-            checks.failure_reasons.push("pruned verbatim text still returned by history_lookup".into());
+            checks.failure_reasons.push(format!(
+                "pruned lookup did not preserve structured unavailability gap: {p_pkt}"
+            ));
         }
     }
 
@@ -1563,7 +1592,15 @@ async fn run_gate1_scripted_suite(root_base: PathBuf) -> Result<Gate1Checks, Str
     )
     .map_err(|e| e.to_string())?;
     let r_uncap = Reader::open(&ctx, &key, &cfg)?;
-    if !matches!(r_uncap.sequence(uncaptured_seq)?, Detail::Unavailable(Availability { uncaptured: true, .. })) {
+    if !matches!(
+        r_uncap.sequence(uncaptured_seq)?,
+        Detail::Unavailable(Availability {
+            uncaptured: true,
+            pruned: false,
+            cleared: false,
+            ..
+        })
+    ) {
         checks.gap_non_recovered_verified = false;
         checks.failure_reasons.push("uncaptured gap did not report Availability.uncaptured".into());
     }
@@ -1613,11 +1650,15 @@ async fn run_gate1_scripted_suite(root_base: PathBuf) -> Result<Gate1Checks, Str
         checks.failure_reasons.push(format!("conversation clear failed with status {clear_status}"));
     }
     let r_cleared = Reader::open(&ctx, &key, &cfg)?;
-    if !matches!(r_cleared.sequence(seq2)?, Detail::Unavailable(Availability { cleared: true, .. })) {
+    if !matches!(
+        r_cleared.sequence(seq2)?,
+        Detail::Unavailable(Availability { cleared: true, .. })
+    ) {
         checks.gap_non_recovered_verified = false;
         checks.failure_reasons.push("cleared row did not report Availability.cleared".into());
     }
-    // Re-receive after clear reusing low seq=1/different source & at_ms -> pinned old anchor must remain gap.
+    drop(r_cleared);
+    // Re-receive after clear reusing an actual earlier captured Anchor seq -> pinned old anchor must remain gap.
     let new_token = crate::social_state::token(&ctx, &key)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
@@ -1633,34 +1674,48 @@ async fn run_gate1_scripted_suite(root_base: PathBuf) -> Result<Gate1Checks, Str
     .map_err(|e| e.to_string())?;
     let old_anchor_for_reuse = anchor_seqs
         .into_iter()
-        .next()
-        .map(|mut a| {
-            if let Some(s) = reused_seq {
-                a.seq = s;
-                a.at_ms += 1;
-                a.source = format!("{}-prior-incarnation", a.source);
-            }
-            a
-        })
+        .nth(1)
         .ok_or_else(|| format!("missing old anchor: {:?}", checks.failure_reasons))?;
+    if let Some(inserted_seq) = reused_seq {
+        let db_reuse = rusqlite::Connection::open(ctx.data_dir().join("conversations.db"))
+            .map_err(|e| e.to_string())?;
+        db_reuse
+            .execute(
+                "UPDATE verbatim_messages SET seq=?2 WHERE conversation=?1 AND seq=?3",
+                rusqlite::params![&key, old_anchor_for_reuse.seq, inserted_seq],
+            )
+            .map_err(|e| e.to_string())?;
+    }
     let r_after = Reader::open(&ctx, &key, &cfg)?;
     let pinned_reused = r_after.pinned(&[old_anchor_for_reuse])?;
-    if !pinned_reused.messages.is_empty() {
+    if !pinned_reused.messages.is_empty() || !pinned_reused.availability.cleared {
         checks.gap_non_recovered_verified = false;
-        checks.failure_reasons.push("restored/reused seq aliased an earlier anchor".into());
+        checks.failure_reasons.push(format!(
+            "restored/reused seq aliased an earlier anchor or lacked Availability.cleared: {:?}",
+            pinned_reused.availability
+        ));
     }
-    if lookup(
+    let cleared_lookup = lookup(
         &ctx,
-        &json!({"key": key, "token": new_token, "aroundSeq": seq2, "radius": 0}),
+        &json!({"key": key, "token": new_token, "aroundSeq": seq1, "radius": 0}),
         false,
-    )
-    .is_ok_and(|v| v.to_string().contains(verbatim_line_2))
+    )?;
+    let cleared_pkt: Value = cleared_lookup["content"][0]["text"]
+        .as_str()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+    if cleared_lookup.to_string().contains(verbatim_line_2)
+        || cleared_pkt["unavailable"] != Value::Bool(true)
+        || !cleared_pkt["messages"].as_array().is_some_and(Vec::is_empty)
+        || !(cleared_pkt["availability"]["cleared"] == Value::Bool(true)
+            || cleared_pkt["availability"]["pruned"] == Value::Bool(true))
     {
         checks.gap_non_recovered_verified = false;
-        checks.failure_reasons.push("pre-clear text recovered after clear".into());
+        checks.failure_reasons.push(format!(
+            "cleared lookup failed structured gap check: {cleared_pkt}"
+        ));
     }
     drop(r_after);
-    drop(r_cleared);
 
     // Part C: Hidden-term oracle invariance (0 leaks across blacklisted text, fake anchor header, masked speaker).
     let oracle_dir_a = root_base.join("gate1-oracle-a");

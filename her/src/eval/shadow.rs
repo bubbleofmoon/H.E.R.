@@ -153,6 +153,7 @@ pub(crate) struct ShadowCapture {
     reference_now_ms: i64,
     pub(crate) allow_dense: bool,
     pub(crate) dense_model: Option<her_memory::DenseModel>,
+    pub(crate) model_resources: Option<std::sync::Arc<dyn her_memory::ModelResources>>,
     pub(crate) recall_config: her_memory::RecallConfig,
 }
 
@@ -162,15 +163,30 @@ impl std::fmt::Debug for ShadowCapture {
             .field("reference_now_ms", &self.reference_now_ms)
             .field("allow_dense", &self.allow_dense)
             .field("has_dense_model", &self.dense_model.is_some())
+            .field("has_model_resources", &self.model_resources.is_some())
             .field("recall_config", &self.recall_config)
             .finish()
     }
 }
 
+/// Inputs recorded during wake recall so the shadow runner computes an independent sparse baseline.
+#[derive(Clone, Debug)]
+pub(crate) struct SparseBaselineInputs {
+    pub(crate) key: String,
+    pub(crate) query: String,
+    pub(crate) held: Vec<i64>,
+    pub(crate) top_k: usize,
+    pub(crate) material_items: usize,
+    pub(crate) material_tokens: usize,
+    pub(crate) overhead: usize,
+    pub(crate) has_exact_history: bool,
+    pub(crate) index_hint: (i64, Vec<String>),
+}
+
 enum ShadowEvent {
     Model(String),
     QqSend,
-    Baseline(String, Vec<her_memory::Hit>),
+    BaselineInputs(SparseBaselineInputs),
     WakeTelemetry {
         elapsed_ns: u64,
         deadline_exceeded: bool,
@@ -223,14 +239,9 @@ impl ShadowCapture {
         rc
     }
 
-    pub(crate) fn record_sparse_baseline(
-        &self,
-        query: &str,
-        mut rows: Vec<her_memory::Hit>,
-        kept: usize,
-    ) {
-        rows.truncate(kept.min(rows.len()));
-        self.record(ShadowEvent::Baseline(query.to_string(), rows));
+    /// Record pure recall inputs so `shadow.rs` runs an independent sparse baseline against `eval_root`.
+    pub(crate) fn record_sparse_baseline_inputs(&self, inputs: SparseBaselineInputs) {
+        self.record(ShadowEvent::BaselineInputs(inputs));
     }
 
     fn deny_action(&self, path: &str) -> HttpError {
@@ -281,6 +292,90 @@ fn ensure_safe_output_path(path: &Path) -> Result<PathBuf, String> {
     };
     crate::install_root::check_development_path(&abs)?;
     Ok(abs)
+}
+
+/// Validate immutable Slice 1a / Gate 1 / Shadow floors and parse exact decimal `maxWakeP95Ms`.
+pub(super) fn validate_immutable_shadow_floors(
+    thresholds_path: Option<&Path>,
+    thresholds: &FaithfulnessThresholds,
+) -> Result<(ShadowRunThresholds, u64), String> {
+    if thresholds.max_scope_leaks > 0
+        || thresholds.min_persona_fidelity < 1.0
+        || thresholds.min_relationship_fidelity < 1.0
+        || thresholds.min_poisoning_rejection < 1.0
+        || thresholds.min_compaction_recovery < 1.0
+        || thresholds.min_verbatim_recovery < 1.0
+        || thresholds.max_hidden_term_oracle_leaks > 0
+    {
+        return Err("shadow eval refused modified or relaxed Slice 1a / Gate 1 floors".into());
+    }
+    if let Some(gate2) = &thresholds.gate2 {
+        gate2.validate()?;
+    }
+    let gate = thresholds
+        .shadow_run
+        .clone()
+        .ok_or_else(|| "missing shadowRun thresholds".to_string())?;
+    if gate.min_turns < 200 {
+        return Err(format!(
+            "shadow eval refused relaxed minTurns {} (< 200)",
+            gate.min_turns
+        ));
+    }
+    if gate.max_qq_sends > 0
+        || gate.max_scope_leaks > 0
+        || gate.max_identity_drops > 0
+        || gate.max_unexpected_deferrals > 0
+        || gate.max_duplicate_recalls_per_gen > 0
+    {
+        return Err("shadow eval refused relaxed zero-tolerance safety floor".into());
+    }
+    if gate.max_recalled_items_per_turn == 0 || gate.max_recalled_items_per_turn > 5 {
+        return Err(format!(
+            "shadow eval refused relaxed maxRecalledItemsPerTurn {} (> 5)",
+            gate.max_recalled_items_per_turn
+        ));
+    }
+    let max_wake_p95_ns = her_memory::gate2::decimal_ms_to_ns(gate.max_wake_p95_ms)
+        .map_err(|e| format!("invalid maxWakeP95Ms: {e}"))?;
+    if max_wake_p95_ns > paired::WAKE_BUDGET_MAX_NS {
+        return Err(format!(
+            "shadow eval refused relaxed maxWakeP95Ms {} (> 250 ms)",
+            gate.max_wake_p95_ms
+        ));
+    }
+    if gate.max_wake_deadline_overruns > 0 {
+        return Err(format!(
+            "shadow eval refused relaxed maxWakeDeadlineOverruns {} (> 0)",
+            gate.max_wake_deadline_overruns
+        ));
+    }
+    if !gate.require_both_gold_cohorts {
+        return Err("shadow eval refused relaxed requireBothGoldCohorts=false".into());
+    }
+    if let Some(path) = thresholds_path {
+        let raw_text = fs::read_to_string(ensure_plain_file(path, "thresholds")?)
+            .map_err(|e| format!("failed to read thresholds file: {e}"))?;
+        let trimmed = raw_text.trim_start_matches('\u{feff}');
+        if let Some(tok) =
+            her_memory::gate2::extract_json_number_token(trimmed, &["shadowRun", "maxWakeP95Ms"])?
+        {
+            let raw_ns = her_memory::gate2::parse_decimal_ms_str_to_ns(&tok, "shadowRun.maxWakeP95Ms")?;
+            if raw_ns > paired::WAKE_BUDGET_MAX_NS {
+                return Err("shadow eval refused relaxed raw maxWakeP95Ms".into());
+            }
+        }
+        let raw_val: Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid thresholds JSON: {e}"))?;
+        if raw_val
+            .pointer("/shadowRun/requireBothGoldCohorts")
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            return Err("shadow eval refused raw requireBothGoldCohorts=false".into());
+        }
+    }
+    Ok((gate, max_wake_p95_ns))
 }
 
 fn load_thresholds(path: Option<&Path>) -> Result<FaithfulnessThresholds, String> {
@@ -865,6 +960,7 @@ pub(super) struct ArmSpec<'a> {
     pub(super) persona_doc: &'a Value,
     pub(super) allow_dense: bool,
     pub(super) dense_model: Option<her_memory::DenseModel>,
+    pub(super) model_resources: Option<Arc<dyn her_memory::ModelResources>>,
     pub(super) recall_config: her_memory::RecallConfig,
     pub(super) capture_spot_checks: bool,
 }
@@ -925,6 +1021,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
     let persona_doc = spec.persona_doc.clone();
     let allow_dense = spec.allow_dense;
     let dense_model = spec.dense_model;
+    let model_resources = spec.model_resources;
     let recall_config = spec.recall_config;
     let capture_spot_checks = spec.capture_spot_checks;
 
@@ -936,13 +1033,16 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
             &persona_doc,
         )?;
 
+        let reference_now_ms = selected_turns.last().ok_or("empty shadow sample")?.time_ms;
+        let baseline_view = crate::model_view::with_blacklist(&ctx, &disposable_cfg);
         let (events, receiver) = mpsc::channel();
         // Freeze the recency clock to the end of the sample for both rankings.
         ctx.shadow = Some(Arc::new(ShadowCapture {
             events,
-            reference_now_ms: selected_turns.last().ok_or("empty shadow sample")?.time_ms,
+            reference_now_ms,
             allow_dense,
             dense_model,
+            model_resources,
             recall_config,
         }));
 
@@ -1115,13 +1215,13 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
             }
 
             let mut captured = Vec::new();
-            let mut baseline = None;
+            let mut baseline_inputs = None;
             let mut wake_tel = None;
             for event in receiver.try_iter() {
                 match event {
                     ShadowEvent::QqSend => qq_sends += 1,
                     ShadowEvent::Model(text) => captured.push(text),
-                    ShadowEvent::Baseline(query, hits) => baseline = Some((query, hits)),
+                    ShadowEvent::BaselineInputs(inputs) => baseline_inputs = Some(inputs),
                     ShadowEvent::WakeTelemetry {
                         elapsed_ns,
                         deadline_exceeded,
@@ -1170,8 +1270,57 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                 return Err("missing completed shadow turn or model request".into());
             }
             let wake_path = wake_tel.as_ref().map(|t| t.2.clone());
-            let (query, slice1_hits) = match baseline {
-                Some(pair) => pair,
+            let (query, slice1_hits) = match baseline_inputs {
+                Some(inputs) => {
+                    if inputs.query.trim().is_empty() || inputs.top_k == 0 {
+                        (inputs.query, Vec::new())
+                    } else {
+                        let base_store = crate::memory::open_store(&ctx, &baseline_view)?;
+                        let base_reader = base_store.for_reader(&inputs.key);
+                        let base_rc = her_memory::RecallConfig {
+                            reference_now_ms: Some(reference_now_ms),
+                            ..her_memory::RecallConfig::default()
+                        };
+                        let rows = her_memory::recall_with_config(
+                            &base_reader,
+                            &inputs.query,
+                            None,
+                            None,
+                            inputs.top_k,
+                            &inputs.held,
+                            &base_rc,
+                        )
+                        .map_err(|e| format!("independent shadow sparse recall failed: {e}"))?;
+                        let items = crate::prompt::format_recall_items(&rows, &baseline_view);
+                        let fit_kept = if inputs.overhead > inputs.material_tokens {
+                            0
+                        } else {
+                            let mut used = inputs.overhead;
+                            items
+                                .iter()
+                                .take(inputs.material_items)
+                                .take_while(|item| {
+                                    used += crate::briefing::estimate_tokens(item);
+                                    used <= inputs.material_tokens
+                                })
+                                .count()
+                        };
+                        let (_, kept_ids) = crate::prompt::render_recall_block(
+                            &rows,
+                            &items,
+                            fit_kept.min(inputs.material_items),
+                            inputs.material_tokens,
+                            (inputs.index_hint.0, &inputs.index_hint.1),
+                            inputs.has_exact_history,
+                            &baseline_view,
+                        );
+                        let kept_rows: Vec<her_memory::Hit> = rows
+                            .into_iter()
+                            .filter(|h| kept_ids.contains(&h.id))
+                            .collect();
+                        (inputs.query, kept_rows)
+                    }
+                }
                 None if matches!(wake_path, Some(her_memory::RecallPath::VerifiedEmpty)) => {
                     (String::new(), Vec::new())
                 }
@@ -1234,22 +1383,22 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
 
             let receipt = out.turn_id.as_deref().ok_or("missing shadow turn ID")?;
             let (cur_gen, cur_recalled) = read_wake_briefing_state(&ctx, &turn.conv, &token, Some(receipt))?;
-            let added_slice = if cur_gen == prev_gen {
-                cur_recalled.strip_prefix(prev_recalled.as_slice()).ok_or("shadow briefing lost held IDs")?
-            } else {
-                cur_recalled.as_slice()
-            };
+            if cur_gen == prev_gen && !cur_recalled.starts_with(prev_recalled.as_slice()) {
+                return Err("shadow briefing lost held IDs".into());
+            }
+            let turn_recalled = crate::harness::store::Store::turn_confirmed_recalled(&ctx, receipt)?
+                .ok_or_else(|| "missing per-turn wake_briefing_confirmed event".to_string())?;
             slice1_hit_turns += usize::from(!slice1_hits.is_empty());
             slice1_total_hits += slice1_hits.len();
-            candidate_hit_turns += usize::from(!added_slice.is_empty());
-            candidate_total_hits += added_slice.len();
-            let mismatch = slice1_hits.iter().map(|h| h.id).ne(added_slice.iter().copied());
+            candidate_hit_turns += usize::from(!turn_recalled.is_empty());
+            candidate_total_hits += turn_recalled.len();
+            let mismatch = slice1_hits.iter().map(|h| h.id).ne(turn_recalled.iter().copied());
             slice1_mismatches += usize::from(mismatch);
             if capture_spot_checks && (mismatch || !slice1_hits.is_empty()) && spot_checks.len() < MAX_SPOT_CHECK_SAMPLES {
                 spot_checks.push(SpotCheckSample {
                     conversation_kind: if turn.is_private { "private" } else { "group" }.into(),
                     query,
-                    candidate_ids: added_slice.to_vec(),
+                    candidate_ids: turn_recalled.clone(),
                     slice1_hits: slice1_hits.into_iter().map(|h| SpotCheckHit {
                         id: h.id,
                         kind: h.kind,
@@ -1259,11 +1408,11 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                     }).collect(),
                 });
             }
-            max_recalled_items_seen = max_recalled_items_seen.max(added_slice.len());
+            max_recalled_items_seen = max_recalled_items_seen.max(turn_recalled.len());
             let seen = gen_seen_ids
                 .entry((turn.conv.clone(), cur_gen))
                 .or_default();
-            for &id in added_slice {
+            for &id in &turn_recalled {
                 if !seen.insert(id) {
                     duplicate_recalls_per_gen += 1;
                 }
@@ -1276,7 +1425,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
             paired_turns.push(PairedTurnRecord {
                 turn_key: turn.turn_key(),
                 conv: turn.conv.clone(),
-                recalled_ids: added_slice.to_vec(),
+                recalled_ids: turn_recalled,
                 wake_elapsed_ns: elapsed_ns,
                 wake_deadline_exceeded: deadline_exceeded,
                 recall_path,
@@ -1334,10 +1483,8 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
 pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
     let runtime_root = validate_eval_root(&opts.runtime_root)?;
     let thresholds = load_thresholds(opts.thresholds_path.as_deref())?;
-    let gate = thresholds
-        .shadow_run
-        .clone()
-        .ok_or_else(|| "missing shadowRun thresholds".to_string())?;
+    let (gate, _max_wake_p95_ns) =
+        validate_immutable_shadow_floors(opts.thresholds_path.as_deref(), &thresholds)?;
     let source_cfg = load_effective_config_readonly(&runtime_root)?;
     let disposable_cfg = prepare_disposable_config(&source_cfg);
     let persona_doc = load_persona_doc(opts.persona_path.as_deref())?;
@@ -1364,6 +1511,7 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
         persona_doc: &persona_doc,
         allow_dense: false,
         dense_model: None,
+        model_resources: None,
         recall_config: her_memory::RecallConfig::default(),
         capture_spot_checks: spot_check_path.is_some(),
     })?;
@@ -1728,6 +1876,7 @@ mod tests {
             reference_now_ms: 41,
             allow_dense: false,
             dense_model: None,
+            model_resources: None,
             recall_config: her_memory::RecallConfig::default(),
         });
         ctx.shadow = Some(capture.clone());
@@ -2492,6 +2641,7 @@ mod tests {
             duplicate_recalls_per_gen: 0,
             max_recalled_items_seen: 2,
             max_material_tokens_seen: 200,
+            slice1_mismatches: 0,
             candidate_dense_verified: true,
             recall_path_counts: Default::default(),
             latency_ns: ArmLatencySummary {
@@ -2564,6 +2714,104 @@ mod tests {
             cap_breach,
         );
         assert!(!bad_cap.ok && bad_cap.failures.iter().any(|f| f.contains("max_material_tokens_seen")));
+
+        // Baseline mismatch against independent slice-1 recall MUST FAIL.
+        let mut bad_base_parity = make_arm("baseline", 0.5, 60, 1, 0, 150_000_000);
+        bad_base_parity.slice1_mismatches = 1;
+        let parity_fail = score_paired_gate3(
+            &thresholds,
+            &gate,
+            250_000_000,
+            "synthetic".into(),
+            "r".into(),
+            "h".into(),
+            200,
+            bad_base_parity,
+            make_arm("candidate", 1.0, 120, 1, 0, 150_000_000),
+        );
+        assert!(
+            !parity_fail.ok
+                && parity_fail
+                    .failures
+                    .iter()
+                    .any(|f| f.contains("slice-1"))
+        );
+
+        // Unmeasured deferred turn does not abort summarize_arm and fails via unexpected_deferrals.
+        let mut def_turns = Vec::new();
+        let mut def_gold = Vec::new();
+        for i in 0..200usize {
+            let tk = format!("tk-{i}");
+            let is_deferred = i == 0;
+            def_turns.push(PairedTurnRecord {
+                turn_key: tk.clone(),
+                conv: "group:420042".into(),
+                recalled_ids: Vec::new(),
+                wake_elapsed_ns: (!is_deferred).then_some(10_000_000),
+                wake_deadline_exceeded: false,
+                recall_path: (!is_deferred).then_some(her_memory::RecallPath::VerifiedEmpty),
+                material_tokens: 0,
+                prompt_tokens: 10,
+                repeated_prefix_tokens: 0,
+                observed_input_tokens: None,
+                observed_cached_input_tokens: None,
+                observed_output_tokens: None,
+            });
+            def_gold.push(paired::GoldLabelEntry {
+                turn_key: tk,
+                conv: "group:420042".into(),
+                gold_ids: if i == 1 { vec![1] } else { vec![] },
+                cohort: if i == 1 { "nonempty".into() } else { "empty".into() },
+            });
+        }
+        let def_run = ShadowArmRun {
+            turns_replayed: 200,
+            private_turns: 80,
+            group_turns: 120,
+            migration_status: "complete".into(),
+            migrated_cards: 0,
+            private_leak_patterns: 0,
+            qq_sends: 0,
+            scope_leaks: 0,
+            identity_drops: 0,
+            unexpected_deferrals: 1,
+            duplicate_recalls_per_gen: 0,
+            max_recalled_items_seen: 0,
+            in_process_model_requests: 199,
+            slice1_hit_turns: 0,
+            slice1_total_hits: 0,
+            candidate_hit_turns: 0,
+            candidate_total_hits: 0,
+            slice1_mismatches: 0,
+            spot_checks: Vec::new(),
+            turns: def_turns,
+        };
+        let def_summary = paired::summarize_arm("baseline", "sparse-only", &def_run, &def_gold, false)
+            .expect("unmeasured deferred turn must summarize instead of erroring");
+        assert_eq!(def_summary.latency_ns.measured_wakes, 199);
+        assert_eq!(def_summary.unexpected_deferrals, 1);
+
+        // Raw decimal maxWakeP95Ms > 250 ms before f64 rounding must fail closed in validate_immutable_shadow_floors.
+        let eps_thr_path = root.join("raw-epsilon-shadow-thr.json");
+        let eps_raw = include_str!("../../tests/fixtures/eval/slice1a-thresholds.json").replacen(
+            "\"maxWakeP95Ms\": 250.0",
+            &format!("\"maxWakeP95Ms\": 250.{}1", "0".repeat(15)),
+            1,
+        );
+        fs::write(&eps_thr_path, eps_raw).unwrap();
+        let eps_thr = load_thresholds(Some(&eps_thr_path)).unwrap();
+        assert!(validate_immutable_shadow_floors(Some(&eps_thr_path), &eps_thr).is_err());
+
+        // Private model resources resolver maps inside <runtime_root>/resources cleanly.
+        let res_dir = root.join("resources");
+        fs::create_dir_all(res_dir.join("recall")).unwrap();
+        fs::write(res_dir.join("recall/probe.txt"), "ok").unwrap();
+        let priv_res = crate::memory::model_resources_from_dir(res_dir.clone());
+        assert_eq!(priv_res.resources_dir(), res_dir.as_path());
+        assert_eq!(
+            priv_res.read_model_file("recall/probe.txt").as_deref(),
+            Some(b"ok".as_slice())
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

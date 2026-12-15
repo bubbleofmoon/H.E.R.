@@ -258,6 +258,7 @@ pub struct ScenarioObservation {
     pub failure_reasons: Vec<String>,
 }
 
+/// Scripted/E2E Gate 1 verbatim lookup, gap control, and oracle invariance evidence.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Gate1Checks {
@@ -483,6 +484,7 @@ pub fn score_observations(
     score_observations_inner(thresholds, observations, None)
 }
 
+/// Score per-scenario faithfulness observations plus Gate 1 verbatim/gap/oracle checks.
 #[allow(dead_code)]
 pub fn score_gate1_observations(
     thresholds: &FaithfulnessThresholds,
@@ -562,6 +564,12 @@ fn score_observations_inner(
             provenance = g1.provenance;
         }
         hidden_term_oracle_leaks = g1.hidden_term_oracle_leaks;
+        if g1.verbatim_eligible < 2 || g1.verbatim_recovered < 2 {
+            failures.push(format!(
+                "gate1 requires >= 2 verbatim eligible and recovered cases, observed {}/{}",
+                g1.verbatim_recovered, g1.verbatim_eligible
+            ));
+        }
         if g1.verbatim_eligible == 0 {
             failures.push("gate1 verbatim_eligible denominator is 0".into());
             verbatim_recovery = Some(0.0);
@@ -730,6 +738,21 @@ mod tests {
                 failure_reasons: vec![],
             },
         ];
+
+        // Insufficient (< 2) verbatim cases fails even when ratio == 1.0.
+        let one_den = super::score_gate1_observations(
+            &thresholds,
+            passing_obs.clone(),
+            super::Gate1Checks {
+                provenance: "scripted".into(),
+                verbatim_eligible: 1,
+                verbatim_recovered: 1,
+                gap_non_recovered_verified: true,
+                hidden_term_oracle_leaks: 0,
+                failure_reasons: vec![],
+            },
+        );
+        assert!(!one_den.passed);
 
         // Zero verbatim eligible fails.
         let zero_den = super::score_gate1_observations(

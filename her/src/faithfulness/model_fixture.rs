@@ -15,13 +15,15 @@ enum StreamMode {
 pub(super) struct CapturedModelRequest {
     pub model: String,
     pub joined_text: String,
+    #[allow(dead_code)]
+    pub tool_results: Vec<(String, String)>,
     pub is_summary: bool,
     stream: StreamMode,
 }
 
 impl CapturedModelRequest {
     pub(super) fn read(body: &Value) -> Self {
-        let (joined_text, is_summary) = extract_messages_joined_text(body);
+        let (joined_text, tool_results, is_summary) = extract_messages_joined_text(body);
         let stream = match body.get("stream") {
             None | Some(Value::Null | Value::Bool(false)) => StreamMode::NonStreaming,
             Some(Value::Bool(true)) => StreamMode::Streaming,
@@ -34,6 +36,7 @@ impl CapturedModelRequest {
                 .unwrap_or("eval-model")
                 .to_string(),
             joined_text,
+            tool_results,
             is_summary,
             stream,
         }
@@ -48,8 +51,9 @@ impl CapturedModelRequest {
     }
 }
 
-fn extract_messages_joined_text(body: &Value) -> (String, bool) {
+fn extract_messages_joined_text(body: &Value) -> (String, Vec<(String, String)>, bool) {
     let mut parts = Vec::new();
+    let mut tool_results = Vec::new();
     let mut is_summary = false;
     if let Some(messages) = body.get("messages").and_then(Value::as_array) {
         for msg in messages {
@@ -57,6 +61,11 @@ fn extract_messages_joined_text(body: &Value) -> (String, bool) {
             if let Some(s) = msg.get("content").and_then(Value::as_str) {
                 if role == "system" && s.contains("较早的聊天记录") {
                     is_summary = true;
+                }
+                if role == "tool" {
+                    if let Some(id) = msg.get("tool_call_id").and_then(Value::as_str) {
+                        tool_results.push((id.to_string(), s.to_string()));
+                    }
                 }
                 parts.push(s.to_string());
             } else if let Some(arr) = msg.get("content").and_then(Value::as_array) {
@@ -71,7 +80,7 @@ fn extract_messages_joined_text(body: &Value) -> (String, bool) {
             }
         }
     }
-    (parts.join("\n"), is_summary)
+    (parts.join("\n"), tool_results, is_summary)
 }
 
 /// Summary calls use the nonstreaming chat endpoint. Ordinary turns keep SSE.

@@ -14,12 +14,32 @@ pub(crate) struct Index {
     pub cut: usize,
 }
 
-pub(crate) fn current(
+#[derive(Default)]
+pub(crate) struct Collected {
+    offered: usize,
+    candidates: Vec<(Index, usize)>,
+}
+
+impl Collected {
+    /// Fit pre-validated directory prefixes against `capacity` without touching SQLite or views.
+    pub(crate) fn fit(self, capacity: usize) -> Index {
+        self.candidates
+            .into_iter()
+            .find(|(_, tokens)| *tokens <= capacity)
+            .map(|(idx, _)| idx)
+            .unwrap_or(Index {
+                cut: self.offered,
+                ..Default::default()
+            })
+    }
+}
+
+/// Collect and pre-validate visible checkpoint directory candidates outside the wake recall timer.
+pub(crate) fn collect(
     context: &RuntimeContext,
     key: &str,
     view: &Value,
-    capacity: usize,
-) -> Result<Index, String> {
+) -> Result<Collected, String> {
     let reader = Reader::open(context, key, view)?;
     let mut lines = Vec::new();
     reader.checkpoints(|window, expected| {
@@ -37,21 +57,35 @@ pub(crate) fn current(
         lines.len() < LIMIT
     })?;
     let offered = lines.len();
+    let mut candidates = Vec::new();
     while !lines.is_empty() {
         let text = format!("{SECTION}{}\n\n", lines.join("\n"));
-        if estimate_tokens(&text) <= capacity && reader.visible(&text) == text {
-            return Ok(Index {
-                text,
-                count: lines.len(),
-                cut: offered - lines.len(),
-            });
+        if reader.visible(&text) == text {
+            let tokens = estimate_tokens(&text);
+            candidates.push((
+                Index {
+                    text,
+                    count: lines.len(),
+                    cut: offered - lines.len(),
+                },
+                tokens,
+            ));
         }
         lines.pop();
     }
-    Ok(Index {
-        cut: offered,
-        ..Default::default()
+    Ok(Collected {
+        offered,
+        candidates,
     })
+}
+
+pub(crate) fn current(
+    context: &RuntimeContext,
+    key: &str,
+    view: &Value,
+    capacity: usize,
+) -> Result<Index, String> {
+    Ok(collect(context, key, view)?.fit(capacity))
 }
 
 /// Only an admitted, typed wake can have this slot. Clock and live directory

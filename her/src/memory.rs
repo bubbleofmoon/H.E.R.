@@ -44,6 +44,49 @@ impl her_memory::ModelResources for RuntimeModelResources {
     }
 }
 
+struct DirectoryModelResources(PathBuf);
+
+impl DirectoryModelResources {
+    fn resolve_relative(&self, relative: &str) -> Option<PathBuf> {
+        let rel = std::path::Path::new(relative);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+        {
+            return None;
+        }
+        let joined = self.0.join(rel);
+        crate::guarded_file::open_no_follow_regular(&joined, false).ok()?;
+        Some(joined)
+    }
+}
+
+impl her_memory::ModelResources for DirectoryModelResources {
+    fn resources_dir(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn read_model_file(&self, relative: &str) -> Option<Vec<u8>> {
+        let path = self.resolve_relative(relative)?;
+        std::fs::read(path).ok()
+    }
+
+    fn model_file_stamp(&self, relative: &str) -> Option<her_memory::FileStamp> {
+        let path = self.resolve_relative(relative)?;
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(her_memory::FileStamp::from_metadata(&metadata))
+    }
+}
+
+/// Build a read-only `ModelResources` provider over an isolated local `resources/` directory
+/// without mutating or opening SQLite under that root.
+pub(crate) fn model_resources_from_dir(
+    dir: PathBuf,
+) -> std::sync::Arc<dyn her_memory::ModelResources> {
+    std::sync::Arc::new(DirectoryModelResources(dir))
+}
+
 /// A model selector is process-local. Deploying files never activates inference.
 pub(crate) fn selected_dense_spec() -> Option<her_memory::DenseModelSpec> {
     static SELECTION: std::sync::LazyLock<Option<her_memory::DenseModelSpec>> =
@@ -66,6 +109,13 @@ pub(crate) fn dense_model_for_wake(context: &RuntimeContext) -> Option<her_memor
 pub(crate) fn model_resources(
     context: &RuntimeContext,
 ) -> std::sync::Arc<dyn her_memory::ModelResources> {
+    if let Some(res) = context
+        .shadow
+        .as_ref()
+        .and_then(|shadow| shadow.model_resources.as_ref())
+    {
+        return std::sync::Arc::clone(res);
+    }
     std::sync::Arc::new(RuntimeModelResources(context.clone()))
 }
 
@@ -134,18 +184,10 @@ pub(crate) fn db_exists_for_runtime(context: &RuntimeContext) -> Result<bool, St
     }
 }
 
-fn validated_db_path_for_runtime(context: &RuntimeContext) -> Result<PathBuf, String> {
-    validated_db_path_for_runtime_within(context, None)
-}
-
-fn validated_db_path_for_runtime_within(
-    context: &RuntimeContext,
-    deadline: Option<std::time::Instant>,
-) -> Result<PathBuf, String> {
+fn validated_db_path_for_runtime_nonblocking(context: &RuntimeContext) -> Result<PathBuf, String> {
     // SQLite opens its own sidecars outside Rust's filesystem wrappers. Validate every
     // existing leaf immediately before opening, then ask SQLite not to follow a reparse
-    // point at the database itself. The runtime directory remains a trusted local root;
-    // this preflight does not pin Windows directory handles against a concurrent replacer.
+    // point at the database itself.
     let checked_candidate = |suffix: &str| -> Result<PathBuf, String> {
         let candidate = context
             .resolve_path(
@@ -159,32 +201,63 @@ fn validated_db_path_for_runtime_within(
         Ok(candidate)
     };
     for suffix in ["-wal", "-shm", "-journal"] {
-        // Windows can report access denied, delete pending or zero links
-        // while the last SQLite handle unlinks a sidecar. Revalidate the
-        // entire path on each attempt. Never excuse a failed check.
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut result = checked_candidate(suffix);
-        #[cfg(windows)]
-        {
-            for _ in 0..10 {
-                if result.is_ok() {
-                    break;
-                }
-                if let Some(limit) = deadline {
-                    let remaining = limit.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                result = checked_candidate(suffix);
-            }
-        }
-        result?;
+        let _ = checked_candidate(suffix)?;
     }
     checked_candidate("")
+}
+
+fn validated_db_path_for_runtime(context: &RuntimeContext) -> Result<PathBuf, String> {
+    for attempt in 0..10 {
+        match validated_db_path_for_runtime_nonblocking(context) {
+            Ok(path) => return Ok(path),
+            Err(err) => {
+                if !cfg!(windows) || attempt == 9 {
+                    return Err(err);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+    Err("selected memory database is unavailable".to_string())
+}
+
+/// Acquire `locks/restore-writers.lock` and validate sidecars without sleeping while holding the
+/// restore gate; if Windows sidecar unlink contention occurs, drop the gate before sleeping.
+fn open_under_wake_gate_within<T>(
+    context: &RuntimeContext,
+    deadline: std::time::Instant,
+    open_fn: impl Fn(&std::path::Path, std::time::Duration, Option<std::fs::File>) -> Result<T, String>,
+) -> Result<T, String> {
+    for attempt in 0..10 {
+        if std::time::Instant::now() >= deadline {
+            return Err("memory wake budget expired".into());
+        }
+        let restore_gate = crate::restore::writer_gate_shared_within(context, deadline)?;
+        if crate::restore::recovery_pending(context) {
+            return Err(crate::restore::RECOVERY_REASON.into());
+        }
+        match validated_db_path_for_runtime_nonblocking(context) {
+            Ok(path) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err("memory wake budget expired".into());
+                }
+                return open_fn(&path, remaining, restore_gate);
+            }
+            Err(err) => {
+                drop(restore_gate);
+                if !cfg!(windows) || attempt == 9 {
+                    return Err(err);
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err("memory wake budget expired".into());
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+            }
+        }
+    }
+    Err("selected memory database is unavailable".into())
 }
 
 /// Open an existing database read-only, sharing runtime selection and sidecar containment
@@ -199,30 +272,30 @@ pub fn open_read_only_for_runtime(context: &RuntimeContext) -> Result<Connection
 }
 
 /// Rotate the selected `memory.db` incarnation after a restore while the caller holds
-/// `writer_gate_exclusive` (skips missing or uninitialized databases).
-pub(crate) fn rotate_incarnation_on_restore(context: &RuntimeContext) {
-    let Ok(path) = validated_db_path_for_runtime(context) else {
-        return;
-    };
-    if !path.is_file() {
-        return;
+/// `writer_gate_exclusive`; returns `Ok(())` only when absent or uninitialized (`memory` table missing).
+pub(crate) fn rotate_incarnation_on_restore(context: &RuntimeContext) -> Result<(), String> {
+    if !db_exists_for_runtime(context)? {
+        return Ok(());
     }
-    let Ok(conn) = Connection::open_with_flags(
+    let path = validated_db_path_for_runtime(context)?;
+    let conn = Connection::open_with_flags(
         &path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    ) else {
-        return;
-    };
-    let has_memory = conn
+    )
+    .map_err(|e| format!("cannot open restored memory database for incarnation rotation: {e}"))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let has_memory: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory')",
             [],
-            |r| r.get::<_, bool>(0),
+            |r| r.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| format!("cannot inspect restored memory database schema: {e}"))?;
     if has_memory {
-        let _ = her_memory::rotate_incarnation(&conn);
+        her_memory::rotate_incarnation(&conn)
+            .map_err(|e| format!("cannot rotate restored memory database incarnation: {e}"))?;
     }
+    Ok(())
 }
 
 /// Open an existing SQLite database under `root/<area>/<db_name>` strictly read-only without
@@ -297,11 +370,8 @@ pub fn open_for_runtime(context: &RuntimeContext) -> Result<Connection, String> 
     open_for_runtime_unlocked(context)
 }
 
-fn open_for_runtime_unlocked_within(
-    context: &RuntimeContext,
-    deadline: Option<std::time::Instant>,
-) -> Result<Connection, String> {
-    let path = validated_db_path_for_runtime_within(context, deadline)?;
+fn open_for_runtime_unlocked(context: &RuntimeContext) -> Result<Connection, String> {
+    let path = validated_db_path_for_runtime(context)?;
     Connection::open_with_flags(
         &path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -309,10 +379,6 @@ fn open_for_runtime_unlocked_within(
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| "cannot open selected memory database".to_string())
-}
-
-fn open_for_runtime_unlocked(context: &RuntimeContext) -> Result<Connection, String> {
-    open_for_runtime_unlocked_within(context, None)
 }
 
 /// Open the selected runtime's database at the current memory schema version.
@@ -327,67 +393,56 @@ pub fn open_store(context: &RuntimeContext, cfg: &Value) -> Result<MemoryStore, 
 }
 
 /// Open `MemoryStore` for a deadline-bounded Wake operation, capping restore-gate waits,
-/// Windows sidecar retries, and SQLite busy timeout to `deadline`.
+/// Windows sidecar retries (without holding the restore lock across sleep), and SQLite busy timeout.
 pub(crate) fn open_store_within(
     context: &RuntimeContext,
     cfg: &Value,
     deadline: std::time::Instant,
 ) -> Result<MemoryStore, String> {
-    if std::time::Instant::now() >= deadline {
-        return Err("memory wake budget expired before opening store".into());
-    }
-    let restore_gate = crate::restore::writer_gate_shared_within(context, deadline)?;
-    if crate::restore::recovery_pending(context) {
-        return Err(crate::restore::RECOVERY_REASON.into());
-    }
-    let remaining = deadline
-        .saturating_duration_since(std::time::Instant::now())
-        .max(std::time::Duration::from_millis(1));
-    #[cfg(test)]
-    fixture::record_open(context);
-    let conn = her_memory::prepare_connection_with_timeout(
-        open_for_runtime_unlocked_within(context, Some(deadline))?,
-        remaining,
-    )?;
-    let store = MemoryStore::from_prepared_connection(
-        conn,
-        crate::social_state::owner_conversation(cfg),
-    );
-    Ok(match restore_gate {
-        Some(guard) => store.with_guard(guard),
-        None => store,
+    open_under_wake_gate_within(context, deadline, |path, remaining, restore_gate| {
+        #[cfg(test)]
+        fixture::record_open(context);
+        let raw_conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| "cannot open selected memory database".to_string())?;
+        let conn = her_memory::prepare_connection_with_timeout(raw_conn, remaining)?;
+        let store = MemoryStore::from_prepared_connection(
+            conn,
+            crate::social_state::owner_conversation(cfg),
+        );
+        Ok(match restore_gate {
+            Some(guard) => store.with_guard(guard),
+            None => store,
+        })
     })
 }
 
 /// Open an existing `memory.db` strictly read-only (with provenance) for detached Wake dense
-/// ranking, bounding restore-gate and SQLite busy waits to `deadline`.
+/// ranking, bounding restore-gate, sidecar retries (never sleeping under lock), and SQLite busy waits.
 pub(crate) fn open_read_only_for_wake(
     context: &RuntimeContext,
     cfg: &Value,
     deadline: std::time::Instant,
 ) -> Result<MemoryStore, String> {
-    if std::time::Instant::now() >= deadline {
-        return Err("memory wake budget expired before read-only open".into());
-    }
-    let restore_gate = crate::restore::writer_gate_shared_within(context, deadline)?;
-    if crate::restore::recovery_pending(context) {
-        return Err(crate::restore::RECOVERY_REASON.into());
-    }
-    let path = validated_db_path_for_runtime_within(context, Some(deadline))?;
-    let conn = Connection::open_with_flags(
-        &path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| "cannot open selected memory database".to_string())?;
-    let remaining = deadline
-        .saturating_duration_since(std::time::Instant::now())
-        .max(std::time::Duration::from_millis(1));
-    let _ = conn.busy_timeout(remaining);
-    let store =
-        MemoryStore::open_read_only_prepared(conn, crate::social_state::owner_conversation(cfg))?;
-    Ok(match restore_gate {
-        Some(guard) => store.with_guard(guard),
-        None => store,
+    open_under_wake_gate_within(context, deadline, |path, remaining, restore_gate| {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| "cannot open selected memory database".to_string())?;
+        let _ = conn.busy_timeout(remaining);
+        let store = MemoryStore::open_read_only_prepared(
+            conn,
+            crate::social_state::owner_conversation(cfg),
+        )?;
+        Ok(match restore_gate {
+            Some(guard) => store.with_guard(guard),
+            None => store,
+        })
     })
 }
 
@@ -660,7 +715,7 @@ fn run_migration_locked(
                                 .with_model_resources(std::sync::Arc::clone(&resources))
                                 .with_dense_model(model.as_ref());
                             migrator
-                                .mark_embeddings_unavailable()
+                                .mark_embeddings_unavailable_for_batch(&batch)
                                 .map_err(|e| e.to_string())?
                         }
                     }
