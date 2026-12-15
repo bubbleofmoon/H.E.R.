@@ -28,6 +28,7 @@ pub(crate) struct Round {
     pub confirmed: bool,
     pub tracked_material: bool,
     pub confirmed_recalled: Vec<i64>,
+    pub confirmed_incarnation: Option<String>,
     pub messages: Vec<ChatMessage>,
     /// Typed receipts parallel to the message facts. A reassembly replaces both.
     pub pieces: Vec<Vec<super::history::anchor::Piece>>,
@@ -490,9 +491,22 @@ impl Store {
                 observer(timeout_ms);
             }
         });
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(|_| STORAGE_ERROR.to_string())?;
+        let deadline_guard = match deadline {
+            Some(dl) => Some(
+                her_memory::SqlDeadlineGuard::arm(&conn, dl)
+                    .map_err(|_| "wake briefing read budget expired".to_string())?,
+            ),
+            None => None,
+        };
+        let version: i64 = {
+            let res = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .map_err(|_| STORAGE_ERROR.to_string());
+            if deadline_guard.is_some_and(her_memory::SqlDeadlineGuard::finish) {
+                return Err("wake briefing read budget expired".into());
+            }
+            res?
+        };
         if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(UNSUPPORTED_VERSION_ERROR.into());
         }
@@ -719,9 +733,16 @@ impl Store {
         generation: &str,
         deadline: std::time::Instant,
     ) -> Result<Option<Value>, String> {
-        Self::open_read_only_within(context, deadline)?
-            .map(|conn| Self::read_wake_briefing(&conn, conversation, generation))
-            .transpose()
+        let Some(conn) = Self::open_read_only_within(context, deadline)? else {
+            return Ok(None);
+        };
+        let guard = her_memory::SqlDeadlineGuard::arm(&conn, deadline)
+            .map_err(|_| "wake briefing read budget expired".to_string())?;
+        let res = Self::read_wake_briefing(&conn, conversation, generation);
+        if guard.finish() {
+            return Err("wake briefing read budget expired".into());
+        }
+        res.map(Some)
     }
 
     /// Reads the durable `recalled` list confirmed directly on `turn`, before cumulative session merge.
@@ -756,8 +777,8 @@ impl Store {
         conversation: &str,
         generation: &str,
     ) -> Result<Value, String> {
-        let current: Option<(String, String)> = conn.query_row(
-            "SELECT e.session_id,e.payload FROM events e JOIN turns t ON e.turn_id=t.id
+        let current: Option<(i64, String, String)> = conn.query_row(
+            "SELECT e.seq,e.session_id,e.payload FROM events e JOIN turns t ON e.turn_id=t.id
              JOIN sessions s ON s.id=e.session_id
              WHERE s.conversation=?1 AND s.generation=?2 AND e.kind='wake_briefing'
                AND COALESCE(json_extract(e.payload,'$.chatOnly'),0)<>1
@@ -771,10 +792,10 @@ impl Store {
                    )
                )
              ORDER BY e.seq DESC LIMIT 1",
-            params![conversation, generation], |row| Ok((row.get(0)?, row.get(1)?)),
+            params![conversation, generation], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional().map_err(|_| STORAGE_ERROR)?;
-        let mut record = match current {
-            Some((session, payload)) => {
+        let (mimic_seq, mut record) = match current {
+            Some((seq, session, payload)) => {
                 let mut record: Value =
                     serde_json::from_str(&payload).map_err(|_| STORAGE_ERROR)?;
                 let through = latest_checkpoint(conn, &session)?.0;
@@ -782,37 +803,36 @@ impl Store {
                 if full_seq > 0 && through >= full_seq {
                     crate::briefing_delivery::history_gap(&mut record, through);
                 }
-                record
+                (seq, record)
             }
-            None => {
-                let mut fresh = crate::briefing_delivery::fresh(conversation, generation);
-                let latest_chatonly: Option<String> = conn
-                    .query_row(
-                        "SELECT e.payload FROM events e
-                         JOIN turns t ON e.turn_id=t.id
-                         JOIN sessions s ON s.id=e.session_id
-                         WHERE s.conversation=?1 AND s.generation=?2 AND e.kind='wake_briefing'
-                           AND COALESCE(json_extract(e.payload,'$.chatOnly'),0)=1
-                           AND EXISTS(SELECT 1 FROM events c WHERE c.session_id=e.session_id AND c.turn_id=e.turn_id AND c.kind='wake_briefing_confirmed')
-                         ORDER BY e.seq DESC LIMIT 1",
-                        params![conversation, generation],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|_| STORAGE_ERROR)?;
-                if let Some(payload) = latest_chatonly {
-                    if let Ok(val) = serde_json::from_str::<Value>(&payload) {
-                        if let Some(gen) = val["generation"].as_u64().filter(|&g| g >= 1) {
-                            fresh["generation"] = serde_json::json!(gen);
-                        }
-                        if let Some(persona) = val["persona"].as_str().filter(|s| !s.is_empty()) {
-                            fresh["persona"] = serde_json::json!(persona);
-                        }
+            None => (0, crate::briefing_delivery::fresh(conversation, generation)),
+        };
+        let latest_chatonly: Option<String> = conn
+            .query_row(
+                "SELECT e.payload FROM events e
+                 JOIN turns t ON e.turn_id=t.id
+                 JOIN sessions s ON s.id=e.session_id
+                 WHERE s.conversation=?1 AND s.generation=?2 AND e.kind='wake_briefing'
+                   AND e.seq>?3
+                   AND COALESCE(json_extract(e.payload,'$.chatOnly'),0)=1
+                   AND EXISTS(SELECT 1 FROM events c WHERE c.session_id=e.session_id AND c.turn_id=e.turn_id AND c.kind='wake_briefing_confirmed')
+                 ORDER BY e.seq DESC LIMIT 1",
+                params![conversation, generation, mimic_seq],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| STORAGE_ERROR)?;
+        if let Some(payload) = latest_chatonly {
+            if let Ok(val) = serde_json::from_str::<Value>(&payload) {
+                let current_gen = record["generation"].as_u64().unwrap_or(0);
+                if let Some(gen) = val["generation"].as_u64().filter(|&g| g >= 1 && g > current_gen) {
+                    record["generation"] = serde_json::json!(gen);
+                    if let Some(persona) = val["persona"].as_str().filter(|s| !s.is_empty()) {
+                        record["persona"] = serde_json::json!(persona);
                     }
                 }
-                fresh
             }
-        };
+        }
         let record_gen = record["generation"].as_u64().unwrap_or(0);
         let mut confirmed_recalled = Vec::<i64>::new();
         {
@@ -1113,9 +1133,9 @@ impl Store {
                 };
                 let pieces = payload.get("historyPieces").map(|v|serde_json::from_value(v.clone()))
                     .transpose().map_err(|_|STORAGE_ERROR)?.unwrap_or_default();
-                let confirmed_recalled = confirmed_turns
+                let (confirmed_recalled, confirmed_incarnation) = confirmed_turns
                     .get(&turn)
-                    .map(|(ids, _)| ids.clone())
+                    .map(|(ids, inc)| (ids.clone(), inc.clone()))
                     .unwrap_or_default();
                 let confirmed = confirmed_turns.contains_key(&turn) || legacy_confirmed.contains(&turn);
                 let tracked_material = confirmed_turns.contains_key(&turn) || wb_turns.contains(&turn);
@@ -1137,6 +1157,7 @@ impl Store {
                             confirmed,
                             tracked_material,
                             confirmed_recalled,
+                            confirmed_incarnation,
                             messages: vec![message],
                             pieces: vec![pieces],
                         },
@@ -2532,5 +2553,75 @@ mod tests {
         assert_eq!(sessions.get("group:1").map(String::as_str), Some("sess-1"));
         assert_eq!(*observed.borrow(), vec![try_wait_ms, busy_wait_ms]);
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn w2_read_wake_briefing_preserves_mixed_mimic_and_chatonly_generation() {
+        let root = std::env::temp_dir().join(format!(
+            "her-store-chatonly-mix-{}",
+            crate::turn_ledger::mint_id("")
+        ));
+        let fixture = runtime_fixture(
+            root,
+            &json!({"consoleToken": "fixture-console"}),
+            &json!({
+                "model": "http://127.0.0.1:2",
+                "onebot": "http://127.0.0.1:3",
+            }),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        let store = Store::open(&context).unwrap();
+        let conv = "group:888";
+        let token = "tok-mix";
+        let generation = crate::social_state::generation(token);
+        seed_session(&context, conv, "sess-mix", token);
+        let conn = open_write_connection(&context).unwrap();
+        conn.execute(
+            "INSERT INTO turns(id,session_id,conversation,profile,state,begun_ms,ended_ms) VALUES('t1','sess-mix',?1,'mimic','completed',1,2)",
+            [conv],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events(session_id,turn_id,kind,payload,created_ms) VALUES('sess-mix','t1','wake_briefing',?1,1)",
+            [json!({
+                "conversation": conv,
+                "generation": 1,
+                "persona": "persona-a",
+                "installed": {"identity": "h1"},
+                "pending": null,
+                "recalled": [],
+                "fullSeq": 0
+            })
+            .to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events(session_id,turn_id,kind,payload,created_ms) VALUES('sess-mix','t1','wake_briefing_confirmed',?1,2)",
+            [json!({"recalled":[]}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO turns(id,session_id,conversation,profile,state,begun_ms,ended_ms) VALUES('t2','sess-mix',?1,'chatonly','completed',3,4)",
+            [conv],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events(session_id,turn_id,kind,payload,created_ms) VALUES('sess-mix','t2','wake_briefing',?1,3)",
+            [json!({
+                "chatOnly": true,
+                "generation": 2,
+                "persona": "persona-b"
+            })
+            .to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events(session_id,turn_id,kind,payload,created_ms) VALUES('sess-mix','t2','wake_briefing_confirmed',?1,4)",
+            [json!({"recalled":[]}).to_string()],
+        )
+        .unwrap();
+        let rec = store.wake_briefing(conv, &generation).unwrap();
+        assert_eq!(rec["generation"], 2);
+        assert_eq!(rec["persona"], "persona-b");
     }
 }

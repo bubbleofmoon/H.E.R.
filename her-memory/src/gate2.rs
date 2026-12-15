@@ -56,6 +56,8 @@ pub fn parse_decimal_ms_str_to_ns(raw: &str, field: &str) -> Result<u64, String>
     Ok(ns)
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 struct JsonScanner<'a> {
     src: &'a [u8],
     pos: usize,
@@ -129,7 +131,10 @@ impl<'a> JsonScanner<'a> {
         Ok(slice.to_string())
     }
 
-    fn skip_value(&mut self) -> Result<(), String> {
+    fn skip_value(&mut self, depth: usize) -> Result<(), String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeds {MAX_JSON_DEPTH}"));
+        }
         match self.peek() {
             Some(b'"') => {
                 let _ = self.parse_string()?;
@@ -147,7 +152,7 @@ impl<'a> JsonScanner<'a> {
                         return Err("expected ':' in JSON object".into());
                     }
                     self.pos += 1;
-                    self.skip_value()?;
+                    self.skip_value(depth + 1)?;
                     match self.peek() {
                         Some(b',') => self.pos += 1,
                         Some(b'}') => {
@@ -165,7 +170,7 @@ impl<'a> JsonScanner<'a> {
                     return Ok(());
                 }
                 loop {
-                    self.skip_value()?;
+                    self.skip_value(depth + 1)?;
                     match self.peek() {
                         Some(b',') => self.pos += 1,
                         Some(b']') => {
@@ -196,7 +201,14 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    fn find_number_at_path(&mut self, path: &[&str]) -> Result<Option<String>, String> {
+    fn find_number_at_path(
+        &mut self,
+        path: &[&str],
+        depth: usize,
+    ) -> Result<Option<String>, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeds {MAX_JSON_DEPTH}"));
+        }
         if path.is_empty() {
             return Ok(Some(self.scan_number_token()?));
         }
@@ -220,9 +232,9 @@ impl<'a> JsonScanner<'a> {
                 if found.is_some() {
                     return Err(format!("duplicate JSON key '{target}'"));
                 }
-                found = self.find_number_at_path(&path[1..])?;
+                found = self.find_number_at_path(&path[1..], depth + 1)?;
             } else {
-                self.skip_value()?;
+                self.skip_value(depth + 1)?;
             }
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -242,7 +254,7 @@ pub fn extract_json_number_token(
     key_path: &[&str],
 ) -> Result<Option<String>, String> {
     let mut scanner = JsonScanner::new(raw_json);
-    scanner.find_number_at_path(key_path)
+    scanner.find_number_at_path(key_path, 0)
 }
 
 /// Converts a finite positive millisecond threshold to exact integer nanoseconds (`1 ms = 1_000_000 ns`),
@@ -657,6 +669,22 @@ mod tests {
         assert!(
             load_gate2_thresholds_json(&f64_rounded_sub_ns).is_err(),
             "raw token with sub-ns precision must fail even if f64 rounds to 25.0"
+        );
+    }
+
+    #[test]
+    fn w2_gate2_rejects_excessive_nesting_depth() {
+        let mut doc = String::from(r#"{"noise":"#);
+        doc.push_str(&"[".repeat(150));
+        doc.push('1');
+        doc.push_str(&"]".repeat(150));
+        doc.push_str(
+            r#","gate2":{"minLongmemevalRecallAt5GainPp":2.0,"maxLongmemevalExtraAbstentionFp":0,"minZhParaphraseRecallAt5":0.8,"maxZhHardNegativeFpRate":0.25,"maxSingleQueryCpuP95Ms":25.0}}"#,
+        );
+        let err = load_gate2_thresholds_json(&doc).unwrap_err();
+        assert!(
+            err.contains("nesting depth"),
+            "excessive JSON nesting must fail closed instead of recursing unboundedly: {err}"
         );
     }
 }

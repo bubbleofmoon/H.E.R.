@@ -11,7 +11,8 @@ mod store;
 
 pub use dense::{
     BatchEncodeResult, DenseModel, DenseModelSpec, DenseProbe, DenseUnavailableReason, EmbeddingFn,
-    FileStamp, ModelResources, PendingQueryEmbed, SemanticQuery, MULTILINGUAL_E5_SMALL,
+    FileStamp, ModelResources, PendingQueryEmbed, SemanticQuery, SqlDeadlineGuard,
+    MULTILINGUAL_E5_SMALL,
 };
 pub use gate2::{load_gate2_thresholds_json, Gate2Thresholds};
 pub use migrate::{

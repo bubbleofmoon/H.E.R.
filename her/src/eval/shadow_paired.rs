@@ -371,12 +371,12 @@ fn percentile_ns(sorted: &[u64], pct: usize) -> u64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+/// Aggregate paired turn telemetry, recall@5 metrics, and cost statistics for one evaluation arm.
 pub(super) fn summarize_arm(
     arm_label: &str,
     recall_mode: &str,
     run: &ShadowArmRun,
     gold: &[GoldLabelEntry],
-    require_candidate_dense: bool,
 ) -> Result<PairedArmReport, String> {
     if run.turns.len() != gold.len() {
         return Err(format!(
@@ -411,8 +411,8 @@ pub(super) fn summarize_arm(
                 t.turn_key, t.conv, g.turn_key, g.conv
             ));
         }
-        match (t.wake_elapsed_ns, t.recall_path.as_ref()) {
-            (Some(elapsed_ns), Some(path)) => {
+        match (t.deferred, t.wake_elapsed_ns, t.recall_path.as_ref()) {
+            (_, Some(elapsed_ns), Some(path)) => {
                 latencies.push(elapsed_ns);
                 if elapsed_ns > WAKE_BUDGET_MAX_NS || t.wake_deadline_exceeded {
                     overruns += 1;
@@ -422,7 +422,7 @@ pub(super) fn summarize_arm(
                 }
                 *path_counts.entry(format!("{path:?}")).or_insert(0) += 1;
             }
-            (None, None) => {
+            (true, None, None) => {
                 // Unmeasured deferred turn (no wake recall executed); tracked under unexpected_deferrals.
             }
             _ => {
@@ -470,10 +470,6 @@ pub(super) fn summarize_arm(
             let denom = gold_set.len().min(RECALL_AT_K) as u128;
             recall_scaled_sum += (matched as u128) * (RECALL_SCALE_LCM / denom);
         }
-    }
-
-    if require_candidate_dense && !candidate_dense_verified {
-        return Err("unverified candidate: candidate arm never executed HybridSuccess recall".into());
     }
 
     latencies.sort_unstable();
@@ -695,7 +691,7 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
     let runtime_root = validate_eval_root(&opts.runtime_root)?;
     let thresholds = load_thresholds(opts.thresholds_path.as_deref())?;
     let (gate, max_wake_p95_ns) =
-        super::validate_immutable_shadow_floors(opts.thresholds_path.as_deref(), &thresholds)?;
+        super::validate_immutable_shadow_floors(opts.thresholds_path.as_deref(), &thresholds, true)?;
     let spot_check_path = opts
         .spot_check_out
         .as_deref()
@@ -760,14 +756,8 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
         capture_spot_checks: spot_check_path.is_some(),
     })?;
 
-    let baseline = summarize_arm("baseline", "sparse-only", &base_run, &gold_entries, false)?;
-    let candidate = summarize_arm(
-        "candidate",
-        "hybrid-dense-frozen-601",
-        &cand_run,
-        &gold_entries,
-        true,
-    )?;
+    let baseline = summarize_arm("baseline", "sparse-only", &base_run, &gold_entries)?;
+    let candidate = summarize_arm("candidate", "hybrid-dense-frozen-601", &cand_run, &gold_entries)?;
 
     if let Some(out_path) = spot_check_path {
         if let Some(parent) = out_path.parent() {

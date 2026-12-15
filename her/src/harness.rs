@@ -195,6 +195,8 @@ fn bridge_user_message(mut message: ChatMessage, source: &PromptSource) -> ChatM
 
 const RECALL_FOOTER_END_MARKER: &str = "切勿直接回答记不清）";
 
+/// Replace the `【简报节 material】` block inside rendered user prompt text and shift any
+/// subsequent `instruction_spans` offsets when span metadata is supplied.
 pub(super) fn replace_material_in_text(
     text: &str,
     mut spans: Option<&mut Vec<(usize, usize)>>,
@@ -247,6 +249,8 @@ fn message_has_material(message: &ChatMessage) -> bool {
             .is_some_and(|t| t.contains(crate::prompt::RECALL_HEADER))
 }
 
+/// Replace or strip the recalled Material block in a `ChatMessage` (covering both structured
+/// `PromptSource::Chat` metadata and `PromptSource::Rendered` text spans).
 pub(super) fn replace_material_in_message(message: &mut ChatMessage, replacement: &str) -> bool {
     let mut changed = false;
     let mut parts: Vec<ContentPart> = message.content.clone().into_iter().collect();
@@ -366,19 +370,20 @@ fn filter_replay_material(
     }
     let cfg = context.load_config_document().unwrap_or_default();
     let view = crate::model_view::with_blacklist(context, &cfg);
-    let (visible_by_id, hint) = if all_ids.is_empty() {
-        (std::collections::HashMap::new(), (0, Vec::new()))
+    let (visible_by_id, hint, current_inc) = if all_ids.is_empty() {
+        (std::collections::HashMap::new(), (0, Vec::new()), None)
     } else {
         let now = crate::prompt::now_ms();
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
         memory_store
             .with_store_within(context, &view, deadline, |store| {
+                let inc = store.incarnation().ok();
                 let reader = store.for_reader(&request.conversation);
                 let hits = reader.visible_hits_by_ids(&all_ids, now).unwrap_or_default();
                 let hint = crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()));
                 let map: std::collections::HashMap<i64, her_memory::Hit> =
                     hits.into_iter().map(|h| (h.id, h)).collect();
-                (map, hint)
+                (map, hint, inc)
             })
             .unwrap_or_default()
     };
@@ -389,6 +394,13 @@ fn filter_replay_material(
             continue;
         }
         if round.confirmed_recalled.is_empty() {
+            continue;
+        }
+        if round.confirmed_incarnation.is_none()
+            || current_inc.is_none()
+            || round.confirmed_incarnation.as_deref() != current_inc.as_deref()
+        {
+            strip_user_material(&mut round.messages);
             continue;
         }
         let surviving: Vec<her_memory::Hit> = round
@@ -443,20 +455,11 @@ fn revalidate_submission_material(
     if effective_recalled.is_empty() && !message_has_material(user_msg) {
         return false;
     }
-    if effective_recalled.is_empty() {
-        return replace_material_in_message(user_msg, "");
-    }
-    let now = crate::prompt::now_ms();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-    let Ok((visible_hits, hint, inc)) = memory_store.with_store_within(context, projection_view, deadline, |store| {
-        let reader = store.for_reader(&request.conversation);
-        let hits = reader
-            .visible_hits_by_ids(effective_recalled, now)
-            .unwrap_or_default();
-        let hint = crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()));
-        let inc = store.incarnation().ok();
-        (hits, hint, inc)
-    }) else {
+    let strip_all = |user_msg: &mut ChatMessage,
+                     effective_recalled: &mut Vec<i64>,
+                     effective_incarnation: &mut Option<String>,
+                     effective_full_prompt: &mut Option<String>,
+                     effective_full_spans: &mut Vec<(usize, usize)>| {
         *effective_recalled = Vec::new();
         *effective_incarnation = None;
         let mut changed = replace_material_in_message(user_msg, "");
@@ -466,11 +469,42 @@ fn revalidate_submission_material(
                 changed = true;
             }
         }
-        return changed;
+        changed
     };
-    if let Some(inc) = inc {
-        *effective_incarnation = Some(inc);
+    if effective_recalled.is_empty() || effective_incarnation.is_none() {
+        return strip_all(
+            user_msg,
+            effective_recalled,
+            effective_incarnation,
+            effective_full_prompt,
+            effective_full_spans,
+        );
     }
+    let expected_inc = effective_incarnation.clone().unwrap_or_default();
+    let now = crate::prompt::now_ms();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    let Ok(Some((visible_hits, hint))) = memory_store.with_store_within(context, projection_view, deadline, |store| {
+        let Ok(inc) = store.incarnation() else {
+            return None;
+        };
+        if inc != expected_inc {
+            return None;
+        }
+        let reader = store.for_reader(&request.conversation);
+        let hits = reader
+            .visible_hits_by_ids(effective_recalled, now)
+            .unwrap_or_default();
+        let hint = crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()));
+        Some((hits, hint))
+    }) else {
+        return strip_all(
+            user_msg,
+            effective_recalled,
+            effective_incarnation,
+            effective_full_prompt,
+            effective_full_spans,
+        );
+    };
 
     let budgets = crate::briefing::Budgets::from_cfg(projection_view);
     let items = crate::prompt::format_recall_items(&visible_hits, projection_view);
@@ -4252,6 +4286,11 @@ mod tests {
             .admit_with_briefing(&r5, &ChatMessage::user("再启动检查"), None)
             .unwrap();
         filter_replay_material(&context, &r5, &turn_memory, &mut h5);
+        let t1_replay_after_restore = h5.rounds[0].messages[0].content.first_text().unwrap();
+        assert!(
+            !t1_replay_after_restore.contains(crate::prompt::RECALL_HEADER),
+            "replayed round recorded under an old DB incarnation must strip Material after restore even if IDs survive: {t1_replay_after_restore}"
+        );
         let t2_replay = h5.rounds[1].messages[0].content.first_text().unwrap();
         assert!(!t2_replay.contains(crate::prompt::RECALL_HEADER), "confirmed empty recalled must strip Material on replay");
         h_store
@@ -4259,6 +4298,117 @@ mod tests {
             .unwrap();
         drop(h_store);
         drop(context);
+    }
+
+    #[test]
+    fn w2_revalidate_submission_strips_material_on_incarnation_mismatch() {
+        let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-harness-w2-inc-sub-{}",
+            crate::turn_ledger::mint_id("")
+        )));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources", "locks"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "fixture-console-inc-sub",
+            "ownerQQ": 8808,
+            "allow": {"groups": [888]},
+            "harness": {"model": "fake-m"},
+            "memory": {"enabled": true}
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("config/harness-api-key"), "synthetic-key").unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:43104","onebot":"http://127.0.0.1:43105"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let key = "group:888";
+        let mc = crate::memory::open_ready_for_runtime(&context).unwrap();
+        let mem1 = crate::memory::write_memory(
+            &mc,
+            &crate::memory::MemoryInput {
+                owner_type: "session",
+                owner_id: key,
+                scope: "group",
+                kind: "fact",
+                subject: Some("原库"),
+                content: "恢复前记录的敏感条目",
+                tags: None,
+                source: "fixture",
+                importance: 0.7,
+            },
+        )
+        .unwrap();
+        let db_inc = her_memory::db_incarnation(&mc).unwrap();
+        drop(mc);
+
+        // Rotate incarnation simulating restore replacement where identical integer ID `mem1` still exists.
+        crate::memory::rotate_incarnation_on_restore(&context).unwrap();
+
+        let prompt_text = format!(
+            "前置\n\n{}\n- [手动·fact·原库] 恢复前记录的敏感条目\n{}\n\n正文KEEP",
+            crate::prompt::RECALL_HEADER,
+            crate::prompt::RECALL_FOOTER_SPARSE_ONLY
+        );
+        let tail_start = prompt_text.find("正文KEEP").unwrap();
+        let mut msg = bridge_user_message(
+            ChatMessage::user(prompt_text.clone()),
+            &PromptSource::Rendered {
+                snapshot: false,
+                briefing: true,
+                history_slot: None,
+                instruction_spans: vec![(tail_start, prompt_text.len())],
+            },
+        );
+        let mut eff_recalled = vec![mem1];
+        let mut eff_inc = Some(db_inc);
+        let mut eff_full = Some(prompt_text.clone());
+        let mut eff_spans = vec![(tail_start, prompt_text.len())];
+        let route = ModelRoute::for_conversation(&context, &cfg, key).unwrap();
+        let req = TurnRequest {
+            id: "t-inc-sub".into(),
+            conversation: key.into(),
+            generation: "tok-inc".into(),
+            prompt: prompt_text,
+            media: vec![],
+            profile: MIMIC_PROFILE.into(),
+            route,
+            deadline: Duration::from_secs(30),
+            tools: Tools::empty(),
+            limits: Limits::from_config(&cfg),
+        };
+        let turn_memory = TurnMemoryStore::new();
+        assert!(revalidate_submission_material(
+            &context,
+            &crate::model_view::with_blacklist(&context, &cfg),
+            &req,
+            &turn_memory,
+            &mut msg,
+            &mut eff_recalled,
+            &mut eff_inc,
+            &mut eff_full,
+            &mut eff_spans,
+        ));
+        assert!(eff_recalled.is_empty());
+        assert!(eff_inc.is_none());
+        let msg_text = msg.content.first_text().unwrap();
+        assert!(
+            !msg_text.contains(crate::prompt::RECALL_HEADER) && msg_text.contains("正文KEEP"),
+            "incarnation mismatch before submission must strip Material while preserving prompt: {msg_text}"
+        );
+        let full_now = eff_full.as_ref().unwrap();
+        let (fs, fe) = eff_spans[0];
+        assert_eq!(&full_now[fs..fe], "正文KEEP");
     }
 }
 

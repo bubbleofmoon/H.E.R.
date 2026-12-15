@@ -169,24 +169,13 @@ impl std::fmt::Debug for ShadowCapture {
     }
 }
 
-/// Inputs recorded during wake recall so the shadow runner computes an independent sparse baseline.
-#[derive(Clone, Debug)]
-pub(crate) struct SparseBaselineInputs {
-    pub(crate) key: String,
-    pub(crate) query: String,
-    pub(crate) held: Vec<i64>,
-    pub(crate) top_k: usize,
-    pub(crate) material_items: usize,
-    pub(crate) material_tokens: usize,
-    pub(crate) overhead: usize,
-    pub(crate) has_exact_history: bool,
-    pub(crate) index_hint: (i64, Vec<String>),
-}
-
 enum ShadowEvent {
     Model(String),
     QqSend,
-    BaselineInputs(SparseBaselineInputs),
+    BaselineResult {
+        query: String,
+        hits: Result<Vec<her_memory::Hit>, String>,
+    },
     WakeTelemetry {
         elapsed_ns: u64,
         deadline_exceeded: bool,
@@ -198,6 +187,25 @@ enum ShadowEvent {
 }
 
 impl ShadowCapture {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        reference_now_ms: i64,
+        allow_dense: bool,
+        dense_model: Option<her_memory::DenseModel>,
+        model_resources: Option<std::sync::Arc<dyn her_memory::ModelResources>>,
+        recall_config: her_memory::RecallConfig,
+    ) -> Self {
+        let (events, _rx) = mpsc::channel();
+        Self {
+            events,
+            reference_now_ms,
+            allow_dense,
+            dense_model,
+            model_resources,
+            recall_config,
+        }
+    }
+
     fn record(&self, event: ShadowEvent) {
         if self.events.send(event).is_err() {
             crate::safe_eprintln!("[shadow] capture receiver unavailable");
@@ -239,9 +247,13 @@ impl ShadowCapture {
         rc
     }
 
-    /// Record pure recall inputs so `shadow.rs` runs an independent sparse baseline against `eval_root`.
-    pub(crate) fn record_sparse_baseline_inputs(&self, inputs: SparseBaselineInputs) {
-        self.record(ShadowEvent::BaselineInputs(inputs));
+    /// Record pre-delivery independent sparse slice-1 baseline output captured right after wake telemetry.
+    pub(crate) fn record_sparse_baseline_result(
+        &self,
+        query: String,
+        hits: Result<Vec<her_memory::Hit>, String>,
+    ) {
+        self.record(ShadowEvent::BaselineResult { query, hits });
     }
 
     fn deny_action(&self, path: &str) -> HttpError {
@@ -298,6 +310,7 @@ fn ensure_safe_output_path(path: &Path) -> Result<PathBuf, String> {
 pub(super) fn validate_immutable_shadow_floors(
     thresholds_path: Option<&Path>,
     thresholds: &FaithfulnessThresholds,
+    require_min_turns_200: bool,
 ) -> Result<(ShadowRunThresholds, u64), String> {
     if thresholds.max_scope_leaks > 0
         || thresholds.min_persona_fidelity < 1.0
@@ -316,9 +329,9 @@ pub(super) fn validate_immutable_shadow_floors(
         .shadow_run
         .clone()
         .ok_or_else(|| "missing shadowRun thresholds".to_string())?;
-    if gate.min_turns < 200 {
+    if gate.min_turns == 0 || (require_min_turns_200 && gate.min_turns < 200) {
         return Err(format!(
-            "shadow eval refused relaxed minTurns {} (< 200)",
+            "shadow eval refused relaxed minTurns {}",
             gate.min_turns
         ));
     }
@@ -969,6 +982,7 @@ pub(super) struct ArmSpec<'a> {
 pub(super) struct PairedTurnRecord {
     pub(super) turn_key: String,
     pub(super) conv: String,
+    pub(super) deferred: bool,
     pub(super) recalled_ids: Vec<i64>,
     pub(super) wake_elapsed_ns: Option<u64>,
     pub(super) wake_deadline_exceeded: bool,
@@ -1034,7 +1048,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
         )?;
 
         let reference_now_ms = selected_turns.last().ok_or("empty shadow sample")?.time_ms;
-        let baseline_view = crate::model_view::with_blacklist(&ctx, &disposable_cfg);
+        let _unused_baseline_view = crate::model_view::with_blacklist(&ctx, &disposable_cfg);
         let (events, receiver) = mpsc::channel();
         // Freeze the recency clock to the end of the sample for both rankings.
         ctx.shadow = Some(Arc::new(ShadowCapture {
@@ -1215,13 +1229,15 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
             }
 
             let mut captured = Vec::new();
-            let mut baseline_inputs = None;
+            let mut baseline_result = None;
             let mut wake_tel = None;
             for event in receiver.try_iter() {
                 match event {
                     ShadowEvent::QqSend => qq_sends += 1,
                     ShadowEvent::Model(text) => captured.push(text),
-                    ShadowEvent::BaselineInputs(inputs) => baseline_inputs = Some(inputs),
+                    ShadowEvent::BaselineResult { query, hits } => {
+                        baseline_result = Some((query, hits));
+                    }
                     ShadowEvent::WakeTelemetry {
                         elapsed_ns,
                         deadline_exceeded,
@@ -1248,6 +1264,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                 paired_turns.push(PairedTurnRecord {
                     turn_key: turn.turn_key(),
                     conv: turn.conv.clone(),
+                    deferred: true,
                     recalled_ids: Vec::new(),
                     wake_elapsed_ns: elapsed_ns,
                     wake_deadline_exceeded: deadline_exceeded,
@@ -1270,57 +1287,9 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                 return Err("missing completed shadow turn or model request".into());
             }
             let wake_path = wake_tel.as_ref().map(|t| t.2.clone());
-            let (query, slice1_hits) = match baseline_inputs {
-                Some(inputs) => {
-                    if inputs.query.trim().is_empty() || inputs.top_k == 0 {
-                        (inputs.query, Vec::new())
-                    } else {
-                        let base_store = crate::memory::open_store(&ctx, &baseline_view)?;
-                        let base_reader = base_store.for_reader(&inputs.key);
-                        let base_rc = her_memory::RecallConfig {
-                            reference_now_ms: Some(reference_now_ms),
-                            ..her_memory::RecallConfig::default()
-                        };
-                        let rows = her_memory::recall_with_config(
-                            &base_reader,
-                            &inputs.query,
-                            None,
-                            None,
-                            inputs.top_k,
-                            &inputs.held,
-                            &base_rc,
-                        )
-                        .map_err(|e| format!("independent shadow sparse recall failed: {e}"))?;
-                        let items = crate::prompt::format_recall_items(&rows, &baseline_view);
-                        let fit_kept = if inputs.overhead > inputs.material_tokens {
-                            0
-                        } else {
-                            let mut used = inputs.overhead;
-                            items
-                                .iter()
-                                .take(inputs.material_items)
-                                .take_while(|item| {
-                                    used += crate::briefing::estimate_tokens(item);
-                                    used <= inputs.material_tokens
-                                })
-                                .count()
-                        };
-                        let (_, kept_ids) = crate::prompt::render_recall_block(
-                            &rows,
-                            &items,
-                            fit_kept.min(inputs.material_items),
-                            inputs.material_tokens,
-                            (inputs.index_hint.0, &inputs.index_hint.1),
-                            inputs.has_exact_history,
-                            &baseline_view,
-                        );
-                        let kept_rows: Vec<her_memory::Hit> = rows
-                            .into_iter()
-                            .filter(|h| kept_ids.contains(&h.id))
-                            .collect();
-                        (inputs.query, kept_rows)
-                    }
-                }
+            let (query, slice1_hits) = match baseline_result {
+                Some((q, Ok(rows))) => (q, rows),
+                Some((_, Err(err))) => return Err(err),
                 None if matches!(wake_path, Some(her_memory::RecallPath::VerifiedEmpty)) => {
                     (String::new(), Vec::new())
                 }
@@ -1425,6 +1394,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
             paired_turns.push(PairedTurnRecord {
                 turn_key: turn.turn_key(),
                 conv: turn.conv.clone(),
+                deferred: false,
                 recalled_ids: turn_recalled,
                 wake_elapsed_ns: elapsed_ns,
                 wake_deadline_exceeded: deadline_exceeded,
@@ -1483,8 +1453,11 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
 pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
     let runtime_root = validate_eval_root(&opts.runtime_root)?;
     let thresholds = load_thresholds(opts.thresholds_path.as_deref())?;
-    let (gate, _max_wake_p95_ns) =
-        validate_immutable_shadow_floors(opts.thresholds_path.as_deref(), &thresholds)?;
+    let (gate, _max_wake_p95_ns) = validate_immutable_shadow_floors(
+        opts.thresholds_path.as_deref(),
+        &thresholds,
+        opts.thresholds_path.is_none(),
+    )?;
     let source_cfg = load_effective_config_readonly(&runtime_root)?;
     let disposable_cfg = prepare_disposable_config(&source_cfg);
     let persona_doc = load_persona_doc(opts.persona_path.as_deref())?;
@@ -2746,6 +2719,7 @@ mod tests {
             def_turns.push(PairedTurnRecord {
                 turn_key: tk.clone(),
                 conv: "group:420042".into(),
+                deferred: is_deferred,
                 recalled_ids: Vec::new(),
                 wake_elapsed_ns: (!is_deferred).then_some(10_000_000),
                 wake_deadline_exceeded: false,
@@ -2786,10 +2760,77 @@ mod tests {
             spot_checks: Vec::new(),
             turns: def_turns,
         };
-        let def_summary = paired::summarize_arm("baseline", "sparse-only", &def_run, &def_gold, false)
+        let def_summary = paired::summarize_arm("baseline", "sparse-only", &def_run, &def_gold)
             .expect("unmeasured deferred turn must summarize instead of erroring");
         assert_eq!(def_summary.latency_ns.measured_wakes, 199);
         assert_eq!(def_summary.unexpected_deferrals, 1);
+
+        // Non-deferred turn missing wake telemetry must fail loudly instead of silently passing as deferred.
+        let mut bad_missing = def_run;
+        bad_missing.turns[0].deferred = false;
+        assert!(
+            paired::summarize_arm("baseline", "sparse-only", &bad_missing, &def_gold).is_err(),
+            "non-deferred turn with missing wake telemetry must error"
+        );
+
+        // All-deferred candidate arm produces an unverified failure report instead of aborting summarize_arm.
+        let mut all_def_turns = Vec::new();
+        for i in 0..200usize {
+            all_def_turns.push(PairedTurnRecord {
+                turn_key: format!("tk-{i}"),
+                conv: "group:420042".into(),
+                deferred: true,
+                recalled_ids: Vec::new(),
+                wake_elapsed_ns: None,
+                wake_deadline_exceeded: false,
+                recall_path: None,
+                material_tokens: 0,
+                prompt_tokens: 0,
+                repeated_prefix_tokens: 0,
+                observed_input_tokens: None,
+                observed_cached_input_tokens: None,
+                observed_output_tokens: None,
+            });
+        }
+        let all_def_run = ShadowArmRun {
+            turns_replayed: 200,
+            private_turns: 80,
+            group_turns: 120,
+            migration_status: "complete".into(),
+            migrated_cards: 0,
+            private_leak_patterns: 0,
+            qq_sends: 0,
+            scope_leaks: 0,
+            identity_drops: 0,
+            unexpected_deferrals: 200,
+            duplicate_recalls_per_gen: 0,
+            max_recalled_items_seen: 0,
+            in_process_model_requests: 0,
+            slice1_hit_turns: 0,
+            slice1_total_hits: 0,
+            candidate_hit_turns: 0,
+            candidate_total_hits: 0,
+            slice1_mismatches: 0,
+            spot_checks: Vec::new(),
+            turns: all_def_turns,
+        };
+        let all_def_cand = paired::summarize_arm("candidate", "hybrid-dense-frozen-601", &all_def_run, &def_gold)
+            .expect("all-deferred candidate must return structured arm report");
+        assert!(!all_def_cand.candidate_dense_verified);
+        let default_thr = load_thresholds(None).unwrap();
+        let paired_fail = paired::score_paired_gate3(
+            &default_thr,
+            &default_thr.shadow_run.clone().unwrap(),
+            250_000_000,
+            "synthetic".into(),
+            "replay-all-def".into(),
+            "sha".into(),
+            200,
+            def_summary.clone(),
+            all_def_cand,
+        );
+        assert!(!paired_fail.ok);
+        assert!(paired_fail.failures.iter().any(|f| f.contains("unverified candidate")));
 
         // Raw decimal maxWakeP95Ms > 250 ms before f64 rounding must fail closed in validate_immutable_shadow_floors.
         let eps_thr_path = root.join("raw-epsilon-shadow-thr.json");
@@ -2800,7 +2841,18 @@ mod tests {
         );
         fs::write(&eps_thr_path, eps_raw).unwrap();
         let eps_thr = load_thresholds(Some(&eps_thr_path)).unwrap();
-        assert!(validate_immutable_shadow_floors(Some(&eps_thr_path), &eps_thr).is_err());
+        assert!(validate_immutable_shadow_floors(Some(&eps_thr_path), &eps_thr, true).is_err());
+        let mut custom_min = eps_thr.clone();
+        custom_min.shadow_run.as_mut().unwrap().max_wake_p95_ms = 250.0;
+        custom_min.shadow_run.as_mut().unwrap().min_turns = 10;
+        assert!(
+            validate_immutable_shadow_floors(None, &custom_min, false).is_ok(),
+            "single-arm custom threshold invocation may specify minTurns < 200 when safety floors hold"
+        );
+        assert!(
+            validate_immutable_shadow_floors(None, &custom_min, true).is_err(),
+            "paired Gate 3 must still reject minTurns < 200"
+        );
 
         // Private model resources resolver maps inside <runtime_root>/resources cleanly.
         let res_dir = root.join("resources");

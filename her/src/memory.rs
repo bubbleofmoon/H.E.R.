@@ -292,6 +292,12 @@ pub(crate) fn rotate_incarnation_on_restore(context: &RuntimeContext) -> Result<
         )
         .map_err(|e| format!("cannot inspect restored memory database schema: {e}"))?;
     if has_memory {
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| format!("cannot read restored memory database version: {e}"))?;
+        if user_version > her_memory::SCHEMA_VERSION {
+            return Err("unsupported memory database version".to_string());
+        }
         her_memory::rotate_incarnation(&conn)
             .map_err(|e| format!("cannot rotate restored memory database incarnation: {e}"))?;
     }
@@ -409,7 +415,13 @@ pub(crate) fn open_store_within(
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|_| "cannot open selected memory database".to_string())?;
-        let conn = her_memory::prepare_connection_with_timeout(raw_conn, remaining)?;
+        let guard = her_memory::SqlDeadlineGuard::arm(&raw_conn, deadline)
+            .map_err(str::to_string)?;
+        let prep = her_memory::prepare_connection_with_timeout(raw_conn, remaining);
+        if guard.finish() {
+            return Err("memory wake budget expired".into());
+        }
+        let conn = prep?;
         let store = MemoryStore::from_prepared_connection(
             conn,
             crate::social_state::owner_conversation(cfg),
@@ -435,10 +447,16 @@ pub(crate) fn open_read_only_for_wake(
         )
         .map_err(|_| "cannot open selected memory database".to_string())?;
         let _ = conn.busy_timeout(remaining);
-        let store = MemoryStore::open_read_only_prepared(
+        let guard = her_memory::SqlDeadlineGuard::arm(&conn, deadline)
+            .map_err(str::to_string)?;
+        let opened = MemoryStore::open_read_only_prepared(
             conn,
             crate::social_state::owner_conversation(cfg),
-        )?;
+        );
+        if guard.finish() {
+            return Err("memory wake budget expired".into());
+        }
+        let store = opened?;
         Ok(match restore_gate {
             Some(guard) => store.with_guard(guard),
             None => store,
@@ -634,8 +652,7 @@ fn run_migration_locked(
         }
     }
 
-    let resources: std::sync::Arc<dyn her_memory::ModelResources> =
-        std::sync::Arc::new(RuntimeModelResources(context.clone()));
+    let resources = model_resources(context);
 
     let steps_limit = max_steps.unwrap_or(usize::MAX);
     let mut deferred_spins = 0usize;
@@ -1454,5 +1471,77 @@ mod tests {
         std::fs::hard_link(&wal_victim, root_wal.0.join("data/memory.db-wal")).unwrap();
         let err_wal = open_read_only_for_runtime(&context_wal).unwrap_err();
         assert_eq!(err_wal, "selected memory database is unavailable");
+    }
+
+    #[test]
+    fn w2_rotate_incarnation_rejects_unsupported_user_version() {
+        let (_root, context) = isolated_fixture();
+        let conn = open_ready_for_runtime(&context).unwrap();
+        conn.pragma_update(None, "user_version", 999).unwrap();
+        drop(conn);
+        let err = rotate_incarnation_on_restore(&context).unwrap_err();
+        assert!(
+            err.contains("unsupported memory database version"),
+            "unexpected error for future schema user_version: {err}"
+        );
+    }
+
+    #[test]
+    fn w2_run_migration_once_uses_shadow_model_resources() {
+        let (root, mut context) = isolated_fixture();
+        let outside_res = root.0.join("external-private-resources");
+        std::fs::create_dir_all(&outside_res).unwrap();
+        let store = open_store(&context, &Value::Null).unwrap();
+        store
+            .for_reader("private:7001")
+            .write_message(
+                VerifiedMessage {
+                    id: "ext-res-1",
+                    text: "外部私有模型目录迁移验证内容",
+                    author_id: "7001",
+                    position: (1, 1),
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        drop(store);
+
+        let seen_dirs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
+        #[derive(Debug)]
+        struct ProbeResources(std::path::PathBuf);
+        impl her_memory::ModelResources for ProbeResources {
+            fn resources_dir(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn read_model_file(&self, _relative: &str) -> Option<Vec<u8>> {
+                None
+            }
+            fn model_file_stamp(&self, _relative: &str) -> Option<her_memory::FileStamp> {
+                None
+            }
+        }
+        let seen_loader = std::sync::Arc::clone(&seen_dirs);
+        let probe_model = her_memory::DenseModel::with_loader(move |res| {
+            seen_loader.lock().unwrap().push(res.to_path_buf());
+            Some(Box::new(|texts| Some(vec![vec![1.0; 384]; texts.len()])))
+        });
+        context.shadow = Some(std::sync::Arc::new(
+            crate::eval::shadow::ShadowCapture::new_for_test(
+                1_000_000,
+                true,
+                Some(probe_model),
+                Some(std::sync::Arc::new(ProbeResources(outside_res.clone()))),
+                her_memory::RecallConfig::default(),
+            ),
+        ));
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        run_migration_once(&context, &stop, None).unwrap();
+        let recorded = seen_dirs.lock().unwrap();
+        assert!(
+            !recorded.is_empty() && recorded.iter().all(|p| p == &outside_res),
+            "migration must resolve model files via ShadowCapture.model_resources: {recorded:?}"
+        );
     }
 }

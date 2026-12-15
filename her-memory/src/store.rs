@@ -392,6 +392,11 @@ impl MemoryStore {
         }
     }
 
+    /// Underlying SQLite connection handle for short-lived scoped deadline/diagnostic inspection.
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Current database incarnation token (detects database replacement/restore across detached phases).
     pub fn incarnation(&self) -> rusqlite::Result<String> {
         super::db_incarnation(&self.conn)

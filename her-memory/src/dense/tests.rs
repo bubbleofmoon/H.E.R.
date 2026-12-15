@@ -710,3 +710,38 @@ fn w2_bounded_worker_retains_permit_across_timeout_and_interrupts_batch() {
         Err(DenseFallbackReason::DeadlineExceeded)
     ));
 }
+
+#[test]
+fn w2_sql_deadline_guard_interrupts_slow_query_and_detects_post_query_expiry() {
+    use std::time::{Duration, Instant};
+
+    let conn = Connection::open_in_memory().unwrap();
+    assert!(
+        crate::SqlDeadlineGuard::arm(&conn, Instant::now() - Duration::from_millis(1)).is_err(),
+        "arming an already-expired deadline must fail closed immediately"
+    );
+
+    let guard = crate::SqlDeadlineGuard::arm(&conn, Instant::now() + Duration::from_millis(25))
+        .expect("future deadline arms");
+    let slow = conn.query_row(
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 1000 * 1000 * 200) SELECT max(x) FROM cnt",
+        [],
+        |r| r.get::<_, i64>(0),
+    );
+    assert!(
+        slow.is_err(),
+        "long recursive query must be interrupted at SQLite level"
+    );
+    assert!(guard.finish(), "interrupted guard must report timed out");
+
+    // Fast query completing right after a tiny deadline must still be flagged by finish().
+    let tiny = crate::SqlDeadlineGuard::arm(&conn, Instant::now() + Duration::from_millis(5))
+        .expect("arm short future deadline");
+    std::thread::sleep(Duration::from_millis(12));
+    let fast: i64 = conn.query_row("SELECT 42", [], |r| r.get(0)).unwrap();
+    assert_eq!(fast, 42);
+    assert!(
+        tiny.finish(),
+        "completion past deadline must report timed out on finish"
+    );
+}

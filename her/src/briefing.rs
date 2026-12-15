@@ -659,6 +659,8 @@ fn finish_wake_recall_after_snapshot(
     wake_started: std::time::Instant,
     wake_deadline: std::time::Instant,
 ) -> WakeRecallOutcome {
+    let has_sparse_snapshot = sparse_snapshot.is_some();
+    let has_recall_error = recall_error.is_some();
     let record_done = |block: String,
                        recalled: Vec<i64>,
                        offered: usize,
@@ -675,6 +677,58 @@ fn finish_wake_recall_after_snapshot(
                 estimate_tokens(&block),
                 recalled.len(),
             );
+            if has_sparse_snapshot && !has_recall_error {
+                let result = if wake_query.sparse_query.trim().is_empty()
+                    || top_k == 0
+                    || !crate::memory::db_exists_for_runtime(context).unwrap_or(false)
+                {
+                    Ok(Vec::new())
+                } else {
+                    crate::memory::open_read_only_for_runtime(context)
+                        .and_then(|conn| {
+                            her_memory::MemoryStore::open_read_only_prepared(
+                                conn,
+                                crate::social_state::owner_conversation(cfg),
+                            )
+                        })
+                        .and_then(|base_store| {
+                            let base_reader = base_store.for_reader(key);
+                            let base_rc = her_memory::RecallConfig {
+                                reference_now_ms: shadow.recall_config().reference_now_ms,
+                                ..her_memory::RecallConfig::default()
+                            };
+                            let rows = her_memory::recall_with_config(
+                                &base_reader,
+                                &wake_query.sparse_query,
+                                None,
+                                None,
+                                top_k,
+                                held,
+                                &base_rc,
+                            )
+                            .map_err(|e| format!("independent shadow sparse recall failed: {e}"))?;
+                            let items = crate::prompt::format_recall_items(&rows, cfg);
+                            let fit_kept =
+                                fit_fn(&items, overhead).min(material_items_limit);
+                            let (_, kept_ids) = crate::prompt::render_recall_block(
+                                &rows,
+                                &items,
+                                fit_kept,
+                                material_tokens_budget,
+                                (index_hint.0, index_hint.1.as_slice()),
+                                has_exact_history,
+                                cfg,
+                            );
+                            Ok(rows
+                                .into_iter()
+                                .filter(|h| kept_ids.contains(&h.id))
+                                .collect())
+                        })
+                };
+                shadow.record_sparse_baseline_result(wake_query.sparse_query.clone(), result);
+            } else if matches!(recall_path, her_memory::RecallPath::VerifiedEmpty) {
+                shadow.record_sparse_baseline_result(String::new(), Ok(Vec::new()));
+            }
         }
         WakeRecallOutcome {
             recall_block: block,
@@ -726,19 +780,6 @@ fn finish_wake_recall_after_snapshot(
     let sparse_items = crate::prompt::format_recall_items(&snapshot.fallback, cfg);
     let sparse_offered = sparse_items.len();
     let sparse_kept = fit_fn(&sparse_items, overhead).min(material_items_limit);
-    if let Some(shadow) = &context.shadow {
-        shadow.record_sparse_baseline_inputs(crate::eval::shadow::SparseBaselineInputs {
-            key: key.to_string(),
-            query: wake_query.sparse_query.clone(),
-            held: held.to_vec(),
-            top_k,
-            material_items: material_items_limit,
-            material_tokens: material_tokens_budget,
-            overhead,
-            has_exact_history,
-            index_hint: (index_hint.0, index_hint.1.clone()),
-        });
-    }
     let (sparse_block, sparse_recalled) = crate::prompt::render_recall_block(
         &snapshot.fallback,
         &sparse_items,
@@ -984,6 +1025,8 @@ pub(crate) fn build_chatonly_material(
                 && (!wake_query.sparse_query.is_empty() || !wake_query.dense_query.is_empty())
             {
                 let read_snapshot = |store: &crate::memory::MemoryStore| {
+                    let sql_guard = her_memory::SqlDeadlineGuard::arm(store.conn(), wake_deadline)
+                        .map_err(str::to_string)?;
                     let reader = store.for_reader(key);
                     let snap = her_memory::prepare_sparse_snapshot(
                         &reader,
@@ -994,13 +1037,18 @@ pub(crate) fn build_chatonly_material(
                         want_dense,
                     );
                     let hint = crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()));
-                    (snap, hint)
+                    if sql_guard.finish() {
+                        return Err("memory wake budget expired".to_string());
+                    }
+                    Ok((snap, hint))
                 };
                 let scope_res = match memory_store {
-                    Some(ts) => ts.with_store_within(context, &view, wake_deadline, read_snapshot),
+                    Some(ts) => ts
+                        .with_store_within(context, &view, wake_deadline, read_snapshot)
+                        .and_then(std::convert::identity),
                     None if crate::memory::db_exists_for_runtime(context).unwrap_or(false) => {
                         crate::memory::open_store_within(context, &view, wake_deadline)
-                            .map(|store| read_snapshot(&store))
+                            .and_then(|store| read_snapshot(&store))
                     }
                     None => Ok((
                         Ok(her_memory::SparseSnapshot {
@@ -1187,7 +1235,9 @@ fn assemble_core(
         recall_error: err,
     };
 
-    let read_initial = |store: &crate::memory::MemoryStore| -> InitialWakeMemoryData {
+    let read_initial = |store: &crate::memory::MemoryStore| -> Result<InitialWakeMemoryData, String> {
+        let sql_guard = her_memory::SqlDeadlineGuard::arm(store.conn(), wake_deadline)
+            .map_err(str::to_string)?;
         let impression_groups =
             crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, cfg);
         let shared_history_groups =
@@ -1220,28 +1270,39 @@ fn assemble_core(
             let reader = store.for_reader(key);
             index_hint = crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()));
         }
-        InitialWakeMemoryData {
+        if sql_guard.finish() {
+            return Err("memory wake budget expired".to_string());
+        }
+        Ok(InitialWakeMemoryData {
             impression_groups,
             shared_history_groups,
             proactive_target,
             sparse_snapshot,
             index_hint,
             recall_error,
-        }
+        })
     };
 
     let initial_data = match recall_store {
         Some(RecallStore::Turn(turn_store)) => {
-            match turn_store.with_store_within(context, cfg, wake_deadline, read_initial) {
+            match turn_store
+                .with_store_within(context, cfg, wake_deadline, read_initial)
+                .and_then(std::convert::identity)
+            {
                 Ok(data) => data,
                 Err(err) => fallback_initial(memory_enabled.then(|| classify_store_error(&err))),
             }
         }
-        Some(RecallStore::Borrowed(store)) => read_initial(store),
+        Some(RecallStore::Borrowed(store)) => match read_initial(store) {
+            Ok(data) => data,
+            Err(err) => fallback_initial(memory_enabled.then(|| classify_store_error(&err))),
+        },
         None => {
             if crate::memory::db_exists_for_runtime(context).unwrap_or(false) {
-                match crate::memory::open_store_within(context, cfg, wake_deadline) {
-                    Ok(store) => read_initial(&store),
+                match crate::memory::open_store_within(context, cfg, wake_deadline)
+                    .and_then(|store| read_initial(&store))
+                {
+                    Ok(data) => data,
                     Err(err) => {
                         fallback_initial(memory_enabled.then(|| classify_store_error(&err)))
                     }
@@ -2101,5 +2162,42 @@ mod tests {
         assert_eq!(alert_empty_with(scope, &cfg, "group:6", "sid-a", "epoch-1", 0, &empty, &notify), Vec::<Layer>::new(), "once per session");
         assert_eq!(alert_empty_with(scope, &cfg, "group:6", "sid-b", "epoch-1", 0, &empty, &notify), vec![Layer::Identity], "another session of the same key and generation alerts again");
         assert_eq!(alert_empty_with(scope, &cfg, "group:6", "sid-a", "epoch-2", 0, &empty, &notify), vec![Layer::Identity], "another epoch of the same session alerts again");
+    }
+
+    #[test]
+    fn w2_sql_deadline_expiry_on_wake_snapshot_falls_back_to_sparse_timeout() {
+        let (_fix, context) = alert_fixture();
+        let cfg = json!({"memory":{"enabled":true}});
+        let conv = crate::conversation_state::Conversation::default();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        assert!(
+            her_memory::SqlDeadlineGuard::arm(store.conn(), expired).is_err(),
+            "expired wake deadline must trip SqlDeadlineGuard before running sparse snapshot SQL"
+        );
+        let err_path = classify_store_error("memory wake budget expired");
+        assert_eq!(err_path, her_memory::RecallPath::SparseTimeout);
+        let outcome = finish_wake_recall_after_snapshot(
+            &context,
+            &cfg,
+            "group:6",
+            &crate::prompt::WakeRecallQuery::default(),
+            &her_memory::RecallConfig::default(),
+            &[],
+            5,
+            None,
+            (0, Vec::new()),
+            Some(err_path),
+            5,
+            1000,
+            20,
+            &|items, _ovh| items.len(),
+            false,
+            std::time::Instant::now(),
+            expired,
+        );
+        assert_eq!(outcome.recall_path, her_memory::RecallPath::SparseTimeout);
+        assert!(outcome.recalled.is_empty());
+        let _ = conv;
     }
 }

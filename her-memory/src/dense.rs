@@ -667,14 +667,22 @@ impl Reader<'_> {
     }
 }
 
-struct InterruptDeadlineGuard {
+/// Statement-level SQLite interrupt guard that enforces a wall-clock `deadline` via SQLite's
+/// `InterruptHandle` and verifies final completion against `deadline` after joining its timer thread.
+pub struct SqlDeadlineGuard {
+    deadline: Instant,
     state: Arc<(Mutex<bool>, Condvar)>,
     timed_out: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
 }
 
-impl InterruptDeadlineGuard {
-    fn arm(conn: &Connection, deadline: Instant) -> Self {
+impl SqlDeadlineGuard {
+    /// Arm an interrupt timer against `conn` for `deadline`; returns `Err(...)` if already expired
+    /// or if the watchdog thread cannot be spawned so callers fail closed.
+    pub fn arm(conn: &Connection, deadline: Instant) -> Result<Self, &'static str> {
+        if Instant::now() >= deadline {
+            return Err("memory wake budget expired");
+        }
         let state = Arc::new((Mutex::new(false), Condvar::new()));
         let timed_out = Arc::new(AtomicBool::new(false));
         let handle = conn.get_interrupt_handle();
@@ -702,17 +710,23 @@ impl InterruptDeadlineGuard {
                     }
                 }
             })
-            .ok();
-        Self {
+            .map_err(|_| "sql deadline watchdog unavailable")?;
+        Ok(Self {
+            deadline,
             state,
             timed_out,
-            join,
-        }
+            join: Some(join),
+        })
     }
-}
 
-impl Drop for InterruptDeadlineGuard {
-    fn drop(&mut self) {
+    /// Disarm and join the interrupt watchdog thread first, then report `true` if the statement
+    /// was interrupted or wall-clock time reached `deadline` at completion.
+    pub fn finish(mut self) -> bool {
+        self.stop_watchdog();
+        self.timed_out.load(Ordering::Acquire) || Instant::now() >= self.deadline
+    }
+
+    fn stop_watchdog(&mut self) {
         let (lock, cvar) = &*self.state;
         {
             let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -722,6 +736,12 @@ impl Drop for InterruptDeadlineGuard {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+    }
+}
+
+impl Drop for SqlDeadlineGuard {
+    fn drop(&mut self) {
+        self.stop_watchdog();
     }
 }
 
@@ -745,20 +765,19 @@ pub(super) fn rank_cached_vector_within(
         return Err(super::DenseFallbackReason::Unavailable);
     }
     register_sqlite_vec(reader.conn).map_err(|_| super::DenseFallbackReason::Unavailable)?;
-    let guard = deadline.map(|limit_at| InterruptDeadlineGuard::arm(reader.conn, limit_at));
+    let guard = match deadline {
+        Some(limit_at) => Some(
+            SqlDeadlineGuard::arm(reader.conn, limit_at)
+                .map_err(|_| super::DenseFallbackReason::DeadlineExceeded)?,
+        ),
+        None => None,
+    };
     let res = rank_cached(reader, query_vector, excluded, limit, model, ceiling);
-    let was_interrupted = guard
-        .as_ref()
-        .is_some_and(|g| g.timed_out.load(Ordering::Acquire));
-    drop(guard);
-    match res {
-        Some(candidates) if !was_interrupted => Ok(candidates),
-        Some(_) => Err(super::DenseFallbackReason::DeadlineExceeded),
-        None if was_interrupted || deadline.is_some_and(|limit_at| Instant::now() >= limit_at) => {
-            Err(super::DenseFallbackReason::DeadlineExceeded)
-        }
-        None => Err(super::DenseFallbackReason::Unavailable),
+    let timed_out = guard.is_some_and(SqlDeadlineGuard::finish);
+    if timed_out || deadline.is_some_and(|limit_at| Instant::now() >= limit_at) {
+        return Err(super::DenseFallbackReason::DeadlineExceeded);
     }
+    res.ok_or(super::DenseFallbackReason::Unavailable)
 }
 
 /// Rank cached embedding vectors visible to `reader` within `ceiling` cosine distance.

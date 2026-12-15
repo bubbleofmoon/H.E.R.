@@ -1567,20 +1567,26 @@ async fn run_gate1_scripted_suite(root_base: PathBuf) -> Result<Gate1Checks, Str
         checks.gap_non_recovered_verified = false;
         checks.failure_reasons.push("pruned verbatim row did not report Availability.pruned".into());
     }
-    if let Ok(pruned_lookup) = lookup(&ctx, &json!({"key": key, "token": token, "aroundSeq": seq1, "radius": 0}), false) {
-        let p_pkt: Value = pruned_lookup["content"][0]["text"]
-            .as_str()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or(Value::Null);
-        if pruned_lookup.to_string().contains(verbatim_line_1)
-            || p_pkt["unavailable"] != Value::Bool(true)
-            || p_pkt["availability"]["pruned"] != Value::Bool(true)
-            || !p_pkt["messages"].as_array().is_some_and(Vec::is_empty)
-        {
+    match lookup(&ctx, &json!({"key": key, "token": token, "aroundSeq": seq1, "radius": 0}), false) {
+        Ok(pruned_lookup) => {
+            let p_pkt: Value = pruned_lookup["content"][0]["text"]
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            if pruned_lookup.to_string().contains(verbatim_line_1)
+                || p_pkt["unavailable"] != Value::Bool(true)
+                || p_pkt["availability"]["pruned"] != Value::Bool(true)
+                || !p_pkt["messages"].as_array().is_some_and(Vec::is_empty)
+            {
+                checks.gap_non_recovered_verified = false;
+                checks.failure_reasons.push(format!(
+                    "pruned lookup did not preserve structured unavailability gap: {p_pkt}"
+                ));
+            }
+        }
+        Err(err) => {
             checks.gap_non_recovered_verified = false;
-            checks.failure_reasons.push(format!(
-                "pruned lookup did not preserve structured unavailability gap: {p_pkt}"
-            ));
+            checks.failure_reasons.push(format!("pruned lookup failed: {err}"));
         }
     }
 
@@ -1676,15 +1682,24 @@ async fn run_gate1_scripted_suite(root_base: PathBuf) -> Result<Gate1Checks, Str
         .into_iter()
         .nth(1)
         .ok_or_else(|| format!("missing old anchor: {:?}", checks.failure_reasons))?;
-    if let Some(inserted_seq) = reused_seq {
-        let db_reuse = rusqlite::Connection::open(ctx.data_dir().join("conversations.db"))
-            .map_err(|e| e.to_string())?;
-        db_reuse
-            .execute(
-                "UPDATE verbatim_messages SET seq=?2 WHERE conversation=?1 AND seq=?3",
-                rusqlite::params![&key, old_anchor_for_reuse.seq, inserted_seq],
-            )
-            .map_err(|e| e.to_string())?;
+    let inserted_seq = reused_seq.ok_or_else(|| {
+        format!(
+            "expected record_mimic_incoming to yield seq for clear reuse probe: {:?}",
+            checks.failure_reasons
+        )
+    })?;
+    let db_reuse = rusqlite::Connection::open(ctx.data_dir().join("conversations.db"))
+        .map_err(|e| e.to_string())?;
+    let updated_rows = db_reuse
+        .execute(
+            "UPDATE verbatim_messages SET seq=?2 WHERE conversation=?1 AND seq=?3",
+            rusqlite::params![&key, old_anchor_for_reuse.seq, inserted_seq],
+        )
+        .map_err(|e| e.to_string())?;
+    if updated_rows != 1 {
+        return Err(format!(
+            "expected exactly 1 verbatim row updated for clear-reuse collision check, got {updated_rows}"
+        ));
     }
     let r_after = Reader::open(&ctx, &key, &cfg)?;
     let pinned_reused = r_after.pinned(&[old_anchor_for_reuse])?;
