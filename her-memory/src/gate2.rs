@@ -9,6 +9,7 @@ use serde::{
     Deserialize, Deserializer, Serialize,
 };
 
+/// Frozen Gate 2 calibration/regression minimum floors (`#584` / `#601`).
 pub const GATE2_MIN_LONGMEMEVAL_RECALL_AT_5_GAIN_PP: f64 = 2.0;
 pub const GATE2_MAX_LONGMEMEVAL_EXTRA_ABSTENTION_FP: usize = 0;
 pub const GATE2_MIN_ZH_PARAPHRASE_RECALL_AT_5: f64 = 0.80;

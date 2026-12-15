@@ -769,6 +769,7 @@ impl Rig {
                 snapshot: true,
                 briefing: true,
                 history_slot: None,
+                material_span: None,
                 instruction_spans: Vec::new(),
             },
         );
@@ -1085,10 +1086,12 @@ impl Rig {
             briefing: Some(wake.record),
             full_prompt: wake.full_text,
             full_instruction_spans: wake.full_instruction_spans,
+            full_material_span: wake.full_material_span,
             prompt: Some(PromptSource::Rendered {
                 snapshot: wake.has_snapshot,
                 briefing: true,
                 history_slot: Some(wake.history_slot),
+                material_span: wake.material_span,
                 instruction_spans: wake.instruction_spans,
             }),
             wake_reason: Some("atMention".into()),
@@ -1186,6 +1189,7 @@ async fn history_index_replay_never_widens_its_budget_or_keeps_hidden_or_cleared
                 snapshot: wake.has_snapshot,
                 briefing: true,
                 history_slot: Some(slot),
+                material_span: wake.material_span,
                 instruction_spans: wake.instruction_spans.clone(),
             },
         );

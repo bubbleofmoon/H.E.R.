@@ -95,6 +95,51 @@ pub(crate) fn plan(record: &Value) -> WakePlan {
     }
 }
 
+/// Filter `held` IDs read from `conversations.db` against `active_incarnation` so a memory-only
+/// restore never excludes colliding integer IDs from a replaced database.
+pub(crate) fn filter_held_for_incarnation(
+    record: &Value,
+    held: &mut Vec<i64>,
+    active_incarnation: Option<&str>,
+) {
+    let Some(active) = active_incarnation else {
+        return;
+    };
+    let generation = record["generation"].as_u64().unwrap_or(0);
+    let installed = &record["installed"];
+    let installed_matches = installed["generation"].as_u64() == Some(generation)
+        && installed["memoryIncarnation"].as_str() == Some(active);
+    let mut keep = if installed_matches {
+        installed["recalled"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(Value::as_i64).collect::<Vec<_>>())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if record["confirmedGeneration"].as_u64() == Some(generation) {
+        if let Some(by_inc) = record["confirmedIncarnations"].as_object() {
+            if let Some(arr) = by_inc.get(active).and_then(Value::as_array) {
+                for id in arr.iter().filter_map(Value::as_i64) {
+                    if !keep.contains(&id) {
+                        keep.push(id);
+                    }
+                }
+            }
+        } else if installed["memoryIncarnation"].is_null() {
+            // Legacy records without any recorded incarnation stay intact.
+            return;
+        }
+    }
+    if installed["generation"].as_u64() == Some(generation)
+        && installed["memoryIncarnation"].is_null()
+        && record["confirmedIncarnations"].is_null()
+    {
+        return;
+    }
+    held.retain(|id| keep.contains(id));
+}
+
 /// Hold a prepared prompt's briefing as pending under `receipt` (the id the engine reports on delivery), only while
 /// the record is still at the generation and the "needs a full briefing again" state `plan` read; returns whether it
 /// was held. A generation or refresh that started since the plan was read never installs the old briefing: the
@@ -181,6 +226,7 @@ pub(crate) fn next_generation(record: &mut Value) {
     record["needsBriefing"] = json!(true);
     record["confirmedRecalled"] = Value::Null;
     record["confirmedGeneration"] = Value::Null;
+    record["confirmedIncarnations"] = Value::Null;
 }
 
 #[cfg(test)]

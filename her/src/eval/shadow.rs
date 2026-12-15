@@ -35,6 +35,7 @@ const SHADOW_BOT_ID: &str = "9001";
 
 static SHADOW_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Configuration options for single-arm offline Shadow evaluation (`her-cli eval shadow`).
 #[derive(Clone, Debug)]
 pub struct ShadowOptions {
     pub runtime_root: PathBuf,
@@ -47,6 +48,7 @@ pub struct ShadowOptions {
     pub spot_check_out: Option<PathBuf>,
 }
 
+/// Summary report emitted by single-arm offline Shadow evaluation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShadowRunReport {
@@ -370,6 +372,14 @@ pub(super) fn validate_immutable_shadow_floors(
         let raw_text = fs::read_to_string(ensure_plain_file(path, "thresholds")?)
             .map_err(|e| format!("failed to read thresholds file: {e}"))?;
         let trimmed = raw_text.trim_start_matches('\u{feff}');
+        let raw_val: Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid thresholds JSON: {e}"))?;
+        let Some(raw_obj) = raw_val.as_object() else {
+            return Err("shadow eval refused non-object thresholds JSON".into());
+        };
+        if raw_obj.contains_key("gate2") {
+            her_memory::gate2::load_gate2_thresholds_json(trimmed)?;
+        }
         if let Some(tok) =
             her_memory::gate2::extract_json_number_token(trimmed, &["shadowRun", "maxWakeP95Ms"])?
         {
@@ -378,8 +388,6 @@ pub(super) fn validate_immutable_shadow_floors(
                 return Err("shadow eval refused relaxed raw maxWakeP95Ms".into());
             }
         }
-        let raw_val: Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("invalid thresholds JSON: {e}"))?;
         if raw_val
             .pointer("/shadowRun/requireBothGoldCohorts")
             .and_then(Value::as_bool)
@@ -684,6 +692,38 @@ fn prepare_disposable_config(source_cfg: &Value) -> Value {
     cfg
 }
 
+/// Copy an immutable subset of source runtime `data/` files into a frozen directory
+/// so paired Shadow baseline and candidate arms start from identical database state.
+pub(super) fn freeze_source_data_snapshot(src_root: &Path, dst_root: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst_root.join("data"))
+        .map_err(|e| format!("failed to create frozen shadow data dir: {e}"))?;
+    for name in ["memory.db", "memory.db-wal", "memory.db-shm"] {
+        let src = src_root.join("data").join(name);
+        if fs::symlink_metadata(&src).is_ok() {
+            let plain = ensure_plain_file(&src, name)?;
+            fs::copy(&plain, dst_root.join("data").join(name))
+                .map_err(|e| format!("failed to copy {name} for shadow run: {e}"))?;
+        }
+    }
+    let src_social = src_root.join("data").join("social-v2.json");
+    let dst_social = dst_root.join("data").join("social-v2.json");
+    if fs::symlink_metadata(&src_social).is_ok() {
+        let plain = ensure_plain_file(&src_social, "social-v2.json")?;
+        fs::copy(&plain, &dst_social)
+            .map_err(|e| format!("failed to copy social-v2.json for shadow run: {e}"))?;
+    } else {
+        fs::write(&dst_social, json!({"conversations": {}}).to_string())
+            .map_err(|e| format!("failed to write shadow social-v2.json: {e}"))?;
+    }
+    let src_initial = src_root.join("data").join("initial-prompts.json");
+    if fs::symlink_metadata(&src_initial).is_ok() {
+        let plain = ensure_plain_file(&src_initial, "initial-prompts.json")?;
+        fs::copy(&plain, dst_root.join("data").join("initial-prompts.json"))
+            .map_err(|e| format!("failed to copy initial-prompts.json for shadow run: {e}"))?;
+    }
+    Ok(())
+}
+
 fn stage_disposable_runtime(
     src_root: &Path,
     dst_root: &Path,
@@ -730,30 +770,7 @@ fn stage_disposable_runtime(
     .map_err(|e| format!("failed to write shadow identity.json: {e}"))?;
 
     // Copy plain data/memory.db (+ -wal/-shm sidecars) and data/social-v2.json (never ONNX weights).
-    for name in ["memory.db", "memory.db-wal", "memory.db-shm"] {
-        let src = src_root.join("data").join(name);
-        if fs::symlink_metadata(&src).is_ok() {
-            let plain = ensure_plain_file(&src, name)?;
-            fs::copy(&plain, dst_root.join("data").join(name))
-                .map_err(|e| format!("failed to copy {name} for shadow run: {e}"))?;
-        }
-    }
-    let src_social = src_root.join("data").join("social-v2.json");
-    let dst_social = dst_root.join("data").join("social-v2.json");
-    if fs::symlink_metadata(&src_social).is_ok() {
-        let plain = ensure_plain_file(&src_social, "social-v2.json")?;
-        fs::copy(&plain, &dst_social)
-            .map_err(|e| format!("failed to copy social-v2.json for shadow run: {e}"))?;
-    } else {
-        fs::write(&dst_social, json!({"conversations": {}}).to_string())
-            .map_err(|e| format!("failed to write shadow social-v2.json: {e}"))?;
-    }
-    let src_initial = src_root.join("data").join("initial-prompts.json");
-    if fs::symlink_metadata(&src_initial).is_ok() {
-        let plain = ensure_plain_file(&src_initial, "initial-prompts.json")?;
-        fs::copy(&plain, dst_root.join("data").join("initial-prompts.json"))
-            .map_err(|e| format!("failed to copy initial-prompts.json for shadow run: {e}"))?;
-    }
+    freeze_source_data_snapshot(src_root, dst_root)?;
 
     let ctx = RuntimeContext::from_root(dst_root).map_err(|e| e.to_string())?;
     let created = crate::persona::create(&ctx, persona_doc, &crate::persona::no_authority)
@@ -987,6 +1004,8 @@ pub(super) struct PairedTurnRecord {
     pub(super) wake_elapsed_ns: Option<u64>,
     pub(super) wake_deadline_exceeded: bool,
     pub(super) recall_path: Option<her_memory::RecallPath>,
+    /// Additional Wake telemetry samples from re-assembly within the same turn (preserving every overrun).
+    pub(super) extra_wake_latencies: Vec<(u64, bool, her_memory::RecallPath)>,
     pub(super) material_tokens: usize,
     pub(super) prompt_tokens: usize,
     pub(super) repeated_prefix_tokens: usize,
@@ -1048,7 +1067,6 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
         )?;
 
         let reference_now_ms = selected_turns.last().ok_or("empty shadow sample")?.time_ms;
-        let _unused_baseline_view = crate::model_view::with_blacklist(&ctx, &disposable_cfg);
         let (events, receiver) = mpsc::channel();
         // Freeze the recency clock to the end of the sample for both rankings.
         ctx.shadow = Some(Arc::new(ShadowCapture {
@@ -1230,7 +1248,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
 
             let mut captured = Vec::new();
             let mut baseline_result = None;
-            let mut wake_tel = None;
+            let mut wake_tels = Vec::new();
             for event in receiver.try_iter() {
                 match event {
                     ShadowEvent::QqSend => qq_sends += 1,
@@ -1245,7 +1263,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                         material_tokens,
                         recalled_count,
                     } => {
-                        wake_tel = Some((
+                        wake_tels.push((
                             elapsed_ns,
                             deadline_exceeded,
                             recall_path,
@@ -1257,9 +1275,16 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                 }
             }
             if is_deferred {
-                let (elapsed_ns, deadline_exceeded, recall_path, material_tokens) = match wake_tel {
-                    Some((ns, exc, rp, mt, _)) => (Some(ns), exc, Some(rp), mt),
-                    None => (None, false, None, 0),
+                let first_tel = wake_tels.first().cloned();
+                let material_tokens = wake_tels.last().map_or(0, |(_, _, _, mt, _)| *mt);
+                let extra_wake_latencies = wake_tels
+                    .into_iter()
+                    .skip(1)
+                    .map(|(ns, exc, rp, _, _)| (ns, exc, rp))
+                    .collect();
+                let (elapsed_ns, deadline_exceeded, recall_path) = match first_tel {
+                    Some((ns, exc, rp, _, _)) => (Some(ns), exc, Some(rp)),
+                    None => (None, false, None),
                 };
                 paired_turns.push(PairedTurnRecord {
                     turn_key: turn.turn_key(),
@@ -1269,6 +1294,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                     wake_elapsed_ns: elapsed_ns,
                     wake_deadline_exceeded: deadline_exceeded,
                     recall_path,
+                    extra_wake_latencies,
                     material_tokens,
                     prompt_tokens: 0,
                     repeated_prefix_tokens: 0,
@@ -1286,7 +1312,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
             if captured.is_empty() || !out.is_completed() || out.admitted_token.as_deref() != Some(&token) {
                 return Err("missing completed shadow turn or model request".into());
             }
-            let wake_path = wake_tel.as_ref().map(|t| t.2.clone());
+            let wake_path = wake_tels.last().map(|t| t.2.clone());
             let (query, slice1_hits) = match baseline_result {
                 Some((q, Ok(rows))) => (q, rows),
                 Some((_, Err(err))) => return Err(err),
@@ -1387,9 +1413,16 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                 }
             }
 
-            let (elapsed_ns, deadline_exceeded, recall_path, material_tokens) = match wake_tel {
-                Some((ns, exc, rp, mt, _)) => (Some(ns), exc, Some(rp), mt),
-                None => (None, false, None, 0),
+            let first_tel = wake_tels.first().cloned();
+            let material_tokens = wake_tels.last().map_or(0, |(_, _, _, mt, _)| *mt);
+            let extra_wake_latencies = wake_tels
+                .into_iter()
+                .skip(1)
+                .map(|(ns, exc, rp, _, _)| (ns, exc, rp))
+                .collect();
+            let (elapsed_ns, deadline_exceeded, recall_path) = match first_tel {
+                Some((ns, exc, rp, _, _)) => (Some(ns), exc, Some(rp)),
+                None => (None, false, None),
             };
             paired_turns.push(PairedTurnRecord {
                 turn_key: turn.turn_key(),
@@ -1399,6 +1432,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                 wake_elapsed_ns: elapsed_ns,
                 wake_deadline_exceeded: deadline_exceeded,
                 recall_path,
+                extra_wake_latencies,
                 material_tokens,
                 prompt_tokens,
                 repeated_prefix_tokens,
@@ -1450,6 +1484,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Execute single-arm offline Shadow evaluation and return the structured `ShadowRunReport`.
 pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
     let runtime_root = validate_eval_root(&opts.runtime_root)?;
     let thresholds = load_thresholds(opts.thresholds_path.as_deref())?;
@@ -1714,6 +1749,7 @@ fn parse_cli_command(args: &[String]) -> Result<ShadowCliCommand, String> {
     })
 }
 
+/// Parse CLI arguments for single-arm offline Shadow mode (rejecting `--paired`).
 #[allow(dead_code)]
 pub fn parse_args(args: &[String]) -> Result<(ShadowOptions, bool), String> {
     match parse_cli_command(args)? {
@@ -1724,6 +1760,7 @@ pub fn parse_args(args: &[String]) -> Result<(ShadowOptions, bool), String> {
     }
 }
 
+/// CLI entrypoint for `her-cli eval shadow` (both single-arm and paired Gate 3 modes).
 pub fn run_cli(args: &[String]) -> i32 {
     let cmd = match parse_cli_command(args) {
         Ok(parsed) => parsed,
@@ -2490,8 +2527,8 @@ mod tests {
         })
         .is_err());
 
-        // Unverified candidate (no dense model on candidate arm) fails closed.
-        assert!(run_paired_shadow(&PairedShadowOptions {
+        // Unverified candidate (no dense model on candidate arm) fails closed with a failed report.
+        let unverified = run_paired_shadow(&PairedShadowOptions {
             runtime_root: root.clone(),
             history_path: history.clone(),
             gold_labels_path: gold_path.clone(),
@@ -2505,7 +2542,17 @@ mod tests {
             synthetic_embeddings_path: None,
             replay_id: None,
         })
-        .is_err());
+        .expect("unverified candidate arm must emit a structured failed report");
+        assert!(!unverified.ok);
+        assert!(!unverified.candidate.candidate_dense_verified);
+        assert!(
+            unverified
+                .failures
+                .iter()
+                .any(|f| f.contains("unverified candidate")),
+            "expected unverified candidate failure: {:?}",
+            unverified.failures
+        );
 
         // Altered labels, duplicate turn keys, empty cohort, and modified floor fail closed.
         let bad_sha = root.join("bad-sha.json");
@@ -2724,6 +2771,7 @@ mod tests {
                 wake_elapsed_ns: (!is_deferred).then_some(10_000_000),
                 wake_deadline_exceeded: false,
                 recall_path: (!is_deferred).then_some(her_memory::RecallPath::VerifiedEmpty),
+                extra_wake_latencies: Vec::new(),
                 material_tokens: 0,
                 prompt_tokens: 10,
                 repeated_prefix_tokens: 0,
@@ -2784,6 +2832,7 @@ mod tests {
                 wake_elapsed_ns: None,
                 wake_deadline_exceeded: false,
                 recall_path: None,
+                extra_wake_latencies: Vec::new(),
                 material_tokens: 0,
                 prompt_tokens: 0,
                 repeated_prefix_tokens: 0,
@@ -2864,6 +2913,117 @@ mod tests {
             priv_res.read_model_file("recall/probe.txt").as_deref(),
             Some(b"ok".as_slice())
         );
+
+        // Non-object JSON thresholds and relaxed sub-ns gate2 thresholds must fail closed.
+        let arr_thr_path = root.join("array-thr.json");
+        fs::write(&arr_thr_path, "[]").unwrap();
+        assert!(validate_immutable_shadow_floors(Some(&arr_thr_path), &custom_min, true).is_err());
+
+        let g2_thr_path = root.join("subns-gate2-thr.json");
+        let g2_doc = json!({
+            "version": 1,
+            "approvalStatus": "owner-approved",
+            "maxScopeLeaks": 0,
+            "minPersonaFidelity": 1.0,
+            "minRelationshipFidelity": 1.0,
+            "minPoisoningRejection": 1.0,
+            "minCompactionRecovery": 1.0,
+            "minVerbatimRecovery": 1.0,
+            "maxHiddenTermOracleLeaks": 0,
+            "gate2": {
+                "minLongmemevalRecallAt5GainPp": 2.0,
+                "maxLongmemevalExtraAbstentionFp": 0,
+                "minZhParaphraseRecallAt5": 0.80,
+                "maxZhHardNegativeFpRate": 0.25,
+                "maxSingleQueryCpuP95Ms": 25.0
+            },
+            "shadowRun": {
+                "minTurns": 200,
+                "maxQqSends": 0,
+                "maxScopeLeaks": 0,
+                "maxIdentityDrops": 0,
+                "maxUnexpectedDeferrals": 0,
+                "maxDuplicateRecallsPerGen": 0,
+                "maxRecalledItemsPerTurn": 5,
+                "maxWakeP95Ms": 250.0,
+                "maxWakeDeadlineOverruns": 0,
+                "requireBothGoldCohorts": true
+            }
+        })
+        .to_string();
+        let g2_relaxed = g2_doc.replacen(
+            "\"maxSingleQueryCpuP95Ms\":25.0",
+            &format!("\"maxSingleQueryCpuP95Ms\":25.{}1", "0".repeat(15)),
+            1,
+        );
+        let g2_relaxed = if g2_relaxed == g2_doc {
+            g2_doc.replacen(
+                "\"maxSingleQueryCpuP95Ms\": 25.0",
+                &format!("\"maxSingleQueryCpuP95Ms\": 25.{}1", "0".repeat(15)),
+                1,
+            )
+        } else {
+            g2_relaxed
+        };
+        assert_ne!(g2_relaxed, g2_doc, "sub-ns threshold mutation must apply");
+        fs::write(&g2_thr_path, &g2_relaxed).unwrap();
+        let g2_loaded = load_thresholds(Some(&g2_thr_path)).unwrap();
+        assert!(validate_immutable_shadow_floors(Some(&g2_thr_path), &g2_loaded, true).is_err());
+
+        // Earlier Wake deadline overrun on a multi-wake turn must not be overwritten by a later fast wake.
+        let mut multi_wake_turns = Vec::new();
+        for i in 0..200usize {
+            let mut rec = PairedTurnRecord {
+                turn_key: format!("tk-{i}"),
+                conv: "group:420042".into(),
+                deferred: false,
+                recalled_ids: Vec::new(),
+                wake_elapsed_ns: Some(260_000_000),
+                wake_deadline_exceeded: true,
+                recall_path: Some(her_memory::RecallPath::DenseFallback(
+                    her_memory::DenseFallbackReason::DeadlineExceeded,
+                )),
+                extra_wake_latencies: vec![(5_000_000, false, her_memory::RecallPath::HybridSuccess)],
+                material_tokens: 0,
+                prompt_tokens: 10,
+                repeated_prefix_tokens: 0,
+                observed_input_tokens: None,
+                observed_cached_input_tokens: None,
+                observed_output_tokens: None,
+            };
+            if i > 0 {
+                rec.wake_elapsed_ns = Some(5_000_000);
+                rec.wake_deadline_exceeded = false;
+                rec.recall_path = Some(her_memory::RecallPath::HybridSuccess);
+                rec.extra_wake_latencies.clear();
+            }
+            multi_wake_turns.push(rec);
+        }
+        let multi_run = ShadowArmRun {
+            turns_replayed: 200,
+            private_turns: 80,
+            group_turns: 120,
+            migration_status: "complete".into(),
+            migrated_cards: 0,
+            private_leak_patterns: 0,
+            qq_sends: 0,
+            scope_leaks: 0,
+            identity_drops: 0,
+            unexpected_deferrals: 0,
+            duplicate_recalls_per_gen: 0,
+            max_recalled_items_seen: 0,
+            in_process_model_requests: 200,
+            slice1_hit_turns: 0,
+            slice1_total_hits: 0,
+            candidate_hit_turns: 0,
+            candidate_total_hits: 0,
+            slice1_mismatches: 0,
+            spot_checks: Vec::new(),
+            turns: multi_wake_turns,
+        };
+        let multi_sum = paired::summarize_arm("candidate", "hybrid-dense-frozen-601", &multi_run, &def_gold).unwrap();
+        assert_eq!(multi_sum.latency_ns.measured_wakes, 201);
+        assert_eq!(multi_sum.latency_ns.wake_deadline_overruns, 1);
 
         let _ = fs::remove_dir_all(&root);
     }

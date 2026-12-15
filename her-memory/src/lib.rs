@@ -1194,6 +1194,7 @@ pub fn recall_with_config(
     Ok(hits)
 }
 
+/// Machine-readable reason dense ranking fell back to sparse candidates in Wake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DenseFallbackReason {
     Disabled,
@@ -1204,6 +1205,7 @@ pub enum DenseFallbackReason {
     SnapshotChanged,
 }
 
+/// Exact Wake recall path recorded per turn for latency/promotion auditing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecallPath {
     VerifiedEmpty,
@@ -1214,6 +1216,7 @@ pub enum RecallPath {
     SparseUnavailable,
 }
 
+/// Pre-captured sparse recall candidates and active DB incarnation for split-phase Wake.
 #[derive(Debug, Clone)]
 pub struct SparseSnapshot {
     pub incarnation: String,
@@ -1292,7 +1295,23 @@ pub fn complete_hybrid_from_snapshot_within(
     if deadline.is_some_and(|limit_at| std::time::Instant::now() >= limit_at) {
         return Ok(Err(DenseFallbackReason::DeadlineExceeded));
     }
-    if db_incarnation(reader.conn)? != snapshot.incarnation {
+    let current_inc = {
+        let inc_guard = match deadline {
+            Some(limit_at) => match SqlDeadlineGuard::arm(reader.conn, limit_at) {
+                Ok(g) => Some(g),
+                Err(_) => return Ok(Err(DenseFallbackReason::DeadlineExceeded)),
+            },
+            None => None,
+        };
+        let res = db_incarnation(reader.conn);
+        if inc_guard.is_some_and(SqlDeadlineGuard::finish)
+            || deadline.is_some_and(|limit_at| std::time::Instant::now() >= limit_at)
+        {
+            return Ok(Err(DenseFallbackReason::DeadlineExceeded));
+        }
+        res?
+    };
+    if current_inc != snapshot.incarnation {
         return Ok(Err(DenseFallbackReason::SnapshotChanged));
     }
     if !snapshot.eligible {
@@ -1326,7 +1345,22 @@ pub fn complete_hybrid_from_snapshot_within(
         limit,
         config,
     );
-    reader.attach_provenance(&mut hits)?;
+    {
+        let prov_guard = match deadline {
+            Some(limit_at) => match SqlDeadlineGuard::arm(reader.conn, limit_at) {
+                Ok(g) => Some(g),
+                Err(_) => return Ok(Err(DenseFallbackReason::DeadlineExceeded)),
+            },
+            None => None,
+        };
+        let res = reader.attach_provenance(&mut hits);
+        if prov_guard.is_some_and(SqlDeadlineGuard::finish)
+            || deadline.is_some_and(|limit_at| std::time::Instant::now() >= limit_at)
+        {
+            return Ok(Err(DenseFallbackReason::DeadlineExceeded));
+        }
+        res?;
+    }
     Ok(Ok(hits))
 }
 

@@ -246,7 +246,7 @@ pub(crate) fn execute_tool_action_with_store(
     if crate::restore::recovery_pending(context) {
         return Err((503, crate::restore::RECOVERY_REASON.into()));
     }
-    execute_memory_op(context, store, op)
+    execute_memory_op(store, op)
 }
 
 #[derive(Default)]
@@ -373,12 +373,18 @@ fn handle_inner(
         Some(&_gate),
     )? {
         Ok(value) => Ok(value),
+        Err(PreparedMemoryOp(MemoryOpKind::Preview { key, conv, cfg })) => {
+            drop(_gate);
+            drop(restore_gate);
+            let block = crate::briefing::preview_recall_block(context, &cfg, &conv, &key);
+            Ok(json!({ "ok": true, "chars": block.encode_utf16().count(), "block": block }))
+        }
         Err(op) => {
             let guard = restore_gate
                 .take()
                 .ok_or_else(|| (500, "missing restore gate for memory action".to_string()))?;
             let store = open_store_under_gate(context, cfg, guard)?;
-            execute_memory_op(context, &store, op)
+            execute_memory_op(&store, op)
         }
     }
 }
@@ -708,7 +714,6 @@ fn parse_acl_op(action: Option<AclAction>, b: &Value) -> PreparedMemoryOp {
 }
 
 fn execute_memory_op(
-    context: &RuntimeContext,
     store: &MemoryStore,
     op: PreparedMemoryOp,
 ) -> Result<Value, (u16, String)> {
@@ -847,14 +852,8 @@ fn execute_memory_op(
                 Err(ForgetError::Delete(e)) => Err((500, format!("删除失败：{e}"))),
             }
         }
-        MemoryOpKind::Preview { key, conv, cfg } => {
-            // 原样返回唤醒时会注入的记忆段落，并视情况补算缺失向量缓存。
-            // 用的是唤醒提示词里同一个 recall_block（不是另写一份），
-            // 否则"预览"和"实际注入"会慢慢走偏，而这个接口的全部意义就是验证后者。
-            // 传的是**该会话的** state（同提示词那条链），不是根 state ——
-            // 传错会让 recall 拿不到 unread/recentMessages，检索词为空，第一层直接空掉。
-            let block = crate::prompt::recall_block_with_store(context, &cfg, store, &conv, &key);
-            Ok(json!({ "ok": true, "chars": block.encode_utf16().count(), "block": block }))
+        MemoryOpKind::Preview { .. } => {
+            Err((400, "preview action must run outside borrowed memory store".to_string()))
         }
         MemoryOpKind::Index { key } => {
             let (total, terms) = store.for_reader(&key).index(12).map_err(|e| (500, format!("生成索引失败：{e}")))?;

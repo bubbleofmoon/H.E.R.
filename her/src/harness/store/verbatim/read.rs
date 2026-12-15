@@ -143,9 +143,36 @@ impl<'a> Reader<'a> {
         key: &'a str,
         view: &'a Value,
     ) -> Result<Self, String> {
+        Self::open_within(context, key, view, None)
+    }
+
+    /// Deadline-bounded variant of [`Reader::open`].
+    pub(crate) fn open_within(
+        context: &RuntimeContext,
+        key: &'a str,
+        view: &'a Value,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Self, String> {
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".into());
+        }
         let credentials = Credentials::load(context)?;
-        let conn = super::super::Store::inspect_read_only(context, std::time::Duration::ZERO)?
-            .and_then(|(conn, version)| (version >= 4).then_some(conn));
+        let conn = match deadline {
+            Some(dl) => super::super::Store::open_read_only_within(context, dl)?
+                .and_then(|c| {
+                    let guard = her_memory::SqlDeadlineGuard::arm(&c, dl).ok()?;
+                    let ver: Result<i64, _> = c.query_row("PRAGMA user_version", [], |r| r.get(0));
+                    if guard.finish() {
+                        return None;
+                    }
+                    ver.ok().filter(|&v| v >= 4).map(|_| c)
+                }),
+            None => super::super::Store::inspect_read_only(context, std::time::Duration::ZERO)?
+                .and_then(|(conn, version)| (version >= 4).then_some(conn)),
+        };
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".into());
+        }
         Ok(Self {
             conn,
             key,
@@ -181,12 +208,40 @@ impl<'a> Reader<'a> {
     /// Reacquire exactly the original rows in the supplied order. A gap
     /// remains a gap even when the same number exists in a restored database.
     pub(crate) fn pinned(&self, links: &[Anchor]) -> Result<Window, String> {
+        self.pinned_within(links, None)
+    }
+
+    /// Deadline-bounded variant of [`Reader::pinned`] protecting bounds + anchor lookup via
+    /// [`her_memory::SqlDeadlineGuard`].
+    pub(crate) fn pinned_within(
+        &self,
+        links: &[Anchor],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Window, String> {
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".into());
+        }
         let Some(conn) = self.conn.as_ref() else {
             return Ok(Window::uncaptured());
         };
-        let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
-        let bounds = Bounds::load(&tx, self.key).map_err(|_| STORAGE_ERROR)?;
-        self.pinned_window(&tx, &bounds, links)
+        let guard = match deadline {
+            Some(dl) => Some(
+                her_memory::SqlDeadlineGuard::arm(conn, dl)
+                    .map_err(|_| "wake briefing read budget expired".to_string())?,
+            ),
+            None => None,
+        };
+        let res = (|| {
+            let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR.to_string())?;
+            let bounds = Bounds::load(&tx, self.key).map_err(|_| STORAGE_ERROR.to_string())?;
+            self.pinned_window(&tx, &bounds, links)
+        })();
+        if guard.is_some_and(her_memory::SqlDeadlineGuard::finish)
+            || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+        {
+            return Err("wake briefing read budget expired".into());
+        }
+        res
     }
 
     /// Walk genuine summaries across sessions in the same read transaction

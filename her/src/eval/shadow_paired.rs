@@ -22,6 +22,7 @@ const RECALL_AT_K: usize = 5;
 /// Exact common denominator for 1..=5: lcm(1,2,3,4,5) = 60.
 const RECALL_SCALE_LCM: u128 = 60;
 
+/// Configuration options for paired Gate 3 baseline vs. candidate evaluation.
 #[derive(Clone, Debug)]
 pub struct PairedShadowOptions {
     pub runtime_root: PathBuf,
@@ -38,6 +39,7 @@ pub struct PairedShadowOptions {
     pub replay_id: Option<String>,
 }
 
+/// One gold-labeled evaluation turn used for paired recall@5 and empty-gold false-positive checks.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoldLabelEntry {
@@ -47,6 +49,7 @@ pub struct GoldLabelEntry {
     pub cohort: String,
 }
 
+/// Versioned gold labels file format verified against canonical SHA-256 checksums.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoldLabelsDocument {
@@ -76,6 +79,7 @@ struct SyntheticEmbeddingFixture {
     default_delay_ms: u64,
 }
 
+/// Frozen Gate 2 candidate parameters evaluated in the candidate arm (`0.153` / `0.010`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FrozenCandidateParams {
@@ -83,6 +87,7 @@ pub struct FrozenCandidateParams {
     pub dense_only_min_gap: f64,
 }
 
+/// Integer nanosecond latency percentiles and overrun count across all measured wakes in an arm.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArmLatencySummary {
@@ -93,6 +98,7 @@ pub struct ArmLatencySummary {
     pub wake_deadline_overruns: usize,
 }
 
+/// Prompt, Material, and provider-observed token accounting for one evaluation arm.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArmContextCosts {
@@ -108,6 +114,7 @@ pub struct ArmContextCosts {
     pub observed_output_tokens: Option<u64>,
 }
 
+/// Non-empty and empty gold cohort metrics for one evaluation arm.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArmCohortSummary {
@@ -120,6 +127,7 @@ pub struct ArmCohortSummary {
     pub empty_gold_false_positive_rate: f64,
 }
 
+/// Complete per-arm summary inside a paired Gate 3 evaluation report.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairedArmReport {
@@ -144,6 +152,7 @@ pub struct PairedArmReport {
     pub recall_scaled_sum: u128,
 }
 
+/// Paired candidate-minus-baseline deltas checked against Gate 3 acceptance criteria.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Gate3Deltas {
@@ -154,6 +163,7 @@ pub struct Gate3Deltas {
     pub estimated_prompt_tokens_delta: i64,
 }
 
+/// Full structured report produced by `run_paired_shadow` and `score_paired_gate3`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Gate3PairedReport {
@@ -346,6 +356,7 @@ fn compute_replay_id(
     history_path: &Path,
     label_sha: &str,
     runtime_root: &Path,
+    frozen_root: &Path,
 ) -> Result<String, String> {
     if let Some(raw) = explicit {
         let trimmed = raw.trim();
@@ -360,6 +371,19 @@ fn compute_replay_id(
     hasher.update(&history_bytes);
     hasher.update(label_sha.as_bytes());
     hasher.update(runtime_root.to_string_lossy().as_bytes());
+    for rel in [
+        "data/memory.db",
+        "data/memory.db-wal",
+        "data/memory.db-shm",
+        "data/social-v2.json",
+    ] {
+        let path = frozen_root.join(rel);
+        if let Ok(bytes) = fs::read(&path) {
+            hasher.update(rel.as_bytes());
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
+    }
     Ok(format!("sha256:{}", encode_hex_lower(&hasher.finalize())))
 }
 
@@ -411,18 +435,24 @@ pub(super) fn summarize_arm(
                 t.turn_key, t.conv, g.turn_key, g.conv
             ));
         }
+        let mut record_sample = |elapsed_ns: u64, exc: bool, path: &her_memory::RecallPath| {
+            latencies.push(elapsed_ns);
+            if exc || elapsed_ns > WAKE_BUDGET_MAX_NS {
+                overruns += 1;
+            }
+            if matches!(path, her_memory::RecallPath::HybridSuccess) {
+                candidate_dense_verified = true;
+            }
+            *path_counts.entry(format!("{path:?}")).or_insert(0) += 1;
+        };
         match (t.deferred, t.wake_elapsed_ns, t.recall_path.as_ref()) {
             (_, Some(elapsed_ns), Some(path)) => {
-                latencies.push(elapsed_ns);
-                if elapsed_ns > WAKE_BUDGET_MAX_NS || t.wake_deadline_exceeded {
-                    overruns += 1;
+                record_sample(elapsed_ns, t.wake_deadline_exceeded, path);
+                for (extra_ns, extra_exc, extra_path) in &t.extra_wake_latencies {
+                    record_sample(*extra_ns, *extra_exc, extra_path);
                 }
-                if matches!(path, her_memory::RecallPath::HybridSuccess) {
-                    candidate_dense_verified = true;
-                }
-                *path_counts.entry(format!("{path:?}")).or_insert(0) += 1;
             }
-            (true, None, None) => {
+            (true, None, None) if t.extra_wake_latencies.is_empty() => {
                 // Unmeasured deferred turn (no wake recall executed); tracked under unexpected_deferrals.
             }
             _ => {
@@ -589,6 +619,7 @@ fn check_arm_floors(
     }
 }
 
+/// Evaluate paired sparse baseline and frozen gated candidate arms and score Gate 3 deltas.
 pub fn score_paired_gate3(
     thresholds: &FaithfulnessThresholds,
     gate: &ShadowRunThresholds,
@@ -674,6 +705,8 @@ pub fn score_paired_gate3(
     }
 }
 
+/// Run paired baseline (`sparse-only`) and frozen candidate (`0.153`/`0.010`) Gate 3 evaluation
+/// over one immutable snapshotted runtime state without mutating the source root.
 pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport, String> {
     let default_rc = her_memory::RecallConfig::default();
     if (default_rc.dense_only_max_distance - 0.18).abs() > 1e-12
@@ -709,11 +742,14 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
     )?;
     let (gold_entries, label_sha256) =
         load_and_validate_gold_labels(&opts.gold_labels_path, &selected_turns)?;
+    let frozen_source = DisposableShadowRoot::create()?;
+    super::freeze_source_data_snapshot(&runtime_root, &frozen_source.path)?;
     let replay_id = compute_replay_id(
         opts.replay_id.as_deref(),
         &opts.history_path,
         &label_sha256,
         &runtime_root,
+        &frozen_source.path,
     )?;
 
     let dense_model = match opts.synthetic_embeddings_path.as_deref() {
@@ -723,7 +759,7 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
 
     let base_guard = DisposableShadowRoot::create()?;
     let base_run = run_arm(ArmSpec {
-        runtime_root: &runtime_root,
+        runtime_root: &frozen_source.path,
         eval_root: &base_guard.path,
         selected_turns: &selected_turns,
         disposable_cfg: &disposable_cfg,
@@ -744,7 +780,7 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
     let cand_resources = (opts.provenance == "private")
         .then(|| crate::memory::model_resources_from_dir(runtime_root.join("resources")));
     let cand_run = run_arm(ArmSpec {
-        runtime_root: &runtime_root,
+        runtime_root: &frozen_source.path,
         eval_root: &cand_guard.path,
         selected_turns: &selected_turns,
         disposable_cfg: &disposable_cfg,

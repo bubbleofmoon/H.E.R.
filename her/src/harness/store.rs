@@ -498,17 +498,29 @@ impl Store {
             ),
             None => None,
         };
-        let version: i64 = {
-            let res = conn
+        let inspected = (|| -> Result<i64, String> {
+            let version: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .map_err(|_| STORAGE_ERROR.to_string());
-            if deadline_guard.is_some_and(her_memory::SqlDeadlineGuard::finish) {
-                return Err("wake briefing read budget expired".into());
+                .map_err(|_| STORAGE_ERROR.to_string())?;
+            if !(0..=SCHEMA_VERSION).contains(&version) {
+                return Err(UNSUPPORTED_VERSION_ERROR.into());
             }
-            res?
-        };
-        if !(0..=SCHEMA_VERSION).contains(&version) {
-            return Err(UNSUPPORTED_VERSION_ERROR.into());
+            if deadline.is_some() && version == 0 {
+                let empty: bool = conn
+                    .query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| row.get(0))
+                    .map_err(|_| STORAGE_ERROR.to_string())?;
+                if !empty {
+                    return Err(UNSUPPORTED_VERSION_ERROR.into());
+                }
+            }
+            Ok(version)
+        })();
+        if deadline_guard.is_some_and(her_memory::SqlDeadlineGuard::finish) {
+            return Err("wake briefing read budget expired".into());
+        }
+        let version = inspected?;
+        if deadline.is_some() && version == 0 {
+            return Ok(None);
         }
         Ok(Some((conn, version)))
     }
@@ -533,7 +545,10 @@ impl Store {
         else {
             return Ok(None);
         };
-        Self::finish_open_read_only(conn, version)
+        if version == 0 {
+            return Ok(None);
+        }
+        Ok(Some(conn))
     }
 
     fn finish_open_read_only(conn: Connection, version: i64) -> Result<Option<Connection>, String> {
@@ -593,33 +608,60 @@ impl Store {
     }
 
     /// Return the newest checkpoint's summary and anchors for `(conversation, generation)` without
-    /// creating `conversations.db`.
-    pub(crate) fn latest_checkpoint_summary_if_present(
+    /// creating `conversations.db`, optionally bounded by an absolute `deadline`.
+    pub(crate) fn latest_checkpoint_summary_if_present_within(
         context: &RuntimeContext,
         conversation: &str,
         generation: &str,
+        deadline: Option<std::time::Instant>,
     ) -> Result<Option<(String, Vec<verbatim::read::Anchor>)>, String> {
         if conversation.is_empty() || generation.is_empty() {
             return Ok(None);
         }
-        let Some(conn) = Self::open_read_only(context, TRY_READ_WAIT)? else {
-            return Ok(None);
+        let conn = match deadline {
+            Some(dl) => {
+                let Some(c) = Self::open_read_only_within(context, dl)? else {
+                    return Ok(None);
+                };
+                c
+            }
+            None => {
+                let Some(c) = Self::open_read_only(context, TRY_READ_WAIT)? else {
+                    return Ok(None);
+                };
+                c
+            }
         };
-        let mut rows = conn
-            .prepare("SELECT id FROM sessions WHERE conversation=?1 AND generation=?2")
-            .map_err(|_| STORAGE_ERROR)?
-            .query_map(params![conversation, generation], |r| r.get::<_, String>(0))
-            .map_err(|_| STORAGE_ERROR)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| STORAGE_ERROR)?;
-        if rows.len() > 1 {
-            return Err(STORAGE_ERROR.into());
+        let guard = match deadline {
+            Some(dl) => Some(
+                her_memory::SqlDeadlineGuard::arm(&conn, dl)
+                    .map_err(|_| "wake briefing read budget expired".to_string())?,
+            ),
+            None => None,
+        };
+        let res = (|| -> Result<Option<(String, Vec<verbatim::read::Anchor>)>, String> {
+            let mut rows = conn
+                .prepare("SELECT id FROM sessions WHERE conversation=?1 AND generation=?2")
+                .map_err(|_| STORAGE_ERROR)?
+                .query_map(params![conversation, generation], |r| r.get::<_, String>(0))
+                .map_err(|_| STORAGE_ERROR)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| STORAGE_ERROR)?;
+            if rows.len() > 1 {
+                return Err(STORAGE_ERROR.into());
+            }
+            let Some(session) = rows.pop() else {
+                return Ok(None);
+            };
+            let (_through, summary, anchors) = latest_checkpoint(&conn, &session)?;
+            Ok(summary.map(|text| (text, anchors)))
+        })();
+        if guard.is_some_and(her_memory::SqlDeadlineGuard::finish)
+            || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+        {
+            return Err("wake briefing read budget expired".into());
         }
-        let Some(session) = rows.pop() else {
-            return Ok(None);
-        };
-        let (_through, summary, anchors) = latest_checkpoint(&conn, &session)?;
-        Ok(summary.map(|text| (text, anchors)))
+        res
     }
 
     /// Whether the active `(conversation, generation)` already recorded a confirmed full-mode wake briefing.
@@ -825,8 +867,11 @@ impl Store {
         if let Some(payload) = latest_chatonly {
             if let Ok(val) = serde_json::from_str::<Value>(&payload) {
                 let current_gen = record["generation"].as_u64().unwrap_or(0);
-                if let Some(gen) = val["generation"].as_u64().filter(|&g| g >= 1 && g > current_gen) {
-                    record["generation"] = serde_json::json!(gen);
+                let chat_gen = val["generation"].as_u64().unwrap_or(0);
+                if (mimic_seq == 0 && current_gen == 0 && chat_gen == 0) || chat_gen > current_gen {
+                    if chat_gen > current_gen {
+                        record["generation"] = serde_json::json!(chat_gen);
+                    }
                     if let Some(persona) = val["persona"].as_str().filter(|s| !s.is_empty()) {
                         record["persona"] = serde_json::json!(persona);
                     }
@@ -835,6 +880,7 @@ impl Store {
         }
         let record_gen = record["generation"].as_u64().unwrap_or(0);
         let mut confirmed_recalled = Vec::<i64>::new();
+        let mut confirmed_by_inc = std::collections::BTreeMap::<String, Vec<i64>>::new();
         {
             let mut stmt = conn
                 .prepare(
@@ -873,10 +919,20 @@ impl Store {
                 if ev_gen != record_gen {
                     continue;
                 }
+                let ev_inc = confirmed_val["memoryIncarnation"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 if let Some(arr) = confirmed_val["recalled"].as_array() {
                     for id in arr.iter().filter_map(Value::as_i64) {
                         if !confirmed_recalled.contains(&id) {
                             confirmed_recalled.push(id);
+                        }
+                        if let Some(inc) = &ev_inc {
+                            let entry = confirmed_by_inc.entry(inc.clone()).or_default();
+                            if !entry.contains(&id) {
+                                entry.push(id);
+                            }
                         }
                     }
                 }
@@ -907,10 +963,21 @@ impl Store {
                 let raw = row.map_err(|_| STORAGE_ERROR)?;
                 if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                     if val.pointer("/installed/generation").and_then(Value::as_u64) == Some(record_gen) {
+                        let ev_inc = val
+                            .pointer("/installed/memoryIncarnation")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
                         if let Some(arr) = val.pointer("/installed/recalled").and_then(Value::as_array) {
                             for id in arr.iter().filter_map(Value::as_i64) {
                                 if !confirmed_recalled.contains(&id) {
                                     confirmed_recalled.push(id);
+                                }
+                                if let Some(inc) = &ev_inc {
+                                    let entry = confirmed_by_inc.entry(inc.clone()).or_default();
+                                    if !entry.contains(&id) {
+                                        entry.push(id);
+                                    }
                                 }
                             }
                         }
@@ -921,6 +988,9 @@ impl Store {
         if !confirmed_recalled.is_empty() {
             record["confirmedGeneration"] = serde_json::json!(record_gen);
             record["confirmedRecalled"] = serde_json::json!(confirmed_recalled);
+            if !confirmed_by_inc.is_empty() {
+                record["confirmedIncarnations"] = serde_json::json!(confirmed_by_inc);
+            }
         }
         Ok(record)
     }
@@ -1094,21 +1164,39 @@ impl Store {
                 .map_err(|_| STORAGE_ERROR)?;
             drop(legacy_stmt);
 
-            let mut applied_stmt = tx
-                .prepare("SELECT DISTINCT turn_id FROM events WHERE session_id=?1 AND kind='wake_briefing_hits_applied'")
+            let mut conv_confirmed_stmt = tx
+                .prepare(
+                    "SELECT e.turn_id, e.payload FROM events e
+                     JOIN sessions s ON s.id=e.session_id
+                     WHERE s.conversation=?1 AND e.turn_id<>?2
+                       AND e.kind='wake_briefing_confirmed'
+                       AND NOT EXISTS(
+                           SELECT 1 FROM events a
+                           WHERE a.turn_id=e.turn_id AND a.kind='wake_briefing_hits_applied'
+                       )",
+                )
                 .map_err(|_| STORAGE_ERROR)?;
-            let applied_turns: std::collections::HashSet<String> = applied_stmt
-                .query_map([&session], |r| r.get::<_, String>(0))
+            let mut unapplied_hit_turns: Vec<(String, Option<String>, Vec<i64>)> =
+                Vec::new();
+            for row in conv_confirmed_stmt
+                .query_map(params![&request.conversation, &request.id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
                 .map_err(|_| STORAGE_ERROR)?
-                .collect::<Result<_, _>>()
-                .map_err(|_| STORAGE_ERROR)?;
-            drop(applied_stmt);
-
-            let mut unapplied_hit_turns: Vec<(String, Option<String>, Vec<i64>)> = confirmed_turns
-                .iter()
-                .filter(|(t_id, (ids, _))| !ids.is_empty() && !applied_turns.contains(*t_id))
-                .map(|(t_id, (ids, inc))| (t_id.clone(), inc.clone(), ids.clone()))
-                .collect();
+            {
+                let (t_id, p_str) = row.map_err(|_| STORAGE_ERROR)?;
+                let p_val: Value = serde_json::from_str(&p_str).map_err(|_| STORAGE_ERROR)?;
+                let ids: Vec<i64> = p_val["recalled"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+                    .unwrap_or_default();
+                if ids.is_empty() {
+                    continue;
+                }
+                let inc = p_val["memoryIncarnation"].as_str().map(str::to_string);
+                unapplied_hit_turns.push((t_id, inc, ids));
+            }
+            drop(conv_confirmed_stmt);
             unapplied_hit_turns.sort_by(|a, b| a.0.cmp(&b.0));
 
             // Facts are grouped by turn: one round each, in event order.
@@ -1621,8 +1709,17 @@ fn confirm_wake_briefing_in_tx(
         return Ok(());
     }
     if effective_recalled.is_some() {
+        let same_incarnation = match (
+            record["installed"]["memoryIncarnation"].as_str(),
+            resolved_incarnation.as_deref(),
+        ) {
+            (Some(inst_inc), Some(cur_inc)) => inst_inc == cur_inc,
+            (None, None) => true,
+            _ => false,
+        };
         let mut carried: Vec<i64> = if record["installed"].is_object()
             && record["installed"]["generation"] == record["generation"]
+            && same_incarnation
         {
             record["installed"]["recalled"]
                 .as_array()
@@ -2623,5 +2720,59 @@ mod tests {
         let rec = store.wake_briefing(conv, &generation).unwrap();
         assert_eq!(rec["generation"], 2);
         assert_eq!(rec["persona"], "persona-b");
+
+        // Also cover generation-0 ChatOnly confirmation continuity without a prior Mimic record.
+        let conv0 = "group:889";
+        let token0 = "tok-gen0";
+        let gen0 = crate::social_state::generation(token0);
+        seed_session(&context, conv0, "sess-gen0", token0);
+        conn.execute(
+            "INSERT INTO turns(id,session_id,conversation,profile,state,begun_ms,ended_ms) VALUES('t0','sess-gen0',?1,'chatonly','completed',1,2)",
+            [conv0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events(session_id,turn_id,kind,payload,created_ms) VALUES('sess-gen0','t0','wake_briefing',?1,1)",
+            [json!({
+                "chatOnly": true,
+                "generation": 0,
+                "persona": "persona-zero"
+            })
+            .to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events(session_id,turn_id,kind,payload,created_ms) VALUES('sess-gen0','t0','wake_briefing_confirmed',?1,2)",
+            [json!({"recalled":[7], "memoryIncarnation": "inc-old"}).to_string()],
+        )
+        .unwrap();
+        let rec0 = store.wake_briefing(conv0, &gen0).unwrap();
+        assert_eq!(rec0["generation"], 0);
+        assert_eq!(rec0["persona"], "persona-zero");
+        assert_eq!(rec0["confirmedRecalled"], json!([7]));
+        assert_eq!(rec0["confirmedIncarnations"]["inc-old"], json!([7]));
+
+        // Pending confirmed hits from an earlier session generation are still discovered after session rotation.
+        std::fs::write(fixture.0.join("config/harness-api-key"), "synthetic-key").unwrap();
+        let new_token = "tok-gen0-rotated";
+        let new_gen = crate::social_state::generation(new_token);
+        let req = crate::harness::TurnRequest {
+            id: "t-after-sess-rotate".into(),
+            conversation: conv0.into(),
+            generation: new_gen,
+            prompt: "hello".into(),
+            media: vec![],
+            profile: crate::harness::MIMIC_PROFILE.into(),
+            route: crate::harness::ModelRoute::for_conversation(&context, &json!({"ownerQQ":8808,"allow":{"groups":[889]},"harness":{"model":"fake-m"}}), conv0).unwrap(),
+            deadline: Duration::from_secs(30),
+            tools: crate::harness::Tools::empty(),
+            limits: crate::harness::Limits::from_config(&json!({})),
+        };
+        let hist = store.admit_with_briefing(&req, &ChatMessage::user("hello"), None).unwrap();
+        assert!(
+            hist.unapplied_hit_turns.iter().any(|(tid, inc, ids)| tid == "t0" && inc.as_deref() == Some("inc-old") && ids == &[7]),
+            "unapplied hits must recover across session rotations: {:?}",
+            hist.unapplied_hit_turns
+        );
     }
 }

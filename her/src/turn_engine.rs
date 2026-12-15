@@ -2316,6 +2316,7 @@ impl TurnEngine {
                             snapshot: false,
                             briefing: false,
                             history_slot: None,
+                            material_span: None,
                             instruction_spans: Vec::new(),
                         },
                         crate::harness::PromptSource::Chat,
@@ -2398,10 +2399,12 @@ impl TurnEngine {
                 delivery.briefing = Some(record);
                 delivery.full_prompt = wake.full_text;
                 delivery.full_instruction_spans = wake.full_instruction_spans;
+                delivery.full_material_span = wake.full_material_span;
                 delivery.prompt = Some(crate::harness::PromptSource::Rendered {
                     snapshot: wake.has_snapshot,
                     briefing: true,
                     history_slot: Some(wake.history_slot),
+                    material_span: wake.material_span,
                     instruction_spans: wake.instruction_spans,
                 });
                 delivery.self_identity_line = prebuilt_identity_line.or_else(|| {
@@ -2554,19 +2557,23 @@ impl TurnEngine {
             mask_tokens.push(active.turn_token.clone());
         }
         let prompt = match &mut delivery.prompt {
-            Some(crate::harness::PromptSource::Rendered { instruction_spans, .. }) => {
-                crate::model_view::transform_preserving_spans(
-                    &prompt,
-                    instruction_spans,
-                    |text| crate::activity::mask_session_tokens(text, &mask_tokens),
-                )
-            }
+            Some(crate::harness::PromptSource::Rendered {
+                material_span,
+                instruction_spans,
+                ..
+            }) => crate::model_view::transform_preserving_spans_and_material(
+                &prompt,
+                instruction_spans,
+                Some(material_span),
+                |text| crate::activity::mask_session_tokens(text, &mask_tokens),
+            ),
             _ => crate::activity::mask_session_tokens(&prompt, &mask_tokens),
         };
         if let Some(full) = &mut delivery.full_prompt {
-            *full = crate::model_view::transform_preserving_spans(
+            *full = crate::model_view::transform_preserving_spans_and_material(
                 full,
                 &mut delivery.full_instruction_spans,
+                Some(&mut delivery.full_material_span),
                 |text| crate::activity::mask_session_tokens(text, &mask_tokens),
             );
         }

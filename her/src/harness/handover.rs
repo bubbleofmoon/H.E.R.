@@ -97,6 +97,15 @@ impl Purpose {
 /// checkpoint. First the idle check: the session's last turn ended at `history.idle_from`, and once
 /// `rotation::due_at` for its last answered request (`store::last_call`) has passed, the session rotates. Then the
 /// budget check on the turn's start route: when the replayed history and the turn's first request are estimated over
+/// Per-round Material tracking state aligned with `assemble_with_replay` / `prepare`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ReplayRoundMaterial {
+    pub confirmed: bool,
+    pub tracked_material: bool,
+    pub confirmed_recalled: Vec<i64>,
+    pub confirmed_incarnation: Option<String>,
+}
+
 /// `budget::turn_limit`, a budget checkpoint keeps `budget::turn_recent` verbatim. With `harness.summaries` false, or after the
 /// rotation's summary failed in this turn, a budget checkpoint keeps the earlier summary and leaves out the older
 /// rounds without a new one; a rotation without summaries does the same.
@@ -111,7 +120,7 @@ pub(super) async fn prepare(
     memory_store: &super::TurnMemoryStore,
     cancelled: &mut watch::Receiver<bool>,
     deadline: tokio::time::Instant,
-) -> Result<(Vec<ChatMessage>, Vec<Range<usize>>, bool), Failure> {
+) -> Result<(Vec<ChatMessage>, Vec<Range<usize>>, Vec<Option<ReplayRoundMaterial>>, bool), Failure> {
     let first_round = history.rounds.first().map(|round| round.through);
     let cfg = context.load_config()?;
     if let Some(previous)=&history.summary {
@@ -160,8 +169,8 @@ pub(super) async fn prepare(
         .await?;
     }
     let clipped = first_round != history.rounds.first().map(|round| round.through);
-    let (messages, rounds) = assemble(history, current);
-    Ok((messages, rounds, clipped))
+    let (messages, rounds, replay_rounds) = assemble_with_replay(history, current);
+    Ok((messages, rounds, replay_rounds, clipped))
 }
 
 /// What the turn's first request holds besides its history: the system instruction (when the turn has one), then the
@@ -175,14 +184,19 @@ fn current(user: ChatMessage, instruction: &str) -> Vec<ChatMessage> {
     messages
 }
 
-/// The turn's messages, `current`'s system instruction first and its user message last with the history between, and
-/// the index ranges of the history rounds: the summary alone, then each round.
-pub(super) fn assemble(history: History, mut current: Vec<ChatMessage>) -> (Vec<ChatMessage>, Vec<Range<usize>>) {
+/// The turn's messages, `current`'s system instruction first and its user message last with the history between,
+/// the index ranges of the history rounds, and parallel replay Material state for mid-turn revalidation.
+pub(super) fn assemble_with_replay(
+    history: History,
+    mut current: Vec<ChatMessage>,
+) -> (Vec<ChatMessage>, Vec<Range<usize>>, Vec<Option<ReplayRoundMaterial>>) {
     let user = current.pop();
     let mut messages = current;
     let mut rounds = Vec::new();
+    let mut replay_rounds = Vec::new();
     if let Some(summary) = &history.summary {
         rounds.push(messages.len()..messages.len() + 1);
+        replay_rounds.push(None);
         let mut message=summary_message(summary);
         if !history.anchors.is_empty() {
             message.content.push(ContentPart::from_custom(json!({"type":SUMMARY_RECEIPTS,"anchors":history.anchors}),None));
@@ -191,10 +205,24 @@ pub(super) fn assemble(history: History, mut current: Vec<ChatMessage>) -> (Vec<
     }
     for round in history.rounds {
         let start = messages.len();
+        replay_rounds.push(Some(ReplayRoundMaterial {
+            confirmed: round.confirmed,
+            tracked_material: round.tracked_material,
+            confirmed_recalled: round.confirmed_recalled,
+            confirmed_incarnation: round.confirmed_incarnation,
+        }));
         messages.extend(round.messages);
         rounds.push(start..messages.len());
     }
     messages.extend(user);
+    (messages, rounds, replay_rounds)
+}
+
+/// The turn's messages, `current`'s system instruction first and its user message last with the history between, and
+/// the index ranges of the history rounds: the summary alone, then each round.
+#[cfg(test)]
+pub(super) fn assemble(history: History, current: Vec<ChatMessage>) -> (Vec<ChatMessage>, Vec<Range<usize>>) {
+    let (messages, rounds, _) = assemble_with_replay(history, current);
     (messages, rounds)
 }
 
@@ -510,7 +538,7 @@ pub(crate) fn strip_protected_from_transcript_text(text: &str) -> String {
         i += 1;
     }
     let joined = kept.join("\n");
-    let stripped = crate::harness::replace_material_in_text(&joined, None, "")
+    let stripped = crate::harness::replace_material_in_text(&joined, None, None, "")
         .unwrap_or(joined);
     stripped.trim().to_string()
 }
@@ -1145,6 +1173,7 @@ mod tests {
                 snapshot: false,
                 briefing: true,
                 history_slot: None,
+                material_span: None,
                 instruction_spans: vec![],
             },
         )]);

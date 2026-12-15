@@ -102,10 +102,12 @@ pub(crate) fn selected_dense_spec() -> Option<her_memory::DenseModelSpec> {
     SELECTION.clone()
 }
 
+/// Resolve the active process/shadow dense model handle for Wake recall, if dense mode is enabled.
 pub(crate) fn dense_model_for_wake(context: &RuntimeContext) -> Option<her_memory::DenseModel> {
     dense_model(context)
 }
 
+/// Resolve the `ModelResources` provider for runtime or isolated shadow directory lookups.
 pub(crate) fn model_resources(
     context: &RuntimeContext,
 ) -> std::sync::Arc<dyn her_memory::ModelResources> {
@@ -284,6 +286,12 @@ pub(crate) fn rotate_incarnation_on_restore(context: &RuntimeContext) -> Result<
     )
     .map_err(|e| format!("cannot open restored memory database for incarnation rotation: {e}"))?;
     let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| format!("cannot read restored memory database version: {e}"))?;
+    if user_version > her_memory::SCHEMA_VERSION {
+        return Err("unsupported memory database version".to_string());
+    }
     let has_memory: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory')",
@@ -292,12 +300,6 @@ pub(crate) fn rotate_incarnation_on_restore(context: &RuntimeContext) -> Result<
         )
         .map_err(|e| format!("cannot inspect restored memory database schema: {e}"))?;
     if has_memory {
-        let user_version: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(|e| format!("cannot read restored memory database version: {e}"))?;
-        if user_version > her_memory::SCHEMA_VERSION {
-            return Err("unsupported memory database version".to_string());
-        }
         her_memory::rotate_incarnation(&conn)
             .map_err(|e| format!("cannot rotate restored memory database incarnation: {e}"))?;
     }
@@ -539,6 +541,24 @@ fn memory_db_exists(context: &RuntimeContext) -> Result<bool, String> {
     path.try_exists().map_err(|e| e.to_string())
 }
 
+fn verify_batch_incarnation_readonly(
+    context: &RuntimeContext,
+    expected_incarnation: &str,
+) -> Result<bool, String> {
+    if !memory_db_exists(context)? {
+        return Ok(false);
+    }
+    let ro = open_read_only_for_runtime(context)?;
+    let version: i64 = ro
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if version > her_memory::SCHEMA_VERSION {
+        return Err("unsupported memory database version".to_string());
+    }
+    let current_inc = her_memory::db_incarnation(&ro).map_err(|e| e.to_string())?;
+    Ok(current_inc == expected_incarnation)
+}
+
 fn check_migration_stop(stop: &std::sync::atomic::AtomicBool) -> Result<(), String> {
     if stop.load(std::sync::atomic::Ordering::Acquire) {
         return Err("memory migration stopped".to_string());
@@ -684,14 +704,19 @@ fn run_migration_locked(
             Phase1::Embed(batch) => {
                 if batch.rows.is_empty() {
                     let _restore_gate = crate::restore::writer_gate_shared(context)?;
-                    let conn = her_memory::prepare_connection(open_for_runtime_unlocked(context)?)?;
-                    let migrator = MemoryMigrator::new(&conn)
-                        .map_err(|e| e.to_string())?
-                        .with_model_resources(std::sync::Arc::clone(&resources))
-                        .with_dense_model(model.as_ref());
-                    migrator
-                        .publish_embedding_batch(&batch, [0u8; 32], Vec::new())
-                        .map_err(|e| e.to_string())?
+                    if !verify_batch_incarnation_readonly(context, &batch.incarnation)? {
+                        StepOutcome::EmbeddingsDeferred
+                    } else {
+                        let conn =
+                            her_memory::prepare_connection(open_for_runtime_unlocked(context)?)?;
+                        let migrator = MemoryMigrator::new(&conn)
+                            .map_err(|e| e.to_string())?
+                            .with_model_resources(std::sync::Arc::clone(&resources))
+                            .with_dense_model(model.as_ref());
+                        migrator
+                            .publish_embedding_batch(&batch, [0u8; 32], Vec::new())
+                            .map_err(|e| e.to_string())?
+                    }
                 } else if let Some(ref dense) = model {
                     // Phase 2: inference strictly outside SQLite transactions and restore gate.
                     let texts: Vec<String> = batch
@@ -706,34 +731,43 @@ fn run_migration_locked(
                             fingerprint,
                             vectors,
                         } => {
-                            // Phase 3: reacquire restore gate, recheck incarnation & rows, publish atomically.
+                            // Phase 3: reacquire restore gate, verify existing DB incarnation readonly
+                            // before opening read-write or modifying schema/metadata, then publish.
                             let _restore_gate = crate::restore::writer_gate_shared(context)?;
-                            let conn = her_memory::prepare_connection(
-                                open_for_runtime_unlocked(context)?,
-                            )?;
-                            let migrator = MemoryMigrator::new(&conn)
-                                .map_err(|e| e.to_string())?
-                                .with_model_resources(std::sync::Arc::clone(&resources))
-                                .with_dense_model(model.as_ref());
-                            migrator
-                                .publish_embedding_batch(&batch, fingerprint, vectors)
-                                .map_err(|e| e.to_string())?
+                            if !verify_batch_incarnation_readonly(context, &batch.incarnation)? {
+                                StepOutcome::EmbeddingsDeferred
+                            } else {
+                                let conn = her_memory::prepare_connection(
+                                    open_for_runtime_unlocked(context)?,
+                                )?;
+                                let migrator = MemoryMigrator::new(&conn)
+                                    .map_err(|e| e.to_string())?
+                                    .with_model_resources(std::sync::Arc::clone(&resources))
+                                    .with_dense_model(model.as_ref());
+                                migrator
+                                    .publish_embedding_batch(&batch, fingerprint, vectors)
+                                    .map_err(|e| e.to_string())?
+                            }
                         }
                         her_memory::BatchEncodeResult::DeferredBusy => {
                             StepOutcome::EmbeddingsDeferred
                         }
                         her_memory::BatchEncodeResult::Unavailable => {
                             let _restore_gate = crate::restore::writer_gate_shared(context)?;
-                            let conn = her_memory::prepare_connection(
-                                open_for_runtime_unlocked(context)?,
-                            )?;
-                            let migrator = MemoryMigrator::new(&conn)
-                                .map_err(|e| e.to_string())?
-                                .with_model_resources(std::sync::Arc::clone(&resources))
-                                .with_dense_model(model.as_ref());
-                            migrator
-                                .mark_embeddings_unavailable_for_batch(&batch)
-                                .map_err(|e| e.to_string())?
+                            if !verify_batch_incarnation_readonly(context, &batch.incarnation)? {
+                                StepOutcome::EmbeddingsDeferred
+                            } else {
+                                let conn = her_memory::prepare_connection(
+                                    open_for_runtime_unlocked(context)?,
+                                )?;
+                                let migrator = MemoryMigrator::new(&conn)
+                                    .map_err(|e| e.to_string())?
+                                    .with_model_resources(std::sync::Arc::clone(&resources))
+                                    .with_dense_model(model.as_ref());
+                                migrator
+                                    .mark_embeddings_unavailable_for_batch(&batch)
+                                    .map_err(|e| e.to_string())?
+                            }
                         }
                     }
                 } else {
@@ -1483,6 +1517,19 @@ mod tests {
         assert!(
             err.contains("unsupported memory database version"),
             "unexpected error for future schema user_version: {err}"
+        );
+
+        // Reject future user_version even when a database has no `memory` table yet.
+        let (_root2, context2) = isolated_fixture();
+        let db2 = db_path_for_runtime(&context2).unwrap();
+        let empty_future = Connection::open(db2).unwrap();
+        empty_future.pragma_update(None, "user_version", 999).unwrap();
+        drop(empty_future);
+        assert!(
+            rotate_incarnation_on_restore(&context2)
+                .unwrap_err()
+                .contains("unsupported memory database version"),
+            "future schema user_version must fail even when memory table is absent"
         );
     }
 

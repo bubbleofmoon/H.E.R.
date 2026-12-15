@@ -478,13 +478,6 @@ impl WakeSnapshot for PreviewWakeSnapshot<'_> {
     }
 }
 
-/// Optional shared memory-store source for recall during wake assembly or preview.
-#[derive(Clone, Copy)]
-pub(crate) enum RecallStore<'a> {
-    Turn(&'a crate::harness::TurnMemoryStore),
-    Borrowed(&'a crate::memory::MemoryStore),
-}
-
 /// Inputs for live or in-memory wake briefing assembly.
 pub(crate) struct WakeRequest<'a> {
     pub context: &'a RuntimeContext,
@@ -513,7 +506,7 @@ pub(crate) struct WakePreviewRequest<'a> {
     pub include_token: bool,
     pub redact_model_view: bool,
     pub snapshot: &'a dyn WakeSnapshot,
-    pub recall_store: Option<RecallStore<'a>>,
+    pub recall_store: Option<&'a crate::harness::TurnMemoryStore>,
 }
 
 /// Assembled wake briefing or preview output.
@@ -527,22 +520,32 @@ pub(crate) struct AssembledWake {
     pub history_slot: crate::harness::history::index::Slot,
     pub instruction_spans: Vec<(usize, usize)>,
     pub full_instruction_spans: Vec<(usize, usize)>,
+    /// Exact UTF-8 byte span of the injected Material recall block inside `text`.
+    pub material_span: Option<(usize, usize)>,
+    /// Exact UTF-8 byte span of the injected Material recall block inside `full_text`.
+    pub full_material_span: Option<(usize, usize)>,
     pub recalled: Vec<i64>,
     pub recall_block: String,
     pub layers: Counts,
     pub cut: Counts,
     #[cfg_attr(not(test), allow(dead_code))]
     pub alerted: Vec<Layer>,
+    /// Briefing generation index active when this wake assembled.
     #[cfg_attr(not(test), allow(dead_code))]
     pub generation: u64,
+    /// Whether this assembly emitted a full briefing instead of a delta.
     #[cfg_attr(not(test), allow(dead_code))]
     pub full: bool,
+    /// Recall execution path taken within the Wake budget.
     #[cfg_attr(not(test), allow(dead_code))]
     pub recall_path: her_memory::RecallPath,
+    /// Measured Wake recall duration in nanoseconds.
     #[cfg_attr(not(test), allow(dead_code))]
     pub wake_elapsed_ns: u64,
+    /// Whether the total Wake recall phase exceeded `WAKE_RECALL_BUDGET`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub wake_deadline_exceeded: bool,
+    /// Database incarnation observed during Wake snapshot preparation.
     #[cfg_attr(not(test), allow(dead_code))]
     pub memory_incarnation: Option<String>,
 }
@@ -554,6 +557,8 @@ struct CoreAssembly {
     history_slot: crate::harness::history::index::Slot,
     instruction_spans: Vec<(usize, usize)>,
     full_instruction_spans: Vec<(usize, usize)>,
+    material_span: Option<(usize, usize)>,
+    full_material_span: Option<(usize, usize)>,
     recalled: Vec<i64>,
     recall_block: String,
     layers: Counts,
@@ -955,6 +960,73 @@ fn finish_wake_recall_after_snapshot(
     }
 }
 
+fn run_bounded_sql<T>(
+    conn: &rusqlite::Connection,
+    deadline: std::time::Instant,
+    op: impl FnOnce() -> T,
+) -> Result<T, String> {
+    let guard = her_memory::SqlDeadlineGuard::arm(conn, deadline).map_err(str::to_string)?;
+    let out = op();
+    if guard.finish() {
+        return Err("memory wake budget expired".to_string());
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_wake_snapshot_on_store(
+    store: &crate::memory::MemoryStore,
+    key: &str,
+    wake_query: &crate::prompt::WakeRecallQuery,
+    top_k: usize,
+    held: &[i64],
+    recall_cfg: &her_memory::RecallConfig,
+    want_dense: bool,
+    deadline: std::time::Instant,
+) -> Result<(Option<her_memory::SparseSnapshot>, (i64, Vec<String>), Option<her_memory::RecallPath>), String> {
+    let reader = store.for_reader(key);
+    let hint = run_bounded_sql(store.conn(), deadline, || {
+        crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()))
+    })?;
+    if wake_query.sparse_query.is_empty() && wake_query.dense_query.is_empty() {
+        return Ok((None, hint, None));
+    }
+    let snap_res = run_bounded_sql(store.conn(), deadline, || {
+        her_memory::prepare_sparse_snapshot(
+            &reader,
+            &wake_query.sparse_query,
+            top_k,
+            held,
+            recall_cfg,
+            want_dense,
+        )
+    })?;
+    match snap_res {
+        Ok(snap) => Ok((Some(snap), hint, None)),
+        Err(_) => Ok((None, hint, Some(her_memory::RecallPath::SparseUnavailable))),
+    }
+}
+
+fn with_wake_store_within<T>(
+    context: &RuntimeContext,
+    cfg: &Value,
+    memory_store: Option<&crate::harness::TurnMemoryStore>,
+    deadline: std::time::Instant,
+    on_store: impl FnOnce(&crate::memory::MemoryStore) -> Result<T, String>,
+    on_absent: impl FnOnce() -> T,
+) -> Result<T, String> {
+    match memory_store {
+        Some(ts) => ts
+            .with_store_within(context, cfg, deadline, on_store)
+            .and_then(std::convert::identity),
+        None if crate::memory::db_exists_for_runtime(context).unwrap_or(false) => {
+            let store = crate::memory::open_store_within(context, cfg, deadline)?;
+            on_store(&store)
+        }
+        None => Ok(on_absent()),
+    }
+}
+
 /// Bounded 3-slot Wake Recall for admitted `chatonly` turns.
 pub(crate) fn build_chatonly_material(
     context: &RuntimeContext,
@@ -970,13 +1042,14 @@ pub(crate) fn build_chatonly_material(
     let view = crate::model_view::with_blacklist(context, cfg);
     let budgets = Budgets::from_cfg(&view);
     let assembly = assemble(Vec::new(), &budgets);
-    let wake_query = crate::prompt::build_wake_recall_query(
+    let wake_query = crate::prompt::build_wake_recall_query_within(
         context,
         conv,
         key,
         generation,
         crate::prompt::WakeInputMode::ChatOnly(messages),
         &view,
+        Some(wake_deadline),
     );
     let has_exact_history = wake_query.has_eligible_checkpoint;
     let overhead = estimate_tokens(crate::prompt::RECALL_HEADER)
@@ -1012,67 +1085,65 @@ pub(crate) fn build_chatonly_material(
             recall_error = Some(classify_store_error(&err));
         }
         Ok(maybe_rec) => {
-            held = if let Some(mut rec) = maybe_rec {
+            let rec_opt = maybe_rec.map(|mut rec| {
                 current_persona = apply_persona_bump(context, key, &mut rec);
                 let plan = crate::briefing_delivery::plan(&rec);
                 briefing_gen = plan.generation;
-                plan.held
-            } else {
-                Vec::new()
-            };
+                held = plan.held;
+                rec
+            });
 
             if memory_enabled
                 && (!wake_query.sparse_query.is_empty() || !wake_query.dense_query.is_empty())
             {
-                let read_snapshot = |store: &crate::memory::MemoryStore| {
-                    let sql_guard = her_memory::SqlDeadlineGuard::arm(store.conn(), wake_deadline)
-                        .map_err(str::to_string)?;
-                    let reader = store.for_reader(key);
-                    let snap = her_memory::prepare_sparse_snapshot(
-                        &reader,
-                        &wake_query.sparse_query,
-                        top_k,
-                        &held,
-                        &recall_cfg,
-                        want_dense,
-                    );
-                    let hint = crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()));
-                    if sql_guard.finish() {
-                        return Err("memory wake budget expired".to_string());
-                    }
-                    Ok((snap, hint))
-                };
-                let scope_res = match memory_store {
-                    Some(ts) => ts
-                        .with_store_within(context, &view, wake_deadline, read_snapshot)
-                        .and_then(std::convert::identity),
-                    None if crate::memory::db_exists_for_runtime(context).unwrap_or(false) => {
-                        crate::memory::open_store_within(context, &view, wake_deadline)
-                            .and_then(|store| read_snapshot(&store))
-                    }
-                    None => Ok((
-                        Ok(her_memory::SparseSnapshot {
-                            incarnation: String::new(),
-                            eligible: false,
-                            fallback: Vec::new(),
-                            fusion: Vec::new(),
-                            excluded_sql: String::new(),
-                        }),
-                        (0, Vec::new()),
-                    )),
-                };
-                match scope_res {
-                    Ok((Ok(snap), hint)) => {
-                        sparse_snapshot = Some(snap);
+                let res = with_wake_store_within(
+                    context,
+                    &view,
+                    memory_store,
+                    wake_deadline,
+                    |store| {
+                        let cur_inc = run_bounded_sql(store.conn(), wake_deadline, || {
+                            store.incarnation().ok()
+                        })?;
+                        if let Some(rec) = rec_opt.as_ref() {
+                            crate::briefing_delivery::filter_held_for_incarnation(
+                                rec,
+                                &mut held,
+                                cur_inc.as_deref(),
+                            );
+                        }
+                        collect_wake_snapshot_on_store(
+                            store,
+                            key,
+                            &wake_query,
+                            top_k,
+                            &held,
+                            &recall_cfg,
+                            want_dense,
+                            wake_deadline,
+                        )
+                    },
+                    || {
+                        (
+                            Some(her_memory::SparseSnapshot {
+                                incarnation: String::new(),
+                                eligible: false,
+                                fallback: Vec::new(),
+                                fusion: Vec::new(),
+                                excluded_sql: String::new(),
+                            }),
+                            (0, Vec::new()),
+                            None,
+                        )
+                    },
+                );
+                match res {
+                    Ok((snap, hint, err)) => {
+                        sparse_snapshot = snap;
                         index_hint = hint;
+                        recall_error = err;
                     }
-                    Ok((Err(_), hint)) => {
-                        index_hint = hint;
-                        recall_error = Some(her_memory::RecallPath::SparseUnavailable);
-                    }
-                    Err(err) => {
-                        recall_error = Some(classify_store_error(&err));
-                    }
+                    Err(err) => recall_error = Some(classify_store_error(&err)),
                 }
             }
         }
@@ -1113,11 +1184,12 @@ fn assemble_core(
     prebuilt: &str,
     conv: &crate::conversation_state::Conversation,
     delivery: &crate::briefing_delivery::WakePlan,
+    briefing_record: Option<&Value>,
     include_token: bool,
     redact_model_view: bool,
     redact_snapshot_in_assembler: bool,
     snapshot: &dyn WakeSnapshot,
-    recall_store: Option<RecallStore<'_>>,
+    recall_store: Option<&crate::harness::TurnMemoryStore>,
     run_after_sections_hook: bool,
 ) -> Result<CoreAssembly, BriefingError> {
     use sha2::{Digest, Sha256};
@@ -1212,105 +1284,98 @@ fn assemble_core(
     let wake_started = std::time::Instant::now();
     let wake_deadline = wake_started + WAKE_RECALL_BUDGET;
     let wake_query = if memory_enabled {
-        crate::prompt::build_wake_recall_query(
+        crate::prompt::build_wake_recall_query_within(
             context,
             conv,
             key,
             &generation_str,
             crate::prompt::WakeInputMode::Conversation,
             cfg,
+            Some(wake_deadline),
         )
     } else {
         crate::prompt::WakeRecallQuery::default()
     };
 
-    let fallback_initial = |err: Option<her_memory::RecallPath>| InitialWakeMemoryData {
-        impression_groups: crate::prompt::impression_groups_with_store(cfg, None, conv, key, cfg),
-        shared_history_groups: Vec::new(),
-        proactive_target: (reason == "proactiveCheck")
-            .then(|| crate::wake_sm::proactive_target_label_with_store(conv, key, None))
-            .flatten(),
-        sparse_snapshot: None,
-        index_hint: (0, Vec::new()),
-        recall_error: err,
+    let fallback_initial = |err: Option<her_memory::RecallPath>, held_now: Vec<i64>| {
+        (
+            InitialWakeMemoryData {
+                impression_groups: crate::prompt::impression_groups_with_store(cfg, None, conv, key, cfg),
+                shared_history_groups: Vec::new(),
+                proactive_target: (reason == "proactiveCheck")
+                    .then(|| crate::wake_sm::proactive_target_label_with_store(conv, key, None))
+                    .flatten(),
+                sparse_snapshot: None,
+                index_hint: (0, Vec::new()),
+                recall_error: err,
+            },
+            held_now,
+        )
     };
 
-    let read_initial = |store: &crate::memory::MemoryStore| -> Result<InitialWakeMemoryData, String> {
-        let sql_guard = her_memory::SqlDeadlineGuard::arm(store.conn(), wake_deadline)
-            .map_err(str::to_string)?;
-        let impression_groups =
-            crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, cfg);
-        let shared_history_groups =
-            crate::prompt::shared_history_groups_with_store(cfg, Some(store), key, cfg);
-        let proactive_target = if reason == "proactiveCheck" {
-            crate::wake_sm::proactive_target_label_with_store(conv, key, Some(store))
-        } else {
-            None
-        };
-        let mut sparse_snapshot = None;
-        let mut index_hint = (0, Vec::new());
-        let mut recall_error = None;
-        if memory_enabled
-            && (!wake_query.sparse_query.is_empty() || !wake_query.dense_query.is_empty())
-        {
-            let reader = store.for_reader(key);
-            index_hint = crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()));
-            match her_memory::prepare_sparse_snapshot(
-                &reader,
-                &wake_query.sparse_query,
-                top_k,
-                &delivery.held,
-                &recall_cfg,
-                want_dense,
-            ) {
-                Ok(snap) => sparse_snapshot = Some(snap),
-                Err(_) => recall_error = Some(her_memory::RecallPath::SparseUnavailable),
+    let (initial_data, effective_held) = match with_wake_store_within(
+        context,
+        cfg,
+        recall_store,
+        wake_deadline,
+        |store| {
+            let mut effective_held = delivery.held.clone();
+            let cur_inc = run_bounded_sql(store.conn(), wake_deadline, || {
+                store.incarnation().ok()
+            })?;
+            if let Some(rec) = briefing_record {
+                crate::briefing_delivery::filter_held_for_incarnation(
+                    rec,
+                    &mut effective_held,
+                    cur_inc.as_deref(),
+                );
             }
-        } else if memory_enabled {
-            let reader = store.for_reader(key);
-            index_hint = crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()));
-        }
-        if sql_guard.finish() {
-            return Err("memory wake budget expired".to_string());
-        }
-        Ok(InitialWakeMemoryData {
-            impression_groups,
-            shared_history_groups,
-            proactive_target,
-            sparse_snapshot,
-            index_hint,
-            recall_error,
-        })
-    };
-
-    let initial_data = match recall_store {
-        Some(RecallStore::Turn(turn_store)) => {
-            match turn_store
-                .with_store_within(context, cfg, wake_deadline, read_initial)
-                .and_then(std::convert::identity)
-            {
-                Ok(data) => data,
-                Err(err) => fallback_initial(memory_enabled.then(|| classify_store_error(&err))),
-            }
-        }
-        Some(RecallStore::Borrowed(store)) => match read_initial(store) {
-            Ok(data) => data,
-            Err(err) => fallback_initial(memory_enabled.then(|| classify_store_error(&err))),
-        },
-        None => {
-            if crate::memory::db_exists_for_runtime(context).unwrap_or(false) {
-                match crate::memory::open_store_within(context, cfg, wake_deadline)
-                    .and_then(|store| read_initial(&store))
-                {
-                    Ok(data) => data,
-                    Err(err) => {
-                        fallback_initial(memory_enabled.then(|| classify_store_error(&err)))
-                    }
-                }
+            let impression_groups = run_bounded_sql(store.conn(), wake_deadline, || {
+                crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, cfg)
+            })?;
+            let shared_history_groups = run_bounded_sql(store.conn(), wake_deadline, || {
+                crate::prompt::shared_history_groups_with_store(cfg, Some(store), key, cfg)
+            })?;
+            let proactive_target = if reason == "proactiveCheck" {
+                run_bounded_sql(store.conn(), wake_deadline, || {
+                    crate::wake_sm::proactive_target_label_with_store(conv, key, Some(store))
+                })?
             } else {
-                fallback_initial(None)
-            }
-        }
+                None
+            };
+            let (sparse_snapshot, index_hint, recall_error) = if memory_enabled {
+                collect_wake_snapshot_on_store(
+                    store,
+                    key,
+                    &wake_query,
+                    top_k,
+                    &effective_held,
+                    &recall_cfg,
+                    want_dense,
+                    wake_deadline,
+                )?
+            } else {
+                (None, (0, Vec::new()), None)
+            };
+            Ok((
+                InitialWakeMemoryData {
+                    impression_groups,
+                    shared_history_groups,
+                    proactive_target,
+                    sparse_snapshot,
+                    index_hint,
+                    recall_error,
+                },
+                effective_held,
+            ))
+        },
+        || fallback_initial(None, delivery.held.clone()),
+    ) {
+        Ok(pair) => pair,
+        Err(err) => fallback_initial(
+            memory_enabled.then(|| classify_store_error(&err)),
+            delivery.held.clone(),
+        ),
     };
     let InitialWakeMemoryData {
         impression_groups,
@@ -1376,7 +1441,7 @@ fn assemble_core(
         key,
         &wake_query,
         &recall_cfg,
-        &delivery.held,
+        &effective_held,
         top_k,
         sparse_snapshot,
         index_hint,
@@ -1466,7 +1531,7 @@ fn assemble_core(
         delta.push_str(&crate::prompt::wait_limit_line(cfg));
     }
 
-    let held = delivery.held.clone();
+    let held = effective_held;
     let (recall_block, recalled) = (wake_recall.recall_block, wake_recall.recalled);
     let mut layers = assembly.counts;
     layers.conversation += history.count;
@@ -1474,7 +1539,11 @@ fn assemble_core(
     let mut cut = assembly.cut;
     cut.conversation += history.cut;
     cut.material = wake_recall.offered.saturating_sub(recalled.len());
-    delta.push_str(&recall_block);
+    let delta_material_span = (!recall_block.is_empty()).then(|| {
+        let start = delta.len();
+        delta.push_str(&recall_block);
+        (start, delta.len())
+    });
     delta.push_str(&crate::schedule::reminder_line_for_model(context, reason, cfg));
     delta.push_str(&crate::prompt::tail_for_model_with_target(
         reason,
@@ -1606,17 +1675,22 @@ fn assemble_core(
     let (hdr, hdr_spans) = header(full);
     let mut instruction_spans = shift(hdr_spans, clock.len());
     instruction_spans.extend(shift(delta_spans.clone(), clock.len() + hdr.len()));
+    let material_span = delta_material_span
+        .map(|(s, e)| (s + clock.len() + hdr.len(), e + clock.len() + hdr.len()));
     let text = format!("{clock}{hdr}{delta}{snapshot_text}");
-    let (full_text, full_instruction_spans) = if !include_token && !full {
+    let (full_text, full_instruction_spans, full_material_span) = if !include_token && !full {
         let (full_hdr, full_hdr_spans) = header(true);
         let mut full_spans = shift(full_hdr_spans, clock.len());
         full_spans.extend(shift(delta_spans, clock.len() + full_hdr.len()));
+        let full_mat_span = delta_material_span
+            .map(|(s, e)| (s + clock.len() + full_hdr.len(), e + clock.len() + full_hdr.len()));
         (
             Some(format!("{clock}{full_hdr}{delta}{snapshot_text}")),
             full_spans,
+            full_mat_span,
         )
     } else {
-        (None, Vec::new())
+        (None, Vec::new(), None)
     };
     Ok(CoreAssembly {
         text,
@@ -1628,6 +1702,8 @@ fn assemble_core(
         },
         instruction_spans,
         full_instruction_spans,
+        material_span,
+        full_material_span,
         recalled,
         recall_block,
         layers,
@@ -1692,11 +1768,12 @@ pub(crate) fn assemble_wake(
         req.prebuilt,
         &conv,
         &delivery,
+        Some(record),
         req.include_token,
         true,
         req.include_token,
         req.snapshot,
-        req.memory_store.map(RecallStore::Turn),
+        req.memory_store,
         true,
     ) {
         Ok(out) => out,
@@ -1755,6 +1832,8 @@ pub(crate) fn assemble_wake(
         history_slot: out.history_slot,
         instruction_spans: out.instruction_spans,
         full_instruction_spans: out.full_instruction_spans,
+        material_span: out.material_span,
+        full_material_span: out.full_material_span,
         recalled: out.recalled,
         recall_block: out.recall_block,
         layers: out.layers,
@@ -1808,11 +1887,12 @@ pub(crate) fn reassemble_full_for_audit(
         prebuilt,
         &conv,
         &delivery,
+        Some(record),
         false,
         true,
         false,
         &snapshot,
-        memory_store.map(RecallStore::Turn),
+        memory_store,
         false,
     ) {
         Ok(out) => out,
@@ -1843,6 +1923,8 @@ pub(crate) fn reassemble_full_for_audit(
         history_slot: out.history_slot,
         instruction_spans: out.instruction_spans,
         full_instruction_spans: out.full_instruction_spans,
+        material_span: out.material_span,
+        full_material_span: out.full_material_span,
         recalled: out.recalled,
         recall_block: out.recall_block,
         layers: out.layers,
@@ -1906,14 +1988,12 @@ pub(crate) fn preview_wake(req: &WakePreviewRequest<'_>) -> Result<AssembledWake
         req.prebuilt,
         conv,
         &delivery,
+        Some(&record),
         req.include_token,
         req.redact_model_view,
         req.redact_model_view,
         req.snapshot,
-        req.recall_store.as_ref().map(|s| match s {
-            RecallStore::Turn(t) => RecallStore::Turn(t),
-            RecallStore::Borrowed(b) => RecallStore::Borrowed(b),
-        }),
+        req.recall_store,
         false,
     )?;
     let alerted = empty_protected(&out.layers, req.key, &out.delivery_cfg);
@@ -1926,6 +2006,8 @@ pub(crate) fn preview_wake(req: &WakePreviewRequest<'_>) -> Result<AssembledWake
         history_slot: out.history_slot,
         instruction_spans: out.instruction_spans,
         full_instruction_spans: out.full_instruction_spans,
+        material_span: out.material_span,
+        full_material_span: out.full_material_span,
         recalled: out.recalled,
         recall_block: out.recall_block,
         layers: out.layers,
@@ -1941,26 +2023,16 @@ pub(crate) fn preview_wake(req: &WakePreviewRequest<'_>) -> Result<AssembledWake
 }
 
 /// Render the recall block that the next wake would inject for `st` using the shared assembler
-/// budgets and held-memory rules, without granting receipts or counting search hits.
-#[cfg(test)]
+/// budgets and held-memory rules, without holding a `MemoryStore` across dense inference,
+/// granting receipts, or counting search hits.
 pub(crate) fn preview_recall_block(
     context: &RuntimeContext,
     cfg: &Value,
     st: &Value,
     key: &str,
 ) -> String {
-    preview_recall_block_inner(context, cfg, st, key, None)
-}
-
-/// Render the recall block using an already-opened `MemoryStore`.
-pub(crate) fn preview_recall_block_with_store(
-    context: &RuntimeContext,
-    cfg: &Value,
-    store: &crate::memory::MemoryStore,
-    st: &Value,
-    key: &str,
-) -> String {
-    preview_recall_block_inner(context, cfg, st, key, Some(RecallStore::Borrowed(store)))
+    let turn_store = crate::harness::TurnMemoryStore::new();
+    preview_recall_block_inner(context, cfg, st, key, Some(&turn_store))
 }
 
 fn preview_recall_block_inner(
@@ -1968,7 +2040,7 @@ fn preview_recall_block_inner(
     cfg: &Value,
     st: &Value,
     key: &str,
-    recall_store: Option<RecallStore<'_>>,
+    recall_store: Option<&crate::harness::TurnMemoryStore>,
 ) -> String {
     struct EmptyWakeSnapshot;
     impl WakeSnapshot for EmptyWakeSnapshot {

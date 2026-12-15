@@ -73,6 +73,7 @@ pub struct DenseModel {
     runner: Arc<ModelRunner>,
 }
 
+/// Reason a dense query or model dispatch could not complete within the Wake contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DenseUnavailableReason {
     Busy,
@@ -80,6 +81,7 @@ pub enum DenseUnavailableReason {
     Unavailable,
 }
 
+/// Outcome of encoding a batch of memories outside the restore gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchEncodeResult {
     Encoded {

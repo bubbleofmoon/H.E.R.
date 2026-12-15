@@ -254,10 +254,22 @@ pub(crate) fn available_with_view(
     view: &Value,
     links: &[Anchor],
 ) -> Result<Vec<Anchor>, String> {
+    available_with_view_within(context, key, view, links, None)
+}
+
+/// Deadline-bounded anchor availability check against `conversations.db`.
+pub(crate) fn available_with_view_within(
+    context: &RuntimeContext,
+    key: &str,
+    view: &Value,
+    links: &[Anchor],
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<Anchor>, String> {
     if links.is_empty() {
         return Ok(Vec::new());
     }
-    let window = Reader::open(context, key, view)?.pinned(links)?;
+    let window = Reader::open_within(context, key, view, deadline)?
+        .pinned_within(links, deadline)?;
     Ok(visible_links(window))
 }
 

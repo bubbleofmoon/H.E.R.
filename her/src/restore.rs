@@ -454,6 +454,8 @@ pub(crate) fn writer_gate_shared(context: &RuntimeContext) -> Result<Option<File
     writer_gate_shared_within(context, Instant::now() + WRITER_RESTORE_WAIT)
 }
 
+/// Acquire the shared writer restore gate before opening `deadline`-bounded SQLite access,
+/// returning an error once `deadline` elapses while an exclusive restore holds the gate.
 pub(crate) fn writer_gate_shared_within(
     context: &RuntimeContext,
     deadline: Instant,

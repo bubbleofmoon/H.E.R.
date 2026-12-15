@@ -692,6 +692,32 @@ fn w2_bounded_worker_retains_permit_across_timeout_and_interrupts_batch() {
         StepOutcome::Completed
     );
 
+    // Empty batches (both recheck and initial) must return EmbeddingsDeferred when incarnation changed.
+    let empty_initial = crate::PendingEmbeddingBatch {
+        incarnation: old_inc_batch.clone(),
+        prev_last_id: 0,
+        recheck: false,
+        rows: Vec::new(),
+    };
+    let empty_recheck = crate::PendingEmbeddingBatch {
+        incarnation: old_inc_batch,
+        prev_last_id: 0,
+        recheck: true,
+        rows: Vec::new(),
+    };
+    assert_eq!(
+        mut_migrator
+            .publish_embedding_batch(&empty_initial, fp, Vec::new())
+            .unwrap(),
+        StepOutcome::EmbeddingsDeferred
+    );
+    assert_eq!(
+        mut_migrator
+            .publish_embedding_batch(&empty_recheck, fp, Vec::new())
+            .unwrap(),
+        StepOutcome::EmbeddingsDeferred
+    );
+
     // Expired deadline interrupts complete_hybrid_from_snapshot_within with DeadlineExceeded.
     let expired = Instant::now() - Duration::from_millis(1);
     let snap_after =

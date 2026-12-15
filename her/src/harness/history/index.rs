@@ -104,6 +104,7 @@ impl Slot {
         self,
         text: &str,
         spans: &mut Vec<(usize, usize)>,
+        material_span: Option<&mut Option<(usize, usize)>>,
         replacement: &str,
     ) -> Result<String, String> {
         let after = |start| {
@@ -118,9 +119,10 @@ impl Slot {
         {
             return Err("invalid history directory boundary".into());
         }
-        Ok(crate::model_view::transform_preserving_spans(
+        Ok(crate::model_view::transform_preserving_spans_and_material(
             text,
             spans,
+            material_span,
             |part| {
                 if part.len() < end {
                     return part.to_owned();

@@ -1778,13 +1778,26 @@ fn evaluate_gate2_decision(
 }
 
 /// Host-local replay ledger: prevents consuming the same audited `receipt_sha256_b64` across
-/// copied output directories on this host via an exclusive `create_new` marker before inference.
-/// Cross-host replay remains outside filesystem locks and requires coordinator receipt tracking.
+/// copied output directories anywhere on this host via an exclusive `create_new` marker before
+/// inference (`HER_GATE2_CONSUMED_DIR` overrides when isolated per-run ledgers are desired).
 fn resolve_consumed_ledger_dir(out_dir: &Path) -> Result<PathBuf, String> {
     if let Some(raw) = std::env::var_os("HER_GATE2_CONSUMED_DIR") {
         return resolve_existing_output_dir(Path::new(&raw));
     }
-    let default_dir = out_dir.parent().unwrap_or(out_dir).join(".gate2-consumed");
+    let _ = out_dir;
+    let host_root = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+    } else {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
+            })
+            .unwrap_or_else(std::env::temp_dir)
+    };
+    let default_dir = host_root.join("her-gate2-consumed");
     if fs::symlink_metadata(&default_dir).is_err() {
         fs::create_dir_all(&default_dir)
             .map_err(|e| format!("create Gate 2 consumed ledger dir: {e}"))?;
@@ -3247,6 +3260,21 @@ mod synthetic_tests {
         );
         assert_eq!(calls.get(), 0);
         assert!(!receipt.receipt_sha256_b64.is_empty());
+
+        // Without HER_GATE2_CONSUMED_DIR, unrelated parent directories resolve to one shared host ledger.
+        if std::env::var_os("HER_GATE2_CONSUMED_DIR").is_none() {
+            let parent_a = TempOutDir::new("parent-a");
+            let parent_b = TempOutDir::new("parent-b");
+            let out_a = parent_a.0.join("nested").join("gate2-out");
+            let out_b = parent_b.0.join("other").join("gate2-out");
+            fs::create_dir_all(&out_a).unwrap();
+            fs::create_dir_all(&out_b).unwrap();
+            assert_eq!(
+                resolve_consumed_ledger_dir(&out_a).unwrap(),
+                resolve_consumed_ledger_dir(&out_b).unwrap(),
+                "default Gate 2 consumed ledger must be host-shared across unrelated parent dirs"
+            );
+        }
     }
 
     #[test]

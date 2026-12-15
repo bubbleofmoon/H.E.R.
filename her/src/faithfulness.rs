@@ -1362,9 +1362,6 @@ pub(crate) fn evaluate_persona_with_fixtures(
         compact: compact.map(str::to_owned),
         names: names.to_vec(),
     });
-    let gate1_root = suite.root.path.clone();
-    #[cfg(not(test))]
-    let _ = &gate1_root;
     let observations = crate::harness::routes::block_on_shared(async move {
         let cases = (0..suite.corpus.scenarios.len()).map(|idx| {
             let suite = suite.clone();
@@ -1388,7 +1385,7 @@ pub(crate) fn evaluate_persona_with_fixtures(
 
     #[cfg(test)]
     {
-        let gate1 = crate::harness::routes::block_on_shared(run_gate1_scripted_suite(gate1_root))
+        let gate1 = crate::harness::routes::block_on_shared(run_gate1_scripted_suite())
             .map_err(|e| e.to_string())??;
         Ok(score_gate1_observations(thresholds, observations, gate1))
     }
@@ -1399,9 +1396,12 @@ pub(crate) fn evaluate_persona_with_fixtures(
 }
 
 #[cfg(test)]
-async fn run_gate1_scripted_suite(root_base: PathBuf) -> Result<Gate1Checks, String> {
+async fn run_gate1_scripted_suite() -> Result<Gate1Checks, String> {
     use crate::harness::history::lookup;
     use crate::harness::store::verbatim::read::{Availability, Detail, Reader};
+
+    let root_guard = EvalRootGuard::create()?;
+    let root_base = &root_guard.path;
 
     let mut checks = Gate1Checks {
         provenance: "scripted".into(),
@@ -1787,20 +1787,19 @@ async fn run_gate1_scripted_suite(root_base: PathBuf) -> Result<Gate1Checks, Str
             "unread": unread_items
         }))
         .ok_or_else(|| "invalid oracle conversation".to_string())?;
-        let view = crate::model_view::with_blacklist(&ctx_o, &cfg_o);
         let q = crate::prompt::build_wake_recall_query(
             &ctx_o,
             &conv,
             o_key,
             &crate::social_state::generation(&o_tok),
             crate::prompt::WakeInputMode::Conversation,
-            &view,
+            &cfg_o,
         );
         let mut wake_rec = crate::briefing_delivery::fresh(o_key, &o_tok);
         let wake = crate::briefing::assemble_wake(
             &crate::briefing::WakeRequest {
                 context: &ctx_o,
-                cfg: &view,
+                cfg: &cfg_o,
                 key: o_key,
                 sid: &crate::social_state::generation(&o_tok),
                 alert_epoch: &crate::social_state::generation(&o_tok),
@@ -1812,7 +1811,7 @@ async fn run_gate1_scripted_suite(root_base: PathBuf) -> Result<Gate1Checks, Str
                 include_token: false,
                 snapshot: &crate::briefing::PreviewWakeSnapshot {
                     context: &ctx_o,
-                    cfg: &view,
+                    cfg: &cfg_o,
                     conversation: Some(&conv),
                 },
                 memory_store: None,
@@ -1820,6 +1819,7 @@ async fn run_gate1_scripted_suite(root_base: PathBuf) -> Result<Gate1Checks, Str
             &mut wake_rec,
         )
         .map_err(|e| e.into_message())?;
+        let view = crate::model_view::with_blacklist(&ctx_o, &cfg_o);
         let visible = crate::model_view::strip_from_model_text(&wake.text, &view);
         Ok((q.sparse_query, q.dense_query, wake.recalled, visible, wake.recall_path))
     };
@@ -2727,8 +2727,7 @@ mod tests {
 
     #[test]
     fn gate1_multi_rotation_gap_controls_and_oracle_invariance() {
-        let root = EvalRootGuard::create().unwrap();
-        let checks = crate::harness::routes::block_on_shared(run_gate1_scripted_suite(root.path.clone()))
+        let checks = crate::harness::routes::block_on_shared(run_gate1_scripted_suite())
             .unwrap()
             .unwrap();
         assert_eq!(checks.provenance, "scripted");

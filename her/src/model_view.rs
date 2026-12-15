@@ -403,6 +403,41 @@ pub(crate) fn transform_preserving_spans(
     out
 }
 
+/// Apply `transform` to `text` while remapping verified static briefing `instruction_spans`
+/// and an optional dynamic Material block `material_span`.
+pub(crate) fn transform_preserving_spans_and_material(
+    text: &str,
+    spans: &mut Vec<(usize, usize)>,
+    material_span: Option<&mut Option<(usize, usize)>>,
+    transform: impl Fn(&str) -> String,
+) -> String {
+    let original_material = material_span
+        .as_deref()
+        .copied()
+        .flatten()
+        .filter(|&(start, end)| {
+            start < end
+                && end <= text.len()
+                && text.is_char_boundary(start)
+                && text.is_char_boundary(end)
+                && text[start..end].starts_with(crate::prompt::RECALL_HEADER)
+        });
+    let out = transform_preserving_spans(text, spans, &transform);
+    if let Some(slot) = material_span {
+        *slot = original_material.and_then(|(start, end)| {
+            let new_start = transform(&text[..start]).len();
+            let new_end = transform(&text[..end]).len();
+            (new_start < new_end
+                && new_end <= out.len()
+                && out.is_char_boundary(new_start)
+                && out.is_char_boundary(new_end)
+                && out[new_start..new_end].starts_with(crate::prompt::RECALL_HEADER))
+            .then_some((new_start, new_end))
+        });
+    }
+    out
+}
+
 /// The visible replacement for a configured literal in model-facing chat data.
 pub(crate) const REDACTION: &str = "【已隐藏】";
 

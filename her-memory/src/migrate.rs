@@ -90,6 +90,8 @@ impl MigrationPhase {
     }
 }
 
+/// Discrete progress status emitted by each migration worker step (`EmbeddingsDeferred` signals
+/// an incarnation mismatch or worker backoff requiring fresh preflight).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepOutcome {
     Progressed {
@@ -105,6 +107,7 @@ pub enum StepOutcome {
     Completed,
 }
 
+/// Snapshot of pending embedding rows bound to the database `incarnation` selected in phase 1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingEmbeddingBatch {
     pub incarnation: String,
@@ -456,12 +459,17 @@ impl<'a> MemoryMigrator<'a> {
             return Ok(StepOutcome::EmbeddingsUnavailable);
         };
         if batch.rows.is_empty() {
+            let mut incarnation_ok = true;
             if batch.recheck {
+                if crate::db_incarnation(self.conn)? != batch.incarnation {
+                    return Ok(StepOutcome::EmbeddingsDeferred);
+                }
                 return Ok(StepOutcome::Completed);
             }
             let now = now_ms();
             atomic(self.conn, |tx| {
                 if crate::db_incarnation(tx)? != batch.incarnation {
+                    incarnation_ok = false;
                     return Ok(());
                 }
                 tx.execute(
@@ -470,6 +478,9 @@ impl<'a> MemoryMigrator<'a> {
                 )?;
                 Ok(())
             })?;
+            if !incarnation_ok {
+                return Ok(StepOutcome::EmbeddingsDeferred);
+            }
             return Ok(StepOutcome::PhaseCompleted {
                 phase: MigrationPhase::Embeddings,
             });
