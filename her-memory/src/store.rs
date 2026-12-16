@@ -1078,13 +1078,38 @@ impl Reader<'_> {
 
     /// Revalidate visibility and expiration for `ids` preserving order, without counting hits.
     pub fn visible_hits_by_ids(&self, ids: &[i64], now_ms: i64) -> rusqlite::Result<Vec<Hit>> {
-        let mut hits =
-            super::visible_hits_by_ids(self.conn, &self.key, self.is_owner, ids, now_ms)?;
-        self.attach_provenance(&mut hits)?;
+        self.visible_hits_by_ids_within(ids, now_ms, None)
+    }
+
+    /// Revalidate visibility and expiration for `ids` preserving order under an optional deadline.
+    pub fn visible_hits_by_ids_within(
+        &self,
+        ids: &[i64],
+        now_ms: i64,
+        deadline: Option<std::time::Instant>,
+    ) -> rusqlite::Result<Vec<Hit>> {
+        let mut hits = super::visible_hits_by_ids_within(
+            self.conn,
+            &self.key,
+            self.is_owner,
+            ids,
+            now_ms,
+            deadline,
+        )?;
+        self.attach_provenance_within(&mut hits, deadline)?;
         Ok(hits)
     }
 
     pub(super) fn attach_provenance(&self, hits: &mut [Hit]) -> rusqlite::Result<()> {
+        self.attach_provenance_within(hits, None)
+    }
+
+    pub(super) fn attach_provenance_within(
+        &self,
+        hits: &mut [Hit],
+        deadline: Option<std::time::Instant>,
+    ) -> rusqlite::Result<()> {
+        super::check_sql_deadline(deadline)?;
         if !self.has_provenance || hits.is_empty() {
             return Ok(());
         }
@@ -1092,6 +1117,7 @@ impl Reader<'_> {
             "SELECT message_id, attributed_to FROM memory_provenance WHERE memory_id=?1",
         )?;
         for hit in hits {
+            super::check_sql_deadline(deadline)?;
             if let Some((message_id, attributed_to)) = stmt
                 .query_row([hit.id], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?

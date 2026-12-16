@@ -696,18 +696,25 @@ impl SqlDeadlineGuard {
                 let (lock, cvar) = &*state_bg;
                 let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 while !*done {
-                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                        timed_out_bg.store(true, Ordering::Release);
-                        handle.interrupt();
-                        break;
+                    let triggered = match deadline.checked_duration_since(Instant::now()) {
+                        None => true,
+                        Some(rem) => {
+                            let (guard, wait_res) = cvar
+                                .wait_timeout(done, rem)
+                                .unwrap_or_else(PoisonError::into_inner);
+                            done = guard;
+                            !*done && wait_res.timed_out()
+                        }
                     };
-                    let (guard, wait_res) = cvar
-                        .wait_timeout(done, rem)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    done = guard;
-                    if !*done && wait_res.timed_out() {
+                    if triggered {
                         timed_out_bg.store(true, Ordering::Release);
-                        handle.interrupt();
+                        while !*done {
+                            handle.interrupt();
+                            let (guard, _) = cvar
+                                .wait_timeout(done, Duration::from_millis(1))
+                                .unwrap_or_else(PoisonError::into_inner);
+                            done = guard;
+                        }
                         break;
                     }
                 }
@@ -739,6 +746,24 @@ impl SqlDeadlineGuard {
             let _ = join.join();
         }
     }
+}
+
+/// Run a single synchronous SQL closure under an active `SqlDeadlineGuard`, failing closed
+/// with `Err("memory wake budget expired")` if the deadline expires before or during execution.
+pub fn run_sql_within<T>(
+    conn: &Connection,
+    deadline: Instant,
+    f: impl FnOnce() -> T,
+) -> Result<T, &'static str> {
+    if Instant::now() >= deadline {
+        return Err("memory wake budget expired");
+    }
+    let guard = SqlDeadlineGuard::arm(conn, deadline)?;
+    let out = f();
+    if guard.finish() {
+        return Err("memory wake budget expired");
+    }
+    Ok(out)
 }
 
 impl Drop for SqlDeadlineGuard {

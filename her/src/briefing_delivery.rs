@@ -96,13 +96,15 @@ pub(crate) fn plan(record: &Value) -> WakePlan {
 }
 
 /// Filter `held` IDs read from `conversations.db` against `active_incarnation` so a memory-only
-/// restore never excludes colliding integer IDs from a replaced database.
+/// restore never excludes colliding integer IDs from a replaced database (legacy untagged IDs
+/// are also cleared when no matching incarnation proves their provenance).
 pub(crate) fn filter_held_for_incarnation(
     record: &Value,
     held: &mut Vec<i64>,
     active_incarnation: Option<&str>,
 ) {
     let Some(active) = active_incarnation else {
+        held.clear();
         return;
     };
     let generation = record["generation"].as_u64().unwrap_or(0);
@@ -126,16 +128,7 @@ pub(crate) fn filter_held_for_incarnation(
                     }
                 }
             }
-        } else if installed["memoryIncarnation"].is_null() {
-            // Legacy records without any recorded incarnation stay intact.
-            return;
         }
-    }
-    if installed["generation"].as_u64() == Some(generation)
-        && installed["memoryIncarnation"].is_null()
-        && record["confirmedIncarnations"].is_null()
-    {
-        return;
     }
     held.retain(|id| keep.contains(id));
 }
@@ -378,5 +371,29 @@ mod tests {
         assert_eq!(plan(&record).crisis_through_seq, 0, "undelivered pending seq must not advance plan");
         assert!(delivered(&mut record, "rpc-1", 1));
         assert_eq!(plan(&record).crisis_through_seq, 5, "delivery installs crisisThroughSeq");
+    }
+
+    #[test]
+    fn filter_held_for_incarnation_clears_untagged_legacy_and_mismatched_ids() {
+        let mut record = fresh("group:1", "epoch-1");
+        record["installed"] = json!({
+            "generation": 0,
+            "recalled": [11, 22],
+        });
+        record["confirmedGeneration"] = json!(0);
+        record["confirmedRecalled"] = json!([22, 33]);
+        let mut held = vec![11, 22, 33];
+        filter_held_for_incarnation(&record, &mut held, Some("inc-restored"));
+        assert!(held.is_empty(), "legacy untagged IDs must be cleared across active incarnation: {held:?}");
+
+        record["installed"]["memoryIncarnation"] = json!("inc-active");
+        record["confirmedIncarnations"] = json!({"inc-active": [33], "inc-old": [44]});
+        let mut active_held = vec![11, 22, 33, 44];
+        filter_held_for_incarnation(&record, &mut active_held, Some("inc-active"));
+        assert_eq!(active_held, vec![11, 22, 33]);
+
+        let mut unknown_db = vec![11, 22];
+        filter_held_for_incarnation(&record, &mut unknown_db, None);
+        assert!(unknown_db.is_empty());
     }
 }

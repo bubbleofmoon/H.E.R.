@@ -1282,6 +1282,19 @@ impl RuntimeContext {
             .map_err(|_| ConfigReadError::Unavailable(crate::settings::STORAGE_ERROR))
     }
 
+    /// Deadline-bounded variant of [`RuntimeContext::load_config_document`] for Wake reads.
+    pub(crate) fn load_config_document_within(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<Value, ConfigReadError> {
+        let document = self.read_config_document()?;
+        if !document.is_object() {
+            return Ok(document);
+        }
+        self.overlay_config_checked_within(document, deadline)
+            .map_err(|_| ConfigReadError::Unavailable(crate::settings::STORAGE_ERROR))
+    }
+
     fn read_config_document(&self) -> Result<Value, ConfigReadError> {
         let text = self
             .read_text(RuntimeArea::Config, "config.json")
@@ -1296,6 +1309,15 @@ impl RuntimeContext {
     /// bootstrap defaults after the corresponding settings have moved out of the file.
     pub(crate) fn overlay_config_checked(&self, mut file: Value) -> Result<Value, String> {
         crate::settings::overlay_checked(self, &mut file)?;
+        Ok(apply_settings_overlay(file))
+    }
+
+    pub(crate) fn overlay_config_checked_within(
+        &self,
+        mut file: Value,
+        deadline: std::time::Instant,
+    ) -> Result<Value, String> {
+        crate::settings::overlay_checked_within(self, &mut file, deadline)?;
         Ok(apply_settings_overlay(file))
     }
 

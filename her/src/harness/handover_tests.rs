@@ -770,6 +770,7 @@ impl Rig {
                 briefing: true,
                 history_slot: None,
                 material_span: None,
+                material_tracked: true,
                 instruction_spans: Vec::new(),
             },
         );
@@ -1092,6 +1093,7 @@ impl Rig {
                 briefing: true,
                 history_slot: Some(wake.history_slot),
                 material_span: wake.material_span,
+                material_tracked: true,
                 instruction_spans: wake.instruction_spans,
             }),
             wake_reason: Some("atMention".into()),
@@ -1190,6 +1192,7 @@ async fn history_index_replay_never_widens_its_budget_or_keeps_hidden_or_cleared
                 briefing: true,
                 history_slot: Some(slot),
                 material_span: wake.material_span,
+                material_tracked: true,
                 instruction_spans: wake.instruction_spans.clone(),
             },
         );

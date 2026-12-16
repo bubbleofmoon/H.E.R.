@@ -13,10 +13,11 @@ pub(crate) use fixture::{
     install_open_probe,
 };
 pub use her_memory::{
-    index_hint, search_error_message, ActiveMemoryRecord, AffinityAdminAction, CardEvidenceInput,
-    DigestCardWrite, DigestCursor, DigestMemorySupersession, EventSourceLink, ForgetError, Hit,
-    ImpressionCardEvidence, MemoryMigrator, MemoryStore, MigrationPhaseState, MigrationStatus,
-    NewDatedEvent, NewMemory, PersonCardDetail, StepOutcome, VerifiedMessage, VisibleCard,
+    index_hint_within, run_sql_within, search_error_message, ActiveMemoryRecord,
+    AffinityAdminAction, CardEvidenceInput, DigestCardWrite, DigestCursor, DigestMemorySupersession,
+    EventSourceLink, ForgetError, Hit, ImpressionCardEvidence, MemoryMigrator, MemoryStore,
+    MigrationPhaseState, MigrationStatus, NewDatedEvent, NewMemory, PersonCardDetail, StepOutcome,
+    VerifiedMessage, VisibleCard,
 };
 #[cfg(test)]
 pub use her_memory::{
@@ -541,6 +542,33 @@ fn memory_db_exists(context: &RuntimeContext) -> Result<bool, String> {
     path.try_exists().map_err(|e| e.to_string())
 }
 
+fn read_db_incarnation_readonly(ro: &Connection) -> Result<Option<String>, String> {
+    use rusqlite::OptionalExtension;
+    let version: i64 = ro
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if version > her_memory::SCHEMA_VERSION {
+        return Err("unsupported memory database version".to_string());
+    }
+    let has_meta: bool = ro
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_runtime_meta')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !has_meta {
+        return Ok(None);
+    }
+    ro.query_row(
+        "SELECT incarnation FROM memory_runtime_meta WHERE id = 1",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
 fn verify_batch_incarnation_readonly(
     context: &RuntimeContext,
     expected_incarnation: &str,
@@ -549,14 +577,7 @@ fn verify_batch_incarnation_readonly(
         return Ok(false);
     }
     let ro = open_read_only_for_runtime(context)?;
-    let version: i64 = ro
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    if version > her_memory::SCHEMA_VERSION {
-        return Err("unsupported memory database version".to_string());
-    }
-    let current_inc = her_memory::db_incarnation(&ro).map_err(|e| e.to_string())?;
-    Ok(current_inc == expected_incarnation)
+    Ok(read_db_incarnation_readonly(&ro)?.as_deref() == Some(expected_incarnation))
 }
 
 fn check_migration_stop(stop: &std::sync::atomic::AtomicBool) -> Result<(), String> {
@@ -636,6 +657,7 @@ fn run_migration_locked(
     background: bool,
 ) -> Result<MigrationStatus, String> {
     migration_permitted(context, stop)?;
+    let mut initial_incarnation: Option<String> = None;
     let precheck = if memory_db_exists(context)? {
         let _restore_gate = crate::restore::writer_gate_shared(context)?;
         let ro = open_read_only_for_runtime(context)?;
@@ -643,18 +665,32 @@ fn run_migration_locked(
         if check.user_version > her_memory::SCHEMA_VERSION {
             return Err("unsupported memory database version".to_string());
         }
+        initial_incarnation = read_db_incarnation_readonly(&ro)?;
         Some(check)
     } else {
         None
     };
     if precheck.as_ref().is_some_and(|prior| prior.needs_backup) {
         let _restore_gate = crate::restore::writer_gate_shared(context)?;
+        if let Some(ref inc) = initial_incarnation {
+            if !verify_batch_incarnation_readonly(context, inc)? {
+                return Err("memory database incarnation changed during migration".to_string());
+            }
+        }
         legacy_impressions::preflight_credentials_if_pending(context)?;
         migration_permitted(context, stop)?;
         let check = || migration_permitted(context, stop);
         let path = crate::backup::create_pre_migration_memory_backup(context, &check)?;
         migration_permitted(context, stop)?;
+        if let Some(ref inc) = initial_incarnation {
+            if !verify_batch_incarnation_readonly(context, inc)? {
+                return Err("memory database incarnation changed during migration".to_string());
+            }
+        }
         let conn = her_memory::prepare_connection(open_for_runtime_unlocked(context)?)?;
+        if initial_incarnation.is_none() {
+            initial_incarnation = Some(her_memory::db_incarnation(&conn).map_err(|e| e.to_string())?);
+        }
         let migrator = MemoryMigrator::new(&conn).map_err(|e| e.to_string())?;
         migrator
             .record_backup_path(&path.to_string_lossy())
@@ -688,7 +724,16 @@ fn run_migration_locked(
         }
         let phase1 = {
             let _restore_gate = crate::restore::writer_gate_shared(context)?;
+            if let Some(ref inc) = initial_incarnation {
+                if !verify_batch_incarnation_readonly(context, inc)? {
+                    return Err("memory database incarnation changed during migration".to_string());
+                }
+            }
             let conn = her_memory::prepare_connection(open_for_runtime_unlocked(context)?)?;
+            if initial_incarnation.is_none() {
+                initial_incarnation =
+                    Some(her_memory::db_incarnation(&conn).map_err(|e| e.to_string())?);
+            }
             let mut migrator = MemoryMigrator::new(&conn)
                 .map_err(|e| e.to_string())?
                 .with_model_resources(std::sync::Arc::clone(&resources))
@@ -705,7 +750,7 @@ fn run_migration_locked(
                 if batch.rows.is_empty() {
                     let _restore_gate = crate::restore::writer_gate_shared(context)?;
                     if !verify_batch_incarnation_readonly(context, &batch.incarnation)? {
-                        StepOutcome::EmbeddingsDeferred
+                        StepOutcome::IncarnationMismatch
                     } else {
                         let conn =
                             her_memory::prepare_connection(open_for_runtime_unlocked(context)?)?;
@@ -735,7 +780,7 @@ fn run_migration_locked(
                             // before opening read-write or modifying schema/metadata, then publish.
                             let _restore_gate = crate::restore::writer_gate_shared(context)?;
                             if !verify_batch_incarnation_readonly(context, &batch.incarnation)? {
-                                StepOutcome::EmbeddingsDeferred
+                                StepOutcome::IncarnationMismatch
                             } else {
                                 let conn = her_memory::prepare_connection(
                                     open_for_runtime_unlocked(context)?,
@@ -755,7 +800,7 @@ fn run_migration_locked(
                         her_memory::BatchEncodeResult::Unavailable => {
                             let _restore_gate = crate::restore::writer_gate_shared(context)?;
                             if !verify_batch_incarnation_readonly(context, &batch.incarnation)? {
-                                StepOutcome::EmbeddingsDeferred
+                                StepOutcome::IncarnationMismatch
                             } else {
                                 let conn = her_memory::prepare_connection(
                                     open_for_runtime_unlocked(context)?,
@@ -777,6 +822,9 @@ fn run_migration_locked(
         };
         match outcome {
             StepOutcome::Completed => break,
+            StepOutcome::IncarnationMismatch => {
+                return Err("memory database incarnation changed during migration".to_string());
+            }
             StepOutcome::EmbeddingsDeferred => {
                 deferred_spins += 1;
                 if deferred_spins >= 16 {
@@ -1589,6 +1637,86 @@ mod tests {
         assert!(
             !recorded.is_empty() && recorded.iter().all(|p| p == &outside_res),
             "migration must resolve model files via ShadowCapture.model_resources: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn migration_aborts_cleanly_without_mutating_replaced_legacy_db_on_incarnation_change() {
+        let (root, context) = isolated_fixture();
+        // Prepare an empty runtime DB with runtime metadata, then swap it for a fresh unmigrated
+        // legacy DB right when Phase 2 inference runs.
+        let store = open_store(&context, &Value::Null).unwrap();
+        store
+            .for_reader("private:7002")
+            .write_message(
+                VerifiedMessage {
+                    id: "inc-swap-1",
+                    text: "旧库在迁移批次之间被离线替换的保护测试",
+                    author_id: "7002",
+                    position: (1, 1),
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        drop(store);
+
+        let replacement = root.0.join("replacement-legacy.db");
+        {
+            let legacy_conn = Connection::open(&replacement).unwrap();
+            legacy_conn
+                .execute_batch(include_str!("../../her-memory/spec/memory-schema.sql"))
+                .unwrap();
+            legacy_conn
+                .execute(
+                    "INSERT INTO memory(owner_type,owner_id,scope,kind,content,source,created_at,last_used_at)
+                     VALUES('session','private:7002','private','fact','未迁移备份副本','legacy',1,1)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let db_path = context.data_dir().join("memory.db");
+        let rep_clone = replacement.clone();
+        let db_clone = db_path.clone();
+        let swapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let swapped_flag = std::sync::Arc::clone(&swapped);
+        let _probe = install_fixture_embeddings(&context, Box::new(move |texts: &[String]| {
+            if !swapped_flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                for side in ["memory.db-wal", "memory.db-shm"] {
+                    let p = db_clone.with_file_name(side);
+                    let _ = std::fs::remove_file(&p);
+                }
+                std::fs::copy(&rep_clone, &db_clone).unwrap();
+            }
+            Some(vec![vec![1.0; 384]; texts.len()])
+        }));
+
+        // First mark provenance/migration up to embeddings so select_embedding_batch yields a batch
+        // and triggers the Phase 2 swap hook.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let err = run_migration_once(&context, &stop, None).unwrap_err();
+        assert!(
+            err.contains("incarnation changed"),
+            "replaced DB must fail with incarnation change error, got: {err}"
+        );
+        assert!(swapped.load(std::sync::atomic::Ordering::Acquire));
+
+        let ro = open_read_only_for_runtime(&context).unwrap();
+        let has_migration_table: bool = ro
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_migration_state')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !has_migration_table,
+            "replaced legacy DB must not have memory_migration_state written before fresh precheck/backup"
+        );
+        assert!(
+            !verify_batch_incarnation_readonly(&context, "any-old-inc").unwrap(),
+            "readonly incarnation check on DB without memory_runtime_meta must return false instead of write error"
         );
     }
 }

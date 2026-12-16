@@ -156,7 +156,13 @@ impl<'a> Reader<'a> {
         if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
             return Err("wake briefing read budget expired".into());
         }
-        let credentials = Credentials::load(context)?;
+        let credentials = match deadline {
+            Some(dl) => Credentials::load_within(context, dl)?,
+            None => Credentials::load(context)?,
+        };
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".into());
+        }
         let conn = match deadline {
             Some(dl) => super::super::Store::open_read_only_within(context, dl)?
                 .and_then(|c| {
@@ -234,7 +240,7 @@ impl<'a> Reader<'a> {
         let res = (|| {
             let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR.to_string())?;
             let bounds = Bounds::load(&tx, self.key).map_err(|_| STORAGE_ERROR.to_string())?;
-            self.pinned_window(&tx, &bounds, links)
+            self.pinned_window_within(&tx, &bounds, links, deadline)
         })();
         if guard.is_some_and(her_memory::SqlDeadlineGuard::finish)
             || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
@@ -286,6 +292,19 @@ impl<'a> Reader<'a> {
         bounds: &Bounds,
         links: &[Anchor],
     ) -> Result<Window, String> {
+        self.pinned_window_within(tx, bounds, links, None)
+    }
+
+    fn pinned_window_within(
+        &self,
+        tx: &Connection,
+        bounds: &Bounds,
+        links: &[Anchor],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Window, String> {
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".into());
+        }
         let mut window = Window {
             earliest: bounds.earliest,
             ..Default::default()
@@ -296,6 +315,9 @@ impl<'a> Reader<'a> {
             ))
             .map_err(|_| STORAGE_ERROR)?;
         for link in links {
+            if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                return Err("wake briefing read budget expired".into());
+            }
             let row = stmt
                 .query_row(
                     params![self.key, link.seq, link.source, link.at_ms],

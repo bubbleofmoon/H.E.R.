@@ -161,9 +161,18 @@ fn retained_text(setting: &Setting, document: &Value) -> bool {
 }
 
 pub(crate) fn overlay_checked(context: &RuntimeContext, document: &mut Value) -> Result<(), String> {
+    overlay_checked_within(context, document, std::time::Instant::now() + WAL_SWITCH_WAIT)
+}
+
+/// Deadline-bounded variant of [`overlay_checked`] that aborts before waiting on `WAL_SWITCH_WAIT`.
+pub(crate) fn overlay_checked_within(
+    context: &RuntimeContext,
+    document: &mut Value,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
     let retained: Vec<_> = registry().filter(|s| retained_text(s, document)).collect();
     let (values, snowluma, hashes) = read_store_snapshot_until(
-        context, std::time::Instant::now() + WAL_SWITCH_WAIT, |conn| {
+        context, deadline, |conn| {
             migration::require_live_store(context, document, conn).map_err(InspectError::Fatal)?;
             match conn {
                 None => Ok((Vec::new(), Vec::new(), Vec::new())),
@@ -1761,18 +1770,42 @@ pub(crate) fn stored_secrets(context: &RuntimeContext) -> Result<Vec<String>, St
 pub(crate) fn route_redaction_material(
     context: &RuntimeContext,
 ) -> Result<(Vec<String>, Vec<(usize, String)>), String> {
+    route_redaction_material_within(context, std::time::Instant::now() + WAL_SWITCH_WAIT)
+}
+
+/// Deadline-bounded sibling of [`route_redaction_material`] used by Wake Briefing verbatim reads.
+pub(crate) fn route_redaction_material_within(
+    context: &RuntimeContext,
+    deadline: std::time::Instant,
+) -> Result<(Vec<String>, Vec<(usize, String)>), String> {
+    if std::time::Instant::now() >= deadline {
+        return Err("wake briefing read budget expired".to_string());
+    }
     let disk_key = read_harness_key(context)?;
-    read_store(context, |conn| match conn {
+    if std::time::Instant::now() >= deadline {
+        return Err("wake briefing read budget expired".to_string());
+    }
+    read_store_until(context, deadline, |conn| match conn {
         None => {
             let mut keys = Vec::new();
             keys.extend(disk_key.clone());
             Ok((keys, Vec::new()))
         }
-        Some(conn) => read_snapshot_tx(conn, |tx| {
-            let (keys, _) = collect_known_secrets_and_hashes(tx, disk_key.as_deref())?;
-            let hashes = read_known_secret_hashes(tx)?;
-            Ok((keys, hashes))
-        }),
+        Some(conn) => {
+            let guard = her_memory::SqlDeadlineGuard::arm(conn, deadline)
+                .map_err(|msg| InspectError::Fatal(msg.to_string()))?;
+            let res = read_snapshot_tx(conn, |tx| {
+                let (keys, _) = collect_known_secrets_and_hashes(tx, disk_key.as_deref())?;
+                let hashes = read_known_secret_hashes(tx)?;
+                Ok((keys, hashes))
+            });
+            if guard.finish() {
+                return Err(InspectError::Fatal(
+                    "wake briefing read budget expired".to_string(),
+                ));
+            }
+            res
+        }
     })
 }
 

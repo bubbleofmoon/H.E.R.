@@ -91,7 +91,8 @@ impl MigrationPhase {
 }
 
 /// Discrete progress status emitted by each migration worker step (`EmbeddingsDeferred` signals
-/// an incarnation mismatch or worker backoff requiring fresh preflight).
+/// worker contention backoff, while `IncarnationMismatch` signals database replacement requiring
+/// fresh precheck/backup from the top).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepOutcome {
     Progressed {
@@ -103,6 +104,7 @@ pub enum StepOutcome {
         phase: MigrationPhase,
     },
     EmbeddingsDeferred,
+    IncarnationMismatch,
     EmbeddingsUnavailable,
     Completed,
 }
@@ -462,7 +464,7 @@ impl<'a> MemoryMigrator<'a> {
             let mut incarnation_ok = true;
             if batch.recheck {
                 if crate::db_incarnation(self.conn)? != batch.incarnation {
-                    return Ok(StepOutcome::EmbeddingsDeferred);
+                    return Ok(StepOutcome::IncarnationMismatch);
                 }
                 return Ok(StepOutcome::Completed);
             }
@@ -479,7 +481,7 @@ impl<'a> MemoryMigrator<'a> {
                 Ok(())
             })?;
             if !incarnation_ok {
-                return Ok(StepOutcome::EmbeddingsDeferred);
+                return Ok(StepOutcome::IncarnationMismatch);
             }
             return Ok(StepOutcome::PhaseCompleted {
                 phase: MigrationPhase::Embeddings,
@@ -540,7 +542,7 @@ impl<'a> MemoryMigrator<'a> {
             Ok(())
         })?;
         if !incarnation_ok {
-            return Ok(StepOutcome::EmbeddingsDeferred);
+            return Ok(StepOutcome::IncarnationMismatch);
         }
         Ok(StepOutcome::Progressed {
             phase: MigrationPhase::Embeddings,
@@ -572,7 +574,7 @@ impl<'a> MemoryMigrator<'a> {
             Ok(())
         })?;
         if !incarnation_ok {
-            return Ok(StepOutcome::EmbeddingsDeferred);
+            return Ok(StepOutcome::IncarnationMismatch);
         }
         if batch.recheck {
             Ok(StepOutcome::Completed)

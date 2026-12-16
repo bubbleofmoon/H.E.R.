@@ -1777,6 +1777,64 @@ fn evaluate_gate2_decision(
     })
 }
 
+fn resolve_consumed_ledger_dir_at(default_dir: &Path) -> Result<PathBuf, String> {
+    if !default_dir.is_absolute() {
+        return Err(format!(
+            "consumed ledger directory must be absolute: {}",
+            default_dir.display()
+        ));
+    }
+    if default_dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "consumed ledger directory must not contain '..': {}",
+            default_dir.display()
+        ));
+    }
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok());
+    let repo_str = repo_root.as_ref().map(|p| p.to_string_lossy());
+    validate_canonical_output_path(&default_dir.to_string_lossy(), repo_str.as_deref())?;
+
+    // Reject symlinks or non-directory ancestors BEFORE creating any missing subdirectories.
+    let mut prefix = PathBuf::new();
+    for comp in default_dir.components() {
+        prefix.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "consumed ledger ancestor must be an ordinary directory (not a symlink): {}",
+                        prefix.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(format!(
+                    "inspect consumed ledger ancestor {}: {err}",
+                    prefix.display()
+                ));
+            }
+        }
+    }
+
+    if fs::symlink_metadata(default_dir).is_err() {
+        fs::create_dir_all(default_dir)
+            .map_err(|e| format!("create Gate 2 consumed ledger dir: {e}"))?;
+    }
+    resolve_existing_output_dir(default_dir)
+}
+
 /// Host-local replay ledger: prevents consuming the same audited `receipt_sha256_b64` across
 /// copied output directories anywhere on this host via an exclusive `create_new` marker before
 /// inference (`HER_GATE2_CONSUMED_DIR` overrides when isolated per-run ledgers are desired).
@@ -1798,11 +1856,7 @@ fn resolve_consumed_ledger_dir(out_dir: &Path) -> Result<PathBuf, String> {
             .unwrap_or_else(std::env::temp_dir)
     };
     let default_dir = host_root.join("her-gate2-consumed");
-    if fs::symlink_metadata(&default_dir).is_err() {
-        fs::create_dir_all(&default_dir)
-            .map_err(|e| format!("create Gate 2 consumed ledger dir: {e}"))?;
-    }
-    resolve_existing_output_dir(&default_dir)
+    resolve_consumed_ledger_dir_at(&default_dir)
 }
 
 fn claim_consumed_receipt(
@@ -2607,6 +2661,49 @@ mod synthetic_tests {
             std::env::temp_dir().join(format!("her-gate2-missing-{}", std::process::id()));
         let _ = fs::remove_dir_all(&missing);
         assert!(resolve_existing_output_dir(&missing).is_err());
+
+        // Consumed-ledger resolver must reject symlinked ancestors or protected paths BEFORE
+        // creating any target directory.
+        let root = TempOutDir::new("consumed-precheck");
+        assert!(
+            resolve_consumed_ledger_dir_at(&root.0.join("qqbot").join("her-gate2-consumed"))
+                .is_err()
+        );
+        assert!(!root.0.join("qqbot").exists());
+        assert!(resolve_consumed_ledger_dir_at(Path::new("relative/ledger")).is_err());
+        let file_ancestor = root.0.join("not-a-dir");
+        fs::write(&file_ancestor, b"x").unwrap();
+        assert!(resolve_consumed_ledger_dir_at(&file_ancestor.join("her-gate2-consumed")).is_err());
+
+        #[cfg(windows)]
+        let symlink_res: std::io::Result<()> = {
+            let real_dir = root.0.join("real-target");
+            fs::create_dir_all(&real_dir).unwrap();
+            let link_dir = root.0.join("link-ancestor");
+            std::os::windows::fs::symlink_dir(&real_dir, &link_dir)
+        };
+        #[cfg(not(windows))]
+        let symlink_res: std::io::Result<()> = {
+            let real_dir = root.0.join("real-target");
+            fs::create_dir_all(&real_dir).unwrap();
+            let link_dir = root.0.join("link-ancestor");
+            std::os::unix::fs::symlink(&real_dir, &link_dir)
+        };
+        if symlink_res.is_ok() {
+            let link_target = root.0.join("link-ancestor").join("her-gate2-consumed");
+            assert!(
+                resolve_consumed_ledger_dir_at(&link_target).is_err(),
+                "symlinked ancestor must be refused before create_dir_all"
+            );
+            assert!(
+                !root
+                    .0
+                    .join("real-target")
+                    .join("her-gate2-consumed")
+                    .exists(),
+                "must not create subdirectory through symlinked ancestor"
+            );
+        }
     }
 
     #[test]

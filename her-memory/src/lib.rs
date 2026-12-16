@@ -10,9 +10,9 @@ pub mod parity_clock;
 mod store;
 
 pub use dense::{
-    BatchEncodeResult, DenseModel, DenseModelSpec, DenseProbe, DenseUnavailableReason, EmbeddingFn,
-    FileStamp, ModelResources, PendingQueryEmbed, SemanticQuery, SqlDeadlineGuard,
-    MULTILINGUAL_E5_SMALL,
+    run_sql_within, BatchEncodeResult, DenseModel, DenseModelSpec, DenseProbe,
+    DenseUnavailableReason, EmbeddingFn, FileStamp, ModelResources, PendingQueryEmbed,
+    SemanticQuery, SqlDeadlineGuard, MULTILINGUAL_E5_SMALL,
 };
 pub use gate2::{load_gate2_thresholds_json, Gate2Thresholds};
 pub use migrate::{
@@ -699,19 +699,32 @@ fn visibility_filter(
     Ok((where_parts.join(" AND "), args))
 }
 
-/// Same visibility guarantees as `recall` for an explicit set of candidate `ids` without
-/// counting search hits, preserving the caller's ranking order.
-pub(crate) fn visible_hits_by_ids(
+pub(crate) fn check_sql_deadline(deadline: Option<std::time::Instant>) -> rusqlite::Result<()> {
+    if deadline.is_some_and(|limit_at| std::time::Instant::now() >= limit_at) {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// Deadline-aware variant of `visible_hits_by_ids` that aborts with `SQLITE_INTERRUPT` if the
+/// caller's wall-clock deadline has expired before or during execution.
+pub(crate) fn visible_hits_by_ids_within(
     conn: &Connection,
     reader_key: &str,
     is_owner: bool,
     ids: &[i64],
     now_ms: i64,
+    deadline: Option<std::time::Instant>,
 ) -> rusqlite::Result<Vec<Hit>> {
+    check_sql_deadline(deadline)?;
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     let (where_sql, args) = visibility_filter(conn, reader_key, is_owner, &[])?;
+    check_sql_deadline(deadline)?;
     let id_placeholders = vec!["?"; ids.len()].join(",");
     let sql = format!(
         "SELECT m.id, m.owner_id, m.scope, m.kind, m.subject, m.content,
@@ -734,6 +747,7 @@ pub(crate) fn visible_hits_by_ids(
     let mut by_id = std::collections::HashMap::new();
     let mapped = stmt.query_map(refs.as_slice(), read_row)?;
     for row in mapped {
+        check_sql_deadline(deadline)?;
         let hit = hit_from_row(row?, 0.0);
         by_id.insert(hit.id, hit);
     }
@@ -1237,6 +1251,21 @@ pub fn prepare_sparse_snapshot(
     config: &RecallConfig,
     with_fusion: bool,
 ) -> rusqlite::Result<SparseSnapshot> {
+    prepare_sparse_snapshot_within(reader, text, limit, exclude, config, with_fusion, None)
+}
+
+/// Deadline-aware variant of `prepare_sparse_snapshot` that checks `deadline` between SQL steps
+/// and pagination pages, failing closed with `SQLITE_INTERRUPT` if the wake budget expires.
+pub fn prepare_sparse_snapshot_within(
+    reader: &Reader<'_>,
+    text: &str,
+    limit: usize,
+    exclude: &[i64],
+    config: &RecallConfig,
+    with_fusion: bool,
+    deadline: Option<std::time::Instant>,
+) -> rusqlite::Result<SparseSnapshot> {
+    check_sql_deadline(deadline)?;
     let incarnation = db_incarnation(reader.conn)?;
     let limit = limit.min(config.max_items);
     if limit == 0 || text.chars().filter(|c| recall_counts(*c)).count() < config.min_shared_chars {
@@ -1266,11 +1295,19 @@ pub fn prepare_sparse_snapshot(
     };
     let mut sparse = if sparse_enabled {
         let fusion_depth = (with_fusion && dense_enabled).then_some(config.fusion_depth);
-        sparse_recall_candidates(reader, text, &excluded_sql, limit, fusion_depth, config)?
+        sparse_recall_candidates_within(
+            reader,
+            text,
+            &excluded_sql,
+            limit,
+            fusion_depth,
+            config,
+            deadline,
+        )?
     } else {
         SparseRecall::default()
     };
-    reader.attach_provenance(&mut sparse.fallback)?;
+    reader.attach_provenance_within(&mut sparse.fallback, deadline)?;
     Ok(SparseSnapshot {
         incarnation,
         eligible: true,
@@ -1501,6 +1538,21 @@ pub(crate) fn sparse_recall_candidates(
     fusion_depth: Option<usize>,
     config: &RecallConfig,
 ) -> rusqlite::Result<SparseRecall> {
+    sparse_recall_candidates_within(reader, text, excluded, limit, fusion_depth, config, None)
+}
+
+/// Deadline-aware variant of `sparse_recall_candidates` checking `deadline` before visibility
+/// resolution and every FTS pagination query.
+pub(crate) fn sparse_recall_candidates_within(
+    reader: &Reader<'_>,
+    text: &str,
+    excluded: &str,
+    limit: usize,
+    fusion_depth: Option<usize>,
+    config: &RecallConfig,
+    deadline: Option<std::time::Instant>,
+) -> rusqlite::Result<SparseRecall> {
+    check_sql_deadline(deadline)?;
     let target_depth = fusion_depth.map_or(limit, |fd| limit.max(fd));
     if target_depth == 0 {
         return Ok(SparseRecall::default());
@@ -1512,6 +1564,7 @@ pub(crate) fn sparse_recall_candidates(
         return Ok(SparseRecall::default());
     }
     let (where_sql, args) = visibility_filter(conn, reader_key, is_owner, &[])?;
+    check_sql_deadline(deadline)?;
     let sql = format!(
         "SELECT m.id, m.owner_id, m.scope, m.kind, m.subject, m.content,
                 bm25(memory_fts) AS rank, m.pinned, m.importance, m.hits, m.created_at,
@@ -1529,6 +1582,7 @@ pub(crate) fn sparse_recall_candidates(
     let mut scored: Vec<Hit> = Vec::new();
     let mut offset = 0usize;
     while offset < RECALL_MAX_CANDIDATES && scored.len() < target_depth {
+        check_sql_deadline(deadline)?;
         let offset_arg = offset as i64;
         let mut refs: Vec<&dyn ToSql> = vec![&expression as &dyn ToSql];
         for a in &args {
@@ -1924,8 +1978,20 @@ pub fn index_hint(
     exclude: &[String],
     max_terms: usize,
 ) -> rusqlite::Result<(i64, Vec<String>)> {
+    index_hint_within(reader, exclude, max_terms, None)
+}
+
+/// Deadline-aware variant of `index_hint` checking `deadline` before each query.
+pub fn index_hint_within(
+    reader: &Reader<'_>,
+    exclude: &[String],
+    max_terms: usize,
+    deadline: Option<std::time::Instant>,
+) -> rusqlite::Result<(i64, Vec<String>)> {
+    check_sql_deadline(deadline)?;
     let (conn, reader_key, is_owner) = (reader.conn, reader.key.as_str(), reader.is_owner);
     let scope = resolve_reader_scope(conn, reader_key, is_owner)?;
+    check_sql_deadline(deadline)?;
     let mut where_parts: Vec<String> = vec!["archived = 0".to_string()];
     let mut args: Vec<String> = Vec::new();
     if !scope.allow_all {
@@ -1954,6 +2020,7 @@ pub fn index_hint(
     let raw_terms: Vec<Option<String>> = stmt
         .query_map(refs.as_slice(), |r| r.get::<_, Option<String>>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    check_sql_deadline(deadline)?;
     let terms: Vec<String> = raw_terms
         .into_iter()
         .flatten()
@@ -4194,5 +4261,42 @@ mod tests {
         assert!(!super::has_qualifying_sparse_terms("你好 谢谢 请问"));
         assert!(super::has_qualifying_sparse_terms("咖啡烘焙"));
         assert!(super::has_qualifying_sparse_terms("rust benchmark"));
+    }
+
+    #[test]
+    fn sql_deadline_guard_interrupts_subsequent_statements_after_expiry_and_within_aborts() {
+        let conn = fts_fixture("咖啡烘焙实验记录");
+        let expired = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(5))
+            .unwrap();
+        let reader = reader_for(&conn, "group:101", false);
+        assert!(matches!(
+            super::prepare_sparse_snapshot_within(
+                &reader,
+                "咖啡烘焙",
+                5,
+                &[],
+                &RecallConfig::default(),
+                false,
+                Some(expired),
+            ),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::OperationInterrupted
+        ));
+        assert!(matches!(
+            super::index_hint_within(&reader, &[], 8, Some(expired)),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::OperationInterrupted
+        ));
+
+        // Arm a tight deadline across a multi-statement closure: once statement 1 expires,
+        // statement 2 inside the same guard must also be interrupted rather than succeeding.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(15);
+        let err = super::run_sql_within(&conn, deadline, || {
+            let _ = conn.query_row("SELECT COUNT(*) FROM memory", [], |r| r.get::<_, i64>(0));
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            conn.query_row("SELECT COUNT(*) FROM memory", [], |r| r.get::<_, i64>(0))
+        });
+        assert!(err.is_err());
     }
 }

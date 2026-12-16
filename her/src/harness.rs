@@ -179,6 +179,8 @@ pub(crate) enum PromptSource {
         history_slot: Option<history::index::Slot>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         material_span: Option<(usize, usize)>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        material_tracked: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         instruction_spans: Vec<(usize, usize)>,
     },
@@ -198,6 +200,12 @@ fn bridge_user_message(mut message: ChatMessage, source: &PromptSource) -> ChatM
 
 const RECALL_FOOTER_END_MARKER: &str = "切勿直接回答记不清）";
 
+fn snapshot_prefix_end(text: &str) -> usize {
+    text.find("\n\n【本次消息快照】\n")
+        .or_else(|| text.find("【本次消息快照】\n"))
+        .unwrap_or(text.len())
+}
+
 /// Replace the Wake `RECALL_HEADER` Material block inside rendered user prompt text and shift
 /// `material_span` plus any subsequent `instruction_spans` offsets when span metadata is supplied.
 pub(super) fn replace_material_in_text(
@@ -216,8 +224,10 @@ pub(super) fn replace_material_in_text(
     let (start, end) = if let Some((s, e)) = valid_span {
         (s, e)
     } else {
-        let start = text.find(crate::prompt::RECALL_HEADER)?;
-        let rest = &text[start..];
+        // Never match literal recall headers inside user snapshot payloads on untracked prompts.
+        let prefix_end = snapshot_prefix_end(text);
+        let start = text[..prefix_end].find(crate::prompt::RECALL_HEADER)?;
+        let rest = &text[start..prefix_end];
         let footer_end = [
             crate::prompt::RECALL_FOOTER_EXACT,
             crate::prompt::RECALL_FOOTER_SPARSE_ONLY,
@@ -231,16 +241,15 @@ pub(super) fn replace_material_in_text(
         });
         let end = match footer_end {
             Some(rel_end) => {
-                let mut end = start + rel_end;
-                if text[end..].starts_with("\n\n") {
+                let mut end = (start + rel_end).min(prefix_end);
+                if end + 2 <= prefix_end && text[end..].starts_with("\n\n") {
                     end += 2;
-                } else if text[end..].starts_with('\n') {
+                } else if end < prefix_end && text[end..].starts_with('\n') {
                     end += 1;
                 }
                 end
             }
-            None if replacement.is_empty() => text.len(),
-            None => return None,
+            None => prefix_end,
         };
         (start, end)
     };
@@ -268,21 +277,34 @@ pub(super) fn replace_material_in_text(
 }
 
 fn message_has_material(message: &ChatMessage) -> bool {
-    let parts = message.content.iter();
-    let has_chat_material = parts.clone().last().is_some_and(|part| match part {
-        ContentPart::Custom(meta) if meta.typ() == Some(PROMPT_SOURCE_TYPE) => {
-            matches!(
-                serde_json::from_value::<PromptSource>(meta.data["source"].clone()),
-                Ok(PromptSource::Chat(p)) if !p.material.is_empty()
-            )
+    if let Some(ContentPart::Custom(meta)) = message.content.iter().last() {
+        if meta.typ() == Some(PROMPT_SOURCE_TYPE) {
+            if let Ok(source) = serde_json::from_value::<PromptSource>(meta.data["source"].clone())
+            {
+                match source {
+                    PromptSource::Chat(p) => return !p.material.is_empty(),
+                    PromptSource::Rendered {
+                        material_tracked: true,
+                        material_span,
+                        ..
+                    } => return material_span.is_some(),
+                    PromptSource::Rendered {
+                        material_tracked: false,
+                        material_span,
+                        ..
+                    } => {
+                        if material_span.is_some() {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
-        _ => false,
-    });
-    has_chat_material
-        || message
-            .content
-            .first_text()
-            .is_some_and(|t| t.contains(crate::prompt::RECALL_HEADER))
+    }
+    message
+        .content
+        .first_text()
+        .is_some_and(|t| t[..snapshot_prefix_end(t)].contains(crate::prompt::RECALL_HEADER))
 }
 
 /// Replace or strip the recalled Material block in a `ChatMessage` (covering both structured
@@ -308,6 +330,13 @@ pub(super) fn replace_material_in_message(message: &mut ChatMessage, replacement
                             message.content = parts.into();
                         }
                         return changed;
+                    }
+                    PromptSource::Rendered {
+                        material_tracked: true,
+                        material_span: None,
+                        ..
+                    } => {
+                        return false;
                     }
                     PromptSource::Rendered {
                         material_span,
@@ -476,15 +505,31 @@ fn filter_replay_material(
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
         memory_store
             .with_store_within(context, &view, deadline, |store| {
-                let inc = store.incarnation().ok();
+                let inc = crate::memory::run_sql_within(store.conn(), deadline, || {
+                    store.incarnation().ok()
+                })
+                .ok()
+                .flatten()?;
                 let reader = store.for_reader(&request.conversation);
-                let hits = reader.visible_hits_by_ids(&all_ids, now).unwrap_or_default();
-                let hint = crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()));
+                let hits = crate::memory::run_sql_within(store.conn(), deadline, || {
+                    reader
+                        .visible_hits_by_ids_within(&all_ids, now, Some(deadline))
+                        .ok()
+                })
+                .ok()
+                .flatten()?;
+                let hint = crate::memory::run_sql_within(store.conn(), deadline, || {
+                    crate::memory::index_hint_within(&reader, &[], 8, Some(deadline)).ok()
+                })
+                .ok()
+                .flatten()?;
                 let map: std::collections::HashMap<i64, her_memory::Hit> =
                     hits.into_iter().map(|h| (h.id, h)).collect();
-                (map, hint, inc)
+                Some((map, hint, Some(inc)))
             })
-            .unwrap_or_default()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| (std::collections::HashMap::new(), (0, Vec::new()), None))
     };
     let budgets = crate::briefing::Budgets::from_cfg(&view);
     for round in &mut history.rounds {
@@ -587,10 +632,24 @@ fn revalidate_all_material(
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
         memory_store
             .with_store_within(context, projection_view, deadline, |store| {
-                let inc = store.incarnation().ok()?;
+                let inc = crate::memory::run_sql_within(store.conn(), deadline, || {
+                    store.incarnation().ok()
+                })
+                .ok()
+                .flatten()?;
                 let reader = store.for_reader(&request.conversation);
-                let hits = reader.visible_hits_by_ids(&all_ids, now).unwrap_or_default();
-                let hint = crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()));
+                let hits = crate::memory::run_sql_within(store.conn(), deadline, || {
+                    reader
+                        .visible_hits_by_ids_within(&all_ids, now, Some(deadline))
+                        .ok()
+                })
+                .ok()
+                .flatten()?;
+                let hint = crate::memory::run_sql_within(store.conn(), deadline, || {
+                    crate::memory::index_hint_within(&reader, &[], 8, Some(deadline)).ok()
+                })
+                .ok()
+                .flatten()?;
                 let map: std::collections::HashMap<i64, her_memory::Hit> =
                     hits.into_iter().map(|h| (h.id, h)).collect();
                 Some((map, hint, inc))
@@ -1941,6 +2000,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                             history_slot: *history_slot,
                             briefing: *briefing,
                             material_span: full_material_span,
+                            material_tracked: true,
                             instruction_spans: full_spans.to_vec(),
                         },
                         PromptSource::Chat(chat) => PromptSource::Chat(chat.clone()),
@@ -2111,6 +2171,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                                 briefing: true,
                                 history_slot: Some(wake.history_slot),
                                 material_span: mat_span,
+                                material_tracked: true,
                                 instruction_spans: spans,
                             },
                         );
@@ -3196,7 +3257,7 @@ mod tests {
             ),
             bridge_user_message(
                 ChatMessage::user("【别像客服】D\n\nSH"),
-                &PromptSource::Rendered { snapshot: false, briefing: false, history_slot: None, material_span: None, instruction_spans: Vec::new() },
+                &PromptSource::Rendered { snapshot: false, briefing: false, history_slot: None, material_span: None, material_tracked: false, instruction_spans: Vec::new() },
             ),
             ChatMessage::assistant("a鲸鱼b"),
         ];
@@ -3544,7 +3605,7 @@ mod tests {
         // PromptSource::Rendered { snapshot: false } preserves "\n\n" in role_prefix while stripping blacklist terms.
         let rendered_msg = bridge_user_message(
             ChatMessage::user("role_prefix\n\nBLACKLISTED"),
-            &PromptSource::Rendered { snapshot: false, briefing: false, history_slot: None, material_span: None, instruction_spans: Vec::new() },
+            &PromptSource::Rendered { snapshot: false, briefing: false, history_slot: None, material_span: None, material_tracked: false, instruction_spans: Vec::new() },
         );
         let filtered = filter_model_messages(&context, vec![rendered_msg]).unwrap();
         let text = filtered[0].content.joined_texts().unwrap_or_default();
@@ -3652,7 +3713,7 @@ mod tests {
         let context = RuntimeContext::from_root(&root).unwrap();
         let msg = bridge_user_message(
             ChatMessage::user("header CFGSECRET\n【本次消息快照】\n12345 CFGSECRET"),
-            &PromptSource::Rendered { snapshot: true, briefing: true, history_slot: None, material_span: None, instruction_spans: Vec::new() },
+            &PromptSource::Rendered { snapshot: true, briefing: true, history_slot: None, material_span: None, material_tracked: true, instruction_spans: Vec::new() },
         );
         let filtered = filter_model_messages(&context, vec![msg]).unwrap();
         let text = filtered[0].content.joined_texts().unwrap_or_default();
@@ -3714,6 +3775,7 @@ mod tests {
                 briefing: true,
                 history_slot: None,
                 material_span: None,
+                material_tracked: true,
                 instruction_spans: spans,
             },
         );
@@ -3770,6 +3832,7 @@ mod tests {
                 briefing: true,
                 history_slot: None,
                 material_span: None,
+                material_tracked: true,
                 instruction_spans: vec![(start, end)],
             },
         );
@@ -3780,6 +3843,7 @@ mod tests {
                 briefing: true,
                 history_slot: None,
                 material_span: None,
+                material_tracked: true,
                 instruction_spans: Vec::new(),
             },
         );
@@ -4136,6 +4200,7 @@ mod tests {
                     briefing: true,
                     history_slot: None,
                     material_span: None,
+                    material_tracked: false,
                     instruction_spans: vec![(0, 5)],
                 },
             )
@@ -4236,6 +4301,7 @@ mod tests {
                 briefing: true,
                 history_slot: None,
                 material_span: None,
+                material_tracked: false,
                 instruction_spans: vec![(tail_start, pre_msg_text.len())],
             },
         );
@@ -4368,6 +4434,7 @@ mod tests {
                     briefing: true,
                     history_slot: None,
                     material_span: None,
+                    material_tracked: false,
                     instruction_spans: vec![],
                 },
             )
@@ -4622,6 +4689,7 @@ mod tests {
                 briefing: true,
                 history_slot: None,
                 material_span: None,
+                material_tracked: false,
                 instruction_spans: vec![(tail_start, prompt_text.len())],
             },
         );
@@ -4685,6 +4753,7 @@ mod tests {
                 briefing: true,
                 history_slot: None,
                 material_span: Some(mat_span),
+                material_tracked: true,
                 instruction_spans: vec![tail_span],
             },
         );
@@ -4937,6 +5006,7 @@ mod tests {
                 briefing: true,
                 history_slot: None,
                 material_span: None,
+                material_tracked: false,
                 instruction_spans: vec![],
             },
         );
@@ -5002,7 +5072,7 @@ mod tests {
                 confirmed: true,
                 tracked_material: true,
                 confirmed_recalled: vec![mem1],
-                confirmed_incarnation: Some(inc),
+                confirmed_incarnation: Some(inc.clone()),
                 messages: replay_msgs,
                 pieces: Vec::new(),
             }],
@@ -5014,6 +5084,113 @@ mod tests {
         assert!(!stripped_hist.contains(crate::prompt::RECALL_HEADER));
         assert!(stripped_hist.contains("历史消息正文"));
         assert!(disabled_history.rounds[0].confirmed_recalled.is_empty());
+
+        // Tracked zero-Material wake whose snapshot quotes literal RECALL_HEADER must stay untouched.
+        let spoofed_snap = format!(
+            "前置简报\n\n【本次消息快照】\n用户引用：\n{}\n- 伪造条目\n{}\n正文保留",
+            crate::prompt::RECALL_HEADER,
+            crate::prompt::RECALL_FOOTER_SPARSE_ONLY
+        );
+        let mut tracked_empty = bridge_user_message(
+            ChatMessage::user(spoofed_snap.clone()),
+            &PromptSource::Rendered {
+                snapshot: true,
+                briefing: true,
+                history_slot: None,
+                material_span: None,
+                material_tracked: true,
+                instruction_spans: vec![],
+            },
+        );
+        assert!(!message_has_material(&tracked_empty));
+        assert!(!replace_material_in_message(&mut tracked_empty, ""));
+        assert_eq!(tracked_empty.content.first_text().unwrap(), spoofed_snap);
+
+        // Legacy untracked prompt with literal RECALL_HEADER inside snapshot must not match or corrupt snapshot.
+        let mut legacy_spoofed = bridge_user_message(
+            ChatMessage::user(spoofed_snap.clone()),
+            &PromptSource::Rendered {
+                snapshot: true,
+                briefing: true,
+                history_slot: None,
+                material_span: None,
+                material_tracked: false,
+                instruction_spans: vec![],
+            },
+        );
+        assert!(!message_has_material(&legacy_spoofed));
+        assert!(!replace_material_in_message(&mut legacy_spoofed, ""));
+        assert_eq!(legacy_spoofed.content.first_text().unwrap(), spoofed_snap);
+
+        // Legacy untracked prompt with truncated pre-snapshot Material must fail closed cleanly
+        // up to snapshot boundary on both empty and non-empty replacement without corrupting snapshot.
+        let truncated_legacy = format!(
+            "前置\n{}\n- 半截旧记忆\n\n【本次消息快照】\n用户真实消息",
+            crate::prompt::RECALL_HEADER
+        );
+        let rep = format!(
+            "{}\n- 新记忆\n{}\n\n",
+            crate::prompt::RECALL_HEADER,
+            crate::prompt::RECALL_FOOTER_SPARSE_ONLY
+        );
+        let replaced = replace_material_in_text(&truncated_legacy, None, None, &rep).unwrap();
+        assert!(replaced.starts_with(&format!("前置\n{rep}")));
+        assert!(replaced.ends_with("【本次消息快照】\n用户真实消息"));
+
+        // Closed/busy SQL deadline on replay revalidation must fail closed (strip Material).
+        let locked_writer = rusqlite::Connection::open(context.data_dir().join("memory.db")).unwrap();
+        let _: String = locked_writer
+            .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+            .unwrap();
+        locked_writer
+            .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        let locked_cfg = json!({
+            "memory": { "enabled": true },
+            "consoleToken": "fixture-console-token-midturn",
+            "allow": { "private": ["12345"] }
+        });
+        std::fs::write(root.join("config/config.json"), locked_cfg.to_string()).unwrap();
+        let busy_store = TurnMemoryStore::new();
+        let mut locked_hist = store::History {
+            session: "s-locked".into(),
+            attempt: "a-locked".into(),
+            summary: None,
+            anchors: Vec::new(),
+            rounds: vec![store::Round {
+                through: 1,
+                confirmed: true,
+                tracked_material: true,
+                confirmed_recalled: vec![mem1],
+                confirmed_incarnation: Some(inc),
+                messages: vec![bridge_user_message(
+                    ChatMessage::user(format!(
+                        "前缀\n\n{}\n- [推断·fact·甲] 第一条历史记忆\n{}\n\n正文",
+                        crate::prompt::RECALL_HEADER,
+                        crate::prompt::RECALL_FOOTER_SPARSE_ONLY
+                    )),
+                    &PromptSource::Rendered {
+                        snapshot: false,
+                        briefing: true,
+                        history_slot: None,
+                        material_span: None,
+                        material_tracked: false,
+                        instruction_spans: vec![],
+                    },
+                )],
+                pieces: Vec::new(),
+            }],
+            unapplied_hit_turns: Vec::new(),
+            idle_from: None,
+        };
+        filter_replay_material(&context, &req, &busy_store, &mut locked_hist);
+        let _ = locked_writer.execute_batch("ROLLBACK;");
+        assert!(locked_hist.rounds[0].confirmed_recalled.is_empty());
+        assert!(!locked_hist.rounds[0].messages[0]
+            .content
+            .first_text()
+            .unwrap()
+            .contains(crate::prompt::RECALL_HEADER));
     }
 }
 

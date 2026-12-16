@@ -14,8 +14,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Frozen Gate 2 cosine-distance threshold selected in Wave 1 (`#601`).
 pub const FROZEN_DENSE_ONLY_MAX_DISTANCE: f64 = 0.153;
+/// Frozen Gate 2 runner-up margin threshold selected in Wave 1 (`#601`).
 pub const FROZEN_DENSE_ONLY_MIN_GAP: f64 = 0.010;
+/// Maximum allowed per-wake recall latency (250 ms in nanoseconds).
 pub(super) const WAKE_BUDGET_MAX_NS: u64 = 250_000_000;
 const MATERIAL_TOKEN_CAP: usize = 1000;
 const RECALL_AT_K: usize = 5;
@@ -174,6 +177,7 @@ pub struct Gate3PairedReport {
     pub satisfies_private_gate: bool,
     pub production_default_recall_mode: String,
     pub replay_id: String,
+    pub snapshot_sha256: String,
     pub label_sha256: String,
     pub frozen_candidate_params: FrozenCandidateParams,
     pub max_wake_p95_ns: u64,
@@ -351,22 +355,15 @@ fn load_synthetic_embedding_model(path: &Path) -> Result<her_memory::DenseModel,
     }))
 }
 
-fn compute_replay_id(
+fn compute_snapshot_and_replay_id(
     explicit: Option<&str>,
     history_path: &Path,
     label_sha: &str,
     runtime_root: &Path,
     frozen_root: &Path,
-) -> Result<String, String> {
-    if let Some(raw) = explicit {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err("replay identity is unavailable or empty".into());
-        }
-        return Ok(trimmed.to_string());
-    }
-    let history_bytes =
-        fs::read(history_path).map_err(|_| "replay identity unavailable: history unreadable".to_string())?;
+) -> Result<(String, String), String> {
+    let history_bytes = fs::read(history_path)
+        .map_err(|e| format!("replay identity unavailable: history unreadable: {e}"))?;
     let mut hasher = Sha256::new();
     hasher.update(&history_bytes);
     hasher.update(label_sha.as_bytes());
@@ -376,15 +373,36 @@ fn compute_replay_id(
         "data/memory.db-wal",
         "data/memory.db-shm",
         "data/social-v2.json",
+        "data/initial-prompts.json",
     ] {
         let path = frozen_root.join(rel);
-        if let Ok(bytes) = fs::read(&path) {
-            hasher.update(rel.as_bytes());
-            hasher.update((bytes.len() as u64).to_le_bytes());
-            hasher.update(&bytes);
+        match fs::read(&path) {
+            Ok(bytes) => {
+                hasher.update(rel.as_bytes());
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "replay snapshot identity failed reading {}: {err}",
+                    path.display()
+                ));
+            }
         }
     }
-    Ok(format!("sha256:{}", encode_hex_lower(&hasher.finalize())))
+    let snapshot_sha256 = encode_hex_lower(&hasher.finalize());
+    let replay_id = match explicit {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("replay identity is unavailable or empty".into());
+            }
+            trimmed.to_string()
+        }
+        None => format!("sha256:{snapshot_sha256}"),
+    };
+    Ok((replay_id, snapshot_sha256))
 }
 
 fn percentile_ns(sorted: &[u64], pct: usize) -> u64 {
@@ -620,12 +638,14 @@ fn check_arm_floors(
 }
 
 /// Evaluate paired sparse baseline and frozen gated candidate arms and score Gate 3 deltas.
+#[allow(clippy::too_many_arguments)]
 pub fn score_paired_gate3(
     thresholds: &FaithfulnessThresholds,
     gate: &ShadowRunThresholds,
     max_wake_p95_ns: u64,
     provenance: String,
     replay_id: String,
+    snapshot_sha256: String,
     label_sha256: String,
     turns_selected: usize,
     baseline: PairedArmReport,
@@ -691,6 +711,7 @@ pub fn score_paired_gate3(
         satisfies_private_gate,
         production_default_recall_mode: "sparse-only".into(),
         replay_id,
+        snapshot_sha256,
         label_sha256,
         frozen_candidate_params: FrozenCandidateParams {
             dense_only_max_distance: FROZEN_DENSE_ONLY_MAX_DISTANCE,
@@ -744,7 +765,7 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
         load_and_validate_gold_labels(&opts.gold_labels_path, &selected_turns)?;
     let frozen_source = DisposableShadowRoot::create()?;
     super::freeze_source_data_snapshot(&runtime_root, &frozen_source.path)?;
-    let replay_id = compute_replay_id(
+    let (replay_id, snapshot_sha256) = compute_snapshot_and_replay_id(
         opts.replay_id.as_deref(),
         &opts.history_path,
         &label_sha256,
@@ -804,6 +825,7 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
             "recallMode": "paired-gate3",
             "provenance": opts.provenance,
             "replayId": replay_id,
+            "snapshotSha256": snapshot_sha256,
             "baselineSampleCount": base_run.spot_checks.len(),
             "baselineSamples": base_run.spot_checks,
             "candidateSampleCount": cand_run.spot_checks.len(),
@@ -820,9 +842,69 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
         max_wake_p95_ns,
         opts.provenance.clone(),
         replay_id,
+        snapshot_sha256,
         label_sha256,
         selected_turns.len(),
         baseline,
         candidate,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_replay_id_preserves_snapshot_sha256_and_propagates_read_errors() {
+        let dir = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-paired-snap-id-{}", std::process::id())),
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let rt_root = dir.join("rt");
+        let frozen_root = dir.join("frozen");
+        fs::create_dir_all(frozen_root.join("data")).unwrap();
+        fs::create_dir_all(&rt_root).unwrap();
+        let history = dir.join("history.json");
+        fs::write(&history, b"{\"turns\":[]}").unwrap();
+        fs::write(frozen_root.join("data/memory.db"), b"db-v1").unwrap();
+        fs::write(frozen_root.join("data/social-v2.json"), b"{}").unwrap();
+
+        let (explicit_id, snap1) = compute_snapshot_and_replay_id(
+            Some("op-label-1"),
+            &history,
+            "label-sha",
+            &rt_root,
+            &frozen_root,
+        )
+        .unwrap();
+        assert_eq!(explicit_id, "op-label-1");
+        assert_eq!(snap1.len(), 64);
+
+        // Changing frozen snapshot bytes must change snapshot_sha256 even when explicit label is identical.
+        fs::write(frozen_root.join("data/memory.db"), b"db-v2-mutated").unwrap();
+        let (explicit_id_2, snap2) = compute_snapshot_and_replay_id(
+            Some("op-label-1"),
+            &history,
+            "label-sha",
+            &rt_root,
+            &frozen_root,
+        )
+        .unwrap();
+        assert_eq!(explicit_id_2, "op-label-1");
+        assert_ne!(snap1, snap2);
+
+        // A non-NotFound read error on a snapshot input file (e.g., directory at data/social-v2.json)
+        // must fail closed instead of hashing partial state.
+        fs::remove_file(frozen_root.join("data/social-v2.json")).unwrap();
+        fs::create_dir_all(frozen_root.join("data/social-v2.json")).unwrap();
+        assert!(compute_snapshot_and_replay_id(
+            Some("op-label-1"),
+            &history,
+            "label-sha",
+            &rt_root,
+            &frozen_root,
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

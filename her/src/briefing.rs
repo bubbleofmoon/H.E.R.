@@ -596,6 +596,7 @@ struct InitialWakeMemoryData {
     impression_groups: Vec<(String, Vec<String>)>,
     shared_history_groups: Vec<(String, Vec<String>)>,
     proactive_target: Option<String>,
+    observed_incarnation: Option<String>,
     sparse_snapshot: Option<her_memory::SparseSnapshot>,
     index_hint: (i64, Vec<String>),
     recall_error: Option<her_memory::RecallPath>,
@@ -653,6 +654,7 @@ fn finish_wake_recall_after_snapshot(
     recall_cfg: &her_memory::RecallConfig,
     held: &[i64],
     top_k: usize,
+    observed_incarnation: Option<String>,
     sparse_snapshot: Option<her_memory::SparseSnapshot>,
     index_hint: (i64, Vec<String>),
     recall_error: Option<her_memory::RecallPath>,
@@ -777,10 +779,12 @@ fn finish_wake_recall_after_snapshot(
             Vec::new(),
             0,
             her_memory::RecallPath::VerifiedEmpty,
-            None,
+            observed_incarnation,
         );
     };
-    let snap_incarnation = (!snapshot.incarnation.is_empty()).then(|| snapshot.incarnation.clone());
+    let snap_incarnation = (!snapshot.incarnation.is_empty())
+        .then(|| snapshot.incarnation.clone())
+        .or(observed_incarnation);
 
     let sparse_items = crate::prompt::format_recall_items(&snapshot.fallback, cfg);
     let sparse_offered = sparse_items.len();
@@ -973,6 +977,18 @@ fn run_bounded_sql<T>(
     Ok(out)
 }
 
+fn sql_deadline_error(err: &rusqlite::Error) -> &'static str {
+    if matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if e.code == rusqlite::ErrorCode::OperationInterrupted
+    ) {
+        "memory wake budget expired"
+    } else {
+        "sparse recall failed"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_wake_snapshot_on_store(
     store: &crate::memory::MemoryStore,
@@ -986,23 +1002,35 @@ fn collect_wake_snapshot_on_store(
 ) -> Result<(Option<her_memory::SparseSnapshot>, (i64, Vec<String>), Option<her_memory::RecallPath>), String> {
     let reader = store.for_reader(key);
     let hint = run_bounded_sql(store.conn(), deadline, || {
-        crate::memory::index_hint(&reader, &[], 8).unwrap_or((0, Vec::new()))
-    })?;
+        match crate::memory::index_hint_within(&reader, &[], 8, Some(deadline)) {
+            Ok(h) => Ok(h),
+            Err(rusqlite::Error::SqliteFailure(code, _))
+                if code.code == rusqlite::ErrorCode::OperationInterrupted =>
+            {
+                Err("memory wake budget expired".to_string())
+            }
+            Err(_) => Ok((0, Vec::new())),
+        }
+    })??;
     if wake_query.sparse_query.is_empty() && wake_query.dense_query.is_empty() {
         return Ok((None, hint, None));
     }
     let snap_res = run_bounded_sql(store.conn(), deadline, || {
-        her_memory::prepare_sparse_snapshot(
+        her_memory::prepare_sparse_snapshot_within(
             &reader,
             &wake_query.sparse_query,
             top_k,
             held,
             recall_cfg,
             want_dense,
+            Some(deadline),
         )
     })?;
     match snap_res {
         Ok(snap) => Ok((Some(snap), hint, None)),
+        Err(ref err) if sql_deadline_error(err) == "memory wake budget expired" => {
+            Err("memory wake budget expired".to_string())
+        }
         Err(_) => Ok((None, hint, Some(her_memory::RecallPath::SparseUnavailable))),
     }
 }
@@ -1067,6 +1095,7 @@ pub(crate) fn build_chatonly_material(
     let top_k = crate::prompt::recall_top_k(&view);
     let want_dense = dense_enabled_for_wake(context, &view, &recall_cfg).is_some();
 
+    let mut observed_incarnation = None;
     let mut sparse_snapshot = None;
     let mut index_hint = (0, Vec::new());
     let mut recall_error = None;
@@ -1112,7 +1141,7 @@ pub(crate) fn build_chatonly_material(
                                 cur_inc.as_deref(),
                             );
                         }
-                        collect_wake_snapshot_on_store(
+                        let (snap, hint, err) = collect_wake_snapshot_on_store(
                             store,
                             key,
                             &wake_query,
@@ -1121,10 +1150,12 @@ pub(crate) fn build_chatonly_material(
                             &recall_cfg,
                             want_dense,
                             wake_deadline,
-                        )
+                        )?;
+                        Ok((cur_inc, snap, hint, err))
                     },
                     || {
                         (
+                            None,
                             Some(her_memory::SparseSnapshot {
                                 incarnation: String::new(),
                                 eligible: false,
@@ -1138,12 +1169,26 @@ pub(crate) fn build_chatonly_material(
                     },
                 );
                 match res {
-                    Ok((snap, hint, err)) => {
+                    Ok((cur_inc, snap, hint, err)) => {
+                        observed_incarnation = cur_inc;
                         sparse_snapshot = snap;
                         index_hint = hint;
                         recall_error = err;
                     }
                     Err(err) => recall_error = Some(classify_store_error(&err)),
+                }
+            } else if memory_enabled {
+                if let Ok(cur_inc) = with_wake_store_within(
+                    context,
+                    &view,
+                    memory_store,
+                    wake_deadline,
+                    |store| {
+                        run_bounded_sql(store.conn(), wake_deadline, || store.incarnation().ok())
+                    },
+                    || None,
+                ) {
+                    observed_incarnation = cur_inc;
                 }
             }
         }
@@ -1157,6 +1202,7 @@ pub(crate) fn build_chatonly_material(
         &recall_cfg,
         &held,
         top_k,
+        observed_incarnation,
         sparse_snapshot,
         index_hint,
         recall_error,
@@ -1305,6 +1351,7 @@ fn assemble_core(
                 proactive_target: (reason == "proactiveCheck")
                     .then(|| crate::wake_sm::proactive_target_label_with_store(conv, key, None))
                     .flatten(),
+                observed_incarnation: None,
                 sparse_snapshot: None,
                 index_hint: (0, Vec::new()),
                 recall_error: err,
@@ -1362,6 +1409,7 @@ fn assemble_core(
                     impression_groups,
                     shared_history_groups,
                     proactive_target,
+                    observed_incarnation: cur_inc,
                     sparse_snapshot,
                     index_hint,
                     recall_error,
@@ -1381,6 +1429,7 @@ fn assemble_core(
         impression_groups,
         shared_history_groups,
         proactive_target,
+        observed_incarnation,
         sparse_snapshot,
         index_hint,
         recall_error,
@@ -1443,6 +1492,7 @@ fn assemble_core(
         &recall_cfg,
         &effective_held,
         top_k,
+        observed_incarnation,
         sparse_snapshot,
         index_hint,
         recall_error,
@@ -1806,6 +1856,12 @@ pub(crate) fn assemble_wake(
     }
     crate::briefing_delivery::note_admit_ai_seq(record, out.admit_ai_through_seq);
     crate::briefing_delivery::note_crisis_seq(record, out.crisis_through_seq);
+    if let (Some(inc), Some(pending)) = (
+        out.memory_incarnation.as_deref(),
+        record.get_mut("pending").and_then(Value::as_object_mut),
+    ) {
+        pending.insert("memoryIncarnation".into(), json!(inc));
+    }
     if let Some(matched) = out.crisis_alert.as_ref() {
         let tag = if matched.seq > 0 {
             format!("seq:{}", matched.seq)
@@ -1913,6 +1969,12 @@ pub(crate) fn reassemble_full_for_audit(
     if held {
         crate::briefing_delivery::note_admit_ai_seq(record, out.admit_ai_through_seq);
         crate::briefing_delivery::note_crisis_seq(record, out.crisis_through_seq);
+        if let (Some(inc), Some(pending)) = (
+            out.memory_incarnation.as_deref(),
+            record.get_mut("pending").and_then(Value::as_object_mut),
+        ) {
+            pending.insert("memoryIncarnation".into(), json!(inc));
+        }
     }
     Ok(AssembledWake {
         #[cfg(test)]
@@ -2258,6 +2320,7 @@ mod tests {
             &[],
             5,
             None,
+            None,
             (0, Vec::new()),
             Some(err_path),
             5,
@@ -2271,5 +2334,131 @@ mod tests {
         assert_eq!(outcome.recall_path, her_memory::RecallPath::SparseTimeout);
         assert!(outcome.recalled.is_empty());
         let _ = conv;
+    }
+
+    #[test]
+    fn verified_empty_wake_preserves_observed_incarnation_and_keeps_installed_recalled() {
+        let (_fix, context) = alert_fixture();
+        let cfg = json!({"memory":{"enabled":true}, "harness":{"model":"fake-m"}});
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let db_inc = store.incarnation().unwrap();
+        drop(store);
+
+        let key = "group:890";
+        crate::conversation_state::update_raw(&context, |doc| {
+            doc["conversations"][key] = json!({
+                "agentToken": "tok-ve",
+                "unread": []
+            });
+            Ok(())
+        })
+        .map_err(|(_, e)| e)
+        .unwrap();
+        let state = crate::conversation_state::ConversationState::for_runtime(&context);
+
+        let h_store = crate::harness::store::Store::open(&context).unwrap();
+        let turn_store = crate::harness::TurnMemoryStore;
+        let outcome = build_chatonly_material(
+            &context,
+            &cfg,
+            key,
+            "tok-ve",
+            &state.read(key).unwrap().unwrap(),
+            &[""],
+            Some(&turn_store),
+        );
+        assert_eq!(outcome.recall_path, her_memory::RecallPath::VerifiedEmpty);
+        assert_eq!(
+            outcome.memory_incarnation.as_deref(),
+            Some(db_inc.as_str()),
+            "VerifiedEmpty on healthy DB must preserve active DB incarnation"
+        );
+
+        let mut rec = crate::briefing_delivery::fresh(key, "tok-ve");
+        rec["installed"] = json!({
+            "generation": 0,
+            "recalled": [42, 99],
+            "memoryIncarnation": db_inc,
+        });
+        let plan = crate::briefing_delivery::plan(&rec);
+        let hashes = BTreeMap::from([("identity", "h1".to_string())]);
+        crate::briefing_delivery::hold(&mut rec, &plan, "t-ve-2", "rev-2", &hashes, &[]);
+        rec["pending"]["memoryIncarnation"] = json!(outcome.memory_incarnation.clone().unwrap());
+
+        std::fs::write(
+            context.config_file().with_file_name("harness-api-key"),
+            "synthetic-key",
+        )
+        .unwrap();
+        let route = crate::harness::ModelRoute::for_conversation(&context, &cfg, key).unwrap();
+        let req = crate::harness::TurnRequest {
+            id: "t-ve-2".into(),
+            conversation: key.into(),
+            generation: "tok-ve".into(),
+            prompt: "你好".into(),
+            media: vec![],
+            profile: crate::harness::MIMIC_PROFILE.into(),
+            route,
+            deadline: std::time::Duration::from_secs(10),
+            tools: crate::harness::Tools::empty(),
+            limits: crate::harness::Limits::from_config(&cfg),
+        };
+        let user_msg = genai::chat::ChatMessage::user("你好");
+        let _ = h_store.admit_with_briefing(&req, &user_msg, Some(rec)).unwrap();
+        let ast = crate::harness::Event::Assistant {
+            text: "在呢".into(),
+            raw: json!({}),
+            message: genai::chat::ChatMessage::assistant("在呢".to_string()),
+        };
+        h_store
+            .finish_confirming_briefing(
+                &req.id,
+                &crate::harness::Status::Completed("在呢".into()),
+                Some(&ast),
+                None,
+                Some(&[]),
+                outcome.memory_incarnation.as_deref(),
+            )
+            .unwrap();
+        let next_rec = h_store.wake_briefing(key, "tok-ve").unwrap();
+        assert_eq!(
+            next_rec["installed"]["recalled"],
+            json!([42, 99]),
+            "empty wake on same healthy DB must retain installed recalled IDs: {next_rec}"
+        );
+    }
+
+    #[test]
+    fn verbatim_reader_open_within_does_not_wait_wal_switch_on_locked_settings_db() {
+        let (_fix, context) = alert_fixture();
+        let settings_db = context.data_dir().join("settings.db");
+        let writer = rusqlite::Connection::open(&settings_db).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS lock_probe(id INTEGER PRIMARY KEY);
+                 PRAGMA locking_mode=EXCLUSIVE;
+                 BEGIN EXCLUSIVE;",
+            )
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(80);
+        let view = json!({});
+        let res = crate::harness::store::verbatim::read::Reader::open_within(
+            &context,
+            "private:1",
+            &view,
+            Some(deadline),
+        );
+        let elapsed = started.elapsed();
+        let _ = writer.execute_batch("ROLLBACK;");
+        assert!(
+            res.is_err(),
+            "locked settings.db under tight deadline must abort instead of waiting 5s WAL_SWITCH_WAIT"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(400),
+            "Reader::open_within blocked too long ({elapsed:?}), expected strict deadline bounding"
+        );
     }
 }

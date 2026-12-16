@@ -670,13 +670,13 @@ fn w2_bounded_worker_retains_permit_across_timeout_and_interrupts_batch() {
         mut_migrator
             .publish_embedding_batch(&batch, fp, vec![qvec.clone()])
             .unwrap(),
-        StepOutcome::EmbeddingsDeferred
+        StepOutcome::IncarnationMismatch
     );
     assert_eq!(
         mut_migrator
             .mark_embeddings_unavailable_for_batch(&batch)
             .unwrap(),
-        StepOutcome::EmbeddingsDeferred
+        StepOutcome::IncarnationMismatch
     );
     let fresh_batch = crate::PendingEmbeddingBatch {
         incarnation: db_incarnation(reader.conn).unwrap(),
@@ -692,7 +692,7 @@ fn w2_bounded_worker_retains_permit_across_timeout_and_interrupts_batch() {
         StepOutcome::Completed
     );
 
-    // Empty batches (both recheck and initial) must return EmbeddingsDeferred when incarnation changed.
+    // Empty batches (both recheck and initial) must return IncarnationMismatch when incarnation changed.
     let empty_initial = crate::PendingEmbeddingBatch {
         incarnation: old_inc_batch.clone(),
         prev_last_id: 0,
@@ -709,13 +709,13 @@ fn w2_bounded_worker_retains_permit_across_timeout_and_interrupts_batch() {
         mut_migrator
             .publish_embedding_batch(&empty_initial, fp, Vec::new())
             .unwrap(),
-        StepOutcome::EmbeddingsDeferred
+        StepOutcome::IncarnationMismatch
     );
     assert_eq!(
         mut_migrator
             .publish_embedding_batch(&empty_recheck, fp, Vec::new())
             .unwrap(),
-        StepOutcome::EmbeddingsDeferred
+        StepOutcome::IncarnationMismatch
     );
 
     // Expired deadline interrupts complete_hybrid_from_snapshot_within with DeadlineExceeded.

@@ -2317,6 +2317,7 @@ impl TurnEngine {
                             briefing: false,
                             history_slot: None,
                             material_span: None,
+                            material_tracked: true,
                             instruction_spans: Vec::new(),
                         },
                         crate::harness::PromptSource::Chat,
@@ -2405,6 +2406,7 @@ impl TurnEngine {
                     briefing: true,
                     history_slot: Some(wake.history_slot),
                     material_span: wake.material_span,
+                    material_tracked: true,
                     instruction_spans: wake.instruction_spans,
                 });
                 delivery.self_identity_line = prebuilt_identity_line.or_else(|| {

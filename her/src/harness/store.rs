@@ -650,6 +650,9 @@ impl Store {
             if rows.len() > 1 {
                 return Err(STORAGE_ERROR.into());
             }
+            if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                return Err("wake briefing read budget expired".into());
+            }
             let Some(session) = rows.pop() else {
                 return Ok(None);
             };
@@ -752,7 +755,7 @@ impl Store {
 
     /// The latest completed canonical wake, including observation sleep, is eligible for replay.
     /// If a checkpoint covers its full briefing, the next wake supplies a fresh base.
-    pub(super) fn wake_briefing(&self, conversation: &str, generation: &str) -> Result<Value, String> {
+    pub(crate) fn wake_briefing(&self, conversation: &str, generation: &str) -> Result<Value, String> {
         let conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
         Self::read_wake_briefing(&conn, conversation, generation)
     }
@@ -1075,7 +1078,7 @@ impl Store {
 
     /// Atomic admission and attempt intent, before the model request is allowed to start. Returns what the turn
     /// replays: the session's newest checkpoint summary, the completed turns after it and its idle start.
-    pub(super) fn admit_with_briefing(&self, request: &TurnRequest, user: &ChatMessage, briefing: Option<Value>) -> Result<History, String> {
+    pub(crate) fn admit_with_briefing(&self, request: &TurnRequest, user: &ChatMessage, briefing: Option<Value>) -> Result<History, String> {
         let known = record_credentials(&self.context)?;
         let initial = crate::turn_engine::handover_summary(
             &self.context,

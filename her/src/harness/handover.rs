@@ -1174,6 +1174,7 @@ mod tests {
                 briefing: true,
                 history_slot: None,
                 material_span: None,
+                material_tracked: false,
                 instruction_spans: vec![],
             },
         )]);

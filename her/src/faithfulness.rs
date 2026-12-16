@@ -1819,8 +1819,7 @@ async fn run_gate1_scripted_suite() -> Result<Gate1Checks, String> {
             &mut wake_rec,
         )
         .map_err(|e| e.into_message())?;
-        let view = crate::model_view::with_blacklist(&ctx_o, &cfg_o);
-        let visible = crate::model_view::strip_from_model_text(&wake.text, &view);
+        let visible = crate::model_view::strip_from_model_text(&wake.text, &cfg_o);
         Ok((q.sparse_query, q.dense_query, wake.recalled, visible, wake.recall_path))
     };
     let res_a = setup_oracle(

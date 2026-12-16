@@ -71,13 +71,47 @@ pub(crate) struct Credentials {
 
 impl Credentials {
     pub(crate) fn load(context: &RuntimeContext) -> Result<Self, String> {
-        let cfg = context.load_config_document().map_err(|_| STORAGE_ERROR)?;
-        let (mut secrets, retired) = crate::settings::route_redaction_material(context)?;
+        Self::load_with_material(context, None)
+    }
+
+    /// Deadline-bounded variant of [`Credentials::load`] using `route_redaction_material_within`.
+    pub(crate) fn load_within(
+        context: &RuntimeContext,
+        deadline: std::time::Instant,
+    ) -> Result<Self, String> {
+        Self::load_with_material(context, Some(deadline))
+    }
+
+    fn load_with_material(
+        context: &RuntimeContext,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Self, String> {
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".to_string());
+        }
+        let cfg = match deadline {
+            Some(dl) => context.load_config_document_within(dl),
+            None => context.load_config_document(),
+        }
+        .map_err(|_| STORAGE_ERROR)?;
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".to_string());
+        }
+        let (mut secrets, retired) = match deadline {
+            Some(dl) => crate::settings::route_redaction_material_within(context, dl)?,
+            None => crate::settings::route_redaction_material(context)?,
+        };
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".to_string());
+        }
         let doc = ConversationState::for_runtime(context)
             .read_optional_document()
             .map_err(|_| STORAGE_ERROR)?;
         doc.session_generations()?;
         secrets.extend(doc.active_tokens());
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".to_string());
+        }
         if let Some(file) =
             context.read_optional_text(crate::runtime::RuntimeArea::Data, "console-token")?
         {

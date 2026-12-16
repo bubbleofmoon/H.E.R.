@@ -1418,7 +1418,7 @@ fn online_snapshot_backoff(consecutive_busy: u32, remaining: Duration) -> Durati
     Duration::from_millis(ms).min(remaining)
 }
 
-fn online_snapshot(
+pub(crate) fn online_snapshot(
     db: Connection,
     snapshot: &Path,
     label: &str,

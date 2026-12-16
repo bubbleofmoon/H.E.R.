@@ -148,8 +148,8 @@ impl Drop for DisposableShadowRoot {
     }
 }
 
-// Bound exclusively to the evaluator's disposable RuntimeContext. No service, setting
-// or dependency URL can create this sender. Events are synchronous and drained per turn.
+/// Exclusive in-process capture sink bound to a disposable `RuntimeContext` for Shadow runs.
+/// No service, setting, or dependency URL can construct this sender; events drain per turn.
 pub(crate) struct ShadowCapture {
     events: mpsc::Sender<ShadowEvent>,
     reference_now_ms: i64,
@@ -214,18 +214,22 @@ impl ShadowCapture {
         }
     }
 
+    /// Record one captured model request payload JSON.
     pub(crate) fn model_request(&self, messages: String) {
         self.record(ShadowEvent::Model(messages));
     }
 
+    /// Record an outbound QQ send attempt.
     pub(crate) fn qq_send(&self) {
         self.record(ShadowEvent::QqSend);
     }
 
+    /// Record a Wake recall failure event.
     pub(crate) fn recall_failed(&self) {
         self.record(ShadowEvent::RecallFailed);
     }
 
+    /// Record per-wake recall timing, overrun flag, path, material token cost, and recalled count.
     pub(crate) fn record_wake_telemetry(
         &self,
         elapsed_ns: u64,
@@ -243,6 +247,7 @@ impl ShadowCapture {
         });
     }
 
+    /// Return the effective `RecallConfig` anchored at the frozen shadow evaluation clock.
     pub(crate) fn recall_config(&self) -> her_memory::RecallConfig {
         let mut rc = self.recall_config;
         rc.reference_now_ms = Some(self.reference_now_ms);
@@ -692,20 +697,34 @@ fn prepare_disposable_config(source_cfg: &Value) -> Value {
     cfg
 }
 
-/// Copy an immutable subset of source runtime `data/` files into a frozen directory
+/// Capture a transactionally consistent immutable subset of source runtime `data/` files into
+/// `dst_root/data/` (using SQLite's online Backup API for `memory.db` without mutating `src_root`)
 /// so paired Shadow baseline and candidate arms start from identical database state.
 pub(super) fn freeze_source_data_snapshot(src_root: &Path, dst_root: &Path) -> Result<(), String> {
+    let root_meta = fs::symlink_metadata(src_root)
+        .map_err(|e| format!("failed to inspect shadow source root: {e}"))?;
+    if !root_meta.is_dir() || crate::guarded_file::is_link(&root_meta) {
+        return Err("shadow source root must be an ordinary directory (not a symlink)".into());
+    }
+    let canonical_src = fs::canonicalize(src_root)
+        .map_err(|e| format!("failed to canonicalize shadow source root: {e}"))?;
     fs::create_dir_all(dst_root.join("data"))
         .map_err(|e| format!("failed to create frozen shadow data dir: {e}"))?;
     for name in ["memory.db", "memory.db-wal", "memory.db-shm"] {
-        let src = src_root.join("data").join(name);
+        let src = canonical_src.join("data").join(name);
         if fs::symlink_metadata(&src).is_ok() {
-            let plain = ensure_plain_file(&src, name)?;
-            fs::copy(&plain, dst_root.join("data").join(name))
-                .map_err(|e| format!("failed to copy {name} for shadow run: {e}"))?;
+            let _ = ensure_plain_file(&src, name)?;
         }
     }
-    let src_social = src_root.join("data").join("social-v2.json");
+    if let Some(ro_conn) = crate::memory::open_sqlite_read_only(&canonical_src, "data", "memory.db")? {
+        crate::backup::online_snapshot(
+            ro_conn,
+            &dst_root.join("data").join("memory.db"),
+            "shadow-memory",
+            &|| Ok(()),
+        )?;
+    }
+    let src_social = canonical_src.join("data").join("social-v2.json");
     let dst_social = dst_root.join("data").join("social-v2.json");
     if fs::symlink_metadata(&src_social).is_ok() {
         let plain = ensure_plain_file(&src_social, "social-v2.json")?;
@@ -715,7 +734,7 @@ pub(super) fn freeze_source_data_snapshot(src_root: &Path, dst_root: &Path) -> R
         fs::write(&dst_social, json!({"conversations": {}}).to_string())
             .map_err(|e| format!("failed to write shadow social-v2.json: {e}"))?;
     }
-    let src_initial = src_root.join("data").join("initial-prompts.json");
+    let src_initial = canonical_src.join("data").join("initial-prompts.json");
     if fs::symlink_metadata(&src_initial).is_ok() {
         let plain = ensure_plain_file(&src_initial, "initial-prompts.json")?;
         fs::copy(&plain, dst_root.join("data").join("initial-prompts.json"))
@@ -982,6 +1001,7 @@ fn score_shadow_report(
     report
 }
 
+/// Configuration for executing one paired Shadow arm against a staged runtime root.
 pub(super) struct ArmSpec<'a> {
     pub(super) runtime_root: &'a Path,
     pub(super) eval_root: &'a Path,
@@ -995,6 +1015,7 @@ pub(super) struct ArmSpec<'a> {
     pub(super) capture_spot_checks: bool,
 }
 
+/// Per-turn telemetry, recall output, and token cost record collected from one Shadow arm.
 #[derive(Clone, Debug)]
 pub(super) struct PairedTurnRecord {
     pub(super) turn_key: String,
@@ -1014,6 +1035,7 @@ pub(super) struct PairedTurnRecord {
     pub(super) observed_output_tokens: Option<u64>,
 }
 
+/// Aggregated raw execution output and invariants measured across all turns of a single arm.
 pub(super) struct ShadowArmRun {
     pub(super) turns_replayed: usize,
     pub(super) private_turns: usize,
@@ -1046,6 +1068,8 @@ fn common_prefix_len_char_boundary(a: &str, b: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Stage an isolated runtime directory for one arm, run optional dense backfill/migration,
+/// execute every selected turn, and return collected telemetry and invariant counts.
 pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
     let runtime_root = spec.runtime_root.to_path_buf();
     let eval_root = spec.eval_root.to_path_buf();
@@ -2695,7 +2719,7 @@ mod tests {
 
         // 1 overrun with p95 = 200ms <= 250ms MUST FAIL.
         let one_overrun = score_paired_gate3(
-            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "h".into(), 200,
+            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "snap".into(), "h".into(), 200,
             make_arm("baseline", 0.5, 60, 1, 0, 150_000_000),
             make_arm("candidate", 1.0, 120, 1, 1, 200_000_000),
         );
@@ -2703,7 +2727,7 @@ mod tests {
 
         // p95 > 250ms MUST FAIL.
         let bad_p95 = score_paired_gate3(
-            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "h".into(), 200,
+            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "snap".into(), "h".into(), 200,
             make_arm("baseline", 0.5, 60, 1, 0, 150_000_000),
             make_arm("candidate", 1.0, 120, 1, 0, 250_000_001),
         );
@@ -2711,7 +2735,7 @@ mod tests {
 
         // Tied / non-improving recall@5 MUST FAIL.
         let no_lift = score_paired_gate3(
-            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "h".into(), 200,
+            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "snap".into(), "h".into(), 200,
             make_arm("baseline", 0.5, 60, 1, 0, 150_000_000),
             make_arm("candidate", 0.5, 60, 1, 0, 150_000_000),
         );
@@ -2719,7 +2743,7 @@ mod tests {
 
         // Higher empty-gold FP MUST FAIL.
         let more_fp = score_paired_gate3(
-            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "h".into(), 200,
+            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "snap".into(), "h".into(), 200,
             make_arm("baseline", 0.5, 60, 1, 0, 150_000_000),
             make_arm("candidate", 1.0, 120, 2, 0, 150_000_000),
         );
@@ -2729,7 +2753,7 @@ mod tests {
         let mut cap_breach = make_arm("candidate", 1.0, 120, 1, 0, 150_000_000);
         cap_breach.max_material_tokens_seen = 1001;
         let bad_cap = score_paired_gate3(
-            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "h".into(), 200,
+            &thresholds, &gate, 250_000_000, "synthetic".into(), "r".into(), "snap".into(), "h".into(), 200,
             make_arm("baseline", 0.5, 60, 1, 0, 150_000_000),
             cap_breach,
         );
@@ -2744,6 +2768,7 @@ mod tests {
             250_000_000,
             "synthetic".into(),
             "r".into(),
+            "snap".into(),
             "h".into(),
             200,
             bad_base_parity,
@@ -2873,6 +2898,7 @@ mod tests {
             250_000_000,
             "synthetic".into(),
             "replay-all-def".into(),
+            "snap".into(),
             "sha".into(),
             200,
             def_summary.clone(),
@@ -2917,7 +2943,12 @@ mod tests {
         // Non-object JSON thresholds and relaxed sub-ns gate2 thresholds must fail closed.
         let arr_thr_path = root.join("array-thr.json");
         fs::write(&arr_thr_path, "[]").unwrap();
-        assert!(validate_immutable_shadow_floors(Some(&arr_thr_path), &custom_min, true).is_err());
+        let arr_err =
+            validate_immutable_shadow_floors(Some(&arr_thr_path), &default_thr, true).unwrap_err();
+        assert!(
+            arr_err.contains("JSON object") || arr_err.contains("non-object"),
+            "unexpected non-object threshold error: {arr_err}"
+        );
 
         let g2_thr_path = root.join("subns-gate2-thr.json");
         let g2_doc = json!({
@@ -3025,6 +3056,58 @@ mod tests {
         assert_eq!(multi_sum.latency_ns.measured_wakes, 201);
         assert_eq!(multi_sum.latency_ns.wake_deadline_overruns, 1);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn freeze_source_data_snapshot_captures_uncheckpointed_wal_consistently_without_mutating_src() {
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-shadow-wal-snap-{}", std::process::id())),
+        );
+        let _ = fs::remove_dir_all(&root);
+        let src_root = root.join("src");
+        let dst_root = root.join("dst");
+        fs::create_dir_all(src_root.join("data")).unwrap();
+
+        let src_db = src_root.join("data/memory.db");
+        let writer = rusqlite::Connection::open(&src_db).unwrap();
+        let _: String = writer
+            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+            .unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+                 INSERT INTO items(id, val) VALUES(1, 'committed-wal-row');",
+            )
+            .unwrap();
+        // Start an uncommitted transaction holding a pending row in WAL while freeze runs.
+        writer
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO items(id, val) VALUES(2, 'uncommitted-row');")
+            .unwrap();
+
+        freeze_source_data_snapshot(&src_root, &dst_root).unwrap();
+
+        writer.execute_batch("COMMIT;").unwrap();
+        drop(writer);
+
+        let snap_conn = rusqlite::Connection::open_with_flags(
+            dst_root.join("data/memory.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let integrity: String = snap_conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let rows: Vec<(i64, String)> = snap_conn
+            .prepare("SELECT id, val FROM items ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![(1, "committed-wal-row".to_string())]);
         let _ = fs::remove_dir_all(&root);
     }
 }

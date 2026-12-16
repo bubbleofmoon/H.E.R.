@@ -10,10 +10,15 @@ use serde::{
 };
 
 /// Frozen Gate 2 calibration/regression minimum floors (`#584` / `#601`).
+/// Minimum Recall@5 gain (percentage points) over sparse baseline on LongMemEval.
 pub const GATE2_MIN_LONGMEMEVAL_RECALL_AT_5_GAIN_PP: f64 = 2.0;
+/// Maximum allowed additional abstention false positives on LongMemEval.
 pub const GATE2_MAX_LONGMEMEVAL_EXTRA_ABSTENTION_FP: usize = 0;
+/// Minimum Recall@5 required on Chinese paraphrase cases.
 pub const GATE2_MIN_ZH_PARAPHRASE_RECALL_AT_5: f64 = 0.80;
+/// Maximum allowed false positive rate on Chinese hard-negative cases.
 pub const GATE2_MAX_ZH_HARD_NEGATIVE_FP_RATE: f64 = 0.25;
+/// Maximum allowed single-query CPU p95 latency in milliseconds.
 pub const GATE2_MAX_SINGLE_QUERY_CPU_P95_MS: f64 = 25.0;
 
 /// Converts a verbatim positive JSON decimal millisecond token (`<= 6` fractional digits)
@@ -267,13 +272,19 @@ pub fn decimal_ms_to_ns(ms: f64) -> Result<u64, String> {
     parse_decimal_ms_str_to_ns(&ms.to_string(), "maxSingleQueryCpuP95Ms")
 }
 
+/// Gate 2 calibration and regression threshold configuration parsed from JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Gate2Thresholds {
+    /// Minimum Recall@5 gain in percentage points on LongMemEval.
     pub min_longmemeval_recall_at_5_gain_pp: f64,
+    /// Maximum additional abstention false positives permitted on LongMemEval.
     pub max_longmemeval_extra_abstention_fp: usize,
+    /// Minimum Recall@5 score on Chinese paraphrase evaluation cases.
     pub min_zh_paraphrase_recall_at_5: f64,
+    /// Maximum false-positive rate permitted on Chinese hard-negative cases.
     pub max_zh_hard_negative_fp_rate: f64,
+    /// Maximum single-query CPU p95 latency ceiling in milliseconds.
     pub max_single_query_cpu_p95_ms: f64,
 }
 

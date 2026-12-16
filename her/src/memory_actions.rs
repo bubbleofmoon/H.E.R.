@@ -190,6 +190,7 @@ enum MemoryOpKind {
     },
     Preview {
         key: String,
+        agent_token: String,
         conv: Value,
         cfg: Value,
     },
@@ -336,6 +337,45 @@ fn admin_token_ok(
     }
 }
 
+fn revalidate_preview_post_recall(
+    context: &RuntimeContext,
+    action: &str,
+    key: &str,
+    agent_token: &str,
+    initial_cfg: &Value,
+    block: &str,
+) -> Result<(), (u16, String)> {
+    let _restore_gate =
+        crate::restore::writer_gate_shared(context).map_err(|error| (503, error))?;
+    if crate::restore::recovery_pending(context) {
+        return Err((503, crate::restore::RECOVERY_REASON.into()));
+    }
+    let _gate = crate::conversation_state::acquire(context)?;
+    let fresh_after_cfg = action_config(context, action)?;
+    if fresh_after_cfg
+        .pointer("/memory/enabled")
+        .and_then(Value::as_bool)
+        == Some(false)
+        && (initial_cfg
+            .pointer("/memory/enabled")
+            .and_then(Value::as_bool)
+            != Some(false)
+            || !block.is_empty())
+    {
+        return Err((403, "记忆模块已禁用".to_string()));
+    }
+    if !authority::holds_token(context, key, agent_token).map_err(|e| (503, e.to_string()))? {
+        return Err((403, "会话令牌校验失败（须附上该对话的专属 token）".to_string()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_PREVIEW_RECALL_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// One memory or settings action; native query parameters and JSON still merge, body first.
 fn handle_inner(
     action: &str,
@@ -373,10 +413,22 @@ fn handle_inner(
         Some(&_gate),
     )? {
         Ok(value) => Ok(value),
-        Err(PreparedMemoryOp(MemoryOpKind::Preview { key, conv, cfg })) => {
+        Err(PreparedMemoryOp(MemoryOpKind::Preview {
+            key,
+            agent_token,
+            conv,
+            cfg,
+        })) => {
             drop(_gate);
             drop(restore_gate);
             let block = crate::briefing::preview_recall_block(context, &cfg, &conv, &key);
+            #[cfg(test)]
+            AFTER_PREVIEW_RECALL_HOOK.with(|slot| {
+                if let Some(mut hook) = slot.borrow_mut().take() {
+                    hook();
+                }
+            });
+            revalidate_preview_post_recall(context, action, &key, &agent_token, &cfg, &block)?;
             Ok(json!({ "ok": true, "chars": block.encode_utf16().count(), "block": block }))
         }
         Err(op) => {
@@ -628,7 +680,12 @@ fn parse_and_authorize(
                 .map_err(unavailable)?
                 .map(|c| c.to_value())
                 .unwrap_or_else(|| json!({}));
-            Ok(Err(PreparedMemoryOp(MemoryOpKind::Preview { key, conv, cfg: cfg.clone() })))
+            Ok(Err(PreparedMemoryOp(MemoryOpKind::Preview {
+                key,
+                agent_token,
+                conv,
+                cfg: cfg.clone(),
+            })))
         }
         "index" => Ok(Err(PreparedMemoryOp(MemoryOpKind::Index { key }))),
         _ => Err((404, format!("未知动作: {action}"))),
@@ -1184,5 +1241,70 @@ mod tests {
             limiter.check_key(&key).is_err(),
             "immediate follow-up write after 1-slot replenish must be rate-limited"
         );
+    }
+
+    #[test]
+    fn preview_fails_closed_when_token_rotates_or_memory_disables_mid_recall() {
+        let dir = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-preview-toctou-{}", std::process::id())),
+        );
+        let cfg = json!({
+            "consoleToken": "cfg-tok",
+            "memory": { "enabled": true },
+            "socialV2": { "conversations": { "private:1": {} } }
+        });
+        let _fix = crate::runtime::tests::runtime_fixture(
+            dir.clone(),
+            &cfg,
+            &json!({"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        let context = RuntimeContext::from_root(&dir).unwrap();
+        crate::conversation_state::update_raw(&context, |doc| {
+            doc["conversations"]["private:1"] = json!({
+                "agentToken": "tok-old",
+                "recentMessages": []
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        let headers = HashMap::from([("x-agent-token".to_string(), "tok-old".to_string())]);
+        let query = HashMap::from([("key".to_string(), "private:1".to_string())]);
+
+        // 1) Token rotates while preview_recall_block runs outside locks -> must fail closed 403.
+        let ctx_rot = context.clone();
+        AFTER_PREVIEW_RECALL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                crate::conversation_state::update_raw(&ctx_rot, |doc| {
+                    doc["conversations"]["private:1"]["agentToken"] = json!("tok-rotated");
+                    Ok(())
+                })
+                .unwrap();
+            }));
+        });
+        let (status, err) = handle("preview", &headers, &query, "", &cfg, &context).unwrap_err();
+        assert_eq!(status, 403, "{err}");
+
+        // 2) memory.enabled becomes false while preview runs -> must fail closed 403.
+        let headers2 = HashMap::from([("x-agent-token".to_string(), "tok-rotated".to_string())]);
+        let ctx_dis = context.clone();
+        AFTER_PREVIEW_RECALL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let disabled_cfg = json!({
+                    "consoleToken": "cfg-tok",
+                    "memory": { "enabled": false },
+                    "socialV2": { "conversations": { "private:1": {} } }
+                });
+                std::fs::write(
+                    ctx_dis.config_file(),
+                    serde_json::to_vec_pretty(&disabled_cfg).unwrap(),
+                )
+                .unwrap();
+            }));
+        });
+        let (status2, err2) =
+            handle("preview", &headers2, &query, "", &cfg, &context).unwrap_err();
+        assert_eq!(status2, 403, "{err2}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
