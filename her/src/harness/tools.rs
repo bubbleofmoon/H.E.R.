@@ -208,6 +208,61 @@ impl Tools {
             .unwrap_or(Ok(()))
     }
 
+    /// One final authority and policy snapshot. Waiting on a settings writer
+    /// here could outlive the Material and Relationship checks just performed.
+    pub(super) fn submission_view(
+        &self,
+        context: &RuntimeContext,
+        offered: &[Tool],
+        deadline: std::time::Instant,
+    ) -> Result<Value, CheckError> {
+        let context = context.without_read_retries();
+        let unavailable = |stage: &str| {
+            CheckError::Unavailable(format!("model view unavailable at submission ({stage})"))
+        };
+        let voice_conversation = self
+            .authority
+            .as_ref()
+            .filter(|authority| {
+                matches!(
+                    authority.profile,
+                    Profile::Reserved2 | Profile::Reserved2Owner
+                ) && offered
+                    .iter()
+                    .any(|tool| tool.name.as_str() == "qq_say_voice")
+            })
+            .map(|a| a.conversation.as_str());
+        let raw = context
+            .load_config_document_now(deadline, voice_conversation)
+            .map_err(|_| unavailable("settings"))?;
+        let mode = crate::social_state::mode_stamp_now(&context)
+            .map_err(|_| unavailable("mode"))?
+            .mode;
+        let cfg = context
+            .normalized_in_mode(&raw, Some(mode))
+            .map_err(|_| unavailable("config"))?;
+        if let Some(authority) = &self.authority {
+            authority.check_with(&context, &cfg, mode)?;
+            // The effective voice switch is already resolved in this snapshot.
+            // Passing a runtime here would reopen settings with ordinary retries.
+            let current =
+                definitions_for_context(None, &cfg, authority.profile, &authority.conversation);
+            // Never expand the fitted menu here. A withdrawn or changed
+            // definition would require fitting a different request.
+            if !offered.iter().all(|tool| {
+                current.iter().any(|definition| {
+                    definition["name"] == tool.name.as_str()
+                        && definition["description"].as_str().unwrap_or_default()
+                            == tool.description.as_deref().unwrap_or_default()
+                        && tool.schema.as_ref() == Some(&definition["inputSchema"])
+                })
+            }) {
+                return Err(CheckError::Revoked("harness tool permissions changed"));
+            }
+        }
+        crate::model_view::with_blacklist_checked(&context, &cfg).map_err(|_| unavailable("filter"))
+    }
+
     pub(super) fn revoke(&self) -> Result<Option<String>, String> {
         match &self.authority {
             Some(a) => crate::social_state::revoke(&a.context, &a.conversation, &a.token)
@@ -361,6 +416,43 @@ impl Tools {
         let Some(authority) = &self.authority else {
             return error("tool authority is unavailable");
         };
+        if matches!(
+            call.fn_name.as_str(),
+            "memory_write" | "memory_search" | "memory_forget" | "memory_acl"
+        ) {
+            // Refuse calls outside the captured menu before inspecting arguments.
+            // A later policy change may revoke a captured tool, never add one.
+            if !self
+                .definitions
+                .iter()
+                .any(|tool| tool["name"] == call.fn_name)
+            {
+                return error("tool is no longer enabled");
+            }
+            if args["key"] != authority.conversation || args["token"] != authority.token {
+                return error("tool authority changed");
+            }
+            return crate::mcp::call_prepared_recorded_with_store(
+                &call.fn_name,
+                args,
+                &authority.context,
+                &self.memory_store,
+                |context, cfg, mode| {
+                    authority
+                        .check_with(context, cfg, mode)
+                        .map_err(|_| (403, "tool authority changed".into()))?;
+                    if !authority.profile.allows_tool_for_runtime(
+                        Some(context),
+                        cfg,
+                        Some(&authority.conversation),
+                        &call.fn_name,
+                    ) {
+                        return Err((403, "tool is no longer enabled".into()));
+                    }
+                    Ok(())
+                },
+            );
+        }
         // Use the same gate as mode, token and settings writers. Wait first, then recheck the turn.
         let reminder = super::reminders::NAMES.contains(&call.fn_name.as_str());
         let _gate = if reminder {
@@ -414,15 +506,6 @@ impl Tools {
             "web_search" | "web_fetch" | "snowluma_status" => {
                 crate::aux_mcp::call_tool(&call.fn_name, args, &authority.context)
             }
-            "memory_write" | "memory_search" | "memory_forget" | "memory_acl" => {
-                crate::mcp::call_prepared_recorded_with_store(
-                    &call.fn_name,
-                    args,
-                    &authority.context,
-                    &cfg,
-                    &self.memory_store,
-                )
-            }
             _ => crate::mcp::call_prepared_recorded(&call.fn_name, args, &authority.context),
         }
     }
@@ -459,7 +542,7 @@ pub(super) fn read_authority(
         mode,
         profile,
     }
-    .check_with(&cfg, mode)
+    .check_with(context, &cfg, mode)
     .map_err(String::from)?;
     Ok((cfg, profile))
 }
@@ -476,17 +559,27 @@ impl Authority {
             .load_config()
             .map_err(|reason| CheckError::Unavailable(reason.into()))?;
         let mode = Tools::current_mode(&self.context).map_err(CheckError::Unavailable)?;
-        self.check_with(&cfg, mode)
+        self.check_with(&self.context, &cfg, mode)
     }
 
-    fn check_with(&self, cfg: &Value, mode: crate::config::Mode) -> Result<(), CheckError> {
-        if crate::restore::recovery_pending(&self.context) {
-            return Err(CheckError::Unavailable(crate::restore::RECOVERY_REASON.into()));
+    fn check_with(
+        &self,
+        context: &RuntimeContext,
+        cfg: &Value,
+        mode: crate::config::Mode,
+    ) -> Result<(), CheckError> {
+        if crate::restore::recovery_pending(context) {
+            return Err(CheckError::Unavailable(
+                crate::restore::RECOVERY_REASON.into(),
+            ));
         }
         let allowed = if mode == crate::config::Mode::Mimic {
             crate::social_state::inbound_admitted(cfg, &self.conversation)
                 && crate::config::social_v2_enabled(cfg)
-                && self.context.read_social_state().map_err(CheckError::Unavailable)?["paused"] != true
+                && context
+                    .read_social_state()
+                    .map_err(CheckError::Unavailable)?["paused"]
+                    != true
         } else {
             crate::chat::allowed_in_mode(cfg, mode, &self.conversation)
         };
@@ -498,7 +591,7 @@ impl Authority {
                 "harness conversation authority changed",
             ));
         }
-        let token = crate::social_state::token(&self.context, &self.conversation)
+        let token = crate::social_state::token(context, &self.conversation)
             .map_err(|e| CheckError::Unavailable(e.to_string()))?;
         if token.as_deref() != Some(&self.token)
             || crate::social_state::generation(&self.token) != self.generation
@@ -1336,6 +1429,119 @@ mod tests {
     }
 
     #[test]
+    fn menu_final_snapshot_reopens_a_transient_settings_read_once_and_still_checks_permissions() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::time::Instant;
+
+        let fixture = Fixture::new("submission-settings", "mimic");
+        fixture.edit_config(|cfg| {
+            cfg["socialV2"] = json!({"enabled":true,"tools":{"sendVoice":true},
+                "voice":{"enabled":true,"tts":{"enabled":true}}});
+        });
+        let context = &fixture.context;
+        crate::settings::apply_conversation(
+            context, GROUP_KEY, "conversation.voiceTts", &json!(true), "fixture", "console",
+        ).unwrap();
+        let tools = fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
+        let menu = tools.model_tools().unwrap_or_else(|_| panic!("expected a live menu"));
+        assert!(menu.iter().any(|tool| tool.name.as_str() == "qq_say_voice"));
+        let submit = |failures: usize, code, revoke| {
+            let reads = Rc::new(Cell::new(0));
+            let observed = reads.clone();
+            let db = context.data_dir().join("settings.db");
+            crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |tx| {
+                    let current = observed.get() + 1;
+                    observed.set(current);
+                    let wait: i64 = tx.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+                    assert_eq!(wait, 0, "the final snapshot must not queue on a writer");
+                    if current > failures {
+                        return Ok(());
+                    }
+                    if revoke && current == 1 {
+                        let other = rusqlite::Connection::open(&db)?;
+                        assert_eq!(other.execute(
+                            "UPDATE conversation_settings SET value='false' WHERE conversation=?1 AND key='conversation.voiceTts'",
+                            [GROUP_KEY],
+                        )?, 1);
+                    }
+                    Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None))
+                }));
+            });
+            let bound = Instant::now() + crate::briefing::WAKE_RECALL_BUDGET;
+            let result = tools.submission_view(context, &menu, bound);
+            crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
+            assert!(Instant::now() < bound);
+            (result, reads.get())
+        };
+        let (recovered, reads) = submit(1, rusqlite::ffi::SQLITE_BUSY, false);
+        assert!(recovered.is_ok(), "a brief settings transition lost an otherwise valid submission");
+        assert_eq!(reads, 2);
+        let (persistent, reads) = submit(3, rusqlite::ffi::SQLITE_BUSY, false);
+        assert!(persistent.is_err());
+        assert_eq!(reads, 2);
+        let (invalid, reads) = submit(1, rusqlite::ffi::SQLITE_CORRUPT, false);
+        assert!(invalid.is_err());
+        assert_eq!(reads, 1);
+        let (revoked, reads) = submit(1, rusqlite::ffi::SQLITE_BUSY, true);
+        assert!(matches!(revoked, Err(CheckError::Revoked(_))));
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn menu_final_mimic_snapshot_requires_a_verified_conversation_voice_grant() {
+        let fixture = Fixture::new("menu-voice-grant", "mimic");
+        fixture.edit_config(|cfg| {
+            cfg["socialV2"] = json!({"enabled":true,"tools":{"sendVoice":true},
+                "voice":{"enabled":true,"tts":{"enabled":true}}});
+        });
+        let tools = fixture
+            .capture(crate::config::Mode::Mimic, GROUP_KEY)
+            .unwrap();
+        let menu = tools
+            .model_tools()
+            .unwrap_or_else(|_| panic!("expected a live menu"));
+        assert!(menu.iter().any(|tool| tool.name.as_str() == "qq_say_voice"));
+        let final_check = || {
+            tools.submission_view(
+                &fixture.context,
+                &menu,
+                std::time::Instant::now() + std::time::Duration::from_millis(250),
+            )
+        };
+        assert!(
+            final_check().is_ok(),
+            "an absent override should inherit the global grant"
+        );
+        let update = |value: bool| {
+            crate::settings::apply_conversation(
+                &fixture.context,
+                GROUP_KEY,
+                "conversation.voiceTts",
+                &json!(value),
+                "fixture",
+                "console",
+            )
+            .unwrap()
+        };
+        update(false);
+        assert!(
+            final_check().is_err(),
+            "a withdrawn override reached the model"
+        );
+        update(true);
+        assert!(final_check().is_ok(), "a valid local override was lost");
+        let db =
+            rusqlite::Connection::open(fixture.context.data_dir().join("settings.db")).unwrap();
+        assert_eq!(db.execute("UPDATE conversation_settings SET value='42' WHERE conversation=?1 AND key='conversation.voiceTts'", [GROUP_KEY]).unwrap(),1);
+        assert!(
+            final_check().is_err(),
+            "unverifiable final override inherited the global voice grant"
+        );
+    }
+
+    #[test]
     fn menu_direct_send_switches_narrow_every_menu_like_the_console() {
         let fixture = Fixture::new("send-switches", "closed-agent");
         fixture.edit_config(|cfg| cfg["socialV2"] = json!({"tools": {"sendPrivate": false}}));
@@ -1764,6 +1970,72 @@ mod tests {
             assert_eq!(args["key"], GROUP_KEY);
             assert!(!args["token"].as_str().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn memory_tool_reads_settings_outside_social_and_restore_gates() {
+        use std::{cell::Cell, rc::Rc};
+
+        let fixture = Fixture::new("memory-gates", "mimic");
+        let context = &fixture.context;
+        crate::settings::apply(
+            context, "memory.inject.relatedTopK", &json!(1), "fixture", "console",
+        )
+        .unwrap();
+        let tools = fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
+        let write = call("memory_write", json!({"key":GROUP_KEY, "token":"", "content":"pear"}));
+        let args = tools.prepare(&write).unwrap();
+        let probe = context.clone();
+        let observed = Rc::new(Cell::new(0));
+        let reads = observed.clone();
+        let busy = Rc::new(Cell::new(false));
+        let held = busy.clone();
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_| {
+                reads.set(reads.get() + 1);
+                for path in ["locks/restore-writers.lock", "locks/social-v2.lock"] {
+                    if probe.open_locked_file(crate::runtime::RuntimeArea::Data, path).is_err() {
+                        held.set(true);
+                    }
+                }
+                Ok(())
+            }));
+        });
+        let result = tools.dispatch(&write, &args);
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert_ne!(result["isError"], true);
+        assert!(observed.get() > 0);
+        assert!(!busy.get(), "memory action held a gate across the settings read");
+    }
+
+    #[test]
+    fn memory_tool_rechecks_pause_after_social_contention() {
+        let fixture = Fixture::new("memory-pause", "mimic");
+        let tools = fixture
+            .capture(crate::config::Mode::Mimic, GROUP_KEY)
+            .unwrap();
+        let write = call(
+            "memory_write",
+            json!({"key":GROUP_KEY, "token":"", "content":"pending"}),
+        );
+        let args = tools.prepare(&write).unwrap();
+        let ctx = fixture.context.clone();
+        let mut doc = ctx.read_social_state().unwrap();
+        doc["paused"] = json!(true);
+        let gate = crate::conversation_state::try_acquire(&ctx).unwrap();
+        crate::conversation_state::on_gate_contention(move || {
+            ctx.write_atomic(
+                crate::runtime::RuntimeArea::Data,
+                "social-v2.json",
+                doc.to_string().as_bytes(),
+            )
+            .unwrap();
+            drop(gate);
+        });
+        let result = tools.dispatch(&write, &args);
+        assert_eq!(result["isError"], true);
+        assert_eq!(fixture.context.read_social_state().unwrap()["paused"], true);
+        assert!(!crate::memory::db_exists_for_runtime(&fixture.context).unwrap());
     }
 
     #[test]
@@ -2521,7 +2793,7 @@ mod tests {
             crate::restore::RECOVERY_REASON
         );
 
-        // 3. memory_actions (settings-get, write, prepare_tool_action(_, false), admin routes) refuse.
+        // 3. memory_actions (settings-get, write, prepare_tool_action, admin routes) refuse.
         assert_eq!(
             crate::memory_actions::tool_action(
                 &fixture.context,
@@ -2545,7 +2817,7 @@ mod tests {
                 &fixture.context,
                 "write",
                 &json!({"key": GROUP_KEY, "token": token, "content": "blocked"}),
-                false,
+                |_, _, _| Ok(()),
             )
             .err()
             .unwrap()
@@ -2577,14 +2849,14 @@ mod tests {
             &fixture.context,
             "search",
             &json!({"key": GROUP_KEY, "token": token, "query": "x"}),
-            true,
+            |_, _, _| Ok(()),
         )
         .unwrap();
         assert_eq!(
             crate::memory_actions::execute_tool_action_with_store(
                 &fixture.context,
                 &unguarded,
-                prepared,
+                prepared.op,
             )
             .unwrap_err()
             .0,

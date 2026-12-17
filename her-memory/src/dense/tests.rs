@@ -30,7 +30,11 @@ impl ModelResources for Absent {
 }
 
 fn store_with_fact(text: &str) -> MemoryStore {
-    let store = MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), None).unwrap();
+    store_with_message(text, Some("private:7001".into()))
+}
+
+fn store_with_message(text: &str, owner: Option<String>) -> MemoryStore {
+    let store = MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), owner).unwrap();
     store
         .for_reader("private:7001")
         .write_message(
@@ -170,6 +174,27 @@ fn dense_hits(store: &MemoryStore, model: &DenseModel) -> usize {
 }
 
 #[test]
+fn attributed_evidence_keeps_its_source_for_search_without_automatic_delivery() {
+    let store = store_with_message("blueberries in autumn", None);
+    let reader = store.for_reader("private:7001");
+    let explicit = reader.search("blueberries", &[], 5).unwrap();
+    assert_eq!(explicit.len(), 1);
+    assert_eq!(explicit[0].kind, "inference");
+    assert_eq!(explicit[0].message_id.as_deref(), Some("fact"));
+    assert_eq!(explicit[0].attributed_to.as_deref(), Some("7001"));
+    assert_eq!(explicit[0].content, "7001说：blueberries in autumn");
+    assert!(recall(&reader, "blueberries", None, 5, &[])
+        .unwrap()
+        .is_empty());
+    let model = DenseModel::with_loader(|_| Some(Box::new(|_| Some(vec![vec![1.0; 384]]))));
+    assert_eq!(dense_hits(&store, &model), 0);
+    assert!(reader
+        .visible_hits_by_ids(&[explicit[0].id], 0)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn warm_recall_repairs_corrupt_width_and_refuses_legacy_probe_hits() {
     let store = store_with_fact("蓝莓");
     let reader = store.for_reader("private:7001");
@@ -222,9 +247,223 @@ fn warm_recall_repairs_corrupt_width_and_refuses_legacy_probe_hits() {
     );
 }
 
+fn ready_for_embedding<'a>(
+    store: &'a MemoryStore,
+    model: &'a DenseModel,
+    recheck: bool,
+) -> MemoryMigrator<'a> {
+    let mut migrator = store.migrator().unwrap();
+    if recheck {
+        assert!(migrator.run_to_completion().unwrap().complete);
+    } else {
+        while migrator.status().unwrap().provenance.status != crate::migrate::STATUS_COMPLETED {
+            migrator.step().unwrap();
+        }
+    }
+    migrator
+        .with_model_resources(Arc::new(Absent::default()))
+        .with_dense_model(Some(model))
+}
+
+fn unit_embedding() -> Vec<u8> {
+    let mut bytes = vec![0; 384 * 4];
+    bytes[..4].copy_from_slice(&1f32.to_ne_bytes());
+    bytes
+}
+
+#[test]
+fn detached_embedding_rechecks_each_rows_owner_and_scope_before_advancing() {
+    let model = DenseModel::with_loader(|_| Some(Box::new(|_| Some(vec![vec![1.0; 384]]))));
+    for recheck in [false, true] {
+        for change in [
+            "UPDATE memory SET owner_id='private:7002'",
+            "UPDATE memory SET owner_type='person'",
+            "UPDATE memory SET scope='group'",
+        ] {
+            let store = store_with_fact("blueberries");
+            let mut migrator = ready_for_embedding(&store, &model, recheck);
+            let batch = migrator.select_embedding_batch().unwrap().unwrap();
+            assert_eq!(store.conn().execute(change, []).unwrap(), 1);
+            assert_eq!(
+                migrator
+                    .publish_embedding_batch(
+                        &batch,
+                        model.spec().fingerprint(),
+                        vec![unit_embedding()]
+                    )
+                    .unwrap(),
+                crate::StepOutcome::Progressed {
+                    phase: crate::MigrationPhase::Embeddings,
+                    processed: 0,
+                    last_id: 0,
+                },
+                "published a stale vector after {change}, recheck={recheck}"
+            );
+            assert!(MemoryMigrator::embeddings_pending_readonly(store.conn(), &model).unwrap());
+            assert!(migrator.run_to_completion().unwrap().complete);
+            assert!(!MemoryMigrator::embeddings_pending_readonly(store.conn(), &model).unwrap());
+        }
+    }
+}
+
+#[test]
+fn detached_embedding_rejects_wrong_contract_or_vectors_before_any_write() {
+    let store = store_with_fact("blueberries");
+    store
+        .for_reader("private:7001")
+        .write_message(
+            VerifiedMessage {
+                id: "second",
+                text: "peaches",
+                author_id: "7001",
+                position: (11, 0),
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    let model = DenseModel::with_loader(|_| None);
+    let other = model.with_spec(crate::DenseModelSpec {
+        passage_prefix: "other: ",
+        ..crate::MULTILINGUAL_E5_SMALL
+    });
+    let migrator = ready_for_embedding(&store, &model, false);
+    let batch = migrator.select_embedding_batch().unwrap().unwrap();
+    let before = migrator.status().unwrap().embeddings;
+    let current = model.spec().fingerprint();
+    let changed = other.spec().fingerprint();
+    let pair = |last| vec![unit_embedding(), last];
+    let invalid = |value: f32| {
+        let mut bytes = unit_embedding();
+        bytes[..4].copy_from_slice(&value.to_ne_bytes());
+        pair(bytes)
+    };
+    for (case, publisher, fingerprint, vectors) in [
+        ("changed selection", &other, changed, pair(unit_embedding())),
+        ("wrong encoder", &model, changed, pair(unit_embedding())),
+        ("wrong publisher", &other, current, pair(unit_embedding())),
+        ("missing", &model, current, vec![unit_embedding()]),
+        ("extra", &model, current, vec![unit_embedding(); 3]),
+        ("width", &model, current, pair(vec![1; 8])),
+        ("zero", &model, current, invalid(0.0)),
+        ("infinite", &model, current, invalid(f32::INFINITY)),
+        ("nan", &model, current, invalid(f32::NAN)),
+        ("unnormalized", &model, current, invalid(2.0)),
+    ] {
+        let result = store
+            .migrator()
+            .unwrap()
+            .with_dense_model(Some(publisher))
+            .publish_embedding_batch(&batch, fingerprint, vectors);
+        assert!(result.is_err(), "accepted {case}: {result:?}");
+        assert_eq!(migrator.status().unwrap().embeddings, before);
+        assert!(store
+            .for_reader("private:7001")
+            .cached_probes(model.spec(), 2)
+            .unwrap()
+            .is_empty());
+    }
+    // A per-row failure marker still lets the next row make progress.
+    migrator
+        .publish_embedding_batch(&batch, current, vec![Vec::new(), unit_embedding()])
+        .unwrap();
+    assert!(!MemoryMigrator::embeddings_pending_readonly(store.conn(), &model).unwrap());
+    let empty = migrator.select_embedding_batch().unwrap().unwrap();
+    let before = migrator.status().unwrap().embeddings;
+    for (fingerprint, vectors) in [(changed, vec![]), (current, vec![unit_embedding()])] {
+        assert!(migrator
+            .publish_embedding_batch(&empty, fingerprint, vectors)
+            .is_err());
+        assert_eq!(migrator.status().unwrap().embeddings, before);
+    }
+}
+
+#[test]
+fn detached_embedding_cannot_skip_progress_for_another_model() {
+    let store = store_with_fact("blueberries");
+    let model = DenseModel::with_loader(|_| None);
+    let other = model.with_spec(crate::DenseModelSpec {
+        revision: "different",
+        ..crate::MULTILINGUAL_E5_SMALL
+    });
+    let migrator = ready_for_embedding(&store, &model, false);
+    let batch = migrator.select_embedding_batch().unwrap().unwrap();
+    let before = migrator.status().unwrap().embeddings;
+    let result = store
+        .migrator()
+        .unwrap()
+        .with_dense_model(Some(&other))
+        .mark_embeddings_unavailable_for_batch(&batch);
+    assert!(result.is_err(), "skipped another model's rows: {result:?}");
+    assert_eq!(migrator.status().unwrap().embeddings, before);
+}
+
+#[test]
+fn scoped_embedding_rechecks_source_even_when_reader_retains_access() {
+    for (name, change) in [
+        ("owner", "UPDATE memory SET owner_id='group:3'"),
+        ("scope", "UPDATE memory SET scope='private'"),
+        ("grant", "DELETE FROM memory_acl WHERE reader_id='group:2'"),
+    ] {
+        let uri = format!("file:embedding-{name}?mode=memory&cache=shared");
+        let store = MemoryStore::open_prepared(
+            Connection::open(&uri).unwrap(),
+            Some("private:7001".into()),
+        )
+        .unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO memory(owner_type,owner_id,scope,kind,content,source,created_at)
+             VALUES('session','group:1','group','fact','blueberries','fixture',1);",
+            )
+            .unwrap();
+        store
+            .admin()
+            .grant(
+                "session", "group:2", "session", "group:1", "read", "fixture",
+            )
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let model = DenseModel::with_loader(move |_| {
+            let tx = tx.clone();
+            let uri = uri.clone();
+            Some(Box::new(move |texts| {
+                if texts[0].starts_with("passage: ") {
+                    let other = Connection::open(&uri).unwrap();
+                    tx.send(other.execute(change, []).unwrap()).unwrap();
+                }
+                Some(vec![vec![1.0; 384]])
+            }))
+        });
+        // The owner can see either version. A delegated reader loses its grant.
+        let reader = store.for_reader(if name == "grant" {
+            "group:2"
+        } else {
+            "private:7001"
+        });
+        let hits = recall(
+            &reader,
+            "autumn fruit",
+            Some(SemanticQuery {
+                query: "autumn fruit",
+                model: Some(&model),
+                resources: Arc::new(Absent::default()),
+            }),
+            5,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), 1);
+        assert!(hits.is_empty(), "used a stale vector after {name} changed");
+        assert!(MemoryMigrator::embeddings_pending_readonly(store.conn(), &model).unwrap());
+    }
+}
+
 #[test]
 fn activating_after_sparse_migration_repairs_stale_rows_and_later_imports() {
-    let store = store_with_fact("蓝莓");
+    // Migration must still backfill attributed rows for deliberate searches.
+    let store = store_with_message("蓝莓", None);
     let reader = store.for_reader("private:7001");
     let add = |id, text| {
         reader
@@ -417,7 +656,7 @@ fn same_root_reuses_matching_rows_and_isolates_each_embedding_contract() {
 
 #[test]
 fn bilingual_recall_prefixes_before_truncation_and_caches_normalized_vectors() {
-    let store = store_with_fact(&"莓".repeat(2_100));
+    let store = store_with_fact(&format!("7001说：{}", "莓".repeat(2_100)));
     let reader = store.for_reader("private:7001");
     let (tx, rx) = std::sync::mpsc::channel();
     let model = DenseModel::with_loader(move |_| {
@@ -626,10 +865,7 @@ fn w2_bounded_worker_retains_permit_across_timeout_and_interrupts_batch() {
     assert_ne!(old_inc, new_inc);
     assert_eq!(db_incarnation(reader.conn).unwrap(), new_inc);
 
-    let qvec = vec![1.0f32; 384]
-        .into_iter()
-        .flat_map(f32::to_ne_bytes)
-        .collect::<Vec<_>>();
+    let qvec = unit_embedding();
     let fp = crate::MULTILINGUAL_E5_SMALL.fingerprint();
     assert!(matches!(
         complete_hybrid_from_snapshot(&reader, &snap, &qvec, &fp, 5, &RecallConfig::default(),)
@@ -680,9 +916,8 @@ fn w2_bounded_worker_retains_permit_across_timeout_and_interrupts_batch() {
     );
     let fresh_batch = crate::PendingEmbeddingBatch {
         incarnation: db_incarnation(reader.conn).unwrap(),
-        prev_last_id: batch.prev_last_id,
         recheck: true,
-        rows: batch.rows.clone(),
+        ..batch.clone()
     };
     assert!(old_inc_batch != fresh_batch.incarnation);
     assert_eq!(
@@ -694,16 +929,12 @@ fn w2_bounded_worker_retains_permit_across_timeout_and_interrupts_batch() {
 
     // Empty batches (both recheck and initial) must return IncarnationMismatch when incarnation changed.
     let empty_initial = crate::PendingEmbeddingBatch {
-        incarnation: old_inc_batch.clone(),
-        prev_last_id: 0,
-        recheck: false,
         rows: Vec::new(),
+        ..batch
     };
     let empty_recheck = crate::PendingEmbeddingBatch {
-        incarnation: old_inc_batch,
-        prev_last_id: 0,
         recheck: true,
-        rows: Vec::new(),
+        ..empty_initial.clone()
     };
     assert_eq!(
         mut_migrator

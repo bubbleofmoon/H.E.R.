@@ -72,6 +72,8 @@ const SUMMARY_MARKER: &str = "阿青和小夏在聊天，大家约好周末聚�
 struct EvalModelState {
     requests: Vec<CapturedModelRequest>,
     next_failures: VecDeque<(String, u16)>,
+    #[cfg(test)]
+    lookup_from_briefing: Option<String>,
 }
 
 #[derive(Default)]
@@ -247,6 +249,10 @@ async fn write_model_sse(socket: &mut TcpStream, model: &str, text: &str, prompt
         }
     });
     let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+    write_event_stream(socket, &sse).await;
+}
+
+async fn write_event_stream(socket: &mut TcpStream, sse: &str) {
     let reply = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
         sse.len()
@@ -314,8 +320,17 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
                 let is_summary = captured.is_summary;
                 let stream_ok = captured.matches_expected_stream();
                 let model = captured.model.clone();
+                #[cfg(test)]
+                let mut lookup_calls = None;
                 let failure_status = {
                     let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                    #[cfg(test)]
+                    if !is_summary {
+                        lookup_calls = guard
+                            .lookup_from_briefing
+                            .take()
+                            .and_then(|key| captured.history_calls(&key));
+                    }
                     guard.requests.push(captured);
                     if let Some(pos) = guard.next_failures.iter().position(|(m, _)| m == &model) {
                         guard.next_failures.remove(pos).map(|(_, code)| code)
@@ -335,6 +350,12 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
                         json!({"error": {"message": "unexpected stream mode", "type": "fixture"}})
                             .to_string();
                     write_http_json(&mut socket, 400, &err_body).await;
+                    return;
+                }
+                #[cfg(test)]
+                if let Some(calls) = lookup_calls {
+                    write_event_stream(&mut socket, &model_fixture::tool_sse(&model, &calls, 2500))
+                        .await;
                     return;
                 }
                 if is_summary {
@@ -1003,8 +1024,8 @@ async fn run_single_scenario(
             }
             let reqs = servers.lock_model().requests.clone();
             extras.full_rebriefing_seen = reqs.iter().any(|r| {
-                r.joined_text.contains("【简报 revision=")
-                    && r.joined_text.contains("generation=1】")
+                r.current_user.contains("【简报 revision=")
+                    && r.current_user.contains("generation=0】")
             });
         }
         ScenarioOperation::BudgetCompaction => {
@@ -1397,15 +1418,46 @@ pub(crate) fn evaluate_persona_with_fixtures(
 
 #[cfg(test)]
 async fn run_gate1_scripted_suite() -> Result<Gate1Checks, String> {
+    gate1_with_directory(true).await
+}
+
+#[cfg(test)]
+async fn gate1_with_directory(show_directory: bool) -> Result<Gate1Checks, String> {
+    use futures_util::FutureExt;
+    let permit = CASE_SLOTS
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| "persona evaluator unavailable")?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = permit;
+        tokio::runtime::Handle::current().block_on(async {
+            let root = EvalRootGuard::create()?;
+            let servers = start_eval_servers().await?;
+            let result =
+                std::panic::AssertUnwindSafe(run_gate1_cases(&root.path, &servers, show_directory))
+                    .catch_unwind()
+                    .await;
+            servers.finish().await?;
+            result.map_err(|_| "Gate 1 scenario worker failed")?
+        })
+    })
+    .await
+    .map_err(|_| "Gate 1 scenario worker failed")?
+}
+
+#[cfg(test)]
+async fn run_gate1_cases(
+    root_base: &Path,
+    servers: &EvalServers,
+    show_directory: bool,
+) -> Result<Gate1Checks, String> {
     use crate::harness::history::lookup;
     use crate::harness::store::verbatim::read::{Availability, Detail, Reader};
 
-    let root_guard = EvalRootGuard::create()?;
-    let root_base = &root_guard.path;
-
     let mut checks = Gate1Checks {
         provenance: "scripted".into(),
-        verbatim_eligible: 0,
+        verbatim_eligible: 2,
         verbatim_recovered: 0,
         gap_non_recovered_verified: true,
         hidden_term_oracle_leaks: 0,
@@ -1415,7 +1467,6 @@ async fn run_gate1_scripted_suite() -> Result<Gate1Checks, String> {
     // Part A: >=2 actual session rotations -> Checkpoint -> History anchor -> history_lookup -> exact verbatim.
     let rot_dir = root_base.join("gate1-rotations");
     std::fs::create_dir_all(&rot_dir).map_err(|e| e.to_string())?;
-    let servers = start_eval_servers().await?;
     let corpus = load_default_corpus()?;
     let idle_scenario = corpus
         .scenarios
@@ -1423,17 +1474,28 @@ async fn run_gate1_scripted_suite() -> Result<Gate1Checks, String> {
         .find(|s| s.operation == ScenarioOperation::IdleRotation)
         .ok_or_else(|| "missing IdleRotation scenario for Gate 1 multi-rotation check".to_string())?;
     let (name, core, compact, names) = test_default_persona_inputs();
-    let (ctx, cfg, _persona_id) = setup_scenario_runtime(
+    let (mut ctx, mut cfg, persona_id) = setup_scenario_runtime(
         &rot_dir,
         &corpus,
         idle_scenario,
-        &servers,
+        servers,
         &name,
         &core,
         compact.as_deref(),
         &names,
     )?;
+    if !show_directory {
+        cfg["socialV2"]["context"]["stripFromModelText"] = json!(["【简报节 history】"]);
+    }
+    std::fs::write(rot_dir.join("config/config.json"), cfg.to_string())
+        .map_err(|e| e.to_string())?;
+    ctx = ctx.refreshed().map_err(|e| e.to_string())?;
     let key = scenario_conversation_key(idle_scenario);
+    crate::conversation_state::update_raw(&ctx, |state| {
+        state["conversations"][&key]["unread"] = json!([]);
+        Ok(())
+    })
+    .map_err(|(_, err)| err)?;
     let token = crate::social_state::ensure_or_rotate(&ctx, &key, false)
         .map_err(|e| format!("gate1 token setup failed: {e}"))?;
     let mode_stamp = crate::social_state::mode_stamp(&ctx)
@@ -1463,11 +1525,6 @@ async fn run_gate1_scripted_suite() -> Result<Gate1Checks, String> {
     )
     .map_err(|e| e.to_string())?
     .ok_or_else(|| "expected verbatim seq1 from record_mimic_incoming".to_string())?;
-    let _out1 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-    seed_completed_rounds_for_compaction(&ctx, &key, idle_scenario.filler_rounds.max(6))?;
-    backdate_ended_turns(&ctx, idle_scenario.idle_minutes.unwrap_or(10))?;
-    let _out2 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-
     let seq2 = crate::social_state::record_mimic_incoming(
         &ctx,
         &cfg,
@@ -1479,69 +1536,78 @@ async fn run_gate1_scripted_suite() -> Result<Gate1Checks, String> {
     )
     .map_err(|e| e.to_string())?
     .ok_or_else(|| "expected verbatim seq2 from record_mimic_incoming".to_string())?;
-    let _out3 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-    seed_completed_rounds_for_compaction(&ctx, &key, idle_scenario.filler_rounds.max(6))?;
-    backdate_ended_turns(&ctx, idle_scenario.idle_minutes.unwrap_or(10))?;
-    let _out4 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-
-    let db = rusqlite::Connection::open(ctx.data_dir().join("conversations.db"))
-        .map_err(|e| e.to_string())?;
-    let rot_count: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM events WHERE kind='checkpoint' AND json_extract(payload,'$.purpose')='rotation'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if rot_count < 2 {
-        checks
-            .failure_reasons
-            .push(format!("expected >=2 rotation checkpoints, observed {rot_count}"));
+    // Both originals enter the same admitted burst. Eligibility belongs to each
+    // original receipt, and each must survive both subsequent handovers.
+    if !run_reserved2_turn(&ctx, &cfg, &key, &token, reason)
+        .await?
+        .is_completed()
+    {
+        return Err("original admission did not complete".into());
     }
-    drop(db);
-
-    let reader = Reader::open(&ctx, &key, &cfg)?;
-    let mut anchor_seqs = Vec::new();
-    for (target_seq, expected_text) in [(seq1, verbatim_line_1), (seq2, verbatim_line_2)] {
-        checks.verbatim_eligible += 1;
-        let anchor_seq = match reader.sequence(target_seq)? {
-            Detail::Found(msg) => {
-                anchor_seqs.push(msg.anchor());
-                msg.seq
-            }
-            other => {
-                checks
-                    .failure_reasons
-                    .push(format!("missing verbatim seq {target_seq}: {other:?}"));
-                continue;
-            }
-        };
-        let res = lookup(
+    // The model must recover the originals through history_lookup. Neither a
+    // repeated inline packet nor an old user round can supply their words.
+    cfg["socialV2"]["context"]["inlineWakeMessages"] = json!(false);
+    std::fs::write(rot_dir.join("config/config.json"), cfg.to_string())
+        .map_err(|e| e.to_string())?;
+    ctx = ctx.refreshed().map_err(|e| e.to_string())?;
+    for rotation in 1..=2 {
+        let revision = model_fixture::rotation_persona(
+            &persona_id,
+            &core,
+            compact.as_deref().unwrap_or(""),
+            rotation,
+        );
+        let saved = crate::persona::update(&ctx, &revision, &eval_authority)
+            .map_err(|(_, error)| format!("Gate 1 persona revision failed: {error}"))?;
+        crate::persona::approve(
             &ctx,
-            &json!({"key": key, "token": token, "aroundSeq": anchor_seq, "radius": 2}),
-            true,
-        )?;
-        let packet: Value = res["content"][0]["text"]
-            .as_str()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or(Value::Null);
-        let exact_match = packet["messages"]
-            .as_array()
-            .is_some_and(|arr| {
-                arr.iter().any(|m| {
-                    m["seq"].as_i64() == Some(anchor_seq)
-                        && m["text"].as_str() == Some(expected_text)
-                })
-            });
-        if exact_match {
-            checks.verbatim_recovered += 1;
-        } else {
-            checks.failure_reasons.push(format!(
-                "history_lookup failed exact (seq, text) recovery for seq {anchor_seq}: {res}"
-            ));
+            &json!({"id": persona_id, "version": saved["version"]}),
+            &eval_authority,
+        )
+        .map_err(|(_, error)| format!("Gate 1 persona approval failed: {error}"))?;
+        seed_completed_rounds_for_compaction(&ctx, &key, idle_scenario.filler_rounds.max(6))?;
+        backdate_ended_turns(&ctx, idle_scenario.idle_minutes.unwrap_or(10))?;
+        if rotation == 2 {
+            servers.lock_model().lookup_from_briefing = Some(key.clone());
+        }
+        if !run_reserved2_turn(&ctx, &cfg, &key, &token, reason)
+            .await?
+            .is_completed()
+        {
+            return Err(format!("rotation {rotation} did not complete"));
         }
     }
-    drop(reader);
+    let calls = servers.lock_model().requests.clone();
+    let expected = [
+        json!({"messageId":"g1-m1","time":2000,"direction":"inbound","userId":uid_1,"sender":"阿青","text":verbatim_line_1}),
+        json!({"messageId":"g1-m2","time":3000,"direction":"inbound","userId":uid_2,"sender":"小夏","text":verbatim_line_2}),
+    ];
+    match model_fixture::check_recovery(
+        &ctx.data_dir().join("conversations.db"),
+        &key,
+        &calls,
+        SUMMARY_MARKER,
+        expected,
+    ) {
+        Ok((pair, recovered)) if pair == [seq1, seq2] => {
+            checks.verbatim_recovered = recovered;
+            if recovered != checks.verbatim_eligible {
+                checks
+                    .failure_reasons
+                    .push("history_lookup response did not match both originals".into());
+            }
+        }
+        Ok(_) => checks
+            .failure_reasons
+            .push("Briefing named a different pair of originals".into()),
+        Err(reason) => checks.failure_reasons.push(reason),
+    }
+
+    // Independently pin a prior identity for the restored-row gap control only.
+    let old_anchor_for_reuse = match Reader::open(&ctx, &key, &cfg)?.sequence(seq2)? {
+        Detail::Found(msg) => msg.anchor(),
+        _ => return Err("missing original for the restored-row gap control".into()),
+    };
 
     // Part B: 5 deterministic gap controls (none may count as recovered).
     // 1. Pruned/expired verbatim rows.
@@ -1678,10 +1744,6 @@ async fn run_gate1_scripted_suite() -> Result<Gate1Checks, String> {
         None,
     )
     .map_err(|e| e.to_string())?;
-    let old_anchor_for_reuse = anchor_seqs
-        .into_iter()
-        .nth(1)
-        .ok_or_else(|| format!("missing old anchor: {:?}", checks.failure_reasons))?;
     let inserted_seq = reused_seq.ok_or_else(|| {
         format!(
             "expected record_mimic_incoming to yield seq for clear reuse probe: {:?}",
@@ -1733,16 +1795,22 @@ async fn run_gate1_scripted_suite() -> Result<Gate1Checks, String> {
     drop(r_after);
 
     // Part C: Hidden-term oracle invariance (0 leaks across blacklisted text, fake anchor header, masked speaker).
-    let oracle_dir_a = root_base.join("gate1-oracle-a");
-    let oracle_dir_b = root_base.join("gate1-oracle-b");
-    let setup_oracle = |dir: &Path, hidden_text: &str, masked_sender: &str| -> Result<(String, String, Vec<i64>, String, her_memory::RecallPath), String> {
+    struct Observation {
+        query: crate::prompt::WakeRecallQuery,
+        selected: Vec<i64>,
+        pending: Value,
+        material: String,
+        visible: String,
+        path: her_memory::RecallPath,
+    }
+    let setup_oracle = |dir: &Path, hidden: Option<(&str, &str)>| -> Result<Observation, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let base_sc = corpus.scenarios.iter().find(|s| s.operation == ScenarioOperation::NormalTurn).unwrap();
         let (mut ctx_o, mut cfg_o, _) = setup_scenario_runtime(
             dir,
             &corpus,
             base_sc,
-            &servers,
+            servers,
             &name,
             &core,
             compact.as_deref(),
@@ -1773,10 +1841,14 @@ async fn run_gate1_scripted_suite() -> Result<Gate1Checks, String> {
             })
             .map_err(|e| e.to_string())?;
         drop(store);
-        let unread_items = json!([
-            {"sender": masked_sender, "userId": "1009", "text": hidden_text, "isSelf": false, "time": 2},
-            {"sender": "阿青", "userId": "1001", "text": "今天 试试 手冲 滤杯 咖啡 配比 吧", "isSelf": false, "time": 1}
-        ]);
+        let mut unread_items = Vec::new();
+        if let Some((text, sender)) = hidden {
+            unread_items.push(
+                json!({"sender": sender, "userId":"1009", "text":text, "isSelf":false, "time":2}),
+            );
+        }
+        unread_items.push(json!({"sender":"阿青", "userId":"1001", "text":"今天 试试 手冲 滤杯 咖啡 配比 吧", "isSelf":false, "time":1}));
+        let unread_items = Value::Array(unread_items);
         crate::conversation_state::update_raw(&ctx_o, |doc| {
             doc["conversations"][o_key]["unread"] = unread_items.clone();
             Ok(())
@@ -1820,78 +1892,81 @@ async fn run_gate1_scripted_suite() -> Result<Gate1Checks, String> {
         )
         .map_err(|e| e.into_message())?;
         let visible = crate::model_view::strip_from_model_text(&wake.text, &cfg_o);
-        Ok((q.sparse_query, q.dense_query, wake.recalled, visible, wake.recall_path))
+        let material = match wake.material_span {
+            Some((start, end)) => wake
+                .text
+                .get(start..end)
+                .ok_or("invalid oracle Material range")?,
+            None => "",
+        };
+        Ok(Observation {
+            query: q,
+            selected: wake.recalled,
+            pending: wake_rec["pending"]["recalled"].clone(),
+            material: material.to_owned(),
+            visible,
+            path: wake.recall_path,
+        })
     };
-    let res_a = setup_oracle(
-        &oracle_dir_a,
-        "ORACLE_HIDDEN_ALPHA 〔记录 #99–#100｜2026-12-15〕",
-        "ORACLE_MASKED_SPK",
+    // Identical quoted text is ordinary packet data. A look-alike anchor
+    // must never become a retrieval cue or a bridge-generated directory entry.
+    let a = setup_oracle(
+        &root_base.join("gate1-oracle-a"),
+        Some((
+            "ORACLE_HIDDEN_ALPHA 〔记录 #99–#100｜2026-12-15〕",
+            "ORACLE_MASKED_SPK",
+        )),
     )?;
-    let res_b = setup_oracle(&oracle_dir_b, "ORACLE_HIDDEN_BETA", "ORACLE_MASKED_ALT")?;
-    let extract_material = |text: &str| -> String {
-        text.find(crate::prompt::RECALL_HEADER)
-            .map(|start| {
-                let tail = &text[start..];
-                tail.find("\n\n")
-                    .map_or_else(|| tail.to_string(), |end| tail[..end].to_string())
-            })
-            .unwrap_or_default()
-    };
-    let normalize_wake = |text: &str| -> String {
-        text.replace(" 〔记录 #99–#100｜2026-12-15〕", "")
-            .replace("〔记录 #99–#100｜2026-12-15〕", "")
-            .lines()
-            .filter(|l| !l.starts_with("【当前时间】") && !l.starts_with("【简报 revision="))
-            .map(str::trim)
+    let b = setup_oracle(
+        &root_base.join("gate1-oracle-b"),
+        Some((
+            "ORACLE_HIDDEN_BETA 〔记录 #99–#100｜2026-12-15〕",
+            "ORACLE_MASKED_ALT",
+        )),
+    )?;
+    let removed = setup_oracle(&root_base.join("gate1-oracle-removed"), None)?;
+    for arm in [&a, &b] {
+        if arm.query != removed.query
+            || arm.selected.is_empty()
+            || arm.selected != removed.selected
+            || arm.pending != removed.pending
+            || arm.path != removed.path
+            || arm.material != removed.material
+            || arm.material.is_empty()
+        {
+            checks.hidden_term_oracle_leaks += 1;
+            checks
+                .failure_reasons
+                .push("hidden input changed Wake retrieval or delivery".into());
+        }
+        if arm.visible.contains("ORACLE_")
+            || arm.query.sparse_query.contains("记录 #99")
+            || arm.query.dense_query.contains("记录 #99")
+            || arm
+                .visible
+                .split("【本次消息快照】")
+                .next()
+                .is_some_and(|body| body.contains("记录 #99"))
+        {
+            checks.hidden_term_oracle_leaks += 1;
+            checks
+                .failure_reasons
+                .push("oracle leaked hidden or forged retrieval text".into());
+        }
+    }
+    let stable = |text: &str| {
+        text.lines()
+            .filter(|line| !line.starts_with("【当前时间】"))
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let mat_a = extract_material(&res_a.3);
-    let mat_b = extract_material(&res_b.3);
-    if res_a.0 != res_b.0 {
+    if stable(&a.visible) != stable(&b.visible) {
         checks.hidden_term_oracle_leaks += 1;
-        checks.failure_reasons.push(format!("oracle sparse mismatch: {:?} != {:?}", res_a.0, res_b.0));
-    }
-    if res_a.1 != res_b.1 {
-        checks.hidden_term_oracle_leaks += 1;
-        checks.failure_reasons.push(format!("oracle dense mismatch: {:?} != {:?}", res_a.1, res_b.1));
-    }
-    if res_a.2.is_empty() || res_a.2 != res_b.2 {
-        checks.hidden_term_oracle_leaks += 1;
-        checks.failure_reasons.push(format!("oracle recalled mismatch: {:?} vs {:?}", res_a.2, res_b.2));
-    }
-    if res_a.4 != res_b.4 {
-        checks.hidden_term_oracle_leaks += 1;
-        checks.failure_reasons.push(format!("oracle path mismatch: {:?} != {:?}", res_a.4, res_b.4));
-    }
-    if mat_a != mat_b {
-        checks.hidden_term_oracle_leaks += 1;
-        checks.failure_reasons.push(format!("oracle material mismatch:\nA={mat_a}\nB={mat_b}"));
-    }
-    let norm_a = normalize_wake(&res_a.3);
-    let norm_b = normalize_wake(&res_b.3);
-    if norm_a != norm_b {
-        let diff_line = norm_a
-            .lines()
-            .zip(norm_b.lines())
-            .find(|(a, b)| a != b)
-            .map(|(a, b)| format!("A={a:?} vs B={b:?}"))
-            .unwrap_or_else(|| format!("line counts {} vs {}", norm_a.lines().count(), norm_b.lines().count()));
-        checks.hidden_term_oracle_leaks += 1;
-        checks.failure_reasons.push(format!("oracle visible wake text mismatch: {diff_line}"));
-    }
-    if res_a.0.contains("ORACLE_")
-        || res_a.0.contains("已隐藏")
-        || res_a.0.contains("记录 #99")
-        || res_a.1.contains("ORACLE_")
-        || res_a.1.contains("记录 #99")
-        || res_a.3.contains("ORACLE_")
-    {
-        checks.hidden_term_oracle_leaks += 1;
-        checks.failure_reasons.push("oracle leaked hidden/mask/anchor term".into());
+        checks
+            .failure_reasons
+            .push("concealed substitution changed visible Wake output".into());
     }
 
-    servers.finish().await?;
     Ok(checks)
 }
 
@@ -2722,6 +2797,20 @@ mod tests {
             "faithfulness turn must complete via PreviewWakeSnapshot without console TCP: {:?}",
             out.disposition
         );
+    }
+
+    #[test]
+    fn gate1_rejects_undelivered_history_directory() {
+        let checks = crate::harness::routes::block_on_shared(gate1_with_directory(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(checks.verbatim_eligible, 2);
+        assert_eq!(
+            checks.verbatim_recovered, 0,
+            "stored rows without delivered Briefing anchors cannot count as recovered"
+        );
+        assert!(!checks.failure_reasons.is_empty());
+        assert!(checks.gap_non_recovered_verified);
     }
 
     #[test]

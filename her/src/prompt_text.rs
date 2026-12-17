@@ -117,59 +117,186 @@ fn visible_text(text: &str, credentials: &[String]) -> Option<String> {
         .then(|| text.to_owned())
 }
 
-/// Deliver validated prompt settings with the normal audit/default fallback and credential check.
-/// When stored secrets cannot be read (e.g. unreadable or newer-schema `settings.db`), logs the
-/// cause and falls back directly to the compiled default without trusting `config.json` or audit rows.
-pub(crate) fn model_text(context: &crate::runtime::RuntimeContext, cfg: &Value, key: &str) -> String {
-    let Some(setting) = crate::settings::find(key) else {
-        return String::new();
-    };
-    let Some(default) = setting.kind.text_default() else {
-        return String::new();
-    };
-    let mut bootstrap = crate::settings::bootstrap_credentials(cfg);
-    let (mut credentials, hashes) = match crate::settings::route_redaction_material(context) {
-        Ok(credentials) => {
-            clear_secret_read_error(context, setting.key);
-            credentials
-        }
-        Err(error) => {
-            report_secret_read_error(context, setting.key, &error);
-            bootstrap.extend(crate::settings::harness_credential(context));
-            return visible_text(default, &bootstrap).unwrap_or_default();
-        }
-    };
-    credentials.extend(bootstrap);
-    let permitted = |candidate: &str| {
-        if candidate == default {
-            return visible_text(default, &credentials).is_some();
-        }
-        crate::harness::routes::redact_credentials_and_hashes(candidate, &credentials, &hashes) == candidate
-    };
-    Some(text(cfg, key)).filter(|candidate| permitted(candidate))
-        .or_else(|| crate::settings::last_good_text(context, key, permitted))
-        .or_else(|| visible_text(default, &credentials))
-        .unwrap_or_default()
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static BEFORE_PROMPT_AUDIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// One rule as its own paragraph: the model-visible text without trailing whitespace, then a blank line; nothing when it
-/// is empty.
-fn paragraph(context: &crate::runtime::RuntimeContext, cfg: &Value, key: &str) -> String {
-    let full = model_text(context, cfg, key);
-    let trimmed = full.trim_end();
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("{trimmed}\n\n")
+const BEHAVIOUR_KEYS: [&str; 4] = [
+    NOT_A_CLERK_KEY,
+    PROACTIVE_KEY,
+    GROUP_CONDUCT_KEY,
+    REPEAT_KEY,
+];
+
+fn permitted(
+    candidate: &str,
+    default: &str,
+    credentials: &[String],
+    hashes: &[(usize, String)],
+) -> bool {
+    if candidate == default {
+        return visible_text(default, credentials).is_some();
+    }
+    crate::harness::routes::redact_credentials_and_hashes(candidate, credentials, hashes)
+        == candidate
+}
+
+/// A single credential snapshot for the settings in one prompt. Never retained
+/// across renders. A later audit lookup separately checks the newer snapshot.
+pub(crate) struct PromptText<'a> {
+    context: &'a crate::runtime::RuntimeContext,
+    cfg: &'a Value,
+    wake_values: Option<Vec<(&'static str, String)>>,
+    credentials: Vec<String>,
+    hashes: Vec<(usize, String)>,
+    unavailable: Option<String>,
+}
+
+impl<'a> PromptText<'a> {
+    fn load(
+        context: &'a crate::runtime::RuntimeContext,
+        cfg: &'a Value,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
+        let material = match deadline {
+            Some(dl) => crate::settings::route_redaction_material_within(context, dl),
+            None => crate::settings::route_redaction_material(context),
+        };
+        let (mut credentials, hashes, unavailable) = match material {
+            Ok((credentials, hashes)) => (credentials, hashes, None),
+            Err(error) => (
+                crate::settings::harness_credential(context)
+                    .into_iter()
+                    .collect(),
+                Vec::new(),
+                Some(error),
+            ),
+        };
+        credentials.extend(crate::settings::bootstrap_credentials(cfg));
+        Self {
+            context,
+            cfg,
+            wake_values: None,
+            credentials,
+            hashes,
+            unavailable,
+        }
+    }
+
+    /// Decide the whole group before emitting a paragraph. If any rule needs
+    /// an audit row, recheck every sibling against both credential snapshots.
+    pub(crate) fn for_wake(
+        context: &'a crate::runtime::RuntimeContext,
+        cfg: &'a Value,
+        deadline: std::time::Instant,
+        inventory: Option<&str>,
+    ) -> Self {
+        let mut rules = Self::load(context, cfg, Some(deadline));
+        if rules.unavailable.is_some() {
+            return rules;
+        }
+        let values: Vec<_> = BEHAVIOUR_KEYS
+            .into_iter()
+            .chain(inventory.map(|_| STICKER_STRATEGY_KEY))
+            .chain(
+                inventory
+                    .filter(|list| !list.is_empty())
+                    .map(|_| STICKER_SOFTEN_KEY),
+            )
+            .map(|key| (key, text(cfg, key)))
+            .collect();
+        let admitted =
+            |s: &str, default: &str| permitted(s, default, &rules.credentials, &rules.hashes);
+        if values.iter().all(|(key, candidate)| {
+            crate::settings::find(key)
+                .and_then(|setting| setting.kind.text_default())
+                .is_some_and(|default| admitted(candidate, default))
+        }) {
+            rules.wake_values = Some(values);
+            return rules;
+        }
+        #[cfg(test)]
+        BEFORE_PROMPT_AUDIT.with(|hook| {
+            if let Some(update) = hook.take() {
+                update();
+            }
+        });
+        match crate::settings::wake_text_fallback(
+            context,
+            &values,
+            deadline,
+            |s, default, current, retired| {
+                admitted(s, default) && permitted(s, default, current, retired)
+            },
+        ) {
+            Ok(verified) => rules.wake_values = Some(verified),
+            Err(error) => {
+                rules
+                    .credentials
+                    .extend(crate::settings::harness_credential(context));
+                rules.unavailable = Some(error);
+            }
+        }
+        rules
+    }
+
+    pub(crate) fn get(&self, key: &str) -> String {
+        let Some(setting) = crate::settings::find(key) else {
+            return String::new();
+        };
+        let Some(default) = setting.kind.text_default() else {
+            return String::new();
+        };
+        if let Some(error) = &self.unavailable {
+            report_secret_read_error(self.context, setting.key, error);
+            return visible_text(default, &self.credentials).unwrap_or_default();
+        }
+        clear_secret_read_error(self.context, setting.key);
+        if let Some(values) = &self.wake_values {
+            return values
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default();
+        }
+        let safe = |candidate: &str| permitted(candidate, default, &self.credentials, &self.hashes);
+        let candidate = text(self.cfg, key);
+        if safe(&candidate) {
+            return candidate;
+        }
+        crate::settings::last_good_text(self.context, key, safe)
+            .or_else(|| visible_text(default, &self.credentials))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn behaviour(&self) -> String {
+        let mut output = String::new();
+        for key in BEHAVIOUR_KEYS {
+            let full = self.get(key);
+            let trimmed = full.trim_end();
+            if !trimmed.is_empty() {
+                output.push_str(trimmed);
+                output.push_str("\n\n");
+            }
+        }
+        output
     }
 }
 
-/// The behaviour rules for the briefing and compatibility render, in prompt order.
+/// Other callers still get a fresh credential snapshot on every request.
+pub(crate) fn model_text(
+    context: &crate::runtime::RuntimeContext,
+    cfg: &Value,
+    key: &str,
+) -> String {
+    PromptText::load(context, cfg, None).get(key)
+}
+
+#[cfg(test)]
 pub(crate) fn behaviour(context: &crate::runtime::RuntimeContext, cfg: &Value) -> String {
-    [NOT_A_CLERK_KEY, PROACTIVE_KEY, GROUP_CONDUCT_KEY, REPEAT_KEY]
-        .into_iter()
-        .map(|key| paragraph(context, cfg, key))
-        .collect()
+    PromptText::load(context, cfg, None).behaviour()
 }
 
 /// The mode prompt `key` names, without surrounding whitespace; empty when none is set. Delivery reads `model_text`.

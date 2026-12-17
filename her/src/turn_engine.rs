@@ -2328,13 +2328,14 @@ impl TurnEngine {
             ..Default::default()
         };
 
+        let recall_status = |path: &her_memory::RecallPath, ns: u64, overrun: bool| {
+            serde_json::json!({"path": format!("{path:?}"), "elapsedNs": ns, "overrun": overrun})
+        };
         let (prompt, layers) = if active.mode == Mode::Mimic && active.reason != "wakeReminder" {
             let prep = async {
-                let mut record = harness
-                    .wake_briefing(&key, &active.turn_epoch)
-                    .map_err(crate::briefing::BriefingError::Other)?;
+                let wake_started = std::time::Instant::now();
                 let (context, config, wake_key, token, reason, prebuilt) = (
-                    self.context.clone(),
+                    self.context.without_read_retries(),
                     cfg.clone(),
                     key.clone(),
                     active.turn_token.clone(),
@@ -2348,46 +2349,22 @@ impl TurnEngine {
                     .lines()
                     .find(|line| line.starts_with("【你的身份】"))
                     .map(str::to_string);
-                let use_preview_snapshot = self.use_preview_wake_snapshot;
-                let (wake, record) = tokio::task::spawn_blocking(move || {
-                    let http_snapshot;
-                    let preview_snapshot;
-                    let snapshot: &dyn crate::briefing::WakeSnapshot = if use_preview_snapshot {
-                        preview_snapshot = crate::briefing::PreviewWakeSnapshot {
-                            context: &context,
-                            cfg: &config,
-                            conversation: None,
-                        };
-                        &preview_snapshot
-                    } else {
-                        http_snapshot = crate::briefing::ConsoleHttpWakeSnapshot {
-                            context: &context,
-                            cfg: &config,
-                        };
-                        &http_snapshot
-                    };
-                    let wake = crate::briefing::assemble_wake(
-                        &crate::briefing::WakeRequest {
-                            context: &context,
-                            cfg: &config,
-                            key: &wake_key,
-                            sid: &alert_epoch,
-                            alert_epoch: &alert_epoch,
-                            token: &token,
-                            turn_id: &turn,
-                            receipt_id: &turn,
-                            reason: &reason,
-                            prebuilt: &prebuilt,
-                            include_token: false,
-                            snapshot,
-                            memory_store: Some(&wake_store),
-                        },
-                        &mut record,
-                    )?;
-                    Ok::<_, crate::briefing::BriefingError>((wake, record))
-                })
-                .await
-                .map_err(|_| crate::briefing::BriefingError::Other("wake briefing worker stopped".to_owned()))??;
+                let (wake, record) = crate::briefing::assemble_runtime_wake(
+                    crate::briefing::MimicWake {
+                        context,
+                        cfg: config,
+                        key: wake_key,
+                        token,
+                        turn,
+                        alert_epoch,
+                        reason,
+                        prebuilt,
+                        memory_store: wake_store,
+                        preview_snapshot: self.use_preview_wake_snapshot,
+                    },
+                    wake_started,
+                )
+                .await?;
                 active.carried_messages.clear();
                 crate::model_failure::merge_refs(
                     &mut active.carried_messages,
@@ -2396,11 +2373,12 @@ impl TurnEngine {
                 let layers = serde_json::json!({
                     "injected": wake.layers.to_json(),
                     "cut": wake.cut.to_json(),
+                    "recall": recall_status(&wake.recall_path, wake.wake_elapsed_ns, wake.wake_deadline_exceeded),
                 });
-                delivery.briefing = Some(record);
-                delivery.full_prompt = wake.full_text;
-                delivery.full_instruction_spans = wake.full_instruction_spans;
-                delivery.full_material_span = wake.full_material_span;
+                delivery.briefing = record;
+                delivery.full_prompt = wake.full_projection();
+                delivery.material_fit = Some(wake.material_fit);
+                delivery.relationships = wake.relationships;
                 delivery.prompt = Some(crate::harness::PromptSource::Rendered {
                     snapshot: wake.has_snapshot,
                     briefing: true,
@@ -2417,13 +2395,6 @@ impl TurnEngine {
                 });
                 delivery.recalled = wake.recalled;
                 delivery.memory_incarnation = wake.memory_incarnation;
-                if let (Some(inc), Some(ref mut b)) =
-                    (delivery.memory_incarnation.as_deref(), delivery.briefing.as_mut())
-                {
-                    if let Some(pending) = b.get_mut("pending").and_then(Value::as_object_mut) {
-                        pending.insert("memoryIncarnation".into(), serde_json::json!(inc));
-                    }
-                }
                 Ok::<_, crate::briefing::BriefingError>((wake.text, Some(layers)))
             }
             .await;
@@ -2462,81 +2433,69 @@ impl TurnEngine {
                 }
             }
         } else if active.mode == Mode::ChatOnly {
+            let mut layers = None;
+            let wake_started = std::time::Instant::now();
+            let context = self.context.without_read_retries();
             let authorized = matches!(
                 crate::harness::profile::Profile::of_conversation(cfg, active.mode, &key),
                 Some(
                     crate::harness::profile::Profile::Chat
                         | crate::harness::profile::Profile::OwnerPrivate
                 )
-            ) && crate::persona::applies(&self.context)
+            ) && crate::persona::applies(&context)
                 && cfg.pointer("/memory/enabled").and_then(Value::as_bool) != Some(false)
                 && !key.is_empty()
                 && !active.turn_epoch.is_empty();
             if authorized {
                 if let Some(mut chat_prompt) = active.chat_prompt.clone() {
-                    let (context, config, wake_key, generation, store_for_task) = (
-                        self.context.clone(),
-                        cfg.clone(),
-                        key.clone(),
-                        active.turn_epoch.clone(),
-                        memory_store.clone(),
+                    let config = cfg.clone();
+                    let wake_key = key.clone();
+                    let generation = active.turn_epoch.clone();
+                    let result = crate::briefing::chatonly_recall(
+                        context,
+                        config,
+                        wake_key,
+                        generation,
+                        chat_prompt.clone(),
+                        wake_started,
+                    )
+                    .await;
+                    let outcome = crate::briefing::WakeRecallOutcome::finish_chatonly(
+                        &self.context,
+                        wake_started,
+                        result,
                     );
-                    match crate::conversation_state::ConversationState::for_runtime(&context)
-                        .read_optional_document()
-                    {
-                        Err(err) => {
-                            crate::safe_eprintln!(
-                                "[turn] skipping chatonly Material recall (social state unavailable: {})",
-                                err.1
-                            );
-                        }
-                        Ok(doc) => {
-                            let conv = doc.conversation(&wake_key).unwrap_or_default();
-                            let raw = chat_prompt.raw_text().to_string();
-                            let wake_outcome = tokio::task::spawn_blocking(move || {
-                                let msgs = [raw.as_str()];
-                                crate::briefing::build_chatonly_material(
-                                    &context,
-                                    &config,
-                                    &wake_key,
-                                    &generation,
-                                    &conv,
-                                    &msgs,
-                                    Some(&store_for_task),
-                                )
-                            })
-                            .await;
-                            if let Ok(outcome) = wake_outcome {
-                                if !outcome.recall_block.is_empty() {
-                                    chat_prompt.material = outcome.recall_block.clone();
-                                    delivery.prompt =
-                                        Some(crate::harness::PromptSource::Chat(chat_prompt.clone()));
-                                    delivery.recalled = outcome.recalled.clone();
-                                    delivery.memory_incarnation =
-                                        outcome.memory_incarnation.clone();
-                                    delivery.briefing = Some(serde_json::json!({
-                                        "sid": key,
-                                        "epoch": active.turn_epoch,
-                                        "generation": outcome.briefing_generation,
-                                        "full": false,
-                                        "chatOnly": true,
-                                        "persona": outcome.persona,
-                                        "pending": {
-                                            "rpcId": recorder.id,
-                                            "recalled": outcome.recalled,
-                                            "generation": outcome.briefing_generation,
-                                            "full": false,
-                                            "chatOnly": true,
-                                            "memoryIncarnation": outcome.memory_incarnation,
-                                        }
-                                    }));
-                                }
+                    layers = Some(serde_json::json!({
+                        "recall": recall_status(&outcome.recall_path, outcome.wake_elapsed_ns, outcome.wake_deadline_exceeded),
+                    }));
+                    if !outcome.recall_block.is_empty() {
+                        delivery.material_fit = Some(outcome.material_fit);
+                        chat_prompt.material = outcome.recall_block.clone();
+                        delivery.prompt =
+                            Some(crate::harness::PromptSource::Chat(chat_prompt.clone()));
+                        delivery.recalled = outcome.recalled.clone();
+                        delivery.memory_incarnation =
+                            outcome.memory_incarnation.clone();
+                        delivery.briefing = Some(serde_json::json!({
+                            "sid": key,
+                            "epoch": active.turn_epoch,
+                            "generation": outcome.briefing_generation,
+                            "full": false,
+                            "chatOnly": true,
+                            "persona": outcome.persona,
+                            "pending": {
+                                "rpcId": recorder.id,
+                                "recalled": outcome.recalled,
+                                "generation": outcome.briefing_generation,
+                                "full": false,
+                                "chatOnly": true,
+                                "memoryIncarnation": outcome.memory_incarnation,
                             }
-                        }
+                        }));
                     }
                 }
             }
-            (prompt.to_owned(), None)
+            (prompt.to_owned(), layers)
         } else if active.mode == Mode::Mimic {
             delivery.self_identity_line = prompt
                 .lines()
@@ -2558,27 +2517,9 @@ impl TurnEngine {
         if !active.turn_token.is_empty() && !mask_tokens.contains(&active.turn_token) {
             mask_tokens.push(active.turn_token.clone());
         }
-        let prompt = match &mut delivery.prompt {
-            Some(crate::harness::PromptSource::Rendered {
-                material_span,
-                instruction_spans,
-                ..
-            }) => crate::model_view::transform_preserving_spans_and_material(
-                &prompt,
-                instruction_spans,
-                Some(material_span),
-                |text| crate::activity::mask_session_tokens(text, &mask_tokens),
-            ),
-            _ => crate::activity::mask_session_tokens(&prompt, &mask_tokens),
-        };
-        if let Some(full) = &mut delivery.full_prompt {
-            *full = crate::model_view::transform_preserving_spans_and_material(
-                full,
-                &mut delivery.full_instruction_spans,
-                Some(&mut delivery.full_material_span),
-                |text| crate::activity::mask_session_tokens(text, &mask_tokens),
-            );
-        }
+        let prompt = delivery.transform_prompt(&prompt, |text| {
+            crate::activity::mask_session_tokens(text, &mask_tokens)
+        });
 
         let deadline = if let Some(budget) = active.reserved2_budget {
             match self
@@ -5498,8 +5439,8 @@ mod tests {
         );
         assert_eq!(
             probe.opens(),
-            1,
-            "turn engine must reuse the single TurnMemoryStore across impression cards and briefing"
+            2,
+            "share the first store for cards and briefing, then recheck visibility at submission"
         );
     }
 
@@ -6475,7 +6416,7 @@ mod tests {
         let model_port = model_listener.local_addr().unwrap().port();
         let model_srv = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for _ in 0..5 {
+            for _ in 0..7 {
                 let (mut socket, _) =
                     tokio::time::timeout(Duration::from_secs(10), model_listener.accept())
                         .await
@@ -6557,7 +6498,7 @@ mod tests {
                 scope: Some("private"),
                 kind: "fact",
                 subject: Some("管理员喜好"),
-                content: "管理员喜欢美式冰咖啡",
+                content: "管理员喜欢美式冰咖啡，固定用蓝釉杯",
                 tags: None,
                 source: "fixture",
                 importance: 0.8,
@@ -6648,11 +6589,45 @@ mod tests {
         assert!(crate::harness::store::Store::has_briefing(&ctx, group_key, &crate::social_state::generation(&group_tok)).unwrap());
 
         // 4. OwnerPrivate ChatOnly authorized, then ClosedAgent strips replayed companion Material.
+        let mut cfg = cfg;
+        cfg["agentPreset"] = json!("closedagent");
+        std::fs::write(fix.root.join("config/config.json"), cfg.to_string()).unwrap();
         std::fs::write(
             fix.root.join("data/mode.json"),
             json!({"mode": Mode::ChatOnly.as_str()}).to_string(),
         )
         .unwrap();
+        // The actual owner tag and media label border the message in the
+        // model input. Neither masking boundary may supply retrieval cues.
+        let mut filtered_turns = Vec::new();
+        for (label, suffix) in [
+            ("【管理员】管理员喜欢美式冰咖啡吗", ""),
+            ("管理员喜欢美式冰咖啡吗附件", "附件"),
+        ] {
+            cfg["socialV2"]["context"]["stripFromModelText"] = json!([label]);
+            std::fs::write(fix.root.join("config/config.json"), cfg.to_string()).unwrap();
+            let hidden = engine
+                .run(TurnRequest {
+                    key: owner_key.into(),
+                    reason: "private".into(),
+                    inbound: vec![],
+                    prompt_refs: vec![],
+                    cfg: cfg.clone(),
+                    control: TurnControl::default_harness(),
+                    payload: TurnPayload::Chat {
+                        prompt: crate::chat::build_prompt("", true, None, "管理员喜欢美式冰咖啡吗", suffix),
+                        mode: Mode::ChatOnly,
+                        media: vec![],
+                        ack: None,
+                        before_turn: None,
+                    },
+                })
+                .await;
+            assert!(matches!(hidden.disposition, TurnDisposition::Completed { .. }));
+            filtered_turns.push(hidden.turn_id.unwrap());
+        }
+        cfg["socialV2"]["context"]["stripFromModelText"] = json!([]);
+        std::fs::write(fix.root.join("config/config.json"), cfg.to_string()).unwrap();
         let r4 = engine
             .run(TurnRequest {
                 key: owner_key.into(),
@@ -6671,6 +6646,12 @@ mod tests {
             })
             .await;
         assert!(matches!(r4.disposition, TurnDisposition::Completed { .. }), "r4 failed: {r4:?}");
+        assert!(!crate::harness::store::Store::has_briefing(
+            &ctx,
+            owner_key,
+            &crate::social_state::generation(&owner_tok),
+        )
+        .unwrap());
 
         std::fs::write(
             fix.root.join("data/mode.json"),
@@ -6702,14 +6683,69 @@ mod tests {
         let req1_last = req1["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
         assert!(!req1_last.contains("【记忆】"), "disabled memory must inject no Material on current turn: {req1_last}");
         assert!(requests[2].contains("【简报 revision="), "ChatOnly -> Mimic must deliver full briefing: {}", requests[2]);
-        assert!(requests[3].contains("管理员喜欢美式冰咖啡"), "ChatOnly OwnerPrivate must inject Material: {}", requests[3]);
-        assert!(!requests[4].contains("【记忆】"), "ClosedAgent must neither inject nor replay companion Material: {}", requests[4]);
+        for raw in &requests[3..5] {
+            let body: Value = serde_json::from_str(raw).unwrap();
+            let text = body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            assert!(!text.contains("固定用蓝釉杯"), "a filtered input selected Material");
+        }
+        for id in filtered_turns.iter().chain(r1.turn_id.iter()).chain(r3.turn_id.iter()) {
+            let turn = crate::turn_ledger::read_turn(&ctx, id).unwrap().unwrap();
+            let layers = turn.attempts[0].layers.as_ref().expect("Wake status missing");
+            assert!(layers["recall"]["path"].is_string());
+            assert!(layers["recall"]["elapsedNs"].is_u64());
+            assert!(layers["recall"]["overrun"].is_boolean());
+        }
+        let owner_chat: Value = serde_json::from_str(&requests[5]).unwrap();
+        let admin: Value = serde_json::from_str(&requests[6]).unwrap();
+        let offered = |req: &Value, name: &str| {
+            req["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == name)
+        };
+        assert!(offered(&owner_chat, "history_lookup") && offered(&owner_chat, "memory_acl"));
+        assert!(
+            !offered(&owner_chat, "ask_owner") && !offered(&owner_chat, "qq_send_private_message")
+        );
+        assert!(!offered(&admin, "history_lookup") && offered(&admin, "ask_owner"));
+        let owner_user = owner_chat["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            owner_user.contains("固定用蓝釉杯"),
+            "ChatOnly owner lost Material to a conflicting preset"
+        );
+        assert!(
+            !requests[6].contains("【记忆】") && !requests[6].contains("固定用蓝釉杯"),
+            "ClosedAgent must neither inject nor replay companion Material"
+        );
+        let db = rusqlite::Connection::open(fix.root.join("data/conversations.db")).unwrap();
+        for kind in ["wake_briefing_submitted", "wake_briefing_confirmed"] {
+            let mut query = db
+                .prepare("SELECT payload FROM events WHERE turn_id=?1 AND kind=?2 ORDER BY seq")
+                .unwrap();
+            for (turn, ids) in [(&r1, vec![mem_g]), (&r3, vec![]), (&r4, vec![mem_o])] {
+                let records: Vec<Value> = query
+                    .query_map(
+                        rusqlite::params![turn.turn_id.as_deref().unwrap(), kind],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .unwrap()
+                    .map(|p| serde_json::from_str(&p.unwrap()).unwrap())
+                    .collect();
+                assert_eq!(records.len(), 1, "{kind}");
+                assert_eq!(records[0]["recalled"], json!(ids), "{kind}");
+            }
+            assert!(!query
+                .exists(rusqlite::params![r5.turn_id.as_deref().unwrap(), kind])
+                .unwrap());
+        }
 
         let mem_conn = crate::memory::open_ready_for_runtime(&ctx).unwrap();
         let hits_g: i64 = mem_conn.query_row("SELECT hits FROM memory WHERE id=?1", [mem_g], |r| r.get(0)).unwrap();
         let hits_o: i64 = mem_conn.query_row("SELECT hits FROM memory WHERE id=?1", [mem_o], |r| r.get(0)).unwrap();
         assert_eq!(hits_g, 1);
         assert_eq!(hits_o, 1);
-        let _ = owner_tok;
     }
 }

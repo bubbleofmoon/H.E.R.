@@ -25,5 +25,5 @@ A reserved2 wake used to resend the conversation's full notes every time (~22k c
 | Full briefing once per session generation vs. wake deltas | Clarified & tightened | `briefing_delivery` separates durable held-ID admission from accepted model delivery/hit recording; `ChatOnly` admits read-only `Material` recall cleanly |
 | Older chat nuance retained only via digest and short-term state | Superseded | Checkpoints condense rounds while `conversations.db` v4 retains queryable verbatim history on demand via `history_lookup`, surfaced by a bounded History directory |
 | Memory items in briefing | Superseded in part | Three-slot Wake query feeds `<= 5`-item / `<= 1000`-token `Material` with independent `250 ms` sparse-first fallback and gated dense corroboration |
-| Cache-life rotation before expiry | Unchanged | Idle and budget rotations continue to reset bloated sessions before provider cache expiry |
+| Cache-life rotation before expiry | Trigger retained | Idle rotation and budget pressure create separate in-place Checkpoints. Both preserve the Session generation and confirmed IDs. Neither archives an external session. |
 | DSH and own-harness route binding | Superseded | DSH is retired ([ADR 0006](0006-own-harness-dsh-upstream.md)); all generation, recall, and delivery contracts bind the Rust `Harness` |

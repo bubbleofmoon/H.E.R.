@@ -322,7 +322,7 @@ pub(crate) fn lookup(
     let selector = HistorySelector::from_args(args).ok_or("invalid history selector")?;
     let authorize = || super::tools::read_authority(context, key, token, "history_lookup");
     let (cfg, profile) = authorize()?;
-    let view = crate::model_view::with_blacklist(context, &cfg);
+    let view = crate::model_view::with_blacklist_checked(context, &cfg)?;
     let reader = Reader::open(context, key, &view)?;
     let window = select(&reader, &cfg, args)?;
     let center = args["aroundSeq"].as_i64();
@@ -337,7 +337,7 @@ pub(crate) fn lookup(
     let links: Vec<_> = window.messages.iter().map(Message::anchor).collect();
     // A long search can outlive both visibility changes and retention. Reopen
     // only the selected identities, without running the search a second time.
-    let current = crate::model_view::with_blacklist(context, &cfg);
+    let current = crate::model_view::with_blacklist_checked(context, &cfg)?;
     let fresh = Reader::open(context, key, &current)?.pinned(&links)?;
     if fresh.messages != window.messages || fresh.earliest != window.earliest {
         return Err("history changed".into());
@@ -360,8 +360,10 @@ pub(super) fn replay(
     text: &str,
     cap: usize,
 ) -> Result<Value, String> {
-    let raw_cfg = context.load_config().map_err(|_| "history unavailable".to_string())?;
-    let (view, _, blacklist_items) = crate::model_view::with_blacklist_snapshot(context, &raw_cfg);
+    let raw_cfg = context
+        .load_config()
+        .map_err(|_| "history unavailable".to_string())?;
+    let (view, _, blacklist_items) = crate::model_view::with_blacklist_snapshot(context, &raw_cfg)?;
     replay_with_view(
         context,
         key,

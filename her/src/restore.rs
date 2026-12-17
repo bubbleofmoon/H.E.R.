@@ -2403,7 +2403,13 @@ mod tests {
     fn migration_during_backup_never_loses_a_trait_and_full_restore_retries_exactly_once() {
         use std::cell::Cell;
         use std::sync::atomic::AtomicBool;
-        for (during, copied_rows) in [("memory.db", 1), ("conversations.db", 0)] {
+        // With a live WAL the first SQLite step reads the source. A closed database
+        // has already been staged and verified by the time the destination opens.
+        for (during, live, copied_rows) in [
+            ("memory.db", true, 1),
+            ("memory.db", false, 0),
+            ("conversations.db", false, 0),
+        ] {
             let f = Fixture::new();
             let context = f.context();
             drop(crate::memory::open_ready_for_runtime(&context).unwrap());
@@ -2414,6 +2420,8 @@ mod tests {
             }}});
             let path = f.0.join("data/social-v2.json");
             fs::write(&path, original.to_string()).unwrap();
+            let live_connection =
+                live.then(|| crate::memory::open_ready_for_runtime(&context).unwrap());
             let ran = Cell::new(false);
             let archive = crate::backup::create(&context, &|| {
                 // The first cancellation check with this destination open precedes its first SQLite step.
@@ -2424,7 +2432,9 @@ mod tests {
                     migrate();
                 }
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
+            drop(live_connection);
             assert!(ran.get(), "migration did not interleave with {during}");
             let rows = || crate::memory::open_read_only_for_runtime(&context).unwrap()
                 .query_row("SELECT count(*) FROM memory WHERE owner_id='group:101' AND subject='1001' AND content='violet'", [], |r| r.get::<_, i64>(0)).unwrap();
@@ -2436,8 +2446,12 @@ mod tests {
                     "fixture-admin", &mut FakeControl::default()).unwrap();
             };
             restore(false);
-            assert_eq!(rows(), copied_rows);
-            assert_eq!(context.read_social_state().unwrap(), original, "retain the source before taking the SQL snapshot");
+            assert_eq!(rows(), copied_rows, "during {during}, live={live}");
+            assert_eq!(
+                context.read_social_state().unwrap(),
+                original,
+                "retain the source before taking the SQL snapshot"
+            );
             migrate();
             assert_eq!(rows(), 1);
             assert_eq!(fs::read(&path).unwrap(), cleaned);

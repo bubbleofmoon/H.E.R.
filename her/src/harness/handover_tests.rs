@@ -114,11 +114,13 @@ struct Rig {
     cfg: Value,
     deadline: Duration,
     model: Arc<TcpListener>,
+    alerts: tokio::task::JoinHandle<()>,
     summariser: Arc<Summariser>,
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
+        self.alerts.abort();
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -136,6 +138,19 @@ async fn rig(
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
     let model = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    // Owner alerts can arrive after assembly. Keep them off the scripted
+    // model stream even when a control deliberately withholds a section.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let onebot = format!("http://{}", listener.local_addr().unwrap());
+    let alerts = tokio::spawn(async move {
+        let body = r#"{"status":"ok","retcode":0,"data":{"message_id":1}}"#;
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _request = read_body(&mut socket).await;
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
     let endpoint = format!("http://{}", model.local_addr().unwrap());
     let cfg = json!({"ownerQQ":8808, "consoleToken":"synthetic-console-token-6", "harness":harness});
     std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
@@ -144,7 +159,7 @@ async fn rig(
     std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
     std::fs::write(
         root.join("dependencies.json"),
-        json!({"dsh":endpoint,"model":endpoint,"onebot":endpoint}).to_string(),
+        json!({"dsh":endpoint,"model":endpoint,"onebot":onebot}).to_string(),
     )
     .unwrap();
     let context = RuntimeContext::from_root(&root).unwrap();
@@ -163,6 +178,7 @@ async fn rig(
         cfg,
         deadline: Duration::from_secs(20),
         model,
+        alerts,
         summariser,
     }
 }
@@ -635,7 +651,679 @@ async fn harness_idle_rotation_without_summaries_hands_over_the_newest_rounds_on
     let texts = texts(&body);
     assert!(!texts.iter().any(|text| text.starts_with(SUMMARY_LABEL)));
     assert!(contains(&texts, "第4轮") && contains(&texts, "第5轮") && contains(&texts, "现在回复"));
-    assert!(!contains(&texts, "第3轮"), "rounds past the 4000-token handover leave");
+    assert!(
+        !contains(&texts, "第3轮"),
+        "rounds past the 4000-token handover leave"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn transcript_filters_owned_content_before_blacklisting_and_preserves_quoted_headings() {
+    let mut rig = rig(
+        "protected-summary",
+        json!({"model":"fake-chat","contextTokens":{"fake-chat":1500}}),
+        |_| Ok("周末去爬山".into()),
+    )
+    .await;
+    rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["简报节"]);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    let store = store::Store::open(&rig.context).unwrap();
+    let quoted = "普通原文\n【人设】只是引文\n山顶留影";
+    let chat = crate::chat::build_prompt("private instructions", false, None, quoted, "");
+    let rule = crate::rules::ADMIT_AI_INSTRUCTION;
+    let rendered = format!("【替换简报节 impressions】\nPRIVATE_IMPRESSION\n\n【简报节 rules】\nPRIVATE_POLICY\n\n【此刻状态】\n{rule}\n\n【本次消息快照】\n{{\"messages\":[{{\"text\":\"周末去爬山\"}}]}}\nPRIVATE_GUIDANCE");
+    let pos = rendered.find(rule).unwrap();
+    let messages = [
+        ("ordinary-chat", quoted, PromptSource::Chat(chat)),
+        (
+            "projected-wake",
+            &rendered,
+            PromptSource::Rendered {
+                briefing: true,
+                snapshot: true,
+                history_slot: None,
+                material_tracked: true,
+                material_span: None,
+                instruction_spans: vec![(pos, pos + rule.len())],
+            },
+        ),
+    ];
+    for (id, raw, source) in messages {
+        let request = rig.request(id, raw);
+        let user = bridge_user_message(request.user_message(), &source);
+        store.admit_with_briefing(&request, &user, None).unwrap();
+        let reply = "山".repeat(1700);
+        let event = Event::Assistant {
+            text: reply.clone(),
+            raw: json!({}),
+            message: ChatMessage::assistant(reply),
+        };
+        store
+            .finish(id, &Status::Completed("ok".into()), Some(&event))
+            .unwrap();
+    }
+    rig.turn("after-protected", "继续", answer("好", 12)).await;
+    let summaries = rig.summaries();
+    assert_eq!(summaries.len(), 1);
+    let text = &summaries[0].1;
+    for protected in [
+        "PRIVATE_IMPRESSION",
+        "PRIVATE_POLICY",
+        "PRIVATE_GUIDANCE",
+        rule,
+        "private instructions",
+    ] {
+        assert!(
+            !text.contains(protected),
+            "protected field reached the summarizer: {protected}"
+        );
+    }
+    assert!(text.contains(quoted) && text.contains("周末去爬山"));
+}
+
+#[tokio::test]
+async fn w2_material_masks_multiline_cards_before_formatting_for_owner_and_group_replay() {
+    for (key, person) in [(OWNER, "8808"), ("group:401", "42")] {
+        let mut rig = rig("card-lines", window_40k(), |_| unreachable!()).await;
+        rig.mimic();
+        rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["orchard\nnectar"]);
+        std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+        if key != OWNER {
+            crate::social_state::ensure_or_rotate(&rig.context, key, false).unwrap();
+            crate::conversation_state::update_raw(&rig.context,|doc| {
+                doc["conversations"][key]["unread"]=json!([{"seq":1,"sender":"Elm","userId":person,"text":"tea","time":1,"isSelf":false}]);
+                Ok(())
+            }).unwrap();
+        }
+        let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+        for line in ["visible orchard", "nectar preserved"] {
+            store
+                .correct_card_line(person, key, None, line, Some("owner:console"))
+                .unwrap();
+        }
+        assert!(store
+            .for_reader(key)
+            .visible_card_for_person(person, Some(key))
+            .unwrap()
+            .unwrap()
+            .version
+            .summary
+            .contains("orchard\nnectar"));
+        drop(store);
+        for _ in 0..2 {
+            let body = rig.model_wake(key).await.join("\n");
+            assert!(body.contains("visible") && body.contains("preserved"));
+            assert!(
+                !body.contains("orchard") && !body.contains("nectar"),
+                "formatted card bypassed a multiline literal"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn w2_material_relationship_boundary_mask_cannot_replay_a_corrected_card() {
+    let mut rig = rig("crossing-card", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    let prior = format!("old orchard {}", "long card ".repeat(12));
+    let corrected = "new garden";
+    crate::memory::open_store(&rig.context, &rig.cfg)
+        .unwrap()
+        .correct_card_line("8808", OWNER, None, prior.trim(), Some("owner:console"))
+        .unwrap();
+    let mut wake = rig.wake(OWNER, "crossing-card");
+    assert!(wake.full && wake.material_span.is_none());
+    assert_eq!(wake.relationships.len(), 1);
+    let start = wake.relationships[0].start;
+    let heading = "【简报节 impressions】";
+    assert!(wake.text[start..].starts_with(heading));
+    let prefix = format!("{}\n\n", "ordinary words ".repeat(5));
+    wake.text.insert_str(start, &prefix);
+    for (s, e) in &mut wake.instruction_spans {
+        if *s >= start {
+            *s += prefix.len();
+            *e += prefix.len();
+        }
+    }
+    wake.relationships[0].start += prefix.len();
+    wake.relationships[0].end += prefix.len();
+    rig.cfg["gateway"]["accessToken"] = json!(format!("{prefix}{heading}"));
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    let request = rig.request("crossing-card", &wake.text);
+    assert_ne!(request.route.redact(&wake.text), wake.text);
+    let mut full =
+        RenderedProjection::tracked(wake.text.clone(), wake.instruction_spans.clone(), None);
+    full.relationships.clone_from(&wake.relationships);
+    let delivery = TurnDelivery {
+        briefing: Some(wake.record),
+        prompt: Some(PromptSource::Rendered {
+            snapshot: wake.has_snapshot,
+            briefing: true,
+            history_slot: Some(wake.history_slot),
+            material_span: None,
+            material_tracked: true,
+            instruction_spans: wake.instruction_spans,
+        }),
+        material_fit: Some(wake.material_fit),
+        relationships: wake.relationships,
+        ..Default::default()
+    };
+    let server = serve(rig.model.clone(), vec![answer("ok", 40)]);
+    let mut turn = Harness::open(&rig.context)
+        .unwrap()
+        .admit_with_delivery(request, delivery)
+        .unwrap();
+    turn.wait().await.unwrap();
+    let submitted = texts(&server.await.unwrap()[0]).join("\n");
+    crate::memory::open_store(&rig.context, &rig.cfg)
+        .unwrap()
+        .correct_card_line(
+            "8808",
+            OWNER,
+            Some(prior.trim()),
+            corrected,
+            Some("owner:console"),
+        )
+        .unwrap();
+    let replay = rig.model_wake(OWNER).await.join("\n");
+    assert!(replay.contains(corrected));
+    assert!(
+        !replay.contains("old orchard"),
+        "part of the superseded card survived replay"
+    );
+    assert!(submitted.contains(LEGACY_MATERIAL_GAP));
+    let route = rig.request("check", "").route;
+    assert!(full.transformed(|s| route.redact(s)).is_none());
+    assert_eq!(rig.events("wake_briefing_confirmed").len(), 1);
+}
+
+#[tokio::test]
+async fn w2_material_relationship_end_prefix_collision_and_in_section_masking() {
+    // 1) End-boundary crossing must withhold the projection.
+    {
+        let mut rig = rig("crossing-card-end", window_40k(), |_| unreachable!()).await;
+        rig.mimic();
+        let prior = "end boundary orchard card";
+        crate::memory::open_store(&rig.context, &rig.cfg)
+            .unwrap()
+            .correct_card_line("8808", OWNER, None, prior, Some("owner:console"))
+            .unwrap();
+        let wake = rig.wake(OWNER, "crossing-card-end");
+        assert!(wake.full && wake.material_span.is_none());
+        assert_eq!(wake.relationships.len(), 1);
+        let rel_end = wake.relationships[0].end;
+        let tail_start = wake.text[..rel_end]
+            .rfind(prior)
+            .expect("prior card inside relationship span");
+        let after_end = wake.text[rel_end..].lines().next().unwrap_or("");
+        assert!(!after_end.is_empty());
+        let crossing = format!(
+            "{}{}",
+            &wake.text[tail_start..rel_end],
+            after_end
+        );
+        rig.cfg["gateway"]["accessToken"] = json!(crossing);
+        std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+        let request = rig.request("crossing-card-end", &wake.text);
+        assert_ne!(request.route.redact(&wake.text), wake.text);
+        let mut full =
+            RenderedProjection::tracked(wake.text.clone(), wake.instruction_spans.clone(), None);
+        full.relationships.clone_from(&wake.relationships);
+        let route = rig.request("check-end", "").route;
+        assert!(
+            full.transformed(|s| route.redact(s)).is_none(),
+            "end-boundary crossing must fail closed"
+        );
+    }
+
+    // 2) Replacement-prefix collision (`[` before `section.start` with `[REDACTED]`).
+    {
+        let mut rig = rig("prefix-collision", window_40k(), |_| unreachable!()).await;
+        rig.mimic();
+        crate::memory::open_store(&rig.context, &rig.cfg)
+            .unwrap()
+            .correct_card_line("8808", OWNER, None, "collision card", Some("owner:console"))
+            .unwrap();
+        let mut wake = rig.wake(OWNER, "prefix-collision");
+        assert_eq!(wake.relationships.len(), 1);
+        let start = wake.relationships[0].start;
+        let heading = "【简报节 impressions】";
+        assert!(wake.text[start..].starts_with(heading));
+        wake.text.insert(start, '[');
+        for (s, e) in &mut wake.instruction_spans {
+            if *s >= start {
+                *s += 1;
+                *e += 1;
+            }
+        }
+        wake.relationships[0].start += 1;
+        wake.relationships[0].end += 1;
+        rig.cfg["gateway"]["accessToken"] = json!(format!("[{heading}"));
+        std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+        let mut full =
+            RenderedProjection::tracked(wake.text.clone(), wake.instruction_spans.clone(), None);
+        full.relationships.clone_from(&wake.relationships);
+        let route = rig.request("check-prefix", "").route;
+        assert!(
+            full.transformed(|s| route.redact(s)).is_none(),
+            "replacement prefix collision must not pass boundary check"
+        );
+    }
+
+    // 3) Valid strictly-in-section masking remaps offsets and replays cleanly after correction.
+    {
+        let mut rig = rig("in-section-mask", window_40k(), |_| unreachable!()).await;
+        rig.mimic();
+        let secret = "in-section-cred-alpha-999";
+        let prior = format!("old orchard {secret} tail");
+        let corrected = "new garden";
+        crate::memory::open_store(&rig.context, &rig.cfg)
+            .unwrap()
+            .correct_card_line("8808", OWNER, None, &prior, Some("owner:console"))
+            .unwrap();
+        let wake = rig.wake(OWNER, "in-section-mask");
+        assert!(wake.full && wake.material_span.is_none());
+        assert_eq!(wake.relationships.len(), 1);
+        let mut request = rig.request("in-section-mask", &wake.text);
+        request.route.credentials.push(secret.to_string());
+        let mut full =
+            RenderedProjection::tracked(wake.text.clone(), wake.instruction_spans.clone(), None);
+        full.relationships.clone_from(&wake.relationships);
+        let transformed = full
+            .transformed(|s| request.route.redact(s))
+            .expect("strictly interior mask must succeed");
+        assert_eq!(transformed.relationships.len(), 1);
+        let rel = &transformed.relationships[0];
+        assert!(transformed.text[rel.start..rel.end].contains("[REDACTED]"));
+        assert!(!transformed.text[rel.start..rel.end].contains(secret));
+
+        let delivery = TurnDelivery {
+            briefing: Some(wake.record),
+            prompt: Some(PromptSource::Rendered {
+                snapshot: wake.has_snapshot,
+                briefing: true,
+                history_slot: Some(wake.history_slot),
+                material_span: None,
+                material_tracked: true,
+                instruction_spans: wake.instruction_spans,
+            }),
+            material_fit: Some(wake.material_fit),
+            relationships: wake.relationships,
+            ..Default::default()
+        };
+        let server = serve(rig.model.clone(), vec![answer("ok", 40)]);
+        let mut turn = Harness::open(&rig.context)
+            .unwrap()
+            .admit_with_delivery(request, delivery)
+            .unwrap();
+        turn.wait().await.unwrap();
+        let submitted = texts(&server.await.unwrap()[0]).join("\n");
+        assert!(!submitted.contains(LEGACY_MATERIAL_GAP));
+        assert!(submitted.contains("[REDACTED]"));
+
+        crate::memory::open_store(&rig.context, &rig.cfg)
+            .unwrap()
+            .correct_card_line("8808", OWNER, Some(&prior), corrected, Some("owner:console"))
+            .unwrap();
+        let replay = rig.model_wake(OWNER).await.join("\n");
+        assert!(replay.contains(corrected));
+        assert!(!replay.contains("old orchard"));
+        assert!(!replay.contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn w2_material_ambiguous_mask_drops_the_dependent_directory_and_relationships() {
+    use crate::briefing_delivery as receipt;
+    use sha2::{Digest, Sha256};
+    // A relationship revision can independently fail verification. Include a
+    // plain identity section so that check cannot hide a false installation.
+    for section in ["identity", "impressions"] {
+        let mut rig = rig("crossing-header", window_40k(), |_| unreachable!()).await;
+        rig.mimic();
+        let edge = "preSleepWaitRemainingMs=0\n\n";
+        rig.cfg["gateway"]["accessToken"] = json!(format!("{edge}【记忆】"));
+        std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+        let card_hash = format!("{:x}", Sha256::digest(b"old relationship"));
+        let sections = std::collections::BTreeMap::from([(section, card_hash.clone())]);
+        let revision = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&sections).unwrap())
+        );
+        let directory = format!("【当前时间】08:00\n\n〔记录 #1–#1｜2026-12-15〕\n\n【简报 revision={revision} generation=0】\n");
+        let card = format!("【简报节 {section}】\nold relationship\n\n");
+        let start = directory.len() + card.len() + edge.len();
+        let block = format!("{}\nold private fact\n\n", crate::prompt::RECALL_HEADER);
+        let text = format!("{directory}{card}{edge}{block}【本次消息快照】\n{{\"messages\":[]}}");
+        let request = rig.request("crossing", &text);
+        assert_ne!(request.route.redact(&text), text);
+        let mut record = receipt::fresh(OWNER, &rig.generation);
+        let plan = receipt::plan(&record);
+        assert!(plan.full);
+        assert!(receipt::hold(
+            &mut record,
+            &plan,
+            &request.id,
+            &revision,
+            &sections,
+            &[1]
+        ));
+        receipt::note_admit_ai_seq(&mut record, 15);
+        receipt::note_crisis_seq(&mut record, 19);
+        record["pending"]["memoryIncarnation"] = json!("missing");
+        let delivery = TurnDelivery {
+            briefing: Some(record),
+            prompt: Some(PromptSource::Rendered {
+                snapshot: true,
+                briefing: true,
+                history_slot: Some(history::index::Slot {
+                    capacity: 100,
+                    present: true,
+                }),
+                material_span: Some((start, start + block.len())),
+                material_tracked: true,
+                instruction_spans: Vec::new(),
+            }),
+            material_fit: Some(MaterialFit::default()),
+            relationships: if section == "impressions" {
+                vec![RelationshipSpan {
+                    name: "impressions".into(),
+                    revision: card_hash,
+                    start: directory.len(),
+                    end: directory.len() + card.len(),
+                }]
+            } else {
+                Vec::new()
+            },
+            recalled: vec![1],
+            memory_incarnation: Some("missing".into()),
+            ..Default::default()
+        };
+        let mut full = RenderedProjection::tracked(
+            text.clone(),
+            vec![(0, directory.len())],
+            Some((start, start + block.len())),
+        );
+        full.relationships.clone_from(&delivery.relationships);
+        // A valid delta must not authorize a withheld full alternative on refit.
+        let mut alternate = TurnDelivery {
+            full_prompt: Some(full),
+            briefing: delivery.briefing.clone(),
+            recalled: delivery.recalled.clone(),
+            memory_incarnation: delivery.memory_incarnation.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            alternate.transform_prompt("valid delta", |text| request.route.redact(text)),
+            LEGACY_MATERIAL_GAP,
+        );
+        assert!(alternate.missing_wake_plan());
+        assert!(alternate.full_prompt.is_none() && alternate.recalled.is_empty());
+        assert!(alternate.memory_incarnation.is_none());
+        let server = serve(rig.model.clone(), vec![answer("ok", 40)]);
+        let mut turn = Harness::open(&rig.context)
+            .unwrap()
+            .admit_with_delivery(request, delivery)
+            .unwrap();
+        let result = turn.wait().await;
+        assert!(
+            result.is_ok(),
+            "the invalidated projection retained a live slot: {result:?}"
+        );
+        let first = texts(&server.await.unwrap()[0]).join("\n");
+        let replay = texts(
+            &rig.turn("after-crossing", "continue", answer("ok", 40))
+                .await,
+        )
+        .join("\n");
+        for text in [first, replay] {
+            assert!(text.contains(LEGACY_MATERIAL_GAP));
+            assert!(!text.contains("old private fact") && !text.contains("old relationship"));
+        }
+        let user: ChatMessage =
+            serde_json::from_value(rig.events("user")[0]["message"].clone()).unwrap();
+        let Some(ContentPart::Custom(meta)) = user.content.iter().last() else {
+            panic!("missing metadata")
+        };
+        assert_eq!(meta.data["relationships"], json!([]));
+        let source: PromptSource = serde_json::from_value(meta.data["source"].clone()).unwrap();
+        assert!(matches!(
+            source,
+            PromptSource::Rendered {
+                snapshot: false,
+                history_slot: None,
+                material_span: None,
+                ..
+            }
+        ));
+        let next = Harness::open(&rig.context)
+            .unwrap()
+            .wake_briefing(OWNER, &rig.generation)
+            .unwrap();
+        let next_plan = receipt::plan(&next);
+        assert_eq!(
+            next_plan, plan,
+            "the withheld full briefing must not advance sections or instruction watermarks"
+        );
+        assert!(next["installed"].is_null());
+        assert!(rig.events("wake_briefing_submitted").is_empty());
+        assert!(rig.events("wake_briefing_confirmed").is_empty());
+        let sent = rig.model_wake(OWNER).await.join("\n");
+        assert!(sent.contains("【简报 revision="));
+        let installed = Harness::open(&rig.context)
+            .unwrap()
+            .wake_briefing(OWNER, &rig.generation)
+            .unwrap();
+        assert_eq!(installed["installed"]["full"], true);
+        assert!(!receipt::plan(&installed).full);
+        assert_eq!(rig.events("wake_briefing_confirmed").len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn w2_material_masked_header_cannot_orphan_a_tracked_block_on_current_full_or_replay() {
+    for full in [false, true] {
+        let mut rig = rig(
+            "masked-header",
+            json!({"model":"fake-chat","contextTokens":{"fake-chat":8000},"summaries":false}),
+            |_| unreachable!(),
+        )
+        .await;
+        rig.mimic();
+        let hidden = "源于本地记忆库";
+        rig.cfg["gateway"]["accessToken"] = json!(hidden);
+        std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+        assert!(!rig
+            .request("check", "check")
+            .route
+            .redact(crate::prompt::RECALL_HEADER)
+            .contains(hidden));
+        let (id, inc) = {
+            let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+            let id = store
+                .for_reader(OWNER)
+                .write(&crate::memory::NewMemory {
+                    owner_type: "session",
+                    scope: Some("private"),
+                    kind: "fact",
+                    subject: None,
+                    content: "withdrawn orchard",
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.8,
+                })
+                .unwrap()
+                .id;
+            assert_eq!(
+                store
+                    .conn()
+                    .execute("UPDATE memory SET archived=1 WHERE id=?1", [id])
+                    .unwrap(),
+                1
+            );
+            (id, store.incarnation().unwrap())
+        };
+        let projection = |head: &str| {
+            let block = format!("{}\nwithdrawn orchard\n\n", crate::prompt::RECALL_HEADER);
+            RenderedProjection::tracked(
+                format!("{head}{block}visible tail"),
+                vec![],
+                Some((head.len(), head.len() + block.len())),
+            )
+        };
+        if full {
+            rig.seed(1..=1, |_| "山".repeat(9000), json!({}));
+        }
+        let head = if full { "full head" } else { "short head" };
+        let current = rig
+            .deliver_projection(
+                "masked-first",
+                projection("short head"),
+                full.then(|| projection("full head")),
+                &[id],
+                &inc,
+            )
+            .await;
+        let replay = texts(&rig.turn("masked-next", "continue", answer("ok", 40)).await).join("\n");
+        for text in [current, replay] {
+            assert!(
+                !text.contains("withdrawn orchard"),
+                "a hidden Material header lost its owning extent"
+            );
+            assert!(!text.contains(hidden));
+            assert!(text.contains(head) && text.contains("visible tail"));
+        }
+        assert_eq!(
+            rig.events("wake_briefing_submitted").last().unwrap()["recalled"],
+            json!([])
+        );
+        assert_eq!(
+            rig.events("wake_briefing_confirmed").last().unwrap()["recalled"],
+            json!([])
+        );
+    }
+}
+
+#[tokio::test]
+async fn w2_material_owner_card_masks_overlapping_credentials_without_losing_other_words() {
+    for hidden in ["orchardsecret mango", "forestsecret mango"] {
+        let mut rig = rig("overlap-owner", window_40k(), |_| unreachable!()).await;
+        rig.mimic();
+        rig.cfg["socialV2"]["context"]["stripFromModelText"] =
+            json!(["orchardsecret mango", "forestsecret mango"]);
+        std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+        crate::memory::open_store(&rig.context, &rig.cfg)
+            .unwrap()
+            .correct_card_line(
+                "8808",
+                OWNER,
+                None,
+                &format!("before {hidden} after"),
+                Some("owner:console"),
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let shown = rig.model_wake(OWNER).await.join("\n");
+            assert!(shown.contains("before") && shown.contains("after"));
+            assert!(
+                !["orchard", "forest", "mango"]
+                    .iter()
+                    .any(|part| shown.contains(part)),
+                "an overlapping protected value reached the owner request"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn w2_delivery_withdraws_the_admin_menu_if_a_tool_is_disabled_at_submission() {
+    let rig = rig("late-menu", window_40k(), |_| unreachable!()).await;
+    let request = rig.request("image-switch", "continue");
+    let offered = request
+        .tools
+        .model_tools()
+        .unwrap_or_else(|_| panic!("expected an admitted turn"));
+    assert!(offered
+        .iter()
+        .any(|tool| tool.name.as_str() == "qq_get_message_images"));
+    let mut cfg = rig.cfg.clone();
+    cfg["socialV2"]["tools"]["getImages"] = json!(false);
+    let path = rig.root.join("config/config.json");
+    BEFORE_MODEL_SUBMISSION.set(Some(Box::new(move || {
+        std::fs::write(path, cfg.to_string()).unwrap()
+    })));
+    let mut turn = Harness::open(&rig.context).unwrap().admit(request).unwrap();
+    tokio::select! {
+        conn = rig.model.accept() => {
+            let (mut socket, _) = conn.unwrap();
+            let sent = read_body(&mut socket).await;
+            assert!(!sent["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "qq_get_message_images"),
+                "provider received the withdrawn image tool");
+            socket.write_all(answer("ok",40).as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+            turn.wait().await.unwrap();
+        }
+        result = turn.wait() => assert!(result.is_err()),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("the switch check did not finish"),
+    }
+    assert!(BEFORE_MODEL_SUBMISSION.take().is_none());
+}
+
+#[tokio::test]
+async fn owner_card_requires_the_owner_identity_as_well_as_private_scope() {
+    let mut rig = rig("wrong-owner-card", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    // Keep the Relationship nonempty without supplying an owner card.
+    seed_shared_event(&rig, "shared orchard", &[]);
+    crate::memory::open_store(&rig.context, &rig.cfg)
+        .unwrap()
+        .correct_card_line(
+            "42",
+            OWNER,
+            None,
+            "other person marker",
+            Some("owner:console"),
+        )
+        .unwrap();
+    let first = rig.model_wake(OWNER).await.join("\n");
+    assert!(first.contains("shared orchard"));
+    assert!(
+        !first.contains("other person marker") && !first.contains("【对管理员的印象】"),
+        "assigned another person's card to the owner"
+    );
+    crate::memory::open_store(&rig.context, &rig.cfg)
+        .unwrap()
+        .correct_card_line(
+            "8808",
+            OWNER,
+            None,
+            "actual owner marker",
+            Some("owner:console"),
+        )
+        .unwrap();
+    let second = rig.model_wake(OWNER).await.join("\n");
+    assert!(second.contains("actual owner marker") && !second.contains("other person marker"));
+}
+
+#[tokio::test]
+async fn handover_prepare_filters_literals_formed_by_the_final_transcript_labels() {
+    let mut rig = rig(
+        "summary-joined",
+        json!({"model":"fake-chat","contextTokens":{"fake-chat":1_500}}),
+        |_| Ok("周末去公园。".into()),
+    )
+    .await;
+    rig.cfg["socialV2"]["context"]["stripFromModelText"] =
+        json!(["〔对方〕orchard", "end\n〔我〕好的"]);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    rig.seed(1..=5, |_| format!("orchard visible {}end", "p".repeat(1_800)), json!({}));
+    rig.turn("after-join", "继续", answer("好", 12)).await;
+    let seen = rig.summaries();
+    assert_eq!(seen.len(), 1);
+    let transcript = &seen[0].1;
+    assert!(transcript.contains("visible"));
+    assert!(!transcript.contains("orchard"));
+    assert!(!transcript.contains("end\n〔我〕好的"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1039,6 +1727,1715 @@ fn history_rows(text: &str) -> Vec<&str> {
         .collect()
 }
 
+impl Rig {
+    async fn model_wake(&self, key: &str) -> Vec<String> {
+        use crate::turn_engine::{TurnControl, TurnEngine, TurnPayload};
+        let token = crate::social_state::ensure_or_rotate(&self.context, key, false).unwrap();
+        let server = serve(self.model.clone(), vec![answer("[SILENT]", 40)]);
+        let out = TurnEngine::new(&self.context, &self.cfg, true)
+            .unwrap()
+            .with_preview_wake_snapshot()
+            .run(crate::turn_engine::TurnRequest {
+                key: key.into(),
+                reason: if key == OWNER { "private" } else { "atMention" }.into(),
+                inbound: vec![],
+                prompt_refs: vec![],
+                cfg: self.cfg.clone(),
+                control: TurnControl::default_harness(),
+                payload: TurnPayload::Reserved2 {
+                    harness_prompt: "【你的身份】云".into(),
+                    self_identity: None,
+                    dispatch_token: Some(token),
+                    dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
+                    dispatch_wake: None,
+                    retries_remaining: Some(false),
+                },
+            })
+            .await;
+        assert!(out.is_completed(), "{out:?}");
+        texts(&server.await.unwrap()[0])
+    }
+
+    async fn deliver_projection(
+        &self,
+        id: &str,
+        current: RenderedProjection,
+        full: Option<RenderedProjection>,
+        ids: &[i64],
+        incarnation: &str,
+    ) -> String {
+        let request = self.request(id, &current.text);
+        let delivery = TurnDelivery {
+            briefing: Some(json!({
+                "generation": 0,
+                "pending": {"rpcId": id, "generation": 0, "recalled": ids, "memoryIncarnation": incarnation}
+            })),
+            prompt: Some(PromptSource::Rendered {
+                snapshot: false,
+                briefing: true,
+                history_slot: None,
+                material_span: current.material.span(),
+                material_tracked: current.material.is_tracked(),
+                instruction_spans: current.instruction_spans,
+            }),
+            full_prompt: full,
+            recalled: ids.to_vec(),
+            memory_incarnation: Some(incarnation.to_owned()),
+            ..Default::default()
+        };
+        let server = serve(self.model.clone(), vec![answer("ok", 40)]);
+        let mut turn = Harness::open(&self.context)
+            .unwrap()
+            .admit_with_delivery(request, delivery)
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(15), turn.wait())
+            .await
+            .unwrap();
+        assert!(result.is_ok(), "{id}: {result:?}");
+        texts(&server.await.unwrap()[0]).pop().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn w2_delivery_reopens_the_submitted_full_projection_after_budget_clipping() {
+    use crate::prompt::BRIEFING_RETRIEVAL_TEXT as rule;
+    let mut rig = rig(
+        "full-after-clip",
+        json!({
+            "model":"fake-chat", "contextTokens":{"fake-chat":8_000}, "summaries":false
+        }),
+        |_| unreachable!(),
+    )
+    .await;
+    rig.mimic();
+    rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["不能"]);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    rig.seed(1..=1, |_| "山".repeat(9_000), json!({}));
+    let short = "【唤醒增量】\n引用不能丢";
+    let prefix = "【简报 revision=fixture generation=0】\n";
+    let full = RenderedProjection::tracked(
+        format!("{prefix}{rule}引用不能丢"),
+        vec![(prefix.len(), prefix.len() + rule.len())],
+        None,
+    );
+    let sent = rig
+        .deliver_projection(
+            "clipped",
+            RenderedProjection::tracked(short.into(), vec![], None),
+            Some(full),
+            &[],
+            "fixture",
+        )
+        .await;
+    assert_eq!(sent, format!("{prefix}{rule}引用【已隐藏】丢"));
+    assert_eq!(
+        rig.events("checkpoint").last().unwrap()["purpose"],
+        "budget"
+    );
+    let replay = texts(&rig.turn("after-clip", "继续", answer("ok", 40)).await);
+    assert!(
+        replay.contains(&sent),
+        "reopening lost the full-only instruction the model received"
+    );
+    assert_eq!(rig.events("user")[1]["text"], short);
+    assert_eq!(rig.events("user_reassembled").len(), 1);
+    let installed = rig.events("wake_briefing").pop().unwrap();
+    assert_eq!(installed["installed"]["full"], true);
+    assert_eq!(installed["generation"], 0);
+    assert_eq!(
+        rig.events("wake_briefing_submitted")[0]["recalled"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn w2_delivery_recovery_does_not_create_a_missing_store() {
+    recover_stale_receipt("missing-hits", |_| {}).await;
+}
+
+#[tokio::test]
+async fn w2_delivery_recovery_does_not_upgrade_an_untagged_replacement() {
+    recover_stale_receipt("untagged-hits", |context| {
+        seed_legacy_replacement(context);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn w2_delivery_recovery_does_not_upgrade_a_different_tagged_replacement() {
+    recover_stale_receipt("replaced-hits", |context| {
+        her_memory::db_incarnation(&seed_legacy_replacement(context)).unwrap();
+    })
+    .await;
+}
+
+fn seed_legacy_replacement(context: &RuntimeContext) -> rusqlite::Connection {
+    let db = crate::memory::open_for_runtime(context).unwrap();
+    db.execute_batch(include_str!("../../../her-memory/spec/memory-schema.sql"))
+        .unwrap();
+    db.pragma_update(None, "user_version", 1).unwrap();
+    db.execute(
+        "INSERT INTO memory(id, owner_type, owner_id, scope, kind, content, source, created_at)
+         VALUES (1,'session',?1,'private','fact','替换后的条目','fixture',1)",
+        [OWNER],
+    )
+    .unwrap();
+    db
+}
+
+async fn recover_stale_receipt(tag: &str, replace: impl FnOnce(&RuntimeContext)) {
+    let mut rig = rig(tag, window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    // A previous process confirmed delivery, then exited before applying hits.
+    {
+        let store = store::Store::open(&rig.context).unwrap();
+        let request = rig.request("before", "已处理");
+        let record = json!({"generation":0,"pending":{
+            "rpcId":request.id,"generation":0,"full":true,"recalled":[1],"memoryIncarnation":"original",
+        }});
+        let history = store
+            .admit_with_briefing(&request, &request.user_message(), Some(record))
+            .unwrap();
+        store
+            .record_wake_briefing_submitted(&request.id, &history.attempt, &[1], Some("original"))
+            .unwrap();
+        store
+            .finish_confirming_briefing(
+                &request.id,
+                &Status::Completed("ok".into()),
+                Some(&Event::Assistant {
+                    text: "ok".into(),
+                    raw: Value::Null,
+                    message: ChatMessage::assistant("ok"),
+                }),
+                None,
+                Some(&[1]),
+                Some("original"),
+            )
+            .unwrap();
+    }
+    assert!(rig.events("wake_briefing_hits_applied").is_empty());
+    replace(&rig.context);
+    let path = crate::memory::db_path_for_runtime(&rig.context).unwrap();
+    let files = || {
+        [
+            "memory.db",
+            "memory.db-wal",
+            "memory.db-shm",
+            "memory.db-journal",
+        ]
+        .map(|name| {
+            let file = path.with_file_name(name);
+            file.try_exists()
+                .unwrap()
+                .then(|| std::fs::read(file).unwrap())
+        })
+    };
+    let before = files();
+    // Suppress companion replay so only the recovery writer can open memory.
+    std::fs::write(
+        rig.root.join("data/mode.json"),
+        r#"{"mode":"closed-agent"}"#,
+    )
+    .unwrap();
+    rig.turn("after", "继续", answer("ok", 40)).await;
+    assert!(
+        files() == before,
+        "{tag}: stale hit recovery created or migrated a different database"
+    );
+    assert_eq!(
+        rig.events("wake_briefing_hits_applied"),
+        vec![json!({"recalled":[1],"applied":false})]
+    );
+    assert_eq!(
+        rig.events("wake_briefing_confirmed")[0]["memoryIncarnation"],
+        "original"
+    );
+}
+
+#[tokio::test]
+async fn w2_material_legacy_owner_receipt_cannot_replay_an_unauthorized_section() {
+    use crate::prompt::BRIEFING_RETRIEVAL_TEXT as rule;
+    use sha2::{Digest, Sha256};
+    let mut rig = rig("legacy-owner", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["不能"]);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    let section = "【对管理员的印象】\n- 曾经的私有卡片\n\n";
+    let digest = format!("{:x}", Sha256::digest(section.as_bytes()));
+    let prefix =
+        format!("【简报 revision=old generation=0】\n\n【简报节 impressions】\n{section}\n\n");
+    let text = format!("{prefix}{rule}");
+    let request = rig.request("legacy-owner", &text);
+    let user = bridge_user_message(
+        request.user_message(),
+        &PromptSource::Rendered {
+            snapshot: false,
+            briefing: true,
+            history_slot: None,
+            material_span: None,
+            material_tracked: true,
+            instruction_spans: vec![(prefix.len(), text.len())],
+        },
+    );
+    {
+        let store = store::Store::open(&rig.context).unwrap();
+        let record = json!({"generation":0,"pending":{
+            "rpcId":request.id,"generation":0,"full":true,"recalled":[],
+            "sections":{"impressions":digest}
+        }});
+        store
+            .admit_with_briefing(&request, &user, Some(record))
+            .unwrap();
+        store
+            .finish_confirming_briefing(
+                &request.id,
+                &Status::Completed("ok".into()),
+                Some(&Event::Assistant {
+                    text: "ok".into(),
+                    raw: Value::Null,
+                    message: ChatMessage::assistant("ok"),
+                }),
+                None,
+                Some(&[]),
+                None,
+            )
+            .unwrap();
+    }
+    rig.cfg["ownerQQ"] = json!(8809);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    std::fs::write(rig.root.join("data/mode.json"), r#"{"mode":"chatonly"}"#).unwrap();
+    let replay = texts(
+        &rig.turn("without-authority", "继续", answer("ok", 40))
+            .await,
+    );
+    assert!(
+        !contains(&replay, "曾经的私有卡片"),
+        "unverified legacy card followed the old receipt into a request without authorization"
+    );
+    assert!(contains(&replay, rule));
+    assert!(contains(&replay, LEGACY_MATERIAL_GAP));
+    assert_eq!(rig.events("user")[0]["text"], text);
+}
+
+#[derive(Clone, Copy)]
+enum SubmissionChange {
+    Policy,
+    Archive,
+    Revoke,
+    Expire,
+}
+
+async fn verify_submission_change(change: SubmissionChange) {
+    let during_reader_open = matches!(change, SubmissionChange::Policy);
+    let revoke = matches!(change, SubmissionChange::Revoke);
+    let expire = matches!(change, SubmissionChange::Expire);
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut rig = rig("last-delivery", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    std::fs::write(rig.root.join("data/mode.json"), r#"{"mode":"chatonly"}"#).unwrap();
+    let writer = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+    let id = writer
+        .for_reader(OWNER)
+        .write(&crate::memory::NewMemory {
+            owner_type: "session",
+            scope: Some("private"),
+            kind: "fact",
+            subject: Some("orchard"),
+            content: "orchard private fruit",
+            tags: None,
+            source: "fixture",
+            importance: 0.9,
+        })
+        .unwrap()
+        .id;
+    let initial = crate::briefing::build_chatonly_material(
+        &rig.context,
+        &rig.cfg,
+        OWNER,
+        &rig.generation,
+        &crate::conversation_state::Conversation::default(),
+        &crate::chat::Prompt::from("orchard"),
+        std::time::Instant::now(),
+    );
+    assert_eq!(initial.recalled, [id]);
+    let mut prompt = crate::chat::Prompt::from("orchard");
+    prompt.material = initial.recall_block;
+    let request = rig.request("late-check", "orchard");
+    let delivery = TurnDelivery {
+        briefing: Some(json!({
+            "generation": 0, "chatOnly": true,
+            "pending":{"rpcId":"late-check","generation":0,"recalled":[id],"memoryIncarnation":initial.memory_incarnation},
+        })),
+        prompt: Some(PromptSource::Chat(prompt)),
+        recalled: vec![id],
+        material_fit: Some(initial.material_fit),
+        memory_incarnation: initial.memory_incarnation,
+        ..Default::default()
+    };
+    let changed = Arc::new(AtomicBool::new(false));
+    let fired = Arc::clone(&changed);
+    let root = rig.root.clone();
+    let change = move || {
+        if during_reader_open {
+            std::fs::write(
+                root.join("config/model-text-blacklist.json"),
+                r#"{"strip":["private fruit"]}"#,
+            )
+            .unwrap();
+        } else if expire {
+            // Only the last reader sees the transition. Advance through the
+            // actual stored expiry before it may begin the visibility query.
+            let expires = crate::prompt::now_ms() + 1;
+            writer
+                .conn()
+                .execute("UPDATE memory SET expires_at=?1 WHERE id=?2", [expires, id])
+                .unwrap();
+            let wait = std::time::Instant::now();
+            while crate::prompt::now_ms() < expires {
+                assert!(wait.elapsed() < Duration::from_millis(100));
+                std::thread::yield_now();
+            }
+        } else if revoke {
+            std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
+        } else {
+            assert_eq!(
+                writer
+                    .conn()
+                    .execute("UPDATE memory SET archived=1 WHERE id=?1", [id])
+                    .unwrap(),
+                1
+            );
+        }
+        fired.store(true, Ordering::Release);
+    };
+    let after_open = |change: Box<dyn FnOnce()>| {
+        let mut once = Some(change);
+        crate::memory::AFTER_WAKE_OPEN.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, _| {
+                if let Some(change) = once.take() {
+                    change();
+                }
+            }));
+        });
+    };
+    if during_reader_open {
+        after_open(Box::new(change));
+    } else if expire {
+        BEFORE_MODEL_SUBMISSION.set(Some(Box::new(move || after_open(Box::new(change)))));
+    } else {
+        BEFORE_MODEL_SUBMISSION.set(Some(Box::new(change)));
+    }
+    let mut turn = Harness::open(&rig.context)
+        .unwrap()
+        .admit_with_delivery(request, delivery)
+        .unwrap();
+    tokio::select! {
+        conn = rig.model.accept() => {
+            let (mut socket, _) = conn.unwrap();
+            let sent = texts(&read_body(&mut socket).await).join("\n");
+            assert!(!sent.contains("private fruit"), "stale Material reached the model");
+            assert!(!revoke,"a revoked request was sent");
+            socket.write_all(answer("ok", 40).as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+            let _ = turn.wait().await;
+        }
+        result = turn.wait() => assert!(result.is_err()),
+        _ = tokio::time::sleep(Duration::from_secs(6)) => panic!("the delivery check did not finish"),
+    }
+    crate::memory::AFTER_WAKE_OPEN.with(|slot| drop(slot.borrow_mut().take()));
+    drop(BEFORE_MODEL_SUBMISSION.take());
+    assert!(changed.load(Ordering::Acquire));
+    assert!(rig
+        .events("wake_briefing_confirmed")
+        .iter()
+        .all(|r| r["recalled"] == json!([])));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn w2_delivery_rechecks_policy_after_the_last_material_read() {
+    verify_submission_change(SubmissionChange::Policy).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn w2_delivery_rechecks_source_at_final_handoff() {
+    verify_submission_change(SubmissionChange::Archive).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn w2_delivery_rechecks_authority_at_final_handoff() {
+    verify_submission_change(SubmissionChange::Revoke).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn w2_delivery_rechecks_expiry_inside_the_final_read() {
+    verify_submission_change(SubmissionChange::Expire).await;
+}
+
+#[tokio::test]
+async fn w2_material_invalid_file_policy_cannot_reveal_a_confirmed_chatonly_row() {
+    let mut rig = rig("policy-replay", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    std::fs::write(rig.root.join("data/mode.json"), r#"{"mode":"chatonly"}"#).unwrap();
+    let policy = rig.root.join("config/model-text-blacklist.json");
+    assert!(!policy.exists());
+    rig.turn("no-list", "ordinary", answer("ok", 40)).await;
+    let (id, inc) = {
+        let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+        let id = store
+            .for_reader(OWNER)
+            .write(&crate::memory::NewMemory {
+                owner_type: "session",
+                scope: Some("private"),
+                kind: "fact",
+                subject: None,
+                content: "orchard note OPAQUE",
+                tags: None,
+                source: "fixture",
+                importance: 0.9,
+            })
+            .unwrap()
+            .id;
+        (id, store.incarnation().unwrap())
+    };
+    std::fs::write(&policy, r#"{"strip":["OPAQUE","Aster：orchard"]}"#).unwrap();
+    let mut prompt = crate::chat::build_prompt("", false, Some("Aster"), "orchard", "");
+    prompt.material = format!("{}\norchard note OPAQUE\n\n", crate::prompt::RECALL_HEADER);
+    let request = rig.request("delivered", "orchard");
+    let delivery = TurnDelivery {
+        briefing: Some(json!({
+            "generation": 0, "chatOnly": true,
+            "pending": {"rpcId":"delivered", "generation":0, "recalled":[id], "memoryIncarnation":inc},
+        })),
+        prompt: Some(PromptSource::Chat(prompt)),
+        recalled: vec![id],
+        memory_incarnation: Some(inc),
+        ..Default::default()
+    };
+    let server = serve(rig.model.clone(), vec![answer("ok", 40)]);
+    let mut first = Harness::open(&rig.context)
+        .unwrap()
+        .admit_with_delivery(request, delivery)
+        .unwrap();
+    assert!(first.wait().await.is_ok());
+    let sent = texts(&server.await.unwrap()[0]).join("\n");
+    let replay = texts(&rig.turn("intact-list", "continue", answer("ok", 40)).await).join("\n");
+    for shown in [sent, replay] {
+        assert!(shown.contains("orchard note") && !shown.contains("OPAQUE"));
+        assert!(!shown.contains("Aster：orchard") && shown.contains(crate::model_view::REDACTION));
+    }
+    let confirmed = rig.events("wake_briefing_confirmed");
+    assert_eq!(confirmed.last().unwrap()["recalled"], json!([id]));
+    std::fs::write(&policy, "{").unwrap();
+    let mut next = rig.admit("invalid-list", "continue");
+    tokio::select! {
+        conn = rig.model.accept() => {
+            let (mut socket, _) = conn.unwrap();
+            let delivered = texts(&read_body(&mut socket).await).join("\n");
+            assert!(!delivered.contains("OPAQUE"), "invalid policy disclosed confirmed Material");
+            panic!("unverified model view reached the provider");
+        }
+        result = next.wait() => assert!(result.is_err(), "unverified projection should fail before submission"),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("verification did not settle"),
+    }
+    assert_eq!(rig.events("wake_briefing_confirmed"), confirmed);
+}
+
+#[tokio::test]
+async fn w2_delivery_failed_renewal_preserves_the_confirmed_tool_receipt_after_reopen() {
+    let mut rig = rig("tool-reopen", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    for (generation, persona, memory) in [(0, "first", 8), (1, "second", 9)] {
+        let store = store::Store::open(&rig.context).unwrap();
+        let request = rig.request(persona, "继续");
+        let record = json!({
+            "generation":generation, "persona":persona,
+            "pending":{"generation":generation,"rpcId":persona,"full":true,"recalled":[memory]}
+        });
+        let history = store
+            .admit_with_briefing(&request, &request.user_message(), Some(record))
+            .unwrap();
+        store
+            .record_wake_briefing_submitted(persona, &history.attempt, &[memory], Some("store"))
+            .unwrap();
+        if generation == 0 {
+            store.finish_confirming_briefing(
+                persona, &Status::Completed("ok".into()),
+                Some(&Event::Assistant {
+                    text: "ok".into(),
+                    raw: Value::Null,
+                    message: ChatMessage::assistant("ok"),
+                }),
+                None, Some(&[memory]), Some("store"),
+            ).unwrap();
+        } else {
+            let call = ToolCall {
+                call_id: "fixture-lookup".into(),
+                fn_name: "memory_search".into(),
+                fn_arguments: json!({"query":"pear"}),
+                thought_signatures: None,
+            };
+            let run = store.tool_start_confirming_briefing(
+                persona, &history.attempt, &call, Some(&[memory]), Some("store"),
+            ).unwrap();
+            let result = json!({"content":[]});
+            store.tool_result(persona, &run, &tool_message(&call, &result), &result).unwrap();
+            store.finish(persona, &Status::Failed("provider".into()), None).unwrap();
+        }
+    }
+    let store = store::Store::open(&rig.context).unwrap();
+    let record = store.wake_briefing(OWNER, &rig.generation).unwrap();
+    let plan = crate::briefing_delivery::plan(&record);
+    assert_eq!(record["persona"], "second");
+    assert_eq!(plan.generation, 1);
+    assert!(plan.full);
+    assert_eq!(plan.held, [9]);
+    assert_eq!(record["confirmedIncarnations"], json!({"store":[9]}));
+}
+
+#[tokio::test]
+async fn w2_material_quoted_copy_cannot_confirm_a_filtered_owned_block() {
+    let mut rig = rig("quoted-material", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    std::fs::write(rig.root.join("data/mode.json"), r#"{"mode":"chatonly"}"#).unwrap();
+    let writer = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+    let id = writer
+        .for_reader(OWNER)
+        .write(&crate::memory::NewMemory {
+            owner_type: "session",
+            scope: Some("private"),
+            kind: "fact",
+            subject: Some("orchard"),
+            content: "orchard private fruit",
+            tags: None,
+            source: "fixture",
+            importance: 0.9,
+        })
+        .unwrap()
+        .id;
+    let initial = crate::briefing::build_chatonly_material(
+        &rig.context,
+        &rig.cfg,
+        OWNER,
+        &rig.generation,
+        &crate::conversation_state::Conversation::default(),
+        &crate::chat::Prompt::from("orchard"),
+        std::time::Instant::now(),
+    );
+    assert_eq!(initial.recalled, [id]);
+    let quote = format!("plum quoted {}tail", initial.recall_block);
+    let mut prompt = crate::chat::Prompt::from(quote.as_str());
+    prompt.material = initial.recall_block.clone();
+    rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["\n\nplum"]);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    let delivery = TurnDelivery {
+        briefing: Some(json!({
+            "generation":0, "chatOnly":true,
+            "pending":{"rpcId":"quoted","generation":0,"recalled":[id],"memoryIncarnation":initial.memory_incarnation}
+        })),
+        prompt: Some(PromptSource::Chat(prompt)),
+        recalled: vec![id],
+        material_fit: Some(initial.material_fit),
+        memory_incarnation: initial.memory_incarnation,
+        ..Default::default()
+    };
+    let server = serve(rig.model.clone(), vec![answer("ok", 40)]);
+    let mut turn = Harness::open(&rig.context)
+        .unwrap()
+        .admit_with_delivery(rig.request("quoted", &quote), delivery)
+        .unwrap();
+    assert!(turn.wait().await.is_ok());
+    let sent = texts(&server.await.unwrap()[0]);
+    assert!(sent.last().unwrap().contains(&initial.recall_block));
+    assert_eq!(rig.events("wake_briefing_submitted")[0]["recalled"], json!([]));
+    assert_eq!(rig.events("wake_briefing_confirmed")[0]["recalled"], json!([]));
+}
+
+#[tokio::test]
+async fn w2_delivery_cancelled_while_waiting_for_headers_keeps_only_the_submission() {
+    let mut rig = rig("cancel-dispatched", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    let wake = rig.wake(OWNER, "held");
+    let request = rig.request("held", &wake.text);
+    let delivery = TurnDelivery {
+        full_prompt: wake.full_projection(),
+        briefing: Some(wake.record),
+        prompt: Some(PromptSource::Rendered {
+            snapshot: wake.has_snapshot,
+            briefing: true,
+            history_slot: Some(wake.history_slot),
+            material_span: wake.material_span,
+            material_tracked: true,
+            instruction_spans: wake.instruction_spans,
+        }),
+        wake_reason: Some("atMention".into()),
+        ..Default::default()
+    };
+    let mut turn = Harness::open(&rig.context)
+        .unwrap()
+        .admit_with_delivery(request, delivery)
+        .unwrap();
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(8), rig.model.accept())
+        .await.unwrap().unwrap();
+    let body = read_body(&mut socket).await;
+    assert!(contains(&texts(&body), "【简报"));
+    let before_cancel = rig.events("wake_briefing_submitted").len();
+    turn.cancel();
+    assert!(tokio::time::timeout(Duration::from_secs(5), turn.wait()).await.unwrap().is_err());
+    drop(socket);
+    assert_eq!(before_cancel, 1, "the model already received its request");
+    assert_eq!(rig.events("wake_briefing_submitted").len(), 1);
+    assert!(rig.events("wake_briefing_confirmed").is_empty());
+    assert!(rig.events("wake_briefing_hits_applied").is_empty());
+}
+
+#[tokio::test]
+async fn w2_material_first_mimic_after_upgrade_rebuilds_its_base_once_and_keeps_exclusions() {
+    for replace_delta in [false, true] {
+        let mut rig = rig("old-base", window_40k(), |_| unreachable!()).await;
+        rig.mimic();
+        let (memory, inc) = {
+            let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+            store.correct_card_line("8808", OWNER, None, "permitted cedar card", Some("owner:console")).unwrap();
+            let memory = store.for_reader(OWNER).write(&crate::memory::NewMemory {
+                owner_type: "session", scope: Some("private"), kind: "fact",
+                subject: Some("pear"), content: "pear already delivered", tags: None,
+                source: "fixture", importance: 0.9,
+            }).unwrap().id;
+            (memory, store.incarnation().unwrap())
+        };
+        if replace_delta {
+            rig.model_wake(OWNER).await;
+            crate::memory::open_store(&rig.context, &rig.cfg).unwrap()
+                .correct_card_line("8808", OWNER, Some("permitted cedar card"), "updated cedar card", Some("owner:console")).unwrap();
+        }
+        let wake = rig.wake(OWNER, "prior");
+        assert_eq!(wake.full, !replace_delta);
+        let expected_card = if replace_delta { "updated cedar card" } else { "permitted cedar card" };
+        let text = format!("{}\n旧版索引 maple_subject", wake.text);
+        let request = rig.request("prior", &text);
+        let user = bridge_user_message(
+            request.user_message(),
+            &PromptSource::Rendered {
+                snapshot: wake.has_snapshot, briefing: true, history_slot: Some(wake.history_slot),
+                material_span: None, material_tracked: false, instruction_spans: wake.instruction_spans,
+            },
+        );
+        let before = {
+            let store = store::Store::open(&rig.context).unwrap();
+            store.admit_with_briefing(&request, &user, Some(wake.record)).unwrap();
+            store.finish_confirming_briefing(
+                &request.id, &Status::Completed("ok".into()), Some(&Event::Assistant {
+                    text:"ok".into(), raw: Value::Null, message: ChatMessage::assistant("ok"),
+                }), None, Some(&[memory]), Some(&inc),
+            ).unwrap();
+            assert!(!store.has_compaction_checkpoint(OWNER, &rig.generation).unwrap());
+            store.wake_briefing(OWNER, &rig.generation).unwrap()
+        };
+        let first = rig.model_wake(OWNER).await;
+        assert!(contains(&first, expected_card), "an authorized section vanished with the old body");
+        let current = first.last().unwrap();
+        assert!(current.contains("【简报 revision=") && current.contains("【你的身份】"));
+        assert!(!contains(&first, "maple_subject"));
+        let after = Harness::open(&rig.context).unwrap().wake_briefing(OWNER, &rig.generation).unwrap();
+        assert_eq!(after["generation"], before["generation"]);
+        assert!(after["fullSeq"].as_i64().unwrap() > before["fullSeq"].as_i64().unwrap());
+        assert!(crate::briefing_delivery::plan(&after).held.contains(&memory));
+        let second = rig.model_wake(OWNER).await;
+        assert!(second.last().unwrap().contains("【唤醒增量】"));
+        assert!(contains(&second, expected_card) && !contains(&second, "maple_subject"));
+        let final_state = Harness::open(&rig.context).unwrap().wake_briefing(OWNER, &rig.generation).unwrap();
+        assert_eq!(final_state["fullSeq"], after["fullSeq"]);
+        assert_eq!(final_state["generation"], before["generation"]);
+        assert!(crate::briefing_delivery::plan(&final_state).held.contains(&memory));
+    }
+}
+
+#[tokio::test]
+async fn w2_material_legacy_index_only_briefing_drops_subjects_without_a_recall_header() {
+    let mut rig = rig("legacy-index", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    let rule = crate::prompt::BRIEFING_RETRIEVAL_TEXT;
+    let text = format!("【简报节 memory】\n还有 1 条记忆：maple_subject\n\n{rule}");
+    assert!(!text.contains(crate::prompt::RECALL_HEADER));
+    let request = rig.request("old-index", &text);
+    let user = bridge_user_message(
+        request.user_message(),
+        &PromptSource::Rendered {
+            snapshot: false,
+            briefing: true,
+            history_slot: None,
+            material_span: None,
+            material_tracked: false,
+            instruction_spans: vec![(text.len() - rule.len(), text.len())],
+        },
+    );
+    {
+        let store = store::Store::open(&rig.context).unwrap();
+        store.admit_with_briefing(&request, &user, Some(json!({
+            "generation":0,"pending":{"rpcId":request.id,"generation":0,"full":true,
+                "recalled":[],"sections":{}}
+        }))).unwrap();
+        store.finish_confirming_briefing(&request.id, &Status::Completed("ok".into()),
+            Some(&Event::Assistant {
+                text:"ok".into(), raw: Value::Null, message: ChatMessage::assistant("ok"),
+            }), None, Some(&[]), None).unwrap();
+    }
+    rig.cfg["memory"]["enabled"] = json!(false);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    let replay = texts(&rig.turn("after-disable", "继续", answer("ok", 22)).await);
+    assert!(!contains(&replay, "maple_subject"));
+    assert!(contains(&replay, rule) && contains(&replay, LEGACY_MATERIAL_GAP));
+    assert_eq!(rig.events("user")[0]["text"], text);
+}
+
+#[tokio::test]
+async fn w2_delivery_local_refusal_records_no_submission_or_confirmation() {
+    verify_failed_dispatch(true).await;
+    verify_failed_dispatch(false).await;
+}
+
+async fn verify_failed_dispatch(local: bool) {
+    let mut rig = rig("local-refusal", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    let wake = rig.wake(OWNER, "refused");
+    let mut request = rig.request("refused", &wake.text);
+    let server = if local {
+        request.route.routes[0].target.endpoint =
+            genai::resolver::Endpoint::from_static("https://fixture.invalid/v1/");
+        assert!(routes::ensure_endpoint_allowed(request.route.routes[0].target.endpoint.base_url()).is_err());
+        None
+    } else {
+        Some(serve(rig.model.clone(), vec![status(400)]))
+    };
+    let delivery = TurnDelivery {
+        full_prompt: wake.full_projection(),
+        briefing: Some(wake.record),
+        prompt: Some(PromptSource::Rendered {
+            snapshot: wake.has_snapshot,
+            briefing: true,
+            history_slot: Some(wake.history_slot),
+            material_span: wake.material_span,
+            material_tracked: true,
+            instruction_spans: wake.instruction_spans,
+        }),
+        wake_reason: Some("atMention".into()),
+        ..Default::default()
+    };
+    let mut turn = Harness::open(&rig.context)
+        .unwrap()
+        .admit_with_delivery(request, delivery)
+        .unwrap();
+    assert!(turn.wait().await.is_err());
+    assert!(!rig.events("wake_briefing").is_empty());
+    if let Some(server) = server {
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+    assert_eq!(rig.events("wake_briefing_submitted").len(), usize::from(!local));
+    assert!(rig.events("wake_briefing_confirmed").is_empty());
+}
+
+#[tokio::test]
+async fn w2_material_chatonly_delivery_cannot_recreate_an_absent_reader() {
+    let mut rig = rig("missing-reader", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    std::fs::write(rig.root.join("data/mode.json"), r#"{"mode":"chatonly"}"#).unwrap();
+    let mut prompt = crate::chat::Prompt::from("请继续");
+    prompt.material = format!("{}\n原库记录\n\n", crate::prompt::RECALL_HEADER);
+    let request = rig.request("missing", "请继续");
+    let delivery = TurnDelivery {
+        briefing: Some(json!({
+            "generation": 0, "chatOnly": true,
+            "pending": {"rpcId":"missing", "generation":0, "recalled":[4], "memoryIncarnation":"old"},
+        })),
+        prompt: Some(PromptSource::Chat(prompt)),
+        recalled: vec![4],
+        memory_incarnation: Some("old".into()),
+        ..Default::default()
+    };
+    // The disposable runtime now represents a vanished store between selection and submission.
+    let path = rig.root.join("data/memory.db");
+    assert!(!path.try_exists().unwrap());
+    let server = serve(rig.model.clone(), vec![answer("ok", 40)]);
+    let mut turn = Harness::open(&rig.context)
+        .unwrap()
+        .admit_with_delivery(request, delivery)
+        .unwrap();
+    assert!(turn.wait().await.is_ok());
+    let sent = texts(&server.await.unwrap()[0]);
+    assert!(sent.last().unwrap().contains("请继续") && !sent.join("\n").contains("原库记录"));
+    assert_eq!(
+        rig.events("wake_briefing_submitted")[0]["recalled"],
+        json!([])
+    );
+    assert!(
+        !path.try_exists().unwrap(),
+        "ChatOnly delivery initialized an absent memory database"
+    );
+}
+
+async fn compacted_owner_with_card(label: &str) -> Rig {
+    let mut rig = rig(label, window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    let store = store::Store::open(&rig.context).unwrap();
+    let seed = rig.request("before-rotation", "original");
+    store.admit(&seed).unwrap();
+    store
+        .checkpoint(
+            &seed.id,
+            None,
+            Some(json!({
+                "through": 1, "purpose": "rotation", "summary": "prior context"
+            })),
+        )
+        .unwrap();
+    store
+        .finish(&seed.id, &Status::Completed("ok".into()), None)
+        .unwrap();
+    assert!(store
+        .has_compaction_checkpoint(OWNER, &rig.generation)
+        .unwrap());
+    drop(store);
+    crate::memory::open_store(&rig.context, &rig.cfg)
+        .unwrap()
+        .correct_card_line(
+            "8808",
+            OWNER,
+            None,
+            "unverified orchard",
+            Some("owner:console"),
+        )
+        .unwrap();
+
+    rig
+}
+
+#[tokio::test]
+async fn missing_plan_after_compaction_cannot_create_a_new_receipt_or_restore_a_card() {
+    let rig = compacted_owner_with_card("missing-plan-rotation").await;
+    let delivery = TurnDelivery {
+        wake_reason: Some("private".into()),
+        prompt: Some(PromptSource::Rendered {
+            snapshot: false,
+            briefing: true,
+            history_slot: None,
+            material_span: None,
+            material_tracked: true,
+            instruction_spans: Vec::new(),
+        }),
+        ..Default::default()
+    };
+    let server = serve(rig.model.clone(), vec![answer("ok", 20)]);
+    let request = rig.request("missing-plan", "mandatory body");
+    let mut turn = Harness::open(&rig.context)
+        .unwrap()
+        .admit_with_delivery(request, delivery)
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), turn.wait())
+        .await
+        .unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    let sent = texts(&server.await.unwrap()[0]).join("\n");
+    assert!(sent.contains("mandatory body") && !sent.contains("unverified orchard"));
+    for kind in [
+        "user_reassembled",
+        "wake_briefing",
+        "wake_briefing_submitted",
+        "wake_briefing_confirmed",
+    ] {
+        assert!(
+            rig.events(kind).is_empty(),
+            "invented {kind} without a verified plan"
+        );
+    }
+}
+
+fn seed_shared_event(rig: &Rig, summary: &str, participants: &[String]) -> i64 {
+    let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+    store
+        .for_reader(OWNER)
+        .write_dated_event(&crate::memory::NewDatedEvent {
+            occurred_at: "2026-01-01",
+            saved_at: Some(1),
+            participants,
+            summary,
+            sources: &[],
+            provenance: "inference",
+            source_kind: "live_note",
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn relationship_masks_shared_event_before_clipping_without_material() {
+    let mut rig = rig("event-mask", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    rig.cfg["memory"] = json!({"enabled": false});
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    let generated = "fixture-event-console-proof";
+    std::fs::write(rig.root.join("data/console-token"), generated).unwrap();
+    let summary = format!("{}{}", "谷".repeat(100), "ae".repeat(24));
+    seed_shared_event(&rig, &summary, &[generated.into()]);
+    for _ in 0..2 {
+        let delivered = rig.model_wake(OWNER).await.join("\n");
+        assert!(delivered.contains("谷谷谷") && delivered.contains("【共同经历】"));
+        assert!(
+            !delivered.contains(&"ae".repeat(8)),
+            "partial token in a shared event"
+        );
+        assert!(!delivered.contains(generated), "unmasked participant");
+    }
+}
+
+#[tokio::test]
+async fn rebuilt_reminder_rechecks_shared_event_after_tool_step() {
+    let rig = compacted_owner_with_card("rebuilt-reminder").await;
+    let id = seed_shared_event(&rig, "removed orchard", &[]);
+    let delivery = TurnDelivery {
+        wake_reason: Some("wakeReminder".into()),
+        prompt: Some(PromptSource::Rendered {
+            snapshot: false,
+            briefing: false,
+            history_slot: None,
+            material_span: None,
+            material_tracked: true,
+            instruction_spans: Vec::new(),
+        }),
+        ..Default::default()
+    };
+    let request = rig.request("reminder", "【提醒】fixture");
+    let mut turn = Harness::open(&rig.context)
+        .unwrap()
+        .admit_with_delivery(request, delivery)
+        .unwrap();
+    let (mut first, _) = tokio::time::timeout(Duration::from_secs(10), rig.model.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let body = read_body(&mut first).await;
+    assert!(texts(&body).join("\n").contains("removed orchard"));
+    crate::memory::open_store(&rig.context, &rig.cfg)
+        .unwrap()
+        .for_reader(OWNER)
+        .supersede_dated_event(id, 999)
+        .unwrap();
+    let call = json!({"key":OWNER, "token":"", "query":"weather"});
+    let response = sse(&[
+        json!({"id":"test-reminder","object":CHUNK,"model":"fake","choices":[{"index":0,
+            "delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call-test","type":"function",
+                "function":{"name":"memory_search","arguments":call.to_string()}}]},"finish_reason":null}]}),
+        json!({"id":"test-reminder","object":CHUNK,"model":"fake","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}),
+    ]);
+    first.write_all(response.as_bytes()).await.unwrap();
+    drop(first);
+    let server = serve(rig.model.clone(), vec![answer("ok", 20)]);
+    let result = tokio::time::timeout(Duration::from_secs(10), turn.wait())
+        .await
+        .unwrap();
+    assert!(
+        !rig.events("tool_started").is_empty(),
+        "the intervening tool must execute"
+    );
+    if result.is_ok() {
+        let second = texts(&server.await.unwrap()[0]).join("\n");
+        assert!(
+            !second.contains("removed orchard"),
+            "reused stale shared history after the tool"
+        );
+    } else if let Err(reason) = result {
+        assert!(
+            reason.contains(crate::briefing::WAKE_BRIEFING_CHANGED),
+            "{reason}"
+        );
+        assert!(!server.is_finished(), "a stale reminder reached the model");
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn w2_delivery_disabled_material_still_verifies_the_owner_card() {
+    let mut rig = rig("disabled-card", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    let summary = "approved orchard";
+    crate::memory::open_store(&rig.context, &rig.cfg)
+        .unwrap()
+        .correct_card_line("8808", OWNER, None, summary, Some("owner:console"))
+        .unwrap();
+    rig.cfg["memory"] = json!({"enabled": false});
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    let sent = rig.model_wake(OWNER).await.join("\n");
+    assert!(sent.contains(summary));
+    assert!(!sent.contains(crate::prompt::RECALL_HEADER));
+}
+
+#[tokio::test]
+async fn reassembly_cannot_authorize_a_corrected_card_in_an_earlier_round() {
+    let rig = compacted_owner_with_card("changed-replay-card").await;
+    assert!(rig
+        .model_wake(OWNER)
+        .await
+        .join("\n")
+        .contains("unverified orchard"));
+    let wake = rig.wake(OWNER, "late-replay-card");
+    let full = wake
+        .full_projection()
+        .expect("second wake should have a full alternative");
+    assert!(full.text.contains("unverified orchard"));
+    crate::memory::open_store(&rig.context, &rig.cfg)
+        .unwrap()
+        .correct_card_line(
+            "8808",
+            OWNER,
+            Some("unverified orchard"),
+            "verified garden",
+            Some("owner:console"),
+        )
+        .unwrap();
+
+    // The full alternative is already in use, as after clipping the delta base.
+    let delivery = TurnDelivery {
+        briefing: Some(wake.record),
+        prompt: Some(PromptSource::Rendered {
+            snapshot: wake.has_snapshot,
+            briefing: true,
+            history_slot: Some(wake.history_slot),
+            material_span: full.material.span(),
+            material_tracked: true,
+            instruction_spans: full.instruction_spans,
+        }),
+        relationships: full.relationships,
+        recalled: wake.recalled,
+        memory_incarnation: wake.memory_incarnation,
+        ..Default::default()
+    };
+    let request = rig.request("late-replay-card", &full.text);
+    let server = serve(rig.model.clone(), vec![answer("ok", 20)]);
+    let mut turn = Harness::open(&rig.context)
+        .unwrap()
+        .admit_with_delivery(request, delivery)
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), turn.wait())
+        .await
+        .unwrap();
+    if result.is_ok() {
+        let sent = texts(&server.await.unwrap()[0]).join("\n");
+        assert!(
+            !sent.contains("unverified orchard"),
+            "reassembled prompt retained the earlier corrected card"
+        );
+        assert!(sent.contains("verified garden"));
+    } else if let Err(reason) = result {
+        assert!(
+            reason.contains(crate::briefing::WAKE_BRIEFING_CHANGED),
+            "{reason}"
+        );
+        assert!(!server.is_finished(), "a stale request reached the model");
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn w2_delivery_rechecks_owner_correction_after_wake_assembly() {
+    let mut rig = rig("late-owner-card", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    let write = |previous, next| {
+        crate::memory::open_store(&rig.context, &rig.cfg)
+            .unwrap()
+            .correct_card_line("8808", OWNER, previous, next, Some("owner:console"))
+            .unwrap();
+    };
+    write(None, "first orchard");
+    let wake = rig.wake(OWNER, "late-card");
+    assert!(wake.text.contains("first orchard"));
+    write(Some("first orchard"), "second orchard");
+    let delivery = TurnDelivery {
+        full_prompt: wake.full_projection(),
+        briefing: Some(wake.record),
+        prompt: Some(PromptSource::Rendered {
+            snapshot: wake.has_snapshot,
+            briefing: true,
+            history_slot: Some(wake.history_slot),
+            material_span: wake.material_span,
+            material_tracked: true,
+            instruction_spans: wake.instruction_spans,
+        }),
+        relationships: wake.relationships,
+        recalled: wake.recalled,
+        memory_incarnation: wake.memory_incarnation,
+        ..Default::default()
+    };
+    let request = rig.request("late-card", &wake.text);
+    let server = serve(rig.model.clone(), vec![answer("ok", 20)]);
+    let mut turn = Harness::open(&rig.context)
+        .unwrap()
+        .admit_with_delivery(request, delivery)
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), turn.wait())
+        .await
+        .unwrap();
+    if result.is_ok() {
+        let sent = texts(&server.await.unwrap()[0]).join("\n");
+        assert!(
+            !sent.contains("first orchard"),
+            "submitted a corrected owner card"
+        );
+    } else if let Err(reason) = result {
+        assert!(
+            reason.contains(crate::briefing::WAKE_BRIEFING_CHANGED),
+            "{reason}"
+        );
+        assert!(
+            !server.is_finished(),
+            "the request already reached the model"
+        );
+        server.abort();
+        let _ = server.await;
+    }
+    let fresh = rig.model_wake(OWNER).await.join("\n");
+    assert!(!fresh.contains("first orchard") && fresh.contains("second orchard"));
+}
+
+#[tokio::test]
+async fn w2_material_b23_owner_correction_retires_only_the_superseded_section_on_replay() {
+    use crate::prompt::BRIEFING_RETRIEVAL_TEXT;
+    let mut rig = rig("current-owner", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["不能"]);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    let prior = "青瓷杯不能换";
+    let current = "改用玻璃杯不能加冰";
+    let quote = "引文【简报节 impressions】不能调整 orchardmarker";
+    rig.history_row(OWNER, 1, quote);
+    let id = {
+        let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+        store
+            .correct_card_line("8808", OWNER, None, prior, Some("owner:console"))
+            .unwrap();
+        store
+            .for_reader(OWNER)
+            .write(&crate::memory::NewMemory {
+                owner_type: "session",
+                scope: Some("private"),
+                kind: "fact",
+                subject: None,
+                content: "orchardmarker 山路通向茶室",
+                tags: None,
+                source: "fixture",
+                importance: 0.9,
+            })
+            .unwrap()
+            .id
+    };
+    let first = rig.model_wake(OWNER).await;
+    let original = rig.events("user");
+    let unchanged = rig.model_wake(OWNER).await;
+    for copy in [&first, &unchanged] {
+        let body = copy.join("\n");
+        assert!(body.contains("青瓷杯【已隐藏】换"));
+        assert!(body.contains(BRIEFING_RETRIEVAL_TEXT));
+        assert!(body.contains("引文【简报节 impressions】【已隐藏】调整"));
+        assert!(body.contains("山路通向茶室"));
+    }
+    crate::memory::open_store(&rig.context, &rig.cfg)
+        .unwrap()
+        .correct_card_line("8808", OWNER, Some(prior), current, Some("owner:console"))
+        .unwrap();
+    let corrected = rig.model_wake(OWNER).await.join("\n");
+    assert!(corrected.contains("改用玻璃杯【已隐藏】加冰"));
+    assert!(
+        !corrected.contains("青瓷杯"),
+        "the final request still replays a superseded owner impression"
+    );
+    assert!(corrected.contains("引文【简报节 impressions】【已隐藏】调整"));
+    assert!(corrected.contains(BRIEFING_RETRIEVAL_TEXT));
+    assert!(corrected.contains("山路通向茶室"));
+    assert_eq!(rig.events("user")[0], original[0]);
+    let receipts = rig.events("wake_briefing_submitted");
+    assert_eq!(receipts[0]["recalled"], json!([id]));
+    assert_eq!(receipts[1]["recalled"], json!([]));
+    assert_eq!(receipts[2]["recalled"], json!([]));
+    rig.history_row("group:401", 2, quote);
+    for _ in 0..2 {
+        let group = rig.model_wake("group:401").await.join("\n");
+        assert!(group.contains("引文【简报节 impressions】【已隐藏】调整"));
+        assert!(group.contains(BRIEFING_RETRIEVAL_TEXT));
+        assert!(
+            !group.contains("青瓷杯")
+                && !group.contains("玻璃杯")
+                && !group.contains("山路通向茶室")
+        );
+    }
+}
+
+#[tokio::test]
+async fn w2_material_b23_masking_keeps_live_and_replayed_instruction_ownership_identical() {
+    use crate::prompt::BRIEFING_RETRIEVAL_TEXT as rule;
+    let mut rig = rig("masked-live", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["不能"]);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    let prefix = format!("普通引文 \"{}\\u0061\" 不能删。\n", "a".repeat(47));
+    let current = RenderedProjection::tracked(
+        format!("{prefix}{rule}尾部"),
+        vec![(prefix.len(), prefix.len() + rule.len())],
+        None,
+    );
+    let expected = format!("普通引文 \"***\" 【已隐藏】删。\n{rule}尾部");
+    let first = rig
+        .deliver_projection("live", current, None, &[], "fixture")
+        .await;
+    assert!(
+        first == expected,
+        "live masked user text and rule must match the stored projection"
+    );
+    let replay = texts(&rig.turn("reopen-live", "继续", answer("ok", 40)).await);
+    assert!(replay.contains(&expected));
+}
+
+#[tokio::test]
+async fn w2_material_empty_submission_keeps_verified_prior_installation_separate() {
+    let mut rig = rig("empty-held", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    let store = store::Store::open(&rig.context).unwrap();
+    // Simulate an installation predating per-turn confirmations. A temporarily
+    // unavailable reader makes no claim about the incarnation of an empty submission.
+    for (turn, seen, prior) in [
+        ("offline", None, true),
+        ("unchanged", Some("original"), true),
+        ("restored", Some("replacement"), false),
+    ] {
+        let request = rig.request(turn, "继续");
+        let record = json!({
+            "generation": 3,
+            "installed": {"generation": 3, "recalled": [8, 4], "memoryIncarnation": "original"},
+            "pending": {"generation": 3, "rpcId": turn, "full": false, "recalled": [], "memoryIncarnation": seen},
+        });
+        store
+            .admit_with_briefing(&request, &request.user_message(), Some(record))
+            .unwrap();
+        store
+            .finish_confirming_briefing(
+                turn,
+                &Status::Completed("ok".into()),
+                Some(&Event::Assistant {
+                    text: "ok".into(),
+                    raw: Value::Null,
+                    message: ChatMessage::assistant("ok"),
+                }),
+                None,
+                Some(&[]),
+                seen,
+            )
+            .unwrap();
+        let installed = store.wake_briefing(OWNER, &rig.generation).unwrap();
+        let ids = if prior { vec![8, 4] } else { Vec::new() };
+        assert_eq!(
+            installed["installed"]["recalled"],
+            json!(ids),
+            "an empty submission must preserve the last verified installation until replacement"
+        );
+        let mut held = crate::briefing_delivery::plan(&installed).held;
+        crate::briefing_delivery::filter_held_for_incarnation(
+            &installed,
+            &mut held,
+            Some("original"),
+        );
+        assert_eq!(held, ids);
+        let confirmed = rig.events("wake_briefing_confirmed").pop().unwrap();
+        assert_eq!(confirmed["recalled"], json!([]));
+        assert_eq!(confirmed["memoryIncarnation"], json!(seen));
+    }
+}
+
+#[tokio::test]
+async fn w2_material_persisted_mask_remaps_rule_and_optional_block() {
+    use crate::prompt::{BRIEFING_RETRIEVAL_TEXT as rule, RECALL_HEADER};
+    let mut rig = rig("persisted-mask", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["不能"]);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    // The record masker recognizes this synthetic shape only after decoding the quoted string.
+    let prefix = format!("普通引文 \"{}\\u0061\" 不能删。\n", "a".repeat(47));
+    let block = format!("{RECALL_HEADER}\n不应重放的旧块\n\n");
+    let end = prefix.len() + block.len();
+    let current = RenderedProjection::tracked(
+        format!("{prefix}{block}{rule}尾部"),
+        vec![(end, end + rule.len())],
+        Some((prefix.len(), end)),
+    );
+    let first = rig
+        .deliver_projection("masked", current, None, &[], "fixture")
+        .await;
+    assert!(first.contains(rule) && !first.contains("旧块"));
+    let stored = rig.events("user");
+    let canonical: ChatMessage = serde_json::from_value(stored[0]["message"].clone()).unwrap();
+    assert!(canonical.content.first_text().unwrap().contains("\"***\""));
+    let replay = texts(&rig.turn("reopen-masked", "继续", answer("ok", 40)).await);
+    assert!(
+        replay.contains(&format!("普通引文 \"***\" 【已隐藏】删。\n{rule}尾部")),
+        "record masking displaced the Material boundary or retrieval instruction on replay"
+    );
+    assert_eq!(stored[0]["text"], canonical.content.first_text().unwrap());
+    assert_eq!(rig.events("user")[0], stored[0]);
+}
+
+#[tokio::test]
+async fn w2_material_persisted_residual_budget_survives_replay_filter_growth() {
+    use crate::briefing::estimate_tokens;
+    use crate::turn_engine::{TurnControl, TurnEngine, TurnPayload};
+    let mut rig = rig("residual", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    crate::initial_prompts::set(&rig.context, &rig.cfg, OWNER, &"林".repeat(140), 1).unwrap();
+    let protected = crate::initial_prompts::format_injection(&rig.context, &rig.cfg, OWNER);
+    let available = {
+        let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+        let reader = store.for_reader(OWNER);
+        let ids = ["甲", "乙"].map(|label| {
+            reader
+                .write(&crate::memory::NewMemory {
+                    owner_type: "session",
+                    scope: Some("private"),
+                    kind: "fact",
+                    subject: None,
+                    content: &format!("orchardguide 庄园标牌{label}{}", "白".repeat(20)),
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.9,
+                })
+                .unwrap()
+                .id
+        });
+        let rows = reader
+            .visible_hits_by_ids(&ids, crate::prompt::now_ms())
+            .unwrap();
+        let items = crate::prompt::format_recall_items(&rows, &rig.cfg);
+        let (block, _) =
+            crate::prompt::render_recall_block(&rows, &items, 2, 1_000, (2, &[]), false, &rig.cfg);
+        estimate_tokens(&block) + 75
+    };
+    rig.cfg["memory"] = json!({"enabled": true, "layers": {
+        "relationshipTokens": 1, "materialTokens": estimate_tokens(&protected) - 1 + available
+    }});
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    crate::conversation_state::update_raw(&rig.context, |state| {
+        state["conversations"][OWNER]["unread"] = json!([{"text":"orchardguide", "isSelf":false}]);
+        Ok(())
+    })
+    .unwrap();
+    let token = crate::social_state::token(&rig.context, OWNER).unwrap();
+    let server = serve(rig.model.clone(), vec![answer("[SILENT]", 40)]);
+    let out = TurnEngine::new(&rig.context, &rig.cfg, true)
+        .unwrap()
+        .with_preview_wake_snapshot()
+        .run(crate::turn_engine::TurnRequest {
+            key: OWNER.into(),
+            reason: "private".into(),
+            inbound: vec![],
+            prompt_refs: vec![],
+            cfg: rig.cfg.clone(),
+            control: TurnControl::default_harness(),
+            payload: TurnPayload::Reserved2 {
+                harness_prompt: "【你的身份】云".into(),
+                self_identity: None,
+                dispatch_token: token,
+                dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
+                dispatch_wake: None,
+                retries_remaining: Some(false),
+            },
+        })
+        .await;
+    assert!(out.is_completed(), "{out:?}");
+    let first = texts(&server.await.unwrap()[0]).pop().unwrap();
+    assert!(first.contains(&protected));
+    assert_eq!(first.matches("庄园标牌").count(), 2);
+    let confirmed = rig.events("wake_briefing_confirmed");
+    assert_eq!(confirmed[0]["recalled"].as_array().unwrap().len(), 2);
+    rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["白"]);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    let replay = texts(&rig.turn("reopen-residual", "继续", answer("ok", 40)).await);
+    let text = replay.iter().find(|t| t.contains(&protected)).unwrap();
+    let start = text.find(crate::prompt::RECALL_HEADER).unwrap();
+    let end = text[start..].find("\n\n").unwrap() + start + 2;
+    assert!(
+        estimate_tokens(&text[start..end]) <= available,
+        "replay consumed the Relationship reservation after model filtering"
+    );
+    assert_eq!(text.matches("庄园标牌").count(), 1);
+    assert!(text.contains("【已隐藏】"));
+    assert_eq!(rig.events("wake_briefing_confirmed"), confirmed);
+}
+
+#[tokio::test]
+async fn w2_material_masks_whole_fields_before_clipping_and_filtering() {
+    let mut rig = rig("material-mask-before-cut", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    let generated = "fixture-ephemeral-console-proof";
+    std::fs::write(rig.root.join("data/console-token"), generated).unwrap();
+    let clipped = "ab".repeat(24);
+    let split = format!("{}cdef{}", "af".repeat(10), "bf".repeat(12));
+    rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["cdef"]);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    let (id, inc) = {
+        let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+        let reader = store.for_reader(OWNER);
+        let write = |subject: &str, content: &str| {
+            reader
+                .write(&crate::memory::NewMemory {
+                    owner_type: "session",
+                    scope: Some("private"),
+                    kind: "fact",
+                    subject: Some(subject),
+                    content,
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.9,
+                })
+                .unwrap()
+                .id
+        };
+        let id = write(
+            &format!("topic {split} {generated}"),
+            &format!("{}{clipped}", "羊".repeat(100)),
+        );
+        write(&format!("hint {split}"), "other");
+        (id, store.incarnation().unwrap())
+    };
+    let block = crate::prompt::RECALL_HEADER;
+    let projection = RenderedProjection::tracked(
+        format!("prefix{block}suffix"),
+        Vec::new(),
+        Some((6, 6 + block.len())),
+    );
+    let first = rig
+        .deliver_projection("mask-clip", projection, None, &[id], &inc)
+        .await;
+    let check = |text: &str| {
+        assert!(
+            text.contains("羊羊羊"),
+            "the selected row did not reach the model"
+        );
+        assert!(
+            !text.contains(&"ab".repeat(8)),
+            "excerpt exposed a token prefix"
+        );
+        assert!(
+            !text.contains(&"af".repeat(8)),
+            "term filtering split a token"
+        );
+        assert!(
+            !text.contains(generated),
+            "a file-only credential reached the model"
+        );
+        assert!(text.contains("topic"), "selected subject missing");
+        assert!(text.contains("hint"), "masked index hint missing");
+    };
+    check(&first);
+    let replay = texts(&rig.turn("mask-clip-replay", "继续", answer("ok", 40)).await);
+    assert!(replay.iter().any(|text| text.contains("羊羊羊")));
+    check(replay.iter().find(|text| text.contains("羊羊羊")).unwrap());
+}
+
+#[tokio::test]
+async fn w2_material_masked_budget_preserves_instructions_and_order_on_reopened_replay() {
+    use crate::briefing::estimate_tokens;
+    use crate::prompt::{BRIEFING_RETRIEVAL_TEXT as rule, RECALL_HEADER};
+    for reconstruct in [false, true] {
+        let mut rig = rig(
+            "material-budget",
+            json!({
+                "model": "fake-chat", "contextTokens": {"fake-chat": 8_000}, "summaries": false,
+            }),
+            |_| unreachable!(),
+        )
+        .await;
+        rig.mimic();
+        let (ids, inc, block) = {
+            let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+            let reader = store.for_reader(OWNER);
+            let insert = |content| {
+                reader
+                    .write(&crate::memory::NewMemory {
+                        owner_type: "session",
+                        scope: Some("private"),
+                        kind: "fact",
+                        subject: None,
+                        content,
+                        tags: None,
+                        source: "fixture",
+                        importance: 0.9,
+                    })
+                    .unwrap()
+                    .id
+            };
+            let b = insert("乙在山谷等候");
+            let a = insert("甲在山顶等候");
+            let c = insert("丙在河边的旧木桥旁等候");
+            let rows = reader
+                .visible_hits_by_ids(&[a, b, c], crate::prompt::now_ms())
+                .unwrap();
+            let items = crate::prompt::format_recall_items(&rows, &rig.cfg);
+            let (block, ids) = crate::prompt::render_recall_block(
+                &rows,
+                &items,
+                3,
+                1_000,
+                (3, &[]),
+                false,
+                &rig.cfg,
+            );
+            assert_eq!(ids, [a, b, c]);
+            (ids, store.incarnation().unwrap(), block)
+        };
+        let limit = estimate_tokens(&block);
+        rig.cfg["memory"] = json!({"enabled": true, "layers": {"materialTokens": limit}});
+        rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["不能", "fact"]);
+        assert!(
+            estimate_tokens(&crate::model_view::strip_from_model_text(&block, &rig.cfg)) > limit
+        );
+        std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+        if reconstruct {
+            rig.seed(1..=1, |_| "山".repeat(9_000), json!({}));
+        }
+        let project = |prefix: &str| {
+            let start = prefix.len();
+            let end = start + block.len();
+            RenderedProjection::tracked(
+                format!("{prefix}{block}{rule}普通正文不能删去。"),
+                vec![(end, end + rule.len())],
+                Some((start, end)),
+            )
+        };
+        let sent = rig
+            .deliver_projection(
+                "bounded",
+                project("增量🌳\n"),
+                Some(project("完整🌳\n")),
+                &ids,
+                &inc,
+            )
+            .await;
+        assert!(sent.starts_with(if reconstruct {
+            "完整🌳"
+        } else {
+            "增量🌳"
+        }));
+        let check = |text: &str| {
+            let start = text.find(RECALL_HEADER).unwrap();
+            let end = text
+                .find(rule)
+                .expect("bridge instruction was filtered or displaced");
+            assert!(text.ends_with("普通正文【已隐藏】删去。"));
+            assert!(!text.contains("fact"));
+            let material = &text[start..end];
+            let actual = estimate_tokens(material);
+            assert!(
+                actual <= limit,
+                "final masked Material used {actual} tokens, budget {limit}"
+            );
+            assert!(material.find("甲在山顶").unwrap() < material.find("乙在山谷").unwrap());
+            assert!(!material.contains("丙在河边"));
+        };
+        check(&sent);
+        for kind in ["wake_briefing_submitted", "wake_briefing_confirmed"] {
+            let receipts = rig.events(kind);
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0]["recalled"], json!(&ids[..2]), "{kind}");
+        }
+        let original = rig.events("user");
+        let replay = texts(&rig.turn("reopen", "继续", answer("ok", 40)).await);
+        check(replay.iter().find(|s| s.contains(rule)).unwrap());
+        assert_eq!(&rig.events("user")[..original.len()], original.as_slice());
+        assert_eq!(
+            rig.events("wake_briefing_confirmed")[0]["recalled"],
+            json!(&ids[..2])
+        );
+    }
+}
+
+#[tokio::test]
+async fn w2_material_empty_and_legacy_never_submit_unprojected_ids() {
+    use crate::prompt::{BRIEFING_RETRIEVAL_TEXT as rule, RECALL_HEADER};
+    let mut rig = rig("material-empty", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["不能"]);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    let (id, inc) = {
+        let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+        let id = store
+            .for_reader(OWNER)
+            .write(&crate::memory::NewMemory {
+                owner_type: "session",
+                scope: Some("private"),
+                kind: "fact",
+                subject: None,
+                content: "从未进入正文的候选",
+                tags: None,
+                source: "fixture",
+                importance: 0.9,
+            })
+            .unwrap()
+            .id;
+        (id, store.incarnation().unwrap())
+    };
+    let mut ordinary = bridge_user_message(
+        ChatMessage::user("旧版正文不能删。"),
+        &PromptSource::Rendered {
+            snapshot: false,
+            briefing: false,
+            history_slot: None,
+            material_span: None,
+            material_tracked: false,
+            instruction_spans: Vec::new(),
+        },
+    );
+    assert!(!replace_material_in_message(&mut ordinary, ""));
+    assert_eq!(ordinary.content.first_text(), Some("旧版正文不能删。"));
+    let known = format!("用户引用{RECALL_HEADER}，不能删。");
+    let legacy = "旧版正文不能删。".to_owned();
+    let lost = format!("边界不明{RECALL_HEADER}过时秘密");
+    for (name, body, tracked, selection) in [
+        ("known", known, true, vec![id]),
+        ("legacy", legacy, false, vec![id]),
+        ("gap", lost, false, vec![]),
+    ] {
+        let projection = RenderedProjection {
+            text: format!("{body}{rule}"),
+            instruction_spans: vec![(body.len(), body.len() + rule.len())],
+            material: MaterialOwnership::from_rendered(None, tracked),
+            relationships: Vec::new(),
+        };
+        let sent = rig
+            .deliver_projection(name, projection, None, &selection, &inc)
+            .await;
+        // A legacy Briefing with no owned span can still contain an
+        // index-only hint. No candidate or guessed body may survive.
+        let expected = if !tracked {
+            format!("{LEGACY_MATERIAL_GAP}\n\n{rule}")
+        } else {
+            format!("{}{rule}", body.replace("不能", "【已隐藏】"))
+        };
+        assert_eq!(sent, expected);
+        let replay = texts(
+            &rig.turn(&format!("reopen-{name}"), "继续", answer("ok", 40))
+                .await,
+        );
+        assert!(
+            replay.contains(&expected),
+            "reopened projection lost instruction or body"
+        );
+        for kind in ["wake_briefing_submitted", "wake_briefing_confirmed"] {
+            assert_eq!(
+                rig.events(kind).last().unwrap()["recalled"],
+                json!([]),
+                "{name} {kind} claimed an ID absent from the model request"
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn history_index_keeps_five_distinct_scoped_checkpoints_through_reset_but_not_clear() {
     let mut rig = rig("history-index", rotating(json!({})), |n| {
@@ -1083,11 +3480,10 @@ impl Rig {
     async fn wake_turn(&self, id: &str) -> Value {
         let wake = self.wake(OWNER, id);
         let request = self.request(id, &wake.text);
+        let full_prompt = wake.full_projection();
         let delivery = TurnDelivery {
             briefing: Some(wake.record),
-            full_prompt: wake.full_text,
-            full_instruction_spans: wake.full_instruction_spans,
-            full_material_span: wake.full_material_span,
+            full_prompt,
             prompt: Some(PromptSource::Rendered {
                 snapshot: wake.has_snapshot,
                 briefing: true,

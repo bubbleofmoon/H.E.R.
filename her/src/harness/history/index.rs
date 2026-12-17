@@ -34,15 +34,15 @@ impl Collected {
     }
 }
 
-/// Collect and pre-validate visible checkpoint directory candidates outside the wake recall timer.
+/// Use the same authorized reader and remaining Wake time as the query cues.
+/// Ordinary delivery refreshes use their own fresh reader without a Wake deadline.
 pub(crate) fn collect(
-    context: &RuntimeContext,
-    key: &str,
+    reader: &Reader<'_>,
     view: &Value,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Collected, String> {
-    let reader = Reader::open(context, key, view)?;
     let mut lines = Vec::new();
-    reader.checkpoints(|window, expected| {
+    reader.checkpoints(deadline, |window, expected| {
         let links = anchor::visible_links(window);
         if !links.is_empty() {
             let mut line = anchor::header(&links, view, 96);
@@ -59,6 +59,9 @@ pub(crate) fn collect(
     let offered = lines.len();
     let mut candidates = Vec::new();
     while !lines.is_empty() {
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".into());
+        }
         let text = format!("{SECTION}{}\n\n", lines.join("\n"));
         if reader.visible(&text) == text {
             let tokens = estimate_tokens(&text);
@@ -85,7 +88,8 @@ pub(crate) fn current(
     view: &Value,
     capacity: usize,
 ) -> Result<Index, String> {
-    Ok(collect(context, key, view)?.fit(capacity))
+    let reader = Reader::open(context, key, view)?;
+    Ok(collect(&reader, view, None)?.fit(capacity))
 }
 
 /// Only an admitted, typed wake can have this slot. Clock and live directory
@@ -119,7 +123,7 @@ impl Slot {
         {
             return Err("invalid history directory boundary".into());
         }
-        Ok(crate::model_view::transform_preserving_spans_and_material(
+        crate::model_view::transform_preserving_spans_and_material(
             text,
             spans,
             material_span,
@@ -129,6 +133,7 @@ impl Slot {
                 }
                 format!("{}{}{}", &part[..start], replacement, &part[end..])
             },
-        ))
+        )
+        .ok_or_else(|| "invalid Material boundary during directory refresh".to_string())
     }
 }

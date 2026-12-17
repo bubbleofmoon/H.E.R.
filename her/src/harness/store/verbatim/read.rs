@@ -2,6 +2,16 @@
 use crate::runtime::RuntimeContext;
 use serde_json::Value;
 
+#[cfg(test)]
+pub(super) static TEST_PINNED_ANCHOR_QUERIES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static AFTER_PINNED_ANCHOR_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Message {
     pub seq: i64,
@@ -66,7 +76,7 @@ const SCOPED_ROW: &str = "m.conversation=?1 AND (
 const INVALID: &str = "invalid history selector";
 
 pub(crate) struct Reader<'a> {
-    conn: Option<Connection>,
+    history: super::super::WakeHistory,
     key: &'a str,
     view: &'a Value,
     credentials: Credentials,
@@ -153,42 +163,130 @@ impl<'a> Reader<'a> {
         view: &'a Value,
         deadline: Option<std::time::Instant>,
     ) -> Result<Self, String> {
+        Self::for_wake(context, key, view, deadline, None, None)
+    }
+
+    pub(crate) fn for_wake(
+        context: &RuntimeContext,
+        key: &'a str,
+        view: &'a Value,
+        deadline: Option<std::time::Instant>,
+        history: Option<super::super::WakeHistory>,
+        social: Option<&crate::conversation_state::SocialDocument>,
+    ) -> Result<Self, String> {
         if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
             return Err("wake briefing read budget expired".into());
         }
         let credentials = match deadline {
-            Some(dl) => Credentials::load_within(context, dl)?,
+            Some(dl) => Credentials::load_within(context, dl, social)?,
             None => Credentials::load(context)?,
         };
         if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
             return Err("wake briefing read budget expired".into());
         }
-        let conn = match deadline {
-            Some(dl) => super::super::Store::open_read_only_within(context, dl)?
-                .and_then(|c| {
-                    let guard = her_memory::SqlDeadlineGuard::arm(&c, dl).ok()?;
-                    let ver: Result<i64, _> = c.query_row("PRAGMA user_version", [], |r| r.get(0));
-                    if guard.finish() {
-                        return None;
-                    }
-                    ver.ok().filter(|&v| v >= 4).map(|_| c)
-                }),
-            None => super::super::Store::inspect_read_only(context, std::time::Duration::ZERO)?
-                .and_then(|(conn, version)| (version >= 4).then_some(conn)),
+        let history = match history {
+            Some(history) => history,
+            None => super::super::WakeHistory::inspect(context, deadline)?,
         };
         if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
             return Err("wake briefing read budget expired".into());
         }
         Ok(Self {
-            conn,
+            history,
             key,
             view,
             credentials,
         })
     }
 
+    /// The Checkpoint must refer to this reader's conversation and requested generation.
+    pub(crate) fn checkpoint_summary(
+        &self, generation: &str, deadline: Option<std::time::Instant>,
+    ) -> Result<Option<(String, Vec<Anchor>)>, String> {
+        super::super::Store::latest_checkpoint_summary_within(
+            &self.history,
+            self.key,
+            generation,
+            deadline,
+        )
+    }
+
+    /// Keep the same credential snapshot for Material without retaining
+    /// the history connection across ranking or model waits.
+    pub(crate) fn into_credentials(self) -> Credentials {
+        self.credentials
+    }
+
+    /// Credentials and configured literals may cross field boundaries. A
+    /// generic assignment or a path belongs only to the field it appears in.
+    /// Preserve original byte offsets until the prompt has split the fields.
+    pub(crate) fn cue_visibility(
+        &self,
+        text: &str,
+        fields: impl IntoIterator<Item = std::ops::Range<usize>>,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<String> {
+        let expired = || deadline.is_some_and(|dl| std::time::Instant::now() >= dl);
+        let known = self.credentials.known();
+        let mut ranges = crate::harness::routes::retired_credential_ranges(
+            text,
+            &self.credentials.retired,
+            deadline,
+        );
+        if expired() {
+            return None;
+        }
+        ranges.extend(crate::activity::session_token_ranges(text, known));
+        for field in fields {
+            if expired() {
+                return None;
+            }
+            let raw = &text[field.clone()];
+            if raw.contains('"')
+                && crate::activity::mask_log_text(raw, known)
+                    != crate::activity::mask_session_tokens(raw, known)
+            {
+                // Decoded JSON has no reliable offsets in the original field.
+                ranges.push((field.start, field.end));
+                continue;
+            }
+            ranges.extend(
+                crate::pipeline::sensitive_ranges(raw, &[])
+                    .into_iter()
+                    .map(|(start, end)| (field.start + start, field.start + end)),
+            );
+        }
+        let mut visible = text.to_owned();
+        for (i, (start, end)) in ranges.into_iter().enumerate() {
+            if i.is_multiple_of(64) && expired() {
+                return None;
+            }
+            visible.replace_range(start..end, &" ".repeat(end - start));
+        }
+        for literal in crate::model_view::blacklist_literals(self.view).chain([
+            crate::model_view::REDACTION,
+            "[REDACTED]",
+            "***",
+        ]) {
+            if expired() {
+                return None;
+            }
+            let spaces = " ".repeat(literal.len());
+            for (i, (start, _)) in text.match_indices(literal).enumerate() {
+                if i.is_multiple_of(64) && expired() {
+                    return None;
+                }
+                visible.replace_range(start..start + literal.len(), &spaces);
+            }
+        }
+        (!expired()).then_some(visible)
+    }
+
     pub(crate) fn visible(&self, text: &str) -> String {
-        crate::model_view::strip_from_model_text(&self.credentials.mask(text), self.view)
+        crate::model_view::strip_from_model_text(
+            &self.credentials.mask_for_view(text, self.view),
+            self.view,
+        )
     }
 
     fn message(&self, r: &Row<'_>) -> rusqlite::Result<Message> {
@@ -227,7 +325,7 @@ impl<'a> Reader<'a> {
         if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
             return Err("wake briefing read budget expired".into());
         }
-        let Some(conn) = self.conn.as_ref() else {
+        let Some(conn) = self.history.verbatim() else {
             return Ok(Window::uncaptured());
         };
         let guard = match deadline {
@@ -254,11 +352,25 @@ impl<'a> Reader<'a> {
     /// as their sources. Skipped copies and lost sources do not consume slots.
     pub(crate) fn checkpoints(
         &self,
-        mut visit: impl FnMut(Window, usize) -> bool,
+        deadline: Option<std::time::Instant>,
+        visit: impl FnMut(Window, usize) -> bool,
     ) -> Result<(), String> {
-        let Some(conn) = self.conn.as_ref() else {
+        let Some(conn) = self.history.verbatim() else {
             return Ok(());
         };
+        let read = || self.checkpoint_snapshot(conn, deadline, visit);
+        match deadline {
+            Some(dl) => her_memory::run_sql_within(conn, dl, read)?,
+            None => read(),
+        }
+    }
+
+    fn checkpoint_snapshot(
+        &self,
+        conn: &Connection,
+        deadline: Option<std::time::Instant>,
+        mut visit: impl FnMut(Window, usize) -> bool,
+    ) -> Result<(), String> {
         let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
         let bounds = Bounds::load(&tx, self.key).map_err(|_| STORAGE_ERROR)?;
         let mut stmt = tx
@@ -270,7 +382,13 @@ impl<'a> Reader<'a> {
             )
             .map_err(|_| STORAGE_ERROR)?;
         let mut rows = stmt.query([self.key]).map_err(|_| STORAGE_ERROR)?;
-        while let Some(row) = rows.next().map_err(|_| STORAGE_ERROR)? {
+        loop {
+            if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                return Err("wake briefing read budget expired".into());
+            }
+            let Some(row) = rows.next().map_err(|_| STORAGE_ERROR)? else {
+                break;
+            };
             let payload: String = row.get(0).map_err(|_| STORAGE_ERROR)?;
             let mut checkpoint: Value =
                 serde_json::from_str(&payload).map_err(|_| STORAGE_ERROR)?;
@@ -279,20 +397,14 @@ impl<'a> Reader<'a> {
             }
             let links: Vec<Anchor> =
                 serde_json::from_value(checkpoint["anchors"].take()).map_err(|_| STORAGE_ERROR)?;
-            if !links.is_empty() && !visit(self.pinned_window(&tx, &bounds, &links)?, links.len()) {
-                break;
+            if !links.is_empty() {
+                let window = self.pinned_window_within(&tx, &bounds, &links, deadline)?;
+                if !visit(window, links.len()) {
+                    break;
+                }
             }
         }
         Ok(())
-    }
-
-    fn pinned_window(
-        &self,
-        tx: &Connection,
-        bounds: &Bounds,
-        links: &[Anchor],
-    ) -> Result<Window, String> {
-        self.pinned_window_within(tx, bounds, links, None)
     }
 
     fn pinned_window_within(
@@ -318,6 +430,8 @@ impl<'a> Reader<'a> {
             if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
                 return Err("wake briefing read budget expired".into());
             }
+            #[cfg(test)]
+            TEST_PINNED_ANCHOR_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let row = stmt
                 .query_row(
                     params![self.key, link.seq, link.source, link.at_ms],
@@ -334,6 +448,12 @@ impl<'a> Reader<'a> {
                 window.availability.pruned |= status.pruned;
                 window.availability.missing = true;
             }
+            #[cfg(test)]
+            AFTER_PINNED_ANCHOR_HOOK.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
         }
         Ok(window)
     }
@@ -353,7 +473,7 @@ impl<'a> Reader<'a> {
         if id.is_empty() {
             return Err(INVALID.into());
         }
-        let Some(conn) = self.conn.as_ref() else {
+        let Some(conn) = self.history.verbatim() else {
             return Ok(Detail::LegacyMiss);
         };
         let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
@@ -421,7 +541,7 @@ impl<'a> Reader<'a> {
         if from < 1 || to < from || limit == 0 {
             return Err(INVALID.into());
         }
-        let Some(conn) = self.conn.as_ref() else {
+        let Some(conn) = self.history.verbatim() else {
             return Ok(Window::uncaptured());
         };
         let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
@@ -469,7 +589,7 @@ impl<'a> Reader<'a> {
         if (query.is_some() && terms.is_empty()) || limit == 0 {
             return Err(INVALID.into());
         }
-        let Some(conn) = self.conn.as_ref() else {
+        let Some(conn) = self.history.verbatim() else {
             return Ok(Window::uncaptured());
         };
         let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;

@@ -9,41 +9,53 @@ Status: accepted
 
 ## Context
 
-Prompt replay across session generations and long-running companion conversations exposes four failure modes when context assembly relies either on repeated full-session text or on unbounded recall injection:
-
-1. **Token growth and instruction noise:** Resending full notes or unretrieved transcripts on every wake inflates context cost, triggers repeated rule echoes, and squeezes out current conversation turns.
-2. **Recall tunnel vision and false positives:** Pure lexical sparse recall misses Chinese paraphrases that share few surface terms, whereas uncalibrated dense vector recall introduces false positives on everyday chatter or out-of-scope memories.
-3. **Tail-latency blocking on wake:** Local ONNX Runtime inference or busy model state must never stall live reply assembly past the interactive wake budget.
-4. **Post-compaction loss of exact detail:** Summary checkpoints condense older turns, leaving exact phrasing, dates, and quoted exchanges unrecoverable unless backed by an authoritative verbatim store with scoped verification.
+A Wake needs the most relevant permitted information from a long-running conversation. Loading an entire transcript consumes the prompt budget and can repeat obsolete instructions. Sparse search can miss paraphrases. A weak dense match can introduce unrelated material. Compaction can also remove the only visible copy of a date or quotation.
 
 ## Decision
 
-HER separates long-horizon context into four disciplined mechanisms enforced by the Rust `Harness` and `her-memory`:
+### Give each kind of evidence one owner
 
-1. **Four-layer prompt memory separation and `Material` bounds (`#578`, `#584`)**
-   - **Identity** and **Relationship** layers reserve protected budgets (`identityTokens: 1500`, `relationshipTokens: 1500`) for active persona core/compact text, boundary rules, visible impression cards, and bounded shared experiences (`dated_events`), remaining insulated from `Material` size pressure.
-   - **Conversation** carries the latest Checkpoint summary, recent verbatim rounds, confirmed slang, participation guidance, and the bounded History directory (`<= 5` newest visible Checkpoint sequence spans and source dates).
-   - **Material** injects selective long-term recall (`【记忆】`) capped at `<= 5` items and `<= 1000` estimated tokens (including up to `60` tokens for the compact topic directory `【记忆索引】`), ordered by relevance without padding or unretrieved transcript dumps. `ChatOnly` mode admits bounded read-only `Material` recall while preserving all `chatonly` write and tool restrictions.
-   - Retrieval guidance names distinct tools for each layer: `memory_search` for distilled memories and the topic directory, `history_lookup` for original chat turns, and `qq_get_message_detail` for single message detail.
+Use `memory.db` for durable memories and impression cards. Retire the parallel `qq_memory_*` tools, social memory editing routes and lightweight memory panels. Fold the subject directory into `memory_search`. Import only attributable legacy impressions. Keep speaker recency in social state and leave ongoing topics and commitments to Conversation. Use the Harness and social authority for live session identity and reset. Only historical attribution may read `sessions.json`.
 
-2. **Three-slot Wake query, independent 250 ms sparse-first fallback, and generation-scoped accounting (`#584`, `#602`)**
-   - Wake recall constructs a structured three-slot query (`sparse_query`, `dense_query`, and trailing `120`-char checkpoint Slot 3 fallback when incoming messages lack sparse signal) from current incoming trigger messages and up to two newest non-self speaker names without echoing already-held recalled text.
-   - Sparse recall runs first to prepare an immutable `SparseSnapshot` (`incarnation`, fallback candidates, optional fusion pool). Dense retrieval (`HER_DENSE_MODEL`) runs strictly within a bounded sub-deadline inside the `250 ms` total wake recall budget (reserving fallback margin), aborting back to the sparse snapshot on busy, disabled, timeout, or incarnation-mismatch states without stalling wake assembly or blocking other conversations.
-   - `briefing_delivery` separates durable admission continuity (`recalled` and confirmed `confirmedRecalled` IDs across `chatOnly` / `wake_briefing` rows in the same session generation) from actual model submission and accepted-delivery hit counting (`record_hits` and generation advancement occur only on accepted first usable response), preventing both intra-generation duplicate recalls and premature hit inflation on interrupted or deferred turns.
+Schema v4 of `conversations.db` owns the Verbatim log. Admitted inbound messages and confirmed replies share a permanent sequence within each conversation. Commit the source receipt, text, search terms and retention changes together. Keep the latest 100,000 messages per conversation. A session reset or Checkpoint preserves the log. A confirmed Clear fences older work and removes that conversation's text and index entries. Keep the sequence floor and receipt digests to prevent reuse. Full restore can bring back archived text and carries forward the higher live sequence floor.
 
-3. **Two-tier dense corroboration and sparse-default promotion discipline (`#579`, `#601`)**
-   - `RecallConfig::{dense_only_max_distance, dense_only_min_gap}` govern semantic admission. Sparse candidates and sparse-corroborated hybrid RRF matches retain full recall eligibility; uncorroborated rank-1 dense-only hits require both `d_1 <= dense_only_max_distance` and runner-up margin `(d_2 - d_1) >= dense_only_min_gap` across the two nearest in-scope candidates.
-   - Production runtime defaults stay `sparse-only` (`0.18` ceiling / `0.18` gap); calibrated dense thresholds remain opt-in until independent Gate 2 and private Gate 3 criteria pass.
+A History anchor binds a Checkpoint to an original receipt and timestamp. Offer only valid anchors in the bounded directory. Recheck the conversation, grant, source and visible text at `history_lookup` delivery. A missing or cleared original leaves a gap. An earlier summary or a matching phrase cannot establish its identity.
 
-4. **Authoritative on-demand verbatim history (`#580`) and three-gate verification (`#601`, `#602`)**
-   - `conversations.db` schema v4 stores durable per-conversation verbatim logs and queryable FTS5 indexes, read exclusively through `history_lookup` (`aroundSeq`, `fromSeq`/`toSeq`, keyword/speaker/date filters) under strict conversation/token binding, current `model_view` redaction, and explicit availability states (`partial` / `unavailable` gap notices for pruned, pre-upgrade uncaptured, cleared, or visibility-revoked ranges).
-   - **Gate 1 (`faithfulness` / `companion_faithfulness_e2e`):** requires `1.0` verbatim recovery across `>= 2` real rotations, all five gap controls, and `0` hidden-term oracle leaks.
-   - **Gate 2 (`her-memory` offline calibration):** freezes candidate `(d, g)` on the public calibration split and frozen synthetic Chinese replacement before one disjoint `80%` regression verification pass, never retuned post-regression.
-   - **Gate 3 (`her-cli eval shadow --paired`):** compares paired `sparse-only` baseline against gated `hybrid` candidate across identical turns, non-empty and empty gold cohorts, exact integer nanosecond budgets (`p95 <= 250 ms`, `0` overruns), and non-double-counted token telemetry, marking `satisfiesPrivateGate: false` when `provenance == "synthetic"`.
+### Keep semantic retrieval local and optional
+
+The opt-in `DenseModelSpec` pins the revision and file hashes of `Xenova/multilingual-e5-small` INT8 for Chinese and English retrieval. Verify the local model and tokenizer before CPU inference. Prefix queries and passages separately, mean-pool and normalize each input independently. Accept only current 384-component vectors with a matching model fingerprint. Invalidate cached embeddings on edits and deletes. Backfill outside Wake processing. Compare against the deployed sparse BM25 path in offline evaluation. Keep explicit search lexical.
+
+### Keep four independently budgeted layers
+
+The Identity and Relationship layers protect persona instructions, eligible impression cards and shared experiences. Their default allowances are 1,500 tokens each. Conversation carries the Checkpoint, recent rounds, confirmed slang, participation guidance and a directory of at most five visible History anchors. Material carries selected distilled records and an optional subject hint.
+
+Automatic Material considers visible, active, unexpired facts, preferences and events. Apply reader permissions, exclusions and eligibility before ranking. Respect the stricter of the configured caps and five items or 1,000 estimated tokens. Count the heading, separators, hint and footer in the final filtered text. Keep the leading items that fit. Never pad with unrelated rows. Use `memory_search` for deliberate searches and the full permitted directory. Use `history_lookup` for original wording and `qq_get_message_detail` for an authorized individual detail.
+
+The admitted mode governs each decision. Normal chat (`chatonly`) may read eligible Material without installing a simulation Briefing. The Admin agent (`closed-agent`) receives no automatic companion Material. A display preset cannot confer access.
+
+### Use one Wake query and one deadline
+
+1. Use the incoming message or the last three eligible unread participant messages in chronological order. With no unread input, prefer the newest visible non-self recent message, then the newest visible recent message. Retain the trailing 300 visible characters.
+2. Include at most two distinct visible non-self display names, newest first, only in dense metadata.
+3. Add at most the last 120 visible characters of the latest eligible Checkpoint when the primary cue has fewer than 20 non-whitespace characters or no qualifying sparse term. Strip bridge-owned History headers. Apply the current visibility rules to every slot.
+
+Start one monotonic 250 ms allowance before cue collection. Measure through assembly, filtering, fitting and handoff. Capture the independent sparse order before optional dense work. Reserve time for fallback. On a busy, omitted or late dense path, reuse only a still-valid sparse snapshot. Discard obsolete results and distinguish unavailable, timed-out and verified-empty results. Record late work through retirement. The clock includes queue and handoff delays through receipt of fitted Material. Mimic then fetches the mandatory message snapshot and appends its instructions to each projection. One overrun fails the gate.
+
+Sparse recall remains the production default. Dense contributions require either corroboration by eligible sparse hits or an isolated leader in a disjoint pool. In the latter case the leader must pass both distance limits and the required gap from any eligible runner-up inside the search ceiling. Check the runner-up before truncating output.
+
+### Preserve the meaning of a delivery
+
+A stored description identifies generated Material, protected instructions and the relationship sections a prompt actually included. Use that description for ordinary, full and replay projections. Preserve a known-empty projection and ordinary quoted text. If a legacy source cannot be verified, withhold the affected projection and represent the gap. Recheck the permitted audience, source and store identity before display or submission. An ordinary preview cannot create a store, migrate it, install a Briefing or spend a first delivery.
+
+Idle rotation uses the route’s cache-life trigger. A separate budget Checkpoint responds to input pressure. Both operate in place and preserve confirmed IDs. Rebuild the full Briefing if replay loses its base. A real generation change allows fresh selection. Track the ordered IDs actually submitted separately from prior confirmed IDs. Only an accepted first usable response permits idempotent hit accounting. A missing or replaced store cannot receive the old receipt. A migration pins its admitted store through preflight, backup and batch publication. Stop an obsolete job before it adopts a replacement.
+
+### Verify original evidence and measure both arms
+
+- **Gate 1** requires complete recovery from the delivered directory through `history_lookup` across at least two real rotations. Match original identity, time and wording, test all five gap controls and require zero hidden-term oracle leaks. Revalidate the conversation, token and current model view.
+- **Gate 2** freezes model identity, scoring code, parameters and data splits before the single disjoint regression measurement. Its result applies only to that frozen scorer. Later synthetic compatibility tests do not transfer the measured score.
+- **Gate 3** compares the sparse baseline and frozen hybrid candidate on the same immutable source and ordered turns. Require a checksum for the ordered gold labels and both cohorts. Count distinct relevant IDs in the first five deliveries, divide by the full gold set size and compare the means exactly. Hybrid must improve this mean without increasing the empty-gold false-positive rate. Require complete safety and latency measurements, p95 at most 250 ms and zero overruns. Report repeated and cached tokens without double counting. Keep unobserved usage unknown.
+- Ordinary reports contain aggregates and evidence identifiers. A paired report also retains every timing sample in order with its turn ordinal, elapsed nanoseconds, recall path and deadline outcome. Failed sparse reads remain failed samples even if the rest of the arm completes. Record gaps by turn ordinal when a timing or delivery receipt is missing. A gap fails the paired evaluation. Optional samples carry private material and require a verified local destination outside the public checkout. Recheck the destination at publication. A provenance label alone cannot certify unseen data. The scorer reports measurement results separately from private acceptance under #59.
 
 ## Consequences
 
-- Wake prompts stay bounded and predictable in cost and tail latency even under dense model contention or slow CPU inference.
-- `ChatOnly` conversations gain read-only `Material` continuity without opening any write or side-effect surfaces.
-- Checkpoint summaries no longer discard exact historical details; operators and tests can distinguish genuine gap boundaries from bugs.
-- Dense promotion (`#564`) remains explicitly decoupled from code delivery (`#601`, `#602`) behind reproducible Gate 1–3 evidence.
+A missing source or expired deadline can leave the model with less context. The owner can distinguish a gap from a successful empty result. Explicit retrieval retains its separate permissions. Default-on dense recall requires the three gates, independent evaluation on Windows under #59 and a separate owner decision under #564.

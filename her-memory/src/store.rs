@@ -334,6 +334,22 @@ pub enum ForgetError {
     Delete(rusqlite::Error),
 }
 
+/// Keep SQLite's typed failure until the timed reader decides whether to retry.
+#[derive(Debug)]
+pub enum ReadOnlyOpenError {
+    Sqlite(rusqlite::Error),
+    Refused(&'static str),
+}
+
+impl ReadOnlyOpenError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Sqlite(error) => error.to_string(),
+            Self::Refused(reason) => reason.to_string(),
+        }
+    }
+}
+
 impl MemoryStore {
     /// Prepare an open connection to the current memory schema version and enable provenance queries.
     pub fn open_prepared(conn: Connection, owner: Option<String>) -> Result<Self, String> {
@@ -361,19 +377,49 @@ impl MemoryStore {
         conn: Connection,
         owner: Option<String>,
     ) -> Result<Self, String> {
+        let has_provenance =
+            Self::check_source(&conn, None).map_err(ReadOnlyOpenError::into_message)?;
+        Ok(Self {
+            conn,
+            owner,
+            has_provenance,
+            _guard: None,
+        })
+    }
+
+    fn check_source(
+        conn: &Connection,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<bool, ReadOnlyOpenError> {
+        super::check_sql_deadline(deadline).map_err(ReadOnlyOpenError::Sqlite)?;
         let stored: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
+            .map_err(ReadOnlyOpenError::Sqlite)?;
         if stored > super::SCHEMA_VERSION {
-            return Err("unsupported memory database version".to_string());
+            return Err(ReadOnlyOpenError::Refused(
+                "unsupported memory database version",
+            ));
         }
-        let has_provenance: bool = conn
+        super::check_sql_deadline(deadline).map_err(ReadOnlyOpenError::Sqlite)?;
+        conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_provenance')",
                 [],
                 |r| r.get(0),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(ReadOnlyOpenError::Sqlite)
+    }
+
+    /// Open a prepared read-only connection without extending the Wake's deadline.
+    pub fn open_read_only_within(
+        conn: Connection,
+        owner: Option<String>,
+        deadline: std::time::Instant,
+    ) -> Result<Self, ReadOnlyOpenError> {
+        let has_provenance = super::run_sql_within(&conn, deadline, || {
+            Self::check_source(&conn, Some(deadline))
+        })
+        .map_err(ReadOnlyOpenError::Refused)??;
         Ok(Self {
             conn,
             owner,
@@ -1052,6 +1098,15 @@ impl Reader<'_> {
             });
         };
         if !row.pinned && row.score != DEFAULT_AFFINITY_SCORE && decay_periods(&row, now_ms) >= 1 {
+            if self.conn.is_readonly(rusqlite::MAIN_DB)? {
+                // Previews see the same effective score without advancing version or decay time.
+                let projected = projected_affinity_view(&row, now_ms);
+                return Ok(PersonAffinity {
+                    score: projected.score,
+                    band: projected.band,
+                    ..row
+                });
+            }
             let updated = super::atomic(self.conn, |conn| {
                 let current = load_affinity_row(conn, person_id, &self.key)?;
                 match current {
@@ -1118,10 +1173,22 @@ impl Reader<'_> {
         )?;
         for hit in hits {
             super::check_sql_deadline(deadline)?;
-            if let Some((message_id, attributed_to)) = stmt
+            let result = stmt
                 .query_row([hit.id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?
-            {
+                .optional();
+            #[cfg(test)]
+            super::TEST_PROVENANCE.with(|slot| {
+                if let Some(log) = slot.borrow_mut().as_mut() {
+                    log.push((
+                        hit.id,
+                        result
+                            .as_ref()
+                            .err()
+                            .and_then(rusqlite::Error::sqlite_error_code),
+                    ));
+                }
+            });
+            if let Some((message_id, attributed_to)) = result? {
                 hit.message_id = message_id;
                 hit.attributed_to = attributed_to;
                 if hit.message_id.is_some() && hit.attributed_to.is_none() {
@@ -1161,8 +1228,9 @@ impl Reader<'_> {
         super::atomic(self.conn, |conn| {
             let existing = conn.query_row(
                 "SELECT m.id, m.archived FROM memory m JOIN memory_provenance p ON p.memory_id=m.id
-                 WHERE m.owner_id=?1 AND p.message_id=?2",
-                params![self.key, message.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+                 WHERE m.owner_id=?1 AND p.message_id=?2
+                   AND m.owner_type='session' AND m.scope=?3",
+                params![self.key, message.id, scope], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
             ).optional()?;
             let existing_id = existing.map(|(id, _)| id);
             if let Some(previous) = supersedes {
@@ -1249,6 +1317,10 @@ impl Reader<'_> {
         })
     }
 
+    fn can_use_own_private_rows(&self) -> bool {
+        self.is_owner || super::private_peer(&self.key).is_some()
+    }
+
     pub fn correction_history(&self, id: i64) -> rusqlite::Result<Option<Value>> {
         if !self.has_provenance {
             return Ok(None);
@@ -1256,8 +1328,9 @@ impl Reader<'_> {
         self.conn.query_row(
             "SELECT m.content, p.superseded_by FROM memory m
              JOIN memory_provenance p ON p.memory_id=m.id
-             WHERE m.id=?1 AND m.owner_id=?2 AND p.superseded_by IS NOT NULL",
-            params![id, self.key],
+             WHERE m.id=?1 AND m.owner_id=?2 AND p.superseded_by IS NOT NULL
+               AND (m.scope <> 'private' OR ?3)",
+            params![id, self.key, self.can_use_own_private_rows()],
             |r| Ok(serde_json::json!({
                 "id": id, "content": r.get::<_, String>(0)?, "superseded_by": r.get::<_, i64>(1)?
             })),
@@ -1369,9 +1442,10 @@ impl Reader<'_> {
                  FROM memory m
                  LEFT JOIN memory_provenance p ON p.memory_id = m.id
                  WHERE m.owner_id = ?1 AND m.owner_type = 'session' AND m.archived = 0
+                   AND (m.scope <> 'private' OR ?2)
                  ORDER BY m.id ASC",
             )?;
-            let rows = stmt.query_map([&self.key], |r| {
+            let rows = stmt.query_map(params![self.key, self.can_use_own_private_rows()], |r| {
                 let kind: String = r.get(1)?;
                 let message_id: Option<String> = r.get(4)?;
                 let attributed_to: Option<String> = r.get(5)?;
@@ -1390,9 +1464,10 @@ impl Reader<'_> {
                 "SELECT id, kind, subject, content
                  FROM memory
                  WHERE owner_id = ?1 AND owner_type = 'session' AND archived = 0
+                   AND (scope <> 'private' OR ?2)
                  ORDER BY id ASC",
             )?;
-            let rows = stmt.query_map([&self.key], |r| {
+            let rows = stmt.query_map(params![self.key, self.can_use_own_private_rows()], |r| {
                 let kind: String = r.get(1)?;
                 let is_fact = kind == "fact";
                 Ok(ActiveMemoryRecord {
@@ -1444,16 +1519,18 @@ impl Reader<'_> {
                             "SELECT m.archived, m.kind, p.message_id, p.attributed_to
                          FROM memory m
                          LEFT JOIN memory_provenance p ON p.memory_id = m.id
-                         WHERE m.id = ?1 AND m.owner_id = ?2 AND m.owner_type = 'session'",
-                            params![sup.old_memory_id, self.key],
+                         WHERE m.id = ?1 AND m.owner_id = ?2 AND m.owner_type = 'session'
+                           AND (m.scope <> 'private' OR ?3)",
+                            params![sup.old_memory_id, self.key, self.can_use_own_private_rows()],
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                         )
                         .optional()?
                     } else {
                         conn.query_row(
                             "SELECT archived, kind FROM memory
-                         WHERE id = ?1 AND owner_id = ?2 AND owner_type = 'session'",
-                            params![sup.old_memory_id, self.key],
+                         WHERE id = ?1 AND owner_id = ?2 AND owner_type = 'session'
+                           AND (scope <> 'private' OR ?3)",
+                            params![sup.old_memory_id, self.key, self.can_use_own_private_rows()],
                             |r| Ok((r.get(0)?, r.get(1)?, None, None)),
                         )
                         .optional()?
@@ -1564,7 +1641,7 @@ impl Reader<'_> {
         };
         let mut visible = Vec::new();
         for ev in rows {
-            if is_dated_event_visible(
+            if is_evidence_visible(
                 &self.key,
                 self.is_owner,
                 &scope_acl,
@@ -2185,22 +2262,6 @@ fn read_dated_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DatedEvent> {
     })
 }
 
-fn is_dated_event_visible(
-    reader_key: &str,
-    is_owner: bool,
-    scope_acl: &super::ReaderScope,
-    event_conversation: &str,
-    event_scope: &str,
-) -> bool {
-    if is_owner {
-        return true;
-    }
-    if event_scope == "private" || event_conversation.starts_with("private:") {
-        return event_conversation == reader_key;
-    }
-    scope_acl.allow_all || scope_acl.ids.iter().any(|id| id == event_conversation)
-}
-
 fn write_dated_event_tx(
     conn: &Connection,
     conversation: &str,
@@ -2494,8 +2555,11 @@ fn is_evidence_visible(
     conversation: &str,
     ev_scope: &str,
 ) -> bool {
-    if !is_owner && ev_scope == "private" && conversation != reader_key {
-        return false;
+    if is_owner {
+        return true;
+    }
+    if ev_scope == "private" || conversation.starts_with("private:") {
+        return conversation == reader_key && super::private_peer(reader_key).is_some();
     }
     scope_acl.allow_all || scope_acl.ids.iter().any(|id| id == conversation)
 }
@@ -2516,8 +2580,13 @@ fn is_card_visible_to_reader(
             return false;
         }
     } else if card.scope == "private" && !is_owner {
-        let has_active_ev = evidence.iter().any(|ev| ev.superseded_by.is_none());
-        if !has_active_ev {
+        // A legacy private card has no peer encoded in its scope. Only active
+        // private evidence from the reader's own session can establish that peer.
+        if !evidence.iter().any(|ev| {
+            ev.superseded_by.is_none()
+                && ev.conversation == reader_key
+                && super::private_peer(reader_key).is_some()
+        }) {
             return false;
         }
     }
@@ -2804,6 +2873,112 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn group_digest_cannot_select_or_archive_a_private_row() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), None).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO memory(owner_type,owner_id,scope,kind,content,source,created_at)
+             VALUES('session','group:1','private','inference','note','fixture',1);",
+            )
+            .unwrap();
+        let reader = store.for_reader("group:1");
+        let before = reader.active_memories_for_hygiene().unwrap();
+        let written = reader
+            .write_digest_with_hygiene(
+                "msg",
+                0,
+                1,
+                (0, 0),
+                &[NewMemory {
+                    owner_type: "session",
+                    scope: None,
+                    kind: "inference",
+                    subject: None,
+                    content: "note",
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.8,
+                }],
+                &[],
+                &[],
+                &[DigestMemorySupersession {
+                    old_memory_id: 1,
+                    replacement_memory_index: None,
+                }],
+            )
+            .unwrap()
+            .unwrap();
+        assert!(before.is_empty());
+        assert_ne!(written[0].id, 1);
+        let archived: bool = store
+            .conn()
+            .query_row("SELECT archived FROM memory WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert!(!archived);
+    }
+
+    #[test]
+    fn correction_history_never_exposes_a_private_group_row() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), None).unwrap();
+        store.conn().execute_batch(
+            "INSERT INTO memory(owner_type, owner_id, scope, kind, content, source, created_at, archived)
+             VALUES ('session','group:1','private','fact','original','fixture',1,1),
+                    ('session','group:1','group','fact','replacement','fixture',2,0);
+             INSERT INTO memory_provenance(memory_id,superseded_by) VALUES(1,2);",
+        ).unwrap();
+        let reader = store.for_reader("group:1");
+        assert!(reader.correction_history(1).unwrap().is_none());
+        store
+            .conn()
+            .execute("UPDATE memory SET scope='group' WHERE id=1", [])
+            .unwrap();
+        assert_eq!(
+            reader.correction_history(1).unwrap().unwrap()["content"],
+            "original"
+        );
+    }
+
+    #[test]
+    fn private_evidence_and_events_require_a_private_reader() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), Some(OWNER.into()))
+                .unwrap();
+        store.conn().execute_batch(
+            "INSERT INTO impression_cards(id,person_id,scope,active_version,updated_at)
+             VALUES(1,'44','private',1,1);
+             INSERT INTO impression_card_versions(id,card_id,version,summary,provenance,status,created_at)
+             VALUES(1,1,1,'note','inference','active',1);
+             INSERT INTO impression_card_evidence(card_version_id,conversation,scope,quote,created_at)
+             VALUES(1,'group:7','group','evidence',1);
+             INSERT INTO dated_events(conversation,scope,occurred_at,saved_at,participants_json,
+                                      summary,sources_json,provenance,source_kind,created_at)
+             VALUES('group:7','private','fixture',1,'[]','event','[]','fact','digest',1);",
+        ).unwrap();
+        let group = store.for_reader("group:7");
+        let owner = store.for_reader(OWNER);
+        assert_eq!(owner.visible_cards().unwrap().len(), 1);
+        assert_eq!(owner.dated_events(None, 1).unwrap().len(), 1);
+        assert!(group.dated_events(None, 1).unwrap().is_empty());
+        assert!(group.visible_cards().unwrap().is_empty());
+        store
+            .conn()
+            .execute_batch(
+                "UPDATE impression_cards SET scope='group:7';
+             UPDATE impression_card_evidence SET scope='private';",
+            )
+            .unwrap();
+        assert!(group.visible_cards().unwrap().is_empty());
+        store
+            .conn()
+            .execute("UPDATE impression_card_evidence SET scope='group'", [])
+            .unwrap();
+        assert_eq!(group.visible_cards().unwrap().len(), 1);
     }
 
     #[test]
@@ -3956,6 +4131,55 @@ mod tests {
                 AffinityRejectReason::ScopeRevokingOrGenerationMismatch
             )
         );
+    }
+
+    #[test]
+    fn r6_read_only_affinity_projects_decay_without_persisting_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "her-readonly-affinity-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("memory.db");
+        let t0 = 1_760_000_000_000i64;
+        let writer = MemoryStore::open_prepared(Connection::open(&path).unwrap(), None).unwrap();
+        writer
+            .admin()
+            .mutate_affinity_at(
+                "subject",
+                "group:1",
+                AffinityAdminAction::Set(75),
+                Some(0),
+                t0,
+            )
+            .unwrap()
+            .unwrap();
+        let original = writer
+            .for_reader("group:1")
+            .affinity_for_person_at("subject", t0)
+            .unwrap();
+        drop(writer);
+        let read = || {
+            let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+            MemoryStore::open_read_only_prepared(db, None).unwrap()
+        };
+        let projection = read()
+            .for_reader("group:1")
+            .affinity_for_person_at("subject", t0 + AFFINITY_DECAY_PERIOD_MS)
+            .unwrap();
+        assert_eq!(projection.score, 74);
+        assert_eq!(projection.band, affinity_band(74));
+        assert_eq!(projection.version, original.version);
+        assert_eq!(
+            read()
+                .for_reader("group:1")
+                .affinity_for_person_at("subject", t0)
+                .unwrap(),
+            original
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

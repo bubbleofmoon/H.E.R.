@@ -43,10 +43,10 @@ A single bundled QQ forward message carrying a long reply instead of multiple se
 _Avoid_: long-msg image, text-to-image, bubble burst
 
 **Session generation (会话代次)**:
-The span of one agent session's history between two points where it was started, rotated or compacted; each generation begins with a full briefing.
+The span of a Session that shares a Briefing and confirmed recall IDs. A new token epoch or an active persona change starts a new generation with a full Briefing. In-place Checkpoints retain the generation and confirmed recall IDs, even when replay requires a fresh full Briefing.
 
 **Session rotation (会话轮换)**:
-Replacing a conversation's agent session with a fresh one while the bot sleeps, after saving what matters to memory, once the old session has grown past its cap; the old session is archived, never deleted. A harness session rotates in place instead: a checkpoint hands over a summary and its newest rounds.
+An in-place handover triggered by the route’s idle and input limits. A Checkpoint carries the summary and preserves the newest rounds. Budget pressure can trigger a separate Checkpoint.
 _Avoid_: reset, idle compaction, autocompact
 
 **Cache life (缓存寿命)**:

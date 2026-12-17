@@ -47,6 +47,14 @@ mod probe;
 mod registry;
 mod store;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static REDACTION_DEADLINES: std::cell::RefCell<Option<Vec<Option<std::time::Instant>>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static PROMPT_AUDIT_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
 use serde_json::Value;
 
 pub(crate) use kinds::{
@@ -100,6 +108,9 @@ pub(crate) use registry::{
     CONVERSATION_FORWARD_LONG_REPLIES,
 };
 #[cfg(test)]
+pub(crate) use store::OVERLAY_SNAPSHOT_SQL_HOOK;
+
+#[cfg(test)]
 pub(crate) use store::{
     create_store, read_store_until, secret_value, FAIL_AFTER_CLEAR, FAIL_BEFORE_AUDIT,
     FAIL_MIGRATION, FAIL_SECOND_WAL_TRUNCATE, FAIL_UNDO_LOOK, NEWER_SCHEMA_ERROR,
@@ -128,9 +139,9 @@ pub(crate) use store::{
     conversation_admitted, conversation_value, conversation_view, direct_change_error,
     harness_credential, has_endpoint_credentials,
     has_stored_setting, history, holds_any,
-    inspect_store, keep_file_members, keep_pointer, keep_registry_values, last_good_text, migrate_store_v2,
+    inspect_store, keep_file_members, keep_pointer, keep_registry_values, last_good_text, wake_text_fallback, migrate_store_v2,
     migrate_settings_under_config_gate, migration_needed, models_snapshot, open_store_for_write, ordinary_registry_pointers,
-    overlay_checked, overlay_checked_within, overlay_policy_checked, overlay_values, persist_snowluma_settings, place_changes, preview, read_archive_scrubbed_hashes,
+    overlay_checked, overlay_checked_now, overlay_checked_within, overlay_policy_checked, wake_voice_enabled, persist_snowluma_settings, place_changes, preview, read_archive_scrubbed_hashes,
     read_archive_secrets, read_archive_values, read_store, read_store_snapshot_until,
     record_setting_change,
     redact_route_array_with_hashes, registry_free, registry_free_for, reset, reset_conversation, resolve_config, resolve_live_batch, resolve_model_endpoint_and_key,

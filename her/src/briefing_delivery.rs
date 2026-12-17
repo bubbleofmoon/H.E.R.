@@ -8,7 +8,7 @@
 //! The rules live here for every engine; an engine adapter only reports facts:
 //! - `delivered`: the prompt with this receipt id reached the engine's history at `seq`;
 //! - `history_gap`: the engine's history has a gap the bridge never observed, through `through`;
-//! - `next_generation`: the session's history was compacted, or the persona switched.
+//! - `next_generation`: the persona switched. In-place Checkpoints keep the generation.
 //!
 //! Each new token generation starts with a fresh record.
 
@@ -210,7 +210,7 @@ pub(crate) fn history_gap(record: &mut Value, through: i64) -> bool {
     true
 }
 
-/// Start the next generation in the same session (a completed compaction, a persona switch): nothing is installed
+/// Start the next generation in the same session after a persona switch. Nothing is installed
 /// for it, so the next wake carries a full briefing and holds no recall; a pending briefing of the old generation is
 /// dropped and can no longer be installed.
 pub(crate) fn next_generation(record: &mut Value) {

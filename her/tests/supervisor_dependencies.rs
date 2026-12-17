@@ -593,6 +593,17 @@ impl Fixture {
         std::fs::write(path.with_extension("tmp"), now.to_string()).unwrap();
         std::fs::rename(path.with_extension("tmp"), path).unwrap();
     }
+    // A persisted backoff is visible before a replacement has restored its timers.
+    // Give the new supervisor a distinct clock and wait for its first checkpoint.
+    fn replace_during_backoff(&mut self, name: &str, now: i64) {
+        self.supervisor.take();
+        assert_ne!(self.states()[name]["timerAt"], now);
+        self.clock(now);
+        self.start();
+        self.wait(|| self.states()[name]["timerAt"] == now);
+        assert_eq!(self.states()[name]["state"], "backoff");
+    }
+
     fn dependency_pause(&self, point: &str) {
         let path = self.root.join("data/lifecycle/dependency-reconcile-pause");
         std::fs::write(path.with_extension("tmp"), point).unwrap();
@@ -684,9 +695,9 @@ fn dead_dependency_obeys_5_30_60_second_backoff_across_supervisor_replacement() 
         fixture.wait(|| fixture.states()["snowluma"]["state"] == "backoff");
         assert_eq!(fixture.states()["snowluma"]["restartAt"], now + delay);
         if index == 1 {
-            fixture.supervisor.take();
-            fixture.start();
-            std::thread::sleep(Duration::from_millis(500));
+            now += 1;
+            fixture.replace_during_backoff("snowluma", now);
+            assert_eq!(fixture.states()["snowluma"]["restartAt"], now + delay);
         }
         fixture.clock(now + delay - 1);
         std::thread::sleep(Duration::from_millis(500));
@@ -716,12 +727,8 @@ fn restored_backoff_after_clock_correction(correction: i64) {
     fixture.wait(|| fixture.attempts("snow") == 2);
     fixture.healthy();
     fixture.crash_dependency("snowluma");
-    fixture.supervisor.take();
     let now = epoch + 5_000 + correction;
-    fixture.clock(now);
-    fixture.start();
-    fixture.wait(|| fixture.states()["snowluma"]["state"] == "backoff");
-    std::thread::sleep(Duration::from_millis(500));
+    fixture.replace_during_backoff("snowluma", now);
     assert_eq!(
         fixture.attempts("snow"),
         2,
@@ -892,9 +899,9 @@ fn dependency_failure_alert_is_once_per_outage_even_after_supervisor_replacement
             fixture.wait(|| fixture.alerts() == 1);
         }
         if index == 2 {
-            fixture.supervisor.take();
-            fixture.start();
-            std::thread::sleep(Duration::from_millis(500));
+            now += 1;
+            fixture.replace_during_backoff("relay", now);
+            assert_eq!(fixture.states()["relay"]["restartAt"], now + delay);
             assert_eq!(fixture.alerts(), 1);
         }
         now += delay;
@@ -995,9 +1002,9 @@ fn snowluma_crash_loop_delivers_one_pending_alert_after_recovery_and_replacement
                         .contains("pending administrator notice")
                 );
                 if replace {
-                    fixture.supervisor.take();
-                    fixture.start();
-                    std::thread::sleep(Duration::from_millis(500));
+                    now += 1;
+                    fixture.replace_during_backoff("snowluma", now);
+                    assert_eq!(fixture.states()["snowluma"]["restartAt"], now + delay);
                 }
             }
             now += delay;
@@ -1057,12 +1064,8 @@ fn outage_notice_after_send_failure(unknown: bool) {
         assert_eq!(fixture.alerts(), 0, "401 refused the send action");
     }
     std::fs::remove_file(control).unwrap();
-    fixture.supervisor.take();
-    // Make the replacement's first timer checkpoint distinguishable from the old one.
     now += 1;
-    fixture.clock(now);
-    fixture.start();
-    fixture.wait(|| fixture.states()["relay"]["timerAt"] == now);
+    fixture.replace_during_backoff("relay", now);
     if !unknown {
         fixture.wait(|| fixture.alerts() == 1);
         fixture.wait(|| fixture.states()["relay"]["outageNotice"]["status"] == "sent");

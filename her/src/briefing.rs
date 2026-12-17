@@ -10,6 +10,7 @@
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::runtime::RuntimeContext;
 
@@ -148,7 +149,7 @@ pub fn render_groups(groups: &[(String, Vec<String>)]) -> String {
 /// The briefing sections after the budgets, with the items each layer injects and lost.
 pub struct Assembly {
     pub sections: BTreeMap<&'static str, String>,
-    /// Material is filled in by the caller once recall has run (`material_fit`).
+    /// Material is filled in by the caller once recall has run.
     pub counts: Counts,
     pub cut: Counts,
     /// What Identity and Relationship left of Material's budget.
@@ -158,15 +159,58 @@ pub struct Assembly {
     pub material_items: usize,
 }
 
-impl Assembly {
-    /// How many leading recalled items (best ranked first) fit Material's remaining budget and item cap.
-    /// `overhead` is the header, footer and index hint the recall block adds around its items.
-    pub fn material_fit(&self, items: &[String], overhead: usize) -> usize {
-        if overhead > self.material_tokens { return 0; }
-        let mut used = overhead;
-        items.iter().take(self.material_items)
-            .take_while(|item| { used += estimate_tokens(item); used <= self.material_tokens })
-            .count()
+/// Fit the actual formatted prefix. An optional hint must never displace a hit.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MaterialFit {
+    pub items: usize,
+    pub tokens: usize,
+    pub has_exact_history: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct FittedMaterial<'a> {
+    pub block: String,
+    pub recalled: Vec<i64>,
+    offered: &'a [her_memory::Hit],
+}
+
+impl MaterialFit {
+    #[cfg(test)]
+    pub(crate) fn render<'a>(
+        self,
+        rows: &'a [her_memory::Hit],
+        hint: (i64, &[String]),
+        view: &Value,
+    ) -> FittedMaterial<'a> {
+        self.render_masked(rows, hint, view, |text| {
+            crate::activity::mask_log_text(text, &[])
+        })
+    }
+
+    pub(crate) fn render_masked<'a>(
+        self,
+        rows: &'a [her_memory::Hit],
+        hint: (i64, &[String]),
+        view: &Value,
+        mask: impl Fn(&str) -> String,
+    ) -> FittedMaterial<'a> {
+        let items = crate::prompt::format_masked_recall_items(rows, view, &mask);
+        let (block, recalled) = crate::prompt::render_recall_block_with_projection(
+            rows,
+            &items,
+            self.items,
+            self.tokens,
+            hint,
+            self.has_exact_history,
+            view,
+            mask,
+            |text| crate::model_view::strip_from_model_text(text, view),
+        );
+        FittedMaterial {
+            block,
+            recalled,
+            offered: rows,
+        }
     }
 }
 
@@ -515,17 +559,16 @@ pub(crate) struct AssembledWake {
     #[cfg(test)]
     pub record: Value,
     pub text: String,
-    pub full_text: Option<String>,
+    full_prompt: Option<crate::harness::RenderedProjection>,
     pub has_snapshot: bool,
     pub history_slot: crate::harness::history::index::Slot,
     pub instruction_spans: Vec<(usize, usize)>,
-    pub full_instruction_spans: Vec<(usize, usize)>,
+    pub relationships: Vec<crate::harness::RelationshipSpan>,
     /// Exact UTF-8 byte span of the injected Material recall block inside `text`.
     pub material_span: Option<(usize, usize)>,
-    /// Exact UTF-8 byte span of the injected Material recall block inside `full_text`.
-    pub full_material_span: Option<(usize, usize)>,
     pub recalled: Vec<i64>,
     pub recall_block: String,
+    pub material_fit: MaterialFit,
     pub layers: Counts,
     pub cut: Counts,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -537,30 +580,29 @@ pub(crate) struct AssembledWake {
     #[cfg_attr(not(test), allow(dead_code))]
     pub full: bool,
     /// Recall execution path taken within the Wake budget.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub recall_path: her_memory::RecallPath,
     /// Measured Wake recall duration in nanoseconds.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub wake_elapsed_ns: u64,
     /// Whether the total Wake recall phase exceeded `WAKE_RECALL_BUDGET`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub wake_deadline_exceeded: bool,
     /// Database incarnation observed during Wake snapshot preparation.
     #[cfg_attr(not(test), allow(dead_code))]
     pub memory_incarnation: Option<String>,
 }
 
+impl AssembledWake {
+    /// Keep ownership and instruction offsets together during full reconstruction.
+    pub(crate) fn full_projection(&self) -> Option<crate::harness::RenderedProjection> {
+        self.full_prompt.clone()
+    }
+}
+
 struct CoreAssembly {
-    text: String,
-    full_text: Option<String>,
+    current: crate::harness::RenderedProjection,
+    full_prompt: Option<crate::harness::RenderedProjection>,
     has_snapshot: bool,
     history_slot: crate::harness::history::index::Slot,
-    instruction_spans: Vec<(usize, usize)>,
-    full_instruction_spans: Vec<(usize, usize)>,
-    material_span: Option<(usize, usize)>,
-    full_material_span: Option<(usize, usize)>,
-    recalled: Vec<i64>,
-    recall_block: String,
+    recall: WakeRecallOutcome,
     layers: Counts,
     cut: Counts,
     revision: String,
@@ -570,15 +612,45 @@ struct CoreAssembly {
     admit_ai_through_seq: i64,
     crisis_through_seq: i64,
     crisis_alert: Option<crate::rules::CrisisMatch>,
-    recall_path: her_memory::RecallPath,
-    wake_elapsed_ns: u64,
-    wake_deadline_exceeded: bool,
-    memory_incarnation: Option<String>,
+}
+
+impl CoreAssembly {
+    fn into_wake(
+        self,
+        _record: &Value,
+        delivery: &crate::briefing_delivery::WakePlan,
+        alerted: Vec<Layer>,
+    ) -> AssembledWake {
+        AssembledWake {
+            #[cfg(test)]
+            record: _record.clone(),
+            text: self.current.text,
+            full_prompt: self.full_prompt,
+            has_snapshot: self.has_snapshot,
+            history_slot: self.history_slot,
+            instruction_spans: self.current.instruction_spans,
+            relationships: self.current.relationships,
+            material_span: self.current.material.span(),
+            recalled: self.recall.recalled,
+            recall_block: self.recall.recall_block,
+            material_fit: self.recall.material_fit,
+            layers: self.layers,
+            cut: self.cut,
+            alerted,
+            generation: delivery.generation,
+            full: delivery.full,
+            recall_path: self.recall.recall_path,
+            wake_elapsed_ns: self.recall.wake_elapsed_ns,
+            wake_deadline_exceeded: self.recall.wake_deadline_exceeded,
+            memory_incarnation: self.recall.memory_incarnation,
+        }
+    }
 }
 
 /// Outcome of bounded sparse-first / optional dense Wake Material recall.
 pub(crate) struct WakeRecallOutcome {
     pub recall_block: String,
+    pub material_fit: MaterialFit,
     pub recalled: Vec<i64>,
     pub offered: usize,
     pub recall_path: her_memory::RecallPath,
@@ -589,15 +661,215 @@ pub(crate) struct WakeRecallOutcome {
     pub memory_incarnation: Option<String>,
 }
 
-const WAKE_RECALL_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
-const DENSE_FALLBACK_MARGIN: std::time::Duration = std::time::Duration::from_millis(40);
+impl WakeRecallOutcome {
+    /// The ChatOnly caller owns the handoff. Include queue and join time, and
+    /// report failure even when the worker could not return an observation.
+    pub(crate) fn finish_chatonly(
+        context: &RuntimeContext,
+        started: Instant,
+        result: Result<Self, &'static str>,
+    ) -> Self {
+        let mut outcome = match result {
+            Ok(outcome) => outcome,
+            Err(reason) => {
+                crate::safe_eprintln!("[turn] ChatOnly Material omitted ({reason})");
+                Self::omitted(her_memory::RecallPath::SparseUnavailable)
+            }
+        };
+        outcome.finish(context, WakeClock::new(started));
+        outcome
+    }
+
+    fn omitted(recall_path: her_memory::RecallPath) -> Self {
+        Self {
+            recall_block: String::new(),
+            material_fit: MaterialFit::default(),
+            recalled: Vec::new(),
+            offered: 0,
+            recall_path,
+            wake_elapsed_ns: 0,
+            wake_deadline_exceeded: false,
+            briefing_generation: 0,
+            persona: None,
+            memory_incarnation: None,
+        }
+    }
+
+    /// Observe usable output, including both prompt variants. Return whether a late
+    /// selection must be stripped from already rendered copies.
+    fn finish(&mut self, context: &RuntimeContext, clock: WakeClock) -> bool {
+        let elapsed = clock.started.elapsed();
+        self.wake_elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        self.wake_deadline_exceeded = elapsed > WAKE_RECALL_BUDGET;
+        let discard = self.wake_deadline_exceeded && !self.recall_block.is_empty();
+        if self.wake_deadline_exceeded {
+            self.recall_path = her_memory::RecallPath::SparseTimeout;
+            self.recall_block.clear();
+            self.recalled.clear();
+        }
+        if let Some(shadow) = &context.shadow {
+            shadow.record_wake_telemetry(
+                self.wake_elapsed_ns,
+                self.wake_deadline_exceeded,
+                self.recall_path.clone(),
+                estimate_tokens(&self.recall_block),
+                self.recalled.len(),
+            );
+        }
+        discard
+    }
+}
+
+pub(crate) const WAKE_RECALL_BUDGET: Duration = Duration::from_millis(250);
+
+/// All cutoffs are measured from admission, including time in the blocking pool.
+/// History leaves time for independent sparse retrieval. All store reads and dense
+/// inference leave time for fallback, formatting and handoff to the caller.
+#[derive(Clone, Copy)]
+struct WakeClock {
+    started: Instant,
+    deadline: Instant,
+}
+
+impl WakeClock {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            deadline: started + WAKE_RECALL_BUDGET,
+        }
+    }
+
+    fn history(self) -> Instant {
+        self.deadline - Duration::from_millis(100)
+    }
+
+    fn search(self) -> Instant {
+        self.deadline - Duration::from_millis(40)
+    }
+
+    // A timed wait can resume a scheduler tick late. Keep another 25 ms
+    // between optional completion and the outer handoff timer.
+    fn dense(self) -> Instant {
+        self.deadline - Duration::from_millis(50)
+    }
+
+    fn handoff(self) -> tokio::time::Instant {
+        (self.deadline - Duration::from_millis(25)).into()
+    }
+}
+
+#[derive(Default)]
+struct WakeCues {
+    credentials: Option<crate::harness::store::verbatim::Credentials>,
+    query: crate::prompt::WakeRecallQuery,
+    directory: crate::harness::history::index::Collected,
+    failure: Option<her_memory::RecallPath>,
+}
+
+impl WakeCues {
+    fn unavailable(path: her_memory::RecallPath) -> Self {
+        Self {
+            failure: Some(path),
+            ..Self::default()
+        }
+    }
+}
+
+/// Inputs confirmed for this assembly only. A later preview publication and a
+/// later model submission each obtain their own current read.
+#[derive(Default)]
+struct WakeInputs<'a> {
+    history: Option<crate::harness::store::WakeHistory>,
+    social: Option<&'a crate::conversation_state::SocialDocument>,
+}
+
+fn wake_cues(
+    context: &RuntimeContext,
+    view: &Value,
+    conv: &crate::conversation_state::Conversation,
+    key: &str,
+    generation: &str,
+    mode: crate::prompt::WakeInputMode<'_>,
+    inputs: WakeInputs<'_>,
+    clock: WakeClock,
+) -> WakeCues {
+    use crate::harness::store::verbatim::read::Reader;
+    let deadline = clock.history();
+    let reader = match Reader::for_wake(
+        context, key, view, Some(deadline), inputs.history, inputs.social,
+    ) {
+        Ok(reader) => reader,
+        Err(err) => {
+            let failure = if Instant::now() >= deadline {
+                her_memory::RecallPath::SparseTimeout
+            } else {
+                classify_store_error(&err)
+            };
+            if let Some(shadow) = &context.shadow {
+                shadow.failed_read("history reader");
+            }
+            return WakeCues::unavailable(failure);
+        }
+    };
+    let query = if view.pointer("/memory/enabled") == Some(&Value::Bool(false)) {
+        crate::prompt::WakeRecallQuery::default()
+    } else {
+        crate::prompt::build_wake_recall_query_within(
+            conv,
+            generation,
+            mode,
+            Some(deadline),
+            &reader,
+        )
+    };
+    if Instant::now() >= deadline && query.sparse_query.is_empty() && query.dense_query.is_empty() {
+        if let Some(shadow) = &context.shadow {
+            shadow.failed_read("history cues");
+        }
+        return WakeCues::unavailable(her_memory::RecallPath::SparseTimeout);
+    }
+    let directory = if matches!(mode, crate::prompt::WakeInputMode::Conversation)
+        && Instant::now() < deadline
+    {
+        let result = crate::harness::history::index::collect(&reader, view, Some(deadline));
+        // Never publish an interrupted prefix or consume the sparse reserve.
+        if Instant::now() >= deadline {
+            Default::default()
+        } else {
+            match result {
+                Ok(directory) => directory,
+                Err(err) => {
+                    if let Some(shadow) = &context.shadow {
+                        shadow.failed_read("history directory");
+                    }
+                    return WakeCues::unavailable(classify_store_error(&err));
+                }
+            }
+        }
+    } else {
+        Default::default()
+    };
+    WakeCues {
+        credentials: Some(reader.into_credentials()),
+        query,
+        directory,
+        failure: None,
+    }
+}
+
+/// A Shadow reference owns separately scored rows. Both selections can be
+/// fitted after the scoped SQLite handle and restore gate have been released.
+struct WakeSparseSnapshot {
+    candidate: her_memory::SparseSnapshot,
+    reference: Option<Result<Vec<her_memory::Hit>, String>>,
+}
 
 struct InitialWakeMemoryData {
     impression_groups: Vec<(String, Vec<String>)>,
     shared_history_groups: Vec<(String, Vec<String>)>,
     proactive_target: Option<String>,
     observed_incarnation: Option<String>,
-    sparse_snapshot: Option<her_memory::SparseSnapshot>,
+    sparse_snapshot: Option<WakeSparseSnapshot>,
     index_hint: (i64, Vec<String>),
     recall_error: Option<her_memory::RecallPath>,
 }
@@ -652,98 +924,70 @@ fn finish_wake_recall_after_snapshot(
     key: &str,
     wake_query: &crate::prompt::WakeRecallQuery,
     recall_cfg: &her_memory::RecallConfig,
-    held: &[i64],
     top_k: usize,
     observed_incarnation: Option<String>,
-    sparse_snapshot: Option<her_memory::SparseSnapshot>,
+    sparse_snapshot: Option<WakeSparseSnapshot>,
     index_hint: (i64, Vec<String>),
     recall_error: Option<her_memory::RecallPath>,
-    material_items_limit: usize,
-    material_tokens_budget: usize,
-    overhead: usize,
-    fit_fn: &dyn Fn(&[String], usize) -> usize,
-    has_exact_history: bool,
-    wake_started: std::time::Instant,
-    wake_deadline: std::time::Instant,
+    fit: MaterialFit,
+    credentials: Option<crate::harness::store::verbatim::Credentials>,
+    mut selection: Option<&mut Vec<her_memory::Hit>>,
+    clock: WakeClock,
 ) -> WakeRecallOutcome {
-    let has_sparse_snapshot = sparse_snapshot.is_some();
-    let has_recall_error = recall_error.is_some();
-    let record_done = |block: String,
-                       recalled: Vec<i64>,
-                       offered: usize,
-                       recall_path: her_memory::RecallPath,
-                       incarnation: Option<String>| {
-        let total = wake_started.elapsed();
-        let elapsed_ns = total.as_nanos().min(u64::MAX as u128) as u64;
-        let deadline_exceeded = total > WAKE_RECALL_BUDGET;
-        if let Some(shadow) = &context.shadow {
-            shadow.record_wake_telemetry(
-                elapsed_ns,
-                deadline_exceeded,
-                recall_path.clone(),
-                estimate_tokens(&block),
-                recalled.len(),
-            );
-            if has_sparse_snapshot && !has_recall_error {
-                let result = if wake_query.sparse_query.trim().is_empty()
-                    || top_k == 0
-                    || !crate::memory::db_exists_for_runtime(context).unwrap_or(false)
-                {
-                    Ok(Vec::new())
-                } else {
-                    crate::memory::open_read_only_for_runtime(context)
-                        .and_then(|conn| {
-                            her_memory::MemoryStore::open_read_only_prepared(
-                                conn,
-                                crate::social_state::owner_conversation(cfg),
-                            )
-                        })
-                        .and_then(|base_store| {
-                            let base_reader = base_store.for_reader(key);
-                            let base_rc = her_memory::RecallConfig {
-                                reference_now_ms: shadow.recall_config().reference_now_ms,
-                                ..her_memory::RecallConfig::default()
-                            };
-                            let rows = her_memory::recall_with_config(
-                                &base_reader,
-                                &wake_query.sparse_query,
-                                None,
-                                None,
-                                top_k,
-                                held,
-                                &base_rc,
-                            )
-                            .map_err(|e| format!("independent shadow sparse recall failed: {e}"))?;
-                            let items = crate::prompt::format_recall_items(&rows, cfg);
-                            let fit_kept =
-                                fit_fn(&items, overhead).min(material_items_limit);
-                            let (_, kept_ids) = crate::prompt::render_recall_block(
-                                &rows,
-                                &items,
-                                fit_kept,
-                                material_tokens_budget,
-                                (index_hint.0, index_hint.1.as_slice()),
-                                has_exact_history,
-                                cfg,
-                            );
-                            Ok(rows
-                                .into_iter()
-                                .filter(|h| kept_ids.contains(&h.id))
-                                .collect())
-                        })
-                };
-                shadow.record_sparse_baseline_result(wake_query.sparse_query.clone(), result);
-            } else if matches!(recall_path, her_memory::RecallPath::VerifiedEmpty) {
-                shadow.record_sparse_baseline_result(String::new(), Ok(Vec::new()));
+    let mask_text =
+        |text: &str,
+         view: &Value,
+         credentials: Option<&crate::harness::store::verbatim::Credentials>| {
+            match credentials {
+                Some(credentials) => credentials.mask_for_view(text, view),
+                None => crate::activity::mask_log_text(text, &[]),
             }
+        };
+    let mask = |text: &str| mask_text(text, cfg, credentials.as_ref());
+    let sparse_snapshot = sparse_snapshot.map(|snapshot| {
+        if let (Some(shadow), Some(reference)) = (&context.shadow, snapshot.reference) {
+            let baseline = reference.map(|mut rows| {
+                let kept = fit
+                    .render_masked(&rows, (index_hint.0, &index_hint.1), cfg, mask)
+                    .recalled
+                    .len();
+                rows.truncate(kept);
+                rows
+            });
+            #[cfg(test)]
+            tests::SHADOW_BASELINE.with(|slot| {
+                if let Some(inspect) = slot.take() {
+                    inspect(&baseline);
+                }
+            });
+            shadow.record_sparse_baseline_result(wake_query.sparse_query.clone(), baseline);
+        }
+        snapshot.candidate
+    });
+    if sparse_snapshot.is_none() && recall_error.is_none() {
+        if let Some(shadow) = &context.shadow {
+            shadow.record_sparse_baseline_result(String::new(), Ok(Vec::new()));
+        }
+    }
+    let mut record_done = |material: FittedMaterial<'_>,
+                           recall_path: her_memory::RecallPath,
+                           incarnation: Option<String>| {
+        let FittedMaterial {
+            block,
+            recalled,
+            offered,
+        } = material;
+        if let Some(selected) = selection.as_deref_mut() {
+            selected.extend_from_slice(&offered[..recalled.len()]);
         }
         WakeRecallOutcome {
             recall_block: block,
+            material_fit: fit,
             recalled,
-            offered,
+            offered: offered.len(),
             recall_path,
-            wake_elapsed_ns: elapsed_ns,
-            wake_deadline_exceeded: deadline_exceeded,
+            wake_elapsed_ns: 0,
+            wake_deadline_exceeded: false,
             briefing_generation: 0,
             persona: None,
             memory_incarnation: incarnation,
@@ -757,27 +1001,20 @@ fn finish_wake_recall_after_snapshot(
         == Some(false)
     {
         return record_done(
-            String::new(),
-            Vec::new(),
-            0,
+            FittedMaterial::default(),
             her_memory::RecallPath::DenseFallback(her_memory::DenseFallbackReason::Disabled),
             None,
         );
     }
 
     if let Some(err_path) = recall_error {
-        if let Some(shadow) = &context.shadow {
-            shadow.recall_failed();
-        }
-        return record_done(String::new(), Vec::new(), 0, err_path, None);
+        return record_done(FittedMaterial::default(), err_path, None);
     }
 
     let hint_ref = (index_hint.0, index_hint.1.as_slice());
     let Some(snapshot) = sparse_snapshot else {
         return record_done(
-            String::new(),
-            Vec::new(),
-            0,
+            FittedMaterial::default(),
             her_memory::RecallPath::VerifiedEmpty,
             observed_incarnation,
         );
@@ -786,26 +1023,16 @@ fn finish_wake_recall_after_snapshot(
         .then(|| snapshot.incarnation.clone())
         .or(observed_incarnation);
 
-    let sparse_items = crate::prompt::format_recall_items(&snapshot.fallback, cfg);
-    let sparse_offered = sparse_items.len();
-    let sparse_kept = fit_fn(&sparse_items, overhead).min(material_items_limit);
-    let (sparse_block, sparse_recalled) = crate::prompt::render_recall_block(
-        &snapshot.fallback,
-        &sparse_items,
-        sparse_kept,
-        material_tokens_budget,
-        hint_ref,
-        has_exact_history,
-        cfg,
-    );
+    let snapshot = std::sync::Arc::new(snapshot);
+    let sparse = fit.render_masked(&snapshot.fallback, hint_ref, cfg, mask);
 
     if !snapshot.eligible || wake_query.dense_query.trim().is_empty() {
-        let path = if sparse_recalled.is_empty() {
+        let path = if sparse.recalled.is_empty() {
             her_memory::RecallPath::VerifiedEmpty
         } else {
             her_memory::RecallPath::SparseSuccess
         };
-        return record_done(sparse_block, sparse_recalled, sparse_offered, path, snap_incarnation);
+        return record_done(sparse, path, snap_incarnation);
     }
 
     let Some(model) = dense_enabled_for_wake(context, cfg, recall_cfg) else {
@@ -816,149 +1043,102 @@ fn finish_wake_recall_after_snapshot(
             her_memory::DenseFallbackReason::Disabled
         };
         return record_done(
-            sparse_block,
-            sparse_recalled,
-            sparse_offered,
+            sparse,
             her_memory::RecallPath::DenseFallback(reason),
             snap_incarnation,
         );
     };
 
-    let dense_deadline = wake_deadline
-        .checked_sub(DENSE_FALLBACK_MARGIN)
-        .unwrap_or(wake_started);
+    let dense_deadline = clock.dense();
     if std::time::Instant::now() >= dense_deadline {
         return record_done(
-            sparse_block,
-            sparse_recalled,
-            sparse_offered,
-            her_memory::RecallPath::DenseFallback(her_memory::DenseFallbackReason::DeadlineExceeded),
+            sparse,
+            her_memory::RecallPath::DenseFallback(
+                her_memory::DenseFallbackReason::DeadlineExceeded,
+            ),
             snap_incarnation,
         );
     }
 
-    let resources = crate::memory::model_resources(context);
-    let pending = match model.try_start_query(resources, wake_query.dense_query.clone(), dense_deadline) {
-        Ok(pending) => pending,
-        Err(reason) => {
-            return record_done(
-                sparse_block,
-                sparse_recalled,
-                sparse_offered,
-                her_memory::RecallPath::DenseFallback(map_dense_unavailable(reason)),
-                snap_incarnation,
-            );
-        }
-    };
-
-    let (fingerprint, query_vec) = match pending.recv_before(dense_deadline) {
-        Ok(pair) => pair,
-        Err(reason) => {
-            return record_done(
-                sparse_block,
-                sparse_recalled,
-                sparse_offered,
-                her_memory::RecallPath::DenseFallback(map_dense_unavailable(reason)),
-                snap_incarnation,
-            );
-        }
-    };
-
-    if std::time::Instant::now() >= dense_deadline {
+    // The caller keeps the fitted sparse answer. The model's single permit
+    // covers the optional reader, ranking, close and fit, even on timeout.
+    let Ok(lease) = crate::eval::shadow::ShadowCapture::reader_lease(context) else {
         return record_done(
-            sparse_block,
-            sparse_recalled,
-            sparse_offered,
-            her_memory::RecallPath::DenseFallback(her_memory::DenseFallbackReason::DeadlineExceeded),
+            sparse,
+            her_memory::RecallPath::DenseFallback(her_memory::DenseFallbackReason::Unavailable),
             snap_incarnation,
         );
-    }
-
-    let ro_store = match crate::memory::open_read_only_for_wake(context, cfg, dense_deadline) {
-        Ok(store) => store,
-        Err(err) => {
-            let reason = if err.contains("budget expired") || err.contains("timed out") {
-                her_memory::DenseFallbackReason::DeadlineExceeded
-            } else {
-                her_memory::DenseFallbackReason::Unavailable
-            };
-            return record_done(
-                sparse_block,
-                sparse_recalled,
-                sparse_offered,
-                her_memory::RecallPath::DenseFallback(reason),
-                snap_incarnation,
-            );
-        }
     };
-
-    let top_k = crate::prompt::recall_top_k(cfg);
-    let ro_reader = ro_store.for_reader(key);
-    let hybrid_result = her_memory::complete_hybrid_from_snapshot_within(
-        &ro_reader,
-        &snapshot,
-        &query_vec,
-        &fingerprint,
-        top_k,
-        recall_cfg,
-        Some(dense_deadline),
-    );
-    drop(ro_store);
-
-    if std::time::Instant::now() >= wake_deadline {
-        return record_done(
-            sparse_block,
-            sparse_recalled,
-            sparse_offered,
-            her_memory::RecallPath::DenseFallback(her_memory::DenseFallbackReason::DeadlineExceeded),
-            snap_incarnation,
-        );
-    }
-
-    match hybrid_result {
-        Ok(Ok(hybrid_rows)) => {
-            let hybrid_items = crate::prompt::format_recall_items(&hybrid_rows, cfg);
-            let hybrid_offered = hybrid_items.len();
-            let hybrid_kept = fit_fn(&hybrid_items, overhead).min(material_items_limit);
-            let (hybrid_block, hybrid_recalled) = crate::prompt::render_recall_block(
-                &hybrid_rows,
-                &hybrid_items,
-                hybrid_kept,
-                material_tokens_budget,
-                hint_ref,
-                has_exact_history,
-                cfg,
-            );
-            if std::time::Instant::now() >= wake_deadline {
-                return record_done(
-                    sparse_block,
-                    sparse_recalled,
-                    sparse_offered,
-                    her_memory::RecallPath::DenseFallback(
-                        her_memory::DenseFallbackReason::DeadlineExceeded,
-                    ),
-                    snap_incarnation,
-                );
+    let reader_context = context.clone();
+    let reader_view = cfg.clone();
+    let reader_key = key.to_owned();
+    let reader_snapshot = snapshot.clone();
+    let config = *recall_cfg;
+    let completion = model.try_start_query_with(
+        crate::memory::model_resources(context),
+        wake_query.dense_query.clone(),
+        dense_deadline,
+        move |(fingerprint, query_vec)| {
+            let _lease = lease;
+            use her_memory::DenseFallbackReason::{DeadlineExceeded, Unavailable};
+            let store = crate::memory::open_read_only_for_wake(
+                &reader_context,
+                &reader_view,
+                dense_deadline,
+            )
+            .map_err(|error| {
+                if error.contains("budget expired") || error.contains("timed out") {
+                    DeadlineExceeded
+                } else {
+                    Unavailable
+                }
+            })?;
+            let rows = her_memory::complete_hybrid_from_snapshot_within(
+                &store.for_reader(&reader_key),
+                &reader_snapshot,
+                &query_vec,
+                &fingerprint,
+                top_k,
+                &config,
+                Some(dense_deadline),
+            )
+            .map_err(|_| Unavailable)??;
+            drop(store);
+            if Instant::now() >= dense_deadline {
+                return Err(DeadlineExceeded);
             }
-            let path = if hybrid_recalled.is_empty() && sparse_recalled.is_empty() {
+            let FittedMaterial {
+                block, recalled, ..
+            } = fit.render_masked(&rows, (index_hint.0, &index_hint.1), &reader_view, |text| {
+                mask_text(text, &reader_view, credentials.as_ref())
+            });
+            Ok((block, recalled, rows))
+        },
+    );
+    let selected = completion
+        .and_then(|pending| pending.recv_before(dense_deadline))
+        .map_err(map_dense_unavailable)
+        .flatten();
+    match selected {
+        Ok((block, recalled, rows)) => {
+            let path = if recalled.is_empty() && sparse.recalled.is_empty() {
                 her_memory::RecallPath::VerifiedEmpty
             } else {
                 her_memory::RecallPath::HybridSuccess
             };
-            record_done(hybrid_block, hybrid_recalled, hybrid_offered, path, snap_incarnation)
+            record_done(
+                FittedMaterial {
+                    block,
+                    recalled,
+                    offered: &rows,
+                },
+                path,
+                snap_incarnation,
+            )
         }
-        Ok(Err(reason)) => record_done(
-            sparse_block,
-            sparse_recalled,
-            sparse_offered,
+        Err(reason) => record_done(
+            sparse,
             her_memory::RecallPath::DenseFallback(reason),
-            snap_incarnation,
-        ),
-        Err(_) => record_done(
-            sparse_block,
-            sparse_recalled,
-            sparse_offered,
-            her_memory::RecallPath::DenseFallback(her_memory::DenseFallbackReason::Unavailable),
             snap_incarnation,
         ),
     }
@@ -969,12 +1149,7 @@ fn run_bounded_sql<T>(
     deadline: std::time::Instant,
     op: impl FnOnce() -> T,
 ) -> Result<T, String> {
-    let guard = her_memory::SqlDeadlineGuard::arm(conn, deadline).map_err(str::to_string)?;
-    let out = op();
-    if guard.finish() {
-        return Err("memory wake budget expired".to_string());
-    }
-    Ok(out)
+    her_memory::run_sql_within(conn, deadline, op).map_err(str::to_string)
 }
 
 fn sql_deadline_error(err: &rusqlite::Error) -> &'static str {
@@ -991,30 +1166,36 @@ fn sql_deadline_error(err: &rusqlite::Error) -> &'static str {
 
 #[allow(clippy::too_many_arguments)]
 fn collect_wake_snapshot_on_store(
+    context: &RuntimeContext,
     store: &crate::memory::MemoryStore,
     key: &str,
     wake_query: &crate::prompt::WakeRecallQuery,
     top_k: usize,
     held: &[i64],
-    recall_cfg: &her_memory::RecallConfig,
+    recall_cfg: &mut her_memory::RecallConfig,
     want_dense: bool,
     deadline: std::time::Instant,
-) -> Result<(Option<her_memory::SparseSnapshot>, (i64, Vec<String>), Option<her_memory::RecallPath>), String> {
+) -> Result<(Option<WakeSparseSnapshot>, (i64, Vec<String>), Option<her_memory::RecallPath>), String> {
+    if wake_query.sparse_query.is_empty() && wake_query.dense_query.is_empty() {
+        return Ok((None, (0, Vec::new()), None));
+    }
     let reader = store.for_reader(key);
+    // Use one expiry boundary for this hint, sparse snapshot and detached
+    // dense completion. Shadow already supplied its own reference time.
+    let now = *recall_cfg
+        .reference_now_ms
+        .get_or_insert_with(crate::prompt::now_ms);
     let hint = run_bounded_sql(store.conn(), deadline, || {
-        match crate::memory::index_hint_within(&reader, &[], 8, Some(deadline)) {
+        match crate::memory::index_hint_within(&reader, &[], 8, now, Some(deadline)) {
             Ok(h) => Ok(h),
             Err(rusqlite::Error::SqliteFailure(code, _))
                 if code.code == rusqlite::ErrorCode::OperationInterrupted =>
             {
                 Err("memory wake budget expired".to_string())
             }
-            Err(_) => Ok((0, Vec::new())),
+            Err(_) => Err("memory index hint unavailable".to_string()),
         }
     })??;
-    if wake_query.sparse_query.is_empty() && wake_query.dense_query.is_empty() {
-        return Ok((None, hint, None));
-    }
     let snap_res = run_bounded_sql(store.conn(), deadline, || {
         her_memory::prepare_sparse_snapshot_within(
             &reader,
@@ -1027,7 +1208,29 @@ fn collect_wake_snapshot_on_store(
         )
     })?;
     match snap_res {
-        Ok(snap) => Ok((Some(snap), hint, None)),
+        Ok(candidate) => {
+            let reference = context.shadow.as_ref().map(|_| {
+                // Run the independently configured sparse scorer on the same reader.
+                // No model, cached candidate rows or fresh time allowance participates.
+                let base_cfg = her_memory::RecallConfig {
+                    reference_now_ms: Some(now),
+                    ..her_memory::RecallConfig::default()
+                };
+                run_bounded_sql(store.conn(), deadline, || {
+                    her_memory::recall_with_config(
+                        &reader,
+                        &wake_query.sparse_query,
+                        None,
+                        None,
+                        top_k,
+                        held,
+                        &base_cfg,
+                    )
+                })?
+                .map_err(|_| "independent shadow sparse recall failed".to_string())
+            });
+            Ok((Some(WakeSparseSnapshot { candidate, reference }), hint, None))
+        }
         Err(ref err) if sql_deadline_error(err) == "memory wake budget expired" => {
             Err("memory wake budget expired".to_string())
         }
@@ -1035,56 +1238,151 @@ fn collect_wake_snapshot_on_store(
     }
 }
 
+/// A shared turn provider grants write access only to the admitted live Wake.
+/// Preview and ChatOnly always use a fresh non-creating reader on the same clock.
+enum WakeStore<'a> {
+    Live(Option<&'a crate::harness::TurnMemoryStore>),
+    ReadOnly,
+    MissingPlan,
+}
+
 fn with_wake_store_within<T>(
     context: &RuntimeContext,
     cfg: &Value,
-    memory_store: Option<&crate::harness::TurnMemoryStore>,
+    access: WakeStore<'_>,
     deadline: std::time::Instant,
     on_store: impl FnOnce(&crate::memory::MemoryStore) -> Result<T, String>,
     on_absent: impl FnOnce() -> T,
 ) -> Result<T, String> {
-    match memory_store {
-        Some(ts) => ts
-            .with_store_within(context, cfg, deadline, on_store)
-            .and_then(std::convert::identity),
-        None if crate::memory::db_exists_for_runtime(context).unwrap_or(false) => {
-            let store = crate::memory::open_store_within(context, cfg, deadline)?;
-            on_store(&store)
+    if std::time::Instant::now() >= deadline {
+        return Err("memory wake budget expired".into());
+    }
+    let store = match access {
+        WakeStore::MissingPlan => return Ok(on_absent()),
+        WakeStore::Live(Some(provider)) => {
+            return provider.with_store_within(context, cfg, deadline, on_store)?;
         }
-        None => Ok(on_absent()),
+        _ if !crate::memory::db_exists_for_runtime(context)? => return Ok(on_absent()),
+        WakeStore::Live(None) => crate::memory::open_store_within(context, cfg, deadline)?,
+        WakeStore::ReadOnly => crate::memory::open_read_only_for_wake(context, cfg, deadline)?,
+    };
+    on_store(&store)
+}
+
+fn wake_incarnation(
+    store: &crate::memory::MemoryStore,
+    deadline: std::time::Instant,
+) -> Result<String, String> {
+    run_bounded_sql(store.conn(), deadline, || store.incarnation())?
+        .map_err(|err| sql_deadline_error(&err).to_string())
+        .and_then(|value| {
+            if value.is_empty() {
+                Err("memory store identity unavailable".into())
+            } else {
+                Ok(value)
+            }
+        })
+}
+
+/// Bound both queued and running optional reads. Each job holds its permit
+/// until its blocking closure exits, including after a caller timeout.
+static CHAT_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+pub(crate) async fn chatonly_recall(
+    context: RuntimeContext,
+    cfg: Value,
+    key: String,
+    generation: String,
+    prompt: crate::chat::Prompt,
+    started: Instant,
+) -> Result<WakeRecallOutcome, &'static str> {
+    let timeout = || WakeRecallOutcome::omitted(her_memory::RecallPath::SparseTimeout);
+    let Ok(permit) = CHAT_READS.try_acquire() else {
+        return Ok(WakeRecallOutcome::omitted(
+            her_memory::RecallPath::SparseUnavailable,
+        ));
+    };
+    let clock = WakeClock::new(started);
+    let lease = crate::eval::shadow::ShadowCapture::reader_lease(&context)?;
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _lease = lease;
+        if Instant::now() >= clock.history() {
+            return Ok(timeout());
+        }
+        let social = crate::conversation_state::ConversationState::for_runtime(&context)
+            .read_optional_document()
+            .map_err(|_| "social state unavailable")?;
+        let conv = social.conversation(&key).unwrap_or_default();
+        Ok(build_chatonly_material(
+            &context,
+            &cfg,
+            &key,
+            &generation,
+            &conv,
+            &prompt,
+            started,
+        ))
+    });
+    match tokio::time::timeout_at(clock.handoff(), &mut worker).await {
+        Ok(result) => result.map_err(|_| "recall worker stopped")?,
+        Err(_) => {
+            // Abort a queued job. A started job finishes its scoped reads on
+            // the original clock and releases its permit in the worker.
+            worker.abort();
+            Ok(timeout())
+        }
     }
 }
 
-/// Bounded 3-slot Wake Recall for admitted `chatonly` turns.
+/// Prepare Material in the blocking worker. The receiving task calls
+/// `WakeRecallOutcome::finish_chatonly` before using the selection.
 pub(crate) fn build_chatonly_material(
     context: &RuntimeContext,
     cfg: &Value,
     key: &str,
     generation: &str,
     conv: &crate::conversation_state::Conversation,
-    messages: &[&str],
-    memory_store: Option<&crate::harness::TurnMemoryStore>,
+    prompt: &crate::chat::Prompt,
+    wake_started: std::time::Instant,
 ) -> WakeRecallOutcome {
-    let wake_started = std::time::Instant::now();
-    let wake_deadline = wake_started + WAKE_RECALL_BUDGET;
-    let view = crate::model_view::with_blacklist(context, cfg);
+    let clock = WakeClock::new(wake_started);
+    let wake_deadline = clock.search();
+    let Ok(view) = crate::model_view::with_blacklist_checked(context, cfg) else {
+        return WakeRecallOutcome::omitted(her_memory::RecallPath::SparseUnavailable);
+    };
     let budgets = Budgets::from_cfg(&view);
     let assembly = assemble(Vec::new(), &budgets);
-    let wake_query = crate::prompt::build_wake_recall_query_within(
+    let (history, mut prior) = match crate::harness::store::WakeHistory::with_plan(
+        context, key, generation, clock.history(),
+    ) {
+        Ok(result) => result,
+        Err(err) => return WakeRecallOutcome::omitted(classify_store_error(&err)),
+    };
+    let WakeCues {
+        credentials,
+        query: wake_query,
+        failure: mut recall_error,
+        ..
+    } = wake_cues(
         context,
+        &view,
         conv,
         key,
         generation,
-        crate::prompt::WakeInputMode::ChatOnly(messages),
-        &view,
-        Some(wake_deadline),
+        crate::prompt::WakeInputMode::ChatOnly {
+            messages: &[prompt.raw_text()],
+            sender: prompt.group_sender().filter(|_| key.starts_with("group:")),
+            affixes: prompt.input_affixes(),
+        },
+        WakeInputs {
+            history: Some(history),
+            social: None,
+        },
+        clock,
     );
     let has_exact_history = wake_query.has_eligible_checkpoint;
-    let overhead = estimate_tokens(crate::prompt::RECALL_HEADER)
-        + estimate_tokens(crate::prompt::recall_footer(has_exact_history))
-        + crate::prompt::RECALL_HINT_MAX
-        + 4;
-    let recall_cfg = context
+    let mut recall_cfg = context
         .shadow
         .as_ref()
         .map_or_else(her_memory::RecallConfig::default, |s| s.recall_config());
@@ -1098,99 +1396,55 @@ pub(crate) fn build_chatonly_material(
     let mut observed_incarnation = None;
     let mut sparse_snapshot = None;
     let mut index_hint = (0, Vec::new());
-    let mut recall_error = None;
     let mut briefing_gen = 0u64;
     let mut held = Vec::new();
-    let mut current_persona = crate::persona::briefing_identity(context, key);
-
-    let fit_fn = |items: &[String], ovh: usize| assembly.material_fit(items, ovh);
-    match crate::harness::store::Store::wake_briefing_if_present_within(
-        context,
-        key,
-        generation,
-        wake_deadline,
-    ) {
-        Err(err) => {
-            recall_error = Some(classify_store_error(&err));
-        }
-        Ok(maybe_rec) => {
-            let rec_opt = maybe_rec.map(|mut rec| {
-                current_persona = apply_persona_bump(context, key, &mut rec);
-                let plan = crate::briefing_delivery::plan(&rec);
-                briefing_gen = plan.generation;
-                held = plan.held;
-                rec
-            });
-
-            if memory_enabled
-                && (!wake_query.sparse_query.is_empty() || !wake_query.dense_query.is_empty())
-            {
-                let res = with_wake_store_within(
-                    context,
-                    &view,
-                    memory_store,
-                    wake_deadline,
-                    |store| {
-                        let cur_inc = run_bounded_sql(store.conn(), wake_deadline, || {
-                            store.incarnation().ok()
-                        })?;
-                        if let Some(rec) = rec_opt.as_ref() {
-                            crate::briefing_delivery::filter_held_for_incarnation(
-                                rec,
-                                &mut held,
-                                cur_inc.as_deref(),
-                            );
-                        }
-                        let (snap, hint, err) = collect_wake_snapshot_on_store(
-                            store,
-                            key,
-                            &wake_query,
-                            top_k,
-                            &held,
-                            &recall_cfg,
-                            want_dense,
-                            wake_deadline,
-                        )?;
-                        Ok((cur_inc, snap, hint, err))
-                    },
-                    || {
-                        (
-                            None,
-                            Some(her_memory::SparseSnapshot {
-                                incarnation: String::new(),
-                                eligible: false,
-                                fallback: Vec::new(),
-                                fusion: Vec::new(),
-                                excluded_sql: String::new(),
-                            }),
-                            (0, Vec::new()),
-                            None,
-                        )
-                    },
-                );
-                match res {
-                    Ok((cur_inc, snap, hint, err)) => {
-                        observed_incarnation = cur_inc;
-                        sparse_snapshot = snap;
-                        index_hint = hint;
-                        recall_error = err;
-                    }
-                    Err(err) => recall_error = Some(classify_store_error(&err)),
+    let current_persona = if let Some(rec) = prior.as_mut() {
+        let persona = apply_persona_bump(context, key, rec);
+        let plan = crate::briefing_delivery::plan(rec);
+        briefing_gen = plan.generation;
+        held = plan.held;
+        persona
+    } else {
+        crate::persona::briefing_identity(context, key)
+    };
+    if memory_enabled && recall_error.is_none() {
+        let result = with_wake_store_within(
+            context,
+            &view,
+            WakeStore::ReadOnly,
+            wake_deadline,
+            |store| {
+                let incarnation = wake_incarnation(store, wake_deadline)?;
+                if let Some(rec) = prior.as_ref() {
+                    crate::briefing_delivery::filter_held_for_incarnation(
+                        rec,
+                        &mut held,
+                        Some(&incarnation),
+                    );
                 }
-            } else if memory_enabled {
-                if let Ok(cur_inc) = with_wake_store_within(
+                let (snapshot, hint, error) = collect_wake_snapshot_on_store(
                     context,
-                    &view,
-                    memory_store,
+                    store,
+                    key,
+                    &wake_query,
+                    top_k,
+                    &held,
+                    &mut recall_cfg,
+                    want_dense,
                     wake_deadline,
-                    |store| {
-                        run_bounded_sql(store.conn(), wake_deadline, || store.incarnation().ok())
-                    },
-                    || None,
-                ) {
-                    observed_incarnation = cur_inc;
-                }
+                )?;
+                Ok((Some(incarnation), snapshot, hint, error))
+            },
+            || (None, None, (0, Vec::new()), None),
+        );
+        match result {
+            Ok((incarnation, snapshot, hint, error)) => {
+                observed_incarnation = incarnation;
+                sparse_snapshot = snapshot;
+                index_hint = hint;
+                recall_error = error;
             }
+            Err(err) => recall_error = Some(classify_store_error(&err)),
         }
     }
 
@@ -1200,23 +1454,33 @@ pub(crate) fn build_chatonly_material(
         key,
         &wake_query,
         &recall_cfg,
-        &held,
         top_k,
         observed_incarnation,
         sparse_snapshot,
         index_hint,
         recall_error,
-        assembly.material_items,
-        assembly.material_tokens,
-        overhead,
-        &fit_fn,
-        has_exact_history,
-        wake_started,
-        wake_deadline,
+        MaterialFit {
+            items: assembly.material_items,
+            tokens: assembly.material_tokens,
+            has_exact_history,
+        },
+        credentials,
+        None,
+        clock,
     );
     outcome.briefing_generation = briefing_gen;
     outcome.persona = current_persona;
     outcome
+}
+
+enum WakeSource<'a> {
+    Live,
+    MissingPlan(her_memory::RecallPath),
+    Audit(&'a str),
+    #[cfg(test)]
+    Preview,
+    /// The caller supplied a merged model view and needs the original selected rows.
+    RecallPreview(&'a mut Vec<her_memory::Hit>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1225,32 +1489,31 @@ fn assemble_core(
     cfg: &Value,
     key: &str,
     epoch_token: &str,
-    turn_id: &str,
     reason: &str,
     prebuilt: &str,
     conv: &crate::conversation_state::Conversation,
+    persona: crate::persona::PersonaLookup,
     delivery: &crate::briefing_delivery::WakePlan,
-    briefing_record: Option<&Value>,
+    briefing_record: &Value,
+    inputs: WakeInputs<'_>,
     include_token: bool,
     redact_model_view: bool,
-    redact_snapshot_in_assembler: bool,
-    snapshot: &dyn WakeSnapshot,
     recall_store: Option<&crate::harness::TurnMemoryStore>,
-    run_after_sections_hook: bool,
+    mut source: WakeSource<'_>,
+    clock: WakeClock,
 ) -> Result<CoreAssembly, BriefingError> {
     use sha2::{Digest, Sha256};
 
     // Load the blacklist overlay at most once per wake so every section, recall item,
     // and snapshot formatting sees one consistent view.
-    let delivery_cfg = if redact_model_view {
-        crate::model_view::with_blacklist(context, cfg)
-    } else {
-        cfg.clone()
+    let delivery_cfg = match (&source, redact_model_view) {
+        (WakeSource::RecallPreview(_), _) | (_, false) => cfg.clone(),
+        _ => crate::model_view::with_blacklist_checked(context, cfg)?,
     };
     let cfg = &delivery_cfg;
     let budgets = Budgets::from_cfg(cfg);
     let persona_identity =
-        crate::prompt::resolve_identity_for_budget(context, cfg, key, budgets.identity)?;
+        crate::prompt::resolve_identity_for_budget(&persona, cfg, budgets.identity)?;
     let st_val = conv.to_value();
     let st = &st_val;
     let (generation, full) = (delivery.generation, delivery.full);
@@ -1284,37 +1547,79 @@ fn assemble_core(
     } else {
         String::new()
     };
-    let now = crate::prompt::now_ms();
     let generation_str = crate::social_state::generation(epoch_token);
     let memory_enabled = cfg
         .get("memory")
         .and_then(|m| m.get("enabled"))
         .and_then(Value::as_bool)
         != Some(false);
-    let recall_cfg = context
+    let mut recall_cfg = context
         .shadow
         .as_ref()
         .map_or_else(her_memory::RecallConfig::default, |s| s.recall_config());
+    // A paired replay uses the same wall clock in both arms. The Wake
+    // deadline still uses real monotonic time.
+    let now = recall_cfg.reference_now_ms.unwrap_or_else(crate::prompt::now_ms);
     let top_k = crate::prompt::recall_top_k(cfg);
-    let want_dense = dense_enabled_for_wake(context, cfg, &recall_cfg).is_some();
+    let want_dense = !matches!(source, WakeSource::Audit(_) | WakeSource::MissingPlan(_))
+        && dense_enabled_for_wake(context, cfg, &recall_cfg).is_some();
 
     let history_view;
     let view = if redact_model_view {
         cfg
     } else {
-        history_view = crate::model_view::with_blacklist(context, cfg);
+        history_view = crate::model_view::with_blacklist_checked(context, cfg)?;
         &history_view
     };
-    let history_collected = crate::harness::history::index::collect(context, key, view)?;
+    #[cfg(test)]
+    let history_started = clock.started.elapsed();
+    let WakeCues {
+        credentials,
+        query: wake_query,
+        directory: history_collected,
+        failure,
+    } = match &source {
+        WakeSource::Audit(_) => WakeCues {
+            credentials: Some(crate::harness::store::verbatim::Credentials::load_within(
+                context,
+                clock.history(),
+                inputs.social,
+            )?),
+            ..WakeCues::default()
+        },
+        WakeSource::MissingPlan(path) => {
+            if let Some(shadow) = &context.shadow {
+                shadow.failed_read("briefing plan");
+            }
+            WakeCues::unavailable(path.clone())
+        }
+        _ => wake_cues(
+            context,
+            view,
+            conv,
+            key,
+            &generation_str,
+            crate::prompt::WakeInputMode::Conversation,
+            inputs,
+            clock,
+        ),
+    };
 
+    #[cfg(test)]
+    let history_ready = clock.started.elapsed();
     let operator_text = crate::initial_prompts::format_injection(context, cfg, key);
     let participation_text = format!(
         "参与参考基准：最后活动时间 {activity_at}\n{}",
         crate::prompt::participation_block_at(conv, activity_at)
     );
-    let behaviour_text = crate::prompt_text::behaviour(context, cfg);
-    let stickers_text = crate::prompt::sticker_line_with_view(context, cfg, cfg);
-    let voice_text = crate::prompt::voice_tts_line_with_runtime(context, cfg, key);
+    let wake_deadline = clock.search();
+    let (behaviour_text, stickers_text) = {
+        let inventory = crate::prompt::wake_sticker_inventory(context, cfg, cfg);
+        let rules = crate::prompt_text::PromptText::for_wake(context, cfg, wake_deadline, inventory.as_deref());
+        let stickers = crate::prompt::sticker_line_for(inventory.as_deref(), |key| rules.get(key));
+        (rules.behaviour(), stickers)
+    };
+    let voice_text = crate::prompt::voice_tts_line_within(context, cfg, key, wake_deadline);
     let sending_text = format!(
         "【发送规则】直接输出的文字不会发往 QQ；任何消息均须通过发送工具投递。\n\n{}",
         crate::prompt::recommendation_line(cfg, "send", "发送节奏")
@@ -1322,31 +1627,18 @@ fn assemble_core(
     let reply_text = crate::prompt::reply_line(cfg, &json!({}));
     let pre_sleep_text = crate::prompt::pre_sleep_line(cfg, key);
     let wake_rec_text = crate::prompt::recommendation_line(cfg, "wake", "唤醒建议");
-    let wake_words_text = crate::wake_words::briefing_line_for_model(context, key, st, cfg);
-    let rules_text = crate::rules::boundary_core_block(cfg).trim_end().to_string();
-
-    // Contiguous end-to-end 250 ms Wake Recall phase holding one TurnMemoryStore open across cards,
-    // shared history, and sparse/dense retrieval.
-    let wake_started = std::time::Instant::now();
-    let wake_deadline = wake_started + WAKE_RECALL_BUDGET;
-    let wake_query = if memory_enabled {
-        crate::prompt::build_wake_recall_query_within(
-            context,
-            conv,
-            key,
-            &generation_str,
-            crate::prompt::WakeInputMode::Conversation,
-            cfg,
-            Some(wake_deadline),
-        )
-    } else {
-        crate::prompt::WakeRecallQuery::default()
+    let wake_words_text = match persona {
+        crate::persona::PersonaLookup::Active(active) => {
+            crate::wake_words::briefing_line_for_names(active.names, key, st, cfg)
+        }
+        _ => String::new(),
     };
+    let rules_text = crate::rules::boundary_core_block(cfg).trim_end().to_string();
 
     let fallback_initial = |err: Option<her_memory::RecallPath>, held_now: Vec<i64>| {
         (
             InitialWakeMemoryData {
-                impression_groups: crate::prompt::impression_groups_with_store(cfg, None, conv, key, cfg),
+                impression_groups: Vec::new(),
                 shared_history_groups: Vec::new(),
                 proactive_target: (reason == "proactiveCheck")
                     .then(|| crate::wake_sm::proactive_target_label_with_store(conv, key, None))
@@ -1360,29 +1652,63 @@ fn assemble_core(
         )
     };
 
+    let access = match source {
+        // No pending receipt can certify a relationship revision in this case.
+        WakeSource::MissingPlan(_) => WakeStore::MissingPlan,
+        WakeSource::Live if memory_enabled => WakeStore::Live(recall_store),
+        _ => WakeStore::ReadOnly,
+    };
+    #[cfg(test)]
+    let before_open = clock.started.elapsed();
+    #[cfg(test)]
+    let mut opened = None;
+    let mut stage = "memory open";
     let (initial_data, effective_held) = match with_wake_store_within(
         context,
         cfg,
-        recall_store,
+        access,
         wake_deadline,
         |store| {
-            let mut effective_held = delivery.held.clone();
-            let cur_inc = run_bounded_sql(store.conn(), wake_deadline, || {
-                store.incarnation().ok()
-            })?;
-            if let Some(rec) = briefing_record {
-                crate::briefing_delivery::filter_held_for_incarnation(
-                    rec,
-                    &mut effective_held,
-                    cur_inc.as_deref(),
-                );
+            #[cfg(test)]
+            {
+                opened = Some(clock.started.elapsed());
             }
-            let impression_groups = run_bounded_sql(store.conn(), wake_deadline, || {
-                crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, cfg)
-            })?;
-            let shared_history_groups = run_bounded_sql(store.conn(), wake_deadline, || {
-                crate::prompt::shared_history_groups_with_store(cfg, Some(store), key, cfg)
-            })?;
+            stage = "memory identity";
+            let mut effective_held = delivery.held.clone();
+            let cur_inc = Some(wake_incarnation(store, wake_deadline)?);
+            crate::briefing_delivery::filter_held_for_incarnation(
+                briefing_record,
+                &mut effective_held,
+                cur_inc.as_deref(),
+            );
+            stage = "relationship";
+            let (impression_groups, shared_history_groups) = match credentials.as_ref() {
+                Some(credentials) => {
+                    let mask = |text: &str| credentials.mask_for_view(text, cfg);
+                    let cards = run_bounded_sql(store.conn(), wake_deadline, || {
+                        crate::prompt::impression_groups_with_store(
+                            cfg,
+                            Some(store),
+                            conv,
+                            key,
+                            cfg,
+                            now,
+                            mask,
+                        )
+                    })?;
+                    let events = run_bounded_sql(store.conn(), wake_deadline, || {
+                        crate::prompt::shared_history_groups_with_store(
+                            cfg,
+                            Some(store),
+                            key,
+                            cfg,
+                            mask,
+                        )
+                    })?;
+                    (cards, events)
+                }
+                None => (Vec::new(), Vec::new()),
+            };
             let proactive_target = if reason == "proactiveCheck" {
                 run_bounded_sql(store.conn(), wake_deadline, || {
                     crate::wake_sm::proactive_target_label_with_store(conv, key, Some(store))
@@ -1390,14 +1716,17 @@ fn assemble_core(
             } else {
                 None
             };
-            let (sparse_snapshot, index_hint, recall_error) = if memory_enabled {
+            stage = "sparse snapshot";
+            let (sparse_snapshot, index_hint, recall_error) = if memory_enabled && failure.is_none()
+            {
                 collect_wake_snapshot_on_store(
+                    context,
                     store,
                     key,
                     &wake_query,
                     top_k,
                     &effective_held,
-                    &recall_cfg,
+                    &mut recall_cfg,
                     want_dense,
                     wake_deadline,
                 )?
@@ -1425,6 +1754,18 @@ fn assemble_core(
             delivery.held.clone(),
         ),
     };
+    #[cfg(test)]
+    if context.shadow.is_some() && clock.started.elapsed() >= Duration::from_millis(100) {
+        eprintln!(
+            "shadow elapsed history_start={history_started:?} history_ready={history_ready:?} before_open={before_open:?} opened={opened:?} after_read={:?}",
+            clock.started.elapsed()
+        );
+    }
+    if initial_data.recall_error.is_some() && !matches!(source, WakeSource::Audit(_)) {
+        if let Some(shadow) = &context.shadow {
+            shadow.failed_read(stage);
+        }
+    }
     let InitialWakeMemoryData {
         impression_groups,
         shared_history_groups,
@@ -1479,34 +1820,13 @@ fn assemble_core(
     );
     let history = history_collected.fit(assembly.history_capacity);
     let has_exact_history = history.count != 0 || wake_query.has_eligible_checkpoint;
-    let overhead = estimate_tokens(crate::prompt::RECALL_HEADER)
-        + estimate_tokens(crate::prompt::recall_footer(has_exact_history))
-        + crate::prompt::RECALL_HINT_MAX
-        + 4;
-    let fit_fn = |items: &[String], ovh: usize| assembly.material_fit(items, ovh);
-    let wake_recall = finish_wake_recall_after_snapshot(
-        context,
-        cfg,
-        key,
-        &wake_query,
-        &recall_cfg,
-        &effective_held,
-        top_k,
-        observed_incarnation,
-        sparse_snapshot,
-        index_hint,
-        recall_error,
-        assembly.material_items,
-        assembly.material_tokens,
-        overhead,
-        &fit_fn,
+    let material_fit = MaterialFit {
+        items: assembly.material_items,
+        tokens: assembly.material_tokens,
         has_exact_history,
-        wake_started,
-        wake_deadline,
-    );
-
+    };
     let sections = &assembly.sections;
-    if run_after_sections_hook {
+    if matches!(source, WakeSource::Live) {
         crate::prompt::after_sections();
     }
     let hashes: BTreeMap<&str, String> = sections
@@ -1518,7 +1838,7 @@ fn assemble_core(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&hashes).map_err(|e| e.to_string())?)
     );
-    let header = |full| -> (String, Vec<(usize, usize)>) {
+    let header = |full: bool| {
         let mut body = if full {
             format!(
                 "【简报 revision={revision} generation={generation}】\n以下各节是本代会话的当前完整简报。\n\n"
@@ -1529,35 +1849,42 @@ fn assemble_core(
             )
         };
         let mut spans = Vec::new();
+        let mut relationships = Vec::new();
         for (name, text) in sections {
-            if full {
-                if !text.is_empty() {
-                    body.push_str(&format!("【简报节 {name}】\n"));
-                    let start = body.len();
-                    body.push_str(text);
-                    if *name == "retrieval" || *name == "rules" {
-                        spans.push((start, body.len()));
-                    }
-                    body.push_str("\n\n");
-                }
-            } else if delivery.changed(name, hashes.get(name).map(String::as_str)) {
-                if text.is_empty() {
+            if !full && !delivery.changed(name, hashes.get(name).map(String::as_str)) {
+                continue;
+            }
+            if text.is_empty() {
+                if !full {
                     body.push_str(&format!("【删除简报节 {name}】旧内容已失效。\n\n"));
-                } else {
-                    body.push_str(&format!("【替换简报节 {name}】完整替换旧节：\n"));
-                    let start = body.len();
-                    body.push_str(text);
-                    if *name == "retrieval" || *name == "rules" {
-                        spans.push((start, body.len()));
-                    }
-                    body.push_str("\n\n");
                 }
+                continue;
+            }
+            let section_start = body.len();
+            if full {
+                body.push_str(&format!("【简报节 {name}】\n"));
+            } else {
+                body.push_str(&format!("【替换简报节 {name}】完整替换旧节：\n"));
+            }
+            let start = body.len();
+            body.push_str(text);
+            if matches!(*name, "retrieval" | "rules") {
+                spans.push((start, body.len()));
+            }
+            body.push_str("\n\n");
+            if matches!(*name, "impressions" | "shared_history") {
+                relationships.push(crate::harness::RelationshipSpan {
+                    name: (*name).to_owned(),
+                    revision: hashes[*name].clone(),
+                    start: section_start,
+                    end: body.len(),
+                });
             }
         }
         if !full {
             body.push_str("【本轮发送】文本输出不会发送到 QQ；本轮要发言请调用发送工具。\n\n");
         }
-        (body, spans)
+        (body, spans, relationships)
     };
     let mut delta = String::new();
     if include_token {
@@ -1581,19 +1908,7 @@ fn assemble_core(
         delta.push_str(&crate::prompt::wait_limit_line(cfg));
     }
 
-    let held = effective_held;
-    let (recall_block, recalled) = (wake_recall.recall_block, wake_recall.recalled);
-    let mut layers = assembly.counts;
-    layers.conversation += history.count;
-    layers.material = recalled.len();
-    let mut cut = assembly.cut;
-    cut.conversation += history.cut;
-    cut.material = wake_recall.offered.saturating_sub(recalled.len());
-    let delta_material_span = (!recall_block.is_empty()).then(|| {
-        let start = delta.len();
-        delta.push_str(&recall_block);
-        (start, delta.len())
-    });
+    let material_start = delta.len();
     delta.push_str(&crate::schedule::reminder_line_for_model(context, reason, cfg));
     delta.push_str(&crate::prompt::tail_for_model_with_target(
         reason,
@@ -1603,173 +1918,267 @@ fn assemble_core(
         cfg,
     ));
 
-    let packet = snapshot.fetch(key, epoch_token, turn_id)?;
-    let through = st["lastReadThroughSeq"]
-        .as_i64()
-        .unwrap_or(0)
-        .max(delivery.admit_ai_through_seq);
-    let crisis_through = st["lastReadThroughSeq"]
-        .as_i64()
-        .unwrap_or(0)
-        .max(delivery.crisis_through_seq);
-    let mut admit_ai_through_seq = delivery.admit_ai_through_seq;
-    let mut crisis_through_seq = delivery.crisis_through_seq;
-    let mut delta_spans: Vec<(usize, usize)> = Vec::new();
-    let mut incoming_texts: Vec<&str> = Vec::new();
-    let mut crisis_candidates: Vec<crate::rules::CrisisCandidate<'_>> = Vec::new();
-    let recent_full_text = |seq: i64| -> Option<&str> {
-        (seq > 0)
-            .then(|| {
-                st["recentMessages"].as_array().and_then(|arr| {
-                    arr.iter()
-                        .find(|rm| rm["seq"].as_i64() == Some(seq))
-                        .and_then(|rm| rm["fullText"].as_str())
-                })
-            })
-            .flatten()
+    let current_header = header(full);
+    let full_header = (!include_token && !full).then(|| header(true));
+    // Fit both variants before fetching the mandatory snapshot.
+    let wake_recall = if let WakeSource::Audit(material) = &source {
+        // Reconstruct the original owned slot. Delivery revalidates the original
+        // selection against this capacity. No fresh query, telemetry or hit claim.
+        WakeRecallOutcome {
+            recall_block: (*material).to_owned(),
+            material_fit,
+            briefing_generation: delivery.generation,
+            memory_incarnation: observed_incarnation,
+            ..WakeRecallOutcome::omitted(her_memory::RecallPath::VerifiedEmpty)
+        }
+    } else {
+        finish_wake_recall_after_snapshot(
+            context,
+            cfg,
+            key,
+            &wake_query,
+            &recall_cfg,
+            top_k,
+            observed_incarnation,
+            sparse_snapshot,
+            index_hint,
+            failure.or(recall_error),
+            material_fit,
+            credentials,
+            match &mut source {
+                WakeSource::RecallPreview(selected) => Some(&mut **selected),
+                _ => None,
+            },
+            clock,
+        )
     };
-    for m in conv.unread() {
-        let seq = m.safe_seq().or_else(|| m.raw_i64_seq()).unwrap_or(0);
-        if seq > admit_ai_through_seq {
-            admit_ai_through_seq = seq;
+
+    let clock_text = format!(
+        "{}\n\n{}",
+        crate::prompt::clock_line(cfg, now),
+        history.text
+    );
+    let (before, after) = delta.split_at(material_start);
+    let render = |(hdr, spans, mut relationships): (
+        String,
+        Vec<(usize, usize)>,
+        Vec<crate::harness::RelationshipSpan>,
+    )| {
+        let block = &wake_recall.recall_block;
+        let offset = clock_text.len() + hdr.len();
+        let start = offset + before.len();
+        let material = (!block.is_empty()).then_some((start, start + block.len()));
+        let instructions = spans
+            .into_iter()
+            .map(|(s, e)| (s + clock_text.len(), e + clock_text.len()))
+            .collect();
+        for section in &mut relationships {
+            section.start += clock_text.len();
+            section.end += clock_text.len();
         }
-        if seq > crisis_through_seq {
-            crisis_through_seq = seq;
+        let mut projection = crate::harness::RenderedProjection::tracked(
+            format!("{clock_text}{hdr}{before}{block}{after}"),
+            instructions,
+            material,
+        );
+        projection.relationships = relationships;
+        projection
+    };
+    let current = render(current_header);
+    let full_prompt = full_header.map(render);
+    let mut layers = assembly.counts;
+    layers.conversation += history.count;
+    layers.material = wake_recall.recalled.len();
+    let mut cut = assembly.cut;
+    cut.conversation += history.cut;
+    cut.material = wake_recall
+        .offered
+        .saturating_sub(wake_recall.recalled.len());
+    Ok(CoreAssembly {
+        current,
+        full_prompt,
+        has_snapshot: false,
+        history_slot: crate::harness::history::index::Slot {
+            capacity: assembly.history_capacity,
+            present: history.count != 0,
+        },
+        recall: wake_recall,
+        layers,
+        cut,
+        revision,
+        hashes,
+        carried: effective_held,
+        delivery_cfg,
+        admit_ai_through_seq: delivery.admit_ai_through_seq,
+        crisis_through_seq: delivery.crisis_through_seq,
+        crisis_alert: None,
+    })
+}
+
+impl CoreAssembly {
+    /// Only the recipient can accept a selection. Until then, carried contains
+    /// just the IDs confirmed in the previous briefing.
+    fn receive(&mut self, context: &RuntimeContext, clock: WakeClock) {
+        if self.recall.finish(context, clock) {
+            self.discard_material();
         }
-        let msg_text = m
-            .field("textTruncated")
-            .and_then(Value::as_bool)
-            .filter(|&tr| tr)
-            .and_then(|_| recent_full_text(seq))
-            .or_else(|| m.field("plain").and_then(Value::as_str))
-            .or_else(|| m.text());
-        if !m.is_self() {
-            if let Some(t) = msg_text {
-                if m.safe_seq().is_none_or(|s| s > through) {
-                    incoming_texts.push(t);
-                }
-                if m.safe_seq().is_none_or(|s| s > crisis_through) {
-                    crisis_candidates.push(crate::rules::CrisisCandidate {
-                        seq,
-                        sender: m.field("sender").and_then(Value::as_str).unwrap_or(""),
-                        user_id: crate::chat::scalar_raw(m.field("userId")),
-                        owner_label: m.field("ownerLabel").and_then(Value::as_str).unwrap_or(""),
-                        message: t,
-                    });
+        self.carried.extend_from_slice(&self.recall.recalled);
+    }
+
+    fn discard_material(&mut self) {
+        self.current.replace_material("");
+        if let Some(full) = &mut self.full_prompt {
+            full.replace_material("");
+        }
+        self.cut.material = self.recall.offered;
+        self.layers.material = 0;
+    }
+
+    /// Snapshot-dependent rules and incoming messages follow the fitted prefix.
+    /// Offset them independently in the current and full projections.
+    fn append_snapshot(
+        &mut self,
+        context: &RuntimeContext,
+        key: &str,
+        epoch_token: &str,
+        turn_id: &str,
+        conv: &crate::conversation_state::Conversation,
+        snapshot: &dyn WakeSnapshot,
+        redact_snapshot_in_assembler: bool,
+    ) -> Result<(), BriefingError> {
+        let cfg = &self.delivery_cfg;
+        let st = conv.to_value();
+        let packet = snapshot.fetch(key, epoch_token, turn_id)?;
+        let mut delta = String::new();
+        let through = st["lastReadThroughSeq"]
+            .as_i64()
+            .unwrap_or(0)
+            .max(self.admit_ai_through_seq);
+        let crisis_through = st["lastReadThroughSeq"]
+            .as_i64()
+            .unwrap_or(0)
+            .max(self.crisis_through_seq);
+        let mut admit_ai_through_seq = self.admit_ai_through_seq;
+        let mut crisis_through_seq = self.crisis_through_seq;
+        let mut delta_spans: Vec<(usize, usize)> = Vec::new();
+        let mut incoming_texts: Vec<&str> = Vec::new();
+        let mut crisis_candidates: Vec<crate::rules::CrisisCandidate<'_>> = Vec::new();
+        let recent_full_text = |seq: i64| -> Option<&str> {
+            (seq > 0)
+                .then(|| {
+                    st["recentMessages"].as_array().and_then(|arr| {
+                        arr.iter()
+                            .find(|rm| rm["seq"].as_i64() == Some(seq))
+                            .and_then(|rm| rm["fullText"].as_str())
+                    })
+                })
+                .flatten()
+        };
+        for m in conv.unread() {
+            let seq = m.safe_seq().or_else(|| m.raw_i64_seq()).unwrap_or(0);
+            if seq > admit_ai_through_seq {
+                admit_ai_through_seq = seq;
+            }
+            if seq > crisis_through_seq {
+                crisis_through_seq = seq;
+            }
+            let msg_text = m
+                .field("textTruncated")
+                .and_then(Value::as_bool)
+                .filter(|&tr| tr)
+                .and_then(|_| recent_full_text(seq))
+                .or_else(|| m.field("plain").and_then(Value::as_str))
+                .or_else(|| m.text());
+            if !m.is_self() {
+                if let Some(t) = msg_text {
+                    if m.safe_seq().is_none_or(|s| s > through) {
+                        incoming_texts.push(t);
+                    }
+                    if m.safe_seq().is_none_or(|s| s > crisis_through) {
+                        crisis_candidates.push(crate::rules::CrisisCandidate {
+                            seq,
+                            sender: m.field("sender").and_then(Value::as_str).unwrap_or(""),
+                            user_id: crate::chat::scalar_raw(m.field("userId")),
+                            owner_label: m
+                                .field("ownerLabel")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            message: t,
+                        });
+                    }
                 }
             }
         }
-    }
-    if conv.unread().is_empty() {
-        if let Some(arr) = packet.as_ref().and_then(|p| p["messages"].as_array()) {
-            for m in arr {
-                let seq = m["seq"].as_i64().unwrap_or(0);
-                if seq > admit_ai_through_seq {
-                    admit_ai_through_seq = seq;
-                }
-                if seq > crisis_through_seq {
-                    crisis_through_seq = seq;
-                }
-                if m["isSelf"].as_bool() != Some(true) {
-                    if let Some(t) = m["plain"].as_str().or_else(|| m["text"].as_str()) {
-                        if seq == 0 || seq > through {
-                            incoming_texts.push(t);
-                        }
-                        if seq == 0 || seq > crisis_through {
-                            crisis_candidates.push(crate::rules::CrisisCandidate {
-                                seq,
-                                sender: m["sender"].as_str().unwrap_or(""),
-                                user_id: crate::chat::scalar_raw(m.get("userId")),
-                                owner_label: m["ownerLabel"].as_str().unwrap_or(""),
-                                message: t,
-                            });
+        if conv.unread().is_empty() {
+            if let Some(arr) = packet.as_ref().and_then(|p| p["messages"].as_array()) {
+                for m in arr {
+                    let seq = m["seq"].as_i64().unwrap_or(0);
+                    if seq > admit_ai_through_seq {
+                        admit_ai_through_seq = seq;
+                    }
+                    if seq > crisis_through_seq {
+                        crisis_through_seq = seq;
+                    }
+                    if m["isSelf"].as_bool() != Some(true) {
+                        if let Some(t) = m["plain"].as_str().or_else(|| m["text"].as_str()) {
+                            if seq == 0 || seq > through {
+                                incoming_texts.push(t);
+                            }
+                            if seq == 0 || seq > crisis_through {
+                                crisis_candidates.push(crate::rules::CrisisCandidate {
+                                    seq,
+                                    sender: m["sender"].as_str().unwrap_or(""),
+                                    user_id: crate::chat::scalar_raw(m.get("userId")),
+                                    owner_label: m["ownerLabel"].as_str().unwrap_or(""),
+                                    message: t,
+                                });
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    if let Some(instr) = crate::rules::admit_ai_instruction_for_messages(cfg, incoming_texts) {
-        let start = delta.len();
-        delta.push_str(instr);
-        delta_spans.push((start, delta.len()));
-        delta.push_str("\n\n");
-    }
-    let crisis_alert = if crate::persona::applies(context) {
-        if let Some(instr) = crate::rules::crisis_instruction_for_messages(
-            cfg,
-            crisis_candidates.iter().map(|c| c.message),
-        ) {
+        if let Some(instr) = crate::rules::admit_ai_instruction_for_messages(cfg, incoming_texts) {
             let start = delta.len();
             delta.push_str(instr);
             delta_spans.push((start, delta.len()));
             delta.push_str("\n\n");
         }
-        crate::rules::crisis_match_for_candidates(cfg, &crisis_candidates)
-    } else {
-        None
-    };
-    let snapshot_text = crate::qq_tools::format_wake_snapshot(
-        packet.as_ref(),
-        cfg,
-        redact_snapshot_in_assembler,
-    );
-    let carried = held.iter().chain(&recalled).copied().collect();
-    let clock = format!("{}\n\n{}", crate::prompt::clock_line(cfg, now), history.text);
-    let shift = |spans: Vec<(usize, usize)>, extra_offset: usize| -> Vec<(usize, usize)> {
-        spans
-            .into_iter()
-            .map(|(s, e)| (s + extra_offset, e + extra_offset))
-            .collect()
-    };
-    let (hdr, hdr_spans) = header(full);
-    let mut instruction_spans = shift(hdr_spans, clock.len());
-    instruction_spans.extend(shift(delta_spans.clone(), clock.len() + hdr.len()));
-    let material_span = delta_material_span
-        .map(|(s, e)| (s + clock.len() + hdr.len(), e + clock.len() + hdr.len()));
-    let text = format!("{clock}{hdr}{delta}{snapshot_text}");
-    let (full_text, full_instruction_spans, full_material_span) = if !include_token && !full {
-        let (full_hdr, full_hdr_spans) = header(true);
-        let mut full_spans = shift(full_hdr_spans, clock.len());
-        full_spans.extend(shift(delta_spans, clock.len() + full_hdr.len()));
-        let full_mat_span = delta_material_span
-            .map(|(s, e)| (s + clock.len() + full_hdr.len(), e + clock.len() + full_hdr.len()));
-        (
-            Some(format!("{clock}{full_hdr}{delta}{snapshot_text}")),
-            full_spans,
-            full_mat_span,
-        )
-    } else {
-        (None, Vec::new(), None)
-    };
-    Ok(CoreAssembly {
-        text,
-        full_text,
-        has_snapshot: !snapshot_text.is_empty(),
-        history_slot: crate::harness::history::index::Slot {
-            capacity: assembly.history_capacity,
-            present: history.count != 0,
-        },
-        instruction_spans,
-        full_instruction_spans,
-        material_span,
-        full_material_span,
-        recalled,
-        recall_block,
-        layers,
-        cut,
-        revision,
-        hashes,
-        carried,
-        delivery_cfg,
-        admit_ai_through_seq,
-        crisis_through_seq,
-        crisis_alert,
-        recall_path: wake_recall.recall_path,
-        wake_elapsed_ns: wake_recall.wake_elapsed_ns,
-        wake_deadline_exceeded: wake_recall.wake_deadline_exceeded,
-        memory_incarnation: wake_recall.memory_incarnation,
-    })
+        let crisis_alert = if crate::persona::applies(context) {
+            if let Some(instr) = crate::rules::crisis_instruction_for_messages(
+                cfg,
+                crisis_candidates.iter().map(|c| c.message),
+            ) {
+                let start = delta.len();
+                delta.push_str(instr);
+                delta_spans.push((start, delta.len()));
+                delta.push_str("\n\n");
+            }
+            crate::rules::crisis_match_for_candidates(cfg, &crisis_candidates)
+        } else {
+            None
+        };
+        let snapshot_text = crate::qq_tools::format_wake_snapshot(
+            packet.as_ref(),
+            cfg,
+            redact_snapshot_in_assembler,
+        );
+        self.has_snapshot = !snapshot_text.is_empty();
+        self.admit_ai_through_seq = admit_ai_through_seq;
+        self.crisis_through_seq = crisis_through_seq;
+        self.crisis_alert = crisis_alert;
+        delta.push_str(&snapshot_text);
+        for projection in std::iter::once(&mut self.current).chain(self.full_prompt.as_mut()) {
+            let offset = projection.text.len();
+            projection.instruction_spans.extend(
+                delta_spans
+                    .iter()
+                    .map(|(start, end)| (offset + start, offset + end)),
+            );
+            projection.text.push_str(&delta);
+        }
+        Ok(())
+    }
 }
 
 fn apply_persona_bump(
@@ -1778,33 +2187,129 @@ fn apply_persona_bump(
     record: &mut Value,
 ) -> Option<String> {
     let persona = crate::persona::briefing_identity(context, key);
+    note_persona(record, persona.as_deref());
+    persona
+}
+
+fn note_persona(record: &mut Value, persona: Option<&str>) {
     let identity = json!(persona);
     let active_in_gen = (record["installed"].is_object()
         && record["installed"]["generation"] == record["generation"])
         || (record["confirmedRecalled"].is_array()
             && record["confirmedGeneration"].as_u64() == record["generation"].as_u64()
-            && record["persona"].is_string());
+            && record.get("persona").is_some());
     if active_in_gen && record["persona"] != identity {
         crate::briefing_delivery::next_generation(record);
     }
     record["persona"] = identity;
-    persona
 }
 
-/// Assemble a wake briefing, check persona generation races, hold the pending briefing in `record`,
-/// and emit at-most-once empty protected-layer owner alerts. Recall hits are NOT counted here; callers
-/// must call `record_recall_hits` only once delivery is accepted.
-pub(crate) fn assemble_wake(
+/// An owned live request crosses the two blocking phases. No store or
+/// lock survives the first phase.
+pub(crate) struct MimicWake {
+    pub context: RuntimeContext,
+    pub cfg: Value,
+    pub key: String,
+    pub token: String,
+    pub turn: String,
+    pub alert_epoch: String,
+    pub reason: String,
+    pub prebuilt: String,
+    pub memory_store: crate::harness::TurnMemoryStore,
+    pub preview_snapshot: bool,
+}
+
+impl WakeSnapshot for MimicWake {
+    fn fetch(&self, key: &str, token: &str, turn: &str) -> Result<Option<Value>, String> {
+        if self.preview_snapshot {
+            PreviewWakeSnapshot {
+                context: &self.context,
+                cfg: &self.cfg,
+                conversation: None,
+            }
+            .fetch(key, token, turn)
+        } else {
+            ConsoleHttpWakeSnapshot {
+                context: &self.context,
+                cfg: &self.cfg,
+            }
+            .fetch(key, token, turn)
+        }
+    }
+}
+
+impl MimicWake {
+    fn request(&self) -> WakeRequest<'_> {
+        WakeRequest {
+            context: &self.context,
+            cfg: &self.cfg,
+            key: &self.key,
+            sid: &self.alert_epoch,
+            alert_epoch: &self.alert_epoch,
+            token: &self.token,
+            turn_id: &self.turn,
+            receipt_id: &self.turn,
+            reason: &self.reason,
+            prebuilt: &self.prebuilt,
+            include_token: false,
+            snapshot: self,
+            memory_store: Some(&self.memory_store),
+        }
+    }
+}
+
+struct PreparedWake {
+    core: CoreAssembly,
+    conv: crate::conversation_state::Conversation,
+    persona: Option<String>,
+    delivery: crate::briefing_delivery::WakePlan,
+    record: Value,
+    verified: bool,
+}
+
+/// Never replace durable delivery evidence when the prior generation is unknown.
+fn prepare_runtime_wake(
     req: &WakeRequest<'_>,
-    record: &mut Value,
-) -> Result<AssembledWake, BriefingError> {
-    let persona = apply_persona_bump(req.context, req.key, record);
-    let delivery = crate::briefing_delivery::plan(record);
-    let conv = crate::conversation_state::ConversationState::for_runtime(req.context)
+    clock: WakeClock,
+) -> Result<PreparedWake, BriefingError> {
+    let epoch = crate::social_state::generation(req.token);
+    let (record, source, history) = match crate::harness::store::WakeHistory::with_plan(
+        req.context,
+        req.key,
+        &epoch,
+        clock.history(),
+    ) {
+        Ok((history, prior)) => (
+            prior.unwrap_or_else(|| crate::briefing_delivery::fresh(req.key, &epoch)),
+            WakeSource::Live,
+            Some(history),
+        ),
+        Err(err) => (
+            crate::briefing_delivery::fresh(req.key, &epoch),
+            WakeSource::MissingPlan(classify_store_error(&err)),
+            None,
+        ),
+    };
+    prepare_wake(req, record, source, history, clock)
+}
+
+fn prepare_wake(
+    req: &WakeRequest<'_>,
+    mut record: Value,
+    source: WakeSource<'_>,
+    history: Option<crate::harness::store::WakeHistory>,
+    clock: WakeClock,
+) -> Result<PreparedWake, BriefingError> {
+    let verified = matches!(source, WakeSource::Live);
+    let scoped = req.context.without_read_retries();
+    let req = &WakeRequest { context: &scoped, ..*req };
+    let (persona, selected) = crate::persona::briefing_persona(req.context, req.key);
+    note_persona(&mut record, persona.as_deref());
+    let delivery = crate::briefing_delivery::plan(&record);
+    let social = crate::conversation_state::ConversationState::for_runtime(req.context)
         .read_optional_document()
-        .map_err(|(_, e)| e)?
-        .conversation(req.key)
-        .unwrap_or_default();
+        .map_err(|(_, e)| e)?;
+    let conv = social.conversation(req.key).unwrap_or_default();
     if conv.token() != Some(req.token) {
         return Err(BriefingError::Other("wake epoch changed before briefing".into()));
     }
@@ -1813,18 +2318,21 @@ pub(crate) fn assemble_wake(
         req.cfg,
         req.key,
         req.token,
-        req.turn_id,
         req.reason,
         req.prebuilt,
         &conv,
+        selected,
         &delivery,
-        Some(record),
+        &record,
+        WakeInputs {
+            history,
+            social: Some(&social),
+        },
         req.include_token,
         true,
-        req.include_token,
-        req.snapshot,
         req.memory_store,
-        true,
+        source,
+        clock,
     ) {
         Ok(out) => out,
         Err(BriefingError::IdentityUnavailable(reason)) => {
@@ -1841,67 +2349,203 @@ pub(crate) fn assemble_wake(
         }
         Err(other) => return Err(other),
     };
-    if crate::persona::briefing_identity(req.context, req.key) != persona {
-        return Err(BriefingError::Other(WAKE_BRIEFING_CHANGED.into()));
-    }
-    if !crate::briefing_delivery::hold(
+    Ok(PreparedWake {
+        core: out,
+        conv,
+        persona,
+        delivery,
         record,
-        &delivery,
-        req.receipt_id,
-        &out.revision,
-        &out.hashes,
-        &out.carried,
-    ) {
-        return Err(BriefingError::Other(WAKE_BRIEFING_CHANGED.into()));
-    }
-    crate::briefing_delivery::note_admit_ai_seq(record, out.admit_ai_through_seq);
-    crate::briefing_delivery::note_crisis_seq(record, out.crisis_through_seq);
-    if let (Some(inc), Some(pending)) = (
-        out.memory_incarnation.as_deref(),
-        record.get_mut("pending").and_then(Value::as_object_mut),
-    ) {
-        pending.insert("memoryIncarnation".into(), json!(inc));
-    }
-    if let Some(matched) = out.crisis_alert.as_ref() {
-        let tag = if matched.seq > 0 {
-            format!("seq:{}", matched.seq)
-        } else {
-            format!("turn:{}", req.turn_id)
-        };
-        crate::rules::maybe_notify_crisis_alert(req.context, req.cfg, req.key, &tag, matched);
-    }
-    let alerted = alert_empty(
-        req.context,
-        &out.delivery_cfg,
-        req.key,
-        req.sid,
-        req.alert_epoch,
-        delivery.generation,
-        &out.layers,
-    );
-    Ok(AssembledWake {
-        #[cfg(test)]
-        record: record.clone(),
-        text: out.text,
-        full_text: out.full_text,
-        has_snapshot: out.has_snapshot,
-        history_slot: out.history_slot,
-        instruction_spans: out.instruction_spans,
-        full_instruction_spans: out.full_instruction_spans,
-        material_span: out.material_span,
-        full_material_span: out.full_material_span,
-        recalled: out.recalled,
-        recall_block: out.recall_block,
-        layers: out.layers,
-        cut: out.cut,
-        alerted,
-        generation: delivery.generation,
-        full: delivery.full,
-        recall_path: out.recall_path,
-        wake_elapsed_ns: out.wake_elapsed_ns,
-        wake_deadline_exceeded: out.wake_deadline_exceeded,
-        memory_incarnation: out.memory_incarnation,
+        verified,
     })
+}
+
+impl PreparedWake {
+    fn hold(&mut self, receipt: &str) -> Result<(), BriefingError> {
+        if !crate::briefing_delivery::hold(
+            &mut self.record,
+            &self.delivery,
+            receipt,
+            &self.core.revision,
+            &self.core.hashes,
+            &self.core.carried,
+        ) {
+            return Err(BriefingError::Other(WAKE_BRIEFING_CHANGED.into()));
+        }
+        Ok(())
+    }
+
+    fn complete(
+        self,
+        req: &WakeRequest<'_>,
+    ) -> Result<(AssembledWake, Option<Value>), BriefingError> {
+        let Self {
+            core: mut out,
+            conv,
+            persona,
+            delivery,
+            mut record,
+            verified,
+        } = self;
+        let scoped = req.context.without_read_retries();
+        let req = &WakeRequest {
+            context: &scoped,
+            ..*req
+        };
+        out.append_snapshot(
+            req.context,
+            req.key,
+            req.token,
+            req.turn_id,
+            &conv,
+            req.snapshot,
+            req.include_token,
+        )?;
+        if crate::persona::briefing_identity(req.context, req.key) != persona {
+            return Err(BriefingError::Other(WAKE_BRIEFING_CHANGED.into()));
+        }
+        crate::briefing_delivery::note_admit_ai_seq(&mut record, out.admit_ai_through_seq);
+        crate::briefing_delivery::note_crisis_seq(&mut record, out.crisis_through_seq);
+        if let (Some(inc), Some(pending)) = (
+            out.recall.memory_incarnation.as_deref(),
+            record.get_mut("pending").and_then(Value::as_object_mut),
+        ) {
+            pending.insert("memoryIncarnation".into(), json!(inc));
+        }
+        if let Some(matched) = out.crisis_alert.as_ref() {
+            let tag = if matched.seq > 0 {
+                format!("seq:{}", matched.seq)
+            } else {
+                format!("turn:{}", req.turn_id)
+            };
+            crate::rules::maybe_notify_crisis_alert(req.context, req.cfg, req.key, &tag, matched);
+        }
+        let alerted = alert_empty(
+            req.context,
+            &out.delivery_cfg,
+            req.key,
+            req.sid,
+            req.alert_epoch,
+            delivery.generation,
+            &out.layers,
+        );
+        let wake = out.into_wake(&record, &delivery, alerted);
+        Ok((wake, verified.then_some(record)))
+    }
+}
+
+/// The turn receives fitted Material first. Mandatory snapshot work can then
+/// continue even when the blocking pool missed the optional recall deadline.
+pub(crate) async fn assemble_runtime_wake(
+    input: MimicWake,
+    started: Instant,
+) -> Result<(AssembledWake, Option<Value>), BriefingError> {
+    receive_mimic(input, started, || {}, |_, _| {}).await
+}
+
+async fn receive_mimic(
+    input: MimicWake,
+    started: Instant,
+    before_receive: impl FnOnce(),
+    on_ready: impl FnOnce(Option<&PreparedWake>, u64),
+) -> Result<(AssembledWake, Option<Value>), BriefingError> {
+    let clock = WakeClock::new(started);
+    let context = input.context.clone();
+    let stopped = |_| BriefingError::Other("wake briefing worker stopped".to_owned());
+    let (admit, admitted) = tokio::sync::oneshot::channel();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        // A closed receiver means the caller has already omitted recall.
+        // The worker still owes the mandatory parts of this same turn.
+        let _ = admit.send(());
+        let prepared = prepare_runtime_wake(&input.request(), clock)?;
+        Ok::<_, BriefingError>((input, prepared))
+    });
+
+    // A queued worker cannot start a verified plan after the history cutoff.
+    // Once admitted, reserve time for fitting, scheduler jitter and receipt.
+    let ready = match tokio::time::timeout_at(clock.history().into(), admitted).await {
+        Ok(Ok(())) => tokio::time::timeout_at(clock.handoff(), &mut worker).await,
+        Ok(Err(_)) => return Err(BriefingError::Other("wake briefing worker stopped".into())),
+        Err(timeout) => Err(timeout),
+    };
+    let (input, prepared) = match ready {
+        Ok(joined) => {
+            let (input, mut prepared) = joined.map_err(stopped)??;
+            before_receive();
+            prepared.core.receive(&context, clock);
+            prepared.hold(input.request().receipt_id)?;
+            on_ready(Some(&prepared), prepared.core.recall.wake_elapsed_ns);
+            (input, prepared)
+        }
+        Err(_) => {
+            let mut timeout = WakeRecallOutcome::omitted(her_memory::RecallPath::SparseTimeout);
+            timeout.finish(&context, clock);
+            on_ready(None, timeout.wake_elapsed_ns);
+            // Drain the original job once for its mandatory input. Never let
+            // that late job report a second result or add IDs to the receipt.
+            let (input, mut prepared) = worker.await.map_err(stopped)??;
+            prepared.core.discard_material();
+            timeout.material_fit = prepared.core.recall.material_fit;
+            timeout.memory_incarnation = prepared.core.recall.memory_incarnation;
+            prepared.core.recall = timeout;
+            prepared.hold(input.request().receipt_id)?;
+            (input, prepared)
+        }
+    };
+    tokio::task::spawn_blocking(move || prepared.complete(&input.request()))
+        .await
+        .map_err(stopped)?
+}
+
+#[cfg(test)]
+pub(crate) async fn observe_mimic_handoff(
+    context: RuntimeContext,
+    cfg: Value,
+    key: &str,
+    token: &str,
+    turn: String,
+    started: Instant,
+    before_receive: impl FnOnce(),
+    on_ready: impl FnOnce(&[i64], bool, u64),
+) -> Result<(AssembledWake, Option<Value>), BriefingError> {
+    let input = MimicWake {
+        context,
+        cfg,
+        key: key.into(),
+        token: token.into(),
+        turn,
+        alert_epoch: token.into(),
+        reason: "atMention".into(),
+        prebuilt: String::new(),
+        memory_store: crate::harness::TurnMemoryStore::new(),
+        preview_snapshot: false,
+    };
+    receive_mimic(input, started, before_receive, |ready, elapsed| {
+        if let Some(prepared) = ready {
+            let view = &prepared.core.current;
+            let recall = &prepared.core.recall;
+            let fitted = view.material.span().and_then(|(s, e)| view.text.get(s..e))
+                == Some(recall.recall_block.as_str())
+                && prepared.record["pending"]["recalled"] == json!(prepared.core.carried);
+            on_ready(&recall.recalled, fitted, elapsed);
+        } else {
+            on_ready(&[], false, elapsed);
+        }
+    })
+    .await
+}
+
+#[cfg(test)]
+pub(crate) fn assemble_wake(
+    req: &WakeRequest<'_>,
+    record: &mut Value,
+) -> Result<AssembledWake, BriefingError> {
+    let clock = WakeClock::new(Instant::now());
+    let mut prepared = prepare_wake(req, record.clone(), WakeSource::Live, None, clock)?;
+    prepared.core.receive(req.context, clock);
+    prepared.hold(req.receipt_id)?;
+    let (wake, updated) = prepared.complete(req)?;
+    *record = updated.expect("fixture supplied the plan");
+    Ok(wake)
 }
 
 /// Re-assemble a full briefing immediately during a post-compaction/rotation audit miss.
@@ -1918,8 +2562,12 @@ pub(crate) fn reassemble_full_for_audit(
     prebuilt: &str,
     record: &mut Value,
     memory_store: Option<&crate::harness::TurnMemoryStore>,
+    material: &str,
 ) -> Result<AssembledWake, BriefingError> {
-    let _ = apply_persona_bump(context, key, record);
+    let clock = WakeClock::new(Instant::now());
+    let context = &context.without_read_retries();
+    let (persona, selected) = crate::persona::briefing_persona(context, key);
+    note_persona(record, persona.as_deref());
     let mut delivery = crate::briefing_delivery::plan(record);
     delivery.full = true;
     let conv = crate::conversation_state::ConversationState::for_runtime(context)
@@ -1933,23 +2581,23 @@ pub(crate) fn reassemble_full_for_audit(
         cfg,
         conversation: Some(&conv),
     };
-    let out = match assemble_core(
+    let mut out = match assemble_core(
         context,
         cfg,
         key,
         token,
-        turn_id,
         reason,
         prebuilt,
         &conv,
+        selected,
         &delivery,
-        Some(record),
+        record,
+        WakeInputs::default(),
         false,
         true,
-        false,
-        &snapshot,
         memory_store,
-        false,
+        WakeSource::Audit(material),
+        clock,
     ) {
         Ok(out) => out,
         Err(BriefingError::IdentityUnavailable(err)) => {
@@ -1958,6 +2606,7 @@ pub(crate) fn reassemble_full_for_audit(
         }
         Err(other) => return Err(other),
     };
+    out.append_snapshot(context, key, token, turn_id, &conv, &snapshot, false)?;
     let held = crate::briefing_delivery::hold(
         record,
         &delivery,
@@ -1970,49 +2619,54 @@ pub(crate) fn reassemble_full_for_audit(
         crate::briefing_delivery::note_admit_ai_seq(record, out.admit_ai_through_seq);
         crate::briefing_delivery::note_crisis_seq(record, out.crisis_through_seq);
         if let (Some(inc), Some(pending)) = (
-            out.memory_incarnation.as_deref(),
+            out.recall.memory_incarnation.as_deref(),
             record.get_mut("pending").and_then(Value::as_object_mut),
         ) {
             pending.insert("memoryIncarnation".into(), json!(inc));
         }
     }
-    Ok(AssembledWake {
-        #[cfg(test)]
-        record: record.clone(),
-        text: out.text,
-        full_text: out.full_text,
-        has_snapshot: out.has_snapshot,
-        history_slot: out.history_slot,
-        instruction_spans: out.instruction_spans,
-        full_instruction_spans: out.full_instruction_spans,
-        material_span: out.material_span,
-        full_material_span: out.full_material_span,
-        recalled: out.recalled,
-        recall_block: out.recall_block,
-        layers: out.layers,
-        cut: out.cut,
-        alerted: Vec::new(),
-        generation: delivery.generation,
-        full: true,
-        recall_path: out.recall_path,
-        wake_elapsed_ns: out.wake_elapsed_ns,
-        wake_deadline_exceeded: out.wake_deadline_exceeded,
-        memory_incarnation: out.memory_incarnation,
-    })
+    Ok(out.into_wake(record, &delivery, Vec::new()))
 }
 
 #[cfg(test)]
 pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake, BriefingError> {
-    let epoch = crate::social_state::generation(req.token);
-    let mut record = crate::harness::Harness::wake_briefing_if_present(req.context, req.key, &epoch)?
-        .unwrap_or_else(|| crate::briefing_delivery::fresh(req.key, &epoch));
-    assemble_wake(req, &mut record)
+    let clock = WakeClock::new(Instant::now());
+    let mut prepared = prepare_runtime_wake(req, clock)?;
+    prepared.core.receive(req.context, clock);
+    prepared.hold(req.receipt_id)?;
+    prepared.complete(req).map(|(wake, _)| wake)
 }
 
 /// Preview the next wake briefing or recall block using identical delta, fallback, budgeting,
 /// persona-bump, and empty-layer detection rules, without granting receipts, mutating briefing state,
 /// sending owner alerts, or counting recall hits.
+#[cfg(test)]
 pub(crate) fn preview_wake(req: &WakePreviewRequest<'_>) -> Result<AssembledWake, BriefingError> {
+    preview_wake_within(req, std::time::Instant::now(), WakeSource::Preview)
+}
+
+/// Observe the currently installed and confirmed IDs without installing a preview.
+pub(crate) fn preview_plan_within(
+    context: &RuntimeContext,
+    key: &str,
+    token: &str,
+    deadline: std::time::Instant,
+) -> Result<(Value, crate::briefing_delivery::WakePlan, crate::harness::store::WakeHistory), String> {
+    let epoch = if token.is_empty() { String::new() } else { crate::send_outbox::token_epoch(token) };
+    let (history, prior) = crate::harness::store::WakeHistory::with_plan(context, key, &epoch, deadline)?;
+    let mut record = prior.unwrap_or_else(|| crate::briefing_delivery::fresh(key, &epoch));
+    apply_persona_bump(context, key, &mut record);
+    let plan = crate::briefing_delivery::plan(&record);
+    Ok((record, plan, history))
+}
+
+fn preview_wake_within(
+    req: &WakePreviewRequest<'_>,
+    started: std::time::Instant,
+    source: WakeSource<'_>,
+) -> Result<AssembledWake, BriefingError> {
+    let scoped = req.context.without_read_retries();
+    let req = &WakePreviewRequest { context: &scoped, ..*req };
     let owned_conv;
     let conv = match req.conversation {
         Some(c) => c,
@@ -2026,84 +2680,63 @@ pub(crate) fn preview_wake(req: &WakePreviewRequest<'_>) -> Result<AssembledWake
         }
     };
     let token = conv.token().unwrap_or("");
-    let mut record = if !token.is_empty() {
-        let gen_epoch = crate::send_outbox::token_epoch(token);
-        if let Some(rec) = crate::harness::Harness::wake_briefing_if_present(req.context, req.key, &gen_epoch)?
-            .filter(|rec| rec["installed"].is_object() || rec["confirmedRecalled"].is_array())
-        {
-            rec
-        } else {
-            crate::briefing_delivery::fresh(req.key, &gen_epoch)
-        }
-    } else {
-        crate::briefing_delivery::fresh(req.key, "")
-    };
-    let _ = apply_persona_bump(req.context, req.key, &mut record);
-    let delivery = crate::briefing_delivery::plan(&record);
-    let out = assemble_core(
+    let clock = WakeClock::new(started);
+    let (record, delivery, history) =
+        preview_plan_within(req.context, req.key, token, clock.history())?;
+    let mut out = assemble_core(
         req.context,
         req.cfg,
         req.key,
         token,
-        "",
         req.reason,
         req.prebuilt,
         conv,
+        crate::persona::lookup(req.context, req.key),
         &delivery,
-        Some(&record),
+        &record,
+        WakeInputs { history: Some(history), social: None },
         req.include_token,
         req.redact_model_view,
-        req.redact_model_view,
-        req.snapshot,
         req.recall_store,
-        false,
+        source,
+        clock,
     )?;
+    out.append_snapshot(
+        req.context,
+        req.key,
+        token,
+        "",
+        conv,
+        req.snapshot,
+        req.redact_model_view,
+    )?;
+    out.receive(req.context, clock);
     let alerted = empty_protected(&out.layers, req.key, &out.delivery_cfg);
-    Ok(AssembledWake {
-        #[cfg(test)]
-        record: record.clone(),
-        text: out.text,
-        full_text: out.full_text,
-        has_snapshot: out.has_snapshot,
-        history_slot: out.history_slot,
-        instruction_spans: out.instruction_spans,
-        full_instruction_spans: out.full_instruction_spans,
-        material_span: out.material_span,
-        full_material_span: out.full_material_span,
-        recalled: out.recalled,
-        recall_block: out.recall_block,
-        layers: out.layers,
-        cut: out.cut,
-        alerted,
-        generation: delivery.generation,
-        full: delivery.full,
-        recall_path: out.recall_path,
-        wake_elapsed_ns: out.wake_elapsed_ns,
-        wake_deadline_exceeded: out.wake_deadline_exceeded,
-        memory_incarnation: out.memory_incarnation,
-    })
+    Ok(out.into_wake(&record, &delivery, alerted))
 }
 
-/// Render the recall block that the next wake would inject for `st` using the shared assembler
-/// budgets and held-memory rules, without holding a `MemoryStore` across dense inference,
-/// granting receipts, or counting search hits.
-pub(crate) fn preview_recall_block(
+/// Structured output of a read-only recall preview, preserving selection identities,
+/// database incarnation, and recall outcome for post-inference publication validation.
+#[derive(Debug, Clone)]
+pub(crate) struct PreviewRecallResult {
+    pub block: String,
+    pub generation: u64,
+    pub recalled: Vec<i64>,
+    pub selected: Vec<her_memory::Hit>,
+    pub material_fit: MaterialFit,
+    pub memory_incarnation: Option<String>,
+    pub recall_path: her_memory::RecallPath,
+    pub ok: bool,
+}
+
+/// Render a read-only preview with the caller's already merged model view and original clock.
+pub(crate) fn preview_recall(
     context: &RuntimeContext,
     cfg: &Value,
     st: &Value,
     key: &str,
-) -> String {
-    let turn_store = crate::harness::TurnMemoryStore::new();
-    preview_recall_block_inner(context, cfg, st, key, Some(&turn_store))
-}
-
-fn preview_recall_block_inner(
-    context: &RuntimeContext,
-    cfg: &Value,
-    st: &Value,
-    key: &str,
-    recall_store: Option<&crate::harness::TurnMemoryStore>,
-) -> String {
+    started: std::time::Instant,
+) -> PreviewRecallResult {
     struct EmptyWakeSnapshot;
     impl WakeSnapshot for EmptyWakeSnapshot {
         fn fetch(&self, _key: &str, _token: &str, _turn_id: &str) -> Result<Option<Value>, String> {
@@ -2111,20 +2744,59 @@ fn preview_recall_block_inner(
         }
     }
     let conv = crate::conversation_state::Conversation::from_value(st).unwrap_or_default();
-    preview_wake(&WakePreviewRequest {
-        context,
-        cfg,
-        key,
-        reason: "atMention",
-        prebuilt: "",
-        conversation: Some(&conv),
-        include_token: false,
-        redact_model_view: true,
-        snapshot: &EmptyWakeSnapshot,
-        recall_store,
-    })
-    .map(|preview| preview.recall_block)
-    .unwrap_or_default()
+    let mut selected = Vec::new();
+    match preview_wake_within(
+        &WakePreviewRequest {
+            context,
+            cfg,
+            key,
+            reason: "atMention",
+            prebuilt: "",
+            conversation: Some(&conv),
+            include_token: false,
+            redact_model_view: true,
+            snapshot: &EmptyWakeSnapshot,
+            recall_store: None,
+        },
+        started,
+        WakeSource::RecallPreview(&mut selected),
+    ) {
+        Ok(preview) => {
+            selected.truncate(preview.recalled.len());
+            PreviewRecallResult {
+                block: preview.recall_block,
+                generation: preview.generation,
+                selected,
+                material_fit: preview.material_fit,
+                recalled: preview.recalled,
+                memory_incarnation: preview.memory_incarnation,
+                recall_path: preview.recall_path,
+                ok: true,
+            }
+        }
+        Err(error) => PreviewRecallResult {
+            block: String::new(),
+            generation: 0,
+            selected: Vec::new(),
+            material_fit: MaterialFit::default(),
+            recalled: Vec::new(),
+            memory_incarnation: None,
+            recall_path: classify_store_error(&error.into_message()),
+            ok: false,
+        },
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn preview_recall_block(
+    context: &RuntimeContext,
+    cfg: &Value,
+    st: &Value,
+    key: &str,
+) -> String {
+    let started = std::time::Instant::now();
+    let view = crate::model_view::with_blacklist_checked(context, cfg).unwrap();
+    preview_recall(context, &view, st, key, started).block
 }
 
 /// Count one use of each memory an accepted wake prompt carried.
@@ -2146,6 +2818,17 @@ pub(crate) fn record_recall_hits(context: &RuntimeContext, ids: &[i64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_plan_replacing_an_unassigned_persona_after_empty_confirmation_rotates() {
+        let mut state = json!({
+            "generation":1,"persona":null,"installed":{"generation":0},
+            "confirmedGeneration":1,"confirmedRecalled":[]
+        });
+        note_persona(&mut state, Some("next"));
+        assert_eq!(state["generation"], 2);
+        assert!(crate::briefing_delivery::plan(&state).full);
+    }
 
     fn defaults() -> Budgets { Budgets::from_cfg(&json!({})) }
 
@@ -2204,26 +2887,47 @@ mod tests {
 
     #[test]
     fn material_keeps_the_leading_items_that_fit_its_remaining_budget_and_item_cap() {
-        let items: Vec<String> = ["- [fact] 第一条", "- [fact] 第二条", "- [fact] 第三条"].map(String::from).to_vec();
-        let one = estimate_tokens(&items[0]);
-        let mut a = assemble(Vec::new(), &Budgets { material: one * 2, ..defaults() });
-        assert_eq!(a.material_fit(&items, 0), 2);
-        a.material_items = 1;
-        assert_eq!(a.material_fit(&items, 0), 1);
-        a.material_tokens = 0;
-        assert_eq!(a.material_fit(&items, 0), 0);
-    }
-
-    #[test]
-    fn material_fit_counts_the_recall_block_overhead_against_the_budget() {
-        let ten = "小".repeat(10);
-        let eleven = "小".repeat(11);
-        let items = vec![ten.clone()];
-        let a = assemble(Vec::new(), &Budgets { material: 17, ..defaults() });
-        assert_eq!(a.material_fit(&items, 7), 1, "overhead 7 + a 10-token item fits 17");
-        assert_eq!(a.material_fit(&[eleven], 7), 0, "overhead 7 + an 11-token item does not fit 17");
-        assert_eq!(a.material_fit(&items, 8), 0, "overhead 8 + a 10-token item does not fit 17");
-        assert_eq!(a.material_fit(&items, 18), 0, "an overhead above the budget fits nothing");
+        let (_root, context) = alert_fixture();
+        let cfg = json!({});
+        let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
+        for content in ["first", "second", "third"] {
+            crate::memory::write_memory(
+                &conn,
+                &crate::memory::MemoryInput {
+                    owner_type: "session",
+                    owner_id: "group:6",
+                    scope: "group",
+                    kind: "fact",
+                    subject: None,
+                    content,
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.5,
+                },
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let rows = store
+            .for_reader("group:6")
+            .visible_hits_by_ids(&[1, 2, 3], 1)
+            .unwrap();
+        let mut fit = MaterialFit {
+            items: 2,
+            tokens: 1000,
+            has_exact_history: true,
+        };
+        let two = fit.render(&rows, (0, &[]), &cfg);
+        assert_eq!(two.recalled, [1, 2]);
+        assert!(two.block.contains(crate::prompt::RECALL_FOOTER_EXACT));
+        fit.items = 3;
+        fit.tokens = estimate_tokens(&two.block);
+        assert_eq!(fit.render(&rows, (0, &[]), &cfg).recalled, [1, 2]);
+        fit.tokens -= 1;
+        assert_eq!(fit.render(&rows, (0, &[]), &cfg).recalled, [1]);
+        fit.tokens = 0;
+        assert!(fit.render(&rows, (0, &[]), &cfg).recalled.is_empty());
     }
 
     #[test]
@@ -2298,6 +3002,106 @@ mod tests {
         assert_eq!(alert_empty_with(scope, &cfg, "group:6", "sid-a", "epoch-2", 0, &empty, &notify), vec![Layer::Identity], "another epoch of the same session alerts again");
     }
 
+    thread_local! {
+        pub(super) static SHADOW_BASELINE: std::cell::Cell<
+            Option<fn(&Result<Vec<her_memory::Hit>, String>)>,
+        > = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn w2_wake_shadow_reuses_one_reader_for_an_independent_sparse_reference() {
+        use std::{cell::Cell, rc::Rc, sync::Arc};
+
+        let (_root, mut context) = alert_fixture();
+        let cfg = json!({"memory":{"enabled":true,"inject":{"relatedTopK":2}}});
+        let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
+        for (content, importance) in [
+            ("orchard compass lantern one", 0.0),
+            ("orchard compass lantern two", 1.0),
+        ] {
+            crate::memory::write_memory(
+                &conn,
+                &crate::memory::MemoryInput {
+                    owner_type: "session",
+                    owner_id: "group:6",
+                    scope: "group",
+                    kind: "fact",
+                    subject: None,
+                    content,
+                    tags: None,
+                    source: "fixture",
+                    importance,
+                },
+            )
+            .unwrap();
+        }
+        // Only the frozen reference time keeps the later, higher-ranked row visible.
+        conn.execute("UPDATE memory SET expires_at=101 WHERE id=2", [])
+            .unwrap();
+        drop(conn);
+        context.shadow = Some(Arc::new(crate::eval::shadow::ShadowCapture::new_for_test(
+            100,
+            false,
+            None,
+            None,
+            her_memory::RecallConfig {
+                max_items: 1,
+                ..Default::default()
+            },
+        )));
+        SHADOW_BASELINE.with(|slot| {
+            slot.set(Some(|baseline| {
+                let rows = baseline.as_ref().expect("reference scoring failed");
+                let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
+                assert_eq!(
+                    ids,
+                    [2, 1],
+                    "the reference must use the default depth and frozen clock"
+                );
+            }))
+        });
+        let opens = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&opens);
+        crate::memory::AFTER_WAKE_OPEN.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_, error| {
+                assert!(error.is_none(), "fixture must use an available store");
+                observed.set(observed.get() + 1);
+            }));
+        });
+        let started = Instant::now();
+        let candidate = build_chatonly_material(
+            &context,
+            &cfg,
+            "group:6",
+            "active",
+            &Default::default(),
+            &crate::chat::Prompt::from("orchard compass lantern"),
+            started,
+        );
+        let candidate = WakeRecallOutcome::finish_chatonly(&context, started, Ok(candidate));
+        crate::memory::AFTER_WAKE_OPEN.with(|hook| drop(hook.borrow_mut().take()));
+        assert!(
+            SHADOW_BASELINE.with(|slot| slot.take().is_none()),
+            "missing reference result"
+        );
+        assert_eq!(
+            candidate.recalled,
+            [2],
+            "the candidate must keep its own depth"
+        );
+        eprintln!(
+            "shadow reader opens={} candidate_ids={:?} reference_ids=[2,1] elapsed_ns={}",
+            opens.get(),
+            candidate.recalled,
+            candidate.wake_elapsed_ns
+        );
+        assert_eq!(
+            opens.get(),
+            1,
+            "reference scoring reopened the scoped store"
+        );
+    }
+
     #[test]
     fn w2_sql_deadline_expiry_on_wake_snapshot_falls_back_to_sparse_timeout() {
         let (_fix, context) = alert_fixture();
@@ -2317,23 +3121,68 @@ mod tests {
             "group:6",
             &crate::prompt::WakeRecallQuery::default(),
             &her_memory::RecallConfig::default(),
-            &[],
             5,
             None,
             None,
             (0, Vec::new()),
             Some(err_path),
-            5,
-            1000,
-            20,
-            &|items, _ovh| items.len(),
-            false,
-            std::time::Instant::now(),
-            expired,
+            MaterialFit {
+                items: 5,
+                tokens: 1000,
+                has_exact_history: false,
+            },
+            None,
+            None,
+            WakeClock::new(expired - WAKE_RECALL_BUDGET),
         );
         assert_eq!(outcome.recall_path, her_memory::RecallPath::SparseTimeout);
         assert!(outcome.recalled.is_empty());
         let _ = conv;
+    }
+
+    #[test]
+    fn missing_plan_cannot_admit_unverifiable_relationship_sections() {
+        let (_fixture, context) = alert_fixture();
+        let cfg = json!({"ownerQQ": 8808, "memory":{"enabled": true}});
+        let key = "private:8808";
+        let token = crate::social_state::ensure_or_rotate(&context, key, false).unwrap();
+        crate::memory::open_store(&context, &cfg)
+            .unwrap()
+            .correct_card_line("8808", key, None, "fixture orchard", Some("owner:console"))
+            .unwrap();
+        let request = WakeRequest {
+            context: &context,
+            cfg: &cfg,
+            key,
+            token: &token,
+            turn_id: "missing",
+            receipt_id: "missing",
+            sid: "missing",
+            alert_epoch: "missing",
+            reason: "private",
+            prebuilt: "",
+            include_token: false,
+            snapshot: &InMemoryWakeSnapshot::empty(),
+            memory_store: None,
+        };
+        let render = |source| {
+            prepare_wake(
+                &request,
+                crate::briefing_delivery::fresh(key, &token),
+                source,
+                None,
+                WakeClock::new(Instant::now()),
+            )
+            .unwrap()
+        };
+        let live = render(WakeSource::Live);
+        assert!(live.core.current.text.contains("*** orchard"));
+        assert!(!live.core.current.text.contains("fixture orchard"));
+        let failed = render(WakeSource::MissingPlan(
+            her_memory::RecallPath::SparseUnavailable,
+        ));
+        assert!(!failed.verified && failed.core.current.relationships.is_empty());
+        assert!(!failed.core.current.text.contains("orchard"));
     }
 
     #[test]
@@ -2357,16 +3206,17 @@ mod tests {
         let state = crate::conversation_state::ConversationState::for_runtime(&context);
 
         let h_store = crate::harness::store::Store::open(&context).unwrap();
-        let turn_store = crate::harness::TurnMemoryStore;
+        let started = std::time::Instant::now();
         let outcome = build_chatonly_material(
             &context,
             &cfg,
             key,
             "tok-ve",
             &state.read(key).unwrap().unwrap(),
-            &[""],
-            Some(&turn_store),
+            &crate::chat::Prompt::from(""),
+            started,
         );
+        let outcome = WakeRecallOutcome::finish_chatonly(&context, started, Ok(outcome));
         assert_eq!(outcome.recall_path, her_memory::RecallPath::VerifiedEmpty);
         assert_eq!(
             outcome.memory_incarnation.as_deref(),

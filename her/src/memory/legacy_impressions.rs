@@ -1,11 +1,11 @@
 //! One-time consolidation of scoped, identified traits from legacy social documents.
 
 use super::{
-    check_migration_stop, memory_db_exists, migration_permitted, open_for_runtime_unlocked,
-    open_read_only_for_runtime,
+    check_migration_stop, memory_db_exists, migration_permitted, open_existing_reader,
+    open_migration_writer, InitialStoreIdentity,
 };
 use crate::conversation_state::{self, canonical_member_id};
-use crate::runtime::{RuntimeArea, RuntimeContext};
+use crate::runtime::RuntimeContext;
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -208,7 +208,10 @@ pub(crate) fn read_ambiguity_fingerprints(
     if !memory_db_exists(context)? {
         return Ok(Vec::new());
     }
-    let conn = open_read_only_for_runtime(context)?;
+    read_ambiguities_on_conn(&open_existing_reader(context)?)
+}
+
+fn read_ambiguities_on_conn(conn: &Connection) -> Result<Vec<Vec<u8>>, String> {
     let has_table: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='legacy_member_ambiguities')",
@@ -263,14 +266,16 @@ pub(crate) fn merge_ambiguity_fingerprints_in_file(
     if fingerprints.is_empty() {
         return Ok(());
     }
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         staged_db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
             | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
             | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| "staged memory database open failed".to_string())?;
-    let mut conn = her_memory::prepare_connection(conn)?;
+    // Preserve the archive's schema and incarnation until normal migration
+    // preflight. This restore step owns only the ambiguity table.
+    super::read_db_incarnation_readonly(&conn)?;
     write_ambiguities_on_conn(&mut conn, fingerprints)?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
         .map_err(|_| "staged memory database checkpoint failed".to_string())?;
@@ -293,7 +298,7 @@ pub(crate) fn merge_ambiguity_fingerprints(
     if fingerprints.is_empty() {
         return Ok(());
     }
-    let mut conn = her_memory::prepare_connection(open_for_runtime_unlocked(context)?)?;
+    let mut conn = her_memory::prepare_connection(super::open_for_runtime_unlocked(context)?)?;
     write_ambiguities_on_conn(&mut conn, fingerprints)
 }
 
@@ -372,34 +377,59 @@ fn cleanup_with_exclusions(
 
 /// Keep restore excluded until the committed SQL rows and the conditional source cleanup agree.
 /// Do not hold the social gate across a memory write, nor a SQLite transaction during cleanup.
-pub(super) fn import(context: &RuntimeContext, stop: &AtomicBool) -> Result<bool, String> {
-    let _restore = crate::restore::writer_gate_shared(context)?;
+pub(super) fn import_with_identity(
+    context: &RuntimeContext,
+    stop: &AtomicBool,
+    expected: &InitialStoreIdentity,
+) -> Result<(bool, Option<String>), String> {
     let source = conversation_state::read_optional_document(context)?;
     if !has_entries(&source) {
-        return Ok(false);
+        return Ok((false, None));
     }
     let credentials = crate::harness::store::verbatim::Credentials::load(context)?;
-    let mut exclusions: HashSet<Vec<u8>> = read_ambiguity_fingerprints(context)?
-        .into_iter()
-        .collect();
+    // Loading registry settings may block. Verify the actual credential again
+    // under the social gate before publishing any cleanup.
+    let policy = if context.console_authority.is_some() {
+        let (policy, _) = conversation_state::PolicyRead::begin(context, std::time::Instant::now(), || {
+            context.load_console_proof_config().map_err(|e| (503, e.to_string()))
+        }).map_err(|(_, message)| message)?;
+        Some(policy)
+    } else {
+        None
+    };
+    let context = &context.without_read_retries();
+    let _restore = crate::restore::writer_gate_shared(context)?;
+    migration_permitted(context, stop)?;
+    if source != conversation_state::read_optional_document(context)? {
+        return Err("social state changed during legacy memory preflight".into());
+    }
+    let reader = expected.checked_reader(context)?;
+    let initially_absent = reader.is_none();
+    let mut exclusions: HashSet<Vec<u8>> = match reader {
+        Some(conn) => read_ambiguities_on_conn(&conn)?.into_iter().collect(),
+        None => HashSet::new(),
+    };
     let (members, new_conflicts) = collect_plan(&source, &exclusions, |t| {
         trait_is_clean(t, credentials.known(), &[], |orig| {
             credentials.mask(orig) == orig
         })
     });
     if members.is_empty() && new_conflicts.is_empty() {
-        return Ok(false);
+        return Ok((false, None));
     }
     migration_permitted(context, stop)?;
     let writes_traits = members.iter().any(|m| !m.traits.is_empty());
+    let mut observed_inc = None;
     if writes_traits || !new_conflicts.is_empty() {
-        let mut conn = her_memory::prepare_connection(open_for_runtime_unlocked(context)?)?;
+        let mut conn = open_migration_writer(context, initially_absent)?;
+        observed_inc = Some(her_memory::db_incarnation(&conn).map_err(|e| e.to_string())?);
         if !new_conflicts.is_empty() {
             migration_permitted(context, stop)?;
             write_ambiguities_on_conn(&mut conn, &new_conflicts)?;
             exclusions.extend(new_conflicts);
         }
         if writes_traits {
+            migration_permitted(context, stop)?;
             let migrator = her_memory::MemoryMigrator::new(&conn)
                 .map_err(|_| "memory migration unavailable")?;
             for member in &members {
@@ -412,21 +442,25 @@ pub(super) fn import(context: &RuntimeContext, stop: &AtomicBool) -> Result<bool
             }
         }
     }
-    // Lifecycle and restore checks read other stores. Under the social gate only touch
-    // the social document and the in-memory cancellation flag.
+    // Finish lifecycle checks before the nonwaiting publication step. Recheck
+    // the selected authority without opening settings under the social gate.
     if members.is_empty() {
-        return Ok(writes_traits);
+        return Ok((writes_traits, observed_inc));
     }
     migration_permitted(context, stop)?;
-    let _gate =
-        conversation_state::try_acquire(context).map_err(|_| "social state gate unavailable")?;
+    let gate = match policy {
+        Some(policy) => policy.try_finish(context)
+            .map_err(|(_, message)| message)?
+            .ok_or("social policy changed during legacy memory import")?,
+        None => conversation_state::try_acquire(context).map_err(|(_, message)| message)?,
+    };
     let mut latest = conversation_state::read_optional_document(context)?;
     if cleanup_with_exclusions(&mut latest, &members, &exclusions) {
         let bytes = serde_json::to_vec_pretty(&latest).map_err(|_| "cannot encode social state")?;
         check_migration_stop(stop)?;
-        context.write_atomic(RuntimeArea::Data, conversation_state::FILE, &bytes)?;
+        context.write_social_once(&gate, &bytes)?;
     }
-    Ok(writes_traits)
+    Ok((writes_traits, observed_inc))
 }
 
 #[cfg(test)]
@@ -438,6 +472,29 @@ mod tests {
     use crate::runtime::{RuntimeArea, RuntimeContext};
     use serde_json::{json, Value};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn r6_restore_merges_ambiguities_without_upgrading_the_archived_schema() {
+        let (_root, context) = isolated_fixture();
+        let staged = context.runtime_root().join("staged-memory.db");
+        let db = rusqlite::Connection::open(&staged).unwrap();
+        db.execute_batch("CREATE TABLE original(value TEXT); INSERT INTO original VALUES('pear');")
+            .unwrap();
+        drop(db);
+        super::merge_ambiguity_fingerprints_in_file(&staged, &[vec![1, 2, 3]]).unwrap();
+        let db = rusqlite::Connection::open(&staged).unwrap();
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 0);
+        let value: String = db.query_row("SELECT value FROM original", [], |r| r.get(0)).unwrap();
+        assert_eq!(value, "pear");
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM legacy_member_ambiguities", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        db.pragma_update(None, "user_version", her_memory::SCHEMA_VERSION + 1).unwrap();
+        drop(db);
+        assert!(super::merge_ambiguity_fingerprints_in_file(&staged, &[vec![4]]).is_err());
+    }
 
     fn migrate(context: &RuntimeContext) -> Result<(), String> {
         run_migration_once(context, &AtomicBool::new(false), None).map(|_| ())
@@ -572,6 +629,291 @@ mod tests {
         assert!(rows(&context)
             .iter()
             .all(|(_, _, content)| content == "first"));
+        assert_eq!(
+            context.read_social_state().unwrap()["conversations"]["group:101"]["memberImpressions"],
+            json!({})
+        );
+    }
+
+    fn pending_cleanup(context: &RuntimeContext) -> Value {
+        let source = json!({"conversations":{"group:101":{"memberImpressions":{
+            "1001":{"traits":["violet"]}
+        }}}});
+        save(context, &source);
+        source
+    }
+
+    fn assert_cleanup_resumes(context: &RuntimeContext, source: &Value) {
+        assert_eq!(&context.read_social_state().unwrap(), source);
+        let committed = rows(context);
+        assert_eq!(committed.len(), 1, "the import must already be durable");
+        for path in [
+            "locks/restore-writers.lock",
+            "locks/social-v2.lock",
+            "locks/authority.lock",
+        ] {
+            drop(
+                context
+                    .open_locked_file(RuntimeArea::Data, path)
+                    .expect("cleanup retained a gate"),
+            );
+        }
+        assert!(!std::fs::read_dir(context.data_dir())
+            .unwrap()
+            .map(Result::unwrap)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".social-v2.json.her-tmp.")));
+        migrate(context).unwrap();
+        assert_eq!(
+            rows(context),
+            committed,
+            "retry duplicated an imported trait"
+        );
+        assert_eq!(
+            context.read_social_state().unwrap()["conversations"]["group:101"]["memberImpressions"],
+            json!({})
+        );
+    }
+
+    #[test]
+    fn r6_cleanup_must_release_gates_after_one_authority_conflict() {
+        use std::{cell::Cell, rc::Rc};
+
+        let (_root, context) = isolated_fixture();
+        let source = pending_cleanup(&context);
+        let blocker = context
+            .open_locked_file(RuntimeArea::Data, "locks/authority.lock")
+            .unwrap();
+        let observed = Rc::new(Cell::new(false));
+        let attempted = Rc::clone(&observed);
+        // Disarm on the first actual WouldBlock. A queued retry would now succeed.
+        crate::runtime::ON_AUTHORITY_CONTENTION.set(Some(Box::new(move || {
+            attempted.set(true);
+            drop(blocker);
+        })));
+        let result = migrate(&context);
+        drop(crate::runtime::ON_AUTHORITY_CONTENTION.take());
+        assert!(
+            observed.get(),
+            "migration never encountered the held authority gate"
+        );
+        assert!(
+            result.is_err(),
+            "cleanup retried transport authority under social and restore gates"
+        );
+        assert_cleanup_resumes(&context, &source);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn r6_cleanup_does_not_retry_a_failed_replace_under_authority() {
+        use std::{cell::Cell, rc::Rc};
+
+        let (_root, context) = isolated_fixture();
+        let source = pending_cleanup(&context);
+        let count = Rc::new(Cell::new(0));
+        let attempts = Rc::clone(&count);
+        crate::guarded_file::STEP_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |stage| {
+                if stage == "leaf/replace" {
+                    attempts.set(attempts.get() + 1);
+                    if attempts.get() == 1 {
+                        return Err(std::io::Error::from_raw_os_error(32));
+                    }
+                }
+                Ok(())
+            }));
+        });
+        let result = migrate(&context);
+        crate::guarded_file::STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(
+            count.get(),
+            1,
+            "cleanup retried a Windows sharing conflict inside publication"
+        );
+        assert!(result.is_err());
+        assert_cleanup_resumes(&context, &source);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn r6_cleanup_defers_a_transient_post_stage_resolution_failure() {
+        use std::{cell::Cell, rc::Rc};
+
+        let (_root, context) = isolated_fixture();
+        let source = pending_cleanup(&context);
+        let staged = Rc::new(Cell::new(false));
+        let failed = Rc::new(Cell::new(false));
+        let arm = Rc::clone(&staged);
+        crate::guarded_file::STEP_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |stage| {
+                if stage == "temp/sync" {
+                    arm.set(true);
+                }
+                Ok(())
+            }));
+        });
+        let signal = Rc::clone(&failed);
+        crate::runtime::BEFORE_CANONICALIZE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |path| {
+                if path.ends_with("social-v2.json") && staged.replace(false) {
+                    signal.set(true);
+                    return Err(std::io::Error::from_raw_os_error(32));
+                }
+                Ok(())
+            }));
+        });
+        let result = migrate(&context);
+        crate::runtime::BEFORE_CANONICALIZE.with(|slot| *slot.borrow_mut() = None);
+        crate::guarded_file::STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert!(failed.get(), "the staged target recheck was not reached");
+        assert!(
+            result.is_err(),
+            "cleanup retried a post-stage resolution while holding gates"
+        );
+        assert_cleanup_resumes(&context, &source);
+    }
+
+    fn browser_cleanup_context(context: &mut RuntimeContext) {
+        use crate::console_auth;
+        let token = context.effective_console_token(&context.load_config().unwrap());
+        let id = [72; 32];
+        let port = 3999;
+        let last = crate::parity_clock::now_ms();
+        console_auth::seed_browser_session(context, port, &token, id, last).unwrap();
+        let token_digest = console_auth::credential_digest(&token);
+        let session = console_auth::admit_browser(
+            context,
+            &console_auth::canonical_origin(port),
+            Some(token_digest),
+            &[id],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        context.console_authority = Some(console_auth::ConsoleAuthority::Browser {
+            token_digest,
+            grant: session.proof,
+        });
+    }
+
+    #[test]
+    fn r6_cleanup_browser_preflight_does_not_hold_social_or_restore_while_waiting() {
+        use std::{cell::Cell, rc::Rc};
+        let (_root, mut context) = isolated_fixture();
+        pending_cleanup(&context);
+        browser_cleanup_context(&mut context);
+        let blocker = context.open_locked_file(RuntimeArea::Data, "locks/settings-store.lock").unwrap();
+        let probe = context.clone();
+        let contended = Rc::new(Cell::new(false));
+        let seen = contended.clone();
+        crate::runtime::ON_SETTINGS_CONTENTION.set(Some(Box::new(move || {
+            seen.set(true);
+            for path in ["locks/restore-writers.lock", "locks/social-v2.lock"] {
+                drop(probe.open_locked_file(RuntimeArea::Data, path).unwrap());
+            }
+            drop(blocker);
+        })));
+        let result = migrate(&context);
+        drop(crate::runtime::ON_SETTINGS_CONTENTION.take());
+        result.unwrap();
+        assert!(contended.get());
+    }
+
+    #[test]
+    fn r6_cleanup_browser_preflight_cannot_cross_a_completed_logout() {
+        use crate::conversation_state::PolicyRead;
+        let (_root, mut context) = isolated_fixture();
+        let other = context.clone();
+        browser_cleanup_context(&mut context);
+        let begin = || {
+            PolicyRead::begin(&context, std::time::Instant::now(), || {
+                context.load_console_proof_config().map_err(|e| (503, e.to_string()))
+            })
+        };
+        let (policy, _) = begin().unwrap();
+        crate::console_auth::auth_logout(&other, context.console_authority.as_ref()).unwrap();
+        assert!(policy.try_finish(&context).unwrap().is_none());
+        assert!(matches!(begin(), Err((401, _))));
+    }
+
+    #[test]
+    fn r6_cleanup_browser_reads_settings_before_restore_and_social() {
+        use std::{cell::Cell, rc::Rc};
+
+        let (_root, mut context) = isolated_fixture();
+        pending_cleanup(&context);
+        browser_cleanup_context(&mut context);
+        let probe = context.clone();
+        let held = Rc::new(Cell::new(false));
+        let busy = held.clone();
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_| {
+                for path in ["locks/restore-writers.lock", "locks/social-v2.lock"] {
+                    if probe.open_locked_file(RuntimeArea::Data, path).is_err() {
+                        busy.set(true);
+                    }
+                }
+                Ok(())
+            }));
+        });
+        let result = migrate(&context);
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
+        result.unwrap();
+        assert!(!held.get(), "browser cleanup opened settings under an outer gate");
+    }
+
+    #[test]
+    fn r6_cleanup_console_proof_reads_settings_outside_restore_and_social() {
+        use std::{cell::Cell, rc::Rc};
+
+        let (_root, mut context) = isolated_fixture();
+        pending_cleanup(&context);
+        crate::settings::apply(
+            &context,
+            "memory.inject.relatedTopK",
+            &json!(1),
+            "fixture",
+            "console",
+        )
+        .unwrap();
+        let probe = context.clone();
+        let token = context.load_config().unwrap()["consoleToken"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        context.console_authority = Some(crate::console_auth::ConsoleAuthority::Machine {
+            token_digest: crate::console_auth::credential_digest(&token),
+        });
+        let held = Rc::new(Cell::new(false));
+        let violation = Rc::clone(&held);
+        let reads = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&reads);
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_| {
+                observed.set(observed.get() + 1);
+                for path in ["locks/restore-writers.lock", "locks/social-v2.lock"] {
+                    if probe.open_locked_file(RuntimeArea::Data, path).is_err() {
+                        violation.set(true);
+                    }
+                }
+                Ok(())
+            }));
+        });
+        let result = migrate(&context);
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
+        result.unwrap();
+        assert!(
+            reads.get() >= 2,
+            "both credentials and console proof need fresh reads"
+        );
+        assert!(
+            !held.get(),
+            "console proof opened settings under restore or social during cleanup"
+        );
+        assert_eq!(rows(&context).len(), 1);
         assert_eq!(
             context.read_social_state().unwrap()["conversations"]["group:101"]["memberImpressions"],
             json!({})

@@ -36,6 +36,7 @@ impl ConsoleRig {
                 "consoleToken": CONSOLE_TOKEN,
                 "consolePort": port,
                 "ownerQQ": 7001,
+                "allow": { "groups": [7002], "private": [7001] },
                 "memory": {"enabled": true},
                 "backup": {}
             })

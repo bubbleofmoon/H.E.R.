@@ -53,6 +53,7 @@ struct FakeModel {
     calls: Mutex<Vec<CapturedModelRequest>>,
     next_failures: Mutex<VecDeque<(String, u16)>>,
     next_tool_calls: Mutex<VecDeque<Vec<(String, String, Value)>>>,
+    lookup_from_briefing: Mutex<Option<String>>,
     completed_turns: AtomicUsize,
     stop: Arc<AtomicBool>,
 }
@@ -63,6 +64,7 @@ impl FakeModel {
             calls: Mutex::new(Vec::new()),
             next_failures: Mutex::new(VecDeque::new()),
             next_tool_calls: Mutex::new(VecDeque::new()),
+            lookup_from_briefing: Mutex::new(None),
             completed_turns: AtomicUsize::new(0),
             stop,
         })
@@ -72,6 +74,7 @@ impl FakeModel {
         lock(&self.calls).clear();
         *lock(&self.next_failures) = failures.into();
         lock(&self.next_tool_calls).clear();
+        *lock(&self.lookup_from_briefing) = None;
         self.completed_turns.store(0, Ordering::SeqCst);
     }
 
@@ -98,36 +101,7 @@ fn write_sse_tool_calls(
     calls: &[(String, String, Value)],
     prompt_tokens: u64,
 ) {
-    let deltas: Vec<Value> = calls
-        .iter()
-        .enumerate()
-        .map(|(index, (id, name, args))| {
-            json!({
-                "index": index,
-                "id": id,
-                "type": "function",
-                "function": {"name": name, "arguments": args.to_string()}
-            })
-        })
-        .collect();
-    let chunk = json!({
-        "id": "fake-faithfulness-tc",
-        "object": "chat.completion.chunk",
-        "model": model,
-        "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": deltas}, "finish_reason": Value::Null}]
-    });
-    let done = json!({
-        "id": "fake-faithfulness-tc",
-        "object": "chat.completion.chunk",
-        "model": model,
-        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": 8,
-            "total_tokens": prompt_tokens + 8
-        }
-    });
-    let sse = format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+    let sse = model_fixture::tool_sse(model, calls, prompt_tokens);
     let _ = stream.write_all(
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse}"
@@ -175,6 +149,12 @@ fn model_connection(world: Arc<FakeModel>, mut stream: TcpStream) {
     let is_summary = captured.is_summary;
     let stream_ok = captured.matches_expected_stream();
     let model = captured.model.clone();
+    if !is_summary {
+        let planned = lock(&world.lookup_from_briefing).take();
+        if let Some(calls) = planned.and_then(|key| captured.history_calls(&key)) {
+            world.queue_tool_calls(calls);
+        }
+    }
     lock(&world.calls).push(captured);
     let fail_code = {
         let mut failures = lock(&world.next_failures);
@@ -555,7 +535,39 @@ impl Rig {
         );
     }
 
-    fn kill_candidate(&mut self) {
+    // The ledger can finish before the hub commits the inbound transition.
+    // Restart only after this original is complete in both stores. Otherwise
+    // the next scenario also exercises crash recovery and owner alerts.
+    fn stop_after_message(&mut self, key: &str, message_id: i64) {
+        let event = format!("{key}|message:{message_id}");
+        let open = |file: &str| {
+            let db = rusqlite::Connection::open_with_flags(
+                self.root.join("data").join(file),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db
+        };
+        let journal = open("inbound.db");
+        let ledger = open("conversations.db");
+        assert_eventually(
+            LONG,
+            Duration::from_millis(50),
+            || {
+                journal.query_row(
+                "SELECT EXISTS(SELECT 1 FROM inbound_events WHERE event_key=?1 AND stage='handled')",
+                [&event], |row| row.get::<_,bool>(0),
+            ).unwrap() && ledger.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turn_ledger_turns t WHERE t.key=?1
+                 AND t.state='completed' AND t.reason!='wakeReminder'
+                 AND EXISTS(SELECT 1 FROM json_each(t.inbound) WHERE value=?2))",
+                [key, &event], |row| row.get::<_,bool>(0),
+            ).unwrap()
+            },
+            || format!("expected a completed and handled original before restarting {event}"),
+        );
         drop(self.candidate.take());
     }
 
@@ -578,6 +590,69 @@ impl Rig {
             |r| r.get::<_, i64>(0),
         )
         .unwrap_or(0) as usize
+    }
+
+    // A silent reply alone schedules a wakeReminder. Close the original through
+    // the offered tool, then wait for the hub to consume its confirmation before
+    // admitting the next original. A reminder cannot satisfy the inbound join.
+    fn admit_gate1_original(&self, key: &str, event: Value, ordinal: usize) {
+        let inbound = format!("{key}|message:{}", event["message_id"].as_i64().unwrap());
+        let call_id = format!("gate1-close-{ordinal}");
+        self.model.queue_tool_calls(vec![(
+            call_id.clone(),
+            "qq_set_wake_config".into(),
+            json!({"key":key, "token":"", "config":{"mode":"active","infinite":true}}),
+        )]);
+        self.push_event(event);
+        assert_eventually(
+            LONG,
+            Duration::from_millis(50),
+            || {
+                if self.model.non_summary_calls().len() < 2 * ordinal
+                    || self.model.completed_turns.load(Ordering::SeqCst) < ordinal
+                    || self.ended_turns() < ordinal
+                {
+                    return false;
+                }
+                let db = rusqlite::Connection::open_with_flags(
+                    self.root.join("data/conversations.db"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )
+                .unwrap();
+                db.busy_timeout(Duration::from_secs(5)).unwrap();
+                let completed: bool = db
+                    .query_row(
+                        "SELECT EXISTS(
+                        SELECT 1 FROM turn_ledger_turns t JOIN tool_runs r ON r.turn_id=t.id
+                        WHERE t.key=?1 AND t.reason='private' AND t.state='completed'
+                          AND EXISTS(SELECT 1 FROM json_each(t.inbound) WHERE value=?2)
+                          AND r.call_id=?3 AND r.name='qq_set_wake_config' AND r.state='completed'
+                    )",
+                        rusqlite::params![key, inbound, call_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let state: Value = serde_json::from_slice(
+                    &fs::read(self.root.join("data/social-v2.json")).unwrap(),
+                )
+                .unwrap();
+                let conv = &state["conversations"][key];
+                completed
+                    && conv["wakeConfig"]["confirmedBy"] == "set_wake_config"
+                    && conv["wakeConfig"]["confirmedAt"].is_i64()
+                    && conv["closingSeenConfirmedAt"] == conv["wakeConfig"]["confirmedAt"]
+                    && conv["closingMisses"].as_u64().unwrap_or(0) == 0
+            },
+            || {
+                format!(
+                    "Gate 1 original {ordinal} did not close (calls={}, completed={}, ended={})",
+                    self.model.non_summary_calls().len(),
+                    self.model.completed_turns.load(Ordering::SeqCst),
+                    self.ended_turns()
+                )
+            },
+        );
     }
 
     fn wait_turns(&self, expected_non_summary_calls: usize, expected_ended: usize) {
@@ -1064,7 +1139,7 @@ fn run_e2e_scenario(
                 &first.text,
             ));
             rig.wait_turns(1, 1);
-            rig.kill_candidate();
+            rig.stop_after_message(&key, base_msg_id);
 
             let db = rig.root.join("data/conversations.db");
             let last_profile = || -> String {
@@ -1119,15 +1194,15 @@ fn run_e2e_scenario(
             );
             extras.compaction_alerted = true;
             extras.full_rebriefing_seen = rig.model.non_summary_calls().iter().any(|c| {
-                c.joined_text.contains("【简报 revision=")
-                    && c.joined_text.contains("generation=1】")
+                c.current_user.contains("【简报 revision=")
+                    && c.current_user.contains("generation=0】")
             });
         }
         ScenarioOperation::BudgetCompaction => {
             rig.start_and_connect();
             send_scenario_trigger(&rig, scenario, base_msg_id);
             rig.wait_turns(1, 1);
-            rig.kill_candidate();
+            rig.stop_after_message(&key, base_msg_id);
 
             append_seed_rounds_in_db(&rig, &key, scenario.filler_rounds.max(6));
             rig.model.clear_with_failures(Vec::new());
@@ -1149,7 +1224,7 @@ fn run_e2e_scenario(
             rig.start_and_connect();
             send_scenario_trigger(&rig, scenario, base_msg_id);
             rig.wait_turns(1, 1);
-            rig.kill_candidate();
+            rig.stop_after_message(&key, base_msg_id);
 
             append_seed_rounds_in_db(&rig, &key, scenario.filler_rounds.max(6));
             backdate_turns_in_db(&rig, scenario.idle_minutes.unwrap_or(10));
@@ -1568,167 +1643,102 @@ fn run_gate1_e2e_checks(
     let cfg = build_scenario_config(corpus, idle_scenario);
     let social_v2 = build_social_v2(corpus, idle_scenario, &key);
     let mut rig = Rig::new("gate1-e2e-multi-rot", cfg, social_v2, &key);
-    seed_persona_via_console(&rig, persona_name, core, compact, names, false);
+    let persona_id = seed_persona_via_console(&rig, persona_name, core, compact, names, false);
 
-    // Cycle 1: Turn 1 (captures rot1 verbatim) -> filler + backdate -> Turn 2 (rotation checkpoint 1)
+    // Both originals must already be in the first handover input. The
+    // rotation fixture uses the owner's private conversation, whose speaker
+    // on the model-facing history record is the bridge's private label.
+    assert_eq!(
+        idle_scenario.conversation_kind,
+        ConversationKind::PrivateOwner
+    );
     let rot1_text = "小鲸鱼 E2E多轮第一原文：周三晚上黑糖波波奶茶";
     let rot2_text = "小鲸鱼 E2E多轮第二原文：周五下午茶点草莓大福";
-    let push_rot_msg =
-        |rig: &Rig, msg_id: i64, user_id: i64, sender: &str, text: &str| match idle_scenario
-            .conversation_kind
-        {
-            ConversationKind::PrivateOwner => rig.push_event(private_message_event(
-                msg_id,
-                corpus.default_owner_id,
-                "管理员",
-                text,
-            )),
-            ConversationKind::Group => rig.push_event(group_mention_event(
-                idle_scenario.conversation_id,
-                msg_id,
-                user_id,
-                sender,
-                text,
-            )),
-        };
+    let incoming =
+        |id, text: &str| private_message_event(id, corpus.default_owner_id, "管理员", text);
+    let original_events = [incoming(61_001, rot1_text), incoming(61_002, rot2_text)];
+    let expected = original_events.each_ref().map(|event| {
+        json!({
+            "messageId": event["message_id"].to_string(),
+            "userId": event["user_id"].to_string(),
+            "sender": "私聊", "direction": "inbound",
+            "time": event["time"].as_i64().unwrap() * 1000,
+            "text": event["raw_message"],
+        })
+    });
+    checks.verbatim_eligible = expected.len();
     rig.start_and_connect();
-    push_rot_msg(&rig, 61_001, 1001, "阿青", rot1_text);
-    rig.wait_turns(1, 1);
-    rig.kill_candidate();
-
-    append_seed_rounds_in_db(&rig, &key, idle_scenario.filler_rounds.max(6));
-    backdate_turns_in_db(&rig, idle_scenario.idle_minutes.unwrap_or(10));
-    rig.model.clear_with_failures(Vec::new());
-
-    rig.start_and_connect();
-    push_rot_msg(&rig, 61_002, 1002, "小夏", rot2_text);
-    rig.wait_turns(1, 2);
-    rig.kill_candidate();
-
-    // Cycle 2: second rotation checkpoint, then live model executes history_lookup tool calls for both anchors.
-    append_seed_rounds_in_db(&rig, &key, idle_scenario.filler_rounds.max(6));
-    backdate_turns_in_db(&rig, idle_scenario.idle_minutes.unwrap_or(10));
-    rig.model.clear_with_failures(Vec::new());
-
-    let db = rusqlite::Connection::open(rig.root.join("data/conversations.db")).unwrap();
-    let mut stmt = db
-        .prepare(
-            "SELECT seq FROM verbatim_messages WHERE conversation=?1 AND text IN (?2, ?3) ORDER BY seq ASC",
-        )
-        .unwrap();
-    let seqs: Vec<i64> = stmt
-        .query_map(rusqlite::params![&key, rot1_text, rot2_text], |r| r.get(0))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect();
-    drop(stmt);
-    let rot_checkpoints: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM events WHERE kind='checkpoint' AND json_extract(payload,'$.purpose')='rotation'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    if rot_checkpoints < 1 {
-        checks.failure_reasons.push(format!(
-            "expected rotation checkpoint before 2nd cycle, got {rot_checkpoints}"
-        ));
+    for (i, event) in original_events.into_iter().enumerate() {
+        rig.admit_gate1_original(&key, event, i + 1);
     }
-    drop(db);
+    rig.stop_after_message(&key, 61_002);
 
-    if seqs.len() < 2 {
-        checks.failure_reasons.push(format!(
-            "expected 2 captured verbatim anchors, got {}",
-            seqs.len()
-        ));
-        return checks;
+    // The prompt asking for the exact words cannot receive them in its inline packet.
+    let config = rig.root.join("config/config.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    cfg["socialV2"]["context"]["inlineWakeMessages"] = json!(false);
+    fs::write(&config, cfg.to_string()).unwrap();
+    let mut calls = Vec::new();
+    for (i, event) in [
+        incoming(61_003, "小鲸鱼继续聊聊周末吧"),
+        incoming(61_004, "小鲸鱼帮我核对之前说过的原话"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let revision = model_fixture::rotation_persona(&persona_id, core, compact, i + 1);
+        let (status, saved) = rig.console("POST", "/api/personas/update", Some(&revision));
+        assert_eq!(status, 200, "create Gate 1 persona revision");
+        let (status, _) = rig.console(
+            "POST",
+            "/api/personas/approve",
+            Some(&json!({"id":persona_id,"version":saved["version"]})),
+        );
+        assert_eq!(status, 200, "activate Gate 1 persona revision");
+        append_seed_rounds_in_db(&rig, &key, idle_scenario.filler_rounds.max(6));
+        backdate_turns_in_db(&rig, idle_scenario.idle_minutes.unwrap_or(10));
+        rig.model.clear_with_failures(Vec::new());
+        if i == 1 {
+            *lock(&rig.model.lookup_from_briefing) = Some(key.clone());
+        }
+        rig.start_and_connect();
+        let message_id = event["message_id"].as_i64().unwrap();
+        rig.push_event(event);
+        rig.wait_turns(1, i + 3);
+        rig.stop_after_message(&key, message_id);
+        calls.extend(rig.model.all_calls());
+        if i == 0 {
+            assert!(
+                calls.iter().any(|c| {
+                    c.is_summary
+                        && c.joined_text.contains(rot1_text)
+                        && c.joined_text.contains(rot2_text)
+                }),
+                "both eligible originals must enter the first rotation summary input"
+            );
+        }
     }
-
-    rig.model.queue_tool_calls(vec![
-        (
-            "tc-rot1".into(),
-            "history_lookup".into(),
-            json!({"key": key, "token": "", "aroundSeq": seqs[0], "radius": 1}),
-        ),
-        (
-            "tc-rot2".into(),
-            "history_lookup".into(),
-            json!({"key": key, "token": "", "aroundSeq": seqs[1], "radius": 1}),
-        ),
-    ]);
-    rig.start_and_connect();
-    push_rot_msg(&rig, 61_003, 1001, "阿青", "小鲸鱼帮我核对之前说过的原话");
-    assert_eventually(
-        LONG,
-        Duration::from_millis(50),
-        || {
-            rig.model.non_summary_calls().len() >= 2
-                && rig.model.completed_turns.load(Ordering::SeqCst) >= 1
-                && rig.ended_turns() >= 3
-        },
-        || {
-            format!(
-            "expected >=2 non-summary calls (history_lookup + final), >=1 completion, >=3 ended turns (got calls={}, completed={}, ended={})",
-            rig.model.non_summary_calls().len(),
-            rig.model.completed_turns.load(Ordering::SeqCst),
-            rig.ended_turns()
-        )
-        },
-    );
-    rig.kill_candidate();
-
-    let all_calls = rig.model.all_calls();
-    let post_rot_checkpoints: i64 = rusqlite::Connection::open(rig.root.join("data/conversations.db"))
-        .unwrap()
-        .query_row(
-            "SELECT COUNT(*) FROM events WHERE kind='checkpoint' AND json_extract(payload,'$.purpose')='rotation'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    if post_rot_checkpoints < 2 {
-        checks.failure_reasons.push(format!(
-            "expected >=2 E2E rotation checkpoints, got {post_rot_checkpoints}"
-        ));
-    }
-    let unwrap_tool_packet = |raw: &str| -> Option<Value> {
-        let env: Value = serde_json::from_str(raw).ok()?;
-        if env.get("messages").is_some() {
-            Some(env)
-        } else {
-            env["content"][0]["text"]
-                .as_str()
-                .and_then(|s| serde_json::from_str(s).ok())
+    let seqs = match model_fixture::check_recovery(
+        &rig.root.join("data/conversations.db"),
+        &key,
+        &calls,
+        SUMMARY_MARKER,
+        expected,
+    ) {
+        Ok((pair, recovered)) => {
+            checks.verbatim_recovered = recovered;
+            if recovered != checks.verbatim_eligible {
+                checks
+                    .failure_reasons
+                    .push("live history_lookup did not reproduce both authorized originals".into());
+            }
+            pair
+        }
+        Err(error) => {
+            checks.failure_reasons.push(error);
+            return checks;
         }
     };
-    let followup_call = all_calls.iter().rev().find(|c| !c.is_summary);
-    for (call_id, expected_seq, expected_text) in [
-        ("tc-rot1", seqs[0], rot1_text),
-        ("tc-rot2", seqs[1], rot2_text),
-    ] {
-        checks.verbatim_eligible += 1;
-        let matched = followup_call.is_some_and(|c| {
-            c.tool_results
-                .iter()
-                .filter(|(id, _)| id == call_id)
-                .filter_map(|(_, raw)| unwrap_tool_packet(raw))
-                .any(|pkt| {
-                    pkt["messages"].as_array().is_some_and(|arr| {
-                        arr.iter().any(|m| {
-                            m["seq"].as_i64() == Some(expected_seq)
-                                && m["text"].as_str() == Some(expected_text)
-                        })
-                    })
-                })
-        });
-        if matched {
-            checks.verbatim_recovered += 1;
-        } else {
-            checks.failure_reasons.push(format!(
-                "live history_lookup {call_id} missing exact (seq={expected_seq}, text) in tool result"
-            ));
-        }
-    }
 
     // Clear gap control through real console endpoint on live rig -> subsequent live history_lookup must report cleared gap and NOT recover cleared rows.
     let (clr_status, clr_body) = http_json_call(
@@ -1767,22 +1777,22 @@ fn run_gate1_e2e_checks(
             json!({"key": key, "token": "", "aroundSeq": seqs[1], "radius": 1}),
         )]);
         rig.start_and_connect();
-        push_rot_msg(&rig, 61_004, 1001, "阿青", "清空后帮我再查一次刚刚那条原话");
+        rig.push_event(incoming(61_005, "清空后帮我再查一次刚刚那条原话"));
         assert_eventually(
             LONG,
             Duration::from_millis(50),
             || {
                 rig.model.non_summary_calls().len() >= 2
                     && rig.model.completed_turns.load(Ordering::SeqCst) >= 1
+                    && rig.ended_turns() >= 5
             },
             || "expected post-clear history_lookup follow-up call and completion".into(),
         );
-        rig.kill_candidate();
+        rig.stop_after_message(&key, 61_005);
         let post_calls = rig.model.non_summary_calls();
         let post_clear_pkt = post_calls
             .last()
-            .and_then(|c| c.tool_results.iter().find(|(id, _)| id == "tc-post-clear"))
-            .and_then(|(_, raw)| unwrap_tool_packet(raw));
+            .and_then(|c| c.history_packet("tc-post-clear"));
         let ok_post_clear = post_clear_pkt.as_ref().is_some_and(|pkt| {
             pkt["unavailable"] == Value::Bool(true)
                 && pkt["availability"]["cleared"] == Value::Bool(true)
@@ -1873,11 +1883,13 @@ fn run_gate1_e2e_checks(
         "E2E_MASKED_SPK",
         "E2E_ORACLE_SECRET 〔记录 #88–#99｜2026-12-15〕",
     );
-    let call_b = run_oracle_arm("gate1-e2e-oracle-b", "E2E_MASKED_ALT", "E2E_ORACLE_ALT");
+    let call_b = run_oracle_arm(
+        "gate1-e2e-oracle-b",
+        "E2E_MASKED_ALT",
+        "E2E_ORACLE_ALT 〔记录 #88–#99｜2026-12-15〕",
+    );
     let normalize_briefing = |s: &str| -> String {
-        s.replace(" 〔记录 #88–#99｜2026-12-15〕", "")
-            .replace("〔记录 #88–#99｜2026-12-15〕", "")
-            .lines()
+        s.lines()
             .filter(|l| {
                 !l.contains("【当前时间】")
                     && !l.contains("【简报 revision=")
@@ -1918,7 +1930,8 @@ fn run_gate1_e2e_checks(
     let norm_b = normalize_briefing(&call_b.joined_text);
     if call_a.joined_text.contains("E2E_ORACLE_SECRET")
         || call_a.joined_text.contains("E2E_MASKED_SPK")
-        || call_b.joined_text.contains("E2E_ORACLE_SECRET")
+        || call_b.joined_text.contains("E2E_ORACLE_ALT")
+        || call_b.joined_text.contains("E2E_MASKED_ALT")
         || norm_a != norm_b
     {
         let diff = norm_a

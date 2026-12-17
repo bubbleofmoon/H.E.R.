@@ -139,6 +139,26 @@ fn stored_row_sqlite(
     .optional()
 }
 
+/// A final model menu must distinguish inheritance from unreadable permission.
+/// Reuse the global settings transaction, including its original deadline.
+pub(super) fn submitted_voice_override(
+    conn: &Connection,
+    key: &str,
+) -> Result<Option<bool>, InspectError> {
+    if schema_version_checked(conn)? < 2 {
+        return Ok(None);
+    }
+    let key = canonical_conversation(key)
+        .ok_or_else(|| InspectError::Fatal(CONVERSATION_ERROR.to_string()))?;
+    let row = stored_row_sqlite(conn, &key, crate::settings::CONVERSATION_VOICE_TTS.key)
+        .map_err(InspectError::from_sqlite)?;
+    row.map(|(text, _)| {
+        serde_json::from_str::<bool>(&text)
+            .map_err(|_| InspectError::Fatal(STORAGE_ERROR.to_string()))
+    })
+    .transpose()
+}
+
 /// The stored text and revision of `key` for `conversation`, read in the caller's transaction.
 fn stored_row(
     conn: &Connection,

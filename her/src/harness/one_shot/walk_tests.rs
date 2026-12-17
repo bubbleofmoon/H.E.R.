@@ -287,14 +287,28 @@ fn digest_walk_empty_answers_retry_three_times_on_the_same_route_then_move_on() 
 
 #[test]
 fn digest_walk_stays_within_the_digest_timeout() {
-    // The first route fails late and the second never answers: the second gets only the time left.
-    let relay = Relay::start(vec![("model-a", after(500, Kind::Status(500, ""))), ("model-b", after(5000, Kind::Answer("[]")))]);
+    // Observe the actual request budgets. Recording the first failure also consumes the walk's time.
+    let relay = Relay::start(vec![
+        ("model-a", at_once(Kind::Status(500, ""))),
+        ("model-b", after(5000, Kind::Answer("[]"))),
+    ]);
     let fixture = Fixture::new("timeout", &relay, chain_of(&["a", "b"]));
+    let limit = Duration::from_secs(1);
     let begun = Instant::now();
-    assert_eq!(fixture.walk(Duration::from_millis(1000)).complete("system", "input"), Err(ModelError("timeout")));
+    let timeouts = routes::ONE_SHOT_TIMEOUTS.sync_scope(Default::default(), || {
+        assert_eq!(
+            fixture.walk(limit).complete("system", "input"),
+            Err(ModelError("timeout"))
+        );
+        routes::ONE_SHOT_TIMEOUTS.with(std::cell::RefCell::take)
+    });
     let took = begun.elapsed();
     assert!(took < Duration::from_millis(2500), "the walk took {took:?}, past its 2500 ms wall bound");
     assert_eq!(relay.asked(), ["model-a", "model-b"]);
+    assert!(
+        matches!(timeouts.as_slice(), [(0, a), (1, b)] if !b.is_zero() && b < a && *a <= limit),
+        "the second route must use only the remaining walk budget: {timeouts:?}"
+    );
     // The second request had only the time left: the walk's bound cut it, which is no route failure.
     assert_eq!(fixture.health(), ["a=failed", "b=unknown"]);
     // A route that never answers spends the whole bound: no later route is asked.

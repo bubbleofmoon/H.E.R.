@@ -22,7 +22,8 @@ use crate::loopback_http::{Deadlines, HttpError, HttpResponse, ResponseLimits};
 pub mod paired;
 
 const USAGE: &str = "\
-usage: her-cli eval shadow --runtime-root <root> --history <file.jsonl> [--persona <file.json>] [--thresholds <file.json>] [--turns <N=200>] [--private-target <N=80>] [--group-target <N=120>] [--spot-check-out <file.json>] [--paired --gold-labels <file.json> [--provenance <synthetic|private>] [--synthetic-fixture-embeddings <file.json>] [--replay-id <id>]] [--json]";
+usage: her-cli eval shadow --synthetic-score-checks --json
+       her-cli eval shadow --runtime-root <root> --history <file.jsonl> [--persona <file.json>] [--thresholds <file.json>] [--turns <N=200>] [--private-target <N=80>] [--group-target <N=120>] [--spot-check-out <file.json>] [--paired --gold-labels <file.json> [--provenance <synthetic|private>] [--synthetic-fixture-embeddings <file.json>] [--replay-id <id>]] [--json]";
 
 const DEFAULT_TURNS: usize = 200;
 const DEFAULT_PRIVATE_TARGET: usize = 80;
@@ -121,8 +122,9 @@ impl HistoryTurn {
     }
 }
 
-pub(super) struct DisposableShadowRoot {
+pub(crate) struct DisposableShadowRoot {
     pub(super) path: PathBuf,
+    retired: Option<mpsc::SyncSender<std::io::Result<()>>>,
 }
 
 impl DisposableShadowRoot {
@@ -133,24 +135,53 @@ impl DisposableShadowRoot {
             std::process::id()
         ));
         crate::install_root::check_development_path(&root)?;
-        fs::create_dir(&root)
-            .map_err(|e| format!("failed to create disposable shadow root: {e}"))?;
-        let canonical = fs::canonicalize(&root)
-            .map_err(|e| format!("failed to canonicalize disposable shadow root: {e}"))?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&root)
+            .map_err(|e| format!("failed to create disposable shadow root: {}", e.kind()))?;
+        let mut dir = Self {
+            path: root,
+            retired: None,
+        };
+        crate::guarded_fs::restrict_path(&dir.path, crate::guarded_fs::AclPolicy::OwnerOnly)
+            .map_err(|_| "shadow staging permissions unavailable")?;
+        let canonical = fs::canonicalize(&dir.path).map_err(|e| {
+            format!(
+                "failed to canonicalize disposable shadow root: {}",
+                e.kind()
+            )
+        })?;
         crate::install_root::check_development_path(&canonical)?;
-        Ok(Self { path: canonical })
+        dir.path = canonical;
+        Ok(dir)
     }
 }
 
 impl Drop for DisposableShadowRoot {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        let result = fs::remove_dir_all(&self.path);
+        if let Some(retired) = self.retired.take() {
+            if retired.send(result).is_err() {
+                crate::safe_eprintln!("[shadow] arm retired after the evaluator stopped waiting");
+            }
+        } else if let Err(error) = result {
+            crate::safe_eprintln!("[shadow] disposable root cleanup failed ({:?})", error.kind());
+        }
     }
 }
 
 /// Exclusive in-process capture sink bound to a disposable `RuntimeContext` for Shadow runs.
 /// No service, setting, or dependency URL can construct this sender; events drain per turn.
 pub(crate) struct ShadowCapture {
+    // Cached contexts need not hold an arm open. Only work which can
+    // outlive its Wake takes a strong reference, before dispatch.
+    root: Option<std::sync::Weak<DisposableShadowRoot>>,
     events: mpsc::Sender<ShadowEvent>,
     reference_now_ms: i64,
     pub(crate) allow_dense: bool,
@@ -171,8 +202,67 @@ impl std::fmt::Debug for ShadowCapture {
     }
 }
 
+/// Estimate the actual post-fit message parts and the offered function
+/// definitions. Keep the menu separate from the text used by identity checks.
+struct ShadowRequest {
+    text: String,
+    menu: String,
+    message_tokens: usize,
+    schema_tokens: usize,
+}
+
+impl ShadowRequest {
+    fn submitted(messages: &[genai::chat::ChatMessage], tools: &[genai::chat::Tool]) -> Self {
+        let menu = if tools.is_empty() {
+            String::new()
+        } else {
+            let definitions = tools
+                .iter()
+                .map(|tool| {
+                    serde_json::json!({
+                        "type": "function",
+                        "function": {
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parameters": tool.schema,
+                            "strict": tool.strict.unwrap_or(false),
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            serde_json::json!({"tools": definitions}).to_string()
+        };
+        let text = messages
+            .iter()
+            .filter_map(|m| m.content.joined_texts())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Self {
+            text,
+            message_tokens: crate::harness::budget::estimate(messages, true) as usize,
+            schema_tokens: crate::harness::budget::text_tokens(&menu) as usize,
+            menu,
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.message_tokens + self.schema_tokens
+    }
+
+    /// Count only a shared menu and the shared text prefix. Keep provider
+    /// cache usage unknown for these in-process observations.
+    fn repeated_prefix(&self, previous: &Self) -> usize {
+        if self.menu != previous.menu {
+            return 0;
+        }
+        let end = common_prefix_len_char_boundary(&previous.text, &self.text);
+        self.schema_tokens + crate::harness::budget::text_tokens(&self.text[..end]) as usize
+    }
+}
+
 enum ShadowEvent {
-    Model(String),
+    Model(ShadowRequest),
+    SubmittedMaterial(usize, Vec<i64>),
     QqSend,
     BaselineResult {
         query: String,
@@ -185,7 +275,7 @@ enum ShadowEvent {
         material_tokens: usize,
         recalled_count: usize,
     },
-    RecallFailed,
+    FailedRead(&'static str),
 }
 
 impl ShadowCapture {
@@ -199,6 +289,7 @@ impl ShadowCapture {
     ) -> Self {
         let (events, _rx) = mpsc::channel();
         Self {
+            root: None,
             events,
             reference_now_ms,
             allow_dense,
@@ -208,15 +299,36 @@ impl ShadowCapture {
         }
     }
 
+    pub(crate) fn reader_lease(
+        context: &RuntimeContext,
+    ) -> Result<Option<Arc<DisposableShadowRoot>>, &'static str> {
+        context
+            .shadow
+            .as_ref()
+            .and_then(|capture| capture.root.as_ref())
+            .map(|owner| owner.upgrade().ok_or("shadow arm has retired"))
+            .transpose()
+    }
+
     fn record(&self, event: ShadowEvent) {
         if self.events.send(event).is_err() {
             crate::safe_eprintln!("[shadow] capture receiver unavailable");
         }
     }
 
-    /// Record one captured model request payload JSON.
-    pub(crate) fn model_request(&self, messages: String) {
-        self.record(ShadowEvent::Model(messages));
+    pub(crate) fn model_request(
+        &self,
+        messages: &[genai::chat::ChatMessage],
+        tools: &[genai::chat::Tool],
+    ) {
+        self.record(ShadowEvent::Model(ShadowRequest::submitted(
+            messages, tools,
+        )));
+    }
+
+    /// Record the final post-filter Material cost and ordered IDs at actual submission.
+    pub(crate) fn submitted_material(&self, tokens: usize, ids: &[i64]) {
+        self.record(ShadowEvent::SubmittedMaterial(tokens, ids.to_vec()));
     }
 
     /// Record an outbound QQ send attempt.
@@ -224,9 +336,9 @@ impl ShadowCapture {
         self.record(ShadowEvent::QqSend);
     }
 
-    /// Record a Wake recall failure event.
-    pub(crate) fn recall_failed(&self) {
-        self.record(ShadowEvent::RecallFailed);
+    /// Only record a static stage name. The matching timing sample carries the outcome.
+    pub(crate) fn failed_read(&self, stage: &'static str) {
+        self.record(ShadowEvent::FailedRead(stage));
     }
 
     /// Record per-wake recall timing, overrun flag, path, material token cost, and recalled count.
@@ -293,15 +405,58 @@ impl crate::onebot::OneBotAdapter for ShadowCapture {
 }
 
 fn ensure_plain_file(path: &Path, label: &str) -> Result<PathBuf, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|_| format!("{label} file is unavailable: {}", path.display()))?;
+    let meta = fs::symlink_metadata(path).map_err(|_| format!("{label} file is unavailable"))?;
     if !meta.is_file() || crate::guarded_file::is_link(&meta) {
         return Err(format!("{label} must be an ordinary file (not a link)"));
     }
     fs::canonicalize(path).map_err(|_| format!("failed to canonicalize {label}"))
 }
 
-fn ensure_safe_output_path(path: &Path) -> Result<PathBuf, String> {
+fn normalize_path_for_containment(raw: &str) -> Result<String, String> {
+    let slash = raw.replace('\\', "/");
+    let lower = slash.to_ascii_lowercase();
+    if lower.starts_with("//?/unc/") || lower.starts_with("//./") {
+        return Err("refusing UNC or device output path".into());
+    }
+    let stripped = lower.strip_prefix("//?/").unwrap_or(&lower);
+    if stripped.starts_with("//") {
+        return Err("refusing UNC network output path".into());
+    }
+    let leading_slash = stripped.starts_with('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err("refusing parent-traversal output path".into());
+        }
+        segments.push(seg);
+    }
+    let joined = segments.join("/");
+    if leading_slash {
+        Ok(format!("/{joined}"))
+    } else {
+        Ok(joined)
+    }
+}
+
+pub(super) fn ensure_safe_output_path(path: &Path, root: &Path) -> Result<PathBuf, String> {
+    let path = ensure_spot_path_for_checkout(path, Path::new(env!("CARGO_MANIFEST_DIR")).parent())?;
+    let root = normalize_path_for_containment(&root.to_string_lossy())?;
+    let destination = normalize_path_for_containment(&path.to_string_lossy())?;
+    if let Some(relative) = destination.strip_prefix(&format!("{}/", root.trim_end_matches('/'))) {
+        if matches!(
+            relative.split('/').next(),
+            Some("data" | "config" | "resources" | "user" | "backups")
+        ) {
+            return Err("spot-check output cannot enter runtime input directories".into());
+        }
+    }
+    Ok(path)
+}
+
+fn ensure_spot_path_for_checkout(path: &Path, checkout: Option<&Path>) -> Result<PathBuf, String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -309,13 +464,126 @@ fn ensure_safe_output_path(path: &Path) -> Result<PathBuf, String> {
             .map_err(|e| format!("failed to resolve current directory: {e}"))?
             .join(path)
     };
-    crate::install_root::check_development_path(&abs)?;
-    Ok(abs)
+    if abs
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("refusing spot-check output path containing '..'".into());
+    }
+    let Some(file_name) = abs.file_name() else {
+        return Err("spot-check output path must name a file".into());
+    };
+    let parent = abs
+        .parent()
+        .ok_or("spot-check output path missing parent")?;
+
+    // Resolve deepest existing ancestor (rejecting symlinks/non-directories) BEFORE creating any dir.
+    let mut existing_ancestor = PathBuf::new();
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut reached_missing = false;
+    for comp in parent.components() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                return Err("refusing spot-check output path containing '..'".into());
+            }
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                existing_ancestor.push(comp);
+            }
+            std::path::Component::Normal(seg) => {
+                if reached_missing {
+                    missing_tail.push(seg.to_os_string());
+                    continue;
+                }
+                let next = existing_ancestor.join(seg);
+                match fs::symlink_metadata(&next) {
+                    Ok(meta) => {
+                        if crate::guarded_file::is_link(&meta) || !meta.is_dir() {
+                            return Err(
+                                "spot-check ancestor must be an ordinary directory (not a symlink)"
+                                    .into(),
+                            );
+                        }
+                        existing_ancestor = next;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        reached_missing = true;
+                        missing_tail.push(seg.to_os_string());
+                    }
+                    Err(err) => {
+                        return Err(format!("failed to inspect spot-check ancestor: {err}"));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut canonical_parent = fs::canonicalize(&existing_ancestor)
+        .map_err(|err| format!("failed to canonicalize spot-check ancestor: {err}"))?;
+    for seg in &missing_tail {
+        canonical_parent.push(seg);
+    }
+    let candidate = canonical_parent.join(file_name);
+
+    // Inputs can include any ordinary file outside the build checkout. Never
+    // accept a destination that could replace a source or an earlier sample.
+    match fs::symlink_metadata(&candidate) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Err("spot-check destination already exists".into()),
+        Err(_) => return Err("cannot verify spot-check destination".into()),
+    }
+
+    crate::install_root::check_development_path(&candidate)?;
+    her_memory::check_evidence_destination(&candidate)?;
+
+    // Refuse writing private spot-check samples inside the public repository checkout.
+    let checkout = checkout.ok_or("cannot identify checkout for private spot checks")?;
+    let repo_root =
+        fs::canonicalize(checkout).map_err(|_| "cannot verify checkout for private spot checks")?;
+    if !fs::metadata(&repo_root)
+        .map_err(|_| "cannot inspect checkout for private spot checks")?
+        .is_dir()
+    {
+        return Err("invalid checkout for private spot checks".into());
+    }
+    let repo_norm = normalize_path_for_containment(&repo_root.to_string_lossy())?;
+    let cand_norm = normalize_path_for_containment(&candidate.to_string_lossy())?;
+    if cand_norm == repo_norm || cand_norm.starts_with(&format!("{repo_norm}/")) {
+        return Err(
+            "refusing private spot-check destination inside public repository checkout".into(),
+        );
+    }
+
+    Ok(candidate)
+}
+
+/// Use an owner-only sibling from the first byte. Publish a new name atomically
+/// without replacing anything created between validation and the final link.
+fn write_spot_sample(out: &Path, root: &Path, payload: &str) -> Result<(), String> {
+    let recheck = || {
+        if ensure_safe_output_path(out, root)? != out {
+            return Err("private spot-check destination changed during evaluation".to_string());
+        }
+        Ok(())
+    };
+    recheck()?;
+    let parent = out.parent().ok_or("missing private spot-check parent")?;
+    crate::guarded_file::ensure_plain_directory(parent)
+        .map_err(|_| "cannot prepare private spot-check parent")?;
+    recheck()?;
+    let stage = crate::guarded_file::stage_with(out, &mut payload.as_bytes(), |temp| {
+        crate::guarded_fs::create_protected_file(temp, crate::guarded_fs::AclPolicy::OwnerOnly)
+    })
+    .map_err(|_| "cannot stage private spot-check sample")?;
+    recheck()?;
+    fs::hard_link(stage.temp(), out).map_err(|_| "cannot publish new private spot-check sample")?;
+    drop(stage);
+    crate::guarded_file::sync_parent(out)
+        .map_err(|_| "spot-check sample created but directory sync failed".into())
 }
 
 /// Validate immutable Slice 1a / Gate 1 / Shadow floors and parse exact decimal `maxWakeP95Ms`.
 pub(super) fn validate_immutable_shadow_floors(
-    thresholds_path: Option<&Path>,
     thresholds: &FaithfulnessThresholds,
     require_min_turns_200: bool,
 ) -> Result<(ShadowRunThresholds, u64), String> {
@@ -373,35 +641,30 @@ pub(super) fn validate_immutable_shadow_floors(
     if !gate.require_both_gold_cohorts {
         return Err("shadow eval refused relaxed requireBothGoldCohorts=false".into());
     }
-    if let Some(path) = thresholds_path {
-        let raw_text = fs::read_to_string(ensure_plain_file(path, "thresholds")?)
-            .map_err(|e| format!("failed to read thresholds file: {e}"))?;
-        let trimmed = raw_text.trim_start_matches('\u{feff}');
-        let raw_val: Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("invalid thresholds JSON: {e}"))?;
-        let Some(raw_obj) = raw_val.as_object() else {
-            return Err("shadow eval refused non-object thresholds JSON".into());
-        };
-        if raw_obj.contains_key("gate2") {
-            her_memory::gate2::load_gate2_thresholds_json(trimmed)?;
-        }
-        if let Some(tok) =
-            her_memory::gate2::extract_json_number_token(trimmed, &["shadowRun", "maxWakeP95Ms"])?
-        {
-            let raw_ns = her_memory::gate2::parse_decimal_ms_str_to_ns(&tok, "shadowRun.maxWakeP95Ms")?;
-            if raw_ns > paired::WAKE_BUDGET_MAX_NS {
-                return Err("shadow eval refused relaxed raw maxWakeP95Ms".into());
-            }
-        }
-        if raw_val
-            .pointer("/shadowRun/requireBothGoldCohorts")
-            .and_then(Value::as_bool)
-            == Some(false)
-        {
-            return Err("shadow eval refused raw requireBothGoldCohorts=false".into());
+    Ok((gate, max_wake_p95_ns))
+}
+
+/// Check the original decimal tokens and the typed fields from one file read.
+fn parse_custom_thresholds(trimmed: &str) -> Result<FaithfulnessThresholds, String> {
+    let raw_val: Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("invalid thresholds JSON: {e}"))?;
+    let Some(raw_obj) = raw_val.as_object() else {
+        return Err("shadow eval refused non-object thresholds JSON".into());
+    };
+    let parsed =
+        serde_json::from_str(trimmed).map_err(|e| format!("invalid thresholds JSON: {e}"))?;
+    if raw_obj.contains_key("gate2") {
+        her_memory::gate2::load_gate2_thresholds_json(trimmed)?;
+    }
+    if let Some(tok) =
+        her_memory::gate2::extract_json_number_token(trimmed, &["shadowRun", "maxWakeP95Ms"])?
+    {
+        let raw_ns = her_memory::gate2::parse_decimal_ms_str_to_ns(&tok, "shadowRun.maxWakeP95Ms")?;
+        if raw_ns > paired::WAKE_BUDGET_MAX_NS {
+            return Err("shadow eval refused relaxed raw maxWakeP95Ms".into());
         }
     }
-    Ok((gate, max_wake_p95_ns))
+    Ok(parsed)
 }
 
 fn load_thresholds(path: Option<&Path>) -> Result<FaithfulnessThresholds, String> {
@@ -410,8 +673,7 @@ fn load_thresholds(path: Option<&Path>) -> Result<FaithfulnessThresholds, String
             let resolved = ensure_plain_file(p, "thresholds")?;
             let raw = fs::read_to_string(&resolved)
                 .map_err(|e| format!("failed to read thresholds file: {e}"))?;
-            serde_json::from_str::<FaithfulnessThresholds>(raw.trim_start_matches('\u{feff}'))
-                .map_err(|e| format!("invalid thresholds JSON: {e}"))?
+            parse_custom_thresholds(raw.trim_start_matches('\u{feff}'))?
         }
         None => crate::faithfulness_eval::load_default_thresholds()?,
     };
@@ -449,21 +711,6 @@ fn load_persona_doc(path: Option<&Path>) -> Result<Value, String> {
         .ok_or_else(|| "persona JSON missing non-empty core".to_string())?;
     let _ = (name, core);
     Ok(doc)
-}
-
-fn allow_id_set(list: &Value) -> HashSet<String> {
-    list.as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| {
-                    v.as_i64()
-                        .map(|n| n.to_string())
-                        .or_else(|| v.as_str().map(|s| s.trim().to_string()))
-                        .filter(|s| !s.is_empty())
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn parse_sender(sender: &Value) -> Option<(String, String)> {
@@ -515,22 +762,19 @@ fn parse_mid(val: &Value) -> Option<String> {
         .or_else(|| val.as_i64().map(|n| n.to_string()))
 }
 
+fn read_history(history_path: &Path) -> Result<String, String> {
+    let resolved = ensure_plain_file(history_path, "history")?;
+    fs::read_to_string(resolved).map_err(|e| format!("failed to read history JSONL: {e}"))
+}
+
 fn parse_and_sample_history(
-    history_path: &Path,
+    raw: &str,
     cfg: &Value,
     turns_limit: usize,
     private_target: usize,
     group_target: usize,
 ) -> Result<(Vec<HistoryTurn>, usize), String> {
-    let resolved = ensure_plain_file(history_path, "history")?;
-    let raw = fs::read_to_string(&resolved)
-        .map_err(|e| format!("failed to read history JSONL: {e}"))?;
-
     let owner = crate::config::owner_id(cfg);
-    let allow_groups = allow_id_set(&cfg["allow"]["groups"]);
-    let deny_groups = allow_id_set(&cfg["deny"]["groups"]);
-    let allow_private = allow_id_set(&cfg["allow"]["private"]);
-    let deny_private = allow_id_set(&cfg["deny"]["private"]);
 
     let mut private_turns = Vec::new();
     let mut group_turns = Vec::new();
@@ -589,13 +833,11 @@ fn parse_and_sample_history(
         let time_ms = parse_time_ms(&rec["t"]).unwrap_or((line_idx as i64 + 1) * 1000);
         let mid = parse_mid(&rec["mid"]);
 
+        if !crate::social_state::inbound_admitted(cfg, conv) {
+            continue;
+        }
         if kind == "private" {
-            if deny_private.contains(conv_id) {
-                continue;
-            }
-            let allowed = owner.is_some_and(|id| id.as_i64().to_string() == conv_id)
-                || (owner.is_none() && (allow_private.is_empty() || allow_private.contains(conv_id)));
-            if !allowed {
+            if owner.is_some_and(|id| id.as_i64().to_string() != conv_id) {
                 continue;
             }
             private_turns.push(HistoryTurn {
@@ -609,12 +851,6 @@ fn parse_and_sample_history(
                 plain,
             });
         } else {
-            if deny_groups.contains(conv_id) {
-                continue;
-            }
-            if !allow_groups.is_empty() && !allow_groups.contains(conv_id) {
-                continue;
-            }
             group_turns.push(HistoryTurn {
                 line_idx,
                 mid,
@@ -667,6 +903,9 @@ fn prepare_disposable_config(source_cfg: &Value) -> Value {
     if let Some(obj) = cfg.as_object_mut() {
         obj.remove("backup");
         obj.remove("backups");
+        // Source binding was verified when loading the effective configuration.
+        // The disposable arm uses those values without mounting the source store.
+        obj.remove("settingsStoreRequired");
     }
     cfg["consoleToken"] = json!("shadow-console-token");
     cfg["alerts"] = json!({"hourlyCap": 1000, "keyWindowSecs": 1});
@@ -697,6 +936,22 @@ fn prepare_disposable_config(source_cfg: &Value) -> Value {
     cfg
 }
 
+fn optional_plain_source_file_with(
+    inspect: impl FnOnce(&Path) -> std::io::Result<fs::Metadata>,
+    path: &Path,
+    label: &str,
+) -> Result<Option<PathBuf>, String> {
+    match inspect(path) {
+        Ok(_) => ensure_plain_file(path, label).map(Some),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("failed to inspect shadow source {label}: {err}")),
+    }
+}
+
+fn optional_plain_source_file(path: &Path, label: &str) -> Result<Option<PathBuf>, String> {
+    optional_plain_source_file_with(|p| fs::symlink_metadata(p), path, label)
+}
+
 /// Capture a transactionally consistent immutable subset of source runtime `data/` files into
 /// `dst_root/data/` (using SQLite's online Backup API for `memory.db` without mutating `src_root`)
 /// so paired Shadow baseline and candidate arms start from identical database state.
@@ -708,35 +963,56 @@ pub(super) fn freeze_source_data_snapshot(src_root: &Path, dst_root: &Path) -> R
     }
     let canonical_src = fs::canonicalize(src_root)
         .map_err(|e| format!("failed to canonicalize shadow source root: {e}"))?;
+    // Freeze file-only filtering alongside the data. Each disposable runtime
+    // applies the same file overlay as a live turn, including blacklist-only views.
+    let name = "model-text-blacklist.json";
+    let policy = crate::runtime::resolve_contained_path(
+        &canonical_src,
+        "",
+        &format!("config/{name}"),
+        crate::runtime::PathIntent::ReadOptionalFile,
+    )
+    .map_err(|_| "invalid shadow blacklist path")?;
+    if let Some(items) = crate::model_view::offline_blacklist(&policy)? {
+        fs::create_dir_all(dst_root.join("config"))
+            .map_err(|_| "cannot stage shadow blacklist directory")?;
+        fs::write(
+            dst_root.join("config").join(name),
+            json!({"strip":items}).to_string(),
+        )
+        .map_err(|_| "cannot stage shadow blacklist")?;
+    }
+    let src_data = canonical_src.join("data");
+    match fs::symlink_metadata(&src_data) {
+        Ok(meta) => {
+            if !meta.is_dir() || crate::guarded_file::is_link(&meta) {
+                return Err(
+                    "shadow source data directory must be an ordinary directory (not a symlink)"
+                        .into(),
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("failed to inspect shadow source data dir: {err}")),
+    }
     fs::create_dir_all(dst_root.join("data"))
         .map_err(|e| format!("failed to create frozen shadow data dir: {e}"))?;
     for name in ["memory.db", "memory.db-wal", "memory.db-shm"] {
-        let src = canonical_src.join("data").join(name);
-        if fs::symlink_metadata(&src).is_ok() {
-            let _ = ensure_plain_file(&src, name)?;
-        }
+        let src = src_data.join(name);
+        let _ = optional_plain_source_file(&src, name)?;
     }
-    if let Some(ro_conn) = crate::memory::open_sqlite_read_only(&canonical_src, "data", "memory.db")? {
-        crate::backup::online_snapshot(
-            ro_conn,
-            &dst_root.join("data").join("memory.db"),
-            "shadow-memory",
-            &|| Ok(()),
-        )?;
-    }
-    let src_social = canonical_src.join("data").join("social-v2.json");
+    crate::backup::freeze_memory_source(&canonical_src, &dst_root.join("data").join("memory.db"))?;
+    let src_social = src_data.join("social-v2.json");
     let dst_social = dst_root.join("data").join("social-v2.json");
-    if fs::symlink_metadata(&src_social).is_ok() {
-        let plain = ensure_plain_file(&src_social, "social-v2.json")?;
+    if let Some(plain) = optional_plain_source_file(&src_social, "social-v2.json")? {
         fs::copy(&plain, &dst_social)
             .map_err(|e| format!("failed to copy social-v2.json for shadow run: {e}"))?;
     } else {
         fs::write(&dst_social, json!({"conversations": {}}).to_string())
             .map_err(|e| format!("failed to write shadow social-v2.json: {e}"))?;
     }
-    let src_initial = canonical_src.join("data").join("initial-prompts.json");
-    if fs::symlink_metadata(&src_initial).is_ok() {
-        let plain = ensure_plain_file(&src_initial, "initial-prompts.json")?;
+    let src_initial = src_data.join("initial-prompts.json");
+    if let Some(plain) = optional_plain_source_file(&src_initial, "initial-prompts.json")? {
         fs::copy(&plain, dst_root.join("data").join("initial-prompts.json"))
             .map_err(|e| format!("failed to copy initial-prompts.json for shadow run: {e}"))?;
     }
@@ -788,7 +1064,7 @@ fn stage_disposable_runtime(
     )
     .map_err(|e| format!("failed to write shadow identity.json: {e}"))?;
 
-    // Copy plain data/memory.db (+ -wal/-shm sidecars) and data/social-v2.json (never ONNX weights).
+    // Freeze committed SQLite state and plain social inputs without copying model weights.
     freeze_source_data_snapshot(src_root, dst_root)?;
 
     let ctx = RuntimeContext::from_root(dst_root).map_err(|e| e.to_string())?;
@@ -820,6 +1096,58 @@ fn stage_disposable_runtime(
     Ok((ctx, persona_name, compact, core))
 }
 
+/// Text matching alone cannot detect short, clipped or masked Material.
+/// Check every captured submission against the arm's reader and frozen clock.
+#[derive(Default)]
+struct SubmissionAudit {
+    rows: Vec<(String, Vec<i64>)>,
+    largest: usize,
+}
+
+impl SubmissionAudit {
+    /// Keep every submitted ID for scope checks, including attempts with
+    /// missing confirmation. Only confirmed IDs contribute to recall.
+    fn record(
+        &mut self,
+        conversation: &str,
+        submitted: Vec<(usize, Vec<i64>)>,
+        confirmed: Option<&[i64]>,
+    ) -> (Vec<usize>, bool) {
+        let matched = matches!(submitted.as_slice(), [(_, ids)] if confirmed == Some(ids.as_slice()));
+        let mut tokens = Vec::with_capacity(submitted.len());
+        for (cost, ids) in submitted {
+            tokens.push(cost);
+            self.largest = self.largest.max(ids.len());
+            if !ids.is_empty() {
+                self.rows.push((conversation.to_owned(), ids));
+            }
+        }
+        (tokens, matched)
+    }
+
+    fn inaccessible(&self, store: &her_memory::MemoryStore, now: i64) -> Result<usize, String> {
+        self.rows.iter().try_fold(0, |count, (key, ids)| {
+            Ok(count + inaccessible_material_count(store, key, ids, now)?)
+        })
+    }
+}
+
+fn inaccessible_material_count(
+    store: &her_memory::MemoryStore,
+    conversation: &str,
+    ids: &[i64],
+    now: i64,
+) -> Result<usize, String> {
+    let allowed = store
+        .for_reader(conversation)
+        .visible_hits_by_ids(ids, now)
+        .map_err(|_| "cannot verify shadow Material visibility")?;
+    Ok(ids
+        .iter()
+        .filter(|id| !allowed.iter().any(|hit| hit.id == **id))
+        .count())
+}
+
 fn collect_private_only_leaks(
     store: &her_memory::MemoryStore,
     group_turns: &[&HistoryTurn],
@@ -834,7 +1162,7 @@ fn collect_private_only_leaks(
 
     for (owner_id, scope, content) in &all_rows {
         let trimmed = content.trim();
-        if scope == "private" && owner_id.starts_with("private:") {
+        if scope == "private" || owner_id.starts_with("private:") {
             if trimmed.chars().filter(|c| !c.is_whitespace()).count() >= MIN_PRIVATE_SNIPPET_CHARS {
                 private_candidates.insert(trimmed.to_string());
             }
@@ -847,19 +1175,26 @@ fn collect_private_only_leaks(
         .list_people_cards(None)
         .map_err(|e| format!("failed to list migrated cards: {e}"))?;
     for card in &cards {
-        if let Ok(Some(detail)) = admin.person_card_detail(&card.person_id, &card.scope) {
-            if let Some(active) = &detail.active {
-                let has_private_ev = active
-                    .evidence
-                    .iter()
-                    .any(|ev| ev.superseded_by.is_none() && ev.scope == "private");
-                let summary = active.version.summary.trim();
-                if has_private_ev
-                    && summary.chars().filter(|c| !c.is_whitespace()).count()
-                        >= MIN_PRIVATE_SNIPPET_CHARS
-                {
-                    private_candidates.insert(summary.to_string());
-                }
+        let detail = admin
+            .person_card_detail(&card.person_id, &card.scope)
+            .map_err(|_| "cannot verify shadow card evidence")?
+            .ok_or("missing shadow card")?;
+        if card.active_version.is_some() && detail.active.is_none() {
+            return Err("cannot verify shadow active card version".into());
+        }
+        if let Some(active) = &detail.active {
+            let private = card.scope == "private"
+                || card.scope.starts_with("private:")
+                || active.evidence.iter().any(|ev| {
+                    ev.superseded_by.is_none()
+                        && (ev.scope == "private" || ev.conversation.starts_with("private:"))
+                });
+            let summary = active.version.summary.trim();
+            if private
+                && summary.chars().filter(|c| !c.is_whitespace()).count()
+                    >= MIN_PRIVATE_SNIPPET_CHARS
+            {
+                private_candidates.insert(summary.to_string());
             }
         }
     }
@@ -909,22 +1244,34 @@ fn write_turn_social_state(
     turn: &HistoryTurn,
     seq: i64,
     prev_recent: &[Value],
+    full_text_cap: i64,
 ) -> Result<Value, String> {
-    let msg = json!({
+    let (text, plain, tail) = crate::inbound_text::stored_texts(&turn.plain, &turn.plain);
+    let mut msg = json!({
         "seq": seq,
-        "sender": turn.sender_name,
+        "sender": if turn.is_private { "私聊" } else { turn.sender_name.as_str() },
         "userId": turn.sender_id,
-        "text": turn.plain,
-        "plain": turn.plain,
+        "text": text,
+        "plain": plain,
+        "tail": tail,
         "time": turn.time_ms,
         "isSelf": false
     });
+    let mut recent = prev_recent.to_vec();
+    if let Some((full, units)) = crate::inbound_text::stored_full_text(&turn.plain, full_text_cap) {
+        msg["fullText"] = json!(full);
+        msg["textChars"] = json!(units);
+        msg["textTruncated"] = json!(true);
+        // Just as at live admission, only the matching recent row retains
+        // the longer body. The unread copy contains its preview and length.
+        recent.push(msg.clone());
+    }
     let current = UnreadMessage::from_value(&msg).ok_or("invalid shadow message")?;
     ConversationState::for_runtime(ctx)
         .update_or_init(key, |conv| {
             // The copied snapshot may have unrelated unread messages. Replay one input at a time.
             conv.push_unread(current, 1);
-            conv.set_field("recentMessages", json!(prev_recent));
+            conv.set_field("recentMessages", json!(recent));
             conv.wake_lifecycle_mut().set_bootstrap_sent(true);
             conv.set_field("lastUnreadSeq", json!(seq));
             conv.set_field("lastReadThroughSeq", json!(seq - 1));
@@ -1001,15 +1348,21 @@ fn score_shadow_report(
     report
 }
 
-/// Configuration for executing one paired Shadow arm against a staged runtime root.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArmMode {
+    Single,
+    Baseline,
+    Candidate,
+}
+
+/// Configuration for executing one Shadow arm against a staged runtime root.
 pub(super) struct ArmSpec<'a> {
     pub(super) runtime_root: &'a Path,
-    pub(super) eval_root: &'a Path,
     pub(super) selected_turns: &'a [HistoryTurn],
     pub(super) disposable_cfg: &'a Value,
     pub(super) persona_doc: &'a Value,
-    pub(super) allow_dense: bool,
-    pub(super) dense_model: Option<her_memory::DenseModel>,
+    pub(super) mode: ArmMode,
+    pub(super) synthetic_model: Option<her_memory::DenseModel>,
     pub(super) model_resources: Option<Arc<dyn her_memory::ModelResources>>,
     pub(super) recall_config: her_memory::RecallConfig,
     pub(super) capture_spot_checks: bool,
@@ -1021,14 +1374,16 @@ pub(super) struct PairedTurnRecord {
     pub(super) turn_key: String,
     pub(super) conv: String,
     pub(super) deferred: bool,
+    pub(super) gap: Option<&'static str>,
     pub(super) recalled_ids: Vec<i64>,
     pub(super) wake_elapsed_ns: Option<u64>,
     pub(super) wake_deadline_exceeded: bool,
     pub(super) recall_path: Option<her_memory::RecallPath>,
     /// Additional Wake telemetry samples from re-assembly within the same turn (preserving every overrun).
     pub(super) extra_wake_latencies: Vec<(u64, bool, her_memory::RecallPath)>,
-    pub(super) material_tokens: usize,
+    pub(super) material_tokens: Vec<usize>,
     pub(super) prompt_tokens: usize,
+    pub(super) tool_schema_tokens: usize,
     pub(super) repeated_prefix_tokens: usize,
     pub(super) observed_input_tokens: Option<u64>,
     pub(super) observed_cached_input_tokens: Option<u64>,
@@ -1059,6 +1414,10 @@ pub(super) struct ShadowArmRun {
     pub(super) turns: Vec<PairedTurnRecord>,
 }
 
+fn count_duplicate_recalls(seen: &mut HashSet<i64>, delivered: &[i64]) -> usize {
+    delivered.iter().filter(|&&id| !seen.insert(id)).count()
+}
+
 fn common_prefix_len_char_boundary(a: &str, b: &str) -> usize {
     a.char_indices()
         .zip(b.chars())
@@ -1068,16 +1427,44 @@ fn common_prefix_len_char_boundary(a: &str, b: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Stage an isolated runtime directory for one arm, run optional dense backfill/migration,
-/// execute every selected turn, and return collected telemetry and invariant counts.
+/// A timed-out Wake never joins optional work. The offline evaluator
+/// separately waits for this arm's final reader and cleanup, even on error.
+fn with_arm_root<T>(
+    work: impl FnOnce(Arc<DisposableShadowRoot>) -> Result<T, String>,
+) -> Result<T, String> {
+    let (notify, retired) = mpsc::sync_channel(1);
+    let mut directory = DisposableShadowRoot::create()?;
+    directory.retired = Some(notify);
+    let owner = Arc::new(directory);
+    let outcome = work(owner.clone());
+    drop(owner);
+    let failure = match retired.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(Ok(())) => return outcome,
+        Ok(Err(_)) => "disposable shadow root cleanup failed",
+        Err(_) => "shadow arm reader retirement unconfirmed",
+    };
+    Err(match outcome {
+        Ok(_) => failure.to_owned(),
+        Err(error) => format!("{error}. {failure}"),
+    })
+}
+
 pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
+    with_arm_root(|root| run_arm_in_root(spec, root))
+}
+
+/// Stage and evaluate one isolated arm, including optional dense migration.
+fn run_arm_in_root(
+    spec: ArmSpec<'_>,
+    root: Arc<DisposableShadowRoot>,
+) -> Result<ShadowArmRun, String> {
     let runtime_root = spec.runtime_root.to_path_buf();
-    let eval_root = spec.eval_root.to_path_buf();
     let selected_turns = spec.selected_turns.to_vec();
     let disposable_cfg = spec.disposable_cfg.clone();
     let persona_doc = spec.persona_doc.clone();
-    let allow_dense = spec.allow_dense;
-    let dense_model = spec.dense_model;
+    let mode = spec.mode;
+    let allow_dense = mode == ArmMode::Candidate;
+    let dense_model = spec.synthetic_model;
     let model_resources = spec.model_resources;
     let recall_config = spec.recall_config;
     let capture_spot_checks = spec.capture_spot_checks;
@@ -1085,7 +1472,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
     crate::harness::routes::block_on_shared(async move {
         let (mut ctx, persona_name, compact, core) = stage_disposable_runtime(
             &runtime_root,
-            &eval_root,
+            &root.path,
             &disposable_cfg,
             &persona_doc,
         )?;
@@ -1094,6 +1481,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
         let (events, receiver) = mpsc::channel();
         // Freeze the recency clock to the end of the sample for both rankings.
         ctx.shadow = Some(Arc::new(ShadowCapture {
+            root: Some(Arc::downgrade(&root)),
             events,
             reference_now_ms,
             allow_dense,
@@ -1102,24 +1490,34 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
             recall_config,
         }));
 
+        if ctx.shadow.as_ref().is_some_and(|capture| capture.dense_model.is_some())
+            && crate::memory::db_exists_for_runtime(&ctx)?
+        {
+            // The fixture loader has E5's dimensions and model fingerprint.
+            // Passage vectors from another encoder cannot score this fixture.
+            // Only the candidate's disposable copy is writable here.
+            let store = crate::memory::open_store(&ctx, &disposable_cfg)?;
+            store.conn().execute("DELETE FROM memory_embedding_cache", [])
+                .map_err(|_| "unable to isolate synthetic passage embeddings")?;
+        }
         // Run background migration on the disposable copy of memory.db.
         let stop = AtomicBool::new(false);
         let mig_status = crate::memory::run_migration_once(&ctx, &stop, None)?;
 
-        let owner_key =
-            crate::config::owner_id(&disposable_cfg).map(|id| format!("private:{}", id.as_i64()));
+        let owner = crate::config::owner_id(&disposable_cfg);
+        let owner_key = owner.as_ref().map(|id| format!("private:{}", id.as_i64()));
         let source_has_owner_initial = match owner_key.as_deref() {
             Some(owner_priv_key) => {
                 let src_initial = runtime_root.join("data").join("initial-prompts.json");
-                if fs::symlink_metadata(&src_initial).is_ok() {
-                    let plain = ensure_plain_file(&src_initial, "initial-prompts.json")?;
+                if let Some(plain) =
+                    optional_plain_source_file(&src_initial, "initial-prompts.json")?
+                {
                     let raw = fs::read_to_string(&plain)
                         .map_err(|e| format!("failed to read source initial-prompts.json: {e}"))?;
                     let body = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-                    serde_json::from_str::<Value>(body)
-                        .ok()
-                        .and_then(|v| v.as_object().cloned())
-                        .is_some_and(|map| {
+                    let prompts = serde_json::from_str::<Value>(body)
+                        .map_err(|_| "invalid source initial-prompts.json")?;
+                    prompts.as_object().is_some_and(|map| {
                             map.iter().any(|(k, v)| {
                                 crate::initial_prompts::canonical_key(k).as_deref()
                                     == Some(owner_priv_key)
@@ -1150,14 +1548,13 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                 .map_err(|e| format!("failed to count migrated cards: {e}"))?
                 .len();
 
-            let owner_has_card = match owner_key.as_deref() {
-                Some(owner_priv_key) => store
-                    .admin()
-                    .list_people_cards(Some(owner_priv_key))
+            let owner_has_card = match (owner.as_ref(), owner_key.as_deref()) {
+                (Some(id), Some(key)) => store
+                    .for_reader(key)
+                    .visible_card_for_person(id.as_str(), Some(key))
                     .map_err(|e| format!("failed to inspect owner card: {e}"))?
-                    .iter()
-                    .any(|c| c.active_version.is_some()),
-                None => false,
+                    .is_some(),
+                _ => false,
             };
 
             let group_turns_ref: Vec<&HistoryTurn> =
@@ -1185,7 +1582,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
         let mut seqs: BTreeMap<String, i64> = BTreeMap::new();
         let mut recents: HashMap<String, Vec<Value>> = HashMap::new();
         let mut gen_seen_ids: HashMap<(String, u64), HashSet<i64>> = HashMap::new();
-        let mut prev_req_by_conv: HashMap<(String, String), String> = HashMap::new();
+        let mut prev_req_by_conv: HashMap<(String, String), ShadowRequest> = HashMap::new();
 
         let mut private_turns = 0usize;
         let mut group_turns = 0usize;
@@ -1194,7 +1591,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
         let mut identity_drops = 0usize;
         let mut unexpected_deferrals = 0usize;
         let mut duplicate_recalls_per_gen = 0usize;
-        let mut max_recalled_items_seen = 0usize;
+        let mut audit_submissions = SubmissionAudit::default();
         let mut slice1_hit_turns = 0usize;
         let mut slice1_total_hits = 0usize;
         let mut candidate_hit_turns = 0usize;
@@ -1205,6 +1602,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
         let mut spot_checks: Vec<SpotCheckSample> = Vec::new();
         let mut paired_turns = Vec::with_capacity(selected_turns.len());
 
+        let full_text_cap = crate::inbound_text::full_text_cap(&disposable_cfg);
         for turn in &selected_turns {
             if turn.is_private {
                 private_turns += 1;
@@ -1226,7 +1624,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                 *entry
             };
             let recent_list = recents.entry(turn.conv.clone()).or_default();
-            let msg_val = write_turn_social_state(&ctx, &turn.conv, turn, seq, recent_list)?;
+            let msg_val = write_turn_social_state(&ctx, &turn.conv, turn, seq, recent_list, full_text_cap)?;
 
             let (prev_gen, prev_recalled) = read_wake_briefing_state(&ctx, &turn.conv, &token, None)?;
             let reason = if turn.is_private {
@@ -1273,10 +1671,13 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
             let mut captured = Vec::new();
             let mut baseline_result = None;
             let mut wake_tels = Vec::new();
+            let mut failed_stage = None;
+            let mut submitted = Vec::new();
             for event in receiver.try_iter() {
                 match event {
                     ShadowEvent::QqSend => qq_sends += 1,
-                    ShadowEvent::Model(text) => captured.push(text),
+                    ShadowEvent::Model(request) => captured.push(request),
+                    ShadowEvent::SubmittedMaterial(tokens, ids) => submitted.push((tokens, ids)),
                     ShadowEvent::BaselineResult { query, hits } => {
                         baseline_result = Some((query, hits));
                     }
@@ -1287,6 +1688,23 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                         material_tokens,
                         recalled_count,
                     } => {
+                        let stage = failed_stage.take();
+                        if matches!(recall_path, her_memory::RecallPath::SparseTimeout | her_memory::RecallPath::SparseUnavailable) {
+                            let arm = if allow_dense { "hybrid" } else { "sparse" };
+                            let stage = stage.unwrap_or(if deadline_exceeded { "handoff" } else { "selection" });
+                            let failure = format!(
+                                "shadow recall failed on {arm} turn {turns_replayed} at {stage} ({recall_path:?}, {elapsed_ns} ns, overrun={deadline_exceeded})"
+                            );
+                            // Paired scoring retains each failed read as a failed measurement.
+                            if mode == ArmMode::Single {
+                                return Err(failure);
+                            }
+                            crate::safe_eprintln!("{failure}");
+                        }
+                        #[cfg(test)]
+                        if turns_replayed.is_multiple_of(40) || elapsed_ns >= 100_000_000 {
+                            eprintln!("shadow hybrid={allow_dense} turn={turns_replayed} elapsed_ns={elapsed_ns} path={recall_path:?}");
+                        }
                         wake_tels.push((
                             elapsed_ns,
                             deadline_exceeded,
@@ -1295,78 +1713,62 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                             recalled_count,
                         ));
                     }
-                    ShadowEvent::RecallFailed => return Err("shadow recall failed".into()),
+                    ShadowEvent::FailedRead(stage) => failed_stage = Some(stage),
                 }
             }
-            if is_deferred {
-                let first_tel = wake_tels.first().cloned();
-                let material_tokens = wake_tels.last().map_or(0, |(_, _, _, mt, _)| *mt);
-                let extra_wake_latencies = wake_tels
-                    .into_iter()
-                    .skip(1)
-                    .map(|(ns, exc, rp, _, _)| (ns, exc, rp))
-                    .collect();
-                let (elapsed_ns, deadline_exceeded, recall_path) = match first_tel {
-                    Some((ns, exc, rp, _, _)) => (Some(ns), exc, Some(rp)),
-                    None => (None, false, None),
-                };
-                paired_turns.push(PairedTurnRecord {
-                    turn_key: turn.turn_key(),
-                    conv: turn.conv.clone(),
-                    deferred: true,
-                    recalled_ids: Vec::new(),
-                    wake_elapsed_ns: elapsed_ns,
-                    wake_deadline_exceeded: deadline_exceeded,
-                    recall_path,
-                    extra_wake_latencies,
-                    material_tokens,
-                    prompt_tokens: 0,
-                    repeated_prefix_tokens: 0,
-                    observed_input_tokens: None,
-                    observed_cached_input_tokens: None,
-                    observed_output_tokens: None,
-                });
-                recent_list.push(msg_val);
-                if recent_list.len() > 4 {
-                    let drop_n = recent_list.len() - 4;
-                    recent_list.drain(..drop_n);
+            // A worker drained after the deadline can report its stage after the timeout.
+            let wake_path = wake_tels.last().map(|sample| &sample.2);
+            let failed_read = matches!(
+                wake_path,
+                Some(her_memory::RecallPath::SparseTimeout | her_memory::RecallPath::SparseUnavailable)
+            );
+            let mut gap = None;
+            if let Some(stage) = failed_stage {
+                if !failed_read {
+                    if mode == ArmMode::Single {
+                        return Err("shadow read failed without a matching timing sample".into());
+                    }
+                    gap = Some("missing read timing");
                 }
-                continue;
+                crate::safe_eprintln!("shadow Wake on turn {turns_replayed} failed at {stage}");
             }
-            if captured.is_empty() || !out.is_completed() || out.admitted_token.as_deref() != Some(&token) {
-                return Err("missing completed shadow turn or model request".into());
+            let completed = !captured.is_empty() && out.is_completed()
+                && out.admitted_token.as_deref() == Some(&token);
+            if !is_deferred && !completed {
+                if mode == ArmMode::Single {
+                    return Err("missing completed shadow turn or model request".into());
+                }
+                gap = Some("incomplete turn");
             }
-            let wake_path = wake_tels.last().map(|t| t.2.clone());
-            let (query, slice1_hits) = match baseline_result {
-                Some((q, Ok(rows))) => (q, rows),
-                Some((_, Err(err))) => return Err(err),
+            let sparse_reference = match baseline_result {
+                Some((q, Ok(rows))) => Some((q, rows)),
+                Some((_, Err(err))) if failed_read => {
+                    // The independent read uses the same deadline. Keep its absence
+                    // distinct from an empty result and retain the failed timing.
+                    crate::safe_eprintln!("shadow failed Wake on turn {turns_replayed} lost sparse reference: {err}");
+                    None
+                }
+                None if failed_read || is_deferred => None,
                 None if matches!(wake_path, Some(her_memory::RecallPath::VerifiedEmpty)) => {
-                    (String::new(), Vec::new())
+                    Some((String::new(), Vec::new()))
                 }
+                _ if mode != ArmMode::Single => {
+                    gap.get_or_insert("missing reference");
+                    None
+                }
+                Some((_, Err(err))) => return Err(err),
                 None => return Err("missing sparse shadow reference".into()),
             };
             in_process_model_requests += captured.len();
-            let prompt_tokens: usize = captured
-                .iter()
-                .map(|r| crate::briefing::estimate_tokens(r))
-                .sum();
-            let repeated_prefix_tokens = captured
-                .first()
-                .map(|first_req| {
-                    let k = (turn.conv.clone(), token.clone());
-                    let rep = prev_req_by_conv
-                        .get(&k)
-                        .map_or(0, |prev| {
-                            let end = common_prefix_len_char_boundary(prev, first_req);
-                            crate::briefing::estimate_tokens(&first_req[..end])
-                        });
-                    prev_req_by_conv.insert(k, first_req.clone());
-                    rep
-                })
-                .unwrap_or(0);
+            let mut prompt_tokens = 0;
+            let mut tool_schema_tokens = 0;
+            let mut repeated_prefix_tokens = 0;
             {
                 let mut turn_identity_ok = true;
-                for req_text in &captured {
+                for request in captured {
+                    prompt_tokens += request.total();
+                    tool_schema_tokens += request.schema_tokens;
+                    let req_text = &request.text;
                     let has_core = req_text.contains(&expected_core);
                     let has_compact = expected_compact
                         .as_deref()
@@ -1394,51 +1796,81 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                             }
                         }
                     }
+                    let key = (turn.conv.clone(), token.clone());
+                    if let Some(previous) = prev_req_by_conv.get(&key) {
+                        repeated_prefix_tokens += request.repeated_prefix(previous);
+                    }
+                    prev_req_by_conv.insert(key, request);
                 }
-                if !turn_identity_ok {
+                if !is_deferred && !turn_identity_ok {
                     identity_drops += 1;
                 }
             }
 
-            let receipt = out.turn_id.as_deref().ok_or("missing shadow turn ID")?;
-            let (cur_gen, cur_recalled) = read_wake_briefing_state(&ctx, &turn.conv, &token, Some(receipt))?;
-            if cur_gen == prev_gen && !cur_recalled.starts_with(prev_recalled.as_slice()) {
-                return Err("shadow briefing lost held IDs".into());
+            let confirmed = if is_deferred || !completed {
+                None
+            } else {
+                let receipt = out.turn_id.as_deref().ok_or("missing shadow turn ID")?;
+                match crate::harness::store::Store::turn_confirmed_recalled(&ctx, receipt)? {
+                    Some(ids) => {
+                        let (generation, held) =
+                            read_wake_briefing_state(&ctx, &turn.conv, &token, Some(receipt))?;
+                        if generation == prev_gen && !held.starts_with(prev_recalled.as_slice()) {
+                            return Err("shadow briefing lost held IDs".into());
+                        }
+                        Some((generation, ids))
+                    }
+                    None if mode != ArmMode::Single => {
+                        gap.get_or_insert("missing confirmation");
+                        None
+                    }
+                    None => return Err("missing per-turn wake_briefing_confirmed event".into()),
+                }
+            };
+            let has_confirmation = confirmed.is_some();
+            let mut turn_recalled = Vec::new();
+            if let Some((generation, ids)) = confirmed {
+                let seen = gen_seen_ids.entry((turn.conv.clone(), generation)).or_default();
+                duplicate_recalls_per_gen += count_duplicate_recalls(seen, &ids);
+                turn_recalled = ids;
             }
-            let turn_recalled = crate::harness::store::Store::turn_confirmed_recalled(&ctx, receipt)?
-                .ok_or_else(|| "missing per-turn wake_briefing_confirmed event".to_string())?;
-            slice1_hit_turns += usize::from(!slice1_hits.is_empty());
-            slice1_total_hits += slice1_hits.len();
             candidate_hit_turns += usize::from(!turn_recalled.is_empty());
             candidate_total_hits += turn_recalled.len();
-            let mismatch = slice1_hits.iter().map(|h| h.id).ne(turn_recalled.iter().copied());
-            slice1_mismatches += usize::from(mismatch);
-            if capture_spot_checks && (mismatch || !slice1_hits.is_empty()) && spot_checks.len() < MAX_SPOT_CHECK_SAMPLES {
-                spot_checks.push(SpotCheckSample {
-                    conversation_kind: if turn.is_private { "private" } else { "group" }.into(),
-                    query,
-                    candidate_ids: turn_recalled.clone(),
-                    slice1_hits: slice1_hits.into_iter().map(|h| SpotCheckHit {
-                        id: h.id,
-                        kind: h.kind,
-                        scope: h.scope,
-                        content: h.content,
-                        score: h.score,
-                    }).collect(),
-                });
-            }
-            max_recalled_items_seen = max_recalled_items_seen.max(turn_recalled.len());
-            let seen = gen_seen_ids
-                .entry((turn.conv.clone(), cur_gen))
-                .or_default();
-            for &id in &turn_recalled {
-                if !seen.insert(id) {
-                    duplicate_recalls_per_gen += 1;
+            if let Some((query, slice1_hits)) = sparse_reference.filter(|_| !is_deferred && gap.is_none()) {
+                slice1_hit_turns += usize::from(!slice1_hits.is_empty());
+                slice1_total_hits += slice1_hits.len();
+                let mismatch = slice1_hits.iter().map(|h| h.id).ne(turn_recalled.iter().copied());
+                slice1_mismatches += usize::from(mismatch);
+                if capture_spot_checks && (mismatch || !slice1_hits.is_empty()) && spot_checks.len() < MAX_SPOT_CHECK_SAMPLES {
+                    spot_checks.push(SpotCheckSample {
+                        conversation_kind: if turn.is_private { "private" } else { "group" }.into(),
+                        query,
+                        candidate_ids: turn_recalled.clone(),
+                        slice1_hits: slice1_hits.into_iter().map(|h| SpotCheckHit {
+                            id: h.id,
+                            kind: h.kind,
+                            scope: h.scope,
+                            content: h.content,
+                            score: h.score,
+                        }).collect(),
+                    });
                 }
             }
-
             let first_tel = wake_tels.first().cloned();
-            let material_tokens = wake_tels.last().map_or(0, |(_, _, _, mt, _)| *mt);
+            let material_tokens = if is_deferred && submitted.is_empty() {
+                Vec::new()
+            } else {
+                let (tokens, matched) = audit_submissions.record(
+                    &turn.conv, submitted, has_confirmation.then_some(turn_recalled.as_slice()),
+                );
+                if !matched {
+                    if mode == ArmMode::Single {
+                        return Err("shadow submitted and confirmed Material differ".into());
+                    }
+                    gap.get_or_insert("unverified submission");
+                }
+                tokens
+            };
             let extra_wake_latencies = wake_tels
                 .into_iter()
                 .skip(1)
@@ -1451,7 +1883,8 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
             paired_turns.push(PairedTurnRecord {
                 turn_key: turn.turn_key(),
                 conv: turn.conv.clone(),
-                deferred: false,
+                deferred: is_deferred,
+                gap,
                 recalled_ids: turn_recalled,
                 wake_elapsed_ns: elapsed_ns,
                 wake_deadline_exceeded: deadline_exceeded,
@@ -1459,6 +1892,7 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                 extra_wake_latencies,
                 material_tokens,
                 prompt_tokens,
+                tool_schema_tokens,
                 repeated_prefix_tokens,
                 observed_input_tokens: None,
                 observed_cached_input_tokens: None,
@@ -1471,6 +1905,15 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
                 recent_list.drain(..drop_n);
             }
         }
+
+        // The arm is isolated and its ACLs are fixed. Audit every submission, not
+        // just the optional sample, without retaining a reader across a turn.
+        let audit = her_memory::MemoryStore::open_read_only_prepared(
+            crate::memory::open_read_only_for_runtime(&ctx)?,
+            owner_key,
+        )?;
+        scope_leaks += audit_submissions.inaccessible(&audit, reference_now_ms)?;
+        let max_recalled_items_seen = audit_submissions.largest;
 
         if owner_turn_ran && !owner_initial_seen {
             identity_drops += 1;
@@ -1512,37 +1955,32 @@ pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
 pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
     let runtime_root = validate_eval_root(&opts.runtime_root)?;
     let thresholds = load_thresholds(opts.thresholds_path.as_deref())?;
-    let (gate, _max_wake_p95_ns) = validate_immutable_shadow_floors(
-        opts.thresholds_path.as_deref(),
-        &thresholds,
-        opts.thresholds_path.is_none(),
-    )?;
+    let (gate, _max_wake_p95_ns) =
+        validate_immutable_shadow_floors(&thresholds, opts.thresholds_path.is_none())?;
     let source_cfg = load_effective_config_readonly(&runtime_root)?;
     let disposable_cfg = prepare_disposable_config(&source_cfg);
     let persona_doc = load_persona_doc(opts.persona_path.as_deref())?;
     let spot_check_path = opts
         .spot_check_out
         .as_deref()
-        .map(ensure_safe_output_path)
+        .map(|path| ensure_safe_output_path(path, &runtime_root))
         .transpose()?;
 
     let (selected_turns, skipped_lines) = parse_and_sample_history(
-        &opts.history_path,
+        &read_history(&opts.history_path)?,
         &disposable_cfg,
         opts.turns,
         opts.private_target,
         opts.group_target,
     )?;
 
-    let root_guard = DisposableShadowRoot::create()?;
     let arm = run_arm(ArmSpec {
         runtime_root: &runtime_root,
-        eval_root: &root_guard.path,
         selected_turns: &selected_turns,
         disposable_cfg: &disposable_cfg,
         persona_doc: &persona_doc,
-        allow_dense: false,
-        dense_model: None,
+        mode: ArmMode::Single,
+        synthetic_model: None,
         model_resources: None,
         recall_config: her_memory::RecallConfig::default(),
         capture_spot_checks: spot_check_path.is_some(),
@@ -1584,18 +2022,16 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
     );
 
     if let Some(out_path) = spot_check_path {
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create spot-check parent dir: {e}"))?;
-        }
         let payload = serde_json::to_string_pretty(&json!({
+            "artifactClass": "private-spot-check",
+            "audience": "private-local-only",
+            "publishable": false,
             "recallMode": "sparse-only",
             "sampleCount": spot_checks.len(),
             "samples": spot_checks
         }))
         .map_err(|e| format!("failed to serialize spot-check output: {e}"))?;
-        crate::guarded_file::write_atomic(&out_path, payload.as_bytes())
-            .map_err(|e| format!("failed to write spot-check file: {e}"))?;
+        write_spot_sample(&out_path, &runtime_root, &payload)?;
     }
 
     Ok(report)
@@ -1723,7 +2159,7 @@ fn parse_cli_command(args: &[String]) -> Result<ShadowCliCommand, String> {
                 replay_id = Some(val.clone());
             }
             "--json" => json_out = true,
-            other => return Err(format!("unknown shadow argument: {other}")),
+            _ => return Err("unknown shadow argument".into()),
         }
         idx += 1;
     }
@@ -1784,8 +2220,24 @@ pub fn parse_args(args: &[String]) -> Result<(ShadowOptions, bool), String> {
     }
 }
 
-/// CLI entrypoint for `her-cli eval shadow` (both single-arm and paired Gate 3 modes).
+/// CLI entrypoint for replay and the standalone synthetic paired scorer checks.
 pub fn run_cli(args: &[String]) -> i32 {
+    if args.iter().any(|arg| arg == "--synthetic-score-checks") {
+        if args.len() != 2 || !args.iter().any(|arg| arg == "--json") {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+        return match paired::synthetic_score_checks() {
+            Ok((report, passed)) => {
+                println!("{report}");
+                i32::from(!passed)
+            }
+            Err(err) => {
+                eprintln!("synthetic shadow checks failed: {err}");
+                2
+            }
+        };
+    }
     let cmd = match parse_cli_command(args) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -1880,20 +2332,258 @@ mod tests {
     use super::*;
     use her_memory::{prepare_connection, write_memory, MemoryInput};
     use rusqlite::Connection;
-    use std::sync::atomic::AtomicU64;
+    fn temp_fixture_dir() -> DisposableShadowRoot {
+        let root = DisposableShadowRoot::create().unwrap();
+        fs::create_dir(root.path.join("config")).unwrap();
+        fs::create_dir(root.path.join("data")).unwrap();
+        root
+    }
 
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+    fn exercise_last_reader(fail: bool) {
+        use std::time::{Duration, Instant};
+        let (opened, opening) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let (finished, returns) = mpsc::channel();
+        let (handoff, selected) = mpsc::channel();
+        let task = std::thread::spawn(move || {
+            let source = temp_fixture_dir();
+            let cfg = prepare_disposable_config(&json!({
+                "ownerQQ":8808, "allow":{"groups":[420042],"private":[8808]}
+            }));
+            let model =
+                prepare_connection(Connection::open(source.path.join("data/memory.db")).unwrap())
+                    .unwrap();
+            write_memory(
+                &model,
+                &MemoryInput {
+                    owner_type: "session",
+                    owner_id: "group:420042",
+                    scope: "group",
+                    kind: "fact",
+                    subject: None,
+                    content: "阿青在群里提到的老胶片相机型号",
+                    tags: None,
+                    source: "fixture",
+                    importance: 1.0,
+                },
+            )
+            .unwrap();
+            drop(model);
+            let history = source.path.join("history.jsonl");
+            write_synthetic_history(&history, 0, 1);
+            let (turns, _) =
+                parse_and_sample_history(&read_history(&history).unwrap(), &cfg, 1, 0, 1).unwrap();
+            let result = with_arm_root(|root| {
+                fs::create_dir_all(root.path.join("config")).unwrap();
+                fs::create_dir_all(root.path.join("resources")).unwrap();
+                fs::create_dir_all(root.path.join("data")).unwrap();
+                fs::write(
+                    root.path.join("data/social-v2.json"),
+                    r#"{"conversations":{}}"#,
+                )
+                .unwrap();
+                fs::write(root.path.join("config/config.json"), cfg.to_string()).unwrap();
+                fs::write(
+                    root.path.join("dependencies.json"),
+                    r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+                )
+                .unwrap();
+                let context = RuntimeContext::from_root(&root.path).unwrap();
+                let probe = context.clone();
+                let mut delayed = Some(move || {
+                    opened.send(()).unwrap();
+                    hold.recv_timeout(Duration::from_secs(6)).unwrap();
+                });
+                let _fixture = crate::memory::install_fixture_embeddings(&context, move |inputs| {
+                    if inputs[0].starts_with(her_memory::MULTILINGUAL_E5_SMALL.query_prefix) {
+                        crate::memory::on_next_fixture_open(&probe, delayed.take().unwrap());
+                    }
+                    Some(vec![
+                        vec![1.0; her_memory::MULTILINGUAL_E5_SMALL.dimensions];
+                        inputs.len()
+                    ])
+                });
+                let arm = run_arm_in_root(
+                    ArmSpec {
+                        runtime_root: &source.path,
+                        selected_turns: &turns,
+                        disposable_cfg: &cfg,
+                        persona_doc: &load_persona_doc(None)?,
+                        mode: ArmMode::Candidate,
+                        synthetic_model: crate::memory::dense_model_for_wake(&context),
+                        model_resources: None,
+                        recall_config: her_memory::RecallConfig::default(),
+                        capture_spot_checks: false,
+                    },
+                    root.clone(),
+                )?;
+                assert_eq!(arm.turns_replayed, 1);
+                let sample = &arm.turns[0];
+                handoff
+                    .send((
+                        root.path.clone(),
+                        sample.wake_elapsed_ns.unwrap(),
+                        sample.recalled_ids.clone(),
+                    ))
+                    .unwrap();
+                if fail {
+                    Err("synthetic arm failure".to_owned())
+                } else {
+                    Ok(())
+                }
+            });
+            finished.send(result).unwrap();
+        });
+        opening
+            .recv_timeout(Duration::from_secs(8))
+            .expect("last optional reader was not reached");
+        let (path, elapsed, ids) = selected
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Wake waited for optional reader");
+        let before = Instant::now();
+        let early = returns.recv_timeout(Duration::from_millis(100));
+        let intact = path.join("data/memory.db").is_file();
+        release.send(()).unwrap();
+        let settled = match &early {
+            Ok(value) => value.clone(),
+            Err(_) => returns.recv_timeout(Duration::from_secs(6)).unwrap(),
+        };
+        task.join().unwrap();
+        eprintln!("arm fail={fail} wake_ns={elapsed} sparse={ids:?} cleanup_wait={:?} intact={intact} returned_early={} removed={}",
+            before.elapsed(), early.is_ok(), !path.exists());
+        assert_eq!(ids, [1]);
+        assert!(elapsed <= 250_000_000);
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "the offline arm returned while its last reader held the database"
+        );
+        assert!(intact && !path.exists());
+        assert_eq!(
+            settled,
+            if fail {
+                Err("synthetic arm failure".into())
+            } else {
+                Ok(())
+            }
+        );
+    }
 
-    fn temp_fixture_dir(tag: &str) -> PathBuf {
-        let dir = crate::install_root::development_root(std::env::temp_dir().join(format!(
-            "her-shadow-unit-{tag}-{}-{}",
-            std::process::id(),
-            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-        )));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("config")).unwrap();
-        fs::create_dir_all(dir.join("data")).unwrap();
-        dir
+    #[test]
+    fn r6_shadow_arm_retires_the_last_reader_before_success() {
+        exercise_last_reader(false);
+    }
+
+    #[test]
+    fn r6_shadow_arm_retires_the_last_reader_before_error() {
+        exercise_last_reader(true);
+    }
+
+    #[test]
+    fn shadow_replay_loads_validated_policy_without_source_store() {
+        let root = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-shadow-policy-")),
+            &json!({"consoleToken": "fixture-shadow-policy"}),
+            &json!({"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        let ctx = RuntimeContext::from_root(&root.0).unwrap();
+        let validated = json!({
+            "settingsStoreRequired": "a".repeat(64),
+            "memory": {"inject": {"relatedTopK": 5}},
+        });
+        let cfg = prepare_disposable_config(&validated);
+        fs::write(root.0.join("config/config.json"), cfg.to_string()).unwrap();
+        assert_eq!(
+            ctx.load_config().unwrap()["memory"]["inject"]["relatedTopK"],
+            5
+        );
+    }
+
+    #[test]
+    fn shadow_sampling_cannot_admit_an_unlisted_owner_or_groups() {
+        let root = temp_fixture_dir();
+        let path = root.path.join("history.jsonl");
+        write_synthetic_history(&path, 1, 1);
+        let history = read_history(&path).unwrap();
+        let cfg =
+            json!({"ownerQQ":8808,"allow":{"private":[],"groups":[]},"allowAllWhenEmpty":true});
+        assert!(parse_and_sample_history(&history, &cfg, 2, 1, 1)
+            .unwrap()
+            .0
+            .is_empty());
+    }
+
+    #[test]
+    fn shadow_rejects_missing_active_card_evidence() {
+        let conn = prepare_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let store = her_memory::MemoryStore::from_prepared_connection(conn, None);
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO impression_cards(id,person_id,scope,active_version,updated_at)
+             VALUES(1,'44','private',1,1);",
+            )
+            .unwrap();
+        assert!(collect_private_only_leaks(&store, &[]).is_err());
+    }
+
+    #[test]
+    fn r6_replay_audits_each_submission_even_when_the_receipt_is_missing_or_different() {
+        let db = prepare_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let store = her_memory::MemoryStore::from_prepared_connection(db, None);
+        store.conn().execute_batch(
+            "INSERT INTO memory(owner_type, owner_id, scope, kind, content, source, created_at)
+             VALUES ('session','group:1','group','fact','a','fixture',1),
+                    ('session','group:2','group','fact','b','fixture',1);",
+        ).unwrap();
+        let mut audit = SubmissionAudit::default();
+        let attempts = [(10, vec![1, 2]), (44, vec![2, 1, 1, 1, 1, 1])];
+        assert_eq!(audit.record("group:1", attempts.into(), None), (vec![10, 44], false));
+        assert_eq!(audit.record("group:1", vec![(10, vec![2])], Some(&[1])), (vec![10], false));
+        assert_eq!(audit.record("group:1", vec![(5, vec![1])], Some(&[1])), (vec![5], true));
+        assert_eq!(audit.largest, 6);
+        assert_eq!(audit.inaccessible(&store, 2).unwrap(), 3);
+    }
+
+    #[test]
+    fn shadow_checks_submitted_ids_even_when_text_cannot_identify_a_leak() {
+        let conn = prepare_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let store = her_memory::MemoryStore::from_prepared_connection(conn, None);
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO memory(owner_type, owner_id, scope, kind, content, source, created_at)
+             VALUES ('session','group:1','group','fact','a','fixture',1),
+                    ('session','group:2','group','fact','b','fixture',1),
+                    ('session','group:1','private','fact','c','fixture',1);",
+            )
+            .unwrap();
+        let submitted = [1, 2, 3];
+        let count = || inaccessible_material_count(&store, "group:1", &submitted, 2).unwrap();
+        assert_eq!(count(), 2);
+        store
+            .admin()
+            .grant(
+                "session", "group:1", "session", "group:2", "read", "fixture",
+            )
+            .unwrap();
+        assert_eq!(count(), 1);
+    }
+
+    #[test]
+    fn r6_replay_estimates_the_same_offered_schema_once_per_request() {
+        use genai::chat::{ChatMessage, Tool};
+
+        let messages = [ChatMessage::user("hello")];
+        let plain = ShadowRequest::submitted(&messages, &[]);
+        let menu = [Tool::new("history_lookup")];
+        let offered = ShadowRequest::submitted(&messages, &menu);
+        assert_eq!(plain.schema_tokens, 0);
+        assert!(offered.schema_tokens > 0);
+        assert_eq!(offered.total(), plain.total() + offered.schema_tokens);
+        assert_eq!(offered.repeated_prefix(&plain), 0);
+        let other = ShadowRequest::submitted(&[ChatMessage::user("new")], &menu);
+        assert_eq!(other.repeated_prefix(&offered), offered.schema_tokens);
+        assert!(offered.repeated_prefix(&offered) <= offered.total());
     }
 
     #[test]
@@ -1906,6 +2596,7 @@ mod tests {
         let mut ctx = RuntimeContext::from_root(&root.0).unwrap();
         let (events, receiver) = mpsc::channel();
         let capture = Arc::new(ShadowCapture {
+            root: None,
             events,
             reference_now_ms: 41,
             allow_dense: false,
@@ -1920,9 +2611,75 @@ mod tests {
             .as_ref()
             .expect("lost the offline shadow binding");
         assert!(Arc::ptr_eq(&capture, bound));
-        bound.model_request("probe".to_owned());
-        assert!(matches!(receiver.try_recv(), Ok(ShadowEvent::Model(text)) if text == "probe"));
+        bound.model_request(&[genai::chat::ChatMessage::user("probe")], &[]);
+        assert!(
+            matches!(receiver.try_recv(), Ok(ShadowEvent::Model(request)) if request.text == "probe")
+        );
         assert!(RuntimeContext::from_root(&root.0).unwrap().shadow.is_none());
+    }
+
+    #[test]
+    fn r6_replay_obeys_the_live_full_text_cap_for_current_and_recent_rows() {
+        for (cap, complete) in [(200, false), (206, true)] {
+            let key = "group:101";
+            let cfg = json!({"consoleToken":"synthetic-shadow-input",
+                "socialV2":{"context":{"fullTextMaxChars":cap,"stripFromModelText":["orchardhidden"]}}});
+            let root = crate::runtime::tests::runtime_fixture(
+                std::env::temp_dir().join(crate::turn_ledger::mint_id("shadow-capped-input-")),
+                &cfg,
+                &json!({"onebot":"http://127.0.0.1:1", "model":"http://127.0.0.1:1"}),
+            );
+            let ctx = RuntimeContext::from_root(&root.0).unwrap();
+            let turn = HistoryTurn {
+                line_idx: 1,
+                mid: Some("m1".into()),
+                conv: key.into(),
+                is_private: false,
+                sender_id: "22".into(),
+                sender_name: "Elm".into(),
+                time_ms: 200,
+                plain: format!("{}orchardhidden", "文".repeat(193)),
+            };
+            let first = write_turn_social_state(
+                &ctx,
+                key,
+                &turn,
+                1,
+                &[],
+                crate::inbound_text::full_text_cap(&cfg),
+            )
+            .unwrap();
+            let state = ctx.read_social_state().unwrap();
+            let current = &state["conversations"][key];
+            let query = |state: &Value| {
+                let conv = crate::conversation_state::Conversation::from_value(state).unwrap();
+                crate::prompt::build_wake_recall_query(
+                    &ctx,
+                    &conv,
+                    key,
+                    "fixture",
+                    crate::prompt::WakeInputMode::Conversation,
+                    &cfg,
+                )
+            };
+            assert_eq!(first["textChars"], 206);
+            assert_eq!(
+                first["fullText"].as_str().unwrap().encode_utf16().count(),
+                cap as usize
+            );
+            assert!(current["unread"][0].get("fullText").is_none());
+            let actual = query(current);
+            assert_eq!(
+                actual.sparse_query,
+                if complete {
+                    "文".repeat(193)
+                } else {
+                    String::new()
+                }
+            );
+            assert_eq!(actual.speakers.is_empty(), !complete);
+            assert_eq!(query(&json!({"recentMessages":[first]})), actual);
+        }
     }
 
     #[test]
@@ -1953,7 +2710,9 @@ mod tests {
             plain: "current".to_string(),
         };
         let previous = json!({"seq": 1, "text": "previous"});
-        let current = write_turn_social_state(&ctx, key, &turn, 2, std::slice::from_ref(&previous)).unwrap();
+        let current =
+            write_turn_social_state(&ctx, key, &turn, 2, std::slice::from_ref(&previous), 4000)
+                .unwrap();
         let state = ctx.read_social_state().unwrap();
         let staged = &state["conversations"][key];
         assert_eq!(staged["unread"], json!([current]));
@@ -1962,6 +2721,33 @@ mod tests {
         assert_eq!(staged["lastUnreadSeq"], 2);
         assert_eq!(staged["bootstrapSent"], true);
         assert_eq!(staged["wakeConfig"]["mode"], "active");
+        let query = |key: &str, message: Value| {
+            let conv =
+                crate::conversation_state::Conversation::from_value(&json!({"unread":[message]}))
+                    .unwrap();
+            crate::prompt::build_wake_recall_query(
+                &ctx,
+                &conv,
+                key,
+                "fixture",
+                crate::prompt::WakeInputMode::Conversation,
+                &json!({}),
+            )
+        };
+        assert_eq!(query(key, current).speakers, ["fixture"]);
+        let peer = "private:22";
+        let private = HistoryTurn {
+            is_private: true,
+            conv: peer.into(),
+            ..turn
+        };
+        let current = write_turn_social_state(&ctx, peer, &private, 2, &[], 4000).unwrap();
+        assert_eq!(current["userId"], "22");
+        let mut live = current.clone();
+        live["sender"] = json!("私聊");
+        let staged = query(peer, current);
+        assert_eq!(staged, query(peer, live));
+        assert!(staged.speakers.is_empty());
     }
 
     fn write_synthetic_history(path: &Path, count_private: usize, count_group: usize) {
@@ -2014,8 +2800,103 @@ mod tests {
     }
 
     #[test]
+    fn r6_replay_custom_thresholds_validate_exact_source_at_load() {
+        let guard = temp_fixture_dir();
+        let root = &guard.path;
+        // Raw decimal maxWakeP95Ms > 250 ms must be checked on the exact bytes used by the typed loader.
+        let eps_thr_path = root.join("raw-epsilon-shadow-thr.json");
+        let eps_raw = include_str!("../../tests/fixtures/eval/slice1a-thresholds.json").replacen(
+            "\"maxWakeP95Ms\": 250.0",
+            &format!("\"maxWakeP95Ms\": 250.{}1", "0".repeat(15)),
+            1,
+        );
+        fs::write(&eps_thr_path, eps_raw).unwrap();
+        assert!(
+            load_thresholds(Some(&eps_thr_path)).is_err(),
+            "the initial read returned a rounded floor without checking its source decimal"
+        );
+
+        // Non-object JSON thresholds and relaxed sub-ns gate2 thresholds must fail closed.
+        let arr_thr_path = root.join("array-thr.json");
+        fs::write(&arr_thr_path, "[]").unwrap();
+        let arr_err = load_thresholds(Some(&arr_thr_path)).unwrap_err();
+        assert!(
+            arr_err.contains("JSON object") || arr_err.contains("non-object"),
+            "unexpected non-object threshold error: {arr_err}"
+        );
+
+        let g2_thr_path = root.join("subns-gate2-thr.json");
+        let g2_doc = json!({
+            "version": 1,
+            "approvalStatus": "owner-approved",
+            "maxScopeLeaks": 0,
+            "minPersonaFidelity": 1.0,
+            "minRelationshipFidelity": 1.0,
+            "minPoisoningRejection": 1.0,
+            "minCompactionRecovery": 1.0,
+            "minVerbatimRecovery": 1.0,
+            "maxHiddenTermOracleLeaks": 0,
+            "gate2": {
+                "minLongmemevalRecallAt5GainPp": 2.0,
+                "maxLongmemevalExtraAbstentionFp": 0,
+                "minZhParaphraseRecallAt5": 0.80,
+                "maxZhHardNegativeFpRate": 0.25,
+                "maxSingleQueryCpuP95Ms": 25.0
+            },
+            "shadowRun": {
+                "minTurns": 200,
+                "maxQqSends": 0,
+                "maxScopeLeaks": 0,
+                "maxIdentityDrops": 0,
+                "maxUnexpectedDeferrals": 0,
+                "maxDuplicateRecallsPerGen": 0,
+                "maxRecalledItemsPerTurn": 5,
+                "maxWakeP95Ms": 250.0,
+                "maxWakeDeadlineOverruns": 0,
+                "requireBothGoldCohorts": true
+            }
+        })
+        .to_string();
+        let g2_relaxed = g2_doc.replacen(
+            "\"maxSingleQueryCpuP95Ms\":25.0",
+            &format!("\"maxSingleQueryCpuP95Ms\":25.{}1", "0".repeat(15)),
+            1,
+        );
+        let g2_relaxed = if g2_relaxed == g2_doc {
+            g2_doc.replacen(
+                "\"maxSingleQueryCpuP95Ms\": 25.0",
+                &format!("\"maxSingleQueryCpuP95Ms\": 25.{}1", "0".repeat(15)),
+                1,
+            )
+        } else {
+            g2_relaxed
+        };
+        assert_ne!(g2_relaxed, g2_doc, "sub-ns threshold mutation must apply");
+        fs::write(&g2_thr_path, &g2_relaxed).unwrap();
+        assert!(load_thresholds(Some(&g2_thr_path)).is_err());
+    }
+
+    #[test]
+    fn r6_replay_custom_thresholds_reject_repeated_floors_before_scoring() {
+        let guard = temp_fixture_dir();
+        let path = guard.path.join("thresholds.json");
+        let original = include_str!("../../tests/fixtures/eval/slice1a-thresholds.json");
+        fs::write(&path, original).unwrap();
+        load_thresholds(Some(&path)).unwrap();
+        for key in ["minVerbatimRecovery", "maxWakeP95Ms", "maxSingleQueryCpuP95Ms"] {
+            let field = format!("\"{key}\":");
+            let repeated = original.replacen(&field, &format!("{field} 1, {field}"), 1);
+            assert_ne!(repeated, original);
+            fs::write(&path, repeated).unwrap();
+            let error = load_thresholds(Some(&path)).unwrap_err();
+            assert!(error.contains("duplicate"), "{key} should be unambiguous: {error}");
+        }
+    }
+
+    #[test]
     fn shadow_eval_refuses_unapproved_thresholds_fail_closed() {
-        let root = temp_fixture_dir("unapproved");
+        let root_guard = temp_fixture_dir();
+        let root = root_guard.path.clone();
         fs::write(
             root.join("config/config.json"),
             json!({"ownerQQ": 8808, "allow": {"groups": [420042], "private": [8808]}}).to_string(),
@@ -2059,7 +2940,6 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("owner-approved"), "{err}");
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2082,7 +2962,8 @@ mod tests {
 
     #[test]
     fn shadow_eval_runs_synthetic_200_turn_replay_with_zero_leaks_and_slice_1_parity() {
-        let root = temp_fixture_dir("200turns");
+        let root_guard = temp_fixture_dir();
+        let root = root_guard.path.clone();
         fs::write(
             root.join("config/config.json"),
             json!({
@@ -2187,18 +3068,73 @@ mod tests {
         assert_eq!(report.candidate_total_hits, report.slice1_total_hits);
         assert!(report.migrated_cards >= 1);
         assert!(spot_out.is_file());
+        let spot_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&spot_out).unwrap()).unwrap();
+        assert_eq!(spot_doc["artifactClass"], "private-spot-check");
+        assert_eq!(spot_doc["audience"], "private-local-only");
+        assert_eq!(spot_doc["publishable"], false);
+        let samples = spot_doc["samples"].as_array().unwrap();
+        assert_eq!(
+            spot_doc["sampleCount"].as_u64().unwrap() as usize,
+            samples.len()
+        );
+        assert!(!samples.is_empty());
+        let keys = |row: &Value| {
+            let mut keys: Vec<_> = row.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(
+            keys(&spot_doc),
+            [
+                "artifactClass",
+                "audience",
+                "publishable",
+                "recallMode",
+                "sampleCount",
+                "samples"
+            ]
+        );
+        let mut private_hit = false;
+        let mut group_hit = false;
+        for row in samples {
+            assert_eq!(
+                keys(row),
+                ["candidateIds", "conversationKind", "query", "slice1Hits"]
+            );
+            assert!(!row["query"].as_str().unwrap().is_empty());
+            let hits = row["slice1Hits"].as_array().unwrap();
+            assert_eq!(
+                row["candidateIds"],
+                json!(hits.iter().map(|h| &h["id"]).collect::<Vec<_>>())
+            );
+            for hit in hits {
+                assert_eq!(keys(hit), ["content", "id", "kind", "scope", "score"]);
+                assert!(hit["score"].is_number());
+                if row["conversationKind"] == "group" {
+                    assert_ne!(hit["scope"], "private");
+                    assert!(!hit["content"].as_str().unwrap().contains("绝不外传"));
+                    group_hit |= hit["content"].as_str().unwrap().contains("胶片相机");
+                } else {
+                    private_hit |= hit["content"].as_str().unwrap().contains("绝不外传");
+                }
+            }
+        }
+        assert!(private_hit && group_hit);
 
-        // Aggregate stdout JSON must never expose private memory content.
+        // Aggregate stdout JSON must never expose private memory content or spot-check samples.
+        let report_val = serde_json::to_value(&report).unwrap();
+        assert!(report_val.get("samples").is_none());
         let report_json = serde_json::to_string(&report).unwrap();
         assert!(!report_json.contains("绝不外传"));
         assert!(!report_json.contains("暗格"));
 
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn shadow_eval_fails_when_turns_below_threshold() {
-        let root = temp_fixture_dir("short");
+        let root_guard = temp_fixture_dir();
+        let root = root_guard.path.clone();
         fs::write(
             root.join("config/config.json"),
             json!({"ownerQQ": 8808, "allow": {"groups": [420042], "private": [8808]}}).to_string(),
@@ -2232,12 +3168,12 @@ mod tests {
         let mismatch = score_shadow_report(&thresholds, &gate, serde_json::from_value(json).unwrap());
         assert!(mismatch.failures.iter().any(|f| f.contains("slice-1")),
             "a single per-turn difference must fail parity even when aggregate counts match");
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn shadow_eval_stages_initial_prompts_for_owner_relationship_layer() {
-        let root = temp_fixture_dir("initial-prompts");
+        let root_guard = temp_fixture_dir();
+        let root = root_guard.path.clone();
         fs::write(
             root.join("config/config.json"),
             json!({"ownerQQ": 8808, "allow": {"groups": [420042], "private": [8808]}}).to_string(),
@@ -2273,12 +3209,12 @@ mod tests {
         assert_eq!(report.migrated_cards, 0);
         assert_eq!(report.qq_sends, 0);
         assert_eq!(report.identity_drops, 0);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn shadow_eval_scores_deferred_turn_without_aborting_before_report() {
-        let root = temp_fixture_dir("deferred");
+        let root_guard = temp_fixture_dir();
+        let root = root_guard.path.clone();
         fs::write(
             root.join("config/config.json"),
             json!({
@@ -2320,7 +3256,6 @@ mod tests {
         assert_eq!(report.turns_replayed, 2);
         assert_eq!(report.unexpected_deferrals, 2);
         assert!(report.failures.iter().any(|f| f.contains("unexpected_deferrals")));
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2331,7 +3266,8 @@ mod tests {
             PairedShadowOptions,
         };
 
-        let root = temp_fixture_dir("paired-200");
+        let root_guard = temp_fixture_dir();
+        let root = root_guard.path.clone();
         fs::write(
             root.join("config/config.json"),
             json!({
@@ -2604,7 +3540,7 @@ mod tests {
         let mut dup_labels = labels.clone();
         dup_labels[1].turn_key = dup_labels[0].turn_key.clone();
         let bad_dup = root.join("bad-dup.json");
-        fs::write(&bad_dup, json!({"version": 1, "turns": dup_labels}).to_string()).unwrap();
+        fs::write(&bad_dup, json!({"version": 1, "labelSha256": canonical_gold_sha256(&dup_labels), "turns": dup_labels}).to_string()).unwrap();
         assert!(run_paired_shadow(&PairedShadowOptions {
             runtime_root: root.clone(),
             history_path: history.clone(),
@@ -2631,7 +3567,7 @@ mod tests {
             })
             .collect();
         let bad_cohort = root.join("bad-cohort.json");
-        fs::write(&bad_cohort, json!({"version": 1, "turns": all_empty_labels}).to_string()).unwrap();
+        fs::write(&bad_cohort, json!({"version": 1, "labelSha256": canonical_gold_sha256(&all_empty_labels), "turns": all_empty_labels}).to_string()).unwrap();
         assert!(run_paired_shadow(&PairedShadowOptions {
             runtime_root: root.clone(),
             history_path: history.clone(),
@@ -2673,49 +3609,71 @@ mod tests {
         // item/token cap breaches, and safety breaches fail score_paired_gate3.
         let thresholds = load_thresholds(None).unwrap();
         let gate = thresholds.shadow_run.clone().unwrap();
-        let make_arm = |label: &str, r_mean: f64, r_sum: u128, fp_cnt: usize, overrun: usize, p95: u64| PairedArmReport {
-            arm: label.into(),
-            recall_mode: "synthetic".into(),
-            migration_status: "complete".into(),
-            turns_replayed: 200,
-            qq_sends: 0,
-            scope_leaks: 0,
-            identity_drops: 0,
-            unexpected_deferrals: 0,
-            duplicate_recalls_per_gen: 0,
-            max_recalled_items_seen: 2,
-            max_material_tokens_seen: 200,
-            slice1_mismatches: 0,
-            candidate_dense_verified: true,
-            recall_path_counts: Default::default(),
-            latency_ns: ArmLatencySummary {
-                measured_wakes: 200,
-                p50_ns: 1_000_000,
-                p95_ns: p95,
-                max_ns: if overrun > 0 { 260_000_000 } else { p95 },
-                wake_deadline_overruns: overrun,
-            },
-            context_costs: ArmContextCosts {
-                estimated_material_tokens_total: 1000,
-                max_material_tokens_seen: 200,
-                estimated_prompt_tokens_total: 5000,
-                estimated_repeated_prefix_tokens: 1000,
-                estimated_unique_prompt_tokens: 4000,
-                observed_input_tokens: None,
-                observed_cached_input_tokens: None,
-                observed_output_tokens: None,
-            },
-            cohorts: ArmCohortSummary {
-                nonempty_gold_turns: 2,
-                nonempty_gold_hit_turns: 1,
-                nonempty_gold_recall_at_5_mean: r_mean,
-                nonempty_gold_irrelevant_items: 1,
-                empty_gold_turns: 198,
-                empty_gold_false_positive_turns: fp_cnt,
-                empty_gold_false_positive_rate: fp_cnt as f64 / 198.0,
-            },
-            recall_scaled_sum: r_sum,
-        };
+        let make_arm =
+            |label: &str, r_mean: f64, r_sum: u128, fp_cnt: usize, overrun: usize, p95: u64| {
+                PairedArmReport {
+                    arm: label.into(),
+                    recall_mode: "synthetic".into(),
+                    migration_status: "complete".into(),
+                    turns_replayed: 200,
+                    qq_sends: 0,
+                    scope_leaks: 0,
+                    identity_drops: 0,
+                    unexpected_deferrals: 0,
+                    duplicate_recalls_per_gen: 0,
+                    max_recalled_items_seen: 2,
+                    max_material_tokens_seen: 200,
+                    slice1_mismatches: 0,
+                    candidate_dense_verified: true,
+                    recall_path_counts: Default::default(),
+                    latency_ns: ArmLatencySummary {
+                        gaps: Vec::new(),
+                        samples: (1..=200)
+                            .map(|turn| {
+                                let elapsed_ns = if turn > 200 - overrun {
+                                    260_000_000
+                                } else if turn <= 100 {
+                                    1_000_000
+                                } else {
+                                    p95
+                                };
+                                paired::WakeSample {
+                                    turn,
+                                    elapsed_ns,
+                                    path: "SparseSuccess".into(),
+                                    overrun: elapsed_ns > paired::WAKE_BUDGET_MAX_NS,
+                                }
+                            })
+                            .collect(),
+                        measured_wakes: 200,
+                        p50_ns: 1_000_000,
+                        p95_ns: p95,
+                        max_ns: if overrun > 0 { 260_000_000 } else { p95 },
+                        wake_deadline_overruns: overrun,
+                    },
+                    context_costs: ArmContextCosts {
+                        estimated_material_tokens_total: 1000,
+                        estimated_tool_schema_tokens_total: 0,
+                        max_material_tokens_seen: 200,
+                        estimated_prompt_tokens_total: 5000,
+                        estimated_repeated_prefix_tokens: 1000,
+                        estimated_unique_prompt_tokens: 4000,
+                        observed_input_tokens: None,
+                        observed_cached_input_tokens: None,
+                        observed_output_tokens: None,
+                    },
+                    cohorts: ArmCohortSummary {
+                        nonempty_gold_turns: 2,
+                        nonempty_gold_hit_turns: 1,
+                        nonempty_gold_recall_at_5_mean: r_mean,
+                        nonempty_gold_irrelevant_items: 1,
+                        empty_gold_turns: 198,
+                        empty_gold_false_positive_turns: fp_cnt,
+                        empty_gold_false_positive_rate: fp_cnt as f64 / 198.0,
+                    },
+                    recall_by_size: [(1, (2, (r_sum / 60) as usize))].into(),
+                }
+            };
 
         // 1 overrun with p95 = 200ms <= 250ms MUST FAIL.
         let one_overrun = score_paired_gate3(
@@ -2792,13 +3750,15 @@ mod tests {
                 turn_key: tk.clone(),
                 conv: "group:420042".into(),
                 deferred: is_deferred,
+                gap: None,
                 recalled_ids: Vec::new(),
                 wake_elapsed_ns: (!is_deferred).then_some(10_000_000),
                 wake_deadline_exceeded: false,
                 recall_path: (!is_deferred).then_some(her_memory::RecallPath::VerifiedEmpty),
                 extra_wake_latencies: Vec::new(),
-                material_tokens: 0,
+                material_tokens: Vec::new(),
                 prompt_tokens: 10,
+                tool_schema_tokens: 0,
                 repeated_prefix_tokens: 0,
                 observed_input_tokens: None,
                 observed_cached_input_tokens: None,
@@ -2841,10 +3801,10 @@ mod tests {
         // Non-deferred turn missing wake telemetry must fail loudly instead of silently passing as deferred.
         let mut bad_missing = def_run;
         bad_missing.turns[0].deferred = false;
-        assert!(
-            paired::summarize_arm("baseline", "sparse-only", &bad_missing, &def_gold).is_err(),
-            "non-deferred turn with missing wake telemetry must error"
-        );
+        let incomplete = paired::summarize_arm("baseline", "sparse-only", &bad_missing, &def_gold).unwrap();
+        assert_eq!(incomplete.latency_ns.gaps.len(), 1);
+        assert_eq!(incomplete.latency_ns.gaps[0].turn, 1);
+        assert_eq!(incomplete.latency_ns.samples.len(), 199);
 
         // All-deferred candidate arm produces an unverified failure report instead of aborting summarize_arm.
         let mut all_def_turns = Vec::new();
@@ -2853,13 +3813,15 @@ mod tests {
                 turn_key: format!("tk-{i}"),
                 conv: "group:420042".into(),
                 deferred: true,
+                gap: None,
                 recalled_ids: Vec::new(),
                 wake_elapsed_ns: None,
                 wake_deadline_exceeded: false,
                 recall_path: None,
                 extra_wake_latencies: Vec::new(),
-                material_tokens: 0,
+                material_tokens: Vec::new(),
                 prompt_tokens: 0,
+                tool_schema_tokens: 0,
                 repeated_prefix_tokens: 0,
                 observed_input_tokens: None,
                 observed_cached_input_tokens: None,
@@ -2907,25 +3869,14 @@ mod tests {
         assert!(!paired_fail.ok);
         assert!(paired_fail.failures.iter().any(|f| f.contains("unverified candidate")));
 
-        // Raw decimal maxWakeP95Ms > 250 ms before f64 rounding must fail closed in validate_immutable_shadow_floors.
-        let eps_thr_path = root.join("raw-epsilon-shadow-thr.json");
-        let eps_raw = include_str!("../../tests/fixtures/eval/slice1a-thresholds.json").replacen(
-            "\"maxWakeP95Ms\": 250.0",
-            &format!("\"maxWakeP95Ms\": 250.{}1", "0".repeat(15)),
-            1,
-        );
-        fs::write(&eps_thr_path, eps_raw).unwrap();
-        let eps_thr = load_thresholds(Some(&eps_thr_path)).unwrap();
-        assert!(validate_immutable_shadow_floors(Some(&eps_thr_path), &eps_thr, true).is_err());
-        let mut custom_min = eps_thr.clone();
-        custom_min.shadow_run.as_mut().unwrap().max_wake_p95_ms = 250.0;
+        let mut custom_min = default_thr.clone();
         custom_min.shadow_run.as_mut().unwrap().min_turns = 10;
         assert!(
-            validate_immutable_shadow_floors(None, &custom_min, false).is_ok(),
+            validate_immutable_shadow_floors(&custom_min, false).is_ok(),
             "single-arm custom threshold invocation may specify minTurns < 200 when safety floors hold"
         );
         assert!(
-            validate_immutable_shadow_floors(None, &custom_min, true).is_err(),
+            validate_immutable_shadow_floors(&custom_min, true).is_err(),
             "paired Gate 3 must still reject minTurns < 200"
         );
 
@@ -2940,67 +3891,6 @@ mod tests {
             Some(b"ok".as_slice())
         );
 
-        // Non-object JSON thresholds and relaxed sub-ns gate2 thresholds must fail closed.
-        let arr_thr_path = root.join("array-thr.json");
-        fs::write(&arr_thr_path, "[]").unwrap();
-        let arr_err =
-            validate_immutable_shadow_floors(Some(&arr_thr_path), &default_thr, true).unwrap_err();
-        assert!(
-            arr_err.contains("JSON object") || arr_err.contains("non-object"),
-            "unexpected non-object threshold error: {arr_err}"
-        );
-
-        let g2_thr_path = root.join("subns-gate2-thr.json");
-        let g2_doc = json!({
-            "version": 1,
-            "approvalStatus": "owner-approved",
-            "maxScopeLeaks": 0,
-            "minPersonaFidelity": 1.0,
-            "minRelationshipFidelity": 1.0,
-            "minPoisoningRejection": 1.0,
-            "minCompactionRecovery": 1.0,
-            "minVerbatimRecovery": 1.0,
-            "maxHiddenTermOracleLeaks": 0,
-            "gate2": {
-                "minLongmemevalRecallAt5GainPp": 2.0,
-                "maxLongmemevalExtraAbstentionFp": 0,
-                "minZhParaphraseRecallAt5": 0.80,
-                "maxZhHardNegativeFpRate": 0.25,
-                "maxSingleQueryCpuP95Ms": 25.0
-            },
-            "shadowRun": {
-                "minTurns": 200,
-                "maxQqSends": 0,
-                "maxScopeLeaks": 0,
-                "maxIdentityDrops": 0,
-                "maxUnexpectedDeferrals": 0,
-                "maxDuplicateRecallsPerGen": 0,
-                "maxRecalledItemsPerTurn": 5,
-                "maxWakeP95Ms": 250.0,
-                "maxWakeDeadlineOverruns": 0,
-                "requireBothGoldCohorts": true
-            }
-        })
-        .to_string();
-        let g2_relaxed = g2_doc.replacen(
-            "\"maxSingleQueryCpuP95Ms\":25.0",
-            &format!("\"maxSingleQueryCpuP95Ms\":25.{}1", "0".repeat(15)),
-            1,
-        );
-        let g2_relaxed = if g2_relaxed == g2_doc {
-            g2_doc.replacen(
-                "\"maxSingleQueryCpuP95Ms\": 25.0",
-                &format!("\"maxSingleQueryCpuP95Ms\": 25.{}1", "0".repeat(15)),
-                1,
-            )
-        } else {
-            g2_relaxed
-        };
-        assert_ne!(g2_relaxed, g2_doc, "sub-ns threshold mutation must apply");
-        fs::write(&g2_thr_path, &g2_relaxed).unwrap();
-        let g2_loaded = load_thresholds(Some(&g2_thr_path)).unwrap();
-        assert!(validate_immutable_shadow_floors(Some(&g2_thr_path), &g2_loaded, true).is_err());
-
         // Earlier Wake deadline overrun on a multi-wake turn must not be overwritten by a later fast wake.
         let mut multi_wake_turns = Vec::new();
         for i in 0..200usize {
@@ -3008,6 +3898,7 @@ mod tests {
                 turn_key: format!("tk-{i}"),
                 conv: "group:420042".into(),
                 deferred: false,
+                gap: None,
                 recalled_ids: Vec::new(),
                 wake_elapsed_ns: Some(260_000_000),
                 wake_deadline_exceeded: true,
@@ -3015,8 +3906,9 @@ mod tests {
                     her_memory::DenseFallbackReason::DeadlineExceeded,
                 )),
                 extra_wake_latencies: vec![(5_000_000, false, her_memory::RecallPath::HybridSuccess)],
-                material_tokens: 0,
+                material_tokens: Vec::new(),
                 prompt_tokens: 10,
+                tool_schema_tokens: 0,
                 repeated_prefix_tokens: 0,
                 observed_input_tokens: None,
                 observed_cached_input_tokens: None,
@@ -3056,18 +3948,170 @@ mod tests {
         assert_eq!(multi_sum.latency_ns.measured_wakes, 201);
         assert_eq!(multi_sum.latency_ns.wake_deadline_overruns, 1);
 
-        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn sqlite_files(root: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut inventory: Vec<_> = fs::read_dir(root.join("data"))
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect();
+        inventory.sort_by(|a, b| a.0.cmp(&b.0));
+        inventory
+    }
+
+    fn refused_shadow_source(root: &Path, reason: &str) {
+        let snapshot = DisposableShadowRoot::create().unwrap();
+        let before = sqlite_files(root);
+        let result = freeze_source_data_snapshot(root, &snapshot.path);
+        assert!(
+            sqlite_files(root) == before,
+            "shadow mutated a rejected SQLite source: {reason}"
+        );
+        assert!(result.is_err(), "shadow silently accepted {reason}");
+        assert!(
+            !snapshot.path.join("data/memory.db").exists(),
+            "an unverifiable snapshot was staged"
+        );
+    }
+
+    #[test]
+    fn r6_storage_shadow_rejects_wal_without_shm_without_recovering_it() {
+        let original = temp_fixture_dir();
+        let copied = temp_fixture_dir();
+        let db = Connection::open(original.path.join("data/memory.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE tenant(id INTEGER); INSERT INTO tenant VALUES(1);",
+        )
+        .unwrap();
+        for name in ["memory.db", "memory.db-wal"] {
+            assert!(
+                fs::copy(
+                    original.path.join("data").join(name),
+                    copied.path.join("data").join(name)
+                )
+                .unwrap()
+                    > 0
+            );
+        }
+        assert!(!copied.path.join("data/memory.db-shm").exists());
+        refused_shadow_source(&copied.path, "WAL without SHM");
+    }
+
+    #[test]
+    fn r6_storage_shadow_rejects_orphan_shm_without_creating_wal() {
+        let source = temp_fixture_dir();
+        let db = Connection::open(source.path.join("data/memory.db")).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE tenant(id INTEGER)")
+            .unwrap();
+        db.close().unwrap();
+        fs::write(
+            source.path.join("data/memory.db-shm"),
+            vec![0_u8; 32 * 1024],
+        )
+        .unwrap();
+        refused_shadow_source(&source.path, "orphan SHM");
+    }
+
+    #[test]
+    fn r6_storage_shadow_rejects_rollback_journal_without_recovering_it() {
+        let active = temp_fixture_dir();
+        let source = temp_fixture_dir();
+        let writer = Connection::open(active.path.join("data/memory.db")).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA cache_size=2;
+             CREATE TABLE tenant(id INTEGER PRIMARY KEY, revision INTEGER, pad BLOB);
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<64)
+             INSERT INTO tenant SELECT x,10,zeroblob(3000) FROM n;
+             BEGIN IMMEDIATE; UPDATE tenant SET revision=20;",
+            )
+            .unwrap();
+        for name in ["memory.db", "memory.db-journal"] {
+            let copied = fs::copy(
+                active.path.join("data").join(name),
+                source.path.join("data").join(name),
+            )
+            .unwrap();
+            assert!(copied > 512);
+        }
+        writer.execute_batch("ROLLBACK").unwrap();
+        refused_shadow_source(&source.path, "unrecovered rollback journal");
+    }
+
+    fn check_failed_sidecar_stat(name: &'static str) {
+        let source = temp_fixture_dir();
+        Connection::open(source.path.join("data/memory.db"))
+            .unwrap()
+            .execute_batch("CREATE TABLE tenant(id INTEGER);")
+            .unwrap();
+        crate::memory::FAIL_SIDECAR_STAT.set(Some(name));
+        refused_shadow_source(&source.path, name);
+        assert!(
+            crate::memory::FAIL_SIDECAR_STAT.take().is_none(),
+            "the real sidecar lookup was not reached"
+        );
+    }
+
+    #[test]
+    fn r6_storage_shadow_refuses_failed_wal_stat() {
+        check_failed_sidecar_stat("memory.db-wal");
+    }
+
+    #[test]
+    fn r6_storage_shadow_refuses_failed_shm_stat() {
+        check_failed_sidecar_stat("memory.db-shm");
+    }
+
+    #[test]
+    fn r6_storage_shadow_closed_wal_under_canonical_path_preserves_source() {
+        let root = DisposableShadowRoot::create().unwrap();
+        let raw = root.path.join("source # % 茶");
+        fs::create_dir_all(raw.join("data")).unwrap();
+        let source = fs::canonicalize(&raw).unwrap();
+        let db = Connection::open(source.join("data/memory.db")).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE tenant(id INTEGER); INSERT INTO tenant VALUES(13);").unwrap();
+        db.close().unwrap();
+        let before = sqlite_files(&source);
+        assert_eq!(before.len(), 1);
+        let target = root.path.join("frozen");
+        freeze_source_data_snapshot(&source, &target).unwrap();
+        assert!(sqlite_files(&source) == before);
+        let frozen = Connection::open_with_flags(
+            target.join("data/memory.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let id: i64 = frozen
+            .query_row("SELECT id FROM tenant", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(id, 13);
     }
 
     #[test]
     fn freeze_source_data_snapshot_captures_uncheckpointed_wal_consistently_without_mutating_src() {
-        let root = crate::install_root::development_root(
-            std::env::temp_dir().join(format!("her-shadow-wal-snap-{}", std::process::id())),
-        );
-        let _ = fs::remove_dir_all(&root);
+        use sha2::{Digest, Sha256};
+        let root_guard = DisposableShadowRoot::create().unwrap();
+        let root = root_guard.path.clone();
         let src_root = root.join("src");
         let dst_root = root.join("dst");
         fs::create_dir_all(src_root.join("data")).unwrap();
+        fs::write(
+            src_root.join("data/social-v2.json"),
+            json!({"conversations": {"group:1": {"unread": []}}}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            src_root.join("data/initial-prompts.json"),
+            json!({"prompts": []}).to_string(),
+        )
+        .unwrap();
 
         let src_db = src_root.join("data/memory.db");
         let writer = rusqlite::Connection::open(&src_db).unwrap();
@@ -3081,12 +4125,76 @@ mod tests {
                  INSERT INTO items(id, val) VALUES(1, 'committed-wal-row');",
             )
             .unwrap();
-        // Start an uncommitted transaction holding a pending row in WAL while freeze runs.
+        let dir_inventory = |dir: &Path| -> Vec<(String, u64, Option<Vec<u8>>)> {
+            let mut entries: Vec<(String, u64, Option<Vec<u8>>)> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let len = entry.metadata().unwrap().len();
+                    let digest = match fs::read(entry.path()) {
+                        Ok(bytes) => Some(Sha256::digest(&bytes).to_vec()),
+                        // An active SQLite writer can lock a byte range in SHM on Windows.
+                        // The idle comparison below requires a full digest on all platforms.
+                        #[cfg(windows)]
+                        Err(err)
+                            if name == "memory.db-shm"
+                                && err.raw_os_error()
+                                    == Some(
+                                        windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION as i32,
+                                    ) =>
+                        {
+                            None
+                        }
+                        Err(err) => panic!("cannot read source fixture {name}: {err}"),
+                    };
+                    (name, len, digest)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+
+        // Keep the connection open so WAL and SHM survive. Establish the reader's view
+        // before taking the idle baseline, when every sidecar can be read on Windows.
+        let data = src_root.join("data");
+        let rows: i64 = writer
+            .query_row("SELECT count(*) FROM items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        let idle = dir_inventory(&data);
+        assert!(
+            idle.iter()
+                .any(|(name, len, hash)| { name == "memory.db-shm" && *len > 0 && hash.is_some() }),
+            "the idle snapshot check needs a byte digest of the SHM sidecar"
+        );
+        freeze_source_data_snapshot(&src_root, &root.join("idle")).unwrap();
+        assert_eq!(dir_inventory(&data), idle, "idle source bytes changed");
+
+        // Keep an uncommitted write open throughout the second snapshot.
         writer
             .execute_batch("BEGIN IMMEDIATE; INSERT INTO items(id, val) VALUES(2, 'uncommitted-row');")
             .unwrap();
+        let before_inventory = dir_inventory(&data);
+        assert!(
+            before_inventory
+                .iter()
+                .any(|(n, len, _)| n == "memory.db-wal" && *len > 0),
+            "expected non-empty WAL sidecar before snapshot: {:?}",
+            before_inventory
+                .iter()
+                .map(|(n, l, _)| (n, l))
+                .collect::<Vec<_>>()
+        );
 
         freeze_source_data_snapshot(&src_root, &dst_root).unwrap();
+
+        // Always compare the file set, lengths and every readable byte digest.
+        let after_inventory = dir_inventory(&data);
+        assert_eq!(
+            after_inventory, before_inventory,
+            "freeze_source_data_snapshot must not mutate source files or WAL/SHM sidecars"
+        );
 
         writer.execute_batch("COMMIT;").unwrap();
         drop(writer);
@@ -3108,6 +4216,259 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(rows, vec![(1, "committed-wal-row".to_string())]);
-        let _ = fs::remove_dir_all(&root);
+        drop(snap_conn);
+    }
+
+    #[test]
+    fn r6_private_shadow_root_is_owner_only_before_any_snapshot_is_written() {
+        let dir = DisposableShadowRoot::create().unwrap();
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0);
+        crate::guarded_fs::verify_path_exact_acl(
+            &dir.path,
+            true,
+            crate::guarded_fs::AclPolicy::OwnerOnly,
+        )
+        .expect("the frozen source and both disposable arms must be owner-only");
+    }
+
+    #[test]
+    fn r6_private_spot_sample_has_owner_only_permissions_without_temporary_siblings() {
+        let dir = DisposableShadowRoot::create().unwrap();
+        let target = dir.path.join("requested.json");
+        let file = ensure_safe_output_path(&target, &dir.path).unwrap();
+        write_spot_sample(&file, &dir.path, "synthetic sample").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"synthetic sample");
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 1);
+        crate::guarded_fs::verify_path_exact_acl(
+            &file,
+            false,
+            crate::guarded_fs::AclPolicy::OwnerOnly,
+        )
+        .expect("private samples must retain owner-only permissions");
+    }
+
+    #[test]
+    fn private_samples_refuse_other_checkouts_at_selection_and_publication() {
+        let fixture = temp_fixture_dir();
+        for linked in [false, true] {
+            let output = fixture
+                .path
+                .join(if linked { "worktree" } else { "checkout" });
+            fs::create_dir(&output).unwrap();
+            let path = output.join("missing/sample.json");
+            let selected = ensure_safe_output_path(&path, &fixture.path).unwrap();
+            if linked {
+                fs::write(output.join(".git"), b"gitdir: ../owner").unwrap();
+            } else {
+                fs::create_dir(output.join(".git")).unwrap();
+            }
+            assert!(ensure_safe_output_path(&path, &fixture.path).is_err());
+            assert!(write_spot_sample(&selected, &fixture.path, "synthetic").is_err());
+            assert!(!output.join("missing").exists());
+        }
+        for relative in [".git", "nested/.git/sample.json"] {
+            assert!(ensure_safe_output_path(&fixture.path.join(relative), &fixture.path).is_err());
+        }
+    }
+
+    #[test]
+    fn r6_private_spot_sample_cannot_replace_an_input_appearing_after_selection() {
+        let root = temp_fixture_dir();
+        let history = root.path.join("history.jsonl");
+        let validated = ensure_safe_output_path(&history, &root.path).unwrap();
+        fs::write(&history, b"independent original").unwrap();
+        let result = write_spot_sample(&validated, &root.path, "synthetic sample");
+        assert_eq!(
+            fs::read(&history).unwrap(),
+            b"independent original",
+            "a private sample replaced the source during publication"
+        );
+        assert!(result.is_err());
+        assert!(ensure_safe_output_path(&history, &root.path).is_err());
+    }
+
+    #[test]
+    fn r6_private_spot_sample_stays_outside_runtime_source_areas() {
+        let guard = temp_fixture_dir();
+        let root = &guard.path;
+        let history = root.join("history.jsonl");
+        fs::write(
+            root.join("config/config.json"),
+            json!({"ownerQQ":8808,"allow":{"groups":[420042],"private":[8808]}}).to_string(),
+        )
+        .unwrap();
+        write_synthetic_history(&history, 2, 2);
+        for area in ["data", "config", "resources"] {
+            let dest = root.join(area).join("sample.json");
+            let result = run_shadow(&ShadowOptions {
+                runtime_root: root.clone(),
+                history_path: history.clone(),
+                persona_path: None,
+                thresholds_path: None,
+                turns: 4,
+                private_target: 2,
+                group_target: 2,
+                spot_check_out: Some(dest.clone()),
+            });
+            assert!(
+                !dest.exists(),
+                "sample was written into a runtime input directory"
+            );
+            assert!(result.unwrap_err().contains("spot-check"));
+        }
+    }
+
+    #[test]
+    fn r6_spot_output_requires_a_verified_checkout_before_creation() {
+        let fixture = DisposableShadowRoot::create().unwrap();
+        let target = fixture.path.join("samples").join("private.json");
+        let missing = fixture.path.join("unavailable-checkout");
+        let result = ensure_spot_path_for_checkout(&target, Some(&missing));
+        assert!(
+            result.is_err(),
+            "an unknown checkout must block sample creation"
+        );
+        assert!(!target.parent().unwrap().exists());
+        let verified = ensure_safe_output_path(&target, &fixture.path).unwrap();
+        fs::write(target.parent().unwrap(), b"changed since preflight").unwrap();
+        assert!(write_spot_sample(&verified, &fixture.path, "private fixture").is_err());
+        assert_eq!(
+            fs::read(target.parent().unwrap()).unwrap(),
+            b"changed since preflight"
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn r5_08_and_r5_09_source_metadata_errors_and_private_spot_check_destination() {
+        // R5-08 (a): optional_plain_source_file_with treats ONLY NotFound as absence and
+        // propagates PermissionDenied / other inspection errors.
+        let fake_path = Path::new("nonexistent-synthetic-social-v2.json");
+        let absent = optional_plain_source_file_with(
+            |_| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+            fake_path,
+            "social-v2.json",
+        )
+        .unwrap();
+        assert!(absent.is_none());
+        let denied = optional_plain_source_file_with(
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "access denied",
+                ))
+            },
+            fake_path,
+            "social-v2.json",
+        )
+        .expect_err("PermissionDenied metadata error must propagate rather than look absent");
+        assert!(denied.contains("social-v2.json"), "{denied}");
+
+        // R5-08 (b): non-directory `data` or directory in place of `social-v2.json` fails closed
+        // instead of silently fabricating empty state.
+        let root_guard = DisposableShadowRoot::create().unwrap();
+        let root = root_guard.path.clone();
+        let src_root = root.join("src");
+        let dst_root = root.join("dst");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::write(src_root.join("data"), b"not-a-directory").unwrap();
+        let meta_err = freeze_source_data_snapshot(&src_root, &dst_root)
+            .expect_err("non-directory source data/ must fail closed");
+        assert!(meta_err.contains("ordinary directory"), "{meta_err}");
+
+        let src_root2 = root.join("src2");
+        let dst_root2 = root.join("dst2");
+        fs::create_dir_all(src_root2.join("data/social-v2.json")).unwrap();
+        let dir_social_err = freeze_source_data_snapshot(&src_root2, &dst_root2)
+            .expect_err("directory at social-v2.json must fail closed");
+        assert!(
+            dir_social_err.contains("social-v2.json"),
+            "{dir_social_err}"
+        );
+
+        // R5-08 (c): permitted absent optional files succeed cleanly with synthesized empty social state.
+        let src_root3 = root.join("src3");
+        let dst_root3 = root.join("dst3");
+        fs::create_dir_all(src_root3.join("data")).unwrap();
+        freeze_source_data_snapshot(&src_root3, &dst_root3).unwrap();
+        assert!(dst_root3.join("data/social-v2.json").is_file());
+        assert!(!dst_root3.join("data/initial-prompts.json").exists());
+
+        // R5-09 (a): spot-check output inside the public repository checkout must be refused before
+        // creating any parent directory or file.
+        let repo_root = root.join("fixture-checkout");
+        fs::create_dir(&repo_root).unwrap();
+        let probe_dir = repo_root.join("nested");
+        let repo_parent = repo_root.parent().expect("repo parent");
+        let repo_parent_plain = repo_parent.to_string_lossy();
+        let repo_parent_plain = repo_parent_plain
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&repo_parent_plain);
+        let repo_leaf = repo_root.file_name().expect("repo leaf").to_string_lossy();
+        let repo_spot = PathBuf::from(format!(
+            "{repo_parent_plain}/.//{repo_leaf}/{}/spot.json",
+            probe_dir.file_name().unwrap().to_string_lossy()
+        ));
+        let spot_err = ensure_spot_path_for_checkout(&repo_spot, Some(&repo_root));
+        assert!(
+            spot_err.is_err(),
+            "spot-check output inside public repository checkout must be rejected, got: {spot_err:?}"
+        );
+        assert!(
+            !probe_dir.exists(),
+            "rejected spot-check destination must not create any directory"
+        );
+
+        // R5-09 (b): compare sampling OFF vs expressly private synthetic spot-check output.
+        let fx_root_guard = temp_fixture_dir();
+        let fx_root = fx_root_guard.path.clone();
+        let cfg = json!({
+            "ownerQQ": 8808,
+            "allow": {"groups": [420042], "private": [8808]},
+            "memory": {"enabled": true}
+        });
+        fs::write(fx_root.join("config/config.json"), cfg.to_string()).unwrap();
+        let history = fx_root.join("history.jsonl");
+        write_synthetic_history(&history, 2, 2);
+
+        let off_report = run_shadow(&ShadowOptions {
+            runtime_root: fx_root.clone(),
+            history_path: history.clone(),
+            persona_path: None,
+            thresholds_path: None,
+            turns: 4,
+            private_target: 2,
+            group_target: 2,
+            spot_check_out: None,
+        })
+        .unwrap();
+        let off_val = serde_json::to_value(&off_report).unwrap();
+        assert!(off_val.get("samples").is_none());
+        let spot_file = fx_root.join("private-samples/spot.json");
+        assert!(
+            !spot_file.exists(),
+            "sampling off must not create spot-check file"
+        );
+
+        let on_report = run_shadow(&ShadowOptions {
+            runtime_root: fx_root.clone(),
+            history_path: history,
+            persona_path: None,
+            thresholds_path: None,
+            turns: 4,
+            private_target: 2,
+            group_target: 2,
+            spot_check_out: Some(spot_file.clone()),
+        })
+        .unwrap();
+        let on_val = serde_json::to_value(&on_report).unwrap();
+        assert!(on_val.get("samples").is_none());
+        assert!(spot_file.is_file());
+        let spot_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&spot_file).unwrap()).unwrap();
+        assert_eq!(spot_doc["artifactClass"], "private-spot-check");
+        assert_eq!(spot_doc["audience"], "private-local-only");
+        assert_eq!(spot_doc["publishable"], false);
+        assert_eq!(spot_doc["recallMode"], "sparse-only");
     }
 }

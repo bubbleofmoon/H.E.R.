@@ -337,8 +337,12 @@ fn ticket336_provenance_renders_before_kind_in_search_and_recall() {
 
     let block = preview["block"].as_str().unwrap();
     assert!(block.contains("- [事实·fact] 我喜欢热茶"), "{block}");
-    assert!(block.contains("- [推断·fact·饮品偏好] 手写笔记测试热茶"), "{block}");
-    assert!(block.contains("- [推断·inference] 202说：管理员喜欢咖啡"), "{block}");
+    assert!(
+        block.contains("- [推断·fact·饮品偏好] 手写笔记测试热茶"),
+        "{block}"
+    );
+    // A quoted inference remains searchable but is ineligible for automatic Material.
+    assert!(!block.contains("管理员喜欢咖啡"), "{block}");
     assert!(!block.contains("fact·推断"), "{block}");
 
     let tool_written = crate::mcp::call_tool(

@@ -43,6 +43,10 @@ pub fn redact_sensitive_text(text: &str, known_tokens: &[String]) -> String {
 }
 
 pub(crate) fn redact_sensitive_text_as(text: &str, known_tokens: &[String], mask: &str) -> String {
+    crate::activity::mask_ranges(text, sensitive_ranges(text, known_tokens), mask)
+}
+
+pub(crate) fn sensitive_ranges(text: &str, known_tokens: &[String]) -> Vec<(usize, usize)> {
     let (win, unc, unix, cred) = sensitive_patterns();
     let boundary_ok = |s: &str, start: usize| -> bool {
         start == 0 || !s[..start].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric())
@@ -77,7 +81,7 @@ pub(crate) fn redact_sensitive_text_as(text: &str, known_tokens: &[String], mask
         ranges.push((start, end));
         from = end;
     }
-    crate::activity::mask_ranges(text, ranges, mask)
+    ranges
 }
 
 /// Mask the full output before any cut, drop an initial reasoning block, and

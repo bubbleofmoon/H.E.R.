@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc, Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError,
+        mpsc, Arc, LazyLock, Mutex, OnceLock, PoisonError,
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -92,28 +92,28 @@ pub enum BatchEncodeResult {
     Unavailable,
 }
 
-type QueryEmbedReply = (u64, Option<([u8; 32], Vec<u8>)>);
+type QueryEmbedding = ([u8; 32], Vec<u8>);
+type CompleteQuery = Box<dyn FnOnce(Option<QueryEmbedding>) + Send>;
 
-/// Pending single-query embedding computation dispatched to the bounded dense worker.
-pub struct PendingQueryEmbed {
+/// Pending query and optional post-inference work on the same bounded worker.
+pub struct PendingQueryEmbed<T = QueryEmbedding> {
     req_id: u64,
-    rx: mpsc::Receiver<QueryEmbedReply>,
+    rx: mpsc::Receiver<(u64, Option<T>)>,
     latest_req_id: Arc<AtomicU64>,
     _demand: LiveDemandGuard,
 }
 
-impl PendingQueryEmbed {
-    /// Waits for the single-query embedding until `deadline` without holding any store or restore
-    /// lock. Expired or superseded answers are discarded; the worker retains its admission permit
-    /// until the native inference call actually finishes.
-    pub fn recv_before(
-        &self,
-        deadline: Instant,
-    ) -> Result<([u8; 32], Vec<u8>), DenseUnavailableReason> {
+impl<T> PendingQueryEmbed<T> {
+    /// The caller holds no store or restore lock. The worker retains its
+    /// permit through completion even if the receiver times out first.
+    pub fn recv_before(&self, deadline: Instant) -> Result<T, DenseUnavailableReason> {
         let Some((req_id, payload)) = receive_before(&self.rx, deadline) else {
             return Err(DenseUnavailableReason::DeadlineExceeded);
         };
-        if req_id != self.req_id || self.latest_req_id.load(Ordering::Acquire) != self.req_id {
+        if Instant::now() >= deadline
+            || req_id != self.req_id
+            || self.latest_req_id.load(Ordering::Acquire) != self.req_id
+        {
             return Err(DenseUnavailableReason::DeadlineExceeded);
         }
         payload.ok_or(DenseUnavailableReason::Unavailable)
@@ -156,7 +156,7 @@ impl DenseModel {
         &self.spec
     }
 
-    /// Returns true while the single bounded worker holds an active inference or load permit.
+    /// True while the worker owns a load, inference or query completion.
     pub fn is_busy(&self) -> bool {
         self.runner.busy.load(Ordering::Acquire)
     }
@@ -169,8 +169,20 @@ impl DenseModel {
         query: String,
         deadline: Instant,
     ) -> Result<PendingQueryEmbed, DenseUnavailableReason> {
+        self.try_start_query_with(resources, query, deadline, std::convert::identity)
+    }
+
+    /// Complete one optional lookup after releasing the model state lock.
+    /// The callback owns its inputs. Its only output is the pending reply.
+    pub fn try_start_query_with<T: Send + 'static>(
+        &self,
+        resources: Arc<dyn ModelResources>,
+        query: String,
+        deadline: Instant,
+        complete: impl FnOnce(QueryEmbedding) -> T + Send + 'static,
+    ) -> Result<PendingQueryEmbed<T>, DenseUnavailableReason> {
         self.runner
-            .try_start_query(self.spec.clone(), resources, query, deadline)
+            .try_start_query(self.spec.clone(), resources, query, deadline, complete)
     }
 
     /// Interruptible batch encoding for background migration, strictly outside SQLite and restore
@@ -377,7 +389,7 @@ enum WorkerJob {
         resources: Arc<dyn ModelResources>,
         query: String,
         deadline: Instant,
-        reply: mpsc::SyncSender<QueryEmbedReply>,
+        reply: CompleteQuery,
         _permit: PermitGuard,
     },
     QueryAndBackfill {
@@ -399,6 +411,8 @@ struct ModelRunner {
     demand_latched: Arc<AtomicBool>,
     next_req_id: AtomicU64,
     latest_req_id: Arc<AtomicU64>,
+    // The single admission permit precedes model state. No SQLite or application gate
+    // may be held while loading or encoding. The state lock is never needed to release a permit.
     state: Arc<Mutex<ModelState>>,
     load: Arc<LoadModel>,
     worker: OnceLock<mpsc::SyncSender<WorkerJob>>,
@@ -487,7 +501,10 @@ impl ModelRunner {
                                 let qv = encode_query(&spec, &mut model.embed, &query)?;
                                 Some((model.fingerprint, qv))
                             })();
-                            let _ = reply.try_send((req_id, res));
+                            // The state guard above is gone before a reader can open.
+                            if Instant::now() < deadline {
+                                reply(res);
+                            }
                         }
                         WorkerJob::QueryAndBackfill {
                             spec,
@@ -532,13 +549,14 @@ impl ModelRunner {
         self.worker.get()
     }
 
-    fn try_start_query(
+    fn try_start_query<T: Send + 'static>(
         &self,
         spec: DenseModelSpec,
         resources: Arc<dyn ModelResources>,
         query: String,
         deadline: Instant,
-    ) -> Result<PendingQueryEmbed, DenseUnavailableReason> {
+        complete: impl FnOnce(QueryEmbedding) -> T + Send + 'static,
+    ) -> Result<PendingQueryEmbed<T>, DenseUnavailableReason> {
         self.live_demand.fetch_add(1, Ordering::AcqRel);
         self.demand_latched.store(true, Ordering::Release);
         let demand = LiveDemandGuard {
@@ -564,7 +582,9 @@ impl ModelRunner {
                 resources,
                 query,
                 deadline,
-                reply: reply_tx,
+                reply: Box::new(move |embedding| {
+                    let _ = reply_tx.try_send((req_id, embedding.map(complete)));
+                }),
                 _permit: permit,
             })
             .is_err()
@@ -669,82 +689,71 @@ impl Reader<'_> {
     }
 }
 
-/// Statement-level SQLite interrupt guard that enforces a wall-clock `deadline` via SQLite's
-/// `InterruptHandle` and verifies final completion against `deadline` after joining its timer thread.
-pub struct SqlDeadlineGuard {
-    deadline: Instant,
-    state: Arc<(Mutex<bool>, Condvar)>,
-    timed_out: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
+// A rusqlite connection is !Sync, so two live borrows of the same connection
+// must be on this thread. Refuse an overlapping scope before replacing SQLite's
+// single hook. Keep independent databases usable inside a guarded operation.
+thread_local! {
+    static GUARDED: std::cell::RefCell<std::collections::BTreeSet<usize>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
 }
 
-impl SqlDeadlineGuard {
-    /// Arm an interrupt timer against `conn` for `deadline`; returns `Err(...)` if already expired
-    /// or if the watchdog thread cannot be spawned so callers fail closed.
-    pub fn arm(conn: &Connection, deadline: Instant) -> Result<Self, &'static str> {
+/// Checks the deadline on the connection's SQLite VM thread. This guard has no timer
+/// thread, so releasing the guard never waits for a watchdog under a store lock.
+/// HER owns the progress hook for its scoped connections; scopes on one handle must not overlap.
+pub struct SqlDeadlineGuard<'c> {
+    conn: &'c Connection,
+    deadline: Arc<Instant>,
+}
+
+impl<'c> SqlDeadlineGuard<'c> {
+    /// Interrupt long statements and discard late results, even for short statements.
+    pub fn arm(conn: &'c Connection, deadline: Instant) -> Result<Self, &'static str> {
         if Instant::now() >= deadline {
             return Err("memory wake budget expired");
         }
-        let state = Arc::new((Mutex::new(false), Condvar::new()));
-        let timed_out = Arc::new(AtomicBool::new(false));
-        let handle = conn.get_interrupt_handle();
-        let state_bg = Arc::clone(&state);
-        let timed_out_bg = Arc::clone(&timed_out);
-        let join = thread::Builder::new()
-            .name("memory-sql-deadline".into())
-            .spawn(move || {
-                let (lock, cvar) = &*state_bg;
-                let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                while !*done {
-                    let triggered = match deadline.checked_duration_since(Instant::now()) {
-                        None => true,
-                        Some(rem) => {
-                            let (guard, wait_res) = cvar
-                                .wait_timeout(done, rem)
-                                .unwrap_or_else(PoisonError::into_inner);
-                            done = guard;
-                            !*done && wait_res.timed_out()
-                        }
-                    };
-                    if triggered {
-                        timed_out_bg.store(true, Ordering::Release);
-                        while !*done {
-                            handle.interrupt();
-                            let (guard, _) = cvar
-                                .wait_timeout(done, Duration::from_millis(1))
-                                .unwrap_or_else(PoisonError::into_inner);
-                            done = guard;
-                        }
-                        break;
-                    }
-                }
-            })
-            .map_err(|_| "sql deadline watchdog unavailable")?;
-        Ok(Self {
-            deadline,
-            state,
-            timed_out,
-            join: Some(join),
-        })
+        unsafe extern "C" fn expired(data: *mut std::ffi::c_void) -> std::ffi::c_int {
+            // SAFETY: arm installs a pointer to the immutable allocation held by the guard.
+            // SQLite invokes the callback synchronously on this connection until Drop removes it.
+            let deadline = unsafe { &*data.cast::<Instant>() };
+            (Instant::now() >= *deadline).into()
+        }
+        let key = std::ptr::from_ref(conn).addr();
+        if !GUARDED.with(|active| active.borrow_mut().insert(key)) {
+            return Err("memory SQL deadline already active on this connection");
+        }
+        let deadline = Arc::new(deadline);
+        // SAFETY: Connection is not Sync and the guard borrows it for the whole registration.
+        // The address stays valid across moves of the guard. The callback never re-enters SQLite.
+        unsafe {
+            ffi::sqlite3_progress_handler(
+                conn.handle(),
+                256,
+                Some(expired),
+                Arc::as_ptr(&deadline).cast_mut().cast(),
+            );
+        }
+        Ok(Self { conn, deadline })
     }
 
-    /// Disarm and join the interrupt watchdog thread first, then report `true` if the statement
-    /// was interrupted or wall-clock time reached `deadline` at completion.
-    pub fn finish(mut self) -> bool {
-        self.stop_watchdog();
-        self.timed_out.load(Ordering::Acquire) || Instant::now() >= self.deadline
+    /// Check the caller's original budget at the return boundary.
+    pub fn finish(self) -> bool {
+        let deadline = *self.deadline;
+        drop(self);
+        Instant::now() >= deadline
     }
+}
 
-    fn stop_watchdog(&mut self) {
-        let (lock, cvar) = &*self.state;
-        {
-            let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            *done = true;
-            cvar.notify_all();
+impl Drop for SqlDeadlineGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the connection is still borrowed. Remove the callback before freeing its data.
+        unsafe {
+            ffi::sqlite3_progress_handler(self.conn.handle(), 0, None, std::ptr::null_mut());
         }
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        GUARDED.with(|active| {
+            active
+                .borrow_mut()
+                .remove(&std::ptr::from_ref(self.conn).addr());
+        });
     }
 }
 
@@ -766,21 +775,15 @@ pub fn run_sql_within<T>(
     Ok(out)
 }
 
-impl Drop for SqlDeadlineGuard {
-    fn drop(&mut self) {
-        self.stop_watchdog();
-    }
-}
-
 /// Rank cached embedding vectors visible to `reader` within `ceiling` cosine distance, enforcing
-/// an optional execution `deadline` via SQLite's interrupt handle so long scans fail back cleanly.
+/// an optional execution `deadline` via SQLite's progress hook so long scans fail back cleanly.
 pub(super) fn rank_cached_vector_within(
     reader: &Reader<'_>,
     query_vector: &[u8],
     excluded: &str,
     limit: usize,
     model: &[u8],
-    ceiling: f64,
+    config: &super::RecallConfig,
     deadline: Option<Instant>,
 ) -> Result<Vec<DenseCandidate>, super::DenseFallbackReason> {
     if let Some(limit_at) = deadline {
@@ -799,7 +802,15 @@ pub(super) fn rank_cached_vector_within(
         ),
         None => None,
     };
-    let res = rank_cached(reader, query_vector, excluded, limit, model, ceiling);
+    let res = rank_cached(
+        reader,
+        query_vector,
+        excluded,
+        limit,
+        model,
+        config,
+        deadline,
+    );
     let timed_out = guard.is_some_and(SqlDeadlineGuard::finish);
     if timed_out || deadline.is_some_and(|limit_at| Instant::now() >= limit_at) {
         return Err(super::DenseFallbackReason::DeadlineExceeded);
@@ -814,9 +825,9 @@ pub(super) fn rank_cached_vector(
     excluded: &str,
     limit: usize,
     model: &[u8],
-    ceiling: f64,
+    config: &super::RecallConfig,
 ) -> Option<Vec<DenseCandidate>> {
-    rank_cached_vector_within(reader, query_vector, excluded, limit, model, ceiling, None).ok()
+    rank_cached_vector_within(reader, query_vector, excluded, limit, model, config, None).ok()
 }
 
 /// Rank cached embedding vectors using a precomputed `DenseProbe`.
@@ -825,16 +836,9 @@ pub(super) fn rank_cached_probe(
     probe: &DenseProbe,
     excluded: &str,
     limit: usize,
-    ceiling: f64,
+    config: &super::RecallConfig,
 ) -> Option<Vec<DenseCandidate>> {
-    rank_cached_vector(
-        reader,
-        &probe.vector,
-        excluded,
-        limit,
-        &probe.model,
-        ceiling,
-    )
+    rank_cached_vector(reader, &probe.vector, excluded, limit, &probe.model, config)
 }
 
 pub(super) fn rank_with_ceiling(
@@ -842,7 +846,7 @@ pub(super) fn rank_with_ceiling(
     reader: &Reader<'_>,
     excluded: &str,
     limit: usize,
-    ceiling: f64,
+    config: &super::RecallConfig,
 ) -> Option<Vec<DenseCandidate>> {
     if !reader.conn.is_autocommit() {
         return None;
@@ -870,7 +874,8 @@ pub(super) fn rank_with_ceiling(
     while let Some(vector) = receive_before(&vectors, deadline) {
         completed.push(vector);
     }
-    if !completed.is_empty() {
+    if !completed.is_empty() && valid_embedding_batch(spec, model, pending.len(), &completed) {
+        // A failed cache write still permits ranking previously cached results.
         let _ = publish(
             reader,
             &incarnation,
@@ -880,7 +885,7 @@ pub(super) fn rank_with_ceiling(
             completed,
         );
     }
-    rank_cached(reader, &query_vector, excluded, limit, &model, ceiling)
+    rank_cached(reader, &query_vector, excluded, limit, &model, config, None)
 }
 
 fn encode_query(
@@ -898,15 +903,25 @@ fn rank_cached(
     excluded: &str,
     limit: usize,
     model: &[u8],
-    ceiling: f64,
+    config: &super::RecallConfig,
+    deadline: Option<Instant>,
 ) -> Option<Vec<DenseCandidate>> {
+    let ceiling = config.max_distance;
     if limit == 0 || !ceiling.is_finite() || !(0.0..=2.0).contains(&ceiling) {
         return Some(Vec::new());
     }
     // Resolve grants and read ranked rows in the same snapshot. A previously indexed memory
     // must still pass the current reader's ACL before it can compete for a dense rank.
     let tx = Transaction::new_unchecked(reader.conn, TransactionBehavior::Deferred).ok()?;
-    let (visibility, args) = scope(&tx, reader).ok()?;
+    let (visibility, args) = super::material_filter(
+        &tx,
+        &reader.key,
+        reader.is_owner,
+        config.reference_now_ms.unwrap_or_else(super::now_ms),
+        deadline,
+    )
+    .ok()?;
+    super::check_sql_deadline(deadline).ok()?;
     let sql = format!(
         "WITH scoped AS MATERIALIZED (
             SELECT m.id, vec_distance_cosine(e.embedding, ?1) AS distance
@@ -924,6 +939,7 @@ fn rank_cached(
     refs.extend(args.iter().map(|arg| arg as &dyn ToSql));
     refs.push(&ceiling);
     let mut stmt = tx.prepare(&sql).ok()?;
+    super::check_sql_deadline(deadline).ok()?;
     let mut candidates = stmt
         .query_map(refs.as_slice(), |row| {
             let row = read_row(row)?;
@@ -947,17 +963,32 @@ fn rank_cached(
 }
 
 fn scope(conn: &Connection, reader: &Reader<'_>) -> rusqlite::Result<(String, Vec<String>)> {
-    visibility_filter(conn, &reader.key, reader.is_owner, &[])
+    visibility_filter(conn, &reader.key, reader.is_owner, &[], None)
 }
 
-struct PendingRow {
-    id: i64,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingRow {
+    pub(super) id: i64,
     subject: Option<String>,
     content: String,
+    owner_type: String,
+    owner_id: String,
+    scope: String,
 }
 
 impl PendingRow {
-    fn text(&self, spec: &DenseModelSpec) -> String {
+    pub(super) fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            subject: row.get(1)?,
+            content: row.get(2)?,
+            owner_type: row.get(3)?,
+            owner_id: row.get(4)?,
+            scope: row.get(5)?,
+        })
+    }
+
+    pub(super) fn text(&self, spec: &DenseModelSpec) -> String {
         spec.passage(self.subject.as_deref(), &self.content)
     }
 }
@@ -970,7 +1001,7 @@ fn pending_rows(
     let tx = Transaction::new_unchecked(reader.conn, TransactionBehavior::Deferred)?;
     let (visibility, args) = scope(&tx, reader)?;
     let sql = format!(
-        "SELECT m.id, m.subject, m.content
+        "SELECT m.id, m.subject, m.content, m.owner_type, m.owner_id, m.scope
          FROM memory m LEFT JOIN memory_embedding_cache e
            ON e.memory_id = m.id AND e.model = ?1 AND length(e.embedding) IN (0, ?2)
          WHERE e.memory_id IS NULL AND {visibility}
@@ -980,13 +1011,7 @@ fn pending_rows(
     refs.extend(args.iter().map(|arg| arg as &dyn ToSql));
     let pending = {
         let mut stmt = tx.prepare(&sql)?;
-        let rows = stmt.query_map(refs.as_slice(), |row| {
-            Ok(PendingRow {
-                id: row.get(0)?,
-                subject: row.get(1)?,
-                content: row.get(2)?,
-            })
-        })?;
+        let rows = stmt.query_map(refs.as_slice(), PendingRow::read)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     tx.commit()?;
@@ -1001,30 +1026,88 @@ fn publish(
     pending: &[PendingRow],
     vectors: Vec<Vec<u8>>,
 ) -> rusqlite::Result<()> {
-    // Inference holds no SQLite transaction. Revalidate incarnation, each row, and scope when
-    // publishing in case a restore replaced memory.db or the row/grant changed meanwhile.
     atomic(reader.conn, |conn| {
-        if super::db_incarnation(conn)? != expected_incarnation {
-            return Ok(());
-        }
-        let (visibility, args) = scope(conn, reader)?;
-        let sql = format!(
-            "INSERT INTO memory_embedding_cache(memory_id, model, embedding)
-             SELECT m.id, ?1, ?2 FROM memory m
-             WHERE m.id = ?3 AND m.subject IS ?4 AND m.content = ?5 AND {visibility}
-             ON CONFLICT(memory_id) DO UPDATE SET model = excluded.model, embedding = excluded.embedding
-             WHERE memory_embedding_cache.model <> excluded.model
-                OR length(memory_embedding_cache.embedding) <> {expected_bytes}"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        for (row, vector) in pending.iter().zip(vectors) {
-            let mut refs: Vec<&dyn ToSql> =
-                vec![&model, &vector, &row.id, &row.subject, &row.content];
-            refs.extend(args.iter().map(|arg| arg as &dyn ToSql));
-            stmt.execute(refs.as_slice())?;
+        if super::db_incarnation(conn)? == expected_incarnation {
+            publish_rows(conn, Some(reader), model, expected_bytes, pending, &vectors)?;
         }
         Ok(())
     })
+}
+
+/// Called inside the incarnation-checked write transaction. Maintenance has no
+/// reader. A reader-initiated fill additionally needs its current grants.
+pub(super) fn publish_rows(
+    conn: &Connection,
+    reader: Option<&Reader<'_>>,
+    model: &[u8],
+    expected_bytes: i64,
+    pending: &[PendingRow],
+    vectors: &[Vec<u8>],
+) -> rusqlite::Result<(usize, Option<i64>)> {
+    let (visibility, args) = match reader {
+        Some(reader) => scope(conn, reader)?,
+        None => ("m.archived = 0".into(), Vec::new()),
+    };
+    let sql = format!(
+        "INSERT INTO memory_embedding_cache(memory_id, model, embedding)
+         SELECT m.id, ?1, ?2 FROM memory m
+         WHERE m.id = ?3 AND m.subject IS ?4 AND m.content = ?5
+           AND m.owner_type = ?6 AND m.owner_id = ?7 AND m.scope = ?8 AND {visibility}
+         ON CONFLICT(memory_id) DO UPDATE SET model = excluded.model, embedding = excluded.embedding
+         WHERE memory_embedding_cache.model <> excluded.model
+            OR length(memory_embedding_cache.embedding) <> {expected_bytes}"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut written = 0;
+    let mut first_skipped = None;
+    for (row, vector) in pending.iter().zip(vectors) {
+        let mut refs: Vec<&dyn ToSql> = vec![
+            &model,
+            vector,
+            &row.id,
+            &row.subject,
+            &row.content,
+            &row.owner_type,
+            &row.owner_id,
+            &row.scope,
+        ];
+        refs.extend(args.iter().map(|arg| arg as &dyn ToSql));
+        let count = stmt.execute(refs.as_slice())?;
+        if count == 0 && first_skipped.is_none() {
+            first_skipped = Some(row.id);
+        }
+        written += count;
+    }
+    Ok((written, first_skipped))
+}
+
+/// Empty blobs are explicit per-row failure markers. Every other result must
+/// already satisfy the encoder's byte and normalization contract.
+pub(super) fn valid_embedding_batch(
+    spec: &DenseModelSpec,
+    fingerprint: [u8; 32],
+    row_count: usize,
+    vectors: &[Vec<u8>],
+) -> bool {
+    fingerprint == spec.fingerprint()
+        && vectors.len() == row_count
+        && vectors.iter().all(|bytes| {
+            if bytes.is_empty() {
+                return true;
+            }
+            let (values, tail) = bytes.as_chunks::<4>();
+            if !tail.is_empty() || values.len() != spec.dimensions {
+                return false;
+            }
+            let norm = values
+                .iter()
+                .map(|v| f64::from(f32::from_ne_bytes(*v)).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            norm.is_finite()
+                && norm > 0.0
+                && (!spec.normalize || (norm - 1.0).abs() <= f64::from(f32::EPSILON))
+        })
 }
 
 fn encode_one(

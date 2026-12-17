@@ -26,10 +26,32 @@ pub use store::{
     CardVersionWithEvidence, DatedEvent, DigestCardWrite, DigestCursor, DigestMemorySupersession,
     EventSourceLink, ForgetError, ImpressionCard, ImpressionCardEvidence, ImpressionCardVersion,
     MemoryStore, NewDatedEvent, NewMemory, PersonAffinity, PersonCardDetail, PersonCardSummary,
-    Reader, VerifiedMessage, VisibleCard, AFFINITY_24H_MAX_ABS_DELTA, AFFINITY_24H_WINDOW_MS,
-    AFFINITY_DECAY_PERIOD_MS, AFFINITY_DELTA_CLAMP, AFFINITY_MAX_SCORE, AFFINITY_MIN_SCORE,
-    DEFAULT_AFFINITY_SCORE,
+    ReadOnlyOpenError, Reader, VerifiedMessage, VisibleCard, AFFINITY_24H_MAX_ABS_DELTA,
+    AFFINITY_24H_WINDOW_MS, AFFINITY_DECAY_PERIOD_MS, AFFINITY_DELTA_CLAMP, AFFINITY_MAX_SCORE,
+    AFFINITY_MIN_SCORE, DEFAULT_AFFINITY_SCORE,
 };
+
+/// Offline calibration receipts and private evaluation samples must stay
+/// outside every checkout. The caller separately verifies path containment
+/// and rejects redirects before creating directories or publishing files.
+pub fn check_evidence_destination(path: &std::path::Path) -> Result<(), &'static str> {
+    for part in path.ancestors() {
+        if part
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+        {
+            return Err("refusing a Git metadata destination");
+        }
+        // Inspect the entry itself. A directory, worktree file or dangling
+        // link all represent boundaries, even in another checkout.
+        match std::fs::symlink_metadata(part.join(".git")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err("refusing output inside a Git checkout or worktree"),
+            Err(_) => return Err("cannot inspect output checkout boundary"),
+        }
+    }
+    Ok(())
+}
 
 /// Current memory schema version (`PRAGMA user_version`). Version 1 is the frozen
 /// `spec/memory-schema.sql`, version 2 adds `digest_cursor`, version 3 adds `memory_provenance`,
@@ -172,12 +194,21 @@ pub(crate) fn ensure_runtime_meta(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Returns the current database incarnation token, initializing runtime metadata if absent.
 pub fn db_incarnation(conn: &Connection) -> rusqlite::Result<String> {
+    db_incarnation_within(conn, None)
+}
+
+fn db_incarnation_within(
+    conn: &Connection,
+    deadline: Option<std::time::Instant>,
+) -> rusqlite::Result<String> {
+    check_sql_deadline(deadline)?;
     let has_meta: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_runtime_meta')",
         [],
         |r| r.get(0),
     )?;
     if has_meta {
+        check_sql_deadline(deadline)?;
         if let Some(inc) = conn
             .query_row(
                 "SELECT incarnation FROM memory_runtime_meta WHERE id = 1",
@@ -188,6 +219,11 @@ pub fn db_incarnation(conn: &Connection) -> rusqlite::Result<String> {
         {
             return Ok(inc);
         }
+    }
+    check_sql_deadline(deadline)?;
+    if conn.is_readonly(rusqlite::MAIN_DB)? {
+        // An untagged source is eligible for migration only through a writable preflight.
+        return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     atomic(conn, |tx| {
         ensure_runtime_meta(tx)?;
@@ -220,23 +256,57 @@ pub fn prepare_connection_with_timeout(
     conn: Connection,
     busy_timeout: std::time::Duration,
 ) -> Result<Connection, String> {
+    prepare_in_place(&conn, busy_timeout, None)?;
+    Ok(conn)
+}
+
+/// Prepare under the Wake's original deadline and disarm before transferring the connection.
+pub fn prepare_connection_within(
+    conn: Connection,
+    busy_timeout: std::time::Duration,
+    deadline: std::time::Instant,
+) -> Result<Connection, String> {
+    run_sql_within(&conn, deadline, || {
+        prepare_in_place(&conn, busy_timeout, Some(deadline))
+    })
+    .map_err(str::to_owned)??;
+    Ok(conn)
+}
+
+fn prepare_in_place(
+    conn: &Connection,
+    busy_timeout: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), String> {
+    let check = || check_sql_deadline(deadline).map_err(|e| e.to_string());
+    // SQLite's busy sleep does not run VM progress callbacks. A timed connection must
+    // not acquire a fresh wait allowance with every later statement.
+    let busy_timeout = if deadline.is_some() {
+        std::time::Duration::ZERO
+    } else {
+        busy_timeout
+    };
     conn.busy_timeout(busy_timeout).map_err(|e| e.to_string())?;
     // A newer schema is refused before the first write: the journal_mode change below rewrites the header.
+    check()?;
     let stored: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
     if stored > SCHEMA_VERSION {
         return Err("unsupported memory database version".to_string());
     }
+    check()?;
     let journal: String = conn
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
     if !journal.eq_ignore_ascii_case("wal") {
         // journal_mode cannot change in a transaction. Set it first; the schema's same-mode
         // PRAGMA is then harmless inside the transaction containing every DDL/seed operation.
+        check()?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| e.to_string())?;
     }
+    check()?;
     let has_meta: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_runtime_meta')",
@@ -245,6 +315,7 @@ pub fn prepare_connection_with_timeout(
         )
         .map_err(|e| e.to_string())?;
     let has_incarnation = if has_meta {
+        check()?;
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM memory_runtime_meta WHERE id = 1)",
             [],
@@ -255,7 +326,8 @@ pub fn prepare_connection_with_timeout(
         false
     };
     if stored < SCHEMA_VERSION || !has_incarnation {
-        let version = atomic(&conn, |tx| {
+        check()?;
+        let version = atomic(conn, |tx| {
             let v = migrate(tx)?;
             ensure_runtime_meta(tx)?;
             Ok(v)
@@ -264,8 +336,10 @@ pub fn prepare_connection_with_timeout(
         if version != SCHEMA_VERSION {
             return Err("unsupported memory database version".to_string());
         }
+        // The frozen v1 initializer sets a default 5 s timeout on the connection.
+        conn.busy_timeout(busy_timeout).map_err(|e| e.to_string())?;
     }
-    Ok(conn)
+    Ok(())
 }
 
 /// Prepare an opened memory connection for the current schema. A newer version refuses to open.
@@ -450,6 +524,10 @@ fn segment_spans(text: &str) -> Vec<(String, usize, usize)> {
     out
 }
 
+fn private_peer(key: &str) -> Option<&str> {
+    key.strip_prefix("private:").filter(|id| !id.is_empty())
+}
+
 /// 读者可见的 owner 范围。
 #[derive(Debug, Clone)]
 struct ReaderScope {
@@ -463,10 +541,20 @@ fn resolve_reader_scope(
     reader_key: &str,
     is_owner: bool,
 ) -> rusqlite::Result<ReaderScope> {
+    resolve_reader_scope_within(conn, reader_key, is_owner, None)
+}
+
+fn resolve_reader_scope_within(
+    conn: &Connection,
+    reader_key: &str,
+    is_owner: bool,
+    deadline: Option<std::time::Instant>,
+) -> rusqlite::Result<ReaderScope> {
+    check_sql_deadline(deadline)?;
     let mut ids: Vec<String> = vec![reader_key.to_string()];
-    let person = reader_key
-        .strip_prefix("private:")
-        .filter(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+    // An absent person must bind SQL NULL, never the empty reader ID.
+    let person = private_peer(reader_key)
+        .filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
         .map(|qq| format!("person:{qq}"));
     if let Some(p) = &person {
         ids.push(p.clone());
@@ -480,10 +568,9 @@ fn resolve_reader_scope(
                 (SELECT team_id FROM team_member WHERE member_type='session' AND member_id=?1))",
     )?;
     let rows: Vec<(String, String, String)> = stmt
-        .query_map(
-            params![reader_key, person.clone().unwrap_or_default()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?
+        .query_map(params![reader_key, person], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut allow_all = is_owner;
@@ -496,6 +583,7 @@ fn resolve_reader_scope(
                 ids.push(format!("person:{read_id}"))
             }
             "team" if !read_id.is_empty() => {
+                check_sql_deadline(deadline)?;
                 let mut ms = conn
                     .prepare("SELECT member_type, member_id FROM team_member WHERE team_id=?1")?;
                 let members: Vec<(String, String)> = ms
@@ -671,8 +759,9 @@ fn visibility_filter(
     reader_key: &str,
     is_owner: bool,
     kinds: &[String],
+    deadline: Option<std::time::Instant>,
 ) -> rusqlite::Result<(String, Vec<String>)> {
-    let scope = resolve_reader_scope(conn, reader_key, is_owner)?;
+    let scope = resolve_reader_scope_within(conn, reader_key, is_owner, deadline)?;
 
     let mut where_parts: Vec<String> = vec!["m.archived = 0".to_string()];
     let mut args: Vec<String> = Vec::new();
@@ -691,12 +780,30 @@ fn visibility_filter(
             args.push(k.clone());
         }
     }
-    // 硬约束：非 owner 非本会话私聊，看不到 private（任何 ACL 都绕不过）
+    // A group cannot own private rows even if their owner_id matches the group.
     if !is_owner {
-        where_parts.push("(m.scope <> 'private' OR m.owner_id = ?)".to_string());
-        args.push(reader_key.to_string());
+        if private_peer(reader_key).is_some() {
+            where_parts.push("(m.scope <> 'private' OR m.owner_id = ?)".to_string());
+            args.push(reader_key.to_string());
+        } else {
+            where_parts.push("m.scope <> 'private'".to_string());
+        }
     }
     Ok((where_parts.join(" AND "), args))
+}
+
+/// Restrict automatic Material before sparse paging or dense ranking. An ineligible
+/// leader must not consume a rank, affect the runner-up gap or appear in a subject hint.
+fn material_filter(
+    conn: &Connection,
+    reader_key: &str,
+    is_owner: bool,
+    now: i64,
+    deadline: Option<std::time::Instant>,
+) -> rusqlite::Result<(String, Vec<String>)> {
+    let (visibility, args) = visibility_filter(conn, reader_key, is_owner, &[], deadline)?;
+    let filter = format!("{visibility} AND m.kind IN ('fact','preference','event') AND (m.expires_at IS NULL OR m.expires_at > {now})");
+    Ok((filter, args))
 }
 
 pub(crate) fn check_sql_deadline(deadline: Option<std::time::Instant>) -> rusqlite::Result<()> {
@@ -723,7 +830,7 @@ pub(crate) fn visible_hits_by_ids_within(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let (where_sql, args) = visibility_filter(conn, reader_key, is_owner, &[])?;
+    let (where_sql, args) = material_filter(conn, reader_key, is_owner, now_ms, deadline)?;
     check_sql_deadline(deadline)?;
     let id_placeholders = vec!["?"; ids.len()].join(",");
     let sql = format!(
@@ -732,15 +839,13 @@ pub(crate) fn visible_hits_by_ids_within(
                 m.tags, m.source, m.last_used_at, m.owner_type, m.archived, m.expires_at
          FROM memory m
          WHERE {where_sql}
-           AND (m.expires_at IS NULL OR m.expires_at > ?)
-           AND m.id IN ({id_placeholders})"
+              AND m.id IN ({id_placeholders})"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut refs: Vec<&dyn ToSql> = Vec::with_capacity(args.len() + 1 + ids.len());
+    let mut refs: Vec<&dyn ToSql> = Vec::with_capacity(args.len() + ids.len());
     for a in &args {
         refs.push(a as &dyn ToSql);
     }
-    refs.push(&now_ms as &dyn ToSql);
     for id in ids {
         refs.push(id as &dyn ToSql);
     }
@@ -783,7 +888,7 @@ fn search_with(
     limit: usize,
     count_hits: bool,
 ) -> rusqlite::Result<Vec<Hit>> {
-    let (where_sql, args) = visibility_filter(conn, reader_key, is_owner, kinds)?;
+    let (where_sql, args) = visibility_filter(conn, reader_key, is_owner, kinds, None)?;
 
     let seg = segment(query)
         .into_iter()
@@ -881,9 +986,9 @@ fn search_with(
 
 // ── Recall: the automatic memory recall a wake carries ─────────────────────────
 
-/// At most this many distinct terms of the message enter the match (the message is cut at 200
-/// characters upstream, so this never drops a term of a chat-length message).
-const RECALL_MAX_TERMS: usize = 200;
+/// A Wake may contain 300 burst characters and 120 continuity characters. A Han
+/// bigram per character must not push the newest identifier out of the FTS query.
+const RECALL_MAX_TERMS: usize = 420;
 const RECALL_MAX_ITEMS: usize = 5;
 const FUSION_DEPTH: usize = 20;
 /// Relevance bar: a memory qualifies when it shares two or more distinct terms totalling at least
@@ -1180,10 +1285,10 @@ pub fn recall_with_config(
         let dense_fetch = config.fusion_depth.max(2);
         match (semantic, probe_vector) {
             (Some(query), _) => {
-                dense::rank_with_ceiling(query, reader, &excluded, dense_fetch, config.max_distance)
+                dense::rank_with_ceiling(query, reader, &excluded, dense_fetch, config)
             }
             (None, Some(probe)) => {
-                dense::rank_cached_probe(reader, probe, &excluded, dense_fetch, config.max_distance)
+                dense::rank_cached_probe(reader, probe, &excluded, dense_fetch, config)
             }
             (None, None) => None,
         }
@@ -1236,13 +1341,15 @@ pub struct SparseSnapshot {
     pub incarnation: String,
     pub eligible: bool,
     pub fallback: Vec<Hit>,
-    pub fusion: Vec<Hit>,
+    reader_key: String,
+    owner: bool,
+    // Only a successful dense search needs the deeper lexical ranking.
+    fusion_query: Option<String>,
     pub excluded_sql: String,
 }
 
-/// Captures exact sparse fallback candidates (with provenance attached) and optional fusion pool
-/// alongside the database incarnation so a sparse result can be rendered and kept intact if dense
-/// fails, stalls, or misses the 250 ms budget.
+/// Capture the independent sparse result, including provenance and the database
+/// incarnation. Optional fusion work starts only after a dense result arrives.
 pub fn prepare_sparse_snapshot(
     reader: &Reader<'_>,
     text: &str,
@@ -1266,24 +1373,20 @@ pub fn prepare_sparse_snapshot_within(
     deadline: Option<std::time::Instant>,
 ) -> rusqlite::Result<SparseSnapshot> {
     check_sql_deadline(deadline)?;
-    let incarnation = db_incarnation(reader.conn)?;
+    let incarnation = db_incarnation_within(reader.conn, deadline)?;
     let limit = limit.min(config.max_items);
-    if limit == 0 || text.chars().filter(|c| recall_counts(*c)).count() < config.min_shared_chars {
-        return Ok(SparseSnapshot {
-            incarnation,
-            eligible: false,
-            fallback: Vec::new(),
-            fusion: Vec::new(),
-            excluded_sql: String::new(),
-        });
-    }
     let (sparse_enabled, dense_enabled) = config.channel_policy();
-    if !sparse_enabled && !dense_enabled {
+    if limit == 0
+        || (!sparse_enabled && !dense_enabled)
+        || text.chars().filter(|c| recall_counts(*c)).count() < config.min_shared_chars
+    {
         return Ok(SparseSnapshot {
             incarnation,
+            reader_key: reader.key.clone(),
+            owner: reader.is_owner,
             eligible: false,
             fallback: Vec::new(),
-            fusion: Vec::new(),
+            fusion_query: None,
             excluded_sql: String::new(),
         });
     }
@@ -1294,27 +1397,30 @@ pub fn prepare_sparse_snapshot_within(
         format!(" AND m.id NOT IN ({})", ids.join(","))
     };
     let mut sparse = if sparse_enabled {
-        let fusion_depth = (with_fusion && dense_enabled).then_some(config.fusion_depth);
-        sparse_recall_candidates_within(
-            reader,
-            text,
-            &excluded_sql,
-            limit,
-            fusion_depth,
-            config,
-            deadline,
-        )?
+        sparse_recall_candidates_within(reader, text, &excluded_sql, limit, None, config, deadline)?
     } else {
         SparseRecall::default()
     };
     reader.attach_provenance_within(&mut sparse.fallback, deadline)?;
     Ok(SparseSnapshot {
         incarnation,
+        reader_key: reader.key.clone(),
+        owner: reader.is_owner,
         eligible: true,
         fallback: sparse.fallback,
-        fusion: sparse.fusion,
+        fusion_query: (with_fusion && sparse_enabled && dense_enabled).then(|| text.to_owned()),
         excluded_sql,
     })
+}
+
+#[cfg(test)]
+type ProvenanceObservation = (i64, Option<rusqlite::ErrorCode>);
+
+#[cfg(test)]
+std::thread_local! {
+    static INTERRUPT_FUSION_PAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_PROVENANCE: std::cell::RefCell<Option<Vec<ProvenanceObservation>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Completes hybrid two-tier ranking from a previously captured `SparseSnapshot` using a precomputed
@@ -1332,6 +1438,9 @@ pub fn complete_hybrid_from_snapshot_within(
     if deadline.is_some_and(|limit_at| std::time::Instant::now() >= limit_at) {
         return Ok(Err(DenseFallbackReason::DeadlineExceeded));
     }
+    if reader.key != snapshot.reader_key || reader.is_owner != snapshot.owner {
+        return Ok(Err(DenseFallbackReason::SnapshotChanged));
+    }
     let current_inc = {
         let inc_guard = match deadline {
             Some(limit_at) => match SqlDeadlineGuard::arm(reader.conn, limit_at) {
@@ -1340,7 +1449,7 @@ pub fn complete_hybrid_from_snapshot_within(
             },
             None => None,
         };
-        let res = db_incarnation(reader.conn);
+        let res = db_incarnation_within(reader.conn, deadline);
         if inc_guard.is_some_and(SqlDeadlineGuard::finish)
             || deadline.is_some_and(|limit_at| std::time::Instant::now() >= limit_at)
         {
@@ -1366,7 +1475,7 @@ pub fn complete_hybrid_from_snapshot_within(
         &snapshot.excluded_sql,
         dense_fetch,
         model_fingerprint,
-        config.max_distance,
+        config,
         deadline,
     ) {
         Ok(rows) => rows,
@@ -1375,13 +1484,40 @@ pub fn complete_hybrid_from_snapshot_within(
     if dense.is_empty() {
         return Ok(Ok(snapshot.fallback.clone()));
     }
-    let mut hits = fuse_two_tier_recall(
-        snapshot.fallback.clone(),
-        snapshot.fusion.clone(),
-        dense,
-        limit,
-        config,
-    );
+    // Keep optional pagination on the dense reader and deadline. A partial
+    // ranking must never replace the already fitted sparse result.
+    let fusion = if let Some(text) = &snapshot.fusion_query {
+        let rank = || {
+            sparse_recall_candidates_within(
+                reader,
+                text,
+                &snapshot.excluded_sql,
+                config.fusion_depth,
+                None,
+                config,
+                deadline,
+            )
+        };
+        let ranked = match deadline {
+            Some(end) => match run_sql_within(reader.conn, end, rank) {
+                Ok(result) => result,
+                Err(_) => return Ok(Err(DenseFallbackReason::DeadlineExceeded)),
+            },
+            None => rank(),
+        };
+        match ranked {
+            Ok(rows) => rows.fallback,
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) =>
+            {
+                return Ok(Err(DenseFallbackReason::DeadlineExceeded));
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        Vec::new()
+    };
+    let mut hits = fuse_two_tier_recall(snapshot.fallback.clone(), fusion, dense, limit, config);
     {
         let prov_guard = match deadline {
             Some(limit_at) => match SqlDeadlineGuard::arm(reader.conn, limit_at) {
@@ -1390,7 +1526,7 @@ pub fn complete_hybrid_from_snapshot_within(
             },
             None => None,
         };
-        let res = reader.attach_provenance(&mut hits);
+        let res = reader.attach_provenance_within(&mut hits, deadline);
         if prov_guard.is_some_and(SqlDeadlineGuard::finish)
             || deadline.is_some_and(|limit_at| std::time::Instant::now() >= limit_at)
         {
@@ -1563,7 +1699,8 @@ pub(crate) fn sparse_recall_candidates_within(
     if terms.is_empty() {
         return Ok(SparseRecall::default());
     }
-    let (where_sql, args) = visibility_filter(conn, reader_key, is_owner, &[])?;
+    let now = config.reference_now_ms.unwrap_or_else(now_ms);
+    let (where_sql, args) = material_filter(conn, reader_key, is_owner, now, deadline)?;
     check_sql_deadline(deadline)?;
     let sql = format!(
         "SELECT m.id, m.owner_id, m.scope, m.kind, m.subject, m.content,
@@ -1577,12 +1714,15 @@ pub(crate) fn sparse_recall_candidates_within(
     let expression = recall_match_expression(&terms);
     let mut stmt = conn.prepare(&sql)?;
 
-    let now = config.reference_now_ms.unwrap_or_else(now_ms);
     let mut fallback: Option<Vec<Hit>> = None;
     let mut scored: Vec<Hit> = Vec::new();
     let mut offset = 0usize;
     while offset < RECALL_MAX_CANDIDATES && scored.len() < target_depth {
         check_sql_deadline(deadline)?;
+        #[cfg(test)]
+        if offset > 0 && INTERRUPT_FUSION_PAGE.replace(false) {
+            check_sql_deadline(Some(std::time::Instant::now()))?;
+        }
         let offset_arg = offset as i64;
         let mut refs: Vec<&dyn ToSql> = vec![&expression as &dyn ToSql];
         for a in &args {
@@ -1774,8 +1914,9 @@ fn upsert_memory_inner(conn: &Connection, m: &MemoryInput<'_>) -> rusqlite::Resu
     let existing: Option<(i64, bool)> = conn
         .query_row(
             "SELECT id, archived FROM memory
-             WHERE owner_id = ?1 AND source = ?2 AND content = ?3 LIMIT 1",
-            params![m.owner_id, m.source, m.content],
+             WHERE owner_id = ?1 AND source = ?2 AND content = ?3
+               AND owner_type = ?4 AND scope = ?5 LIMIT 1",
+            params![m.owner_id, m.source, m.content, m.owner_type, m.scope],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -1814,20 +1955,10 @@ fn forget_memory(conn: &Connection, id: i64, actor: &str) -> rusqlite::Result<bo
 
 /// Exact visibility check without a bounded search or hit-counter side effects.
 fn can_read_id(conn: &Connection, key: &str, is_owner: bool, id: i64) -> rusqlite::Result<bool> {
-    let row: Option<(String, String, i64)> = conn
-        .query_row(
-            "SELECT owner_id,scope,archived FROM memory WHERE id=?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let Some((owner, scope, archived)) = row else {
-        return Ok(false);
-    };
-    let allowed = resolve_reader_scope(conn, key, is_owner)?;
-    Ok(archived == 0
-        && (is_owner || scope != "private" || owner == key)
-        && (allowed.allow_all || allowed.ids.contains(&owner)))
+    let (filter, args) = visibility_filter(conn, key, is_owner, &[], None)?;
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM memory m WHERE m.id = ? AND {filter})");
+    let params = std::iter::once(&id as &dyn ToSql).chain(args.iter().map(|arg| arg as &dyn ToSql));
+    conn.query_row(&sql, rusqlite::params_from_iter(params), |r| r.get(0))
 }
 
 fn archive_memory(
@@ -1978,35 +2109,36 @@ pub fn index_hint(
     exclude: &[String],
     max_terms: usize,
 ) -> rusqlite::Result<(i64, Vec<String>)> {
-    index_hint_within(reader, exclude, max_terms, None)
+    read_index_hint(reader, exclude, max_terms, None, None)
 }
 
-/// Deadline-aware variant of `index_hint` checking `deadline` before each query.
+/// Deadline-aware subject hint drawn only from rows eligible for automatic Material.
 pub fn index_hint_within(
     reader: &Reader<'_>,
     exclude: &[String],
     max_terms: usize,
+    now_ms: i64,
     deadline: Option<std::time::Instant>,
 ) -> rusqlite::Result<(i64, Vec<String>)> {
-    check_sql_deadline(deadline)?;
-    let (conn, reader_key, is_owner) = (reader.conn, reader.key.as_str(), reader.is_owner);
-    let scope = resolve_reader_scope(conn, reader_key, is_owner)?;
-    check_sql_deadline(deadline)?;
-    let mut where_parts: Vec<String> = vec!["archived = 0".to_string()];
-    let mut args: Vec<String> = Vec::new();
-    if !scope.allow_all {
-        let ph = vec!["?"; scope.ids.len()].join(",");
-        where_parts.push(format!("owner_id IN ({ph})"));
-        args.extend(scope.ids.iter().cloned());
-    }
-    if !is_owner {
-        where_parts.push("(scope <> 'private' OR owner_id = ?)".to_string());
-        args.push(reader_key.to_string());
-    }
-    let where_sql = where_parts.join(" AND ");
+    read_index_hint(reader, exclude, max_terms, Some(now_ms), deadline)
+}
 
+fn read_index_hint(
+    reader: &Reader<'_>,
+    exclude: &[String],
+    max_terms: usize,
+    material_as_of: Option<i64>,
+    deadline: Option<std::time::Instant>,
+) -> rusqlite::Result<(i64, Vec<String>)> {
+    let conn = reader.conn;
+    let (where_sql, args) = if let Some(now) = material_as_of {
+        material_filter(conn, &reader.key, reader.is_owner, now, deadline)?
+    } else {
+        visibility_filter(conn, &reader.key, reader.is_owner, &[], deadline)?
+    };
+    check_sql_deadline(deadline)?;
     let sql = format!(
-        "SELECT COALESCE(subject, kind) AS term, COUNT(*) AS n FROM memory
+        "SELECT COALESCE(subject, kind) AS term, COUNT(*) AS n FROM memory m
          WHERE {where_sql} GROUP BY term ORDER BY n DESC, MAX(created_at) DESC LIMIT ?"
     );
     let lim = max_terms as i64;
@@ -2027,11 +2159,12 @@ pub fn index_hint_within(
         .filter(|t| !exclude.iter().any(|e| e == t))
         .collect();
 
-    let count_sql = format!("SELECT COUNT(*) FROM memory WHERE {where_sql}");
+    let count_sql = format!("SELECT COUNT(*) FROM memory m WHERE {where_sql}");
     let mut crefs: Vec<&dyn ToSql> = Vec::new();
     for a in &args {
         crefs.push(a as &dyn ToSql);
     }
+    check_sql_deadline(deadline)?;
     let total: i64 = conn.query_row(&count_sql, crefs.as_slice(), |r| r.get(0))?;
     Ok((total, terms))
 }
@@ -2039,6 +2172,236 @@ pub fn index_hint_within(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_hidden_from_group(conn: &Connection) {
+        let key = "group:101";
+        let reader = reader_for(conn, key, false);
+        assert!(recall(&reader, "membership", 5, &[]).unwrap().is_empty());
+        assert!(reader.visible_hits_by_ids(&[1], 1).unwrap().is_empty());
+        // An empty text match falls back to recent visible rows.
+        let hits = reader.search("membership", &[], 5).unwrap();
+        assert_eq!(hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(index_hint_within(&reader, &[], 5, 1, None).unwrap().0, 1);
+        assert_eq!(reader.forget(1).unwrap(), None);
+    }
+
+    #[test]
+    fn group_cannot_own_private_memory_even_with_a_wildcard() {
+        let conn = fts_fixture("membership");
+        conn.execute_batch(
+            "UPDATE memory SET scope='private' WHERE id=1;
+             INSERT INTO memory_acl(reader_type,reader_id,read_type,read_id,level,created_at)
+             VALUES('session','group:101','*','*','read',0);",
+        )
+        .unwrap();
+        assert_hidden_from_group(&conn);
+        let owner = reader_for(&conn, "private:9", true);
+        assert_eq!(owner.visible_hits_by_ids(&[1], 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn absent_person_cannot_match_an_empty_person_grant() {
+        let conn = fts_fixture("membership");
+        conn.execute_batch(
+            "UPDATE memory SET owner_id='group:404' WHERE id=1;
+             INSERT INTO memory_acl(reader_type,reader_id,read_type,read_id,level,created_at)
+             VALUES('person','','session','group:404','read',0),
+                   ('person','person:9','session','group:404','read',0);",
+        )
+        .unwrap();
+        assert_hidden_from_group(&conn);
+        let direct = reader_for(&conn, "private:9", false);
+        assert_eq!(recall(&direct, "membership", 5, &[]).unwrap()[0].id, 1);
+    }
+
+    #[test]
+    fn r6_automatic_recall_excludes_stale_and_non_material_before_ranking_and_publication() {
+        let conn = fts_fixture("retained-signature");
+        let reader = reader_for(&conn, "group:101", false);
+        let id = recall(&reader, "retained-signature", 5, &[]).unwrap()[0].id;
+        conn.execute("UPDATE memory SET archived=1 WHERE id<>?1", [id])
+            .unwrap();
+        for kind in [
+            "fact",
+            "preference",
+            "event",
+            "inference",
+            "impression",
+            "topic",
+            "thought",
+        ] {
+            conn.execute(
+                "UPDATE memory SET kind=?1 WHERE id=?2",
+                rusqlite::params![kind, id],
+            )
+            .unwrap();
+            let allowed = matches!(kind, "fact" | "preference" | "event");
+            assert_eq!(
+                recall(&reader, "retained-signature", 5, &[]).unwrap().len(),
+                usize::from(allowed),
+                "{kind}"
+            );
+            assert_eq!(
+                reader.visible_hits_by_ids(&[id], 1).unwrap().len(),
+                usize::from(allowed),
+                "{kind}"
+            );
+            assert_eq!(
+                index_hint_within(&reader, &[], 8, 1, None).unwrap().0,
+                i64::from(allowed),
+                "{kind}"
+            );
+            assert_eq!(
+                index_hint(&reader, &[], 8).unwrap().0,
+                1,
+                "explicit directory"
+            );
+            assert_eq!(
+                reader.search("retained", &[], 5).unwrap().len(),
+                1,
+                "explicit search"
+            );
+        }
+        conn.execute(
+            "UPDATE memory SET kind='fact',expires_at=100 WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+        assert_eq!(
+            index_hint_within(&reader, &[], 8, 100, None).unwrap(),
+            (0, Vec::new())
+        );
+        for now in [99, 100, 101] {
+            let cfg = RecallConfig {
+                reference_now_ms: Some(now),
+                ..Default::default()
+            };
+            let hits = recall_with_config(&reader, "retained-signature", None, None, 5, &[], &cfg)
+                .unwrap();
+            assert_eq!(hits.len(), usize::from(now < 100));
+            assert_eq!(
+                index_hint_within(&reader, &[], 8, now, None).unwrap().0,
+                i64::from(now < 100)
+            );
+        }
+    }
+
+    #[test]
+    fn r6_automatic_dense_eligibility_precedes_top_two_even_in_a_frozen_snapshot() {
+        let store = MemoryStore::open_prepared(
+            Connection::open_in_memory().unwrap(),
+            Some("private:7001".into()),
+        )
+        .unwrap();
+        let reader = store.for_reader("private:7001");
+        let probe_vector = synthetic_unit_vector(0.0, 1);
+        let probe = DenseProbe::new(&MULTILINGUAL_E5_SMALL, probe_vector.clone()).unwrap();
+        let wrong = insert_cached_memory(&reader, "wrong", "overlapping leader", 1, &probe_vector);
+        let expired = insert_cached_memory(
+            &reader,
+            "expired",
+            "expired leader",
+            2,
+            &synthetic_unit_vector(0.01, 2),
+        );
+        let target = insert_cached_memory(
+            &reader,
+            "valid",
+            "valid unrelated row",
+            3,
+            &synthetic_unit_vector(0.02, 3),
+        );
+        reader
+            .conn
+            .execute("UPDATE memory SET kind='impression' WHERE id=?1", [wrong])
+            .unwrap();
+        reader
+            .conn
+            .execute("UPDATE memory SET expires_at=100 WHERE id=?1", [expired])
+            .unwrap();
+        let cfg = RecallConfig {
+            reference_now_ms: Some(100),
+            fusion_depth: 2,
+            ..Default::default()
+        };
+        let hits = recall_with_config(&reader, "distant subject", None, Some(&probe), 5, &[], &cfg)
+            .unwrap();
+        assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [target]);
+        let snap = prepare_sparse_snapshot(&reader, "distant subject", 5, &[], &cfg, true).unwrap();
+        let vec_bytes: Vec<u8> = probe_vector.iter().flat_map(|n| n.to_ne_bytes()).collect();
+        let hits = complete_hybrid_from_snapshot_within(
+            &reader,
+            &snap,
+            &vec_bytes,
+            &MULTILINGUAL_E5_SMALL.fingerprint(),
+            5,
+            &cfg,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [target]);
+        let earlier = RecallConfig {
+            reference_now_ms: Some(99),
+            ..cfg
+        };
+        assert!(
+            recall_with_config(
+                &reader,
+                "distant subject",
+                None,
+                Some(&probe),
+                5,
+                &[],
+                &earlier
+            )
+            .unwrap()
+            .is_empty(),
+            "two valid near ties require abstention before expiry"
+        );
+    }
+
+    #[test]
+    fn r6_automatic_sparse_terms_preserve_the_newest_identifier_in_a_long_han_burst() {
+        let conn = fts_fixture("finalcue987");
+        let reader = reader_for(&conn, "group:101", false);
+        let prefix: String = (0x4E00..0x4F10).filter_map(char::from_u32).collect();
+        let cue = format!("{prefix} finalcue987");
+        assert!(cue.chars().count() <= 300);
+        assert!(recall_terms(&cue).ends_with(&["finalcue987".to_string()]));
+        assert_eq!(recall(&reader, &cue, 5, &[]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn r6_sql_preparation_preserves_explicit_no_wait_through_schema_initialization() {
+        let wait = |c: &Connection| {
+            c.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let conn = prepare_connection_with_timeout(
+            Connection::open_in_memory().unwrap(),
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(wait(&conn), 0);
+        let conn = prepare_connection_within(
+            Connection::open_in_memory().unwrap(),
+            std::time::Duration::from_millis(400),
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(
+            wait(&conn),
+            0,
+            "no fresh busy wait may restart in a later statement"
+        );
+        let conn = prepare_connection(Connection::open_in_memory().unwrap()).unwrap();
+        assert_eq!(
+            wait(&conn),
+            5000,
+            "ordinary writers retain their own policy"
+        );
+    }
 
     fn fts_fixture(content: &str) -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -3245,8 +3608,10 @@ mod tests {
         position: i64,
         vector: &[f32],
     ) -> i64 {
+        // Seed a fact with an original source while retaining the reader's real ACL.
+        // The separate attribution control exercises the default non-owner policy.
         let row_id = reader
-            .write_message(
+            .write_message_with_policy(
                 VerifiedMessage {
                     id: msg_id,
                     text,
@@ -3254,6 +3619,7 @@ mod tests {
                     position: (position, 0),
                 },
                 None,
+                false,
             )
             .unwrap()
             .unwrap()
@@ -3564,6 +3930,7 @@ mod tests {
             MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), None).unwrap();
         let reader_a = store.for_reader("private:7001");
         let reader_b = store.for_reader("private:9999");
+        assert!(!reader_a.is_owner && !reader_b.is_owner);
 
         let v_0625_a = exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 1);
         let v_0625_b = exact_unit_vector(&[60.0, 20.0, 8.0, 4.0, 4.0], 10);
@@ -3582,6 +3949,8 @@ mod tests {
             insert_cached_memory(&reader_a, "m-visible", "己方观测记录甲", 12, &v_0625_a);
         let excluded_tie =
             insert_cached_memory(&reader_a, "m-excluded", "己方观测记录乙", 13, &v_0625_b);
+        assert_eq!(reader_b.visible_hits_by_ids(&[1, 2], 0).unwrap().len(), 2);
+        assert!(reader_a.visible_hits_by_ids(&[1, 2], 0).unwrap().is_empty());
 
         let probe =
             crate::DenseProbe::new(&crate::MULTILINGUAL_E5_SMALL, synthetic_unit_vector(0.0, 1))
@@ -3627,8 +3996,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn two_tier_dense_gating_preserves_sparse_page_depth_and_order_on_fallback() {
+    fn two_sparse_pages() -> (Connection, i64) {
         let conn = Connection::open_in_memory().unwrap();
         let conn = prepare_connection(conn).unwrap();
         // Seed background docs so IDF(alpha) is high, then page 1 (60 FTS hits) with 6 short
@@ -3709,6 +4077,135 @@ mod tests {
         conn.execute("UPDATE memory SET created_at = 0", [])
             .unwrap();
 
+        (conn, page2_high_id)
+    }
+
+    #[test]
+    fn split_recall_rejects_a_different_reader_or_lost_owner_authority() {
+        let store = MemoryStore::open_prepared(
+            Connection::open_in_memory().unwrap(),
+            Some("private:9".into()),
+        )
+        .unwrap();
+        let source = store.for_reader("private:9");
+        source
+            .write(&NewMemory {
+                owner_type: "session",
+                scope: None,
+                kind: "fact",
+                subject: None,
+                content: "retained membership",
+                tags: None,
+                source: "fixture",
+                importance: 0.9,
+            })
+            .unwrap();
+        let cfg = RecallConfig::default();
+        let snapshot = prepare_sparse_snapshot(&source, "membership", 5, &[], &cfg, true).unwrap();
+        assert_eq!(snapshot.fallback.len(), 1);
+        let query = synthetic_unit_vector(0.0, 1)
+            .into_iter()
+            .flat_map(f32::to_ne_bytes)
+            .collect::<Vec<_>>();
+        let fingerprint = MULTILINGUAL_E5_SMALL.fingerprint();
+        let complete = |reader: &Reader<'_>| {
+            complete_hybrid_from_snapshot(reader, &snapshot, &query, &fingerprint, 5, &cfg).unwrap()
+        };
+        assert_eq!(complete(&source).unwrap().len(), 1);
+        for other in [
+            store.for_reader("group:7"),
+            reader_for(store.conn(), "private:9", false),
+        ] {
+            assert!(matches!(
+                complete(&other),
+                Err(DenseFallbackReason::SnapshotChanged)
+            ));
+        }
+    }
+
+    #[test]
+    fn wake_fusion_page_interruption_preserves_ready_sparse_order_and_provenance() {
+        use std::time::{Duration, Instant};
+        let (conn, high) = two_sparse_pages();
+        conn.execute(
+            "INSERT INTO memory_provenance(memory_id,message_id) SELECT id,'source-'||id FROM memory",
+            [],
+        ).unwrap();
+        let store = MemoryStore::open_prepared(conn, None).unwrap();
+        let reader = store.for_reader("group:101");
+        let query = "alpha bravo charl delta echoo";
+        let config = RecallConfig {
+            reference_now_ms: Some(0),
+            ..Default::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let ordinary =
+            prepare_sparse_snapshot_within(&reader, query, 5, &[], &config, false, Some(deadline))
+                .unwrap();
+        let delivered = |s: &SparseSnapshot| {
+            s.fallback
+                .iter()
+                .map(|h| (h.id, h.message_id.clone()))
+                .collect::<Vec<_>>()
+        };
+        let expected = delivered(&ordinary);
+        assert_eq!(expected.len(), 5);
+        assert!(expected
+            .iter()
+            .all(|(id, source)| *id != high && source.is_some()));
+        let fingerprint = MULTILINGUAL_E5_SMALL.fingerprint();
+        let bytes = synthetic_unit_vector(0.0, 1)
+            .into_iter()
+            .flat_map(f32::to_ne_bytes)
+            .collect::<Vec<_>>();
+        reader
+            .conn
+            .execute(
+                "INSERT INTO memory_embedding_cache(memory_id,model,embedding) VALUES(?1,?2,?3)",
+                rusqlite::params![high, fingerprint.as_slice(), bytes],
+            )
+            .unwrap();
+        INTERRUPT_FUSION_PAGE.set(true);
+        let result =
+            prepare_sparse_snapshot_within(&reader, query, 5, &[], &config, true, Some(deadline));
+        let snap = result.expect("a fusion-only page discarded an already available sparse result");
+        assert_eq!(delivered(&snap), expected);
+        assert!(
+            INTERRUPT_FUSION_PAGE.get(),
+            "a busy dense path must not request the extra page"
+        );
+        let finish = || {
+            complete_hybrid_from_snapshot_within(
+                &reader,
+                &snap,
+                &bytes,
+                &fingerprint,
+                5,
+                &config,
+                Some(deadline),
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            finish(),
+            Err(DenseFallbackReason::DeadlineExceeded)
+        ));
+        assert!(
+            !INTERRUPT_FUSION_PAGE.get(),
+            "the second page must actually run after dense admission"
+        );
+        assert_eq!(delivered(&snap), expected);
+        let full = finish().unwrap();
+        assert_eq!(
+            full.first().map(|h| h.id),
+            Some(high),
+            "the healthy candidate must retain the deeper match"
+        );
+    }
+
+    #[test]
+    fn two_tier_dense_gating_preserves_sparse_page_depth_and_order_on_fallback() {
+        let (conn, page2_high_id) = two_sparse_pages();
         let store = MemoryStore::from_connection(conn, None);
         let reader = store.for_reader("group:101");
         let query = "alpha bravo charl delta echoo";
@@ -4264,6 +4761,35 @@ mod tests {
     }
 
     #[test]
+    fn r6_sql_deadline_never_loses_an_outer_guard_to_a_second_registration() {
+        let conn = Connection::open_in_memory().unwrap();
+        let other = Connection::open_in_memory().unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let outer = SqlDeadlineGuard::arm(&conn, end).unwrap();
+        assert!(
+            SqlDeadlineGuard::arm(&conn, end).is_err(),
+            "replacing a live hook disarms its owner"
+        );
+        let inner = SqlDeadlineGuard::arm(&other, end).unwrap();
+        assert!(!inner.finish());
+        let err = conn.query_row(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<50*1000*1000) SELECT max(n) FROM seq",
+            [], |r| r.get::<_, i64>(0),
+        ).unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+        assert!(outer.finish());
+        let fresh = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert!(
+            run_sql_within(&conn, fresh, || conn.execute_batch("SELECT 1"))
+                .unwrap()
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn sql_deadline_guard_interrupts_subsequent_statements_after_expiry_and_within_aborts() {
         let conn = fts_fixture("咖啡烘焙实验记录");
         let expired = std::time::Instant::now()
@@ -4284,19 +4810,96 @@ mod tests {
                 if e.code == rusqlite::ErrorCode::OperationInterrupted
         ));
         assert!(matches!(
-            super::index_hint_within(&reader, &[], 8, Some(expired)),
+            super::index_hint_within(&reader, &[], 8, 0, Some(expired)),
             Err(rusqlite::Error::SqliteFailure(e, _))
                 if e.code == rusqlite::ErrorCode::OperationInterrupted
         ));
 
-        // Arm a tight deadline across a multi-statement closure: once statement 1 expires,
-        // statement 2 inside the same guard must also be interrupted rather than succeeding.
+        // SQLite must interrupt the later VM itself, not just reject its result on return.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(15);
+        let mut stmt2_result: Option<rusqlite::Result<i64>> = None;
         let err = super::run_sql_within(&conn, deadline, || {
-            let _ = conn.query_row("SELECT COUNT(*) FROM memory", [], |r| r.get::<_, i64>(0));
-            std::thread::sleep(std::time::Duration::from_millis(40));
             conn.query_row("SELECT COUNT(*) FROM memory", [], |r| r.get::<_, i64>(0))
+                .unwrap();
+            let res: rusqlite::Result<i64> = conn.query_row(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50 * 1000 * 1000) SELECT COUNT(*) FROM cnt",
+                [],
+                |r| r.get(0),
+            );
+            stmt2_result = Some(res);
         });
         assert!(err.is_err());
+        assert!(
+            matches!(
+                stmt2_result,
+                Some(Err(rusqlite::Error::SqliteFailure(ref e, _)))
+                    if e.code == rusqlite::ErrorCode::OperationInterrupted
+            ),
+            "second long-running statement must itself be interrupted by SQLite, got: {stmt2_result:?}"
+        );
+    }
+
+    #[test]
+    fn r5_03_hybrid_provenance_interrupts_second_read_and_retires_statement() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), None).unwrap();
+        let reader = store.for_reader("group:101");
+        let vector = synthetic_unit_vector(0.0, 1);
+        let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let fp = MULTILINGUAL_E5_SMALL.fingerprint();
+        let cfg = RecallConfig {
+            reference_now_ms: Some(0),
+            ..RecallConfig::default()
+        };
+        for (i, suffix) in ["甲", "乙", "丙"].iter().enumerate() {
+            insert_cached_memory(
+                &reader,
+                &format!("ref-{i}"),
+                &format!("手冲水温 {suffix}"),
+                i as i64,
+                &vector,
+            );
+        }
+        let ids = |hits: &[Hit]| hits.iter().map(|hit| hit.id).collect::<Vec<_>>();
+        let sparse = recall_with_config(&reader, "手冲水温", None, None, 5, &[], &cfg).unwrap();
+        let snap = prepare_sparse_snapshot(&reader, "手冲水温", 5, &[], &cfg, true).unwrap();
+        assert_eq!(ids(&snap.fallback), ids(&sparse));
+        let run = |deadline| {
+            complete_hybrid_from_snapshot_within(&reader, &snap, &bytes, &fp, 5, &cfg, deadline)
+                .unwrap()
+        };
+        let control = run(None).unwrap();
+        assert_eq!(control.len(), 3);
+        assert!(control.iter().all(|h| h.message_id.is_some()));
+        // Only the second row performs an expensive query. The observer sits after the
+        // actual statement, so an early timeout or a sleeping hook cannot satisfy this test.
+        let conn = store.conn();
+        conn.execute_batch(&format!(
+            "CREATE TEMP VIEW memory_provenance AS
+             SELECT memory_id, attributed_to, CASE WHEN memory_id={} THEN
+             (WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 50*1000*1000)
+              SELECT CAST(max(n) AS TEXT) FROM seq) ELSE message_id END AS message_id
+             FROM main.memory_provenance", control[1].id
+        )).unwrap();
+        TEST_PROVENANCE.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+        let result = run(Some(deadline));
+        let observed = TEST_PROVENANCE.with(|slot| slot.take().unwrap());
+        assert!(matches!(result, Err(DenseFallbackReason::DeadlineExceeded)));
+        assert_eq!(
+            observed,
+            [
+                (control[0].id, None),
+                (
+                    control[1].id,
+                    Some(rusqlite::ErrorCode::OperationInterrupted)
+                ),
+            ]
+        );
+        assert_eq!(ids(&snap.fallback), ids(&sparse));
+        assert!(conn.is_autocommit());
+        conn.execute_batch("DROP VIEW temp.memory_provenance")
+            .unwrap();
+        assert_eq!(ids(&run(None).unwrap()), ids(&control));
     }
 }

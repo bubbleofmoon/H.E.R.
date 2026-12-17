@@ -16,7 +16,10 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 
 use crate::{
     atomic,
-    dense::{BatchEncodeResult, DenseModel, ModelResources},
+    dense::{
+        publish_rows, valid_embedding_batch, BatchEncodeResult, DenseModel, ModelResources,
+        PendingRow,
+    },
     parity_clock::now_ms,
     Provenance, SCHEMA_VERSION,
 };
@@ -109,13 +112,34 @@ pub enum StepOutcome {
     Completed,
 }
 
-/// Snapshot of pending embedding rows bound to the database `incarnation` selected in phase 1.
+/// Pending rows bound to the database incarnation and model selected in phase 1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingEmbeddingBatch {
     pub incarnation: String,
     pub prev_last_id: i64,
     pub recheck: bool,
-    pub rows: Vec<(i64, Option<String>, String)>,
+    pub(crate) fingerprint: [u8; 32],
+    pub(crate) rows: Vec<PendingRow>,
+}
+
+impl PendingEmbeddingBatch {
+    /// Encode outside the restore gate and the SQLite transaction. Empty selections
+    /// complete without loading the model or taking an inference permit.
+    pub fn encode(
+        &self,
+        model: &DenseModel,
+        resources: &dyn ModelResources,
+        stop: &AtomicBool,
+    ) -> BatchEncodeResult {
+        if self.rows.is_empty() {
+            return BatchEncodeResult::Encoded {
+                fingerprint: model.spec.fingerprint(),
+                vectors: Vec::new(),
+            };
+        }
+        let texts: Vec<_> = self.rows.iter().map(|row| row.text(&model.spec)).collect();
+        model.encode_batch_interruptible(resources, &texts, stop)
+    }
 }
 
 /// Ensure `memory_migration_state` exists without modifying `PRAGMA user_version`.
@@ -325,12 +349,28 @@ impl<'a> MemoryMigrator<'a> {
 
     /// Execute one resumable batch across the active migration phase.
     pub fn step(&mut self) -> rusqlite::Result<StepOutcome> {
+        self.step_for_job(&AtomicBool::new(false), None)
+    }
+
+    fn step_for_job(
+        &mut self,
+        stop: &AtomicBool,
+        expected: Option<&str>,
+    ) -> rusqlite::Result<StepOutcome> {
         let status = self.status()?;
+        if stop.load(Ordering::Acquire) {
+            return Ok(StepOutcome::EmbeddingsDeferred);
+        }
+        if let Some(incarnation) = expected {
+            if crate::db_incarnation(self.conn)? != incarnation {
+                return Ok(StepOutcome::IncarnationMismatch);
+            }
+        }
         if !is_phase_done(&status.provenance) {
             return self.step_provenance(status.provenance.last_id);
         }
         if !is_phase_done(&status.embeddings) {
-            return self.step_embeddings(status.embeddings.last_id, false);
+            return self.step_embeddings(status.embeddings.last_id, false, stop, expected);
         }
         if !is_phase_done(&status.initial_cards) {
             return self.step_initial_cards(status.initial_cards.last_id);
@@ -338,12 +378,26 @@ impl<'a> MemoryMigrator<'a> {
         // The old completion cursor says nothing about a new model, changed rows or
         // imports after migration. An explicit activation checks the derived cache afresh.
         if self.model.is_some() && self.resources.is_some() {
-            return match self.step_embeddings(0, true)? {
+            return match self.step_embeddings(0, true, stop, expected)? {
                 StepOutcome::EmbeddingsUnavailable => Ok(StepOutcome::Completed),
                 outcome => Ok(outcome),
             };
         }
         Ok(StepOutcome::Completed)
+    }
+
+    fn incarnation_mismatch_err() -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ABORT),
+            Some("memory database incarnation changed during migration".to_string()),
+        )
+    }
+
+    fn embedding_mismatch_err() -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISMATCH),
+            Some("embedding batch does not match its selected model or rows".into()),
+        )
     }
 
     pub fn run_to_completion(&mut self) -> rusqlite::Result<MigrationStatus> {
@@ -352,18 +406,32 @@ impl<'a> MemoryMigrator<'a> {
     }
 
     pub fn run_until_stopped(&mut self, stop: &AtomicBool) -> rusqlite::Result<MigrationStatus> {
+        if stop.load(Ordering::Acquire) {
+            return self.status();
+        }
+        // A deferral discards the batch, never the identity admitted for this run.
+        let expected = crate::db_incarnation(self.conn)?;
         let mut deferred_spins = 0usize;
         while !stop.load(Ordering::Acquire) {
-            match self.step()? {
+            match self.step_for_job(stop, Some(&expected))? {
                 StepOutcome::Completed => break,
+                StepOutcome::IncarnationMismatch => return Err(Self::incarnation_mismatch_err()),
                 StepOutcome::EmbeddingsDeferred => {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     deferred_spins += 1;
                     if deferred_spins >= 8 {
-                        break;
+                        return Err(rusqlite::Error::SqliteFailure(
+                            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                            Some("memory embedding worker is busy, retry migration later".into()),
+                        ));
                     }
                     std::thread::yield_now();
                 }
-                _ => {
+                StepOutcome::Progressed { .. }
+                | StepOutcome::PhaseCompleted { .. }
+                | StepOutcome::EmbeddingsUnavailable => {
                     deferred_spins = 0;
                 }
             }
@@ -434,19 +502,34 @@ impl<'a> MemoryMigrator<'a> {
         } else {
             return Ok(None);
         };
-        let incarnation = crate::db_incarnation(self.conn)?;
-        let expected_bytes = model.spec.vector_bytes();
-        let rows = self.select_pending_embeddings(
+        self.pending_batch(model, prev_last_id, recheck, None)
+            .map(Some)
+    }
+
+    fn pending_batch(
+        &self,
+        model: &DenseModel,
+        prev_last_id: i64,
+        recheck: bool,
+        expected: Option<&str>,
+    ) -> rusqlite::Result<PendingEmbeddingBatch> {
+        let incarnation = match expected {
+            Some(admitted) => admitted.to_owned(),
+            None => crate::db_incarnation(self.conn)?,
+        };
+        let rows = Self::select_pending_embeddings(
+            self.conn,
             prev_last_id,
-            &model.spec.fingerprint(),
-            expected_bytes,
+            model,
+            self.embedding_batch_size,
         )?;
-        Ok(Some(PendingEmbeddingBatch {
+        Ok(PendingEmbeddingBatch {
             incarnation,
             prev_last_id,
             recheck,
+            fingerprint: model.spec.fingerprint(),
             rows,
-        }))
+        })
     }
 
     /// Phase 3 of decoupled embedding migration: re-verify DB incarnation and row invariants under a
@@ -460,127 +543,76 @@ impl<'a> MemoryMigrator<'a> {
         let Some(model) = self.model else {
             return Ok(StepOutcome::EmbeddingsUnavailable);
         };
-        if batch.rows.is_empty() {
-            let mut incarnation_ok = true;
-            if batch.recheck {
-                if crate::db_incarnation(self.conn)? != batch.incarnation {
-                    return Ok(StepOutcome::IncarnationMismatch);
-                }
-                return Ok(StepOutcome::Completed);
-            }
-            let now = now_ms();
-            atomic(self.conn, |tx| {
-                if crate::db_incarnation(tx)? != batch.incarnation {
-                    incarnation_ok = false;
-                    return Ok(());
-                }
-                tx.execute(
-                    "UPDATE memory_migration_state SET status = ?1, updated_at = ?2 WHERE key = ?3",
-                    params![STATUS_COMPLETED, now, PHASE_EMBEDDINGS],
-                )?;
-                Ok(())
-            })?;
-            if !incarnation_ok {
-                return Ok(StepOutcome::IncarnationMismatch);
-            }
-            return Ok(StepOutcome::PhaseCompleted {
-                phase: MigrationPhase::Embeddings,
-            });
+        if batch.fingerprint != model_hash
+            || !valid_embedding_batch(&model.spec, model_hash, batch.rows.len(), &vectors)
+        {
+            return Err(Self::embedding_mismatch_err());
         }
-        let Some(batch_last_id) = batch.rows.last().map(|(id, _, _)| *id) else {
-            return Ok(StepOutcome::PhaseCompleted {
-                phase: MigrationPhase::Embeddings,
-            });
-        };
-        let expected_bytes = model.spec.vector_bytes();
-        let mut processed = 0usize;
-        let mut checkpoint_last_id = batch.prev_last_id;
-        let mut incarnation_ok = true;
+        if batch.recheck && batch.rows.is_empty() {
+            return if crate::db_incarnation(self.conn)? == batch.incarnation {
+                Ok(StepOutcome::Completed)
+            } else {
+                Ok(StepOutcome::IncarnationMismatch)
+            };
+        }
         atomic(self.conn, |tx| {
             if crate::db_incarnation(tx)? != batch.incarnation {
-                incarnation_ok = false;
-                return Ok(());
+                return Ok(StepOutcome::IncarnationMismatch);
             }
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO memory_embedding_cache(memory_id, model, embedding)
-                 SELECT m.id, ?1, ?2 FROM memory m
-                 WHERE m.id = ?3 AND m.subject IS ?4 AND m.content = ?5 AND m.archived = 0
-                 ON CONFLICT(memory_id) DO UPDATE SET model = excluded.model, embedding = excluded.embedding
-                 WHERE memory_embedding_cache.model <> excluded.model
-                    OR length(memory_embedding_cache.embedding) <> ?6",
+            let Some(last) = batch.rows.last() else {
+                tx.execute(
+                    "UPDATE memory_migration_state SET status = ?1, updated_at = ?2 WHERE key = ?3",
+                    params![STATUS_COMPLETED, now_ms(), PHASE_EMBEDDINGS],
+                )?;
+                return Ok(StepOutcome::PhaseCompleted {
+                    phase: MigrationPhase::Embeddings,
+                });
+            };
+            let (processed, first_skipped_id) = publish_rows(
+                tx,
+                None,
+                &model_hash,
+                model.spec.vector_bytes(),
+                &batch.rows,
+                &vectors,
             )?;
-            let model_slice = model_hash.as_slice();
-            let mut first_skipped_id: Option<i64> = None;
-            let mut written = 0usize;
-            for ((id, subject, content), vector) in batch.rows.iter().zip(vectors.iter()) {
-                let changed = stmt.execute(params![
-                    model_slice,
-                    vector,
-                    id,
-                    subject,
-                    content,
-                    expected_bytes
-                ])?;
-                if changed == 0 && first_skipped_id.is_none() {
-                    first_skipped_id = Some(*id);
-                } else if changed > 0 {
-                    written += 1;
-                }
-            }
-            drop(stmt);
-
-            checkpoint_last_id = first_skipped_id
+            let last_id = first_skipped_id
                 .map(|id| (id - 1).max(batch.prev_last_id))
-                .unwrap_or(batch_last_id);
-            processed = written;
-
-            let now = now_ms();
+                .unwrap_or(last.id);
             tx.execute(
                 "UPDATE memory_migration_state SET status = ?1, last_id = ?2, updated_at = ?3 WHERE key = ?4",
-                params![STATUS_IN_PROGRESS, checkpoint_last_id, now, PHASE_EMBEDDINGS],
+                params![STATUS_IN_PROGRESS, last_id, now_ms(), PHASE_EMBEDDINGS],
             )?;
-            Ok(())
-        })?;
-        if !incarnation_ok {
-            return Ok(StepOutcome::IncarnationMismatch);
-        }
-        Ok(StepOutcome::Progressed {
-            phase: MigrationPhase::Embeddings,
-            processed,
-            last_id: checkpoint_last_id,
+            Ok(StepOutcome::Progressed {
+                phase: MigrationPhase::Embeddings,
+                processed,
+                last_id,
+            })
         })
     }
 
-    /// Marks the embeddings phase unavailable only after verifying the detached batch's DB
-    /// incarnation. Unavailable rechecks terminate as `StepOutcome::Completed` (matching
+    /// A skip also requires the selected model and database incarnation to match.
+    /// Unavailable rechecks terminate as `StepOutcome::Completed` (matching
     /// `MemoryMigrator::step`) while initial unavailable phases skip ahead so later phases run.
     pub fn mark_embeddings_unavailable_for_batch(
         &self,
         batch: &PendingEmbeddingBatch,
     ) -> rusqlite::Result<StepOutcome> {
-        let now = now_ms();
-        let mut incarnation_ok = true;
+        if self
+            .model
+            .is_none_or(|model| model.spec.fingerprint() != batch.fingerprint)
+        {
+            return Err(Self::embedding_mismatch_err());
+        }
         atomic(self.conn, |tx| {
             if crate::db_incarnation(tx)? != batch.incarnation {
-                incarnation_ok = false;
-                return Ok(());
+                return Ok(StepOutcome::IncarnationMismatch);
             }
-            if !batch.recheck {
-                tx.execute(
-                    "UPDATE memory_migration_state SET status = ?1, updated_at = ?2 WHERE key = ?3",
-                    params![STATUS_SKIPPED_UNAVAILABLE, now, PHASE_EMBEDDINGS],
-                )?;
+            if batch.recheck {
+                return Ok(StepOutcome::Completed);
             }
-            Ok(())
-        })?;
-        if !incarnation_ok {
-            return Ok(StepOutcome::IncarnationMismatch);
-        }
-        if batch.recheck {
-            Ok(StepOutcome::Completed)
-        } else {
-            Ok(StepOutcome::EmbeddingsUnavailable)
-        }
+            self.mark_embeddings_unavailable()
+        })
     }
 
     /// Marks the embeddings phase skipped/unavailable only on genuine artifact unavailability (never
@@ -597,83 +629,83 @@ impl<'a> MemoryMigrator<'a> {
         Ok(StepOutcome::EmbeddingsUnavailable)
     }
 
-    fn step_embeddings(&self, prev_last_id: i64, recheck: bool) -> rusqlite::Result<StepOutcome> {
+    fn step_embeddings(
+        &self,
+        prev_last_id: i64,
+        recheck: bool,
+        stop: &AtomicBool,
+        expected: Option<&str>,
+    ) -> rusqlite::Result<StepOutcome> {
         let (Some(resources), Some(model)) = (self.resources.as_ref(), self.model) else {
             return self.mark_embeddings_unavailable();
         };
 
-        let incarnation = crate::db_incarnation(self.conn)?;
-        let expected_bytes = model.spec.vector_bytes();
-        let pending = self.select_pending_embeddings(
-            prev_last_id,
-            &model.spec.fingerprint(),
-            expected_bytes,
-        )?;
-        let batch = PendingEmbeddingBatch {
-            incarnation,
-            prev_last_id,
-            recheck,
-            rows: pending,
-        };
-        if batch.rows.is_empty() {
-            return self.publish_embedding_batch(&batch, [0u8; 32], Vec::new());
+        let batch = self.pending_batch(model, prev_last_id, recheck, expected)?;
+        if stop.load(Ordering::Acquire) {
+            return Ok(StepOutcome::EmbeddingsDeferred);
         }
-
         // Run inference strictly OUTSIDE SQLite transactions so concurrent readers/writers never stall.
-        let texts: Vec<String> = batch
-            .rows
-            .iter()
-            .map(|(_, subject, content)| model.spec.passage(subject.as_deref(), content))
-            .collect();
-        let stop = AtomicBool::new(false);
-        let (model_hash, vectors) =
-            match model.encode_batch_interruptible(resources.as_ref(), &texts, &stop) {
-                BatchEncodeResult::Encoded {
-                    fingerprint,
-                    vectors,
-                } => (fingerprint, vectors),
-                BatchEncodeResult::DeferredBusy => return Ok(StepOutcome::EmbeddingsDeferred),
-                BatchEncodeResult::Unavailable => return self.mark_embeddings_unavailable(),
-            };
+        let encoded = batch.encode(model, resources.as_ref(), stop);
+        if stop.load(Ordering::Acquire) {
+            return Ok(StepOutcome::EmbeddingsDeferred);
+        }
+        let (model_hash, vectors) = match encoded {
+            BatchEncodeResult::Encoded {
+                fingerprint,
+                vectors,
+            } => (fingerprint, vectors),
+            BatchEncodeResult::DeferredBusy => return Ok(StepOutcome::EmbeddingsDeferred),
+            BatchEncodeResult::Unavailable => {
+                return self.mark_embeddings_unavailable_for_batch(&batch);
+            }
+        };
         self.publish_embedding_batch(&batch, model_hash, vectors)
     }
 
+    /// Inspect a completed store without opening a writer or touching its migration state.
+    /// Edits invalidate earlier IDs, so the completion cursor is irrelevant here.
+    pub fn embeddings_pending_readonly(
+        conn: &Connection,
+        model: &DenseModel,
+    ) -> rusqlite::Result<bool> {
+        Ok(!Self::select_pending_embeddings(conn, 0, model, 1)?.is_empty())
+    }
+
     fn select_pending_embeddings(
-        &self,
+        conn: &Connection,
         prev_last_id: i64,
-        fingerprint: &[u8; 32],
-        expected_bytes: i64,
-    ) -> rusqlite::Result<Vec<(i64, Option<String>, String)>> {
-        let limit = self.embedding_batch_size as i64;
-        let run_select =
-            |conn: &Connection| -> rusqlite::Result<Vec<(i64, Option<String>, String)>> {
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.subject, m.content
+        model: &DenseModel,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<PendingRow>> {
+        let limit = limit as i64;
+        let fingerprint = model.spec.fingerprint();
+        let expected_bytes = model.spec.vector_bytes();
+        let run_select = |conn: &Connection| -> rusqlite::Result<Vec<PendingRow>> {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.subject, m.content, m.owner_type, m.owner_id, m.scope
                  FROM memory m
                  LEFT JOIN memory_embedding_cache e ON e.memory_id = m.id
                  WHERE m.id > ?1 AND m.archived = 0
                    AND (e.memory_id IS NULL OR e.model <> ?2 OR length(e.embedding) NOT IN (0, ?4))
                  ORDER BY m.id ASC LIMIT ?3",
-                )?;
-                let rows = stmt
-                    .query_map(
-                        params![prev_last_id, fingerprint.as_slice(), limit, expected_bytes],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
-            };
-        if self.conn.is_autocommit() {
-            let tx = Transaction::new_unchecked(self.conn, TransactionBehavior::Deferred)?;
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![prev_last_id, fingerprint.as_slice(), limit, expected_bytes],
+                    PendingRow::read,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        };
+        if conn.is_autocommit() {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
             let rows = run_select(&tx)?;
             tx.commit()?;
             Ok(rows)
         } else {
-            run_select(self.conn)
+            run_select(conn)
         }
     }
-
-    // Mark unavailable helper moved above `step_embeddings`.
 
     fn step_initial_cards(&self, prev_last_id: i64) -> rusqlite::Result<StepOutcome> {
         let limit = self.batch_size as i64;
@@ -819,6 +851,12 @@ fn derive_card_identity(row: &LegacyImpressionRow) -> (String, String, String, S
     let (card_scope, ev_conv, ev_scope) = if row.owner_id.starts_with("private:") {
         (
             row.owner_id.clone(),
+            row.owner_id.clone(),
+            "private".to_string(),
+        )
+    } else if row.owner_id.starts_with("group:") && row.scope == "private" {
+        (
+            "private".to_string(),
             row.owner_id.clone(),
             "private".to_string(),
         )
@@ -969,6 +1007,28 @@ mod tests {
             }
         }
         conn.execute("PRAGMA user_version = 1", []).unwrap();
+    }
+
+    #[test]
+    fn private_impression_cannot_be_promoted_to_group_evidence() {
+        let store = MemoryStore::open_prepared(
+            Connection::open_in_memory().unwrap(),
+            Some("private:9".into()),
+        )
+        .unwrap();
+        store.conn().execute_batch(
+            "INSERT INTO memory(owner_type,owner_id,scope,kind,subject,content,source,created_at)
+             VALUES('session','group:7','private','impression','12','note','fixture',1);"
+        ).unwrap();
+        store.migrator().unwrap().run_to_completion().unwrap();
+        assert!(store
+            .for_reader("group:7")
+            .visible_cards()
+            .unwrap()
+            .is_empty());
+        let cards = store.for_reader("private:9").visible_cards().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].evidence[0].scope, "private");
     }
 
     #[test]
@@ -1263,6 +1323,167 @@ mod tests {
             "mutated row id=2 must have its embedding populated after retry"
         );
         drop(verify_conn);
+        drop(migrator);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r5_06_run_until_stopped_terminates_on_incarnation_mismatch_without_second_batch() {
+        check_replacement_during_embedding(false);
+    }
+
+    #[test]
+    fn r6_migration_must_not_adopt_a_new_incarnation_after_live_demand() {
+        check_replacement_during_embedding(true);
+    }
+
+    #[test]
+    fn r6_migration_stop_on_final_encode_discards_the_entire_batch() {
+        check_interrupted_batch(false);
+    }
+
+    #[test]
+    fn r6_migration_stop_during_model_loading_does_not_record_unavailability() {
+        check_interrupted_batch(true);
+    }
+
+    fn check_interrupted_batch(stop_at_load: bool) {
+        let conn = Connection::open_in_memory().unwrap();
+        seed_legacy_db(&conn);
+        let store = MemoryStore::open_prepared(conn, Some("private:7001".into())).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let loader_stop = Arc::clone(&stop);
+        let model = DenseModel::with_loader(move |_| {
+            if stop_at_load {
+                loader_stop.store(true, Ordering::Release);
+                return None;
+            }
+            let during = Arc::clone(&loader_stop);
+            Some(Box::new(move |texts: &[String]| {
+                during.store(true, Ordering::Release);
+                Some(texts.iter().map(|_| unit_vector(0.8)).collect())
+            }))
+        });
+        let mut migrator = store
+            .migrator()
+            .unwrap()
+            .with_embedding_batch_size(1)
+            .with_model_resources(Arc::new(TestResources(PathBuf::from(
+                "synthetic-resources",
+            ))))
+            .with_dense_model(Some(&model));
+        let before = migrator.status().unwrap();
+        let stopped = migrator.run_until_stopped(&stop).unwrap();
+        assert!(
+            stop.load(Ordering::Acquire),
+            "control must reach the final model callback"
+        );
+        assert_eq!(stopped.embeddings, before.embeddings);
+        assert_eq!(stopped.initial_cards, before.initial_cards);
+        let rows: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM memory_embedding_cache", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    fn check_replacement_during_embedding(defer_after_first: bool) {
+        let dir = std::env::temp_dir().join(format!(
+            "her-memory-job-{}-{}-{defer_after_first}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let db_path = dir.join("memory.db");
+        let conn = crate::prepare_connection(Connection::open(&db_path).unwrap()).unwrap();
+        let store = crate::MemoryStore::open_prepared(conn, None).unwrap();
+        let reader = store.for_reader("private:9001");
+        for idx in 1..=3 {
+            reader
+                .write(&crate::NewMemory {
+                    owner_type: "session",
+                    scope: Some("private"),
+                    kind: "fact",
+                    subject: Some("迁移测试"),
+                    content: &format!("迁移条目 {idx}"),
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.7,
+                })
+                .unwrap();
+        }
+        drop(reader);
+
+        let encoded_items = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let encoded_items_bg = std::sync::Arc::clone(&encoded_items);
+        let db_for_encoder = db_path.clone();
+        let resources = Arc::new(TestResources(PathBuf::from("synthetic-resources")));
+        let weak_model = Arc::new(std::sync::OnceLock::<
+            std::sync::Weak<crate::dense::DenseModel>,
+        >::new());
+        let model_ref = Arc::clone(&weak_model);
+        let live_resources = Arc::clone(&resources);
+        let model = Arc::new(crate::dense::DenseModel::with_loader(move |_| {
+            let calls = Arc::clone(&encoded_items_bg);
+            let path = db_for_encoder.clone();
+            let model_ref = Arc::clone(&model_ref);
+            let resources = Arc::clone(&live_resources);
+            Some(Box::new(move |texts: &[String]| {
+                if calls.fetch_add(texts.len(), Ordering::AcqRel) == 0 {
+                    let other = Connection::open(&path).unwrap();
+                    crate::rotate_incarnation(&other).unwrap();
+                    if defer_after_first {
+                        // A live query arriving during encoding defers this batch before its second row.
+                        let model = model_ref.get().unwrap().upgrade().unwrap();
+                        let attempt = model.try_start_query(
+                            resources.clone(),
+                            "live demand".into(),
+                            std::time::Instant::now() + std::time::Duration::from_secs(1),
+                        );
+                        assert!(matches!(
+                            attempt,
+                            Err(crate::dense::DenseUnavailableReason::Busy)
+                        ));
+                    }
+                }
+                Some(texts.iter().map(|_| unit_vector(0.8)).collect())
+            }))
+        }));
+        assert!(weak_model.set(Arc::downgrade(&model)).is_ok());
+
+        let mut migrator = store
+            .migrator()
+            .unwrap()
+            .with_batch_size(10)
+            .with_embedding_batch_size(2)
+            .with_model_resources(resources)
+            .with_dense_model(Some(&model));
+
+        let stop = AtomicBool::new(false);
+        let err = migrator.run_until_stopped(&stop).unwrap_err();
+        assert!(
+            err.to_string().contains("incarnation changed"),
+            "library migration loop must propagate incarnation mismatch, got: {err}"
+        );
+        assert_eq!(
+            encoded_items.load(std::sync::atomic::Ordering::Acquire),
+            if defer_after_first { 1 } else { 2 },
+            "obsolete migration must not request a later batch"
+        );
+        let cached: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM memory_embedding_cache", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            cached, 0,
+            "mismatched migration job must publish zero embeddings into replaced incarnation"
+        );
+
         drop(migrator);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

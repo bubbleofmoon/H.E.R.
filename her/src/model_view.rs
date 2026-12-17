@@ -33,6 +33,16 @@ fn parse_blacklist_bytes(bytes: &[u8]) -> Result<Vec<Value>, &'static str> {
     }
 }
 
+/// A frozen replay must fail closed before staging an unreadable or malformed policy.
+pub(crate) fn offline_blacklist(
+    path: &std::path::Path,
+) -> Result<Option<Vec<Value>>, &'static str> {
+    crate::guarded_file::read_bounded_no_follow(path, BLACKLIST_MAX_BYTES, true)
+        .map_err(|_| "unreadable shadow blacklist")?
+        .map(|bytes| parse_blacklist_bytes(&bytes).map_err(|_| "invalid shadow blacklist"))
+        .transpose()
+}
+
 fn read_bounded_blacklist_file(path: &std::path::Path) -> Result<Option<Vec<Value>>, &'static str> {
     use std::io::Read;
     let file = match std::fs::File::open(path) {
@@ -268,28 +278,51 @@ pub fn with_blacklist(context: &crate::runtime::RuntimeContext, cfg: &Value) -> 
     merged
 }
 
-/// Read and merge the model blacklist once for both the full `cfg` view and
-/// an empty-cfg (`blacklist_only`) view in the same projection phase.
+/// The list is optional. A malformed or inaccessible list cannot authorize
+/// retrieval, replay, or a new model submission.
+fn checked_items(context: &crate::runtime::RuntimeContext) -> Result<Vec<Value>, &'static str> {
+    match read_blacklist(context) {
+        ("ready" | "missing", items) => Ok(items),
+        _ => Err("model text blacklist is unavailable"),
+    }
+}
+
+pub(crate) fn with_blacklist_checked(
+    context: &crate::runtime::RuntimeContext,
+    cfg: &Value,
+) -> Result<Value, &'static str> {
+    Ok(merge_blacklist_items(cfg, checked_items(context)?))
+}
+
 pub(crate) fn with_blacklist_pair(
     context: &crate::runtime::RuntimeContext,
     cfg: &Value,
 ) -> (Value, Value) {
-    let (merged, blacklist_only, _) = with_blacklist_snapshot(context, cfg);
-    (merged, blacklist_only)
-}
-
-pub(crate) fn with_blacklist_snapshot(
-    context: &crate::runtime::RuntimeContext,
-    cfg: &Value,
-) -> (Value, Value, Vec<Value>) {
     let (state, file_items) = read_blacklist(context);
     // The process record is updated on every read, so a fallback never compares against a stale state.
     let warn = process_state_transition(context, state)
         .is_some_and(|fallback| shared_state_transition(context, state).unwrap_or(fallback));
-    if warn { warn_blacklist_state(state); }
-    let blacklist_only = merge_blacklist_items(&serde_json::json!({}), file_items.clone());
-    let merged = merge_blacklist_items(cfg, file_items.clone());
-    (merged, blacklist_only, file_items)
+    if warn {
+        warn_blacklist_state(state);
+    }
+    blacklist_pair(cfg, &file_items)
+}
+
+fn blacklist_pair(cfg: &Value, items: &[Value]) -> (Value, Value) {
+    (
+        merge_blacklist_items(cfg, items.to_vec()),
+        merge_blacklist_items(&serde_json::json!({}), items.to_vec()),
+    )
+}
+
+/// Current and replayed content must use the same verified file snapshot.
+pub(crate) fn with_blacklist_snapshot(
+    context: &crate::runtime::RuntimeContext,
+    cfg: &Value,
+) -> Result<(Value, Value, Vec<Value>), &'static str> {
+    let items = checked_items(context)?;
+    let (merged, blacklist_only) = blacklist_pair(cfg, &items);
+    Ok((merged, blacklist_only, items))
 }
 
 pub fn strip_text(text: &str, cfg: &Value) -> String {
@@ -405,37 +438,50 @@ pub(crate) fn transform_preserving_spans(
 
 /// Apply `transform` to `text` while remapping verified static briefing `instruction_spans`
 /// and an optional dynamic Material block `material_span`.
+/// Return None when no verified mapping exists. All offsets then have to be discarded.
 pub(crate) fn transform_preserving_spans_and_material(
     text: &str,
     spans: &mut Vec<(usize, usize)>,
     material_span: Option<&mut Option<(usize, usize)>>,
     transform: impl Fn(&str) -> String,
-) -> String {
-    let original_material = material_span
-        .as_deref()
-        .copied()
-        .flatten()
-        .filter(|&(start, end)| {
-            start < end
-                && end <= text.len()
-                && text.is_char_boundary(start)
-                && text.is_char_boundary(end)
-                && text[start..end].starts_with(crate::prompt::RECALL_HEADER)
-        });
-    let out = transform_preserving_spans(text, spans, &transform);
-    if let Some(slot) = material_span {
-        *slot = original_material.and_then(|(start, end)| {
-            let new_start = transform(&text[..start]).len();
-            let new_end = transform(&text[..end]).len();
-            (new_start < new_end
-                && new_end <= out.len()
-                && out.is_char_boundary(new_start)
-                && out.is_char_boundary(new_end)
-                && out[new_start..new_end].starts_with(crate::prompt::RECALL_HEADER))
-            .then_some((new_start, new_end))
-        });
+) -> Option<String> {
+    let mut out = transform_preserving_spans(text, spans, &transform);
+    let Some(slot) = material_span else {
+        return Some(out);
+    };
+    let Some((start, end)) = slot.take() else {
+        return Some(out);
+    };
+    if !text
+        .get(start..end)
+        .is_some_and(|block| block.starts_with(crate::prompt::RECALL_HEADER))
+    {
+        return None;
     }
-    out
+    let before = transform(&text[..start]);
+    let through = transform(&text[..end]);
+    // A credential spanning a boundary can make projected prefix lengths
+    // ambiguous. Never lose ownership while retaining an unverified body.
+    if !through.starts_with(&before) || !out.starts_with(&through) {
+        return None;
+    }
+    let start = before.len();
+    let end = through.len();
+    if through[start..].starts_with(crate::prompt::RECALL_HEADER) {
+        *slot = Some((start, end));
+    } else {
+        // A masked heading cannot support subsequent replacement. Remove the
+        // entire mapped block before making a known-empty projection.
+        if spans.iter().any(|&(s, e)| s < end && e > start) {
+            return None;
+        }
+        out.replace_range(start..end, "");
+        for (s, e) in spans.iter_mut().filter(|(s, _)| *s >= end) {
+            *s -= end - start;
+            *e -= end - start;
+        }
+    }
+    Some(out)
 }
 
 /// The visible replacement for a configured literal in model-facing chat data.
@@ -487,6 +533,15 @@ pub(crate) fn redact_tokens_then_blacklist(text: &str, cfg: &Value, tokens: &[St
         out.push_str(&strip_from_model_text(&text[cursor..], cfg));
     }
     crate::activity::mask_session_tokens(&out, tokens)
+}
+
+pub(crate) fn blacklist_literals(cfg: &Value) -> impl Iterator<Item = &str> {
+    cfg.pointer("/socialV2/context/stripFromModelText")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|item| !item.is_empty())
 }
 
 pub fn strip_from_model_text(text: &str, cfg: &Value) -> String {

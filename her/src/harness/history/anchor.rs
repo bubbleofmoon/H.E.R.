@@ -176,7 +176,7 @@ pub(crate) fn positions(
     tool: bool,
     retained: usize,
     offset: usize,
-    positions: &mut Vec<(usize, Anchor)>,
+    positions: &mut Vec<(std::ops::Range<usize>, Anchor)>,
 ) {
     if links.is_empty() {
         return;
@@ -187,7 +187,7 @@ pub(crate) fn positions(
     }] = links
     {
         if !tool && visible(text) {
-            positions.push((offset, anchor.clone()));
+            positions.push((offset..offset + text.len(), anchor.clone()));
         }
         return;
     }
@@ -230,7 +230,8 @@ pub(crate) fn positions(
             .find(&encoded)
             .filter(|i| *i + encoded.len() <= retained)
         {
-            positions.push((offset + start, piece.anchor.clone()));
+            let start = offset + start;
+            positions.push((start..start + encoded.len(), piece.anchor.clone()));
         }
     }
 }
@@ -243,7 +244,7 @@ pub(crate) fn available(
     cfg: &Value,
     links: &[Anchor],
 ) -> Result<Vec<Anchor>, String> {
-    let view = crate::model_view::with_blacklist(context, cfg);
+    let view = crate::model_view::with_blacklist_checked(context, cfg)?;
     available_with_view(context, key, &view, links)
 }
 
@@ -273,7 +274,7 @@ pub(crate) fn available_with_view_within(
     Ok(visible_links(window))
 }
 
-pub(super) fn visible_links(window: super::Window) -> Vec<Anchor> {
+pub(crate) fn visible_links(window: super::Window) -> Vec<Anchor> {
     let mut refs: Vec<_> = window
         .messages
         .iter()

@@ -407,32 +407,46 @@ fn normalize_canonical_path_str(raw: &str) -> Result<String, String> {
     if stripped.starts_with("//") {
         return Err(format!("refusing UNC network output path: {raw}"));
     }
-    Ok(stripped.trim_end_matches('/').to_string())
+    let leading_slash = stripped.starts_with('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!("refusing parent-traversal output path: {raw}"));
+        }
+        segments.push(seg);
+    }
+    let joined = segments.join("/");
+    if leading_slash {
+        Ok(format!("/{joined}"))
+    } else {
+        Ok(joined)
+    }
 }
 
 fn validate_canonical_output_path(
     canonical_raw: &str,
-    repo_root_canonical: Option<&str>,
+    repo_root_canonical: &str,
 ) -> Result<(), String> {
     let norm = normalize_canonical_path_str(canonical_raw)?;
     if norm.is_empty() {
         return Err("empty output path".to_string());
     }
-    if let Some(repo_raw) = repo_root_canonical {
-        let repo_norm = normalize_canonical_path_str(repo_raw)?;
-        if norm == repo_norm || norm.starts_with(&format!("{repo_norm}/")) {
-            return Err(format!(
-                "refusing output directory inside repository checkout: {canonical_raw}"
-            ));
-        }
+    let repo_norm = normalize_canonical_path_str(repo_root_canonical)?;
+    if repo_norm.is_empty() || norm == repo_norm || norm.starts_with(&format!("{repo_norm}/")) {
+        return Err(
+            "refusing output directory inside or without a verified checkout boundary".into(),
+        );
     }
     for forbidden in [
-        "c:/qqbot",
-        "c:/qqbot-rust",
+        "c:/qqbot",      // layout-literal: forbid output under the production install
+        "c:/qqbot-rust", // layout-literal: forbid output under the retired Rust install
         "c:/her-orch/relay",
-        "c:/qqbot-legacy",
-        "c:/qqbot-archive",
-        "c:/qqbot-bak",
+        "c:/qqbot-legacy", // layout-literal: forbid output under the legacy install
+        "c:/qqbot-archive", // layout-literal: forbid output under the archived install
+        "c:/qqbot-bak",    // layout-literal: forbid output under the install backup
     ] {
         if norm == forbidden || norm.starts_with(&format!("{forbidden}/")) {
             return Err(format!("refusing protected output path: {canonical_raw}"));
@@ -441,7 +455,7 @@ fn validate_canonical_output_path(
     for segment in norm.split('/') {
         if matches!(
             segment,
-            "qqbot" | "qqbot-rust" | "qqbot-old" | "qqbot-backup" | ".dsh"
+            "qqbot" | "qqbot-rust" | "qqbot-old" | "qqbot-backup" | ".dsh" // layout-literal: forbidden output segments
         ) {
             return Err(format!(
                 "refusing protected production/legacy segment in output path: {canonical_raw}"
@@ -451,45 +465,91 @@ fn validate_canonical_output_path(
     Ok(())
 }
 
+fn verified_checkout(checkout: Option<&Path>) -> Result<PathBuf, String> {
+    let dir = checkout.ok_or("missing repository checkout")?;
+    let canonical =
+        fs::canonicalize(dir).map_err(|e| format!("cannot verify the repository checkout: {e}"))?;
+    if !fs::metadata(&canonical)
+        .map_err(|e| format!("cannot inspect the repository checkout: {e}"))?
+        .is_dir()
+    {
+        return Err("repository checkout is not a directory".into());
+    }
+    Ok(canonical)
+}
+
+fn is_plain_dir(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.is_dir() && !meta.file_type().is_symlink()
+}
+
+fn check_output_components(dir: &Path) -> Result<(), String> {
+    if !dir.is_absolute()
+        || dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("output must use an absolute path without parent traversal".into());
+    }
+    for part in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let meta = fs::symlink_metadata(part)
+            .map_err(|e| format!("cannot inspect output directory: {e}"))?;
+        if !is_plain_dir(&meta) {
+            return Err("output must use ordinary directories without redirects".into());
+        }
+    }
+    memory::check_evidence_destination(dir).map_err(str::to_string)
+}
+
 fn resolve_existing_output_dir(dir: &Path) -> Result<PathBuf, String> {
-    if !dir.is_absolute() {
-        return Err(format!(
-            "output directory must be an absolute path: {}",
-            dir.display()
-        ));
-    }
-    let meta = fs::symlink_metadata(dir).map_err(|e| {
-        format!(
-            "output directory must already exist ({}): {e}",
-            dir.display()
-        )
-    })?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(format!(
-            "output directory must be an ordinary existing directory (not a symlink): {}",
-            dir.display()
-        ));
-    }
+    check_output_components(dir)?;
     let canonical =
         fs::canonicalize(dir).map_err(|e| format!("failed to canonicalize output dir: {e}"))?;
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| fs::canonicalize(p).ok());
-    let repo_str = repo_root.as_ref().map(|p| p.to_string_lossy());
-    validate_canonical_output_path(&canonical.to_string_lossy(), repo_str.as_deref())?;
+    let repo = verified_checkout(Path::new(env!("CARGO_MANIFEST_DIR")).parent())?;
+    validate_canonical_output_path(&canonical.to_string_lossy(), &repo.to_string_lossy())?;
     Ok(canonical)
+}
+
+thread_local! {
+    static FAIL_DIRECTORY_SYNC: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// File sync alone cannot persist a new directory entry on Unix. A failure
+/// leaves the exclusive claim in place and prevents any subsequent scoring.
+fn sync_evidence_directory(dir: &Path) -> Result<(), String> {
+    if FAIL_DIRECTORY_SYNC.with(|slot| slot.borrow().as_deref() == Some(dir)) {
+        return Err("synthetic directory sync failure".into());
+    }
+    #[cfg(unix)]
+    fs::File::open(dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("cannot sync evidence directory: {error}"))?;
+    Ok(())
 }
 
 fn claim_phase_file(dir: &Path, claim_name: &str, blocked: &[&str]) -> Result<(), String> {
     for &existing in blocked {
         let p = dir.join(existing);
-        if fs::symlink_metadata(&p).is_ok() {
-            return Err(format!(
-                "refusing overwrite/repeat: {existing} already exists in {}",
-                dir.display()
-            ));
+        match fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(format!(
+                    "refusing overwrite/repeat: {existing} already exists in {}",
+                    dir.display()
+                ))
+            }
+            Err(e) => return Err(format!("cannot verify prior phase artifacts: {e}")),
         }
     }
+    check_output_components(dir)?;
     let claim_path = dir.join(claim_name);
     let mut file = OpenOptions::new()
         .write(true)
@@ -500,7 +560,7 @@ fn claim_phase_file(dir: &Path, claim_name: &str, blocked: &[&str]) -> Result<()
         .map_err(|e| format!("failed to write {claim_name}: {e}"))?;
     file.sync_all()
         .map_err(|e| format!("failed to sync {claim_name}: {e}"))?;
-    Ok(())
+    sync_evidence_directory(dir)
 }
 
 fn write_new_durable_json<T: Serialize>(
@@ -509,16 +569,21 @@ fn write_new_durable_json<T: Serialize>(
     value: &T,
 ) -> Result<String, String> {
     let target = dir.join(file_name);
-    if fs::symlink_metadata(&target).is_ok() {
-        return Err(format!(
-            "refusing to overwrite existing durable artifact: {file_name}"
-        ));
+    match fs::symlink_metadata(&target) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(format!(
+                "refusing to overwrite existing durable artifact: {file_name}"
+            ))
+        }
+        Err(error) => return Err(format!("cannot verify durable destination: {error}")),
     }
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| format!("serialize {file_name} failed: {e}"))?;
     let hash = sha256_b64(&bytes);
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    check_output_components(dir)?;
     {
         let mut file = OpenOptions::new()
             .write(true)
@@ -530,13 +595,11 @@ fn write_new_durable_json<T: Serialize>(
         file.sync_all()
             .map_err(|e| format!("sync temp {file_name} failed: {e}"))?;
     }
+    check_output_components(dir)?;
     let link_res = fs::hard_link(&tmp, &target);
-    let _ = fs::remove_file(&tmp);
+    fs::remove_file(&tmp).map_err(|error| format!("remove staged {file_name}: {error}"))?;
     link_res.map_err(|e| format!("publish {file_name} without overwrite failed: {e}"))?;
-    #[cfg(unix)]
-    if let Ok(d) = fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
+    sync_evidence_directory(dir)?;
     Ok(hash)
 }
 
@@ -912,7 +975,8 @@ fn collect_case_rankings(
         "",
         FUSION_DEPTH.max(2),
         model_fingerprint,
-        base_cfg.max_distance,
+        &base_cfg,
+        None,
     )
     .ok_or_else(|| format!("dense ranking failed for {}", case.question_id))?;
     let sparse = memory::sparse_recall_candidates(
@@ -1460,6 +1524,23 @@ fn run_development_freeze(
     Ok(receipt)
 }
 
+fn read_development_artifact(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+    check_output_components(dir)?;
+    let path = dir.join(name);
+    let meta = fs::symlink_metadata(&path).map_err(|e| format!("missing {name}: {e}"))?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(format!("invalid development artifact: {name}"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x0400 != 0 {
+            return Err(format!("redirected development artifact: {name}"));
+        }
+    }
+    fs::read(&path).map_err(|e| format!("cannot read {name}: {e}"))
+}
+
 fn verify_development_receipt(
     out_dir: &Path,
     expected_identities: &RunIdentities,
@@ -1468,8 +1549,7 @@ fn verify_development_receipt(
     expected_identities.thresholds.validate()?;
     let out_dir = resolve_existing_output_dir(out_dir)?;
 
-    let receipt_bytes = fs::read(out_dir.join(DEV_RECEIPT_FILE))
-        .map_err(|e| format!("missing {DEV_RECEIPT_FILE}: {e}"))?;
+    let receipt_bytes = read_development_artifact(&out_dir, DEV_RECEIPT_FILE)?;
     let receipt: DevelopmentReceipt = serde_json::from_slice(&receipt_bytes)
         .map_err(|e| format!("corrupt {DEV_RECEIPT_FILE}: {e}"))?;
     if receipt.body.schema_version != 1 {
@@ -1477,6 +1557,9 @@ fn verify_development_receipt(
     }
     if receipt_body_hash(&receipt.body) != receipt.receipt_sha256_b64 {
         return Err("development-receipt.json integrity digest mismatch".to_string());
+    }
+    if receipt.body.replacement_notice != REPLACEMENT_NOTICE {
+        return Err("development receipt replacement notice changed".into());
     }
     if &receipt.body.identities != expected_identities {
         return Err("development receipt identities do not match current run configuration".into());
@@ -1528,8 +1611,7 @@ fn verify_development_receipt(
         }
     }
 
-    let grid_bytes = fs::read(out_dir.join(DEV_GRID_FILE))
-        .map_err(|e| format!("missing {DEV_GRID_FILE}: {e}"))?;
+    let grid_bytes = read_development_artifact(&out_dir, DEV_GRID_FILE)?;
     if sha256_b64(&grid_bytes) != receipt.body.grid_sha256_b64 {
         return Err("development-grid.json SHA-256 mismatch against frozen receipt".to_string());
     }
@@ -1590,8 +1672,7 @@ fn verify_development_receipt(
         return Err("frozen receipt selection disagrees with independent grid re-selection".into());
     }
 
-    let timings_bytes = fs::read(out_dir.join(DEV_TIMINGS_FILE))
-        .map_err(|e| format!("missing {DEV_TIMINGS_FILE}: {e}"))?;
+    let timings_bytes = read_development_artifact(&out_dir, DEV_TIMINGS_FILE)?;
     if sha256_b64(&timings_bytes) != receipt.body.timings_sha256_b64 {
         return Err("development-timings.json SHA-256 mismatch against frozen receipt".to_string());
     }
@@ -1778,6 +1859,13 @@ fn evaluate_gate2_decision(
 }
 
 fn resolve_consumed_ledger_dir_at(default_dir: &Path) -> Result<PathBuf, String> {
+    resolve_ledger_for_checkout(default_dir, Path::new(env!("CARGO_MANIFEST_DIR")).parent())
+}
+
+fn resolve_ledger_for_checkout(
+    default_dir: &Path,
+    checkout: Option<&Path>,
+) -> Result<PathBuf, String> {
     if !default_dir.is_absolute() {
         return Err(format!(
             "consumed ledger directory must be absolute: {}",
@@ -1793,56 +1881,95 @@ fn resolve_consumed_ledger_dir_at(default_dir: &Path) -> Result<PathBuf, String>
             default_dir.display()
         ));
     }
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| fs::canonicalize(p).ok());
-    let repo_str = repo_root.as_ref().map(|p| p.to_string_lossy());
-    validate_canonical_output_path(&default_dir.to_string_lossy(), repo_str.as_deref())?;
 
-    // Reject symlinks or non-directory ancestors BEFORE creating any missing subdirectories.
-    let mut prefix = PathBuf::new();
+    // Walk normalized components to find the deepest existing ancestor (rejecting symlinks
+    // and non-directories) and collect the missing tail BEFORE creating any directory.
+    let mut existing_ancestor = PathBuf::new();
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut reached_missing = false;
     for comp in default_dir.components() {
-        prefix.push(comp);
-        if matches!(
-            comp,
-            std::path::Component::Prefix(_) | std::path::Component::RootDir
-        ) {
-            continue;
-        }
-        match fs::symlink_metadata(&prefix) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(format!(
-                        "consumed ledger ancestor must be an ordinary directory (not a symlink): {}",
-                        prefix.display()
-                    ));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-            Err(err) => {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
                 return Err(format!(
-                    "inspect consumed ledger ancestor {}: {err}",
-                    prefix.display()
+                    "consumed ledger directory must not contain '..': {}",
+                    default_dir.display()
                 ));
             }
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                existing_ancestor.push(comp);
+            }
+            std::path::Component::Normal(seg) => {
+                if reached_missing {
+                    missing_tail.push(seg.to_os_string());
+                    continue;
+                }
+                let next = existing_ancestor.join(seg);
+                match fs::symlink_metadata(&next) {
+                    Ok(meta) => {
+                        if !is_plain_dir(&meta) {
+                            return Err(format!(
+                                "consumed ledger ancestor must be an ordinary directory (not a symlink): {}",
+                                next.display()
+                            ));
+                        }
+                        existing_ancestor = next;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        reached_missing = true;
+                        missing_tail.push(seg.to_os_string());
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "inspect consumed ledger ancestor {}: {err}",
+                            next.display()
+                        ));
+                    }
+                }
+            }
         }
     }
 
-    if fs::symlink_metadata(default_dir).is_err() {
-        fs::create_dir_all(default_dir)
-            .map_err(|e| format!("create Gate 2 consumed ledger dir: {e}"))?;
+    let canonical_existing = fs::canonicalize(&existing_ancestor).map_err(|err| {
+        format!(
+            "canonicalize consumed ledger ancestor {}: {err}",
+            existing_ancestor.display()
+        )
+    })?;
+    let mut candidate = canonical_existing.clone();
+    for seg in &missing_tail {
+        candidate.push(seg);
     }
-    resolve_existing_output_dir(default_dir)
+
+    let repo = verified_checkout(checkout)?;
+    validate_canonical_output_path(&candidate.to_string_lossy(), &repo.to_string_lossy())?;
+
+    memory::check_evidence_destination(&candidate)?;
+    let mut path = canonical_existing;
+    check_output_components(&path)?;
+    for segment in missing_tail {
+        path.push(segment);
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("cannot create receipt directory: {e}")),
+        }
+        // Check the actual entry before descending into a newly created child.
+        check_output_components(&path)?;
+        sync_evidence_directory(path.parent().ok_or("missing receipt directory parent")?)?;
+    }
+    let resolved = resolve_existing_output_dir(&candidate)?;
+    validate_canonical_output_path(&resolved.to_string_lossy(), &repo.to_string_lossy())?;
+    Ok(resolved)
 }
 
 /// Host-local replay ledger: prevents consuming the same audited `receipt_sha256_b64` across
 /// copied output directories anywhere on this host via an exclusive `create_new` marker before
 /// inference (`HER_GATE2_CONSUMED_DIR` overrides when isolated per-run ledgers are desired).
-fn resolve_consumed_ledger_dir(out_dir: &Path) -> Result<PathBuf, String> {
+fn resolve_consumed_ledger_dir() -> Result<PathBuf, String> {
     if let Some(raw) = std::env::var_os("HER_GATE2_CONSUMED_DIR") {
         return resolve_existing_output_dir(Path::new(&raw));
     }
-    let _ = out_dir;
     let host_root = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
@@ -1886,7 +2013,7 @@ fn claim_consumed_receipt(
         .map_err(|e| format!("write consumed ledger marker: {e}"))?;
     file.sync_all()
         .map_err(|e| format!("sync consumed ledger marker: {e}"))?;
-    Ok(())
+    sync_evidence_directory(&ledger_dir)
 }
 
 fn run_regression_from_receipt_with_ledger(
@@ -1899,15 +2026,15 @@ fn run_regression_from_receipt_with_ledger(
     expected_pinned_cohorts: Option<(usize, usize, usize, usize)>,
 ) -> Result<Gate2Report, String> {
     let out_dir = resolve_existing_output_dir(out_dir)?;
-    let ledger_dir = match ledger_dir {
-        Some(dir) => resolve_existing_output_dir(dir)?,
-        None => resolve_consumed_ledger_dir(&out_dir)?,
-    };
     let (receipt, dev_timings) =
         verify_development_receipt(&out_dir, expected_identities, expected_pinned_cohorts)?;
     if reg_cases.is_empty() {
         return Err("regression split is empty".to_string());
     }
+    let ledger_dir = match ledger_dir {
+        Some(dir) => resolve_existing_output_dir(dir)?,
+        None => resolve_consumed_ledger_dir()?,
+    };
     // Claim regression phase in both the output dir and the host-local receipt-digest ledger
     // before running any embeddings; refuses repeats, copies, and interrupted claims untouched.
     claim_phase_file(
@@ -2250,8 +2377,7 @@ mod synthetic_tests {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir()
                 .join(format!("her-gate2-{label}-{}-{seq}", std::process::id()));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("precreate synthetic test output dir");
+            fs::create_dir(&path).expect("claim a fresh synthetic test output dir");
             Self(path)
         }
     }
@@ -2637,9 +2763,9 @@ mod synthetic_tests {
 
         // Output path guard refuses production, legacy, UNC, and repo paths without touching disk.
         for bad in [
-            r"C:\qqbot",
-            r"\\?\C:\qqbot\sub",
-            r"C:\qqbot-rust\out",
+            r"C:\qqbot",          // layout-literal: synthetic production root rejection
+            r"\\?\C:\qqbot\sub",  // layout-literal: synthetic extended path rejection
+            r"C:\qqbot-rust\out", // layout-literal: synthetic retired install rejection
             r"D:\qqbot\gate2",
             r"C:\her-orch\relay\out",
             r"C:\fixtures\sample\.dsh\out",
@@ -2647,19 +2773,17 @@ mod synthetic_tests {
             r"C:\work\repo\sub",
         ] {
             assert!(
-                validate_canonical_output_path(bad, Some(r"C:\work\repo")).is_err(),
+                validate_canonical_output_path(bad, r"C:\work\repo").is_err(),
                 "must refuse protected/repo output path: {bad}"
             );
         }
-        assert!(validate_canonical_output_path(
-            r"\\?\C:\her-orch\601\gate2-out",
-            Some(r"C:\work\repo")
-        )
-        .is_ok());
+        assert!(
+            validate_canonical_output_path(r"\\?\C:\her-orch\601\gate2-out", r"C:\work\repo")
+                .is_ok()
+        );
         // Missing output dir is refused (must already exist).
-        let missing =
-            std::env::temp_dir().join(format!("her-gate2-missing-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&missing);
+        let fixture = TempOutDir::new("missing-dir");
+        let missing = fixture.0.join("missing");
         assert!(resolve_existing_output_dir(&missing).is_err());
 
         // Consumed-ledger resolver must reject symlinked ancestors or protected paths BEFORE
@@ -3283,6 +3407,56 @@ mod synthetic_tests {
     }
 
     #[test]
+    fn gate2_directory_sync_failure_cannot_certify_publication_or_start_scoring() {
+        let output = TempOutDir::new("sync-output");
+        let ledger = TempOutDir::new("sync-ledger");
+        let (cal, zh, reg, identities) = synthetic_fixture_suite();
+        let mut embed = |texts: &[String]| {
+            Some(
+                texts
+                    .iter()
+                    .map(|text| synthetic_embed_vector(text))
+                    .collect(),
+            )
+        };
+        run_development_freeze(
+            &output.0,
+            &cal,
+            &zh,
+            &[9; 32],
+            &mut embed,
+            identities.clone(),
+        )
+        .unwrap();
+        let ledger_path = resolve_existing_output_dir(&ledger.0).unwrap();
+        FAIL_DIRECTORY_SYNC.with(|slot| *slot.borrow_mut() = Some(ledger_path.clone()));
+        let calls = Cell::new(0);
+        let result = run_regression_from_receipt_with_ledger(
+            &output.0,
+            Some(&ledger_path),
+            &reg,
+            &[9; 32],
+            &mut |texts| {
+                calls.set(calls.get() + 1);
+                embed(texts)
+            },
+            &identities,
+            None,
+        );
+        let claim = claim_phase_file(&ledger_path, "synthetic-claim", &[]);
+        let published = write_new_durable_json(&ledger_path, "synthetic-report", &true);
+        FAIL_DIRECTORY_SYNC.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(calls.get(), 0, "a non-durable claim reached scoring");
+        assert!(result.is_err() && claim.is_err() && published.is_err());
+        assert!(!output.0.join(REG_REPORT_FILE).exists());
+        assert!(
+            ledger_path.join("synthetic-claim").exists(),
+            "uncertain claims must survive"
+        );
+        assert!(claim_phase_file(&ledger_path, "synthetic-claim", &[]).is_err());
+    }
+
+    #[test]
     fn w2_gate2_refuses_copied_receipt_across_directories_and_interrupted_claims() {
         let dir_a = TempOutDir::new("copy-a");
         let dir_b = TempOutDir::new("copy-b");
@@ -3358,30 +3532,28 @@ mod synthetic_tests {
         assert_eq!(calls.get(), 0);
         assert!(!receipt.receipt_sha256_b64.is_empty());
 
-        // Without HER_GATE2_CONSUMED_DIR, unrelated parent directories resolve to one shared host ledger.
-        if std::env::var_os("HER_GATE2_CONSUMED_DIR").is_none() {
-            let parent_a = TempOutDir::new("parent-a");
-            let parent_b = TempOutDir::new("parent-b");
-            let out_a = parent_a.0.join("nested").join("gate2-out");
-            let out_b = parent_b.0.join("other").join("gate2-out");
-            fs::create_dir_all(&out_a).unwrap();
-            fs::create_dir_all(&out_b).unwrap();
-            assert_eq!(
-                resolve_consumed_ledger_dir(&out_a).unwrap(),
-                resolve_consumed_ledger_dir(&out_b).unwrap(),
-                "default Gate 2 consumed ledger must be host-shared across unrelated parent dirs"
-            );
-        }
+        // Competing consumers share a private host-level ledger, independently of output location.
+        let ledger = TempOutDir::new("concurrent-ledger");
+        let start = std::sync::Barrier::new(2);
+        let claim = |out: &Path| {
+            start.wait();
+            claim_consumed_receipt(&ledger.0, "competing-receipt", out)
+        };
+        let attempts = std::thread::scope(|scope| {
+            let a = scope.spawn(|| claim(&dir_a.0));
+            let b = scope.spawn(|| claim(&dir_b.0));
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        assert_eq!(attempts.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(attempts
+            .iter()
+            .filter_map(|r| r.as_ref().err())
+            .all(|s| s.contains("already consumed")));
+        assert_eq!(fs::read_dir(&ledger.0).unwrap().count(), 1);
     }
 
     #[test]
     fn w2_wave1_equivalence_preserved_for_valid_frozen_and_default_configs() {
-        let store = memory::MemoryStore::open_prepared(
-            Connection::open_in_memory().unwrap(),
-            Some(CONVERSATION.to_string()),
-        )
-        .unwrap();
-        let reader = store.for_reader(CONVERSATION);
         let mut embed =
             |texts: &[String]| Some(texts.iter().map(|t| synthetic_embed_vector(t)).collect());
         let fp = [9u8; 32];
@@ -3408,13 +3580,246 @@ mod synthetic_tests {
             reference_now_ms: Some(0),
             ..RecallConfig::default()
         };
-        for case in [&c_corr, &c_admit] {
-            let (sp, hy, _) = observe_case_frozen(case, &fp, &mut embed, &frozen).unwrap();
-            let (sp_d, hy_d, _) = observe_case_frozen(case, &fp, &mut embed, &default_cfg).unwrap();
-            assert_eq!(sp, sp_d);
-            assert!(hy.units_60 >= sp.units_60);
-            assert!(hy_d.units_60 >= sp_d.units_60);
+        let c_tie = make_synthetic_case(
+            "eq_tie",
+            "海洋生态珊瑚研究",
+            &[("s1", "日志甲记录"), ("s2", "日志乙记录")],
+            &["s1"],
+        );
+        // The frozen gap admits the isolated leader, the default gap rejects it.
+        // An exact dense tie fails in both. No measured phase or real model is consulted.
+        for (case, expected_sparse, expected_frozen, expected_default) in [
+            (&c_corr, 60, 60, 60),
+            (&c_admit, 0, 60, 0),
+            (&c_tie, 0, 0, 0),
+        ] {
+            let collected = collect_case_rankings(case, &fp, &mut embed).unwrap();
+            let (sparse, dense, _) = collected.eligible_channels.unwrap();
+            for (cfg, expected) in [(&frozen, expected_frozen), (&default_cfg, expected_default)] {
+                let (sp, hy, measured) = observe_case_frozen(case, &fp, &mut embed, cfg).unwrap();
+                assert!(measured.is_some(), "{}", case.question_id);
+                assert_eq!(
+                    (sp.units_60, hy.units_60),
+                    (expected_sparse, expected),
+                    "{}",
+                    case.question_id
+                );
+                let hits = memory::fuse_two_tier_recall(
+                    sparse.fallback.clone(),
+                    sparse.fusion.clone(),
+                    dense.clone(),
+                    RECALL_MAX_ITEMS,
+                    cfg,
+                );
+                let ids = |items: &[Hit]| items.iter().map(|h| h.id).collect::<Vec<_>>();
+                assert_eq!(
+                    ids(&collected.sparse_baseline),
+                    if expected_sparse == 60 {
+                        vec![1]
+                    } else {
+                        vec![]
+                    }
+                );
+                assert_eq!(
+                    ids(&hits),
+                    if expected == 60 { vec![1] } else { vec![] },
+                    "{}",
+                    case.question_id
+                );
+            }
         }
-        assert!(reader.conn.is_autocommit());
+    }
+
+    #[test]
+    fn calibration_rejects_rehashed_changes_to_the_approved_notice() {
+        let fixture = TempOutDir::new("notice");
+        let (cal, zh, _, identities) = synthetic_fixture_suite();
+        let mut embed =
+            |texts: &[String]| Some(texts.iter().map(|s| synthetic_embed_vector(s)).collect());
+        let mut receipt = run_development_freeze(
+            &fixture.0,
+            &cal,
+            &zh,
+            &[9; 32],
+            &mut embed,
+            identities.clone(),
+        )
+        .unwrap();
+        receipt.body.replacement_notice.clear();
+        receipt.receipt_sha256_b64 = receipt_body_hash(&receipt.body);
+        fs::write(
+            fixture.0.join(DEV_RECEIPT_FILE),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_development_receipt(&fixture.0, &identities, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn calibration_rejects_a_link_to_an_existing_artifact() {
+        let fixture = TempOutDir::new("linked-input");
+        let (cal, zh, _, identities) = synthetic_fixture_suite();
+        let mut embed =
+            |texts: &[String]| Some(texts.iter().map(|s| synthetic_embed_vector(s)).collect());
+        run_development_freeze(
+            &fixture.0,
+            &cal,
+            &zh,
+            &[9; 32],
+            &mut embed,
+            identities.clone(),
+        )
+        .unwrap();
+        for name in [DEV_GRID_FILE, DEV_TIMINGS_FILE, DEV_RECEIPT_FILE] {
+            let file = fixture.0.join(name);
+            let actual = fixture.0.join("original");
+            fs::rename(&file, &actual).unwrap();
+            std::os::unix::fs::symlink(&actual, &file).unwrap();
+            assert!(verify_development_receipt(&fixture.0, &identities, None).is_err());
+            fs::remove_file(&file).unwrap();
+            fs::rename(&actual, &file).unwrap();
+        }
+    }
+
+    #[test]
+    fn calibration_rechecks_checkout_before_claim_and_publication() {
+        let fixture = TempOutDir::new("changed-output");
+        let output = fixture.0.join("output");
+        fs::create_dir(&output).unwrap();
+        let (cal, zh, _, identities) = synthetic_fixture_suite();
+        let mut replaced = false;
+        let mut embed = |texts: &[String]| {
+            if !replaced {
+                fs::rename(&output, fixture.0.join("previous")).unwrap();
+                fs::create_dir(&output).unwrap();
+                fs::write(output.join(".git"), b"gitdir: ../owner").unwrap();
+                replaced = true;
+            }
+            Some(
+                texts
+                    .iter()
+                    .map(|text| synthetic_embed_vector(text))
+                    .collect(),
+            )
+        };
+        let result = run_development_freeze(&output, &cal, &zh, &[9u8; 32], &mut embed, identities);
+        assert!(replaced);
+        assert!(result.is_err(), "published into a replacement worktree");
+        assert!(claim_phase_file(&output, REG_CLAIM_FILE, &[]).is_err());
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn ledger_never_creates_a_git_marker_in_a_missing_tail() {
+        let fixture = TempOutDir::new("ledger-marker");
+        let marker = fixture.0.join("new").join(".git");
+        assert!(resolve_consumed_ledger_dir_at(&marker.join("ledger")).is_err());
+        assert!(!fixture.0.join("new").exists());
+    }
+
+    #[test]
+    fn r6_ledger_refuses_sibling_checkout_and_worktree_before_any_creation() {
+        let fixture = TempOutDir::new("ledger-sibling");
+        for file in [false, true] {
+            let sibling = fixture.0.join(if file { "worktree" } else { "checkout" });
+            fs::create_dir(&sibling).unwrap();
+            let marker = sibling.join(".git");
+            if file {
+                fs::write(&marker, b"gitdir: ../owner").unwrap();
+            } else {
+                fs::create_dir(&marker).unwrap();
+            }
+            let target = sibling.join("missing/ledger");
+            let result = resolve_consumed_ledger_dir_at(&target);
+            assert!(
+                result.is_err(),
+                "a sibling checkout accepted the consumed ledger"
+            );
+            assert!(!sibling.join("missing").exists());
+            assert!(resolve_existing_output_dir(&sibling).is_err());
+        }
+    }
+
+    #[test]
+    fn r6_ledger_refuses_an_existing_plain_leaf_below_a_redirected_parent() {
+        let fixture = TempOutDir::new("ledger-ancestor");
+        let via = fixture.0.join("via");
+        let target = fixture.0.join("target");
+        let leaf = target.join("ledger");
+        fs::create_dir_all(&leaf).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &via).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // A directory junction needs no symlink privilege. Both names are local to the fixture.
+            let result = std::process::Command::new("cmd.exe")
+                .creation_flags(0x0800_0000)
+                .current_dir(&fixture.0)
+                .args(["/d", "/c", "mklink", "/J", "via", "target"])
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+        }
+        assert_eq!(
+            fs::canonicalize(via.join("ledger")).unwrap(),
+            fs::canonicalize(&leaf).unwrap()
+        );
+        let result = claim_consumed_receipt(&via.join("ledger"), "synthetic-ancestor", &fixture.0);
+        #[cfg(unix)]
+        fs::remove_file(&via).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(&via).unwrap();
+        assert!(
+            result.is_err(),
+            "receipt marker followed a redirected ledger parent"
+        );
+        assert_eq!(fs::read_dir(&leaf).unwrap().count(), 0);
+        claim_consumed_receipt(&leaf, "synthetic-ancestor", &fixture.0).unwrap();
+        assert_eq!(fs::read_dir(&leaf).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn r6_ledger_requires_a_verified_checkout_before_creation() {
+        let fixture = TempOutDir::new("r6-ledger");
+        let target = fixture.0.join("new-ledger");
+        let result = resolve_ledger_for_checkout(&target, Some(&fixture.0.join("unavailable")));
+        assert!(result.is_err(), "unknown checkout accepted");
+        assert!(!target.exists(), "validation must precede creation");
+    }
+
+    #[test]
+    fn r5_07_ledger_containment_rejects_unnormalized_repo_path_before_creating_dir() {
+        let fixture = TempOutDir::new("r5-07-checkout");
+        let repo_root = fixture.0.join("repo");
+        fs::create_dir(&repo_root).unwrap();
+        let probe_name = "new-ledger";
+        let probe_actual = repo_root.join(probe_name);
+        let repo_parent = repo_root.parent().expect("repo parent");
+        let repo_parent_plain = repo_parent.to_string_lossy();
+        let repo_parent_plain = repo_parent_plain
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&repo_parent_plain);
+        let repo_leaf = repo_root.file_name().expect("repo leaf").to_string_lossy();
+        let dotted = PathBuf::from(format!("{repo_parent_plain}/.//{repo_leaf}/{probe_name}"));
+        let err = resolve_ledger_for_checkout(&dotted, Some(&repo_root))
+            .expect_err("repo-interior ledger path with interior '.' and '//' must be rejected");
+        assert!(
+            !probe_actual.exists(),
+            "rejected ledger path must not create any directory before containment failure (err={err})"
+        );
+
+        // Accepted disposable destination outside checkout succeeds and preserves one-use receipt accounting.
+        let valid_base = TempOutDir::new("r5-07-valid");
+        let valid_ledger = valid_base.0.join("nested").join("consumed-ledger");
+        assert!(!valid_ledger.exists());
+        let resolved = resolve_consumed_ledger_dir_at(&valid_ledger).unwrap();
+        assert!(resolved.is_dir());
+        let receipt_hash = "synthetic-receipt-r5-07-hash";
+        claim_consumed_receipt(&resolved, receipt_hash, &valid_base.0).unwrap();
+        let replay_err = claim_consumed_receipt(&resolved, receipt_hash, &valid_base.0)
+            .expect_err("equivalent receipt must remain one-use in accepted ledger");
+        assert!(replay_err.contains("already consumed"), "{replay_err}");
     }
 }
