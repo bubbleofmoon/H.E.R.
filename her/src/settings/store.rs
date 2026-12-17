@@ -65,12 +65,17 @@ const CONFIG_ERROR: &str = "runtime config is unavailable";
 const SEED_ACTOR: &str = "system";
 
 #[cfg(test)]
+type SchemaReadProbe = Box<dyn FnOnce(&Connection) -> rusqlite::Result<()>>;
+
+#[cfg(test)]
 thread_local! {
     /// Makes the next change (`apply`, `reset` or `undo`) on this thread fail after it wrote the value and before the
     /// audit row.
     pub(crate) static FAIL_BEFORE_AUDIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Publish a first schema between the reader's version and table checks.
     pub(crate) static BEFORE_FRESH_SCHEMA_CHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    static AFTER_SCHEMA_VERSION: std::cell::Cell<Option<SchemaReadProbe>> =
         const { std::cell::Cell::new(None) };
     /// Makes the next store write on this thread panic just before its commit, as a crash there would (#154).
     pub(crate) static PANIC_BEFORE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -160,20 +165,149 @@ fn retained_text(setting: &Setting, document: &Value) -> bool {
         && setting.found_in(document).is_some_and(Value::is_string)
 }
 
+const WAKE_READ_EXPIRED: &str = "wake briefing read budget expired";
+
+fn check_read_deadline(deadline: Option<std::time::Instant>) -> Result<(), InspectError> {
+    if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+        return Err(InspectError::Fatal(WAKE_READ_EXPIRED.to_string()));
+    }
+    Ok(())
+}
+
 pub(crate) fn overlay_checked(context: &RuntimeContext, document: &mut Value) -> Result<(), String> {
+    overlay_checked_inner(
+        context,
+        document,
+        std::time::Instant::now() + WAL_SWITCH_WAIT,
+        None,
+        true,
+        None,
+    )
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static OVERLAY_SNAPSHOT_SQL_HOOK: std::cell::RefCell<
+        Option<Box<dyn FnMut(&Connection) -> Result<(), rusqlite::Error>>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Deadline-bounded variant of [`overlay_checked`] that bounds retries, busy waits, and SQLite
+/// statement execution inside a single Wake deadline.
+pub(crate) fn overlay_checked_within(
+    context: &RuntimeContext,
+    document: &mut Value,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    if std::time::Instant::now() >= deadline {
+        return Err(WAKE_READ_EXPIRED.to_string());
+    }
+    overlay_checked_inner(context, document, deadline, Some(deadline), true, None)
+}
+
+/// Resolve the Wake's optional speech grant without starting a fresh retry
+/// allowance. A missing row can inherit the global grant. A failed read cannot.
+pub(crate) fn wake_voice_enabled(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    deadline: std::time::Instant,
+) -> Result<bool, String> {
+    let global = super::VOICE_TTS_ENABLED.switch(cfg);
+    read_store_bounded(context, deadline, Some(deadline), false, |conn| {
+        let Some(conn) = conn else {
+            migration::require_live_store(context, cfg, None).map_err(InspectError::Fatal)?;
+            return Ok(global);
+        };
+        her_memory::run_sql_within(conn, deadline, || {
+            read_snapshot_tx(conn, |tx| {
+                migration::require_live_store(context, cfg, Some(tx)).map_err(InspectError::Fatal)?;
+                Ok(conversation::submitted_voice_override(tx, key)?.unwrap_or(global))
+            })
+        })
+        .map_err(|_| InspectError::Fatal(WAKE_READ_EXPIRED.into()))?
+    })
+}
+
+/// The final authorization snapshot must not queue behind a writer.
+/// An interrupted SQLite open gets at most one immediate fresh snapshot.
+pub(crate) fn overlay_checked_now(
+    context: &RuntimeContext,
+    document: &mut Value,
+    deadline: std::time::Instant,
+    voice_conversation: Option<&str>,
+) -> Result<(), String> {
+    overlay_checked_inner(context, document, deadline, Some(deadline), false, voice_conversation)
+}
+
+fn overlay_checked_inner(
+    context: &RuntimeContext,
+    document: &mut Value,
+    retry_deadline: std::time::Instant,
+    hard_deadline: Option<std::time::Instant>,
+    retry: bool,
+    voice_conversation: Option<&str>,
+) -> Result<(), String> {
     let retained: Vec<_> = registry().filter(|s| retained_text(s, document)).collect();
-    let (values, snowluma, hashes) = read_store_snapshot_until(
-        context, std::time::Instant::now() + WAL_SWITCH_WAIT, |conn| {
-            migration::require_live_store(context, document, conn).map_err(InspectError::Fatal)?;
-            match conn {
-                None => Ok((Vec::new(), Vec::new(), Vec::new())),
-                Some(tx) => {
-                    let hashes = if retained.is_empty() { Vec::new() } else { read_known_secret_hashes(tx)? };
-                    Ok((read_stored_values_checked(tx)?, read_snowluma_overrides_checked(tx)?, hashes))
-                }
+    let overlay = read_store_bounded(context, retry_deadline, hard_deadline, retry, |conn| {
+        check_read_deadline(hard_deadline)?;
+        match conn {
+            None => {
+                migration::require_live_store(context, document, None)
+                    .map_err(InspectError::Fatal)?;
+                Ok((Vec::new(), Vec::new(), Vec::new()))
             }
-        },
-    )?;
+            Some(conn) => {
+                let guard = match hard_deadline {
+                    Some(dl) => Some(
+                        her_memory::SqlDeadlineGuard::arm(conn, dl)
+                            .map_err(|_| InspectError::Fatal(WAKE_READ_EXPIRED.to_string()))?,
+                    ),
+                    None => None,
+                };
+                let res = read_snapshot_tx(conn, |tx| {
+                    check_read_deadline(hard_deadline)?;
+                    migration::require_live_store(context, document, Some(tx))
+                        .map_err(InspectError::Fatal)?;
+                    check_read_deadline(hard_deadline)?;
+                    #[cfg(test)]
+                    {
+                        let hook_res = OVERLAY_SNAPSHOT_SQL_HOOK
+                            .with(|slot| slot.borrow_mut().as_mut().map(|hook| hook(tx)));
+                        if let Some(Err(err)) = hook_res {
+                            return Err(InspectError::from_sqlite(err));
+                        }
+                    }
+                    check_read_deadline(hard_deadline)?;
+                    let hashes = if retained.is_empty() {
+                        Vec::new()
+                    } else {
+                        read_known_secret_hashes(tx)?
+                    };
+                    check_read_deadline(hard_deadline)?;
+                    let mut values = read_stored_values_checked_within(tx, hard_deadline)?;
+                    check_read_deadline(hard_deadline)?;
+                    if let Some(key) = voice_conversation {
+                        if let Some(enabled) = conversation::submitted_voice_override(tx, key)? {
+                            let setting = &super::VOICE_TTS_ENABLED;
+                            values.retain(|(stored, _)| stored.key != setting.key);
+                            values.push((setting, json!(enabled)));
+                        }
+                        check_read_deadline(hard_deadline)?;
+                    }
+                    let snowluma = read_snowluma_overrides_checked_within(tx, hard_deadline)?;
+                    Ok((values, snowluma, hashes))
+                });
+                if guard.is_some_and(her_memory::SqlDeadlineGuard::finish)
+                    || hard_deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+                {
+                    return Err(InspectError::Fatal(WAKE_READ_EXPIRED.to_string()));
+                }
+                res
+            }
+        }
+    })?;
+    let (values, snowluma, hashes) = overlay;
     if !retained.is_empty() {
         let credentials = bootstrap_credentials(document);
         for setting in retained {
@@ -198,8 +332,16 @@ pub(crate) fn snowluma_overrides(context: &RuntimeContext) -> Result<Vec<(&'stat
 }
 
 fn read_snowluma_overrides_checked(conn: &Connection) -> Result<Vec<(&'static str, Option<String>)>, InspectError> {
+    read_snowluma_overrides_checked_within(conn, None)
+}
+
+fn read_snowluma_overrides_checked_within(
+    conn: &Connection,
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<(&'static str, Option<String>)>, InspectError> {
     let mut out = Vec::new();
     for (key, pointer) in SNOWLUMA_FIELDS {
+        check_read_deadline(deadline)?;
         let Some((text, _)) = stored_row_sqlite(conn, key).map_err(InspectError::from_sqlite)? else {
             continue;
         };
@@ -562,6 +704,9 @@ fn retry_until<T>(
                     return Err(error);
                 }
                 std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+                if std::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
             }
             Err(InspectError::Fatal(error)) => return Err(error),
         }
@@ -717,6 +862,10 @@ fn check_schema_checked(conn: &Connection) -> Result<bool, InspectError> {
             }
         }
         version @ 1..=SCHEMA_VERSION => {
+            #[cfg(test)]
+            if let Some(probe) = AFTER_SCHEMA_VERSION.take() {
+                probe(conn).map_err(InspectError::from_sqlite)?;
+            }
             if has_settings_schema(conn, version)? {
                 Ok(true)
             } else {
@@ -753,7 +902,7 @@ fn inspect_at(
 ) -> Result<Inspection, String> {
     retry_until(deadline, || {
         let path = resolve_store_db_checked(context)?;
-        inspect_attempt(context, &path, deadline)
+        inspect_attempt(context, &path, deadline, None)
     })
 }
 
@@ -779,6 +928,7 @@ fn inspect_attempt(
     context: &RuntimeContext,
     path: &std::path::Path,
     deadline: std::time::Instant,
+    hard_deadline: Option<std::time::Instant>,
 ) -> Result<Inspection, InspectError> {
     // SQLite opens, truncates or removes the sidecars even when it creates the database.
     let [wal_len, shm_len, journal_len] = check_sidecars(context)?;
@@ -822,15 +972,29 @@ fn inspect_attempt(
     .map_err(InspectError::from_sqlite)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .map_err(InspectError::from_sqlite)?;
-    // Keep the per-attempt SQLite busy wait short and never past the caller's deadline so
-    // `retry_until` can drop a stale connection, re-inspect transitioning `-wal`/`-shm` sidecars,
-    // and reopen within the shared budget.
-    set_bounded_read_busy_timeout(&conn, deadline)?;
+    // SQLite counts busy-handler sleeps, excluding time spent acquiring Windows file locks.
+    // Let retry_until own contention during schema inspection and recheck the sidecars.
+    if std::time::Instant::now() >= deadline {
+        return Err(InspectError::Retry(STORAGE_ERROR.to_string()));
+    }
+    conn.busy_timeout(std::time::Duration::ZERO)
+        .map_err(InspectError::from_sqlite)?;
     // A journal is hot when no connection holds the store's write lock: a leftover
     // (`SQLITE_READONLY_ROLLBACK`), which this read-only connection refuses to play back. A live
     // writer's journal is retried across `WAL_SWITCH_WAIT`.
     // The first writer may publish its schema between the version and table queries.
-    if read_snapshot_tx(&conn, check_schema_checked)? {
+    let inspect_schema = || read_snapshot_tx(&conn, check_schema_checked);
+    let ready = match hard_deadline {
+        Some(limit) => her_memory::run_sql_within(&conn, limit, inspect_schema)
+            .map_err(|_| InspectError::Fatal(WAKE_READ_EXPIRED.to_string()))??,
+        None => inspect_schema()?,
+    };
+    if ready {
+        // A Wake retries contention on its original clock, including after inspection.
+        // SQLite's connection-wide busy timeout would restart on each later statement.
+        if hard_deadline.is_none() {
+            set_bounded_read_busy_timeout(&conn, deadline)?;
+        }
         Ok(Inspection::Ready(conn))
     } else {
         Ok(Inspection::Fresh)
@@ -850,19 +1014,41 @@ fn read_snapshot_tx<T>(
 pub(crate) fn read_store_until<T>(
     context: &RuntimeContext,
     deadline: std::time::Instant,
+    read: impl FnMut(Option<&Connection>) -> Result<T, InspectError>,
+) -> Result<T, String> {
+    read_store_bounded(context, deadline, None, true, read)
+}
+
+fn read_store_bounded<T>(
+    context: &RuntimeContext,
+    deadline: std::time::Instant,
+    hard_deadline: Option<std::time::Instant>,
+    retry: bool,
     mut read: impl FnMut(Option<&Connection>) -> Result<T, InspectError>,
 ) -> Result<T, String> {
-    retry_until(deadline, || {
+    let mut attempt = || {
+        check_read_deadline(hard_deadline)?;
         let path = resolve_store_db_checked(context)?;
-        let conn = match inspect_attempt(context, &path, deadline)? {
+        let conn = match inspect_attempt(context, &path, deadline, hard_deadline)? {
             Inspection::Missing | Inspection::Fresh => None,
             Inspection::Ready(conn) => Some(conn),
         };
-        if let Some(conn) = conn.as_ref() {
-            set_bounded_read_busy_timeout(conn, deadline)?;
-        }
+        check_read_deadline(hard_deadline)?;
         read(conn.as_ref())
-    })
+    };
+    if retry {
+        retry_until(deadline, attempt)
+    } else {
+        // A writer may retire WAL sidecars between inspection and the
+        // read-only open. Retry only a classified transient failure after
+        // dropping the entire failed snapshot. Keep the original deadline
+        // and zero SQLite busy timeout on both attempts.
+        let result = match attempt() {
+            Err(InspectError::Retry(_)) if std::time::Instant::now() < deadline => attempt(),
+            other => other,
+        };
+        result.map_err(InspectError::into_message)
+    }
 }
 
 pub(crate) fn read_store_snapshot_until<T>(
@@ -933,6 +1119,14 @@ fn read_stored_values(conn: &Connection) -> Result<Vec<(&'static Setting, Value)
 pub(super) fn read_stored_values_checked(
     conn: &Connection,
 ) -> Result<Vec<(&'static Setting, Value)>, InspectError> {
+    read_stored_values_checked_within(conn, None)
+}
+
+pub(super) fn read_stored_values_checked_within(
+    conn: &Connection,
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<(&'static Setting, Value)>, InspectError> {
+    check_read_deadline(deadline)?;
     let mut statement = conn
         .prepare("SELECT key, value FROM settings")
         .map_err(InspectError::from_sqlite)?;
@@ -943,19 +1137,21 @@ pub(super) fn read_stored_values_checked(
         .map_err(InspectError::from_sqlite)?;
     let mut values = Vec::new();
     for (key, text) in rows {
+        check_read_deadline(deadline)?;
         let Some(setting) = find(&key).filter(|setting| !setting.secret) else { continue };
         match serde_json::from_str::<Value>(&text).ok().and_then(|value| setting.storable(&value)) {
             Some(value) => values.push((setting, value)),
             None if setting.confirmed() => return Err(InspectError::Fatal(STORAGE_ERROR.to_owned())),
             None if setting.kind.text_default().is_some() => {
                 report_refused_text(setting.key);
-                if let Some(value) = last_good(conn, setting, |_| true) {
+                if let Some(value) = last_good_within(conn, setting, |_| true, deadline)? {
                     values.push((setting, value));
                 }
             }
             None => {}
         }
     }
+    check_read_deadline(deadline)?;
     policy::check_policy_rows(conn, &values)?;
     Ok(values)
 }
@@ -1761,18 +1957,67 @@ pub(crate) fn stored_secrets(context: &RuntimeContext) -> Result<Vec<String>, St
 pub(crate) fn route_redaction_material(
     context: &RuntimeContext,
 ) -> Result<(Vec<String>, Vec<(usize, String)>), String> {
-    let disk_key = read_harness_key(context)?;
-    read_store(context, |conn| match conn {
+    route_redaction_material_inner(context, None)
+}
+
+/// Deadline-bounded sibling of [`route_redaction_material`] used by Wake Briefing verbatim reads.
+pub(crate) fn route_redaction_material_within(
+    context: &RuntimeContext,
+    deadline: std::time::Instant,
+) -> Result<(Vec<String>, Vec<(usize, String)>), String> {
+    route_redaction_material_inner(context, Some(deadline))
+}
+
+fn route_redaction_material_inner(
+    context: &RuntimeContext,
+    hard_deadline: Option<std::time::Instant>,
+) -> Result<(Vec<String>, Vec<(usize, String)>), String> {
+    #[cfg(test)]
+    super::REDACTION_DEADLINES.with(|trace| {
+        if let Some(deadlines) = trace.borrow_mut().as_mut() {
+            deadlines.push(hard_deadline);
+        }
+    });
+    read_redaction_snapshot(context, hard_deadline, |_, keys, hashes| Ok((keys, hashes)))
+}
+
+// An audit fallback may see a newer row than the initial prompt selection.
+// Derive its current credentials and retired hashes in that same read transaction.
+fn read_redaction_snapshot<T>(
+    context: &RuntimeContext,
+    hard_deadline: Option<std::time::Instant>,
+    read: impl Fn(Option<&Connection>, Vec<String>, Vec<(usize, String)>) -> Result<T, InspectError>,
+) -> Result<T, String> {
+    let deadline = hard_deadline.unwrap_or_else(|| std::time::Instant::now() + WAL_SWITCH_WAIT);
+    if std::time::Instant::now() >= deadline {
+        return Err(WAKE_READ_EXPIRED.to_string());
+    }
+    let disk_key = read_harness_key_within(context, hard_deadline)?;
+    if std::time::Instant::now() >= deadline {
+        return Err(WAKE_READ_EXPIRED.to_string());
+    }
+    read_store_bounded(context, deadline, hard_deadline, true, |conn| match conn {
         None => {
             let mut keys = Vec::new();
             keys.extend(disk_key.clone());
-            Ok((keys, Vec::new()))
+            read(None, keys, Vec::new())
         }
-        Some(conn) => read_snapshot_tx(conn, |tx| {
-            let (keys, _) = collect_known_secrets_and_hashes(tx, disk_key.as_deref())?;
-            let hashes = read_known_secret_hashes(tx)?;
-            Ok((keys, hashes))
-        }),
+        Some(conn) => {
+            let guard = her_memory::SqlDeadlineGuard::arm(conn, deadline)
+                .map_err(|msg| InspectError::Fatal(msg.to_string()))?;
+            let res = read_snapshot_tx(conn, |tx| {
+                check_read_deadline(Some(deadline))?;
+                let (keys, _) = collect_known_secrets_and_hashes(tx, disk_key.as_deref())?;
+                check_read_deadline(Some(deadline))?;
+                let hashes = read_known_secret_hashes(tx)?;
+                check_read_deadline(hard_deadline)?;
+                read(Some(tx), keys, hashes)
+            });
+            if guard.finish() || std::time::Instant::now() >= deadline {
+                return Err(InspectError::Fatal(WAKE_READ_EXPIRED.to_string()));
+            }
+            res
+        }
     })
 }
 
@@ -1781,9 +2026,27 @@ pub(crate) fn harness_credential(context: &RuntimeContext) -> Option<String> {
 }
 
 fn read_harness_key(context: &RuntimeContext) -> Result<Option<String>, String> {
-    let text = context.read_optional_text(RuntimeArea::Config, "harness-api-key")
-        .map_err(|_| CONFIG_ERROR.to_string())?;
-    Ok(text.map(|key| key.trim().to_owned()).filter(|key| !key.is_empty()))
+    read_harness_key_within(context, None)
+}
+
+fn read_harness_key_within(
+    context: &RuntimeContext,
+    deadline: Option<std::time::Instant>,
+) -> Result<Option<String>, String> {
+    let text = if deadline.is_some() {
+        context.read_optional_text_for_wait(
+            RuntimeArea::Config,
+            "harness-api-key",
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        )
+    } else {
+        context.read_optional_text(RuntimeArea::Config, "harness-api-key")
+    }
+    .map_err(|_| CONFIG_ERROR.to_string())?;
+    Ok(text
+        .map(|key| key.trim().to_owned())
+        .filter(|key| !key.is_empty()))
 }
 
 fn reject_credential_text(
@@ -1834,20 +2097,56 @@ fn reject_credential_text(
 /// reset stored. A global audit row without a new value (an undo that removed the stored value) ends the search.
 /// When there is no usable row, the file's value or the default applies.
 fn last_good(conn: &Connection, setting: &Setting, accepted: impl Fn(&Value) -> bool) -> Option<Value> {
-    let mut statement =
-        conn.prepare("SELECT new_value FROM settings_audit WHERE scope='global' AND key=?1 ORDER BY id DESC").ok()?;
-    let mut rows = statement.query([setting.key]).ok()?;
-    while let Ok(Some(row)) = rows.next() {
-        let text: Option<String> = row.get(0).ok()?;
-        let value = serde_json::from_str::<Value>(&text?)
+    last_good_within(conn, setting, accepted, None).ok().flatten()
+}
+
+fn last_good_within(
+    conn: &Connection,
+    setting: &Setting,
+    accepted: impl Fn(&Value) -> bool,
+    deadline: Option<std::time::Instant>,
+) -> Result<Option<Value>, InspectError> {
+    #[cfg(test)]
+    if setting.key == "prompt.repeat" {
+        super::PROMPT_AUDIT_DEADLINE.with(|observed| observed.set(deadline));
+    }
+    check_read_deadline(deadline)?;
+    let mut statement = match conn
+        .prepare("SELECT new_value FROM settings_audit WHERE scope='global' AND key=?1 ORDER BY id DESC")
+    {
+        Ok(stmt) => stmt,
+        Err(err) if deadline.is_some() => return Err(InspectError::from_sqlite(err)),
+        Err(_) => return Ok(None),
+    };
+    let mut rows = match statement.query([setting.key]) {
+        Ok(rows) => rows,
+        Err(err) if deadline.is_some() => return Err(InspectError::from_sqlite(err)),
+        Err(_) => return Ok(None),
+    };
+    loop {
+        check_read_deadline(deadline)?;
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(None),
+            Err(err) if deadline.is_some() => return Err(InspectError::from_sqlite(err)),
+            Err(_) => return Ok(None),
+        };
+        let text: Option<String> = match row.get(0) {
+            Ok(val) => val,
+            Err(err) if deadline.is_some() => return Err(InspectError::from_sqlite(err)),
+            Err(_) => return Ok(None),
+        };
+        let Some(raw) = text else {
+            return Ok(None);
+        };
+        let value = serde_json::from_str::<Value>(&raw)
             .ok()
             .and_then(|value| setting.normalize(&value))
             .filter(|value| accepted(value));
         if value.is_some() {
-            return value;
+            return Ok(value);
         }
     }
-    None
 }
 
 /// The newest audited text of text setting `key` that the registry accepts and that `accepted` takes, read through the
@@ -1866,6 +2165,50 @@ pub(crate) fn last_good_text(
     })
     .ok()
     .flatten()
+}
+
+/// Recheck the complete rule group, its audit candidates and compiled
+/// fallbacks in one fresh snapshot under the original Wake deadline.
+pub(crate) fn wake_text_fallback(
+    context: &RuntimeContext,
+    values: &[(&'static str, String)],
+    deadline: std::time::Instant,
+    accepted: impl Fn(&str, &str, &[String], &[(usize, String)]) -> bool,
+) -> Result<Vec<(&'static str, String)>, String> {
+    read_redaction_snapshot(context, Some(deadline), |conn, keys, hashes| {
+        let mut verified = values.to_vec();
+        for (key, value) in &mut verified {
+            check_read_deadline(Some(deadline))?;
+            let setting = find(key).ok_or_else(|| InspectError::Fatal(CONFIG_ERROR.into()))?;
+            let default = setting
+                .kind
+                .text_default()
+                .ok_or_else(|| InspectError::Fatal(CONFIG_ERROR.into()))?;
+            let safe = |s: &str| accepted(s, default, &keys, &hashes);
+            if safe(value) {
+                continue;
+            }
+            if let Some(conn) = conn {
+                let prior = last_good_within(
+                    conn,
+                    setting,
+                    |v| v.as_str().is_some_and(safe),
+                    Some(deadline),
+                )?;
+                if let Some(text) = prior.as_ref().and_then(Value::as_str) {
+                    *value = text.to_owned();
+                    continue;
+                }
+            }
+            *value = if safe(default) {
+                default.to_owned()
+            } else {
+                String::new()
+            };
+        }
+        check_read_deadline(Some(deadline))?;
+        Ok(verified)
+    })
 }
 
 /// One stderr line per text setting and process when its stored value is refused at load.
@@ -4721,6 +5064,68 @@ mod tests {
         classify_link_count, is_transient_acl_error, is_transient_resolve_error, InspectError,
         LEFTOVER_JOURNAL_ERROR, STORAGE_ERROR,
     };
+
+    #[test]
+    fn wake_schema_read_interrupts_an_active_statement_before_loading_values() {
+        use serde_json::json;
+        use std::{
+            cell::Cell,
+            rc::Rc,
+            time::{Duration, Instant},
+        };
+
+        let fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(format!("her-schema-{}", crate::turn_ledger::mint_id(""))),
+            &json!({"consoleToken": "settings-probe"}),
+            &json!({"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        let context = super::RuntimeContext::from_root(&fixture.0).unwrap();
+        super::apply(
+            &context,
+            "memory.inject.relatedTopK",
+            &json!(1),
+            "fixture",
+            "console",
+        )
+        .unwrap();
+        let outcome = Rc::new(Cell::new(None));
+        let observed = Rc::clone(&outcome);
+        super::AFTER_SCHEMA_VERSION.set(Some(Box::new(move |conn| {
+            let result = conn.query_row(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<20*1000*1000) SELECT count(*) FROM n",
+                [],
+                |row| row.get::<_, i64>(0),
+            );
+            observed.set(Some(matches!(&result, Err(rusqlite::Error::SqliteFailure(code, _))
+                if code.code == rusqlite::ErrorCode::OperationInterrupted)));
+            result.map(|_| ())
+        })));
+        let result =
+            context.load_config_document_within(Instant::now() + Duration::from_millis(100));
+        drop(super::AFTER_SCHEMA_VERSION.take());
+        assert_eq!(
+            outcome.get(),
+            Some(true),
+            "the schema statement must be interrupted in flight"
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            context.load_config_document().unwrap()["memory"]["inject"]["relatedTopK"],
+            1
+        );
+    }
+
+    #[test]
+    fn settings_no_retry_after_wait_exhausts_the_deadline() {
+        let limit = std::time::Instant::now() + std::time::Duration::from_millis(3);
+        let mut calls = 0;
+        let result = super::retry_until::<()>(limit, || {
+            calls += 1;
+            Err(InspectError::Retry(STORAGE_ERROR.to_string()))
+        });
+        assert_eq!(result.unwrap_err(), STORAGE_ERROR);
+        assert!(calls <= 1, "store reopened after retry budget elapsed");
+    }
 
     #[test]
     fn sqlite_error_classification_keeps_leftover_journal_and_corruption_fatal() {

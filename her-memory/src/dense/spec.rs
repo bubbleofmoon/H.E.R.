@@ -156,7 +156,7 @@ impl DenseModelSpec {
         )
     }
 
-    pub(crate) fn passage(&self, subject: Option<&str>, content: &str) -> String {
+    pub fn passage(&self, subject: Option<&str>, content: &str) -> String {
         // Bound work before tokenization, including the prefix in the character budget.
         self.passage_prefix
             .chars()

@@ -314,21 +314,26 @@ fn call_tool_with_source(
     format_tool_with_source(name, args, context, source)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_MEMORY_AUTHORIZATION: std::cell::Cell<Option<fn(&RuntimeContext)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn call_tool_with_source_and_store(
     name: &str,
     args: &Value,
     context: &RuntimeContext,
-    cfg: &Value,
     turn_store: &crate::harness::TurnMemoryStore,
+    verify: impl FnOnce(&RuntimeContext, &Value, crate::config::Mode) -> Result<(), (u16, String)>,
 ) -> Result<(String, Value), (u16, String)> {
     let action = memory_tool_action_name(name, args)?;
-    turn_store
-        .ensure_open(context, cfg)
-        .map_err(|e| (500, format!("打开记忆库失败：{e}")))?;
-    let prepared = crate::memory_actions::prepare_tool_action(context, action, args, false)?;
-    let source = turn_store.with_opened(|store| {
-        crate::memory_actions::execute_tool_action_with_store(context, store, prepared)
-    })?;
+    let prepared = crate::memory_actions::prepare_tool_action(context, action, args, verify)?;
+    #[cfg(test)]
+    if let Some(probe) = AFTER_MEMORY_AUTHORIZATION.take() {
+        probe(context);
+    }
+    let source = turn_store.execute_tool(context, prepared)?;
     format_tool_with_source(name, args, context, source)
 }
 
@@ -687,19 +692,19 @@ pub(crate) fn call_prepared_recorded(name: &str, args: &Value, context: &Runtime
     call_prepared_inner(name, args, context, true)
 }
 
-/// Canonical harness memory tool dispatch reusing the turn's shared `MemoryStore`.
+/// Canonical harness memory tool dispatch using the turn's scoped store provider.
 pub(crate) fn call_prepared_recorded_with_store(
     name: &str,
     args: &Value,
     context: &RuntimeContext,
-    cfg: &Value,
     turn_store: &crate::harness::TurnMemoryStore,
+    verify: impl FnOnce(&RuntimeContext, &Value, crate::config::Mode) -> Result<(), (u16, String)>,
 ) -> Value {
     format_memory_tool_outcome(
         name,
         args,
         true,
-        call_tool_with_source_and_store(name, args, context, cfg, turn_store),
+        call_tool_with_source_and_store(name, args, context, turn_store, verify),
     )
 }
 
@@ -976,6 +981,54 @@ mod tests {
         );
         let context = RuntimeContext::from_root(&fixture.0).unwrap();
         assert!(!token_ok(&context, "group:1", ""));
+    }
+
+    #[test]
+    fn r6_restore_turn_memory_excludes_restore_from_authorization_through_execution() {
+        use crate::runtime::RuntimeArea;
+
+        let fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-mcp-restore-")),
+            &json!({"consoleToken":"fixture-mcp-token", "allow":{"groups":[101]}}),
+            &json!({"model":"http://127.0.0.1:1", "onebot":"http://127.0.0.1:1"}),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        let token = crate::social_state::ensure_or_rotate(&context, "group:101", false).unwrap();
+        let provider = crate::harness::TurnMemoryStore::new();
+        let opens = memory::install_open_probe(&context);
+        let dispatch = |name: &str, args: Value| {
+            AFTER_MEMORY_AUTHORIZATION.set(Some(|ctx| {
+                drop(crate::conversation_state::try_acquire(ctx).expect("social gate still held"));
+                let restore = ctx.open_locked_file(RuntimeArea::Data, "locks/restore-writers.lock");
+                assert_eq!(
+                    restore.err().as_deref(),
+                    Some("runtime file is already locked"),
+                    "restore could replace memory.db after authorization"
+                );
+            }));
+            let result =
+                call_prepared_recorded_with_store(name, &args, &context, &provider, |_, _, _| {
+                    Ok(())
+                });
+            assert!(AFTER_MEMORY_AUTHORIZATION.take().is_none());
+            assert_ne!(result["isError"], true);
+            drop(
+                context
+                    .open_locked_file(RuntimeArea::Data, "locks/restore-writers.lock")
+                    .expect("tool retained the restore gate"),
+            );
+            result["_meta"]["herMemoryResult"]["data"].clone()
+        };
+        let written = dispatch(
+            "memory_write",
+            json!({"key":"group:101", "token":token, "content":"violet"}),
+        );
+        let forgotten = dispatch(
+            "memory_forget",
+            json!({"key":"group:101", "token":token, "id":written["id"]}),
+        );
+        assert_eq!(forgotten["ok"], true);
+        assert_eq!(opens.opens(), 2);
     }
 
     #[test]

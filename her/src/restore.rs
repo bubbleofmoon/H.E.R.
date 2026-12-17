@@ -451,7 +451,15 @@ fn wait_until_writer_gate_contended(ids: &[std::thread::ThreadId]) {
 }
 
 pub(crate) fn writer_gate_shared(context: &RuntimeContext) -> Result<Option<File>, String> {
-    let deadline = Instant::now() + WRITER_RESTORE_WAIT;
+    writer_gate_shared_within(context, Instant::now() + WRITER_RESTORE_WAIT)
+}
+
+/// Acquire the shared writer restore gate before opening `deadline`-bounded SQLite access,
+/// returning an error once `deadline` elapses while an exclusive restore holds the gate.
+pub(crate) fn writer_gate_shared_within(
+    context: &RuntimeContext,
+    deadline: Instant,
+) -> Result<Option<File>, String> {
     loop {
         match context.open_shared_locked_file(RuntimeArea::Data, WRITER_RESTORE_GATE) {
             Ok(file) => return Ok(Some(file)),
@@ -460,7 +468,11 @@ pub(crate) fn writer_gate_shared(context: &RuntimeContext) -> Result<Option<File
             {
                 #[cfg(test)]
                 note_writer_gate_contended();
-                std::thread::sleep(Duration::from_millis(10));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("a backup restore is in progress".into());
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
             }
             Err(error) if error == "runtime file is already locked" => {
                 return Err("a backup restore is in progress".into());
@@ -1243,6 +1255,11 @@ fn stop_and_replace(
         }
     }
     control.store_replaced(context);
+    if memory_only || prepared.files.contains_key("memory.db") {
+        // Rotate memory.db incarnation under writer_gate_exclusive so any detached backfill,
+        // migration batch, or hit-recording job from before restore fails closed.
+        crate::memory::rotate_incarnation_on_restore(context).map_err(Step::Failed)?;
+    }
     if !memory_only {
         let live_snapshot = live_snapshot
             .as_ref()
@@ -2386,7 +2403,13 @@ mod tests {
     fn migration_during_backup_never_loses_a_trait_and_full_restore_retries_exactly_once() {
         use std::cell::Cell;
         use std::sync::atomic::AtomicBool;
-        for (during, copied_rows) in [("memory.db", 1), ("conversations.db", 0)] {
+        // With a live WAL the first SQLite step reads the source. A closed database
+        // has already been staged and verified by the time the destination opens.
+        for (during, live, copied_rows) in [
+            ("memory.db", true, 1),
+            ("memory.db", false, 0),
+            ("conversations.db", false, 0),
+        ] {
             let f = Fixture::new();
             let context = f.context();
             drop(crate::memory::open_ready_for_runtime(&context).unwrap());
@@ -2397,6 +2420,8 @@ mod tests {
             }}});
             let path = f.0.join("data/social-v2.json");
             fs::write(&path, original.to_string()).unwrap();
+            let live_connection =
+                live.then(|| crate::memory::open_ready_for_runtime(&context).unwrap());
             let ran = Cell::new(false);
             let archive = crate::backup::create(&context, &|| {
                 // The first cancellation check with this destination open precedes its first SQLite step.
@@ -2407,7 +2432,9 @@ mod tests {
                     migrate();
                 }
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
+            drop(live_connection);
             assert!(ran.get(), "migration did not interleave with {during}");
             let rows = || crate::memory::open_read_only_for_runtime(&context).unwrap()
                 .query_row("SELECT count(*) FROM memory WHERE owner_id='group:101' AND subject='1001' AND content='violet'", [], |r| r.get::<_, i64>(0)).unwrap();
@@ -2419,8 +2446,12 @@ mod tests {
                     "fixture-admin", &mut FakeControl::default()).unwrap();
             };
             restore(false);
-            assert_eq!(rows(), copied_rows);
-            assert_eq!(context.read_social_state().unwrap(), original, "retain the source before taking the SQL snapshot");
+            assert_eq!(rows(), copied_rows, "during {during}, live={live}");
+            assert_eq!(
+                context.read_social_state().unwrap(),
+                original,
+                "retain the source before taking the SQL snapshot"
+            );
             migrate();
             assert_eq!(rows(), 1);
             assert_eq!(fs::read(&path).unwrap(), cleaned);

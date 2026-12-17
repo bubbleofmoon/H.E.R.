@@ -31,6 +31,70 @@ fn receive(
     )
 }
 
+#[cfg(windows)]
+#[test]
+fn history_rechecks_vanishing_sidecars_but_refuses_main_loss_and_unknown_errors() {
+    use crate::runtime::{PathIntent, BEFORE_CANONICALIZE};
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    fn denied() -> std::io::Error { std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32) }
+
+    let (_root, ctx) = fixture();
+    let check = |name: &str, step: fn(&std::path::Path) -> std::io::Result<()>| {
+        let target = ctx.data_dir().join(name);
+        let mut once = Some(step);
+        BEFORE_CANONICALIZE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |path| {
+                if path == target {
+                    if let Some(step) = once.take() {
+                        return step(path);
+                    }
+                }
+                Ok(())
+            }));
+        });
+        let result = super::super::database_path(&ctx, PathIntent::ReadOptionalFile);
+        BEFORE_CANONICALIZE.with(|slot| *slot.borrow_mut() = None);
+        result
+    };
+
+    for name in ["conversations.db-shm", "conversations.db-wal", "conversations.db-journal"] {
+        let sidecar = ctx.data_dir().join(name);
+        std::fs::write(&sidecar, []).unwrap();
+        assert!(check(name, |_| Err(std::io::Error::other("unknown"))).is_err());
+        let result = check(name, |_| Err(denied()));
+        assert_eq!(result.unwrap(), ctx.data_dir().join("conversations.db"));
+        // Retrying must check the new link count, even if the first resolution was transient.
+        assert!(check(name, |path| {
+            std::fs::hard_link(path, path.with_extension("shared"))?;
+            Err(denied())
+        })
+        .is_err());
+        std::fs::remove_file(sidecar.with_extension("shared")).unwrap();
+        let result = check(name, |path| std::fs::remove_file(path));
+        assert!(!sidecar.try_exists().unwrap());
+        assert_eq!(result.unwrap(), ctx.data_dir().join("conversations.db"));
+    }
+    let wal = ctx.data_dir().join("conversations.db-wal");
+    std::fs::write(&wal, []).unwrap();
+    BEFORE_CANONICALIZE.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(
+            move |path| {
+                if path == wal {
+                    Err(denied())
+                } else {
+                    Ok(())
+                }
+            },
+        ));
+    });
+    let blocked = super::super::database_path(&ctx, PathIntent::ReadOptionalFile);
+    BEFORE_CANONICALIZE.with(|slot| *slot.borrow_mut() = None);
+    assert!(blocked.is_err());
+    assert!(check("conversations.db", |_| Err(denied())).is_err());
+    assert!(check("conversations.db", |path| std::fs::remove_file(path)).is_err());
+    assert!(!ctx.data_dir().join("conversations.db").try_exists().unwrap());
+}
+
 #[test]
 fn history_reset_and_revocation_readers_stay_available_during_receipt_commits() {
     const ROUNDS: i64 = 80;
@@ -368,6 +432,43 @@ fn verbatim_distinguishes_uncaptured_and_both_pruned_window_shapes() {
     assert_eq!(mixed.messages.len(), 1);
     assert_eq!(mixed.messages[0].seq, 12);
     assert_eq!(mixed.earliest, Some(12));
+}
+
+#[test]
+fn verbatim_overlapping_current_and_retired_values_hide_the_entire_original_span() {
+    use sha2::Digest;
+    let short = "moss-lantern";
+    let long = "moss-lantern-orchard";
+    for (active, retired) in [(long, short), (short, long)] {
+        let known = vec![active.to_owned()];
+        let hashes = vec![(
+            retired.len(),
+            format!("{:x}", sha2::Sha256::digest(retired.as_bytes())),
+        )];
+        let credentials = super::Credentials {
+            known: known.clone(),
+            retired: hashes.clone(),
+        };
+        let field = format!("before {long} after");
+        let view = json!({"socialV2":{"context":{"stripFromModelText":["orchard after"]}}});
+        for masked in [
+            credentials.mask(&field),
+            credentials.mask_for_view(&field, &json!({})),
+            crate::harness::routes::redact_credentials_and_hashes(&field, &known, &hashes),
+        ] {
+            assert!(masked.starts_with("before ") && masked.ends_with(" after"));
+            assert!(
+                !masked.contains("moss") && !masked.contains("orchard"),
+                "a credential survived another credential's mask"
+            );
+        }
+        let masked = credentials.mask_for_view(&field, &view);
+        assert!(
+            masked.starts_with("before ")
+                && !masked.contains("orchard")
+                && !masked.contains("after")
+        );
+    }
 }
 
 #[test]
@@ -743,4 +844,214 @@ fn verbatim_unconfirmed_first_reply_does_not_erase_the_legacy_boundary_on_reset(
         "pre-upgrade messages must remain uncaptured"
     );
     assert_eq!(window.messages.len(), 1);
+}
+
+#[test]
+fn w2_retained_history_reader_never_restarts_an_earlier_sqlite_busy_wait() {
+    use std::time::{Duration, Instant};
+
+    let (_root, context) = fixture();
+    let writer = Connection::open(context.data_dir().join("conversations.db")).unwrap();
+    writer.execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
+    let view = json!({});
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(250);
+    let reader =
+        super::read::Reader::open_within(&context, "group:42", &view, Some(deadline)).unwrap();
+    assert!(reader.pinned_within(&[], Some(deadline)).is_ok());
+
+    // Spend part of the same clock on another statement before a writer enters.
+    let scan = Connection::open_in_memory().unwrap();
+    let guard =
+        her_memory::SqlDeadlineGuard::arm(&scan, deadline - Duration::from_millis(100)).unwrap();
+    let error = scan
+        .query_row(
+            "WITH RECURSIVE load(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM load)
+         SELECT sum(n) FROM load",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+    assert!(guard.finish());
+
+    writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let before = Instant::now();
+    assert!(before < deadline);
+    let blocked = reader.pinned_within(&[], Some(deadline));
+    let returned = Instant::now();
+    writer.execute_batch("ROLLBACK;").unwrap();
+    eprintln!(
+        "retained reader remaining={:?} waited={:?} total={:?}",
+        deadline.duration_since(before),
+        returned.duration_since(before),
+        returned.duration_since(start),
+    );
+    assert!(
+        blocked.is_err(),
+        "contended history cannot be reported as an empty result"
+    );
+    assert!(
+        returned < deadline,
+        "a later statement reused the opening busy timeout"
+    );
+}
+
+#[test]
+fn w2_wake_directory_stops_between_anchors_and_preserves_sparse_result() {
+    verify_directory_stall("prior-generation");
+}
+
+#[test]
+fn w2_wake_directory_current_anchors_cannot_displace_a_complete_burst() {
+    verify_directory_stall("current-generation");
+}
+
+fn verify_directory_stall(token: &str) {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let (_root, context) = fixture();
+    let key = "group:42";
+    let seq1 = receive(&context, key, "first anchor", Some("m1"), "first").unwrap();
+    let seq2 = receive(&context, key, "second anchor", Some("m2"), "second").unwrap();
+    let messages = super::read::Reader::open(&context, key, &json!({}))
+        .unwrap()
+        .range(seq1, seq2, 2)
+        .unwrap()
+        .messages;
+    let anchors = [messages[0].anchor(), messages[1].anchor()];
+    super::super::seed_session(&context, key, "earlier", token);
+    super::write(&context, |tx| {
+        tx.execute(
+            "INSERT INTO turns(id,session_id,conversation,profile,state,begun_ms,ended_ms)
+             VALUES('t','earlier',?1,'mimic','completed',1,2)",
+            [key],
+        )?;
+        tx.execute(
+            "INSERT INTO events(session_id,turn_id,kind,payload,created_ms)
+             VALUES('earlier','t','checkpoint',?1,1)",
+            [json!({"newSummary":true, "through":1, "summary":"earlier", "anchors":anchors}).to_string()],
+        )
+    })
+    .unwrap();
+    let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
+    let hit = crate::memory::write_memory(
+        &conn,
+        &crate::memory::MemoryInput {
+            owner_type: "session",
+            owner_id: key,
+            scope: "group",
+            kind: "fact",
+            subject: None,
+            content: "orchard compass lantern",
+            tags: None,
+            source: "fixture",
+            importance: 0.5,
+        },
+    )
+    .unwrap();
+    drop(conn);
+    let conv = crate::conversation_state::Conversation::from_value(&json!({
+        "agentToken":"current-generation",
+        "unread":[{"seq":1, "text":"orchard compass lantern steady", "sender":"speaker"}]
+    }))
+    .unwrap();
+    let preview = || {
+        crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
+            context: &context,
+            cfg: &json!({}),
+            key,
+            reason: "atMention",
+            prebuilt: "",
+            conversation: Some(&conv),
+            include_token: false,
+            redact_model_view: true,
+            snapshot: &crate::briefing::InMemoryWakeSnapshot::empty(),
+            recall_store: None,
+        })
+        .unwrap()
+    };
+    let normal = preview();
+    assert!(normal.history_slot.present);
+    assert_eq!(normal.recalled, [hit]);
+
+    // Make the first anchor consume the directory's share of the original Wake.
+    // A real interrupted SQL scan supplies the load without sleeping or waiting on a writer.
+    let scan = Connection::open_in_memory().unwrap();
+    let started = Instant::now();
+    let stop = started + Duration::from_millis(165);
+    super::read::TEST_PINNED_ANCHOR_QUERIES.store(0, Ordering::Relaxed);
+    super::read::AFTER_PINNED_ANCHOR_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            if super::read::TEST_PINNED_ANCHOR_QUERIES.load(Ordering::Relaxed) != 1 {
+                return;
+            }
+            let guard = her_memory::SqlDeadlineGuard::arm(&scan, stop).unwrap();
+            let err = scan
+                .query_row(
+                    "WITH RECURSIVE load(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM load)
+                 SELECT sum(n) FROM load",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::OperationInterrupted)
+            );
+            assert!(guard.finish());
+        }));
+    });
+    let stalled = preview();
+    let elapsed = started.elapsed();
+    super::read::AFTER_PINNED_ANCHOR_HOOK.with(|slot| *slot.borrow_mut() = None);
+    let queries = super::read::TEST_PINNED_ANCHOR_QUERIES.load(Ordering::Relaxed);
+    eprintln!(
+        "directory queries={queries} elapsed={elapsed:?} measured_ns={} ids={:?}",
+        stalled.wake_elapsed_ns, stalled.recalled
+    );
+    assert_eq!(queries, 1, "a second directory anchor started after expiry");
+    assert!(!stalled.history_slot.present);
+    assert_eq!(stalled.recalled, normal.recalled);
+    assert!(stalled.wake_elapsed_ns >= Duration::from_millis(150).as_nanos() as u64);
+    assert!(elapsed <= Duration::from_millis(250));
+    assert!(!stalled.wake_deadline_exceeded);
+}
+
+#[test]
+fn r5_02_pinned_within_stops_before_later_anchor_after_deadline_expiry() {
+    let (_root, context) = fixture();
+    let key = "group:42";
+    let seq1 = receive(&context, key, "first anchor", Some("m1"), "e1").unwrap();
+    let seq2 = receive(&context, key, "second anchor", Some("m2"), "e2").unwrap();
+    let cfg = json!({});
+    let reader = super::read::Reader::open(&context, key, &cfg).unwrap();
+    let msgs = reader.range(seq1, seq2, 10).unwrap().messages;
+    assert_eq!(msgs.len(), 2);
+    let anchors = vec![msgs[0].anchor(), msgs[1].anchor()];
+
+    super::read::TEST_PINNED_ANCHOR_QUERIES.store(0, std::sync::atomic::Ordering::Relaxed);
+    super::read::AFTER_PINNED_ANCHOR_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|| {
+            std::thread::sleep(std::time::Duration::from_millis(35));
+        }));
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(15);
+    let err = reader.pinned_within(&anchors, Some(deadline)).unwrap_err();
+    super::read::AFTER_PINNED_ANCHOR_HOOK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    assert!(
+        err.contains("budget expired"),
+        "expected Wake deadline expiry on later anchor, got: {err}"
+    );
+    assert_eq!(
+        super::read::TEST_PINNED_ANCHOR_QUERIES.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "second anchor query must not start after deadline expired following first anchor"
+    );
 }

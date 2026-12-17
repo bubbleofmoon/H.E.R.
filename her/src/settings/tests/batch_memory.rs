@@ -13,7 +13,7 @@ fn recall_setting_takes_effect_without_rewriting_legacy_values() {
     assert_eq!(stored_config(&root)["memory"]["inject"]["relatedTopK"], " 7 ");
     let next = context.load_config().unwrap();
     assert_eq!(crate::prompt::recall_top_k(&next), 14, "next wake must read the committed recall depth");
-    assert_eq!(crate::briefing::Budgets::from_cfg(&next).material_items, 14);
+    assert_eq!(crate::briefing::Budgets::from_cfg(&next).material_items, 5, "Material layer cap clamps inherited depth to 5");
     assert_eq!(chat(&context, "settings-set", args).unwrap()["changed"], false);
     assert_eq!(stored_config(&root)["memory"]["inject"]["relatedTopK"], " 7 ");
 }

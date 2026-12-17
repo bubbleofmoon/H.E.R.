@@ -10,13 +10,14 @@ use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 #[cfg(test)]
 pub(crate) use fixture::{
     install as install_fixture_embeddings, install_loader as install_fixture_embedding_loader,
-    install_open_probe,
+    install_open_probe, on_next_fixture_open,
 };
 pub use her_memory::{
-    index_hint, search_error_message, ActiveMemoryRecord, AffinityAdminAction, CardEvidenceInput,
-    DigestCardWrite, DigestCursor, DigestMemorySupersession, EventSourceLink, ForgetError, Hit,
-    ImpressionCardEvidence, MemoryMigrator, MemoryStore, MigrationPhaseState, MigrationStatus,
-    NewDatedEvent, NewMemory, PersonCardDetail, StepOutcome, VerifiedMessage, VisibleCard,
+    index_hint_within, run_sql_within, search_error_message, ActiveMemoryRecord,
+    AffinityAdminAction, CardEvidenceInput, DigestCardWrite, DigestCursor, DigestMemorySupersession,
+    EventSourceLink, ForgetError, Hit, ImpressionCardEvidence, MemoryMigrator, MemoryStore,
+    MigrationPhaseState, MigrationStatus, NewDatedEvent, NewMemory, PersonCardDetail, StepOutcome,
+    VerifiedMessage, VisibleCard,
 };
 #[cfg(test)]
 pub use her_memory::{
@@ -44,6 +45,49 @@ impl her_memory::ModelResources for RuntimeModelResources {
     }
 }
 
+struct DirectoryModelResources(PathBuf);
+
+impl DirectoryModelResources {
+    fn resolve_relative(&self, relative: &str) -> Option<PathBuf> {
+        let rel = std::path::Path::new(relative);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+        {
+            return None;
+        }
+        let joined = self.0.join(rel);
+        crate::guarded_file::open_no_follow_regular(&joined, false).ok()?;
+        Some(joined)
+    }
+}
+
+impl her_memory::ModelResources for DirectoryModelResources {
+    fn resources_dir(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn read_model_file(&self, relative: &str) -> Option<Vec<u8>> {
+        let path = self.resolve_relative(relative)?;
+        std::fs::read(path).ok()
+    }
+
+    fn model_file_stamp(&self, relative: &str) -> Option<her_memory::FileStamp> {
+        let path = self.resolve_relative(relative)?;
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(her_memory::FileStamp::from_metadata(&metadata))
+    }
+}
+
+/// Build a read-only `ModelResources` provider over an isolated local `resources/` directory
+/// without mutating or opening SQLite under that root.
+pub(crate) fn model_resources_from_dir(
+    dir: PathBuf,
+) -> std::sync::Arc<dyn her_memory::ModelResources> {
+    std::sync::Arc::new(DirectoryModelResources(dir))
+}
+
 /// A model selector is process-local. Deploying files never activates inference.
 pub(crate) fn selected_dense_spec() -> Option<her_memory::DenseModelSpec> {
     static SELECTION: std::sync::LazyLock<Option<her_memory::DenseModelSpec>> =
@@ -59,8 +103,35 @@ pub(crate) fn selected_dense_spec() -> Option<her_memory::DenseModelSpec> {
     SELECTION.clone()
 }
 
+/// Resolve the active process/shadow dense model handle for Wake recall, if dense mode is enabled.
+pub(crate) fn dense_model_for_wake(context: &RuntimeContext) -> Option<her_memory::DenseModel> {
+    dense_model(context)
+}
+
+/// Resolve the `ModelResources` provider for runtime or isolated shadow directory lookups.
+pub(crate) fn model_resources(
+    context: &RuntimeContext,
+) -> std::sync::Arc<dyn her_memory::ModelResources> {
+    if let Some(res) = context
+        .shadow
+        .as_ref()
+        .and_then(|shadow| shadow.model_resources.as_ref())
+    {
+        return std::sync::Arc::clone(res);
+    }
+    std::sync::Arc::new(RuntimeModelResources(context.clone()))
+}
+
 fn dense_model(context: &RuntimeContext) -> Option<her_memory::DenseModel> {
-    if context.shadow.is_some() || context.scenario.is_some() {
+    if let Some(shadow) = &context.shadow {
+        if !shadow.allow_dense {
+            return None;
+        }
+        if let Some(model) = &shadow.dense_model {
+            return Some(model.clone());
+        }
+    }
+    if context.scenario.is_some() {
         return None;
     }
     #[cfg(test)]
@@ -70,6 +141,7 @@ fn dense_model(context: &RuntimeContext) -> Option<her_memory::DenseModel> {
     selected_dense_spec().map(|spec| her_memory::DenseModel::shared().with_spec(spec))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn recall(
     reader: &her_memory::Reader<'_>,
     text: &str,
@@ -82,9 +154,11 @@ pub fn recall(
     let semantic = semantic.filter(|(context, _)| context.scenario.is_none());
     if let Some((context, _)) = semantic {
         if let Some(shadow) = &context.shadow {
-            return her_memory::recall_with_config(
-                reader, text, None, None, limit, exclude, &shadow.recall_config(),
-            );
+            if !shadow.allow_dense {
+                return her_memory::recall_with_config(
+                    reader, text, None, None, limit, exclude, &shadow.recall_config(),
+                );
+            }
         }
     }
     let model = semantic.and_then(|(context, _)| dense_model(context));
@@ -113,11 +187,10 @@ pub(crate) fn db_exists_for_runtime(context: &RuntimeContext) -> Result<bool, St
     }
 }
 
-fn validated_db_path_for_runtime(context: &RuntimeContext) -> Result<PathBuf, String> {
+fn validated_db_path_for_runtime_nonblocking(context: &RuntimeContext) -> Result<PathBuf, String> {
     // SQLite opens its own sidecars outside Rust's filesystem wrappers. Validate every
     // existing leaf immediately before opening, then ask SQLite not to follow a reparse
-    // point at the database itself. The runtime directory remains a trusted local root;
-    // this preflight does not pin Windows directory handles against a concurrent replacer.
+    // point at the database itself.
     let checked_candidate = |suffix: &str| -> Result<PathBuf, String> {
         let candidate = context
             .resolve_path(
@@ -131,24 +204,71 @@ fn validated_db_path_for_runtime(context: &RuntimeContext) -> Result<PathBuf, St
         Ok(candidate)
     };
     for suffix in ["-wal", "-shm", "-journal"] {
-        // Windows can report access denied, delete pending or zero links
-        // while the last SQLite handle unlinks a sidecar. Revalidate the
-        // entire path on each attempt. Never excuse a failed check.
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut result = checked_candidate(suffix);
-        #[cfg(windows)]
-        {
-            for _ in 0..10 {
-                if result.is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                result = checked_candidate(suffix);
-            }
-        }
-        result?;
+        let _ = checked_candidate(suffix)?;
     }
     checked_candidate("")
+}
+
+fn validated_db_path_for_runtime(context: &RuntimeContext) -> Result<PathBuf, String> {
+    for attempt in 0..10 {
+        match validated_db_path_for_runtime_nonblocking(context) {
+            Ok(path) => return Ok(path),
+            Err(err) => {
+                if !cfg!(windows) || attempt == 9 {
+                    return Err(err);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+    Err("selected memory database is unavailable".to_string())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static AFTER_WAL_STAT: std::cell::Cell<Option<Box<dyn FnOnce(bool)>>> =
+        const { std::cell::Cell::new(None) };
+    pub(crate) static AFTER_WAKE_OPEN: std::cell::RefCell<
+        Option<Box<dyn FnMut(std::time::Instant, Option<&str>)>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Acquire `locks/restore-writers.lock` and validate sidecars without sleeping while holding the
+/// restore gate; if Windows sidecar unlink contention occurs, drop the gate before sleeping.
+fn wake_path_within(
+    context: &RuntimeContext,
+    deadline: std::time::Instant,
+) -> Result<(PathBuf, std::time::Duration, Option<std::fs::File>), String> {
+    for attempt in 0..10 {
+        if std::time::Instant::now() >= deadline {
+            return Err("memory wake budget expired".into());
+        }
+        let restore_gate = crate::restore::writer_gate_shared_within(context, deadline)?;
+        if crate::restore::recovery_pending(context) {
+            return Err(crate::restore::RECOVERY_REASON.into());
+        }
+        match validated_db_path_for_runtime_nonblocking(context) {
+            Ok(path) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err("memory wake budget expired".into());
+                }
+                return Ok((path, remaining, restore_gate));
+            }
+            Err(err) => {
+                drop(restore_gate);
+                if !cfg!(windows) || attempt == 9 {
+                    return Err(err);
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err("memory wake budget expired".into());
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+            }
+        }
+    }
+    Err("selected memory database is unavailable".into())
 }
 
 /// Open an existing database read-only, sharing runtime selection and sidecar containment
@@ -162,62 +282,168 @@ pub fn open_read_only_for_runtime(context: &RuntimeContext) -> Result<Connection
     .map_err(|_| "cannot open memory backup source".to_string())
 }
 
-/// Open an existing SQLite database under `root/<area>/<db_name>` strictly read-only without
-/// mutating the root or creating WAL/SHM sidecars when none are active. Returns `Ok(None)` when absent.
+/// Rotate an existing incarnation under `writer_gate_exclusive`. An untagged archive must
+/// stay intact until a fresh migration preflight and backup establish its first identity.
+pub(crate) fn rotate_incarnation_on_restore(context: &RuntimeContext) -> Result<(), String> {
+    let path = validated_db_path_for_runtime_nonblocking(context)?;
+    // A plain read-only open can still create sidecars for a restored WAL-mode database.
+    let Some(restored) = open_read_only_at_root(context.runtime_root())? else {
+        return Ok(());
+    };
+    restored
+        .busy_timeout(std::time::Duration::ZERO)
+        .map_err(|e| e.to_string())?;
+    if read_db_incarnation_readonly(&restored)?.is_none() {
+        return Ok(());
+    }
+    let has_memory: bool = restored
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("cannot inspect restored memory database schema: {e}"))?;
+    if !has_memory {
+        return Ok(());
+    }
+    drop(restored);
+    let conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|e| format!("cannot open restored memory database for incarnation rotation: {e}"))?;
+    conn.busy_timeout(std::time::Duration::ZERO)
+        .map_err(|e| e.to_string())?;
+    her_memory::rotate_incarnation(&conn)
+        .map_err(|e| format!("cannot rotate restored memory database incarnation: {e}"))?;
+    Ok(())
+}
+
+/// SQLite can create WAL sidecars even for SQLITE_OPEN_READ_ONLY. Only use this URI
+/// when the database has no live journal to consult.
+fn open_immutable_database(raw: &str) -> rusqlite::Result<Connection> {
+    #[cfg(windows)]
+    let raw = crate::subprocess::external_path(raw)
+        .map_err(|_| rusqlite::Error::InvalidPath(PathBuf::from(raw)))?;
+    let escaped = raw
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    #[cfg(windows)]
+    let escaped = escaped.replace('\\', "/");
+    #[cfg(not(windows))]
+    let escaped = escaped.replace('\\', "%5C");
+    let uri = if escaped.starts_with('/') {
+        format!("file://{escaped}?mode=ro&immutable=1")
+    } else {
+        format!("file:///{escaped}?mode=ro&immutable=1")
+    };
+    Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_URI,
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_SIDECAR_STAT: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn sidecar_metadata(path: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(test)]
+    if FAIL_SIDECAR_STAT
+        .get()
+        .is_some_and(|name| path.file_name() == Some(std::ffi::OsStr::new(name)))
+    {
+        FAIL_SIDECAR_STAT.set(None);
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    std::fs::symlink_metadata(path)
+}
+
+/// A checked file set, before any SQLite operation. WAL readers require both
+/// members. Only a live online backup may let SQLite arbitrate a rollback journal.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SqliteFiles {
+    pub main: PathBuf,
+    pub wal: Option<PathBuf>,
+    pub rollback: bool,
+}
+
+pub(crate) fn sqlite_files(
+    root: &std::path::Path,
+    area: &str,
+    db_name: &str,
+) -> Result<Option<SqliteFiles>, String> {
+    let unavailable = || format!("selected {db_name} database is unavailable");
+    let inspect = |suffix: &str| -> Result<Option<(PathBuf, u64)>, String> {
+        let path = crate::runtime::resolve_contained_path(
+            root,
+            area,
+            &format!("{db_name}{suffix}"),
+            PathIntent::ReadOptionalFile,
+        )
+        .map_err(|_| unavailable())?;
+        let metadata = match sidecar_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && !crate::guarded_file::is_link(&metadata) => {
+                metadata
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            _ => return Err(unavailable()),
+        };
+        crate::guarded_file::open_no_follow_regular(&path, true)
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        Ok(Some((path, metadata.len())))
+    };
+    let main = inspect("")?;
+    let wal = inspect("-wal")?;
+    let shm = inspect("-shm")?;
+    let rollback = inspect("-journal")?.is_some();
+    if wal.is_some() != shm.is_some()
+        || shm.is_some_and(|(_, len)| len == 0)
+        || (rollback && wal.is_some())
+    {
+        return Err(unavailable());
+    }
+    match main {
+        Some((main, _)) => Ok(Some(SqliteFiles {
+            main,
+            wal: wal.map(|(path, _)| path),
+            rollback,
+        })),
+        None if wal.is_none() && !rollback => Ok(None),
+        None => Err(unavailable()),
+    }
+}
+
+/// A detached input cannot be repaired, recovered or silently treated as empty.
 pub(crate) fn open_sqlite_read_only(
     root: &std::path::Path,
     area: &str,
     db_name: &str,
 ) -> Result<Option<Connection>, String> {
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = format!("{db_name}{suffix}");
-        crate::runtime::resolve_contained_path(root, area, &sidecar, PathIntent::ReadOptionalFile)
-            .map_err(|_| format!("selected {db_name} database is unavailable"))?;
+    let Some(files) = sqlite_files(root, area, db_name)? else {
+        return Ok(None);
+    };
+    if files.rollback {
+        return Err(format!("selected {db_name} has a pending journal"));
     }
-    let path =
-        crate::runtime::resolve_contained_path(root, area, db_name, PathIntent::ReadOptionalFile)
-            .map_err(|_| format!("selected {db_name} database is unavailable"))?;
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() && !crate::guarded_file::is_link(&meta) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        _ => return Err(format!("selected {db_name} database is unavailable")),
-    }
-    let wal_path = path.with_file_name(format!("{db_name}-wal"));
-    let shm_path = path.with_file_name(format!("{db_name}-shm"));
-    let wal_active = matches!(std::fs::symlink_metadata(&wal_path), Ok(m) if m.len() > 0)
-        || std::fs::symlink_metadata(&shm_path).is_ok();
-    let conn = if !wal_active {
-        if let Some(raw) = path.to_str() {
-            let escaped = raw
-                .replace('%', "%25")
-                .replace('#', "%23")
-                .replace('?', "%3F")
-                .replace('\\', "/");
-            let uri = if escaped.starts_with('/') {
-                format!("file://{escaped}?mode=ro&immutable=1")
-            } else {
-                format!("file:///{escaped}?mode=ro&immutable=1")
-            };
-            Connection::open_with_flags(
-                uri,
-                OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | OpenFlags::SQLITE_OPEN_NOFOLLOW
-                    | OpenFlags::SQLITE_OPEN_URI,
-            )
-        } else {
-            Connection::open_with_flags(
-                &path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )
-        }
+    let conn = if files.wal.is_none() {
+        let path = files.main.to_str().ok_or("database path is not Unicode")?;
+        open_immutable_database(path)
     } else {
         Connection::open_with_flags(
-            &path,
+            &files.main,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
     }
     .map_err(|_| format!("cannot open {db_name} read-only"))?;
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|_| format!("cannot configure {db_name} read-only"))?;
     Ok(Some(conn))
 }
 
@@ -254,6 +480,171 @@ pub fn open_ready_for_runtime(context: &RuntimeContext) -> Result<Connection, St
 pub fn open_store(context: &RuntimeContext, cfg: &Value) -> Result<MemoryStore, String> {
     let restore_gate = crate::restore::writer_gate_shared(context)?;
     open_store_under_gate(context, cfg, restore_gate)
+}
+
+/// Open `MemoryStore` for a deadline-bounded Wake operation, capping restore-gate waits,
+/// Windows sidecar retries (without holding the restore lock across sleep), and SQLite busy timeout.
+pub(crate) fn open_store_within(
+    context: &RuntimeContext,
+    cfg: &Value,
+    deadline: std::time::Instant,
+) -> Result<MemoryStore, String> {
+    let (path, _, restore_gate) = wake_path_within(context, deadline)?;
+    open_prepared_store_within(context, cfg, path, restore_gate, deadline)
+}
+
+/// Tool admission already owns the restore lease. Open without waiting on
+/// sidecars or a SQLite writer while retaining that same lease.
+pub(crate) fn open_tool_store(
+    context: &RuntimeContext,
+    cfg: &Value,
+    restore_gate: Option<std::fs::File>,
+    deadline: std::time::Instant,
+) -> Result<MemoryStore, String> {
+    let path = validated_db_path_for_runtime_nonblocking(context)?;
+    open_prepared_store_within(context, cfg, path, restore_gate, deadline)
+}
+
+fn open_prepared_store_within(
+    _context: &RuntimeContext,
+    cfg: &Value,
+    path: PathBuf,
+    restore_gate: Option<std::fs::File>,
+    deadline: std::time::Instant,
+) -> Result<MemoryStore, String> {
+    if std::time::Instant::now() >= deadline {
+        return Err("memory store deadline expired".into());
+    }
+    #[cfg(test)]
+    fixture::record_open(_context);
+    let raw_conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| "cannot open selected memory database".to_string())?;
+    let conn =
+        her_memory::prepare_connection_within(raw_conn, std::time::Duration::ZERO, deadline)?;
+    let store =
+        MemoryStore::from_prepared_connection(conn, crate::social_state::owner_conversation(cfg));
+    Ok(match restore_gate {
+        Some(guard) => store.with_guard(guard),
+        None => store,
+    })
+}
+
+/// A closed WAL database has no sidecars. Opening it normally would create them.
+/// Keep SQLite locking for rollback mode and for live WAL readers. Refuse an incomplete
+/// WAL pair or a pending rollback journal instead of creating or recovering anything.
+/// Only a witnessed WAL transition returns None. A static mismatch is not proof of a transition.
+fn open_scoped_reader(path: &std::path::Path) -> Result<Option<Connection>, String> {
+    use std::io::Read;
+
+    let unavailable = || "cannot open selected memory database".to_string();
+    let exists = |name| {
+        path.with_file_name(name)
+            .try_exists()
+            .map_err(|_| unavailable())
+    };
+    let wal = exists("memory.db-wal")?;
+    #[cfg(test)]
+    if let Some(observe) = AFTER_WAL_STAT.take() {
+        observe(wal);
+    }
+    let shm = exists("memory.db-shm")?;
+    let journal = exists("memory.db-journal")?;
+    if !journal
+        && wal != shm
+        && (wal != exists("memory.db-wal")? || shm != exists("memory.db-shm")?)
+    {
+        return Ok(None);
+    }
+    if wal != shm || journal {
+        #[cfg(test)]
+        eprintln!("memory reader rejected sidecars wal={wal} shm={shm} journal={journal}");
+        return Err(unavailable());
+    }
+    if !wal {
+        let mut db = crate::guarded_file::open_no_follow_regular(path, true)
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        let mut header = [0_u8; 20];
+        if db.metadata().map_err(|_| unavailable())?.len() > 0 {
+            db.read_exact(&mut header).map_err(|_| unavailable())?;
+        }
+        // The SQLite header's write/read format bytes are both 2 in WAL mode.
+        if header[18..20] == [2, 2] {
+            return open_immutable_database(path.to_str().ok_or_else(unavailable)?)
+                .map(Some)
+                .map_err(|_| unavailable());
+        }
+    }
+    Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map(Some)
+    .map_err(|_| unavailable())
+}
+
+/// Open an existing `memory.db` strictly read-only for preview, ChatOnly and dense ranking.
+pub(crate) fn open_read_only_for_wake(
+    context: &RuntimeContext,
+    cfg: &Value,
+    deadline: std::time::Instant,
+) -> Result<MemoryStore, String> {
+    use her_memory::ReadOnlyOpenError;
+
+    // Only retry preparation of a fresh read connection. The caller's operation and
+    // the write path each run at most once. A permanent lock remains unavailable.
+    let mut retried = false;
+    loop {
+        let opened: Result<MemoryStore, &'static str> = {
+            let (path, _, restore_gate) = wake_path_within(context, deadline)?;
+            if let Some(conn) = open_scoped_reader(&path)? {
+                #[cfg(test)]
+                fixture::record_open(context);
+                conn.busy_timeout(std::time::Duration::ZERO)
+                    .map_err(|e| e.to_string())?;
+                match MemoryStore::open_read_only_within(
+                    conn,
+                    crate::social_state::owner_conversation(cfg),
+                    deadline,
+                ) {
+                    Ok(store) => Ok(match restore_gate {
+                        Some(guard) => store.with_guard(guard),
+                        None => store,
+                    }),
+                    Err(ReadOnlyOpenError::Sqlite(error))
+                        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+                    {
+                        Err("database is locked")
+                    }
+                    Err(error) => return Err(error.into_message()),
+                }
+            } else {
+                Err("cannot open selected memory database")
+            }
+        };
+        #[cfg(test)]
+        AFTER_WAKE_OPEN.with(|slot| {
+            if let Some(observe) = slot.borrow_mut().as_mut() {
+                observe(deadline, opened.as_ref().err().copied());
+            }
+        });
+        let reason = match opened {
+            Ok(store) => return Ok(store),
+            Err(reason) => reason,
+        };
+        // The failed SQLite handle and shared restore lease have both dropped here.
+        let delay = std::time::Duration::from_millis(5);
+        if retried || deadline.saturating_duration_since(std::time::Instant::now()) <= delay {
+            return Err(reason.into());
+        }
+        retried = true;
+        std::thread::sleep(delay);
+    }
 }
 
 /// Open `MemoryStore` using a `locks/restore-writers.lock` shared guard already acquired by the
@@ -298,6 +689,7 @@ impl MigrationHandle {
     pub fn shutdown(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
             let _ = thread.join();
         }
     }
@@ -327,8 +719,163 @@ fn default_migration_status() -> MigrationStatus {
 }
 
 fn memory_db_exists(context: &RuntimeContext) -> Result<bool, String> {
-    let path = validated_db_path_for_runtime(context)?;
+    let path = validated_db_path_for_runtime_nonblocking(context)?;
     path.try_exists().map_err(|e| e.to_string())
+}
+
+/// The caller holds the restore lease for each inspection or write. Do not start
+/// Windows sidecar retries or a SQLite busy wait while the lease is held.
+fn open_existing_reader(context: &RuntimeContext) -> Result<Connection, String> {
+    let path = validated_db_path_for_runtime_nonblocking(context)?;
+    let conn = open_scoped_reader(&path)?.ok_or("cannot open selected memory database")?;
+    conn.busy_timeout(std::time::Duration::ZERO)
+        .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
+/// Inspect current preview sources under the caller's shared restore lease.
+/// No sidecar retry, lock acquisition or SQLite busy wait is allowed here.
+pub(crate) fn open_preview_under_gate(
+    context: &RuntimeContext,
+    cfg: &Value,
+    deadline: std::time::Instant,
+) -> Result<MemoryStore, String> {
+    MemoryStore::open_read_only_within(
+        open_existing_reader(context)?,
+        crate::social_state::owner_conversation(cfg),
+        deadline,
+    )
+    .map_err(her_memory::ReadOnlyOpenError::into_message)
+}
+
+/// A late delivery receipt may update only the prepared database that issued its IDs.
+/// Check read-only before opening a writer, then check the exact writer before the
+/// idempotent transaction. Neither open may create a database or run migrations.
+pub(crate) fn record_confirmed_hits(
+    context: &RuntimeContext,
+    receipt_id: &str,
+    expected_incarnation: Option<&str>,
+    ids: &[i64],
+) -> Result<bool, String> {
+    let _restore = crate::restore::writer_gate_shared(context)?;
+    if crate::restore::recovery_pending(context) {
+        return Err(crate::restore::RECOVERY_REASON.into());
+    }
+    if !memory_db_exists(context)? {
+        return Ok(false);
+    }
+    let unavailable =
+        |_| "memory recall hit count failed (database unavailable or update refused)".to_string();
+    let matches = |conn: &Connection| -> rusqlite::Result<bool> {
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != her_memory::SCHEMA_VERSION {
+            return Ok(false);
+        }
+        let ready: bool = conn.query_row(
+            "SELECT count(*) = 3 FROM sqlite_schema WHERE type = 'table'
+             AND name IN ('memory', 'memory_runtime_meta', 'memory_hit_receipts')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !ready {
+            return Ok(false);
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_runtime_meta WHERE id=1
+             AND length(incarnation)>0 AND (?1 IS NULL OR incarnation=?1))",
+            [expected_incarnation],
+            |row| row.get(0),
+        )
+    };
+    let reader = open_existing_reader(context)?;
+    if !matches(&reader).map_err(unavailable)? {
+        return Ok(false);
+    }
+    // An untagged retry can acknowledge a prior receipt but cannot authorize a new one.
+    if expected_incarnation.is_none() {
+        return reader
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_hit_receipts WHERE receipt_id=?1)",
+                [receipt_id],
+                |row| row.get(0),
+            )
+            .map_err(unavailable);
+    }
+    drop(reader);
+    let path = validated_db_path_for_runtime_nonblocking(context)?;
+    let writer = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(unavailable)?;
+    writer
+        .busy_timeout(std::time::Duration::ZERO)
+        .map_err(unavailable)?;
+    if !matches(&writer).map_err(unavailable)? {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    fixture::record_open(context);
+    her_memory::record_hits_idempotent(&writer, receipt_id, expected_incarnation, ids)
+        .map_err(unavailable)
+}
+
+fn open_migration_writer(
+    context: &RuntimeContext,
+    initially_absent: bool,
+) -> Result<Connection, String> {
+    let path = validated_db_path_for_runtime_nonblocking(context)?;
+    if initially_absent {
+        // Only a fresh legacy import may create memory.db. Never adopt a racing replacement.
+        std::fs::File::create_new(&path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => MIGRATION_INCARNATION_CHANGED.to_string(),
+            _ => "cannot create selected memory database".to_string(),
+        })?;
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| "cannot open selected memory database".to_string())?;
+    her_memory::prepare_connection_with_timeout(conn, std::time::Duration::ZERO)
+}
+
+fn read_db_incarnation_readonly(ro: &Connection) -> Result<Option<String>, String> {
+    use rusqlite::OptionalExtension;
+    let version: i64 = ro
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if version > her_memory::SCHEMA_VERSION {
+        return Err("unsupported memory database version".to_string());
+    }
+    let has_meta: bool = ro
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_runtime_meta')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !has_meta {
+        return Ok(None);
+    }
+    ro.query_row(
+        "SELECT incarnation FROM memory_runtime_meta WHERE id = 1",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn verify_batch_incarnation_readonly(
+    context: &RuntimeContext,
+    expected_incarnation: &str,
+) -> Result<bool, String> {
+    if !memory_db_exists(context)? {
+        return Ok(false);
+    }
+    let ro = open_existing_reader(context)?;
+    Ok(read_db_incarnation_readonly(&ro)?.as_deref() == Some(expected_incarnation))
 }
 
 fn check_migration_stop(stop: &std::sync::atomic::AtomicBool) -> Result<(), String> {
@@ -357,11 +904,14 @@ fn migration_permitted(
 
 /// Read current memory migration status without mutating the database.
 pub fn migration_status(context: &RuntimeContext) -> Result<(bool, MigrationStatus), String> {
+    let _restore_gate = crate::restore::writer_gate_shared(context)?;
+    if crate::restore::recovery_pending(context) {
+        return Err(crate::restore::RECOVERY_REASON.into());
+    }
     if !memory_db_exists(context)? {
         return Ok((false, default_migration_status()));
     }
-    let _restore_gate = crate::restore::writer_gate_shared(context)?;
-    let conn = open_read_only_for_runtime(context)?;
+    let conn = open_existing_reader(context)?;
     let status = her_memory::migrate::status_readonly(&conn).map_err(|e| e.to_string())?;
     Ok((true, status))
 }
@@ -398,103 +948,459 @@ pub fn run_migration_once(
     }
     let _migration_lock = acquire_migration_lock(context, std::time::Duration::from_secs(5))?
         .ok_or_else(|| "another memory migration run is active".to_string())?;
-    run_migration_locked(context, stop, max_steps, false)
+    run_migration_locked(context, stop, MigrationRun::Manual(max_steps))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_MIGRATION_PRECHECK_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+const MIGRATION_INCARNATION_CHANGED: &str =
+    "memory database incarnation changed during migration";
+
+/// Established identity of the store admitted for a migration run.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum InitialStoreIdentity {
+    /// Verified existing database with a durable `memory_runtime_meta.incarnation`.
+    Tagged(String),
+    /// Retain the original object until initialization. A restore may install
+    /// byte-identical data under the same path while the lease is released.
+    UntaggedLegacy {
+        file: same_file::Handle,
+        digest: [u8; 32],
+    },
+    /// No `memory.db` existed when preflight ran (legacy-impressions-only bootstrap).
+    InitiallyAbsent,
+}
+
+#[cfg(test)]
+fn db_file_fingerprint_readonly(context: &RuntimeContext) -> Result<[u8; 32], String> {
+    let path = validated_db_path_for_runtime_nonblocking(context)?;
+    db_file_fingerprint_at(&path)
+}
+
+pub(crate) fn db_file_fingerprint_at(db_path: &std::path::Path) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let db_bytes = std::fs::read(db_path).map_err(|e| e.to_string())?;
+    hasher.update((db_bytes.len() as u64).to_le_bytes());
+    hasher.update(&db_bytes);
+    let wal_path = db_path.with_file_name("memory.db-wal");
+    match std::fs::read(&wal_path) {
+        Ok(wal_bytes) => {
+            hasher.update([1u8]);
+            hasher.update((wal_bytes.len() as u64).to_le_bytes());
+            hasher.update(&wal_bytes);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            hasher.update([0u8]);
+        }
+        Err(err) => return Err(err.to_string()),
+    }
+    Ok(hasher.finalize().into())
+}
+
+impl InitialStoreIdentity {
+    fn inspect(context: &RuntimeContext, reader: &Connection) -> Result<Self, String> {
+        match read_db_incarnation_readonly(reader)? {
+            Some(incarnation) if !incarnation.is_empty() => Ok(Self::Tagged(incarnation)),
+            Some(_) => Err("memory database identity is invalid".into()),
+            None => {
+                let path = validated_db_path_for_runtime_nonblocking(context)?;
+                let file = crate::guarded_file::open_no_follow_regular(&path, true)
+                    .map_err(|e| e.to_string())?
+                    .ok_or(MIGRATION_INCARNATION_CHANGED)?;
+                Ok(Self::UntaggedLegacy {
+                    file: same_file::Handle::from_file(file).map_err(|e| e.to_string())?,
+                    digest: db_file_fingerprint_at(&path)?,
+                })
+            }
+        }
+    }
+
+    /// The caller owns restore exclusion. Verify absence before any SQLite open.
+    fn checked_reader(&self, context: &RuntimeContext) -> Result<Option<Connection>, String> {
+        if !memory_db_exists(context)? {
+            return if matches!(self, Self::InitiallyAbsent) {
+                Ok(None)
+            } else {
+                Err(MIGRATION_INCARNATION_CHANGED.into())
+            };
+        }
+        if matches!(self, Self::InitiallyAbsent) {
+            return Err(MIGRATION_INCARNATION_CHANGED.into());
+        }
+        let reader = open_existing_reader(context)?;
+        if &Self::inspect(context, &reader)? != self {
+            return Err(MIGRATION_INCARNATION_CHANGED.into());
+        }
+        Ok(Some(reader))
+    }
+
+    /// Check the object copied into the private archive, independently of the
+    /// selected pathname. Legacy digests are compared before SQLite opens the copy.
+    pub(crate) fn verify_backup_copy(&self, copy: &Connection) -> Result<(), String> {
+        let captured = read_db_incarnation_readonly(copy)?;
+        let matches = match self {
+            Self::Tagged(expected) => captured.as_ref() == Some(expected),
+            Self::UntaggedLegacy { .. } => captured.is_none(),
+            Self::InitiallyAbsent => false,
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err(MIGRATION_INCARNATION_CHANGED.into())
+        }
+    }
+
+    /// May run under the destination lock. Never queue for restore here.
+    /// Release the lease before retrying a snapshot or publication.
+    pub(crate) fn backup_publication_guard(
+        &self,
+        context: &RuntimeContext,
+    ) -> Result<Option<std::fs::File>, String> {
+        let guard = crate::restore::writer_gate_shared_within(context, std::time::Instant::now())?;
+        if crate::restore::recovery_pending(context) {
+            return Err(crate::restore::RECOVERY_REASON.into());
+        }
+        drop(
+            self.checked_reader(context)?
+                .ok_or(MIGRATION_INCARNATION_CHANGED)?,
+        );
+        Ok(guard)
+    }
+
+    fn current_status(
+        &self,
+        context: &RuntimeContext,
+        run: MigrationRun,
+    ) -> Result<MigrationStatus, String> {
+        let _restore = run.restore_gate(context)?;
+        let Some(reader) = self.checked_reader(context)? else {
+            return Ok(default_migration_status());
+        };
+        her_memory::migrate::status_readonly(&reader).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MigrationRun {
+    Manual(Option<usize>),
+    Startup,
+    Backfill,
+}
+
+impl MigrationRun {
+    fn restore_gate(self, context: &RuntimeContext) -> Result<Option<std::fs::File>, String> {
+        if self == Self::Backfill {
+            // A later pass can start a fresh preflight. Never queue behind restore.
+            crate::restore::writer_gate_shared_within(context, std::time::Instant::now())
+        } else {
+            crate::restore::writer_gate_shared(context)
+        }
+    }
 }
 
 fn run_migration_locked(
     context: &RuntimeContext,
     stop: &std::sync::atomic::AtomicBool,
-    max_steps: Option<usize>,
-    background: bool,
+    run: MigrationRun,
 ) -> Result<MigrationStatus, String> {
     migration_permitted(context, stop)?;
-    let precheck = if memory_db_exists(context)? {
-        let _restore_gate = crate::restore::writer_gate_shared(context)?;
-        let ro = open_read_only_for_runtime(context)?;
-        let check = her_memory::migrate::precheck_readonly(&ro).map_err(|e| e.to_string())?;
-        if check.user_version > her_memory::SCHEMA_VERSION {
-            return Err("unsupported memory database version".to_string());
+    let model = dense_model(context);
+    let background = !matches!(run, MigrationRun::Manual(_));
+    let (mut store_identity, precheck) = {
+        let _restore = run.restore_gate(context)?;
+        if memory_db_exists(context)? {
+            let reader = open_existing_reader(context)?;
+            let check =
+                her_memory::migrate::precheck_readonly(&reader).map_err(|e| e.to_string())?;
+            let identity = InitialStoreIdentity::inspect(context, &reader)?;
+            if run == MigrationRun::Backfill {
+                let dense = model
+                    .as_ref()
+                    .ok_or("memory backfill requires a dense model")?;
+                if !check.has_rows
+                    || (check.complete
+                        && check.user_version == her_memory::SCHEMA_VERSION
+                        && matches!(identity, InitialStoreIdentity::Tagged(_))
+                        && !MemoryMigrator::embeddings_pending_readonly(&reader, dense)
+                            .map_err(|e| e.to_string())?)
+                {
+                    return her_memory::migrate::status_readonly(&reader)
+                        .map_err(|e| e.to_string());
+                }
+            }
+            (identity, Some(check))
+        } else if run == MigrationRun::Backfill {
+            return Ok(default_migration_status());
+        } else {
+            (InitialStoreIdentity::InitiallyAbsent, None)
         }
-        Some(check)
-    } else {
-        None
     };
-    if precheck.as_ref().is_some_and(|prior| prior.needs_backup) {
-        let _restore_gate = crate::restore::writer_gate_shared(context)?;
-        legacy_impressions::preflight_credentials_if_pending(context)?;
-        migration_permitted(context, stop)?;
-        let check = || migration_permitted(context, stop);
-        let path = crate::backup::create_pre_migration_memory_backup(context, &check)?;
-        migration_permitted(context, stop)?;
-        let conn = her_memory::prepare_connection(open_for_runtime_unlocked(context)?)?;
-        let migrator = MemoryMigrator::new(&conn).map_err(|e| e.to_string())?;
-        migrator
-            .record_backup_path(&path.to_string_lossy())
-            .map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    AFTER_MIGRATION_PRECHECK_HOOK.with(|slot| {
+        if let Some(mut hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+
+    if let Some(check) = precheck.as_ref() {
+        // An existing database without the memory table is not a bootstrap target.
+        if !check.has_memory_table {
+            return if legacy_impressions::pending(context)? {
+                Err("legacy import deferred: selected database has no memory table".into())
+            } else {
+                Ok(default_migration_status())
+            };
+        }
+        let needs_initialization =
+            matches!(store_identity, InitialStoreIdentity::UntaggedLegacy { .. });
+        // A populated pre-upgrade database can have completed every migration
+        // phase before read-only recall required incarnation metadata.
+        if background
+            && !check.needs_migration
+            && !(check.has_rows && (model.is_some() || needs_initialization))
+            && !legacy_impressions::pending(context)?
+        {
+            return store_identity.current_status(context, run);
+        }
+        if check.needs_backup || needs_initialization {
+            legacy_impressions::preflight_credentials_if_pending(context)?;
+        }
+        let backup = if check.needs_backup {
+            migration_permitted(context, stop)?;
+            // Authorize the original identity. Backup captures its own consistent image
+            // and rechecks the staged identity and live source before publication.
+            {
+                let _restore = run.restore_gate(context)?;
+                drop(
+                    store_identity
+                        .checked_reader(context)?
+                        .ok_or(MIGRATION_INCARNATION_CHANGED)?,
+                );
+            }
+            Some(crate::backup::create_pre_migration_memory_backup(
+                context,
+                &store_identity,
+                &|| migration_permitted(context, stop),
+            )?)
+        } else {
+            None
+        };
+        if backup.is_some() || needs_initialization {
+            migration_permitted(context, stop)?;
+            let _restore = run.restore_gate(context)?;
+            drop(store_identity.checked_reader(context)?);
+            migration_permitted(context, stop)?;
+            let conn = open_migration_writer(context, false)?;
+            let inc = her_memory::db_incarnation(&conn).map_err(|e| e.to_string())?;
+            store_identity = InitialStoreIdentity::Tagged(inc);
+            if let Some(path) = backup {
+                let migrator = MemoryMigrator::new(&conn).map_err(|e| e.to_string())?;
+                migrator
+                    .record_backup_path(&path.to_string_lossy())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
     }
 
-    let model = dense_model(context);
     // Social input may outlive an earlier completed migration or precede the first memory.db.
-    if !legacy_impressions::import(context, stop)? {
+    let (imported, imported_inc) = if run == MigrationRun::Backfill {
+        (false, None)
+    } else {
+        legacy_impressions::import_with_identity(context, stop, &store_identity)?
+    };
+    if let Some(inc) = imported_inc {
+        store_identity = InitialStoreIdentity::Tagged(inc);
+    }
+    if !imported {
         let Some(prior) = precheck.filter(|prior| prior.has_memory_table) else {
             return Ok(default_migration_status());
         };
         if background && !prior.needs_migration && !(prior.has_rows && model.is_some()) {
-            return migration_status(context).map(|(_, status)| status);
+            return store_identity.current_status(context, run);
         }
     }
 
-    let resources: std::sync::Arc<dyn her_memory::ModelResources> =
-        std::sync::Arc::new(RuntimeModelResources(context.clone()));
+    let InitialStoreIdentity::Tagged(ref expected_inc) = store_identity else {
+        return Err(MIGRATION_INCARNATION_CHANGED.to_string());
+    };
 
-    let steps_limit = max_steps.unwrap_or(usize::MAX);
-    for _ in 0..steps_limit {
+    let resources = model_resources(context);
+
+    // Each incremental pass is a fresh job. Count deferred attempts against
+    // the same limit as useful work. The cache records what remains to do.
+    let steps_limit = match run {
+        MigrationRun::Manual(limit) => limit.unwrap_or(usize::MAX),
+        MigrationRun::Startup => usize::MAX,
+        MigrationRun::Backfill => 4,
+    };
+    let mut deferred_spins = 0usize;
+    for step in 0..steps_limit {
         if migration_permitted(context, stop).is_err() {
             break;
         }
-        let outcome = {
-            let _restore_gate = crate::restore::writer_gate_shared(context)?;
-            let conn = her_memory::prepare_connection(open_for_runtime_unlocked(context)?)?;
+        // Phase 1: select pending rows under the shared restore gate and short SQLite read,
+        // then drop both connection and restore gate BEFORE any dense inference.
+        enum Phase1 {
+            Done(StepOutcome),
+            Embed(her_memory::PendingEmbeddingBatch),
+        }
+        let phase1 = {
+            let _restore_gate = run.restore_gate(context)?;
+            if !verify_batch_incarnation_readonly(context, expected_inc)? {
+                return Err(MIGRATION_INCARNATION_CHANGED.to_string());
+            }
+            if migration_permitted(context, stop).is_err() {
+                break;
+            }
+            let conn = open_migration_writer(context, false)?;
             let mut migrator = MemoryMigrator::new(&conn)
                 .map_err(|e| e.to_string())?
                 .with_model_resources(std::sync::Arc::clone(&resources))
                 .with_dense_model(model.as_ref());
-            migrator.step().map_err(|e| e.to_string())?
+            if let Some(batch) = migrator.select_embedding_batch().map_err(|e| e.to_string())? {
+                if batch.incarnation != *expected_inc {
+                    Phase1::Done(StepOutcome::IncarnationMismatch)
+                } else {
+                    Phase1::Embed(batch)
+                }
+            } else {
+                Phase1::Done(migrator.step().map_err(|e| e.to_string())?)
+            }
         };
-        if matches!(outcome, StepOutcome::Completed) {
-            break;
+        let outcome = match phase1 {
+            Phase1::Done(step_outcome) => step_outcome,
+            Phase1::Embed(batch) => {
+                use her_memory::BatchEncodeResult;
+
+                let dense = model
+                    .as_ref()
+                    .ok_or("migration batch lacks a dense model")?;
+                // Phase 2 runs without either a database connection or the restore lease.
+                let encoded = batch.encode(dense, resources.as_ref(), stop);
+                // Cancellation during the last encoding or a failed load leaves the batch
+                // pending. A later activation can finish it from the same backup.
+                if migration_permitted(context, stop).is_err() {
+                    break;
+                }
+                match encoded {
+                    BatchEncodeResult::DeferredBusy => StepOutcome::EmbeddingsDeferred,
+                    BatchEncodeResult::Encoded { .. } | BatchEncodeResult::Unavailable => {
+                        // Phase 3 rechecks eligibility after reacquiring restore exclusion.
+                        let _restore = run.restore_gate(context)?;
+                        if !verify_batch_incarnation_readonly(context, &batch.incarnation)? {
+                            return Err(MIGRATION_INCARNATION_CHANGED.into());
+                        }
+                        if migration_permitted(context, stop).is_err() {
+                            break;
+                        }
+                        let conn = open_migration_writer(context, false)?;
+                        let migrator = MemoryMigrator::new(&conn)
+                            .map_err(|e| e.to_string())?
+                            .with_model_resources(std::sync::Arc::clone(&resources))
+                            .with_dense_model(Some(dense));
+                        if let BatchEncodeResult::Encoded {
+                            fingerprint,
+                            vectors,
+                        } = encoded
+                        {
+                            migrator.publish_embedding_batch(&batch, fingerprint, vectors)
+                        } else {
+                            migrator.mark_embeddings_unavailable_for_batch(&batch)
+                        }
+                        .map_err(|e| e.to_string())?
+                    }
+                }
+            }
+        };
+        match outcome {
+            StepOutcome::Completed => break,
+            StepOutcome::IncarnationMismatch => {
+                return Err(MIGRATION_INCARNATION_CHANGED.to_string());
+            }
+            StepOutcome::EmbeddingsDeferred => {
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                deferred_spins += 1;
+                if deferred_spins >= 16
+                    || (run == MigrationRun::Backfill && step + 1 == steps_limit)
+                {
+                    return Err("memory embedding worker is busy, retry migration later".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                deferred_spins = 0;
+            }
         }
         std::thread::yield_now();
     }
 
-    migration_status(context).map(|(_, status)| status)
+    store_identity.current_status(context, run)
+}
+
+pub(crate) fn spawn_live_migration(
+    context: RuntimeContext,
+    interval: std::time::Duration,
+) -> MigrationHandle {
+    spawn_migration_worker(context, Some(interval))
 }
 
 /// Spawn background first-start migration for legacy memory rows and social traits.
 /// Respects `RuntimeContext` guards and stops cleanly when the returned handle is shut down or dropped.
 pub fn spawn_background_migration(context: RuntimeContext) -> MigrationHandle {
+    spawn_migration_worker(context, None)
+}
+
+fn background_pass(
+    context: &RuntimeContext,
+    stop: &std::sync::atomic::AtomicBool,
+    run: MigrationRun,
+) -> Result<(), String> {
+    if migration_permitted(context, stop).is_err()
+        || (!db_exists_for_runtime(context)?
+            && (run == MigrationRun::Backfill || !legacy_impressions::pending(context)?))
+    {
+        return Ok(());
+    }
+    let Some(_migration_lock) = acquire_migration_lock(context, std::time::Duration::ZERO)? else {
+        return Ok(());
+    };
+    run_migration_locked(context, stop, run).map(|_| ())
+}
+
+fn spawn_migration_worker(
+    context: RuntimeContext,
+    backfill_interval: Option<std::time::Duration>,
+) -> MigrationHandle {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let thread_stop = std::sync::Arc::clone(&stop);
     let thread = std::thread::Builder::new()
         .name("memory-migration".into())
         .spawn(move || {
-            if migration_permitted(&context, &thread_stop).is_err() {
-                return;
-            }
-            if matches!(db_exists_for_runtime(&context), Ok(false))
-                && matches!(legacy_impressions::pending(&context), Ok(false))
-            {
-                return;
-            }
-            let Ok(Some(_migration_lock)) =
-                acquire_migration_lock(&context, std::time::Duration::ZERO)
-            else {
+            let run = |kind| {
+                if let Err(error) = background_pass(&context, &thread_stop, kind) {
+                    if !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                        crate::safe_eprintln!("[memory] background migration stopped: {error}");
+                    }
+                }
+            };
+            run(MigrationRun::Startup);
+            let Some(interval) = backfill_interval else {
                 return;
             };
-            if let Err(error) = run_migration_locked(&context, &thread_stop, None, true) {
-                if !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
-                    crate::safe_eprintln!("[memory] background migration stopped: {error}");
-                }
+            if context.shadow.is_some() || dense_model(&context).is_none() {
+                return;
+            }
+            // One live worker, no tick queue. Release all leases before waiting.
+            while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::park_timeout(interval);
+                run(MigrationRun::Backfill);
             }
         })
         .ok();
@@ -515,6 +1421,7 @@ mod fixture {
     struct FixtureModel {
         model: DenseModel,
         lookups: usize,
+        next_open: Option<Box<dyn FnOnce() + Send>>,
     }
 
     static RUNNERS: LazyLock<Mutex<HashMap<PathBuf, FixtureModel>>> =
@@ -547,7 +1454,21 @@ mod fixture {
         StoreOpenProbe(path)
     }
 
+    pub(crate) fn on_next_fixture_open(context: &RuntimeContext, hook: impl FnOnce() + Send + 'static) {
+        let mut runners = RUNNERS.lock().unwrap();
+        let fixture = runners.get_mut(context.runtime_root()).unwrap();
+        assert!(fixture.next_open.replace(Box::new(hook)).is_none());
+    }
+
     pub(super) fn record_open(context: &RuntimeContext) {
+        let pending = RUNNERS
+            .lock()
+            .unwrap()
+            .get_mut(context.runtime_root())
+            .and_then(|fixture| fixture.next_open.take());
+        if let Some(hook) = pending {
+            hook();
+        }
         if let Some(count) = OPEN_COUNTS.lock().unwrap().get_mut(context.runtime_root()) {
             *count += 1;
         }
@@ -599,7 +1520,7 @@ mod fixture {
         assert!(RUNNERS
             .lock()
             .unwrap()
-            .insert(path.clone(), FixtureModel { model, lookups: 0 })
+            .insert(path.clone(), FixtureModel { model, lookups: 0, next_open: None })
             .is_none());
         FixtureEncoder(path)
     }
@@ -637,6 +1558,290 @@ mod tests {
         );
         assert!(lock.is_file(), "sidecars inspected before acquiring the migration lock");
         assert_eq!(std::fs::read(sentinel).unwrap(), b"unchanged");
+    }
+
+    #[test]
+    fn r6_sparse_activation_tags_completed_populated_stores_before_read_only_recall() {
+        let (_root, context) = isolated_fixture();
+        let cfg = context.load_config().unwrap();
+        let key = "group:101";
+        let id = {
+            let store = open_store(&context, &cfg).unwrap();
+            let id = store
+                .for_reader(key)
+                .write(&NewMemory {
+                    owner_type: "session",
+                    scope: Some("group"),
+                    kind: "fact",
+                    subject: Some("orchard"),
+                    content: "orchard harvest",
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.9,
+                })
+                .unwrap()
+                .id;
+            assert!(
+                store
+                    .migrator()
+                    .unwrap()
+                    .run_to_completion()
+                    .unwrap()
+                    .complete
+            );
+            store
+                .conn()
+                .execute_batch("DROP TABLE memory_runtime_meta; DROP TABLE memory_hit_receipts;")
+                .unwrap();
+            let state = her_memory::migrate::precheck_readonly(store.conn()).unwrap();
+            assert!(state.has_rows && !state.needs_migration);
+            id
+        };
+        assert!(dense_model(&context).is_none());
+        let mut job = spawn_background_migration(context.clone());
+        job.thread.take().unwrap().join().unwrap();
+        let db = db_path_for_runtime(&context).unwrap();
+        let before = std::fs::read(&db).unwrap();
+        let reader = open_read_only_at_root(context.runtime_root())
+            .unwrap()
+            .unwrap();
+        let inc = read_db_incarnation_readonly(&reader)
+            .unwrap()
+            .expect("startup did not tag the existing store");
+        drop(reader);
+        let state = serde_json::json!({"agentToken":"upgrade","unread":[
+            {"text":"orchard","sender":"Aster","userId":"1","seq":1,"isSelf":false}
+        ]});
+        let preview =
+            crate::briefing::preview_recall(&context, &cfg, &state, key, std::time::Instant::now());
+        assert!(
+            preview.ok && preview.recalled == [id],
+            "preview lost the upgraded row"
+        );
+        let conv = crate::conversation_state::Conversation::from_value(&state).unwrap();
+        let chat = crate::briefing::build_chatonly_material(
+            &context,
+            &cfg,
+            key,
+            &crate::send_outbox::token_epoch("upgrade"),
+            &conv,
+            &crate::chat::Prompt::from("orchard"),
+            std::time::Instant::now(),
+        );
+        assert_eq!(chat.recalled, [id]);
+        assert_eq!(chat.memory_incarnation.as_deref(), Some(inc.as_str()));
+        assert!(before == std::fs::read(db).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn immutable_wal_reader_preserves_a_literal_backslash_in_the_runtime_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let selected = temp.path().join(r"left\right");
+        let sibling = temp.path().join("left/right");
+        let seed = |root: &std::path::Path| {
+            std::fs::create_dir_all(root.join("data")).unwrap();
+            let db = root.join("data/memory.db");
+            let conn = Connection::open(&db).unwrap();
+            let conn = her_memory::prepare_connection_with_timeout(conn, std::time::Duration::ZERO)
+                .unwrap();
+            let id = her_memory::db_incarnation(&conn).unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert!(mode.eq_ignore_ascii_case("wal"));
+            drop(conn);
+            assert!(!db.with_extension("db-wal").exists());
+            id
+        };
+        let expected = seed(&selected);
+        assert_ne!(seed(&sibling), expected);
+        for reader in [
+            open_scoped_reader(&selected.join("data/memory.db"))
+                .unwrap()
+                .unwrap(),
+            open_read_only_at_root(&selected).unwrap().unwrap(),
+        ] {
+            assert_eq!(
+                read_db_incarnation_readonly(&reader).unwrap().as_deref(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn live_backfill_recovers_dense_only_recall_after_insert_and_edit() {
+        use std::time::{Duration, Instant};
+
+        let (_root, context) = isolated_fixture();
+        let cfg = context.load_config().unwrap();
+        let key = "group:101";
+        let add = |content| {
+            open_store(&context, &cfg)
+                .unwrap()
+                .for_reader(key)
+                .write(&NewMemory {
+                    owner_type: "session",
+                    scope: Some("group"),
+                    kind: "fact",
+                    subject: None,
+                    content,
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.9,
+                })
+                .unwrap()
+                .id
+        };
+        let conv = crate::conversation_state::Conversation::from_value(
+            &serde_json::json!({"agentToken": "live"}),
+        )
+        .unwrap();
+        let recall = |query| {
+            crate::briefing::build_chatonly_material(
+                &context,
+                &cfg,
+                key,
+                &crate::send_outbox::token_epoch("live"),
+                &conv,
+                &crate::chat::Prompt::from(query),
+                Instant::now(),
+            )
+        };
+        let (send, encoded) = std::sync::mpsc::channel();
+        let _model = install_fixture_embeddings(&context, move |texts| {
+            let text = &texts[0];
+            if text.starts_with("passage: ") {
+                send.send(text.clone()).unwrap();
+            }
+            let mut vector = vec![0.0; 384];
+            let index = if text.contains("apricot") || text.contains("orchard") {
+                0
+            } else if text.contains("sailboat") || text.contains("harbor") {
+                1
+            } else {
+                2
+            };
+            vector[index] = 1.0;
+            Some(vec![vector])
+        });
+        let wait = Duration::from_secs(5);
+        let settled = || acquire_migration_lock(&context, wait).unwrap().unwrap();
+        add("unrelated seed");
+        let _worker = spawn_live_migration(context.clone(), Duration::from_millis(20));
+        assert!(encoded
+            .recv_timeout(wait)
+            .unwrap()
+            .contains("unrelated seed"));
+        let startup = settled();
+        assert!(migration_status(&context).unwrap().1.complete);
+        let id = add("apricot");
+        assert!(recall("orchard").recalled.is_empty());
+        drop(startup);
+        for (term, content) in [("orchard", "apricot"), ("harbor", "sailboat")] {
+            let passage = encoded.recv_timeout(wait);
+            let _settled = settled();
+            let material = recall(term);
+            assert_eq!(
+                material.recalled,
+                [id],
+                "missing dense-only recall for {content} after startup, passage={passage:?}"
+            );
+            assert_eq!(material.recall_path, her_memory::RecallPath::HybridSuccess);
+            assert!(material.recall_block.contains(content));
+            if term == "orchard" {
+                open_store(&context, &cfg)
+                    .unwrap()
+                    .conn()
+                    .execute("UPDATE memory SET content='sailboat' WHERE id=?1", [id])
+                    .unwrap();
+                assert!(recall("orchard").recalled.is_empty());
+                assert!(recall("harbor").recalled.is_empty());
+            }
+        }
+        assert!(recall("orchard").recalled.is_empty());
+    }
+
+    #[test]
+    fn live_backfill_preserves_pending_digest_on_contention_replacement_and_stop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let (_root, context) = isolated_fixture();
+        let stop = AtomicBool::new(false);
+        let tick = || background_pass(&context, &stop, MigrationRun::Backfill);
+        let _fixture =
+            install_fixture_embeddings(&context, |texts| Some(vec![vec![1.0; 384]; texts.len()]));
+        let model = dense_model_for_wake(&context).unwrap();
+        let pending = || {
+            let reader = open_read_only_at_root(context.runtime_root())
+                .unwrap()
+                .unwrap();
+            MemoryMigrator::embeddings_pending_readonly(&reader, &model).unwrap()
+        };
+        tick().unwrap();
+        assert!(!db_exists_for_runtime(&context).unwrap());
+        assert!(!context.data_dir().join(MEMORY_MIGRATION_LOCK).exists());
+        let store = open_store(&context, &Value::Null).unwrap();
+        let prior = store.migrator().unwrap().run_to_completion().unwrap();
+        let note = NewMemory {
+            owner_type: "session",
+            scope: None,
+            kind: "inference",
+            subject: None,
+            content: "windbreak",
+            tags: None,
+            source: "digest:group:101:msg:1-4",
+            importance: 0.5,
+        };
+        store
+            .for_reader("group:101")
+            .write_digest("msg", 0, 4, (7, 3), &[note])
+            .unwrap()
+            .unwrap();
+        drop(store);
+        let other_job = acquire_migration_lock(&context, Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        tick().unwrap();
+        assert!(pending());
+        drop(other_job);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let query = model
+            .try_start_query(model_resources(&context), "live".into(), deadline)
+            .unwrap();
+        let busy = tick();
+        query.recv_before(deadline).unwrap();
+        drop(query);
+        assert!(
+            busy.is_err_and(|error| error.contains("embedding worker is busy")),
+            "an exhausted incremental pass claimed success while live demand prevented indexing"
+        );
+        assert_eq!(migration_status(&context).unwrap().1, prior);
+        assert!(pending());
+        tick().unwrap();
+        assert!(!pending());
+
+        let writer = open_ready_for_runtime(&context).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        tick().expect("an idle pass must not try to write");
+        writer
+            .execute_batch("UPDATE memory SET subject='edited'; COMMIT;")
+            .unwrap();
+        drop(writer);
+        assert!(pending());
+        let replacing = context.clone();
+        AFTER_MIGRATION_PRECHECK_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let conn = open_ready_for_runtime(&replacing).unwrap();
+                her_memory::rotate_incarnation(&conn).unwrap();
+            }));
+        });
+        assert_eq!(tick().unwrap_err(), MIGRATION_INCARNATION_CHANGED);
+        stop.store(true, Ordering::Release);
+        tick().unwrap();
+        assert!(pending(), "an obsolete or stopped pass published a vector");
     }
 
     #[test]
@@ -1181,5 +2386,730 @@ mod tests {
         std::fs::hard_link(&wal_victim, root_wal.0.join("data/memory.db-wal")).unwrap();
         let err_wal = open_read_only_for_runtime(&context_wal).unwrap_err();
         assert_eq!(err_wal, "selected memory database is unavailable");
+    }
+
+    fn restored_v1_store() -> (FixtureRoot, RuntimeContext) {
+        let fixture = isolated_fixture();
+        let conn = open_for_runtime(&fixture.1).unwrap();
+        conn.execute_batch(include_str!("../../her-memory/spec/memory-schema.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        fixture
+    }
+
+    fn database_inventory(data: &std::path::Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(data)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn r6_cleanup_invalid_credentials_preserve_untagged_empty_v1_and_source() {
+        let (_fixture, context) = restored_v1_store();
+        let source = serde_json::json!({"conversations":{"group:101":{"memberImpressions":{
+            "1001":{"traits":["violet"]}
+        }}}});
+        context
+            .write_atomic(
+                RuntimeArea::Data,
+                "social-v2.json",
+                source.to_string().as_bytes(),
+            )
+            .unwrap();
+        let credentials = context.data_dir().join("console-token");
+        std::fs::create_dir(&credentials).unwrap();
+        let path = db_path_for_runtime(&context).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let inventory = database_inventory(context.data_dir());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        assert!(run_migration_once(&context, &stop, None).is_err());
+        assert!(
+            before == std::fs::read(&path).unwrap(),
+            "invalid credentials caused a v1 upgrade before import"
+        );
+        assert_eq!(database_inventory(context.data_dir()), inventory);
+        assert_eq!(context.read_social_state().unwrap(), source);
+
+        std::fs::remove_dir(&credentials).unwrap();
+        std::fs::write(&credentials, b"synthetic-ready").unwrap();
+        let status = run_migration_once(&context, &stop, None).unwrap();
+        assert!(status.complete && status.backup_path.is_none());
+        run_migration_once(&context, &stop, None).unwrap();
+        let reader = open_read_only_at_root(context.runtime_root())
+            .unwrap()
+            .unwrap();
+        let count: i64 = reader.query_row(
+            "SELECT count(*) FROM memory WHERE kind='impression' AND owner_id='group:101' AND subject='1001'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            context.read_social_state().unwrap()["conversations"]["group:101"]["memberImpressions"],
+            serde_json::json!({})
+        );
+    }
+
+    #[test]
+    fn r6_cleanup_manual_activation_does_not_adopt_an_unrecognized_store() {
+        let (_fixture, context) = isolated_fixture();
+        let writer = open_for_runtime(&context).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE unrelated(value TEXT); INSERT INTO unrelated VALUES('fixture');",
+            )
+            .unwrap();
+        writer.close().unwrap();
+        let path = db_path_for_runtime(&context).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let inventory = database_inventory(context.data_dir());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let status = run_migration_once(&context, &stop, None).unwrap();
+        assert!(
+            before == std::fs::read(&path).unwrap(),
+            "migration initialized an unrelated database"
+        );
+        assert_eq!(database_inventory(context.data_dir()), inventory);
+        assert_eq!(status, default_migration_status());
+    }
+
+    #[test]
+    fn r6_restore_identical_untagged_replacement_needs_a_fresh_migration() {
+        for populated in [false, true] {
+            let (root, context) = restored_v1_store();
+            if populated {
+                open_for_runtime(&context)
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO memory(owner_type,owner_id,scope,kind,content,source,created_at)
+                         VALUES('session','group:77','group','fact','violet','fixture',1)",
+                        [],
+                    )
+                    .unwrap();
+            }
+            let path = db_path_for_runtime(&context).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let inventory = database_inventory(context.data_dir());
+            let replacement = root.0.join("identical.db");
+            std::fs::copy(&path, &replacement).unwrap();
+            let target = path.clone();
+            AFTER_MIGRATION_PRECHECK_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    std::fs::rename(&replacement, &target).unwrap();
+                }));
+            });
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let result = run_migration_once(&context, &stop, None);
+            assert!(
+                before == std::fs::read(&path).unwrap(),
+                "obsolete migration initialized a byte-identical replacement"
+            );
+            assert_eq!(result.unwrap_err(), MIGRATION_INCARNATION_CHANGED);
+            assert_eq!(database_inventory(context.data_dir()), inventory);
+            let reader = open_existing_reader(&context).unwrap();
+            assert_eq!(read_db_incarnation_readonly(&reader).unwrap(), None);
+            drop(reader);
+
+            let fresh = run_migration_once(&context, &stop, None).unwrap();
+            assert!(fresh.complete);
+            assert_eq!(fresh.backup_path.is_some(), populated);
+        }
+    }
+
+    #[test]
+    fn r6_cleanup_manual_activation_preserves_empty_v1_migration() {
+        let (_fixture, context) = restored_v1_store();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let completed = run_migration_once(&context, &stop, None).unwrap();
+        assert!(completed.complete && completed.backup_path.is_none());
+        let reader = open_read_only_at_root(context.runtime_root())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reader
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            her_memory::SCHEMA_VERSION
+        );
+        assert!(read_db_incarnation_readonly(&reader).unwrap().is_some());
+    }
+
+    #[test]
+    fn migration_status_preserves_an_idle_wal_store() {
+        let (_root, context) = restored_v1_store();
+        let path = db_path_for_runtime(&context).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let names = database_inventory(context.data_dir());
+        assert!(migration_status(&context).unwrap().0);
+        assert!(before == std::fs::read(&path).unwrap());
+        assert_eq!(
+            names,
+            database_inventory(context.data_dir()),
+            "read-only migration status created WAL sidecars"
+        );
+    }
+
+    #[test]
+    fn migration_releases_restore_after_preflight_before_backing_up() {
+        let (_root, context) = restored_v1_store();
+        open_for_runtime(&context)
+            .unwrap()
+            .execute(
+                "INSERT INTO memory(owner_type,owner_id,scope,kind,content,source,created_at)
+             VALUES('session','group:77','group','fact','茶杯','fixture',1)",
+                [],
+            )
+            .unwrap();
+        let probe = context.clone();
+        AFTER_MIGRATION_PRECHECK_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let guard = probe.open_locked_file(RuntimeArea::Data, "locks/restore-writers.lock");
+                assert!(
+                    guard.is_ok(),
+                    "migration held the restore gate beyond preflight"
+                );
+            }));
+        });
+        let status =
+            run_migration_once(&context, &std::sync::atomic::AtomicBool::new(false), None).unwrap();
+        assert!(status.complete && status.backup_path.is_some());
+    }
+
+    #[test]
+    fn migration_never_reads_or_initializes_an_unexpected_legacy_import_target() {
+        let (_root, context) = isolated_fixture();
+        let (_replacement_root, other) = restored_v1_store();
+        let source = serde_json::json!({"conversations": {
+            "group:77": {"memberImpressions": {"45": {"traits": ["tea"]}}}
+        }});
+        context
+            .write_atomic(
+                RuntimeArea::Data,
+                "social-v2.json",
+                source.to_string().as_bytes(),
+            )
+            .unwrap();
+        let path = db_path_for_runtime(&context).unwrap();
+        let replacement = db_path_for_runtime(&other).unwrap();
+        let target = path.clone();
+        let copy = replacement.clone();
+        AFTER_MIGRATION_PRECHECK_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                std::fs::copy(&copy, &target).unwrap();
+            }));
+        });
+        let result = run_migration_once(&context, &std::sync::atomic::AtomicBool::new(false), None);
+        assert_eq!(result.unwrap_err(), MIGRATION_INCARNATION_CHANGED);
+        assert_eq!(context.read_social_state().unwrap(), source);
+        assert!(std::fs::read(&path).unwrap() == std::fs::read(&replacement).unwrap());
+        assert!(
+            !path.with_file_name("memory.db-wal").exists()
+                && !path.with_file_name("memory.db-shm").exists(),
+            "legacy import opened the replacement WAL before checking initial absence"
+        );
+    }
+
+    #[test]
+    fn w2_rotate_incarnation_refuses_a_busy_writer_without_waiting() {
+        let (_root, context) = restored_v1_store();
+        let writer = open_for_runtime(&context).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let previous = her_memory::db_incarnation(&writer).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let gate = context
+            .open_locked_file(
+                crate::runtime::RuntimeArea::Data,
+                "locks/restore-writers.lock",
+            )
+            .unwrap();
+        let start = std::time::Instant::now();
+        let refused = rotate_incarnation_on_restore(&context);
+        let elapsed = start.elapsed();
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(refused.is_err());
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "waited under restore exclusion for {elapsed:?}"
+        );
+        assert_eq!(
+            read_db_incarnation_readonly(&writer).unwrap(),
+            Some(previous.clone())
+        );
+        rotate_incarnation_on_restore(&context).unwrap();
+        assert_ne!(
+            read_db_incarnation_readonly(&writer).unwrap(),
+            Some(previous)
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn w2_rotate_incarnation_preserves_untagged_legacy_store() {
+        let (_root, context) = restored_v1_store();
+        let archived = db_file_fingerprint_readonly(&context).unwrap();
+        rotate_incarnation_on_restore(&context).unwrap();
+        assert_eq!(db_file_fingerprint_readonly(&context).unwrap(), archived);
+    }
+
+    #[test]
+    fn w2_rotate_incarnation_invalidates_old_jobs_on_tagged_legacy_store() {
+        let (_root, context) = restored_v1_store();
+        let old = her_memory::db_incarnation(&open_for_runtime(&context).unwrap()).unwrap();
+        rotate_incarnation_on_restore(&context).unwrap();
+        let restored = open_read_only_for_runtime(&context).unwrap();
+        let new = read_db_incarnation_readonly(&restored).unwrap().unwrap();
+        assert_ne!(new, old);
+        assert!(!verify_batch_incarnation_readonly(&context, &old).unwrap());
+    }
+
+    #[test]
+    fn w2_rotate_incarnation_rejects_unreadable_identity_without_repair() {
+        let (_root, context) = restored_v1_store();
+        open_for_runtime(&context)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE memory_runtime_meta(id INTEGER PRIMARY KEY, incarnation TEXT NOT NULL);
+                 INSERT INTO memory_runtime_meta VALUES (1, X'00');",
+            )
+            .unwrap();
+        let archived = db_file_fingerprint_readonly(&context).unwrap();
+        assert!(rotate_incarnation_on_restore(&context).is_err());
+        assert_eq!(db_file_fingerprint_readonly(&context).unwrap(), archived);
+    }
+
+    #[test]
+    fn w2_rotate_incarnation_rejects_unsupported_user_version() {
+        let (_root, context) = isolated_fixture();
+        let conn = open_ready_for_runtime(&context).unwrap();
+        conn.pragma_update(None, "user_version", 999).unwrap();
+        drop(conn);
+        let err = rotate_incarnation_on_restore(&context).unwrap_err();
+        assert!(
+            err.contains("unsupported memory database version"),
+            "unexpected error for future schema user_version: {err}"
+        );
+
+        // Reject future user_version even when a database has no `memory` table yet.
+        let (_root2, context2) = isolated_fixture();
+        let db2 = db_path_for_runtime(&context2).unwrap();
+        let empty_future = Connection::open(db2).unwrap();
+        empty_future.pragma_update(None, "user_version", 999).unwrap();
+        drop(empty_future);
+        assert!(
+            rotate_incarnation_on_restore(&context2)
+                .unwrap_err()
+                .contains("unsupported memory database version"),
+            "future schema user_version must fail even when memory table is absent"
+        );
+    }
+
+    #[test]
+    fn w2_run_migration_once_uses_shadow_model_resources() {
+        let (root, mut context) = isolated_fixture();
+        let outside_res = root.0.join("external-private-resources");
+        std::fs::create_dir_all(&outside_res).unwrap();
+        let store = open_store(&context, &Value::Null).unwrap();
+        store
+            .for_reader("private:7001")
+            .write_message(
+                VerifiedMessage {
+                    id: "ext-res-1",
+                    text: "外部私有模型目录迁移验证内容",
+                    author_id: "7001",
+                    position: (1, 1),
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        drop(store);
+
+        let seen_dirs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
+        #[derive(Debug)]
+        struct ProbeResources(std::path::PathBuf);
+        impl her_memory::ModelResources for ProbeResources {
+            fn resources_dir(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn read_model_file(&self, _relative: &str) -> Option<Vec<u8>> {
+                None
+            }
+            fn model_file_stamp(&self, _relative: &str) -> Option<her_memory::FileStamp> {
+                None
+            }
+        }
+        let seen_loader = std::sync::Arc::clone(&seen_dirs);
+        let probe_model = her_memory::DenseModel::with_loader(move |res| {
+            seen_loader.lock().unwrap().push(res.to_path_buf());
+            Some(Box::new(|texts| Some(vec![vec![1.0; 384]; texts.len()])))
+        });
+        context.shadow = Some(std::sync::Arc::new(
+            crate::eval::shadow::ShadowCapture::new_for_test(
+                1_000_000,
+                true,
+                Some(probe_model),
+                Some(std::sync::Arc::new(ProbeResources(outside_res.clone()))),
+                her_memory::RecallConfig::default(),
+            ),
+        ));
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        run_migration_once(&context, &stop, None).unwrap();
+        let recorded = seen_dirs.lock().unwrap();
+        assert!(
+            !recorded.is_empty() && recorded.iter().all(|p| p == &outside_res),
+            "migration must resolve model files via ShadowCapture.model_resources: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn r6_migration_busy_recheck_is_not_another_successful_completion() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let (_root, context) = isolated_fixture();
+        let store = open_store(&context, &Value::Null).unwrap();
+        store
+            .for_reader("private:77")
+            .write_message(
+                VerifiedMessage {
+                    id: "recheck",
+                    text: "pending derived record",
+                    author_id: "77",
+                    position: (1, 1),
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        drop(store);
+        let stop = AtomicBool::new(false);
+        let original = run_migration_once(&context, &stop, None).unwrap();
+        assert!(original.complete);
+        let _fixture =
+            install_fixture_embeddings(&context, |texts| Some(vec![vec![1.0; 384]; texts.len()]));
+        let model = dense_model_for_wake(&context).unwrap();
+        let resources = model_resources(&context);
+        // A pending live query retains its demand guard until the caller collects the result.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let query = model
+            .try_start_query(resources.clone(), "live".into(), deadline)
+            .unwrap();
+        let store = open_store(&context, &Value::Null).unwrap();
+        let library = store
+            .migrator()
+            .unwrap()
+            .with_model_resources(resources)
+            .with_dense_model(Some(&model))
+            .run_until_stopped(&stop);
+        drop(store);
+        let bridge = run_migration_once(&context, &stop, None);
+        query.recv_before(deadline).unwrap();
+        drop(query);
+        assert_eq!(migration_status(&context).unwrap().1, original);
+        assert!(
+            library.as_ref().is_err_and(
+                |error| error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+            ) && bridge
+                .as_ref()
+                .is_err_and(|error| error.contains("embedding worker is busy")),
+            "recheck lost contention: library ok={}, bridge ok={}",
+            library.is_ok(),
+            bridge.is_ok()
+        );
+        assert!(run_migration_once(&context, &stop, None).unwrap().complete);
+        let db = open_read_only_at_root(context.runtime_root())
+            .unwrap()
+            .unwrap();
+        let cached: i64 = db
+            .query_row("SELECT count(*) FROM memory_embedding_cache", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            cached, 1,
+            "a later explicit activation must be able to catch up"
+        );
+    }
+
+    fn cancel_before_embedding_publication(unavailable: bool) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let (_root, context) = isolated_fixture();
+        let store = open_store(&context, &Value::Null).unwrap();
+        store
+            .for_reader("private:77")
+            .write_message(
+                VerifiedMessage {
+                    id: "cancel-publication",
+                    text: "an unfinished embedding",
+                    author_id: "77",
+                    position: (1, 1),
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        drop(store);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&stop);
+        let model = if unavailable {
+            install_fixture_embedding_loader(&context, move || {
+                signal.store(true, Ordering::Release);
+                None
+            })
+        } else {
+            install_fixture_embeddings(&context, move |texts| {
+                signal.store(true, Ordering::Release);
+                Some(vec![vec![1.0; 384]; texts.len()])
+            })
+        };
+        let pending = run_migration_once(&context, &stop, Some(2)).unwrap();
+        assert_eq!(
+            pending.provenance.status,
+            her_memory::migrate::STATUS_COMPLETED
+        );
+        assert_eq!(
+            pending.embeddings.status,
+            her_memory::migrate::STATUS_PENDING
+        );
+        let stopped = run_migration_once(&context, &stop, None).unwrap();
+        assert!(
+            stop.load(Ordering::Acquire),
+            "the loader or final encoding must have run"
+        );
+        drop(model);
+        let vectors = || {
+            open_read_only_at_root(context.runtime_root())
+                .unwrap()
+                .unwrap()
+                .query_row("SELECT count(*) FROM memory_embedding_cache", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(vectors(), 0, "cancelled migration published a late vector");
+        assert!(
+            stopped == pending,
+            "cancelled migration advanced its embedding receipt"
+        );
+        assert!(migration_status(&context).unwrap().1 == pending);
+
+        let _fresh =
+            install_fixture_embeddings(&context, |texts| Some(vec![vec![1.0; 384]; texts.len()]));
+        let resumed = run_migration_once(&context, &AtomicBool::new(false), None).unwrap();
+        assert!(resumed.complete && resumed.backup_path == pending.backup_path);
+        assert_eq!(
+            vectors(),
+            1,
+            "a fresh run must retain the cancelled batch's eligibility"
+        );
+    }
+
+    #[test]
+    fn migration_cancelled_during_final_encoding_does_not_publish() {
+        cancel_before_embedding_publication(false);
+    }
+
+    #[test]
+    fn migration_cancelled_during_model_load_does_not_mark_unavailable() {
+        cancel_before_embedding_publication(true);
+    }
+
+    #[test]
+    fn migration_aborts_cleanly_without_mutating_replaced_legacy_db_on_incarnation_change() {
+        let (root, context) = isolated_fixture();
+        // Prepare an empty runtime DB with runtime metadata, then swap it for a fresh unmigrated
+        // legacy DB right when Phase 2 inference runs.
+        let store = open_store(&context, &Value::Null).unwrap();
+        store
+            .for_reader("private:7002")
+            .write_message(
+                VerifiedMessage {
+                    id: "inc-swap-1",
+                    text: "旧库在迁移批次之间被离线替换的保护测试",
+                    author_id: "7002",
+                    position: (1, 1),
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        drop(store);
+
+        let replacement = root.0.join("replacement-legacy.db");
+        {
+            let legacy_conn = Connection::open(&replacement).unwrap();
+            legacy_conn
+                .execute_batch(include_str!("../../her-memory/spec/memory-schema.sql"))
+                .unwrap();
+            legacy_conn
+                .execute(
+                    "INSERT INTO memory(owner_type,owner_id,scope,kind,content,source,created_at,last_used_at)
+                     VALUES('session','private:7002','private','fact','未迁移备份副本','legacy',1,1)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let db_path = context.data_dir().join("memory.db");
+        let rep_clone = replacement.clone();
+        let db_clone = db_path.clone();
+        let inventory = std::sync::Arc::new(std::sync::OnceLock::new());
+        let replaced = std::sync::Arc::clone(&inventory);
+        let swapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let swapped_flag = std::sync::Arc::clone(&swapped);
+        let _probe = install_fixture_embeddings(
+            &context,
+            Box::new(move |texts: &[String]| {
+                if !swapped_flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    for side in ["memory.db-wal", "memory.db-shm"] {
+                        let p = db_clone.with_file_name(side);
+                        let _ = std::fs::remove_file(&p);
+                    }
+                    std::fs::copy(&rep_clone, &db_clone).unwrap();
+                    replaced
+                        .set(database_inventory(db_clone.parent().unwrap()))
+                        .unwrap();
+                }
+                Some(vec![vec![1.0; 384]; texts.len()])
+            }),
+        );
+
+        // First mark provenance/migration up to embeddings so select_embedding_batch yields a batch
+        // and triggers the Phase 2 swap hook.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let err = run_migration_once(&context, &stop, None).unwrap_err();
+        assert!(
+            err.contains("incarnation changed"),
+            "replaced DB must fail with incarnation change error, got: {err}"
+        );
+        assert!(swapped.load(std::sync::atomic::Ordering::Acquire));
+        assert!(std::fs::read(&db_path).unwrap() == std::fs::read(&replacement).unwrap());
+        assert_eq!(
+            inventory.get().unwrap(),
+            &database_inventory(context.data_dir()),
+            "obsolete migration created WAL sidecars on a replacement during inference"
+        );
+
+        let ro = open_read_only_at_root(context.runtime_root())
+            .unwrap()
+            .unwrap();
+        let has_migration_table: bool = ro
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_migration_state')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !has_migration_table,
+            "replaced legacy DB must not have memory_migration_state written before fresh precheck/backup"
+        );
+        assert!(
+            !verify_batch_incarnation_readonly(&context, "any-old-inc").unwrap(),
+            "readonly incarnation check on DB without memory_runtime_meta must return false instead of write error"
+        );
+    }
+
+    #[test]
+    fn r5_05_untagged_legacy_db_replacement_before_init_aborts_without_mutating_replacement() {
+        let (root, context) = isolated_fixture();
+        let db_path = context.data_dir().join("memory.db");
+        {
+            let orig_conn = Connection::open(&db_path).unwrap();
+            orig_conn
+                .execute_batch(include_str!("../../her-memory/spec/memory-schema.sql"))
+                .unwrap();
+            orig_conn
+                .execute(
+                    "INSERT INTO memory(owner_type,owner_id,scope,kind,content,source,created_at,last_used_at)
+                     VALUES('session','private:7003','private','fact','原始未标注旧库条目','legacy',1,1)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let replacement = root.0.join("replacement-untagged.db");
+        {
+            let rep_conn = Connection::open(&replacement).unwrap();
+            rep_conn
+                .execute_batch(include_str!("../../her-memory/spec/memory-schema.sql"))
+                .unwrap();
+            rep_conn
+                .execute(
+                    "INSERT INTO memory(owner_type,owner_id,scope,kind,content,source,created_at,last_used_at)
+                     VALUES('session','private:7003','private','fact','替换后的另一份未标注旧库','legacy',2,2)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let db_clone = db_path.clone();
+        let rep_clone = replacement.clone();
+        let inventory = std::sync::Arc::new(std::sync::OnceLock::new());
+        let replaced = std::sync::Arc::clone(&inventory);
+        AFTER_MIGRATION_PRECHECK_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                for side in ["memory.db-wal", "memory.db-shm"] {
+                    let _ = std::fs::remove_file(db_clone.with_file_name(side));
+                }
+                std::fs::copy(&rep_clone, &db_clone).unwrap();
+                replaced
+                    .set(database_inventory(db_clone.parent().unwrap()))
+                    .unwrap();
+            }));
+        });
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let err = run_migration_once(&context, &stop, None).expect_err(
+            "replacing an untagged legacy DB before first initialization must abort the obsolete migration job",
+        );
+        assert!(
+            err.contains("incarnation changed") || err.contains("identity"),
+            "unexpected error for untagged DB replacement: {err}"
+        );
+
+        assert!(std::fs::read(&db_path).unwrap() == std::fs::read(&replacement).unwrap());
+        assert_eq!(
+            inventory.get().unwrap(),
+            &database_inventory(context.data_dir()),
+            "obsolete preflight created WAL sidecars on an untagged replacement"
+        );
+        let ro = open_read_only_at_root(context.runtime_root())
+            .unwrap()
+            .unwrap();
+        let has_meta: bool = ro
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_runtime_meta')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let has_mig: bool = ro
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_migration_state')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let content: String = ro
+            .query_row("SELECT content FROM memory LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        drop(ro);
+        assert!(
+            !has_meta && !has_mig,
+            "obsolete migration job must not initialize or mutate replacement legacy DB (has_meta={has_meta}, has_mig={has_mig})"
+        );
+        assert_eq!(content, "替换后的另一份未标注旧库");
+
+        // Fresh subsequent migration job starts its own preflight and succeeds cleanly on the replacement legacy DB.
+        let status = run_migration_once(&context, &stop, None).unwrap();
+        assert!(status.complete, "fresh migration on legacy DB must succeed: {status:?}");
+        assert!(status.backup_path.is_some());
     }
 }

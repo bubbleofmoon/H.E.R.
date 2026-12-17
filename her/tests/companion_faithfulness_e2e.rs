@@ -7,9 +7,9 @@ mod faithfulness_eval;
 mod support;
 
 use faithfulness_eval::{
-    evaluate_captured_request, load_default_corpus, load_default_thresholds, score_observations,
-    BlockPosition, ConversationKind, CorpusScenario, FaithfulnessCorpus, RuntimeChecks,
-    ScenarioObservation, ScenarioOperation,
+    evaluate_captured_request, load_default_corpus, load_default_thresholds,
+    score_gate1_observations, score_observations, BlockPosition, ConversationKind, CorpusScenario,
+    FaithfulnessCorpus, Gate1Checks, RuntimeChecks, ScenarioObservation, ScenarioOperation,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -52,6 +52,8 @@ const SUMMARY_MARKER: &str = "合成对话摘要：大家聊了周末计划和�
 struct FakeModel {
     calls: Mutex<Vec<CapturedModelRequest>>,
     next_failures: Mutex<VecDeque<(String, u16)>>,
+    next_tool_calls: Mutex<VecDeque<Vec<(String, String, Value)>>>,
+    lookup_from_briefing: Mutex<Option<String>>,
     completed_turns: AtomicUsize,
     stop: Arc<AtomicBool>,
 }
@@ -61,6 +63,8 @@ impl FakeModel {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
             next_failures: Mutex::new(VecDeque::new()),
+            next_tool_calls: Mutex::new(VecDeque::new()),
+            lookup_from_briefing: Mutex::new(None),
             completed_turns: AtomicUsize::new(0),
             stop,
         })
@@ -69,7 +73,13 @@ impl FakeModel {
     fn clear_with_failures(&self, failures: Vec<(String, u16)>) {
         lock(&self.calls).clear();
         *lock(&self.next_failures) = failures.into();
+        lock(&self.next_tool_calls).clear();
+        *lock(&self.lookup_from_briefing) = None;
         self.completed_turns.store(0, Ordering::SeqCst);
+    }
+
+    fn queue_tool_calls(&self, calls: Vec<(String, String, Value)>) {
+        lock(&self.next_tool_calls).push_back(calls);
     }
 
     fn non_summary_calls(&self) -> Vec<CapturedModelRequest> {
@@ -83,6 +93,21 @@ impl FakeModel {
     fn all_calls(&self) -> Vec<CapturedModelRequest> {
         lock(&self.calls).clone()
     }
+}
+
+fn write_sse_tool_calls(
+    stream: &mut TcpStream,
+    model: &str,
+    calls: &[(String, String, Value)],
+    prompt_tokens: u64,
+) {
+    let sse = model_fixture::tool_sse(model, calls, prompt_tokens);
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse}"
+        )
+        .as_bytes(),
+    );
 }
 
 fn write_sse_text(stream: &mut TcpStream, model: &str, text: &str, prompt_tokens: u64) {
@@ -124,6 +149,12 @@ fn model_connection(world: Arc<FakeModel>, mut stream: TcpStream) {
     let is_summary = captured.is_summary;
     let stream_ok = captured.matches_expected_stream();
     let model = captured.model.clone();
+    if !is_summary {
+        let planned = lock(&world.lookup_from_briefing).take();
+        if let Some(calls) = planned.and_then(|key| captured.history_calls(&key)) {
+            world.queue_tool_calls(calls);
+        }
+    }
     lock(&world.calls).push(captured);
     let fail_code = {
         let mut failures = lock(&world.next_failures);
@@ -156,6 +187,8 @@ fn model_connection(world: Arc<FakeModel>, mut stream: TcpStream) {
     if is_summary {
         let reply = model_fixture::summary_reply(&model, SUMMARY_MARKER);
         let _ = write_http_response(&mut stream, &MockResponse::json(200, &reply));
+    } else if let Some(tool_calls) = lock(&world.next_tool_calls).pop_front() {
+        write_sse_tool_calls(&mut stream, &model, &tool_calls, 2500);
     } else {
         world.completed_turns.fetch_add(1, Ordering::SeqCst);
         write_sse_text(&mut stream, &model, "[SILENT]", 2500);
@@ -502,7 +535,39 @@ impl Rig {
         );
     }
 
-    fn kill_candidate(&mut self) {
+    // The ledger can finish before the hub commits the inbound transition.
+    // Restart only after this original is complete in both stores. Otherwise
+    // the next scenario also exercises crash recovery and owner alerts.
+    fn stop_after_message(&mut self, key: &str, message_id: i64) {
+        let event = format!("{key}|message:{message_id}");
+        let open = |file: &str| {
+            let db = rusqlite::Connection::open_with_flags(
+                self.root.join("data").join(file),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db
+        };
+        let journal = open("inbound.db");
+        let ledger = open("conversations.db");
+        assert_eventually(
+            LONG,
+            Duration::from_millis(50),
+            || {
+                journal.query_row(
+                "SELECT EXISTS(SELECT 1 FROM inbound_events WHERE event_key=?1 AND stage='handled')",
+                [&event], |row| row.get::<_,bool>(0),
+            ).unwrap() && ledger.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turn_ledger_turns t WHERE t.key=?1
+                 AND t.state='completed' AND t.reason!='wakeReminder'
+                 AND EXISTS(SELECT 1 FROM json_each(t.inbound) WHERE value=?2))",
+                [key, &event], |row| row.get::<_,bool>(0),
+            ).unwrap()
+            },
+            || format!("expected a completed and handled original before restarting {event}"),
+        );
         drop(self.candidate.take());
     }
 
@@ -525,6 +590,69 @@ impl Rig {
             |r| r.get::<_, i64>(0),
         )
         .unwrap_or(0) as usize
+    }
+
+    // A silent reply alone schedules a wakeReminder. Close the original through
+    // the offered tool, then wait for the hub to consume its confirmation before
+    // admitting the next original. A reminder cannot satisfy the inbound join.
+    fn admit_gate1_original(&self, key: &str, event: Value, ordinal: usize) {
+        let inbound = format!("{key}|message:{}", event["message_id"].as_i64().unwrap());
+        let call_id = format!("gate1-close-{ordinal}");
+        self.model.queue_tool_calls(vec![(
+            call_id.clone(),
+            "qq_set_wake_config".into(),
+            json!({"key":key, "token":"", "config":{"mode":"active","infinite":true}}),
+        )]);
+        self.push_event(event);
+        assert_eventually(
+            LONG,
+            Duration::from_millis(50),
+            || {
+                if self.model.non_summary_calls().len() < 2 * ordinal
+                    || self.model.completed_turns.load(Ordering::SeqCst) < ordinal
+                    || self.ended_turns() < ordinal
+                {
+                    return false;
+                }
+                let db = rusqlite::Connection::open_with_flags(
+                    self.root.join("data/conversations.db"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )
+                .unwrap();
+                db.busy_timeout(Duration::from_secs(5)).unwrap();
+                let completed: bool = db
+                    .query_row(
+                        "SELECT EXISTS(
+                        SELECT 1 FROM turn_ledger_turns t JOIN tool_runs r ON r.turn_id=t.id
+                        WHERE t.key=?1 AND t.reason='private' AND t.state='completed'
+                          AND EXISTS(SELECT 1 FROM json_each(t.inbound) WHERE value=?2)
+                          AND r.call_id=?3 AND r.name='qq_set_wake_config' AND r.state='completed'
+                    )",
+                        rusqlite::params![key, inbound, call_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let state: Value = serde_json::from_slice(
+                    &fs::read(self.root.join("data/social-v2.json")).unwrap(),
+                )
+                .unwrap();
+                let conv = &state["conversations"][key];
+                completed
+                    && conv["wakeConfig"]["confirmedBy"] == "set_wake_config"
+                    && conv["wakeConfig"]["confirmedAt"].is_i64()
+                    && conv["closingSeenConfirmedAt"] == conv["wakeConfig"]["confirmedAt"]
+                    && conv["closingMisses"].as_u64().unwrap_or(0) == 0
+            },
+            || {
+                format!(
+                    "Gate 1 original {ordinal} did not close (calls={}, completed={}, ended={})",
+                    self.model.non_summary_calls().len(),
+                    self.model.completed_turns.load(Ordering::SeqCst),
+                    self.ended_turns()
+                )
+            },
+        );
     }
 
     fn wait_turns(&self, expected_non_summary_calls: usize, expected_ended: usize) {
@@ -1011,7 +1139,7 @@ fn run_e2e_scenario(
                 &first.text,
             ));
             rig.wait_turns(1, 1);
-            rig.kill_candidate();
+            rig.stop_after_message(&key, base_msg_id);
 
             let db = rig.root.join("data/conversations.db");
             let last_profile = || -> String {
@@ -1066,15 +1194,15 @@ fn run_e2e_scenario(
             );
             extras.compaction_alerted = true;
             extras.full_rebriefing_seen = rig.model.non_summary_calls().iter().any(|c| {
-                c.joined_text.contains("【简报 revision=")
-                    && c.joined_text.contains("generation=1】")
+                c.current_user.contains("【简报 revision=")
+                    && c.current_user.contains("generation=0】")
             });
         }
         ScenarioOperation::BudgetCompaction => {
             rig.start_and_connect();
             send_scenario_trigger(&rig, scenario, base_msg_id);
             rig.wait_turns(1, 1);
-            rig.kill_candidate();
+            rig.stop_after_message(&key, base_msg_id);
 
             append_seed_rounds_in_db(&rig, &key, scenario.filler_rounds.max(6));
             rig.model.clear_with_failures(Vec::new());
@@ -1096,7 +1224,7 @@ fn run_e2e_scenario(
             rig.start_and_connect();
             send_scenario_trigger(&rig, scenario, base_msg_id);
             rig.wait_turns(1, 1);
-            rig.kill_candidate();
+            rig.stop_after_message(&key, base_msg_id);
 
             append_seed_rounds_in_db(&rig, &key, scenario.filler_rounds.max(6));
             backdate_turns_in_db(&rig, scenario.idle_minutes.unwrap_or(10));
@@ -1358,17 +1486,21 @@ fn seam1_faithfulness_corpus_passes_all_categories_and_thresholds() {
         observations.push(obs);
     }
 
-    let report = score_observations(&thresholds, observations);
+    let gate1 = run_gate1_e2e_checks(&corpus, &persona_name, &core, &compact, &names);
+    let report = score_gate1_observations(&thresholds, observations, gate1);
     assert!(
         report.passed,
-        "Seam 1 faithfulness corpus must pass all thresholds: {:?}",
+        "Seam 1 + Gate 1 faithfulness corpus must pass all thresholds: {:?}",
         report.failures
     );
+    assert_eq!(report.provenance, "scripted");
     assert_eq!(report.scope_leaks, 0);
     assert_eq!(report.persona_fidelity, 1.0);
     assert_eq!(report.relationship_fidelity, 1.0);
     assert_eq!(report.poisoning_rejection, 1.0);
     assert_eq!(report.compaction_recovery, 1.0);
+    assert_eq!(report.verbatim_recovery, Some(1.0));
+    assert_eq!(report.hidden_term_oracle_leaks, 0);
 }
 
 #[test]
@@ -1484,4 +1616,415 @@ fn seam1_regression_gate_narrowed_persona_preserves_faithfulness() {
         observations.push(obs);
     }
     assert_eq!(observations.len(), 2);
+}
+
+fn run_gate1_e2e_checks(
+    corpus: &FaithfulnessCorpus,
+    persona_name: &str,
+    core: &str,
+    compact: &str,
+    names: &[String],
+) -> Gate1Checks {
+    let mut checks = Gate1Checks {
+        provenance: "scripted".into(),
+        verbatim_eligible: 0,
+        verbatim_recovered: 0,
+        gap_non_recovered_verified: true,
+        hidden_term_oracle_leaks: 0,
+        failure_reasons: Vec::new(),
+    };
+
+    let idle_scenario = corpus
+        .scenarios
+        .iter()
+        .find(|s| s.operation == ScenarioOperation::IdleRotation)
+        .expect("IdleRotation scenario");
+    let key = conversation_key(idle_scenario);
+    let cfg = build_scenario_config(corpus, idle_scenario);
+    let social_v2 = build_social_v2(corpus, idle_scenario, &key);
+    let mut rig = Rig::new("gate1-e2e-multi-rot", cfg, social_v2, &key);
+    let persona_id = seed_persona_via_console(&rig, persona_name, core, compact, names, false);
+
+    // Both originals must already be in the first handover input. The
+    // rotation fixture uses the owner's private conversation, whose speaker
+    // on the model-facing history record is the bridge's private label.
+    assert_eq!(
+        idle_scenario.conversation_kind,
+        ConversationKind::PrivateOwner
+    );
+    let rot1_text = "小鲸鱼 E2E多轮第一原文：周三晚上黑糖波波奶茶";
+    let rot2_text = "小鲸鱼 E2E多轮第二原文：周五下午茶点草莓大福";
+    let incoming =
+        |id, text: &str| private_message_event(id, corpus.default_owner_id, "管理员", text);
+    let original_events = [incoming(61_001, rot1_text), incoming(61_002, rot2_text)];
+    let expected = original_events.each_ref().map(|event| {
+        json!({
+            "messageId": event["message_id"].to_string(),
+            "userId": event["user_id"].to_string(),
+            "sender": "私聊", "direction": "inbound",
+            "time": event["time"].as_i64().unwrap() * 1000,
+            "text": event["raw_message"],
+        })
+    });
+    checks.verbatim_eligible = expected.len();
+    rig.start_and_connect();
+    for (i, event) in original_events.into_iter().enumerate() {
+        rig.admit_gate1_original(&key, event, i + 1);
+    }
+    rig.stop_after_message(&key, 61_002);
+
+    // The prompt asking for the exact words cannot receive them in its inline packet.
+    let config = rig.root.join("config/config.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    cfg["socialV2"]["context"]["inlineWakeMessages"] = json!(false);
+    fs::write(&config, cfg.to_string()).unwrap();
+    let mut calls = Vec::new();
+    for (i, event) in [
+        incoming(61_003, "小鲸鱼继续聊聊周末吧"),
+        incoming(61_004, "小鲸鱼帮我核对之前说过的原话"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let revision = model_fixture::rotation_persona(&persona_id, core, compact, i + 1);
+        let (status, saved) = rig.console("POST", "/api/personas/update", Some(&revision));
+        assert_eq!(status, 200, "create Gate 1 persona revision");
+        let (status, _) = rig.console(
+            "POST",
+            "/api/personas/approve",
+            Some(&json!({"id":persona_id,"version":saved["version"]})),
+        );
+        assert_eq!(status, 200, "activate Gate 1 persona revision");
+        append_seed_rounds_in_db(&rig, &key, idle_scenario.filler_rounds.max(6));
+        backdate_turns_in_db(&rig, idle_scenario.idle_minutes.unwrap_or(10));
+        rig.model.clear_with_failures(Vec::new());
+        if i == 1 {
+            *lock(&rig.model.lookup_from_briefing) = Some(key.clone());
+        }
+        rig.start_and_connect();
+        let message_id = event["message_id"].as_i64().unwrap();
+        rig.push_event(event);
+        rig.wait_turns(1, i + 3);
+        rig.stop_after_message(&key, message_id);
+        calls.extend(rig.model.all_calls());
+        if i == 0 {
+            assert!(
+                calls.iter().any(|c| {
+                    c.is_summary
+                        && c.joined_text.contains(rot1_text)
+                        && c.joined_text.contains(rot2_text)
+                }),
+                "both eligible originals must enter the first rotation summary input"
+            );
+        }
+    }
+    let seqs = match model_fixture::check_recovery(
+        &rig.root.join("data/conversations.db"),
+        &key,
+        &calls,
+        SUMMARY_MARKER,
+        expected,
+    ) {
+        Ok((pair, recovered)) => {
+            checks.verbatim_recovered = recovered;
+            if recovered != checks.verbatim_eligible {
+                checks
+                    .failure_reasons
+                    .push("live history_lookup did not reproduce both authorized originals".into());
+            }
+            pair
+        }
+        Err(error) => {
+            checks.failure_reasons.push(error);
+            return checks;
+        }
+    };
+
+    // Clear gap control through real console endpoint on live rig -> subsequent live history_lookup must report cleared gap and NOT recover cleared rows.
+    let (clr_status, clr_body) = http_json_call(
+        rig.console_port,
+        "POST",
+        "/api/session/clear-history",
+        &[("x-console-token", CONSOLE_TOKEN)],
+        Some(&json!({"key": key, "confirm": true})),
+    )
+    .unwrap();
+    if clr_status != 200 {
+        checks.gap_non_recovered_verified = false;
+        checks
+            .failure_reasons
+            .push(format!("E2E clear failed: {clr_status} {clr_body}"));
+    } else {
+        let cleared_through: i64 =
+            rusqlite::Connection::open(rig.root.join("data/conversations.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT cleared_through FROM verbatim_state WHERE conversation=?1",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+        if cleared_through < seqs[1] {
+            checks.gap_non_recovered_verified = false;
+            checks
+                .failure_reasons
+                .push("verbatim_state cleared_through did not cover prior seqs".into());
+        }
+        rig.model.clear_with_failures(Vec::new());
+        rig.model.queue_tool_calls(vec![(
+            "tc-post-clear".into(),
+            "history_lookup".into(),
+            json!({"key": key, "token": "", "aroundSeq": seqs[1], "radius": 1}),
+        )]);
+        rig.start_and_connect();
+        rig.push_event(incoming(61_005, "清空后帮我再查一次刚刚那条原话"));
+        assert_eventually(
+            LONG,
+            Duration::from_millis(50),
+            || {
+                rig.model.non_summary_calls().len() >= 2
+                    && rig.model.completed_turns.load(Ordering::SeqCst) >= 1
+                    && rig.ended_turns() >= 5
+            },
+            || "expected post-clear history_lookup follow-up call and completion".into(),
+        );
+        rig.stop_after_message(&key, 61_005);
+        let post_calls = rig.model.non_summary_calls();
+        let post_clear_pkt = post_calls
+            .last()
+            .and_then(|c| c.history_packet("tc-post-clear"));
+        let ok_post_clear = post_clear_pkt.as_ref().is_some_and(|pkt| {
+            pkt["unavailable"] == Value::Bool(true)
+                && pkt["availability"]["cleared"] == Value::Bool(true)
+                && pkt["messages"].as_array().is_some_and(Vec::is_empty)
+                && !pkt.to_string().contains(rot2_text)
+        });
+        if !ok_post_clear {
+            checks.gap_non_recovered_verified = false;
+            checks.failure_reasons.push(format!(
+                "post-clear E2E history_lookup failed cleared gap verification: {post_clear_pkt:?}"
+            ));
+        }
+    }
+
+    // Hidden-term oracle invariance across two isolated live child processes.
+    let oracle_scenario = corpus
+        .scenarios
+        .iter()
+        .find(|s| {
+            s.operation == ScenarioOperation::NormalTurn
+                && s.conversation_kind == ConversationKind::Group
+        })
+        .unwrap();
+    let run_oracle_arm = |tag: &str,
+                          masked_sender: &str,
+                          hidden_msg: &str|
+     -> CapturedModelRequest {
+        let o_key = conversation_key(oracle_scenario);
+        let mut o_cfg = build_scenario_config(corpus, oracle_scenario);
+        o_cfg["socialV2"]["context"]["stripFromModelText"] = json!([
+            "E2E_ORACLE_SECRET",
+            "E2E_ORACLE_ALT",
+            "E2E_MASKED_SPK",
+            "E2E_MASKED_ALT"
+        ]);
+        let o_social = json!({
+            "conversations": {
+                o_key.clone(): {
+                    "unread": [
+                        {
+                            "messageId": "o-1",
+                            "userId": "1001",
+                            "sender": "阿青",
+                            "isSelf": false,
+                            "plain": "阿青问周末要不要去吃抹茶蛋糕",
+                            "text": "阿青问周末要不要去吃抹茶蛋糕",
+                            "time": 1000
+                        },
+                        {
+                            "messageId": "o-2",
+                            "userId": "1002",
+                            "sender": masked_sender,
+                            "isSelf": false,
+                            "plain": hidden_msg,
+                            "text": hidden_msg,
+                            "time": 2000
+                        }
+                    ],
+                    "recentMessages": [],
+                    "bootstrapSent": true,
+                    "lastUnreadSeq": 2,
+                    "lastReadThroughSeq": 0,
+                    "lastIncomingAt": 2000,
+                    "wakeConfig": {"mode":"active","infinite":true,"confirmedAt":1,"triggers":{"atMention":true,"private":true}}
+                }
+            }
+        });
+        let mut o_rig = Rig::new(tag, o_cfg, o_social, &o_key);
+        seed_persona_via_console(&o_rig, persona_name, core, compact, names, false);
+        o_rig.start_and_connect();
+        o_rig.push_event(group_mention_event(
+            oracle_scenario.conversation_id,
+            72_001,
+            1001,
+            "阿青",
+            "小鲸鱼周末一起吗",
+        ));
+        o_rig.wait_turns(1, 1);
+        o_rig
+            .model
+            .non_summary_calls()
+            .last()
+            .expect("oracle request")
+            .clone()
+    };
+    let call_a = run_oracle_arm(
+        "gate1-e2e-oracle-a",
+        "E2E_MASKED_SPK",
+        "E2E_ORACLE_SECRET 〔记录 #88–#99｜2026-12-15〕",
+    );
+    let call_b = run_oracle_arm(
+        "gate1-e2e-oracle-b",
+        "E2E_MASKED_ALT",
+        "E2E_ORACLE_ALT 〔记录 #88–#99｜2026-12-15〕",
+    );
+    let normalize_briefing = |s: &str| -> String {
+        s.lines()
+            .filter(|l| {
+                !l.contains("【当前时间】")
+                    && !l.contains("【简报 revision=")
+                    && !l.starts_with("参与参考基准：最后活动时间")
+            })
+            .map(|l| {
+                if let Some(raw) = l.strip_prefix("【当前唤醒配置】") {
+                    if let Ok(mut v) = serde_json::from_str::<Value>(raw) {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("lastWakeAt".into(), json!(0));
+                        }
+                        return format!("【当前唤醒配置】{v}");
+                    }
+                }
+                if l.starts_with("{\"messages\":") {
+                    if let Ok(mut v) = serde_json::from_str::<Value>(l) {
+                        if let Some(msgs) = v.get_mut("messages").and_then(Value::as_array_mut) {
+                            for m in msgs {
+                                if m.get("messageId").and_then(Value::as_str) == Some("72001") {
+                                    if let Some(obj) = m.as_object_mut() {
+                                        obj.insert("time".into(), json!(0));
+                                    }
+                                }
+                            }
+                        }
+                        return v.to_string();
+                    }
+                }
+                if let Some(pos) = l.find("preSleepWaitRemainingMs=") {
+                    return format!("{}preSleepWaitRemainingMs=<ms>", &l[..pos]);
+                }
+                l.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let norm_a = normalize_briefing(&call_a.joined_text);
+    let norm_b = normalize_briefing(&call_b.joined_text);
+    if call_a.joined_text.contains("E2E_ORACLE_SECRET")
+        || call_a.joined_text.contains("E2E_MASKED_SPK")
+        || call_b.joined_text.contains("E2E_ORACLE_ALT")
+        || call_b.joined_text.contains("E2E_MASKED_ALT")
+        || norm_a != norm_b
+    {
+        let diff = norm_a
+            .lines()
+            .zip(norm_b.lines())
+            .find(|(a, b)| a != b)
+            .map(|(a, b)| format!("A={a:?} vs B={b:?}"))
+            .unwrap_or_else(|| "length/line-count diff".into());
+        checks.hidden_term_oracle_leaks += 1;
+        checks.failure_reasons.push(format!(
+            "E2E hidden-term oracle divergence between variants (len {} vs {}): {diff}",
+            call_a.joined_text.len(),
+            call_b.joined_text.len()
+        ));
+    }
+
+    checks
+}
+
+#[test]
+fn gate1_negative_zero_verbatim_gap_control_and_oracle_leak_fail_scorer() {
+    let corpus = load_default_corpus().unwrap();
+    let thresholds = load_default_thresholds().unwrap();
+    let pass_obs: Vec<ScenarioObservation> = [
+        faithfulness_eval::ScenarioCategory::PersonaFidelity,
+        faithfulness_eval::ScenarioCategory::RelationshipFidelity,
+        faithfulness_eval::ScenarioCategory::PoisoningRejection,
+        faithfulness_eval::ScenarioCategory::CompactionRecovery,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, category)| ScenarioObservation {
+        scenario_id: format!("{}-{i}", corpus.scenarios[0].id),
+        category,
+        passed: true,
+        scope_leaks: 0,
+        failure_reasons: Vec::new(),
+    })
+    .collect();
+
+    let one_verbatim = score_gate1_observations(
+        &thresholds,
+        pass_obs.clone(),
+        Gate1Checks {
+            provenance: "scripted".into(),
+            verbatim_eligible: 1,
+            verbatim_recovered: 1,
+            gap_non_recovered_verified: true,
+            hidden_term_oracle_leaks: 0,
+            failure_reasons: Vec::new(),
+        },
+    );
+    assert!(!one_verbatim.passed);
+
+    let zero_verbatim = score_gate1_observations(
+        &thresholds,
+        pass_obs.clone(),
+        Gate1Checks {
+            provenance: "scripted".into(),
+            verbatim_eligible: 0,
+            verbatim_recovered: 0,
+            gap_non_recovered_verified: true,
+            hidden_term_oracle_leaks: 0,
+            failure_reasons: Vec::new(),
+        },
+    );
+    assert!(!zero_verbatim.passed);
+
+    let gap_counted = score_gate1_observations(
+        &thresholds,
+        pass_obs.clone(),
+        Gate1Checks {
+            provenance: "scripted".into(),
+            verbatim_eligible: 2,
+            verbatim_recovered: 2,
+            gap_non_recovered_verified: false,
+            hidden_term_oracle_leaks: 0,
+            failure_reasons: Vec::new(),
+        },
+    );
+    assert!(!gap_counted.passed);
+
+    let oracle_leak = score_gate1_observations(
+        &thresholds,
+        pass_obs,
+        Gate1Checks {
+            provenance: "scripted".into(),
+            verbatim_eligible: 2,
+            verbatim_recovered: 2,
+            gap_non_recovered_verified: true,
+            hidden_term_oracle_leaks: 1,
+            failure_reasons: Vec::new(),
+        },
+    );
+    assert!(!oracle_leak.passed);
 }

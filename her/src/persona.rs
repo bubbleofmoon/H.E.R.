@@ -864,13 +864,17 @@ fn clear_switched_drop_names(
 
 /// The active assignment and approved identity used to detect a new briefing generation.
 pub(crate) fn briefing_identity(context: &RuntimeContext, key: &str) -> Option<String> {
-    use sha2::{Digest, Sha256};
-
     let doc = load(context).ok()?;
     let id = effective_id(&doc, key)?;
     let version = active(doc["personas"].get(&id)?)?;
+    Some(approved_identity(&id, version))
+}
+
+// Fingerprint stored fields, before rendering trims the name and compact form.
+fn approved_identity(id: &str, version: &Value) -> String {
+    use sha2::{Digest, Sha256};
     let identity = json!([id, version["name"], version["core"], version["compact"]]);
-    Some(format!("{:x}", Sha256::digest(identity.to_string())))
+    format!("{:x}", Sha256::digest(identity.to_string()))
 }
 
 /// Literal owner-authored text from the conversation's current approved persona version.
@@ -932,6 +936,27 @@ pub(crate) fn lookup(context: &RuntimeContext, key: &str) -> PersonaLookup {
     if !applies(context) {
         return PersonaLookup::Unassigned;
     }
+    lookup_assigned(context, key, |_, _| {})
+}
+
+/// Capture generation, rendered identity and wake names from the same approved
+/// version. Publication still re-reads the library to catch assignment changes.
+pub(crate) fn briefing_persona(context: &RuntimeContext, key: &str) -> (Option<String>, PersonaLookup) {
+    if !applies(context) {
+        return (briefing_identity(context, key), PersonaLookup::Unassigned);
+    }
+    let mut identity = None;
+    let selected = lookup_assigned(context, key, |id, version| {
+        identity = Some(approved_identity(id, version));
+    });
+    (identity, selected)
+}
+
+fn lookup_assigned(
+    context: &RuntimeContext,
+    key: &str,
+    on_approved: impl FnOnce(&str, &Value),
+) -> PersonaLookup {
     let text = match context.read_optional_text(RuntimeArea::Data, FILE) {
         Ok(Some(text)) => text,
         Ok(None) => return PersonaLookup::Unassigned,
@@ -975,6 +1000,7 @@ pub(crate) fn lookup(context: &RuntimeContext, key: &str) -> PersonaLookup {
             reason: "assigned persona has no approved active version".to_string(),
         };
     };
+    on_approved(&id, found);
     let name = found["name"].as_str().unwrap_or("").trim().to_string();
     let core = found["core"].as_str().unwrap_or("").to_string();
     let compact = found["compact"]
@@ -993,6 +1019,7 @@ pub(crate) fn lookup(context: &RuntimeContext, key: &str) -> PersonaLookup {
 }
 
 /// Owner-approved compact persona text for `key`, or `None` when blank, unapproved, missing, or outside companion modes.
+#[cfg(test)]
 pub(crate) fn active_compact(context: &RuntimeContext, _cfg: &Value, key: &str) -> Option<String> {
     match lookup(context, key) {
         PersonaLookup::Active(persona) => persona.compact,
@@ -1462,6 +1489,17 @@ mod tests {
         assert_eq!(super::list(&context).unwrap()["default"], id);
     }
 
+    fn seed_delivered_briefing(context: &crate::runtime::RuntimeContext, mut record: Value) {
+        use crate::briefing_delivery::{delivered, hold, plan};
+
+        let wake = plan(&record);
+        assert!(wake.full);
+        assert!(hold(&mut record, &wake, "wake", "revision", &Default::default(), &[]));
+        record["fullSeq"] = json!(1);
+        assert!(delivered(&mut record, "wake", 1));
+        crate::harness::store::seed_completed_briefing(context, &record);
+    }
+
     #[test]
     fn rebrief_refuses_a_busy_inventory_without_waiting_under_the_social_gate() {
         let (root, context) = fixture("rebrief-busy");
@@ -1469,6 +1507,8 @@ mod tests {
         let epoch = crate::social_state::generation("fixture-epoch");
         let record = crate::briefing_delivery::fresh("group:1", &epoch);
         crate::harness::store::seed_completed_briefing(&context, &record);
+        assert!(!super::rebrief(&context, "group:1").unwrap());
+        seed_delivered_briefing(&context, record);
         let db = rusqlite::Connection::open(root.0.join("data/conversations.db")).unwrap();
         db.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE").unwrap();
         let start = std::time::Instant::now();
@@ -1487,10 +1527,8 @@ mod tests {
         let id = new_id(super::create(&context, &json!({"name": "甲", "core": "核心。"}), open()).unwrap());
         super::approve(&context, &json!({"id": id, "version": 1}), open()).unwrap();
         let epoch = crate::social_state::generation("fixture-epoch");
-        let mut record = crate::briefing_delivery::fresh("group:1", &epoch);
-        record["installed"] = json!({"generation":0});
-        record["fullSeq"] = json!(1);
-        crate::harness::store::seed_completed_briefing(&context, &record);
+        let record = crate::briefing_delivery::fresh("group:1", &epoch);
+        seed_delivered_briefing(&context, record);
         // The social gate stays busy longer than a re-brief waits: the assignment is saved, its re-brief fails.
         let held = crate::social_state::acquire_gate(&context).unwrap();
         let first = super::assign(&context, &json!({"default": id}), open()).unwrap();

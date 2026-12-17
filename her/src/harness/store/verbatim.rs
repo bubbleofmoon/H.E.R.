@@ -71,13 +71,55 @@ pub(crate) struct Credentials {
 
 impl Credentials {
     pub(crate) fn load(context: &RuntimeContext) -> Result<Self, String> {
-        let cfg = context.load_config_document().map_err(|_| STORAGE_ERROR)?;
-        let (mut secrets, retired) = crate::settings::route_redaction_material(context)?;
-        let doc = ConversationState::for_runtime(context)
-            .read_optional_document()
-            .map_err(|_| STORAGE_ERROR)?;
+        Self::load_with_material(context, None, None)
+    }
+
+    /// Deadline-bounded variant of [`Credentials::load`] using `route_redaction_material_within`.
+    pub(crate) fn load_within(
+        context: &RuntimeContext,
+        deadline: std::time::Instant,
+        social: Option<&crate::conversation_state::SocialDocument>,
+    ) -> Result<Self, String> {
+        Self::load_with_material(&context.without_read_retries(), Some(deadline), social)
+    }
+
+    fn load_with_material(
+        context: &RuntimeContext,
+        deadline: Option<std::time::Instant>,
+        social: Option<&crate::conversation_state::SocialDocument>,
+    ) -> Result<Self, String> {
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".to_string());
+        }
+        let cfg = match deadline {
+            Some(dl) => context.load_config_document_within(dl),
+            None => context.load_config_document(),
+        }
+        .map_err(|_| STORAGE_ERROR)?;
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".to_string());
+        }
+        let (mut secrets, retired) = match deadline {
+            Some(dl) => crate::settings::route_redaction_material_within(context, dl)?,
+            None => crate::settings::route_redaction_material(context)?,
+        };
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".to_string());
+        }
+        let loaded;
+        let doc = if let Some(social) = social {
+            social
+        } else {
+            loaded = ConversationState::for_runtime(context)
+                .read_optional_document()
+                .map_err(|_| STORAGE_ERROR)?;
+            &loaded
+        };
         doc.session_generations()?;
         secrets.extend(doc.active_tokens());
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".to_string());
+        }
         if let Some(file) =
             context.read_optional_text(crate::runtime::RuntimeArea::Data, "console-token")?
         {
@@ -96,12 +138,49 @@ impl Credentials {
         &self.known
     }
 
+    fn protected_ranges(&self, text: &str) -> Vec<(usize, usize)> {
+        // Either an active or retired credential can be a prefix of the
+        // other. Both matches must refer to the original bytes.
+        let mut ranges = crate::pipeline::sensitive_ranges(text, &self.known);
+        ranges.extend(crate::harness::routes::retired_credential_ranges(
+            text,
+            &self.retired,
+            None,
+        ));
+        ranges
+    }
+
     pub(crate) fn mask(&self, text: &str) -> String {
-        let text = crate::harness::routes::redact_credentials_and_hashes(text, &[], &self.retired);
-        crate::activity::mask_log_text(
-            &crate::pipeline::redact_sensitive_text(&text, &self.known),
-            &self.known,
-        )
+        let masked = crate::activity::mask_ranges(text, self.protected_ranges(text), "***");
+        crate::activity::mask_log_text(&masked, &self.known)
+    }
+
+    /// Either substitution can break the other one's literal. If the two
+    /// orders disagree, merge all protected spans on the original field.
+    pub(crate) fn mask_for_view(&self, text: &str, view: &Value) -> String {
+        let masked = self.mask(text);
+        if masked == text {
+            return masked;
+        }
+        let filtered = crate::model_view::strip_from_model_text(text, view);
+        if filtered == text
+            || self.mask(&filtered) == crate::model_view::strip_from_model_text(&masked, view)
+        {
+            return masked;
+        }
+        let mut ranges = self.protected_ranges(text);
+        if crate::activity::mask_ranges(text, ranges.clone(), "***") != masked {
+            // Escaped JSON keys can change the source coordinates.
+            // An ambiguous field has no safe excerpt.
+            return crate::model_view::REDACTION.to_owned();
+        }
+        for item in crate::model_view::blacklist_literals(view) {
+            ranges.extend(
+                text.match_indices(item)
+                    .map(|(start, _)| (start, start + item.len())),
+            );
+        }
+        crate::activity::mask_ranges(text, ranges, "***")
     }
 
     fn label(&self, id: &str) -> String {

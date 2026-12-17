@@ -188,50 +188,77 @@ enum MemoryOpKind {
         key: String,
         id: i64,
     },
-    Preview {
-        key: String,
-        conv: Value,
-        cfg: Value,
-    },
     Index {
         key: String,
     },
 }
 
-/// Authorize and parse a `memory_*` tool action under `locks/social-v2.lock`, releasing the
-/// lock before returning so callers can subsequently lock a turn-scoped `MemoryStore` without
-/// holding it across `locks/social-v2.lock`.
+pub(crate) struct AuthorizedToolAction {
+    pub op: PreparedMemoryOp,
+    pub cfg: Value,
+    pub restore: Option<std::fs::File>,
+    pub deadline: std::time::Instant,
+}
+
+/// Release the social gate after authorization. Carry the same restore lease
+/// and owner configuration into the short-lived store used for execution.
 pub(crate) fn prepare_tool_action(
     context: &RuntimeContext,
     action: &str,
     args: &Value,
-    acquire_restore_gate: bool,
-) -> Result<PreparedMemoryOp, (u16, String)> {
-    let _restore_gate = if acquire_restore_gate {
-        Some(crate::restore::writer_gate_shared(context).map_err(|error| (503, error))?)
-    } else {
-        None
+    verify: impl FnOnce(&RuntimeContext, &Value, crate::config::Mode) -> Result<(), (u16, String)>,
+) -> Result<AuthorizedToolAction, (u16, String)> {
+    let context = &context.without_read_retries();
+    let deadline = std::time::Instant::now() + crate::conversation_state::SOCIAL_STATE_GATE_WAIT;
+    let unavailable = |reason: &str| (503, reason.to_string());
+    let (restore, gate, cfg, mode) = loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(unavailable("memory tool authorization timed out"));
+        }
+        if crate::restore::recovery_pending(context) {
+            return Err(unavailable(crate::restore::RECOVERY_REASON));
+        }
+        let mode = crate::social_state::mode_stamp_now(context).map_err(|e| (503, e.to_string()))?;
+        let (policy, cfg) = crate::conversation_state::PolicyRead::begin(context, deadline, || {
+            let raw = context.load_config_document_now(deadline, None).map_err(|error| {
+                unavailable(match error {
+                    crate::runtime::ConfigReadError::Unavailable(reason) => reason,
+                    crate::runtime::ConfigReadError::Invalid => "runtime config is invalid",
+                })
+            })?;
+            context.normalized_in_mode(&raw, Some(mode.mode)).map_err(unavailable)
+        })?;
+        let restore = crate::restore::writer_gate_shared_within(context, deadline).map_err(|e| (503, e))?;
+        if crate::restore::recovery_pending(context) {
+            return Err(unavailable(crate::restore::RECOVERY_REASON));
+        }
+        if let Some(gate) = policy.try_finish(context)? {
+            if crate::social_state::mode_stamp_now(context).map_err(|e| (503, e.to_string()))? == mode {
+                break (restore, gate, cfg, mode.mode);
+            }
+        }
     };
-    if crate::restore::recovery_pending(context) {
-        return Err((503, crate::restore::RECOVERY_REASON.into()));
-    }
-    let _gate = crate::conversation_state::acquire(context)?;
-    let fresh_cfg = action_config(context, action)?;
+    verify(context, &cfg, mode)?;
     let (body, headers) = normalize_tool_call(action, args);
     match parse_and_authorize(
         action,
         &headers,
         &HashMap::new(),
         &body,
-        &fresh_cfg,
+        &cfg,
         context,
         ConsoleCapability::Conversation,
         None,
         &mut None,
-        Some(&_gate),
+        Some(&gate),
     )? {
         Ok(_) => Err((404, format!("未知动作: {action}"))),
-        Err(op) => Ok(op),
+        Err(op) => Ok(AuthorizedToolAction {
+            op,
+            cfg,
+            restore,
+            deadline,
+        }),
     }
 }
 
@@ -246,7 +273,7 @@ pub(crate) fn execute_tool_action_with_store(
     if crate::restore::recovery_pending(context) {
         return Err((503, crate::restore::RECOVERY_REASON.into()));
     }
-    execute_memory_op(context, store, op)
+    execute_memory_op(store, op)
 }
 
 #[derive(Default)]
@@ -336,6 +363,413 @@ fn admin_token_ok(
     }
 }
 
+/// Only a freshly rendered, verified block may leave the scoped read.
+enum PreviewValidity {
+    Current(String),
+    Invalidated(u16, &'static str),
+    Unknown(&'static str),
+}
+
+// A hit's score and usage counters may differ between ranking and the scoped ID read.
+// Compare the original source even when two excerpts look alike after masking or clipping.
+fn same_preview_source(selected: &her_memory::Hit, current: &her_memory::Hit) -> bool {
+    selected.id == current.id
+        && selected.owner_id == current.owner_id
+        && selected.owner_type == current.owner_type
+        && selected.scope == current.scope
+        && selected.kind == current.kind
+        && selected.subject == current.subject
+        && selected.content == current.content
+        && selected.tags == current.tags
+        && selected.source == current.source
+        && selected.created_at == current.created_at
+        && selected.expires_at == current.expires_at
+        && selected.provenance_label() == current.provenance_label()
+        && selected.message_id == current.message_id
+        && selected.attributed_to == current.attributed_to
+}
+
+/// The caller owns the restore lease. All retryable reads have finished.
+fn classify_preview_validity(
+    context: &RuntimeContext,
+    key: &str,
+    view: &Value,
+    preview: &crate::briefing::PreviewRecallResult,
+    credentials: Option<&crate::harness::store::verbatim::Credentials>,
+    deadline: std::time::Instant,
+) -> PreviewValidity {
+    use PreviewValidity::{Current, Invalidated, Unknown};
+
+    if !preview.ok
+        || matches!(
+            preview.recall_path,
+            her_memory::RecallPath::SparseTimeout | her_memory::RecallPath::SparseUnavailable
+        )
+        || std::time::Instant::now() >= deadline
+    {
+        return Unknown("记忆预览未能核验当前库状态，请重试");
+    }
+    let empty =
+        preview.block.is_empty() && preview.recalled.is_empty() && preview.selected.is_empty();
+    let exists = match crate::memory::db_exists_for_runtime(context) {
+        Ok(exists) => exists,
+        Err(_) => return Unknown("无法核验记忆库状态，请重试"),
+    };
+    let Some(expected) = preview
+        .memory_incarnation
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    else {
+        return if empty && (!exists || view.pointer("/memory/enabled") == Some(&Value::Bool(false)))
+        {
+            Current(String::new())
+        } else {
+            Unknown("缺少预览库版本标识，无法核验当前性")
+        };
+    };
+    if !exists {
+        return Invalidated(409, "记忆库已在预览期间移除，请重试");
+    }
+    let Some(credentials) = credentials else {
+        return Unknown("无法核验记忆预览凭据，请重试");
+    };
+    let Ok(store) = crate::memory::open_preview_under_gate(context, view, deadline) else {
+        return Unknown("无法只读核验记忆库，请重试");
+    };
+    // Incarnation, grant membership, sources and directory must describe one SQLite snapshot.
+    let checked = crate::memory::run_sql_within(store.conn(), deadline, || {
+        let tx = store.conn().unchecked_transaction()?;
+        let reader = store.for_reader(key);
+        let incarnation = store.incarnation()?;
+        let now = crate::prompt::now_ms();
+        let rows = reader.visible_hits_by_ids_within(&preview.recalled, now, Some(deadline))?;
+        let hint = crate::memory::index_hint_within(&reader, &[], 8, now, Some(deadline))?;
+        tx.rollback()?;
+        Ok::<_, rusqlite::Error>((incarnation, rows, hint))
+    });
+    drop(store);
+    let Ok(Ok((incarnation, rows, hint))) = checked else {
+        return Unknown("核验预览来源或索引失败，请重试");
+    };
+    if incarnation != expected {
+        return Invalidated(409, "记忆库已在预览期间更换，请重试");
+    }
+    if rows.len() != preview.selected.len()
+        || !preview
+            .selected
+            .iter()
+            .zip(&rows)
+            .all(|(a, b)| same_preview_source(a, b))
+    {
+        return Invalidated(409, "预览中的记忆来源或可见范围已变更，请重试");
+    }
+    let rendered = preview
+        .material_fit
+        .render_masked(&rows, (hint.0, &hint.1), view, |text| {
+            credentials.mask_for_view(text, view)
+        });
+    if rendered.recalled != preview.recalled || rendered.block != preview.block {
+        return Invalidated(409, "预览中的记忆内容或索引已变更，请重试");
+    }
+    Current(rendered.block)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_PREVIEW_SELECTION: std::cell::Cell<Option<Box<dyn FnOnce() + Send>>> =
+        const { std::cell::Cell::new(None) };
+    static AFTER_PREVIEW_RECALL_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_PREVIEW_PUBLICATION: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn action_parameters(query: &HashMap<String, String>, body: &str) -> Result<Value, (u16, String)> {
+    // JS 的写法：POST 读 body、其它方法用 query 参数。两边都合进来，body 优先。
+    let mut merged = serde_json::Map::new();
+    for (k, v) in query {
+        merged.insert(k.clone(), json!(v));
+    }
+    if let Value::Object(o) = crate::console::parse_object_body(body)? {
+        for (k, v) in o {
+            merged.insert(k, v);
+        }
+    }
+    Ok(Value::Object(merged))
+}
+
+fn check_capability(
+    action: &str,
+    context: &RuntimeContext,
+    cfg: &Value,
+    capability: &ConsoleCapability,
+) -> Result<bool, (u16, String)> {
+    Ok(match capability {
+        ConsoleCapability::Conversation => {
+            action == "archive"
+                && matches!(
+                    context.console_authority,
+                    Some(ConsoleAuthority::Browser { .. })
+                )
+        }
+        ConsoleCapability::Configured(digest) => {
+            let expected = cfg["consoleToken"].as_str().unwrap_or("").trim();
+            if expected.is_empty() || !digests_equal(digest, &credential_digest(expected)) {
+                return Err((401, "console credential was revoked".into()));
+            }
+            true
+        }
+        ConsoleCapability::Desktop(proof) => {
+            proof.recheck(context, cfg)?;
+            true
+        }
+    })
+}
+
+fn preview_view(
+    context: &RuntimeContext,
+    key: &str,
+    deadline: std::time::Instant,
+) -> Result<(authority::ModeStamp, Value), (u16, String)> {
+    let unavailable = || (503, "无法核验记忆预览配置，请重试".to_string());
+    if std::time::Instant::now() >= deadline || crate::restore::recovery_pending(context) {
+        return Err(unavailable());
+    }
+    let raw = context
+        .load_config_document_within(deadline)
+        .map_err(|_| unavailable())?;
+    let mode = authority::mode_stamp_now(context).map_err(|_| unavailable())?;
+    if !mode.mode.is_companion() {
+        return Err((403, "当前模式不支持记忆预览".into()));
+    }
+    let cfg = context
+        .normalized_in_mode(&raw, Some(mode.mode))
+        .map_err(|_| unavailable())?;
+    if !authority::scope_admitted(&cfg, mode.mode, key) {
+        return Err((403, "当前会话无权预览记忆".into()));
+    }
+    let view =
+        crate::model_view::with_blacklist_checked(context, &cfg).map_err(|_| unavailable())?;
+    Ok((mode, view))
+}
+
+// A filesystem open can outlast SQLite's deadline. Isolate only the
+// optional selection. Publication remains on the request thread and still
+// revalidates the live reader. Neither side waits while holding a store.
+static PREVIEW_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+fn select_preview(
+    context: &RuntimeContext,
+    view: &Value,
+    conv: &Value,
+    key: &str,
+    started: std::time::Instant,
+) -> Result<crate::briefing::PreviewRecallResult, (u16, String)> {
+    use std::time::{Duration, Instant};
+    let deadline = started + crate::briefing::WAKE_RECALL_BUDGET - Duration::from_millis(25);
+    let unavailable = || (503, "记忆预览暂时不可用，请重试".to_owned());
+    if Instant::now() >= deadline {
+        return Err(unavailable());
+    }
+    let permit = PREVIEW_READS.try_acquire().map_err(|_| unavailable())?;
+    let (context, view, conv, key) = (context.clone(), view.clone(), conv.clone(), key.to_owned());
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    #[cfg(test)]
+    let before = BEFORE_PREVIEW_SELECTION.take();
+    std::thread::Builder::new()
+        .name("memory-preview".into())
+        .spawn(move || {
+            let _permit = permit;
+            #[cfg(test)]
+            if let Some(select) = before {
+                select();
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            let selected = crate::briefing::preview_recall(&context, &view, &conv, &key, started);
+            // The one-shot receiver may have gone away at its deadline.
+            let _ = send.send(selected);
+        })
+        .map_err(|_| unavailable())?;
+    receive_preview(receive, deadline).ok_or_else(unavailable)
+}
+
+fn receive_preview(
+    receive: std::sync::mpsc::Receiver<crate::briefing::PreviewRecallResult>,
+    deadline: std::time::Instant,
+) -> Option<crate::briefing::PreviewRecallResult> {
+    use std::time::Instant;
+    let preview = receive.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?;
+    // A ready message wins even with a zero timeout. A delayed caller
+    // may publish only a selection it received before the same cutoff.
+    (Instant::now() < deadline).then_some(preview)
+}
+
+fn handle_preview(
+    context: &RuntimeContext,
+    headers: &HashMap<String, String>,
+    query: &HashMap<String, String>,
+    body: &str,
+    capability: &ConsoleCapability,
+) -> Result<Value, (u16, String)> {
+    let started = std::time::Instant::now();
+    let context = &context.without_read_retries();
+    let return_deadline = started + crate::briefing::WAKE_RECALL_BUDGET;
+    // Leave time on the original clock to close readers and publish a response or failure.
+    let deadline = return_deadline - std::time::Duration::from_millis(10);
+    let args = action_parameters(query, body)?;
+    let key = args["key"].as_str().unwrap_or_default().trim();
+    if key.is_empty() {
+        return Err((400, "key 不能为空".into()));
+    }
+    let denied = || {
+        (
+            403,
+            "会话令牌校验失败（须附上该对话的专属 token）".to_string(),
+        )
+    };
+    let token = headers
+        .get("x-agent-token")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(denied)?;
+    let expired = || (503, "记忆预览超时，请重试".to_string());
+    let read_conversation = |view: &Value, social_deadline| {
+        if std::time::Instant::now() >= deadline {
+            return Err(expired());
+        }
+        check_capability("preview", context, view, capability)?;
+        let (conv, restore) = crate::conversation_state::ConversationState::for_runtime(context)
+            .read_preview(key, view, social_deadline)
+            .map_err(|(status, message)| (if status == 500 { 503 } else { status }, message))?;
+        let conv = conv
+            .filter(|conv| conv.matches_token(token))
+            .ok_or_else(denied)?;
+        Ok((conv.to_value(), restore))
+    };
+
+    let (mode, view) = preview_view(context, key, deadline)?;
+    let (conv, restore) = read_conversation(&view, deadline)?;
+    let memory_enabled = view.pointer("/memory/enabled") != Some(&Value::Bool(false));
+    let database_exists = || {
+        crate::memory::db_exists_for_runtime(context)
+            .map_err(|_| (503, "无法核验记忆库状态，请重试".to_string()))
+    };
+    let initially_absent = memory_enabled && !database_exists()?;
+    drop(restore);
+    let preview = select_preview(context, &view, &conv, key, started);
+    #[cfg(test)]
+    AFTER_PREVIEW_RECALL_HOOK.with(|slot| {
+        if let Some(mut hook) = slot.borrow_mut().take() {
+            let before = started.elapsed();
+            hook();
+            eprintln!(
+                "preview mutation completed, path={:?}, selected={}, tagged={}, before={before:?}, after={:?}",
+                preview.as_ref().ok().map(|v| &v.recall_path),
+                preview.as_ref().map_or(0, |v| v.recalled.len()),
+                preview.as_ref().is_ok_and(|v| v.memory_incarnation.is_some()),
+                started.elapsed(),
+            );
+        }
+    });
+
+    #[cfg(test)]
+    if let Some(before_publication) = BEFORE_PREVIEW_PUBLICATION.take() {
+        before_publication();
+    }
+    let (current, restore) = read_conversation(&view, deadline)?;
+    if current != conv {
+        return Err((409, "预览中的会话内容已变更，请重试".into()));
+    }
+    drop(restore);
+
+    let preview = preview?;
+    // Resolve sidecar and reader contention before the final settings and plan
+    // checks. Release the reader's restore lease before any settings wait.
+    let credentials = if preview.memory_incarnation.is_some() && database_exists()? {
+        let ready = crate::memory::open_read_only_for_wake(context, &view, deadline)
+            .map_err(|_| (503, "无法只读核验记忆库，请重试".to_string()))?;
+        drop(ready);
+        Some(
+            crate::harness::store::verbatim::Credentials::load_within(context, deadline, None)
+                .map_err(|_| (503, "无法核验记忆预览凭据，请重试".to_string()))?,
+        )
+    } else {
+        None
+    };
+    let (current_mode, current_view) = preview_view(context, key, deadline)?;
+    if current_mode != mode {
+        return Err((403, "会话模式已变更，请重试".into()));
+    }
+    if current_view.pointer("/memory/enabled") == Some(&Value::Bool(false))
+        && view.pointer("/memory/enabled") != Some(&Value::Bool(false))
+    {
+        return Err((403, "记忆模块已禁用".into()));
+    }
+    if current_view != view {
+        return Err((409, "预览中的可见视图已变更，请重试".into()));
+    }
+    // A completed Wake can change the held IDs without changing the conversation.
+    if !preview.recalled.is_empty() {
+        let (record, mut plan, _) =
+            crate::briefing::preview_plan_within(context, key, token, deadline)
+                .map_err(|_| (503, "无法核验当前简报，请重试".to_string()))?;
+        crate::briefing_delivery::filter_held_for_incarnation(
+            &record,
+            &mut plan.held,
+            preview.memory_incarnation.as_deref(),
+        );
+        if plan.generation != preview.generation
+            || preview.recalled.iter().any(|id| plan.held.contains(id))
+        {
+            return Err((409, "预览期间会话简报已更新，请重试".into()));
+        }
+    }
+    // A settings read can outlast a source correction. Reopen and verify the
+    // complete scoped snapshot only after all waits, under the final restore lease.
+    let (current, _restore) = read_conversation(&current_view, std::time::Instant::now())?;
+    if current != conv {
+        return Err((409, "预览中的会话内容已变更，请重试".into()));
+    }
+    if initially_absent && preview.memory_incarnation.is_none() && database_exists()? {
+        return Err((409, "记忆库已在预览期间更换，请重试".into()));
+    }
+    let validity = classify_preview_validity(
+        context,
+        key,
+        &current_view,
+        &preview,
+        credentials.as_ref(),
+        deadline,
+    );
+    let block = match validity {
+        PreviewValidity::Current(block) => {
+            crate::model_view::strip_from_model_text(&block, &current_view)
+        }
+        PreviewValidity::Invalidated(status, reason) => {
+            #[cfg(test)]
+            eprintln!(
+                "preview invalidated, status={status}, reason={reason}, elapsed={:?}",
+                started.elapsed()
+            );
+            return Err((status, reason.into()));
+        }
+        PreviewValidity::Unknown(reason) => {
+            #[cfg(test)]
+            eprintln!(
+                "preview unknown, reason={reason}, elapsed={:?}",
+                started.elapsed()
+            );
+            return Err((503, reason.into()));
+        }
+    };
+    let result = json!({"ok": true, "chars": block.encode_utf16().count(), "block": block});
+    if std::time::Instant::now() >= return_deadline {
+        return Err(expired());
+    }
+    Ok(result)
+}
+
 /// One memory or settings action; native query parameters and JSON still merge, body first.
 fn handle_inner(
     action: &str,
@@ -348,10 +782,12 @@ fn handle_inner(
     browser_acl: Option<BrowserAcl>,
     config_diff: &mut Option<crate::config_tx::ConfigDiff>,
 ) -> Result<Value, (u16, String)> {
+    if action == "preview" {
+        return handle_preview(context, headers, query, body, &capability);
+    }
     // Block/defer unstopped memory.db and chat-tool settings.db/config.json access during an
     // active restore before acquiring the social/configuration gate.
-    let mut restore_gate =
-        Some(crate::restore::writer_gate_shared(context).map_err(|error| (503, error))?);
+    let restore_gate = crate::restore::writer_gate_shared(context).map_err(|error| (503, error))?;
     if crate::restore::recovery_pending(context) {
         return Err((503, crate::restore::RECOVERY_REASON.into()));
     }
@@ -374,11 +810,8 @@ fn handle_inner(
     )? {
         Ok(value) => Ok(value),
         Err(op) => {
-            let guard = restore_gate
-                .take()
-                .ok_or_else(|| (500, "missing restore gate for memory action".to_string()))?;
-            let store = open_store_under_gate(context, cfg, guard)?;
-            execute_memory_op(context, &store, op)
+            let store = open_store_under_gate(context, cfg, restore_gate)?;
+            execute_memory_op(&store, op)
         }
     }
 }
@@ -403,32 +836,8 @@ fn parse_and_authorize(
         };
         return Ok(Err(parse_acl_op(action, &fields)));
     }
-    // JS 的写法：POST 读 body、其它方法用 query 参数。两边都合进来，body 优先。
-    let mut merged = serde_json::Map::new();
-    for (k, v) in query {
-        merged.insert(k.clone(), json!(v));
-    }
-    if let Value::Object(o) = crate::console::parse_object_body(body)? {
-        for (k, v) in o {
-            merged.insert(k, v);
-        }
-    }
-    let b = Value::Object(merged);
-    let console_ok = match capability {
-        ConsoleCapability::Conversation => action == "archive"
-            && matches!(context.console_authority, Some(ConsoleAuthority::Browser { .. })),
-        ConsoleCapability::Configured(digest) => {
-            let expected = cfg["consoleToken"].as_str().unwrap_or("").trim();
-            if expected.is_empty() || !digests_equal(&digest, &credential_digest(expected)) {
-                return Err((401, "console credential was revoked".into()));
-            }
-            true
-        }
-        ConsoleCapability::Desktop(proof) => {
-            proof.recheck(context, cfg)?;
-            true
-        }
-    };
+    let b = action_parameters(query, body)?;
+    let console_ok = check_capability(action, context, cfg, &capability)?;
     let agent_token = headers.get("x-agent-token").cloned().unwrap_or_default();
     let unavailable = |error: String| (503_u16, error);
     // `acl` 在 key 校验**之前**处理：控制台调用可以不带 key（JS 同序）
@@ -615,15 +1024,6 @@ fn parse_and_authorize(
             if number.fract() != 0.0 { return Err((403, "无权操作该条目（不在当前授权范围）".to_string())); }
             Ok(Err(PreparedMemoryOp(MemoryOpKind::Forget { key, id: number as i64 })))
         }
-        "preview" => {
-            let conv = crate::conversation_state::ConversationState::for_runtime(context)
-                .read(&key)
-                .map_err(|(_, e)| e)
-                .map_err(unavailable)?
-                .map(|c| c.to_value())
-                .unwrap_or_else(|| json!({}));
-            Ok(Err(PreparedMemoryOp(MemoryOpKind::Preview { key, conv, cfg: cfg.clone() })))
-        }
         "index" => Ok(Err(PreparedMemoryOp(MemoryOpKind::Index { key }))),
         _ => Err((404, format!("未知动作: {action}"))),
     }
@@ -708,7 +1108,6 @@ fn parse_acl_op(action: Option<AclAction>, b: &Value) -> PreparedMemoryOp {
 }
 
 fn execute_memory_op(
-    context: &RuntimeContext,
     store: &MemoryStore,
     op: PreparedMemoryOp,
 ) -> Result<Value, (u16, String)> {
@@ -847,15 +1246,6 @@ fn execute_memory_op(
                 Err(ForgetError::Delete(e)) => Err((500, format!("删除失败：{e}"))),
             }
         }
-        MemoryOpKind::Preview { key, conv, cfg } => {
-            // 原样返回唤醒时会注入的记忆段落，并视情况补算缺失向量缓存。
-            // 用的是唤醒提示词里同一个 recall_block（不是另写一份），
-            // 否则"预览"和"实际注入"会慢慢走偏，而这个接口的全部意义就是验证后者。
-            // 传的是**该会话的** state（同提示词那条链），不是根 state ——
-            // 传错会让 recall 拿不到 unread/recentMessages，检索词为空，第一层直接空掉。
-            let block = crate::prompt::recall_block_with_store(context, &cfg, store, &conv, &key);
-            Ok(json!({ "ok": true, "chars": block.encode_utf16().count(), "block": block }))
-        }
         MemoryOpKind::Index { key } => {
             let (total, terms) = store.for_reader(&key).index(12).map_err(|e| (500, format!("生成索引失败：{e}")))?;
             Ok(json!({ "ok": true, "total": total, "terms": terms }))
@@ -884,11 +1274,6 @@ pub(crate) fn handle_person_card_route(
     }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/memory/migration") => {
-            let _restore_gate =
-                crate::restore::writer_gate_shared(context).map_err(|e| (503, e))?;
-            if crate::restore::recovery_pending(context) {
-                return Err((503, crate::restore::RECOVERY_REASON.into()));
-            }
             let (db_exists, status) =
                 crate::memory::migration_status(context).map_err(|e| (503, e))?;
             return Ok(json!({
@@ -1185,5 +1570,1094 @@ mod tests {
             limiter.check_key(&key).is_err(),
             "immediate follow-up write after 1-slot replenish must be rate-limited"
         );
+    }
+
+    #[test]
+    fn preview_fails_closed_when_token_rotates_or_memory_disables_mid_recall() {
+        let dir = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-preview-toctou-{}", std::process::id())),
+        );
+        let cfg = json!({
+            "consoleToken": "cfg-tok",
+            "memory": { "enabled": true },
+            "allow": { "private": [1] },
+            "socialV2": { "conversations": { "private:1": {} } }
+        });
+        let _fix = crate::runtime::tests::runtime_fixture(
+            dir.clone(),
+            &cfg,
+            &json!({"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        let context = RuntimeContext::from_root(&dir).unwrap();
+        crate::conversation_state::update_raw(&context, |doc| {
+            doc["conversations"]["private:1"] = json!({
+                "agentToken": "tok-old",
+                "recentMessages": []
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        let headers = HashMap::from([("x-agent-token".to_string(), "tok-old".to_string())]);
+        let query = HashMap::from([("key".to_string(), "private:1".to_string())]);
+
+        // 1) Token rotates while preview_recall_block runs outside locks -> must fail closed 403.
+        let mut rotated = context.read_social_state().unwrap();
+        rotated["conversations"]["private:1"]["agentToken"] = json!("tok-rotated");
+        stage_preview_file(
+            &context,
+            crate::runtime::RuntimeArea::Data,
+            crate::conversation_state::FILE,
+            rotated.to_string().as_bytes(),
+        );
+        let (status, err) = handle("preview", &headers, &query, "", &cfg, &context).unwrap_err();
+        assert_eq!(status, 403, "{err}");
+
+        // 2) memory.enabled becomes false while preview runs -> must fail closed 403.
+        let headers2 = HashMap::from([("x-agent-token".to_string(), "tok-rotated".to_string())]);
+        let mut disabled = cfg.clone();
+        disabled["memory"]["enabled"] = json!(false);
+        stage_preview_file(
+            &context,
+            crate::runtime::RuntimeArea::Config,
+            "config.json",
+            disabled.to_string().as_bytes(),
+        );
+        let (status2, err2) = handle("preview", &headers2, &query, "", &cfg, &context).unwrap_err();
+        assert_eq!(status2, 403, "{err2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const PREVIEW_KEY: &str = "group:777";
+
+    fn preview_fixture() -> (crate::runtime::tests::FixtureRoot, RuntimeContext) {
+        let fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(format!("her-preview-{}", crate::turn_ledger::mint_id(""))),
+            &json!({
+                "consoleToken": "preview-config",
+                "memory": { "enabled": true },
+                "allow": { "groups": [777] },
+                "socialV2": { "conversations": { "group:777": {} } }
+            }),
+            &json!({"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        crate::conversation_state::update_raw(&context, |doc| {
+            doc["conversations"][PREVIEW_KEY] = json!({
+                "agentToken": "preview-token",
+                "unread": [{ "seq": 1, "sender": "林", "userId": "12", "text": "抹茶拿铁配方", "isSelf": false }]
+            });
+            Ok(())
+        })
+        .unwrap();
+        (fixture, context)
+    }
+
+    fn request_preview(context: &RuntimeContext) -> Result<Value, (u16, String)> {
+        handle(
+            "preview",
+            &HashMap::from([("x-agent-token".to_string(), "preview-token".to_string())]),
+            &HashMap::from([("key".to_string(), PREVIEW_KEY.to_string())]),
+            "",
+            &Value::Null,
+            context,
+        )
+    }
+
+    fn preview_fact(store: &MemoryStore, key: &str, subject: &str, content: &str) -> i64 {
+        store
+            .for_reader(key)
+            .write(&NewMemory {
+                owner_type: "session",
+                scope: Some("group"),
+                kind: "fact",
+                subject: Some(subject),
+                content,
+                tags: None,
+                source: "fixture",
+                importance: 0.9,
+            })
+            .unwrap()
+            .id
+    }
+
+    fn seeded_preview() -> (crate::runtime::tests::FixtureRoot, RuntimeContext) {
+        let (fixture, context) = preview_fixture();
+        let store = crate::memory::open_store(&context, &context.load_config().unwrap()).unwrap();
+        preview_fact(&store, PREVIEW_KEY, "茶", "抹茶拿铁配方使用燕麦奶");
+        (fixture, context)
+    }
+
+    // Initialize SQLite before starting the request. Retain the writer until the response
+    // so the timed hook includes the real write but neither schema setup nor last close.
+    fn stage_preview_sql(
+        context: &RuntimeContext,
+        change: impl Fn(&MemoryStore) + 'static,
+    ) -> std::rc::Rc<MemoryStore> {
+        let started = std::time::Instant::now();
+        let writer = crate::memory::open_ready_for_runtime(context).unwrap();
+        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let writer = std::rc::Rc::new(MemoryStore::from_prepared_connection(writer, None));
+        let commit = std::rc::Rc::clone(&writer);
+        eprintln!("preview SQL setup={:?}", started.elapsed());
+        after_preview(context, move |_| {
+            let started = std::time::Instant::now();
+            change(&commit);
+            assert!(commit.conn().is_autocommit());
+            eprintln!("preview SQL write and commit={:?}", started.elapsed());
+        });
+        writer
+    }
+
+    fn stage_preview_file(
+        context: &RuntimeContext,
+        area: crate::runtime::RuntimeArea,
+        name: &'static str,
+        mut bytes: &[u8],
+    ) {
+        let (target, staged) = context.stage_atomic_from(area, name, &mut bytes).unwrap();
+        let mut staged = Some(staged);
+        after_preview(context, move |ctx| {
+            let _social = crate::conversation_state::try_acquire(ctx).unwrap();
+            let _authority = ctx
+                .open_locked_file(crate::runtime::RuntimeArea::Data, "locks/authority.lock")
+                .unwrap();
+            staged
+                .take()
+                .unwrap()
+                .commit(&mut || ctx.revalidate_atomic_target(area, name, &target))
+                .unwrap();
+        });
+    }
+
+    fn after_preview(context: &RuntimeContext, mut change: impl FnMut(&RuntimeContext) + 'static) {
+        let context = context.clone();
+        AFTER_PREVIEW_RECALL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || change(&context)));
+        });
+    }
+
+    #[test]
+    fn preview_rejects_a_queued_reply_when_the_caller_resumes_at_the_cutoff() {
+        use std::time::Instant;
+        let queued = || {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            tx.send(crate::briefing::PreviewRecallResult {
+                block: String::new(),
+                generation: 0,
+                recalled: Vec::new(),
+                selected: Vec::new(),
+                material_fit: Default::default(),
+                memory_incarnation: None,
+                recall_path: her_memory::RecallPath::VerifiedEmpty,
+                ok: true,
+            }).unwrap();
+            rx
+        };
+        let ready = queued();
+        assert!(receive_preview(ready, Instant::now() + crate::briefing::WAKE_RECALL_BUDGET).is_some());
+        let late = queued();
+        assert!(receive_preview(late, Instant::now()).is_none());
+    }
+
+    #[test]
+    fn preview_caller_does_not_join_a_stalled_optional_reader_or_reuse_its_result() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (_fixture, context) = seeded_preview();
+        let reserve = PREVIEW_READS.try_acquire().unwrap();
+        let (send, hold) = mpsc::channel();
+        let (retired, finished) = mpsc::channel();
+        BEFORE_PREVIEW_SELECTION.set(Some(Box::new(move || {
+            let released = hold.recv_timeout(Duration::from_secs(2)).is_ok();
+            retired.send(released).unwrap();
+        })));
+        let start = Instant::now();
+        let result = request_preview(&context);
+        let elapsed = start.elapsed();
+        let saturated = PREVIEW_READS.available_permits() == 0;
+        let second = request_preview(&context);
+        let _ = send.send(());
+        let released = finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(reserve);
+        assert!(saturated && matches!(second, Err((503, _))),
+            "an unfinished worker released its permit or created a backlog");
+        eprintln!("preview expired at {elapsed:?}, saturated={saturated}");
+        assert!(matches!(result, Err((503, _))));
+        assert!(released && elapsed <= crate::briefing::WAKE_RECALL_BUDGET,
+            "preview waited for the stalled reader for {elapsed:?}");
+        let fresh = request_preview(&context).unwrap();
+        assert!(fresh["block"].as_str().unwrap().contains("燕麦奶"));
+    }
+
+    #[test]
+    fn preview_retries_one_observed_wal_close_on_its_original_deadline() {
+        preview_with_transient_reader_contention(true);
+    }
+
+    #[test]
+    fn preview_retries_one_observed_sqlite_busy_on_its_original_deadline() {
+        preview_with_transient_reader_contention(false);
+    }
+
+    fn preview_with_transient_reader_contention(wal_close: bool) {
+        use crate::memory::{AFTER_WAKE_OPEN, AFTER_WAL_STAT};
+        use crate::runtime::RuntimeArea;
+        use std::{
+            cell::RefCell,
+            rc::Rc,
+            time::{Duration, Instant},
+        };
+
+        let (_fixture, context) = seeded_preview();
+        let expected = request_preview(&context).unwrap();
+        assert!(expected["block"]
+            .as_str()
+            .is_some_and(|block| !block.is_empty()));
+        let attempts = Rc::new(RefCell::new(Vec::new()));
+        let observations = Rc::clone(&attempts);
+        let setup = Instant::now();
+        let writer = crate::memory::open_ready_for_runtime(&context).unwrap();
+        writer.busy_timeout(Duration::ZERO).unwrap();
+        if wal_close {
+            writer
+                .pragma_update(None, "user_version", her_memory::SCHEMA_VERSION)
+                .unwrap();
+        } else {
+            let mode: String = writer
+                .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, "delete");
+        }
+        assert!(writer.is_autocommit());
+        let mut prepared = Some(writer);
+        let held = (!wal_close).then(|| Rc::new(prepared.take().unwrap()));
+        let rollback = held.clone();
+        eprintln!(
+            "transient writer setup wal_close={wal_close} elapsed={:?}",
+            setup.elapsed()
+        );
+        after_preview(&context, move |ctx| {
+            let mut blocker = if wal_close {
+                let writer = prepared.take().unwrap();
+                let wal = ctx.data_dir().join("memory.db-wal");
+                let shm = ctx.data_dir().join("memory.db-shm");
+                assert!(writer.is_autocommit() && wal.is_file() && shm.is_file());
+                AFTER_WAL_STAT.set(Some(Box::new(move |present| {
+                    assert!(present && writer.is_autocommit());
+                    let close = Instant::now();
+                    writer.close().unwrap();
+                    eprintln!("last WAL close={:?}", close.elapsed());
+                    assert!(
+                        !wal.try_exists().unwrap() && !shm.try_exists().unwrap(),
+                        "SQLite did not retire both sidecars on last close"
+                    );
+                })));
+                None
+            } else {
+                let writer = Rc::clone(rollback.as_ref().unwrap());
+                writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+                assert!(!writer.is_autocommit());
+                Some(writer)
+            };
+
+            let observed = Rc::clone(&observations);
+            let probe = ctx.clone();
+            AFTER_WAKE_OPEN.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |deadline, error| {
+                    let mut records = observed.borrow_mut();
+                    if records.is_empty() {
+                        assert_eq!(
+                            error,
+                            Some(if wal_close {
+                                "cannot open selected memory database"
+                            } else {
+                                "database is locked"
+                            }),
+                            "the actual first open must encounter the intended conflict"
+                        );
+                        assert!(
+                            Instant::now() < deadline,
+                            "the original budget was exhausted"
+                        );
+                        // Both locks must be obtainable before releasing the real contention.
+                        drop(
+                            probe
+                                .open_locked_file(RuntimeArea::Data, "locks/restore-writers.lock")
+                                .expect("failed open retained the shared restore lease"),
+                        );
+                        drop(
+                            crate::conversation_state::try_acquire(&probe)
+                                .expect("failed open retained social authority"),
+                        );
+                        if let Some(writer) = blocker.take() {
+                            let release = Instant::now();
+                            writer.execute_batch("ROLLBACK").unwrap();
+                            assert!(writer.is_autocommit());
+                            eprintln!("temporary rollback release={:?}", release.elapsed());
+                        }
+                    }
+                    records.push((deadline, error.is_none()));
+                }));
+            });
+        });
+        let started = Instant::now();
+        let actual = request_preview(&context);
+        let elapsed = started.elapsed();
+        AFTER_WAKE_OPEN.with(|slot| drop(slot.borrow_mut().take()));
+        drop(AFTER_WAL_STAT.take());
+        drop(held);
+        let records = attempts.borrow();
+        assert_eq!(records.first().map(|(_, ok)| *ok), Some(false));
+        assert!(records
+            .iter()
+            .all(|(deadline, _)| *deadline == records[0].0));
+        let status = actual.as_ref().map_or_else(|(status, _)| *status, |_| 200);
+        eprintln!("transient preview wal_close={wal_close} attempts={} status={status} elapsed={elapsed:?}", records.len());
+        assert_eq!(
+            request_preview(&context).unwrap(),
+            expected,
+            "fixture failed to recover"
+        );
+        assert!(
+            actual.as_ref().is_ok_and(|value| value == &expected),
+            "preview discarded a recoverable read while the original deadline was live"
+        );
+        assert_eq!(records.last().map(|(_, ok)| *ok), Some(true));
+        assert!(elapsed <= Duration::from_millis(250));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preview_generated_credential_contention_obeys_the_original_deadline() {
+        use crate::runtime::RuntimeArea;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::{
+            cell::RefCell,
+            rc::Rc,
+            time::{Duration, Instant},
+        };
+
+        let (_fixture, mut context) = seeded_preview();
+        let mut cfg = context.load_config_document().unwrap();
+        cfg["consoleToken"] = json!("");
+        context
+            .write_atomic(
+                RuntimeArea::Config,
+                "config.json",
+                cfg.to_string().as_bytes(),
+            )
+            .unwrap();
+        context
+            .write_atomic(RuntimeArea::Data, "console-token", b"generated-preview")
+            .unwrap();
+        context.console_authority = Some(ConsoleAuthority::Machine {
+            token_digest: credential_digest("generated-preview"),
+        });
+        assert!(request_preview(&context).is_ok());
+        let lock = Rc::new(RefCell::new(None));
+        let hold = Rc::clone(&lock);
+        after_preview(&context, move |ctx| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(ctx.data_dir().join("console-token"))
+                .unwrap();
+            *hold.borrow_mut() = Some(file);
+        });
+        let started = Instant::now();
+        let result = request_preview(&context);
+        let elapsed = started.elapsed();
+        drop(lock.borrow_mut().take().expect("credential file was held"));
+        assert!(
+            matches!(result, Err((401, _))),
+            "a blocked proof must still deny the request"
+        );
+        assert!(
+            elapsed <= Duration::from_millis(250),
+            "preview waited beyond its original deadline for a generated credential: {elapsed:?}"
+        );
+        assert!(request_preview(&context).is_ok());
+    }
+
+    fn during_preview_open(context: &RuntimeContext, change: impl FnOnce() + 'static) {
+        let mut change = Some(change);
+        after_preview(context, move |_| {
+            let mut change = change.take();
+            crate::memory::AFTER_WAKE_OPEN.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_, _| {
+                    if let Some(change) = change.take() {
+                        change();
+                    }
+                }));
+            });
+        });
+    }
+
+    #[test]
+    fn preview_rechecks_mode_after_memory_open() {
+        let (_fixture, context) = seeded_preview();
+        let ctx = context.clone();
+        during_preview_open(&context, move || {
+            ctx.write_atomic(
+                crate::runtime::RuntimeArea::Data,
+                "mode.json",
+                br#"{"mode":"closed-agent"}"#,
+            )
+            .unwrap();
+        });
+        let result = request_preview(&context);
+        crate::memory::AFTER_WAKE_OPEN.with(|slot| drop(slot.borrow_mut().take()));
+        assert!(
+            matches!(result, Err((403, _))),
+            "Admin cannot inherit a companion preview"
+        );
+    }
+
+    #[test]
+    fn preview_rechecks_blacklist_after_memory_open() {
+        let (_fixture, context) = seeded_preview();
+        let ctx = context.clone();
+        during_preview_open(&context, move || {
+            ctx.write_atomic(
+                crate::runtime::RuntimeArea::Config,
+                "model-text-blacklist.json",
+                json!({"strip": ["燕麦奶"]}).to_string().as_bytes(),
+            )
+            .unwrap();
+        });
+        let result = request_preview(&context);
+        crate::memory::AFTER_WAKE_OPEN.with(|slot| drop(slot.borrow_mut().take()));
+        assert!(
+            matches!(result, Err((409, _))),
+            "late blacklist did not withdraw preview"
+        );
+        assert!(!request_preview(&context).unwrap()["block"]
+            .as_str()
+            .unwrap()
+            .contains("燕麦奶"));
+    }
+
+    #[test]
+    fn preview_rejects_an_item_confirmed_by_an_intervening_wake() {
+        for during_open in [false, true] {
+            verify_intervening_wake(during_open);
+        }
+    }
+
+    fn verify_intervening_wake(during_open: bool) {
+        let (_fixture, context) = seeded_preview();
+        let wake = crate::prompt::prepare_test_wake(
+            &context,
+            &context.load_config().unwrap(),
+            PREVIEW_KEY,
+            "preview-session",
+            "preview-token",
+            "atMention",
+            "intervening-wake",
+            "",
+        )
+        .unwrap();
+        assert_eq!(wake.recalled.len(), 1);
+        let before = request_preview(&context).unwrap();
+        assert!(before["block"].as_str().unwrap().contains("燕麦奶"));
+        let setup = std::time::Instant::now();
+        let db = crate::harness::store::open_write_connection(&context).unwrap();
+        db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let writer = std::rc::Rc::new(std::cell::RefCell::new(db));
+        let commit = std::rc::Rc::clone(&writer);
+        eprintln!("preview briefing setup={:?}", setup.elapsed());
+        let commit =
+            move || crate::prompt::deliver_test_wake_on(&mut commit.borrow_mut(), &wake, 1);
+        if during_open {
+            during_preview_open(&context, commit);
+        } else {
+            after_preview(&context, move |_| commit());
+        }
+        let result = request_preview(&context);
+        crate::memory::AFTER_WAKE_OPEN.with(|slot| drop(slot.borrow_mut().take()));
+        drop(writer);
+        let after = request_preview(&context).unwrap();
+        assert_eq!(after["block"], "", "the completed wake now holds this item");
+        assert!(
+            matches!(result, Err((409, _))),
+            "a preview must withhold items delivered while it was in flight"
+        );
+    }
+
+    #[test]
+    fn preview_publication_preserves_a_stable_multiline_fact() {
+        let (_fixture, context) = preview_fixture();
+        let store = crate::memory::open_store(&context, &context.load_config().unwrap()).unwrap();
+        let content = "抹茶拿铁配方\n先过筛再加奶";
+        preview_fact(&store, PREVIEW_KEY, "茶", content);
+        drop(store);
+        let result = request_preview(&context).expect("a multiline item is one memory");
+        let block = result["block"].as_str().unwrap();
+        assert!(block.contains(content));
+        assert_eq!(result["chars"], block.encode_utf16().count());
+    }
+
+    #[test]
+    fn preview_publication_rejects_two_rows_becoming_identical() {
+        let (_fixture, context) = seeded_preview();
+        let store = crate::memory::open_store(&context, &context.load_config().unwrap()).unwrap();
+        let id = preview_fact(&store, PREVIEW_KEY, "茶", "抹茶拿铁配方使用豆奶");
+        drop(store);
+        let stable = request_preview(&context).unwrap();
+        let block = stable["block"].as_str().unwrap();
+        assert!(block.contains("燕麦奶") && block.contains("豆奶"));
+        let _writer = stage_preview_sql(&context, move |store| {
+            assert_eq!(
+                store
+                    .conn()
+                    .execute(
+                        "UPDATE memory SET content='抹茶拿铁配方使用燕麦奶' WHERE id=?1",
+                        [id]
+                    )
+                    .unwrap(),
+                1
+            );
+        });
+        assert!(
+            matches!(request_preview(&context), Err((409, _))),
+            "one unchanged bullet cannot validate another row with changed content"
+        );
+    }
+
+    #[test]
+    fn preview_publication_checks_source_beyond_the_visible_excerpt() {
+        let (_fixture, context) = preview_fixture();
+        let store = crate::memory::open_store(&context, &context.load_config().unwrap()).unwrap();
+        let text = format!("抹茶拿铁配方{}旧版", "茶".repeat(125));
+        let id = preview_fact(&store, PREVIEW_KEY, "茶", &text);
+        drop(store);
+        let stable = request_preview(&context).unwrap();
+        let block = stable["block"].as_str().unwrap();
+        assert!(block.contains("抹茶拿铁配方") && !block.contains("旧版"));
+        let _writer = stage_preview_sql(&context, move |store| {
+            assert_eq!(
+                store
+                    .conn()
+                    .execute(
+                        "UPDATE memory SET content=replace(content,'旧版','新版') WHERE id=?1",
+                        [id]
+                    )
+                    .unwrap(),
+                1
+            );
+        });
+        assert!(
+            matches!(request_preview(&context), Err((409, _))),
+            "a clipped excerpt cannot certify its original source"
+        );
+    }
+
+    #[test]
+    fn preview_publication_requires_an_active_grant_even_with_a_live_token() {
+        let (_fixture, context) = seeded_preview();
+        assert!(request_preview(&context).is_ok());
+        let mut cfg = context.load_config_document().unwrap();
+        cfg["allow"]["groups"] = json!([]);
+        stage_preview_file(
+            &context,
+            crate::runtime::RuntimeArea::Config,
+            "config.json",
+            cfg.to_string().as_bytes(),
+        );
+        assert!(
+            matches!(request_preview(&context), Err((403, _))),
+            "a token cannot preserve withdrawn conversation access"
+        );
+        assert!(matches!(request_preview(&context), Err((403, _))));
+    }
+
+    #[test]
+    fn preview_publication_withholds_an_unverifiable_model_view() {
+        let (_fixture, context) = seeded_preview();
+        stage_preview_file(
+            &context,
+            crate::runtime::RuntimeArea::Config,
+            "model-text-blacklist.json",
+            b"{",
+        );
+        assert!(
+            matches!(request_preview(&context), Err((503, _))),
+            "a broken blacklist cannot certify a preview"
+        );
+    }
+
+    #[test]
+    fn preview_publication_never_initializes_an_absent_store() {
+        let (_fixture, context) = preview_fixture();
+        let path = crate::memory::db_path_for_runtime(&context).unwrap();
+        assert!(!path.exists());
+        let result = request_preview(&context).unwrap();
+        assert_eq!(result, json!({"ok": true, "chars": 0, "block": ""}));
+        assert!(
+            !path.exists(),
+            "preview must not create an absent memory database"
+        );
+    }
+
+    #[test]
+    fn preview_publication_never_upgrades_an_untagged_legacy_store() {
+        let (_fixture, context) = preview_fixture();
+        let path = crate::memory::db_path_for_runtime(&context).unwrap();
+        let conn = crate::memory::open_for_runtime(&context).unwrap();
+        conn.execute_batch(include_str!("../../her-memory/spec/memory-schema.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        drop(conn);
+        let before = std::fs::read(&path).unwrap();
+        let result = request_preview(&context);
+        assert!(
+            before == std::fs::read(&path).unwrap(),
+            "preview migrated the legacy store"
+        );
+        assert!(matches!(result, Err((503, _))), "no verifiable incarnation");
+    }
+
+    #[test]
+    fn preview_publication_leaves_an_idle_wal_database_and_sidecars_untouched() {
+        let (_fixture, context) = seeded_preview();
+        let path = crate::memory::db_path_for_runtime(&context).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let sidecars_absent = || {
+            ["memory.db-wal", "memory.db-shm", "memory.db-journal"]
+                .iter()
+                .all(|name| !path.with_file_name(name).exists())
+        };
+        assert!(sidecars_absent());
+        let result = request_preview(&context).unwrap();
+        assert!(result["block"].as_str().unwrap().contains("燕麦奶"));
+        assert!(sidecars_absent(), "preview created memory WAL sidecars");
+        assert!(
+            before == std::fs::read(&path).unwrap(),
+            "preview changed the memory store"
+        );
+    }
+
+    #[test]
+    fn r6_restore_preview_rejects_a_completed_restore_before_publication() {
+        for present in [true, false] {
+            let (_fixture, mut context) = if present {
+                seeded_preview()
+            } else {
+                preview_fixture()
+            };
+            context.console_authority = Some(ConsoleAuthority::Machine {
+                token_digest: credential_digest("preview-config"),
+            });
+            let (_other, replacement) = seeded_preview();
+            let source = crate::memory::db_path_for_runtime(&replacement).unwrap();
+            let before = std::fs::read(&source).unwrap();
+            let target = crate::memory::db_path_for_runtime(&context).unwrap();
+            let destination = target.clone();
+            let ctx = context.clone();
+            BEFORE_PREVIEW_PUBLICATION.set(Some(Box::new(move || {
+                let _credential = crate::console_auth::credential_mutation_gate(&ctx).unwrap();
+                let _restore = ctx
+                    .open_locked_file(
+                        crate::runtime::RuntimeArea::Data,
+                        "locks/restore-writers.lock",
+                    )
+                    .expect("validation still held the restore gate");
+                std::fs::rename(source, destination).unwrap();
+            })));
+            let result = request_preview(&context);
+            assert!(BEFORE_PREVIEW_PUBLICATION.take().is_none());
+            assert!(
+                matches!(result, Err((409, _))),
+                "preview accepted a completed restore after validating its source"
+            );
+            assert!(before == std::fs::read(&target).unwrap());
+            assert_eq!(request_preview(&context).unwrap()["ok"], true);
+        }
+    }
+
+    #[test]
+    fn r6_restore_preview_checks_credentials_before_opening_the_restore_gate() {
+        let (_fixture, mut context) = preview_fixture();
+        context.console_authority = Some(ConsoleAuthority::Machine {
+            token_digest: credential_digest("preview-config"),
+        });
+        let restore = context.data_dir().join("locks/restore-writers.lock");
+        assert!(!restore.try_exists().unwrap());
+        let credential = crate::console_auth::credential_mutation_gate(&context).unwrap();
+        assert!(matches!(request_preview(&context), Err((503, _))));
+        assert!(
+            !restore.try_exists().unwrap(),
+            "preview entered the restore gate while the credential gate was unavailable"
+        );
+        drop(credential);
+        assert_eq!(request_preview(&context).unwrap()["ok"], true);
+        assert!(restore.try_exists().unwrap());
+    }
+
+    #[test]
+    fn preview_rechecks_source_and_policy_after_publication_contention() {
+        for change_policy in [false, true] {
+            let (_fixture, context) = seeded_preview();
+            let ctx = context.clone();
+            BEFORE_PREVIEW_PUBLICATION.set(Some(Box::new(move || {
+                let social = crate::conversation_state::try_acquire(&ctx).unwrap();
+                crate::conversation_state::on_gate_contention(move || {
+                    if change_policy {
+                        let mut cfg = ctx.load_config_document().unwrap();
+                        cfg["allow"]["groups"] = json!([]);
+                        ctx.write_atomic(
+                            crate::runtime::RuntimeArea::Config,
+                            "config.json",
+                            cfg.to_string().as_bytes(),
+                        )
+                        .unwrap();
+                    } else {
+                        let db = crate::memory::open_for_runtime(&ctx).unwrap();
+                        assert_eq!(db.execute("UPDATE memory SET archived=1", []).unwrap(), 1);
+                    }
+                    drop(social);
+                });
+            })));
+            let expected = if change_policy { 403 } else { 409 };
+            let result = request_preview(&context);
+            assert_eq!(result.err().map(|(code, _)| code), Some(expected));
+        }
+    }
+
+    #[test]
+    fn r6_restore_preview_retries_transient_social_contention_before_publication() {
+        let (_fixture, mut context) = seeded_preview();
+        context.console_authority = Some(ConsoleAuthority::Machine {
+            token_digest: credential_digest("preview-config"),
+        });
+        after_preview(&context, |ctx| {
+            let social = crate::conversation_state::try_acquire(ctx).unwrap();
+            crate::conversation_state::on_gate_contention(move || drop(social));
+        });
+        let result = request_preview(&context).expect("temporary social contention lost preview");
+        assert!(result["block"].as_str().unwrap().contains("燕麦奶"));
+    }
+
+    #[test]
+    fn preview_publication_reads_settings_outside_the_social_gate() {
+        let (_fixture, mut context) = seeded_preview();
+        crate::settings::apply(
+            &context,
+            "memory.inject.relatedTopK",
+            &json!(1),
+            "fixture",
+            "console",
+        )
+        .unwrap();
+        let probe = context.clone();
+        context.console_authority = Some(ConsoleAuthority::Machine {
+            token_digest: credential_digest("preview-config"),
+        });
+        let held = Arc::new(AtomicBool::new(false));
+        let busy = Arc::clone(&held);
+        let reads = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&reads);
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_| {
+                observed.fetch_add(1, Ordering::Relaxed);
+                if crate::conversation_state::try_acquire(&probe).is_err() {
+                    busy.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            }));
+        });
+        let result = request_preview(&context);
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert!(result.is_ok());
+        assert!(reads.load(Ordering::Relaxed) >= 2);
+        assert!(
+            !held.load(Ordering::Relaxed),
+            "preview held the social gate across settings SQL"
+        );
+    }
+
+    #[test]
+    fn preview_publication_rechecks_sources_after_the_settings_snapshot() {
+        let (_fixture, context) = seeded_preview();
+        crate::settings::apply(
+            &context,
+            "memory.inject.relatedTopK",
+            &json!(1),
+            "fixture",
+            "console",
+        )
+        .unwrap();
+        let writer = std::rc::Rc::new(crate::memory::open_ready_for_runtime(&context).unwrap());
+        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let commit = std::rc::Rc::clone(&writer);
+        after_preview(&context, move |_| {
+            let mut change = Some(std::rc::Rc::clone(&commit));
+            crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_| {
+                    if let Some(db) = change.take() {
+                        assert_eq!(db.execute("UPDATE memory SET archived=1", [])?, 1);
+                    }
+                    Ok(())
+                }));
+            });
+        });
+        let result = request_preview(&context);
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(
+            writer
+                .query_row("SELECT archived FROM memory", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(
+            matches!(result, Err((409, _))),
+            "published a fact archived during settings verification"
+        );
+    }
+
+    #[test]
+    fn preview_publication_interrupts_slow_post_recall_settings_sql() {
+        let (_fixture, context) = seeded_preview();
+        crate::settings::apply(
+            &context,
+            "memory.inject.relatedTopK",
+            &json!(1),
+            "fixture",
+            "console",
+        )
+        .unwrap();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&interrupted);
+        after_preview(&context, move |_| {
+            let seen = Arc::clone(&seen);
+            crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |tx| {
+                    let result = tx.query_row(
+                        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<20*1000*1000) SELECT count(*) FROM n",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    );
+                    if matches!(&result, Err(rusqlite::Error::SqliteFailure(code, _))
+                        if code.code == rusqlite::ErrorCode::OperationInterrupted)
+                    {
+                        seen.store(true, Ordering::Relaxed);
+                    }
+                    result.map(|_| ())
+                }));
+            });
+        });
+        let result = request_preview(&context);
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert!(
+            interrupted.load(Ordering::Relaxed),
+            "publication did not interrupt an active settings query"
+        );
+        assert!(matches!(result, Err((503, _))));
+    }
+
+    #[test]
+    fn preview_withholds_an_index_only_topic_when_its_grant_is_revoked() {
+        let (_fixture, context) = preview_fixture();
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        preview_fact(&store, PREVIEW_KEY, "抹茶拿铁", "抹茶拿铁配方使用燕麦奶");
+        preview_fact(&store, "group:888", "风筝", "周末去公园");
+        store
+            .admin()
+            .grant(
+                "session",
+                PREVIEW_KEY,
+                "session",
+                "group:888",
+                "read",
+                "fixture",
+            )
+            .unwrap();
+        drop(store);
+
+        let stable = request_preview(&context).unwrap();
+        let block = stable["block"].as_str().unwrap();
+        assert!(block.contains("抹茶拿铁配方使用燕麦奶"));
+        assert!(block.contains("【记忆索引】") && block.contains("风筝"));
+        assert!(!block.contains("周末去公园"));
+
+        let _writer = stage_preview_sql(&context, |store| {
+            store
+                .admin()
+                .revoke("session", PREVIEW_KEY, "session", "group:888", "fixture")
+                .unwrap();
+        });
+        assert!(
+            matches!(request_preview(&context), Err((409, _))),
+            "preview must withhold a revoked index topic even when every recalled row remains visible"
+        );
+        let current = request_preview(&context).unwrap();
+        let block = current["block"].as_str().unwrap();
+        assert!(block.contains("抹茶拿铁配方使用燕麦奶") && !block.contains("风筝"));
+    }
+
+    #[test]
+    fn r5_04_preview_reconciles_acl_revocation_store_replacement_and_read_only_accounting() {
+        let dir = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-preview-r5-04-{}",
+            crate::turn_ledger::mint_id("")
+        )));
+        let cfg = json!({
+            "consoleToken": "cfg-tok-r5-04",
+            "ownerQQ": 8808,
+            "memory": { "enabled": true },
+            "allow": { "groups": [777], "private": [8808] },
+            "socialV2": { "conversations": { "group:777": {} } }
+        });
+        let _fix = crate::runtime::tests::runtime_fixture(
+            dir.clone(),
+            &cfg,
+            &json!({"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        let context = RuntimeContext::from_root(&dir).unwrap();
+        let key = "group:777";
+        crate::conversation_state::update_raw(&context, |doc| {
+            doc["conversations"][key] = json!({
+                "agentToken": "tok-r5-04",
+                "unread": [
+                    { "seq": 1, "sender": "小王", "userId": "2001", "text": "抹茶拿铁配方记得吗", "isSelf": false }
+                ],
+                "recentMessages": []
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let mem_id = store
+            .for_reader(key)
+            .write(&crate::memory::NewMemory {
+                owner_type: "session",
+                scope: Some("group"),
+                kind: "fact",
+                subject: Some("抹茶拿铁"),
+                content: "抹茶拿铁配方是燕麦奶加双份浓缩",
+                tags: None,
+                source: "fixture",
+                importance: 0.9,
+            })
+            .unwrap()
+            .id;
+        drop(store);
+
+        let headers = HashMap::from([("x-agent-token".to_string(), "tok-r5-04".to_string())]);
+        let query = HashMap::from([("key".to_string(), key.to_string())]);
+
+        // 1) Stable preview succeeds and remains strictly read-only (0 hit counts, no briefing installed).
+        let stable = handle("preview", &headers, &query, "", &cfg, &context).unwrap();
+        assert_eq!(stable["ok"], true);
+        assert!(
+            stable["block"]
+                .as_str()
+                .is_some_and(|b| b.contains("抹茶拿铁配方是燕麦奶加双份浓缩")),
+            "stable preview must return current recalled memory: {stable}"
+        );
+        let hit_count: i64 = crate::memory::open_ready_for_runtime(&context)
+            .unwrap()
+            .query_row("SELECT hits FROM memory WHERE id = ?1", [mem_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            hit_count, 0,
+            "preview must never increment recall hit_count"
+        );
+        assert!(
+            !crate::harness::has_briefing(&context, key, "tok-r5-04").unwrap_or(false),
+            "preview must never install a wake briefing"
+        );
+
+        // 2) Intervening store replacement (incarnation rotates even while same row ID exists) -> rejected!
+        let writer = stage_preview_sql(&context, |store| {
+            her_memory::rotate_incarnation(store.conn()).unwrap();
+        });
+        let replace_res = handle("preview", &headers, &query, "", &cfg, &context);
+        drop(writer);
+        assert!(
+            replace_res.is_err(),
+            "preview after intervening memory store replacement must be invalidated, got: {replace_res:?}"
+        );
+        assert_eq!(replace_res.unwrap_err().0, 409);
+
+        // 3) Intervening visibility withdrawal (archiving recalled row while locks dropped) -> rejected!
+        let writer = stage_preview_sql(&context, move |store| {
+            assert_eq!(
+                store
+                    .conn()
+                    .execute("UPDATE memory SET archived = 1 WHERE id = ?1", [mem_id])
+                    .unwrap(),
+                1
+            );
+        });
+        let revoke_res = handle("preview", &headers, &query, "", &cfg, &context);
+        drop(writer);
+        assert!(
+            revoke_res.is_err(),
+            "preview after intervening row revocation must be invalidated, got: {revoke_res:?}"
+        );
+        assert_eq!(revoke_res.unwrap_err().0, 409);
+
+        // Unarchive so we can test in-place content edit invalidation.
+        let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
+        conn.execute("UPDATE memory SET archived = 0 WHERE id = ?1", [mem_id])
+            .unwrap();
+        drop(conn);
+
+        // 4) Intervening in-place content edit -> rejected!
+        let writer = stage_preview_sql(&context, move |store| {
+            assert_eq!(
+                store
+                    .conn()
+                    .execute(
+                        "UPDATE memory SET content = '抹茶拿铁配方已改为全脂牛奶' WHERE id = ?1",
+                        [mem_id]
+                    )
+                    .unwrap(),
+                1
+            );
+        });
+        let edit_res = handle("preview", &headers, &query, "", &cfg, &context);
+        drop(writer);
+        assert!(
+            edit_res.is_err(),
+            "preview after intervening content edit must be invalidated, got: {edit_res:?}"
+        );
+        assert_eq!(edit_res.unwrap_err().0, 409);
+
+        // 5) Unverifiable store at publication (exclusive lock held on memory.db) -> Unknown (503, no stale payload)!
+        let conn = std::rc::Rc::new(crate::memory::open_for_runtime(&context).unwrap());
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        let blocker = std::rc::Rc::clone(&conn);
+        after_preview(&context, move |_| {
+            blocker
+                .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+                .unwrap();
+        });
+        let unknown_res = handle("preview", &headers, &query, "", &cfg, &context);
+        assert!(
+            !conn.is_autocommit(),
+            "the exclusive lock must span the read"
+        );
+        conn.execute_batch("ROLLBACK").unwrap();
+        drop(conn);
+        assert!(
+            unknown_res.is_err(),
+            "preview when store cannot be verified at publication must return Unknown error, got: {unknown_res:?}"
+        );
+        assert_eq!(unknown_res.unwrap_err().0, 503);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -620,9 +620,7 @@ pub(crate) fn redact_credential(text: &str, key: &str) -> String {
 
 /// Redact decoded strings, so JSON escaping and split stream chunks cannot hide a key.
 pub(crate) fn redact_credentials(text: &str, credentials: &[String]) -> String {
-    credentials
-        .iter()
-        .fold(text.to_string(), |text, key| redact_credential(&text, key))
+    redact_credentials_and_hashes(text, credentials, &[])
 }
 
 /// Redacts active `credentials` and historical secret `(byte_len, sha256_hex)` entries from `text`.
@@ -631,34 +629,63 @@ pub(crate) fn redact_credentials_and_hashes(
     credentials: &[String],
     hashes: &[(usize, String)],
 ) -> String {
-    let mut out = redact_credentials(text, credentials);
-    if hashes.is_empty() {
-        return out;
+    let mut ranges = retired_credential_ranges(text, hashes, None);
+    for key in credentials.iter().filter(|key| !key.is_empty()) {
+        ranges.extend(
+            text.match_indices(key.as_str())
+                .map(|(start, _)| (start, start + key.len())),
+        );
     }
-    for &(len, ref expected_sha) in hashes {
-        if len == 0 || len > out.len() {
+    crate::activity::mask_ranges(text, ranges, "[REDACTED]")
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static RETIRED_SCAN_VISIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Keep the original coordinates so a caller can also mask an overlapping
+/// visibility rule without disclosing either side of a retired credential.
+pub(crate) fn retired_credential_ranges(
+    text: &str,
+    hashes: &[(usize, String)],
+    deadline: Option<std::time::Instant>,
+) -> Vec<(usize, usize)> {
+    use sha2::Digest;
+
+    let mut ranges = Vec::new();
+    for &(len, ref expected) in hashes {
+        if len == 0 || len > text.len() {
             continue;
         }
-        let mut pos = 0;
-        while pos + len <= out.len() {
-            if out.is_char_boundary(pos) && out.is_char_boundary(pos + len) {
-                let mut h = <sha2::Sha256 as sha2::Digest>::new();
-                sha2::Digest::update(&mut h, &out.as_bytes()[pos..pos + len]);
-                let digest: String = sha2::Digest::finalize(h)
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                if digest == *expected_sha {
-                    out.replace_range(pos..pos + len, "[REDACTED]");
-                    pos += "[REDACTED]".len();
-                    continue;
+        for (index, (start, _)) in text
+            .char_indices()
+            .take_while(|(start, _)| *start <= text.len() - len)
+            .enumerate()
+        {
+            if index.is_multiple_of(64)
+                && deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+            {
+                // The caller rejects an expired projection. Never return a
+                // partially masked range list, even to a late observer.
+                return vec![(0, text.len())];
+            }
+            #[cfg(test)]
+            RETIRED_SCAN_VISIT.with(|slot| {
+                if let Some(visit) = slot.borrow_mut().as_mut() {
+                    visit();
+                }
+            });
+            let end = start + len;
+            if let Some(candidate) = text.get(start..end) {
+                if &format!("{:x}", sha2::Sha256::digest(candidate.as_bytes())) == expected {
+                    ranges.push((start, end));
                 }
             }
-            let step = out[pos..].chars().next().map_or(1, char::len_utf8);
-            pos += step;
         }
     }
-    out
+    ranges
 }
 
 /// Recursively redacts `credentials` across all string keys and values of a JSON `Value`.
@@ -1204,6 +1231,11 @@ pub(crate) struct OneShotStep {
     pub answered_route: Option<(String, String)>,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static ONE_SHOT_TIMEOUTS: std::cell::RefCell<Vec<(usize, Duration)>>;
+}
+
 impl RouteStep for OneShotStep {
     type Output = String;
 
@@ -1281,6 +1313,10 @@ impl RouteStep for OneShotStep {
                 options = options.with_reasoning_effort(effort);
             }
             let call = client.exec_chat(ModelSpec::Target(ctx.route.target.clone()), request, Some(&options));
+            #[cfg(test)]
+            let _ = ONE_SHOT_TIMEOUTS.try_with(|timeouts| {
+                timeouts.borrow_mut().push((ctx.route_idx, ctx.remaining));
+            });
             let response = match tokio::time::timeout(ctx.remaining, call).await {
                 Err(_elapsed) => {
                     let cut = self.shortened_by_bound || ctx.repeats > 0;

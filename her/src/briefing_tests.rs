@@ -37,7 +37,7 @@ fn layered_wake_fixture(label: &str, identity: bool) -> (FixtureRoot, RuntimeCon
         .save_card_version(&crate::memory::DigestCardWrite {
             person_id: "1001",
             scope: KEY,
-            summary: "层级印象丙 OLD_SECRET NEW_SECRET",
+            summary: "层级印象丙 COLD_BERRY WARM_BERRY",
             provenance: "inference",
             pending: false,
             source_run: None,
@@ -72,6 +72,320 @@ fn serve_console_requests(context: &RuntimeContext, n: usize) -> (RuntimeContext
 
 fn wake(context: &RuntimeContext, cfg: &Value, rpc: &str) -> crate::prompt::TestWake {
     crate::prompt::prepare_test_wake(context, cfg, KEY, "sid-18", "epoch-18", "atMention", rpc, "").unwrap()
+}
+
+fn count_wake_reads<T>(render: impl FnOnce() -> T) -> (T, impl Fn(&str) -> usize) {
+    use crate::runtime::OPTIONAL_TEXT_READS;
+    OPTIONAL_TEXT_READS.with(|trace| *trace.borrow_mut() = Some(Vec::new()));
+    let output = render();
+    let paths = OPTIONAL_TEXT_READS.with(|trace| trace.take().unwrap());
+    (output, move |file: &str| {
+        paths.iter().filter(|path| path.as_str() == file).count()
+    })
+}
+
+#[test]
+fn w2_wake_paired_clock_is_the_selected_replay_time_in_both_arms() {
+    let (_root, mut context, cfg) = layered_wake_fixture("paired-clock", true);
+    let reference = 1_700_000_000_000;
+    let clock = crate::prompt::clock_line(&cfg, reference);
+    for dense in [false, true] {
+        context.shadow = Some(std::sync::Arc::new(
+            crate::eval::shadow::ShadowCapture::new_for_test(
+                reference,
+                dense,
+                None,
+                None,
+                her_memory::RecallConfig::default(),
+            ),
+        ));
+        let wake = crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
+            context: &context,
+            cfg: &cfg,
+            key: KEY,
+            reason: "atMention",
+            prebuilt: "",
+            conversation: None,
+            include_token: false,
+            redact_model_view: true,
+            snapshot: &crate::briefing::InMemoryWakeSnapshot::empty(),
+            recall_store: None,
+        }).unwrap();
+        assert!(wake.text.contains(&clock), "paired prompt used host time");
+    }
+}
+
+#[test]
+fn w2_mandatory_inputs_one_persona_read_and_fresh_generation_check() {
+    use sha2::{Digest, Sha256};
+    let (_root, context, mut cfg) = layered_wake_fixture("persona input", true);
+    cfg["memory"]["layers"] = json!({"identityTokens": 10});
+    cfg["socialV2"]["context"]["stripFromModelText"] = json!(["隐名"]);
+    let core = "完整人设。".repeat(6);
+    let mut library = json!({
+        "format":1, "nextId":2, "default":"p1", "overrides":{},
+        "personas":{"p1":{"activeVersion":1,"versions":[
+            {"version":1,"approved":true,"name":" 小云 ","core":core,"compact":" 精简。 ","names":["云朵","隐名"]},
+            {"version":2,"approved":false,"name":"旧名","core":"忽略","compact":"忽略"}
+        ]}}
+    });
+    context
+        .write_atomic(
+            RuntimeArea::Data,
+            "personas.json",
+            library.to_string().as_bytes(),
+        )
+        .unwrap();
+    let (first, count) = count_wake_reads(|| wake(&context, &cfg, "persona-shared"));
+    let raw = json!(["p1", " 小云 ", core, " 精简。 "]);
+    assert_eq!(
+        first.record["persona"],
+        format!("{:x}", Sha256::digest(raw.to_string()))
+    );
+    assert!(first.text.contains("【人设】小云\n精简。"));
+    assert!(first.text.contains("云朵、【已隐藏】") && !first.text.contains("隐名"));
+    assert!(!first.text.contains("忽略"));
+    let writer = context.clone();
+    crate::prompt::AFTER_SECTIONS.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            library["personas"]["p1"]["versions"][0]["compact"] = json!("换版。");
+            writer
+                .write_atomic(
+                    RuntimeArea::Data,
+                    "personas.json",
+                    library.to_string().as_bytes(),
+                )
+                .unwrap();
+        }));
+    });
+    let changed = crate::prompt::prepare_test_wake(
+        &context,
+        &cfg,
+        KEY,
+        "sid-18",
+        "epoch-18",
+        "atMention",
+        "persona-changed",
+        "",
+    )
+    .unwrap_err();
+    assert_eq!(changed, crate::briefing::WAKE_BRIEFING_CHANGED);
+    assert_eq!(
+        count("personas.json"),
+        2,
+        "one persona snapshot for generation, compact and names plus one fresh publication check"
+    );
+}
+
+#[test]
+fn w2_mandatory_inputs_behaviour_checks_credentials_once_per_render() {
+    use crate::settings::REDACTION_DEADLINES;
+    let (_root, context, mut cfg) = layered_wake_fixture("behaviour input", true);
+    cfg["prompts"]["behaviour"] = json!({
+        "notAClerk":"自然聊天。", "proactive":"适时提问。", "groupConduct":"听完再说。", "repeat":"避免重复。"
+    });
+    cfg["socialV2"]["sticker"]["enabled"] = json!(false);
+    REDACTION_DEADLINES.with(|trace| *trace.borrow_mut() = Some(Vec::new()));
+    let started = std::time::Instant::now();
+    let shown = wake(&context, &cfg, "first-behaviour");
+    let reads = REDACTION_DEADLINES.with(|trace| trace.take().unwrap());
+    assert!(shown
+        .text
+        .contains("自然聊天。\n\n适时提问。\n\n听完再说。\n\n避免重复。\n\n"));
+    context
+        .write_atomic(
+            RuntimeArea::Config,
+            "harness-api-key",
+            "避免重复。".as_bytes(),
+        )
+        .unwrap();
+    let next = wake(&context, &cfg, "second-behaviour");
+    assert!(!next.text.contains("避免重复。") && next.text.contains(crate::prompt_text::REPEAT));
+    assert_eq!(
+        reads.len(),
+        2,
+        "one history read and one shared behaviour credential read"
+    );
+    assert!(reads.iter().all(
+        |d| d.is_some_and(|dl| dl > started && dl <= started + crate::briefing::WAKE_RECALL_BUDGET)
+    ));
+}
+
+#[test]
+fn w2_mandatory_inputs_audit_uses_current_credentials_and_original_deadline() {
+    use crate::settings::{PROMPT_AUDIT_DEADLINE, REDACTION_DEADLINES};
+    let (_root, context, mut cfg) = layered_wake_fixture("behaviour audit", true);
+    for text in ["先前安全句。", "后来变成凭据。"] {
+        crate::settings::apply(
+            &context,
+            "prompt.repeat",
+            &json!(text),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+    }
+    cfg["socialV2"]["sticker"]["enabled"] = json!(false);
+    cfg["prompts"]["behaviour"]["repeat"] = json!("初始拒绝项。");
+    context
+        .write_atomic(
+            RuntimeArea::Config,
+            "harness-api-key",
+            "初始拒绝项。".as_bytes(),
+        )
+        .unwrap();
+    let writer = context.clone();
+    crate::prompt_text::BEFORE_PROMPT_AUDIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            writer
+                .write_atomic(
+                    RuntimeArea::Config,
+                    "harness-api-key",
+                    "后来变成凭据。".as_bytes(),
+                )
+                .unwrap();
+        }));
+    });
+    REDACTION_DEADLINES.with(|trace| *trace.borrow_mut() = Some(Vec::new()));
+    PROMPT_AUDIT_DEADLINE.with(|observed| observed.set(None));
+    let rendered = wake(&context, &cfg, "rotated-before-audit");
+    let reads = REDACTION_DEADLINES.with(|trace| trace.take().unwrap());
+    let audit = PROMPT_AUDIT_DEADLINE.with(|observed| observed.take());
+    assert!(
+        !rendered.text.contains("后来变成凭据。"),
+        "audit accepted a newly active credential"
+    );
+    assert!(rendered.text.contains("先前安全句。") && !rendered.text.contains("初始拒绝项。"));
+    assert!(
+        audit.is_some() && reads.get(1) == Some(&audit),
+        "audit extended the original Wake deadline"
+    );
+}
+
+#[test]
+fn w2_mandatory_inputs_audit_rechecks_earlier_and_later_rules_in_one_refresh() {
+    use crate::settings::{PROMPT_AUDIT_DEADLINE, REDACTION_DEADLINES};
+    let (_root, context, mut cfg) = layered_wake_fixture("whole prompt audit", true);
+    crate::settings::apply(
+        &context,
+        "prompt.repeat",
+        &json!("旧版可用句。"),
+        "administrator",
+        "console",
+    )
+    .unwrap();
+    crate::sticker::save_for_runtime(&context, &[json!({"id":"fern","desc":"蕨叶"})]).unwrap();
+    cfg["socialV2"]["sticker"] = json!({"enabled":true,"includeInPrompt":true});
+    cfg["prompts"]["stickers"] = json!({"strategy":"表情先选轮换新词。","soften":"温和一点。"});
+    cfg["prompts"]["behaviour"] = json!({
+        "notAClerk":"前段轮换新词。","proactive":"第一处轮换旧词。",
+        "groupConduct":"后段轮换新词。","repeat":"第二处轮换旧词。"
+    });
+    let (ordinary, initial) = count_wake_reads(|| wake(&context, &cfg, "normal-rules"));
+    for marker in [
+        "表情先选轮换新词",
+        "前段轮换新词",
+        "后段轮换新词",
+        "第一处轮换旧词",
+        "第二处轮换旧词",
+    ] {
+        assert!(
+            ordinary.text.contains(marker),
+            "the control did not render a configured sibling"
+        );
+    }
+    context
+        .write_atomic(
+            RuntimeArea::Config,
+            "harness-api-key",
+            "轮换旧词".as_bytes(),
+        )
+        .unwrap();
+    let writer = context.clone();
+    crate::prompt_text::BEFORE_PROMPT_AUDIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            writer
+                .write_atomic(
+                    RuntimeArea::Config,
+                    "harness-api-key",
+                    "轮换新词".as_bytes(),
+                )
+                .unwrap();
+        }));
+    });
+    REDACTION_DEADLINES.with(|trace| *trace.borrow_mut() = Some(Vec::new()));
+    PROMPT_AUDIT_DEADLINE.with(|observed| observed.set(None));
+    let (checked, after) = count_wake_reads(|| wake(&context, &cfg, "rotated-rules"));
+    let deadlines = REDACTION_DEADLINES.with(|trace| trace.take().unwrap());
+    let audit = PROMPT_AUDIT_DEADLINE.with(|observed| observed.take());
+    assert!(
+        !checked.text.contains("轮换新词"),
+        "a sibling retained a credential rotated during audit"
+    );
+    assert!(!checked.text.contains("轮换旧词"));
+    assert!(
+        checked.text.contains("旧版可用句。")
+            && checked.text.contains("温和一点。")
+            && checked.text.contains("蕨叶")
+    );
+    assert!(audit.is_some() && deadlines.get(1) == Some(&audit));
+    assert_eq!(
+        after("harness-api-key"),
+        initial("harness-api-key") + 1,
+        "two denied rules must share exactly one fresh audit read"
+    );
+}
+
+#[test]
+fn w2_mandatory_inputs_disabled_stickers_skip_wake_io_only() {
+    let (_root, context, mut cfg) = layered_wake_fixture("sticker input gate", true);
+    crate::sticker::save_for_runtime(&context, &[json!({"id":"leaf","desc":"叶子"})]).unwrap();
+    for (enabled, include) in [(false, true), (true, false)] {
+        cfg["socialV2"]["sticker"] = json!({"enabled":enabled,"includeInPrompt":include});
+        let (block, count) =
+            count_wake_reads(|| crate::prompt::sticker_line_with_view(&context, &cfg, &cfg));
+        assert!(block.is_empty());
+        let (active, included, total, text, strategy) =
+            crate::prompt::sticker_parts_with_view(&context, &cfg, &cfg);
+        assert_eq!((active, included, total), (enabled, include, 1));
+        assert_eq!(text.contains("叶子"), include);
+        assert_eq!(
+            strategy,
+            if include {
+                crate::prompt_text::STICKER_STRATEGY
+            } else {
+                ""
+            }
+        );
+        assert_eq!(
+            count("stickers.json"),
+            0,
+            "omitted wake sticker section read its library"
+        );
+        assert_eq!(
+            count("harness-api-key"),
+            0,
+            "omitted wake sticker section read credentials"
+        );
+    }
+}
+
+#[test]
+fn w2_mandatory_inputs_enabled_stickers_render_strategy_once() {
+    let (_root, context, mut cfg) = layered_wake_fixture("sticker input strategy", true);
+    crate::sticker::save_for_runtime(&context, &[json!({"id":"leaf","desc":"叶子隐名"})]).unwrap();
+    cfg["socialV2"]["sticker"] = json!({"enabled":true,"includeInPrompt":true});
+    cfg["socialV2"]["context"]["stripFromModelText"] = json!(["隐名"]);
+    cfg["prompts"]["stickers"] = json!({"strategy":"适时发送。","soften":"留意语气。"});
+    let (block, count) =
+        count_wake_reads(|| crate::prompt::sticker_line_with_view(&context, &cfg, &cfg));
+    assert!(block.starts_with("适时发送。\n留意语气。\n"));
+    assert!(block.contains("叶子【已隐藏】") && !block.contains("隐名"));
+    assert_eq!(count("stickers.json"), 1);
+    assert!(
+        (1..=2).contains(&count("harness-api-key")),
+        "one strategy and one softening rule, no duplicate strategy read"
+    );
 }
 
 fn section(text: &str, name: &str) -> String {
@@ -275,6 +589,59 @@ fn redaction_marks_the_nickname_and_preserves_the_identity_and_id() {
 }
 
 #[test]
+fn w2_material_keeps_exact_fit_before_optional_hint() {
+    let (_root, context, mut cfg) = layered_wake_fixture("material exact fit", true);
+    let baseline = wake(&context, &cfg, "material-baseline");
+    assert_eq!(baseline.recalled.len(), 1);
+    assert!(!baseline.recall_block.contains("【记忆索引】"));
+    let exact = crate::briefing::estimate_tokens(&baseline.recall_block);
+    let conn = crate::memory::open_for_runtime(&context).unwrap();
+    crate::memory::write_memory(
+        &conn,
+        &crate::memory::MemoryInput {
+            owner_type: "session",
+            owner_id: KEY,
+            scope: "group",
+            kind: "fact",
+            subject: Some("额外词条"),
+            content: "与当前消息无关的记录",
+            tags: None,
+            source: "fixture",
+            importance: 0.5,
+        },
+    )
+    .unwrap();
+    drop(conn);
+    assert!(wake(&context, &cfg, "material-hint")
+        .recall_block
+        .contains("【记忆索引】"));
+
+    cfg["memory"]["layers"] = json!({"materialTokens": exact});
+    let fitted = wake(&context, &cfg, "material-exact");
+    assert_eq!(
+        fitted.recalled, baseline.recalled,
+        "the optional hint displaced a fitting hit"
+    );
+    assert_eq!(fitted.recall_block, baseline.recall_block);
+    let started = std::time::Instant::now();
+    let chat = crate::briefing::build_chatonly_material(
+        &context,
+        &cfg,
+        KEY,
+        &crate::social_state::generation("epoch-18"),
+        &Default::default(),
+        &crate::chat::Prompt::from("deepseek-v4.1-flash v0.2.1"),
+        started,
+    );
+    let chat = crate::briefing::WakeRecallOutcome::finish_chatonly(&context, started, Ok(chat));
+    assert_eq!(chat.recalled, baseline.recalled);
+    assert_eq!(chat.recall_block, baseline.recall_block);
+    cfg["memory"]["layers"]["materialTokens"] = json!(exact - 1);
+    let cut = wake(&context, &cfg, "material-short");
+    assert!(cut.recalled.is_empty() && cut.recall_block.is_empty());
+}
+
+#[test]
 fn the_index_hint_line_stays_within_its_allowance() {
     let (_root, context, cfg) = layered_wake_fixture("layers index hint", true);
     let conn = crate::memory::open_for_runtime(&context).unwrap();
@@ -362,6 +729,65 @@ fn recall_masks_a_term_crossing_the_visible_character_limit_before_budgeting() {
 }
 
 #[test]
+fn w2_wake_voice_permission_is_bounded_and_never_inherits_a_broken_override() {
+    let (_root, context, mut cfg) = layered_wake_fixture("bounded voice permission", true);
+    cfg["socialV2"]["voice"] = json!({"enabled":true,"tts":{"enabled":true}});
+    cfg["socialV2"]["tools"]["sendVoice"] = json!(true);
+    crate::settings::apply_conversation(
+        &context,
+        KEY,
+        "conversation.voiceTts",
+        &json!(true),
+        "fixture",
+        "console",
+    )
+    .unwrap();
+    assert!(wake(&context, &cfg, "voice-live")
+        .text
+        .contains("qq_say_voice"));
+    let db = rusqlite::Connection::open(context.data_dir().join("settings.db")).unwrap();
+    assert_eq!(db.execute("UPDATE conversation_settings SET value='42' WHERE conversation=?1 AND key='conversation.voiceTts'",[KEY]).unwrap(),1);
+    assert!(
+        !wake(&context, &cfg, "voice-invalid")
+            .text
+            .contains("【本地语音合成】"),
+        "an unreadable override inherited the global voice permission"
+    );
+}
+
+#[test]
+fn w2_wake_voice_permission_does_not_wait_for_the_ordinary_settings_reader() {
+    let (_root, context, mut cfg) = layered_wake_fixture("busy voice permission", true);
+    cfg["socialV2"]["voice"] = json!({"enabled":true,"tts":{"enabled":true}});
+    cfg["socialV2"]["tools"]["sendVoice"] = json!(true);
+    crate::settings::apply_conversation(
+        &context,
+        KEY,
+        "conversation.voiceTts",
+        &json!(true),
+        "fixture",
+        "console",
+    )
+    .unwrap();
+    assert!(
+        crate::prompt::voice_tts_line_with_runtime(&context, &cfg, KEY).contains("qq_say_voice")
+    );
+    let db = rusqlite::Connection::open(context.data_dir().join("settings.db")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")
+        .unwrap();
+    let started = std::time::Instant::now();
+    let line =
+        crate::prompt::voice_tts_line_with_runtime(&context.without_read_retries(), &cfg, KEY);
+    let elapsed = started.elapsed();
+    db.execute_batch("ROLLBACK").unwrap();
+    assert!(
+        elapsed <= crate::briefing::WAKE_RECALL_BUDGET,
+        "voice lookup took {elapsed:?}"
+    );
+    assert!(line.is_empty());
+}
+
+#[test]
 fn single_pass_blacklist_keeps_one_consistent_view_across_sections_and_snapshot() {
     let (_root, context, mut cfg) = layered_wake_fixture("single pass blacklist", true);
     cfg.as_object_mut().unwrap().remove("ownerQQ");
@@ -369,7 +795,7 @@ fn single_pass_blacklist_keeps_one_consistent_view_across_sections_and_snapshot(
         .write_atomic(
             RuntimeArea::Config,
             "model-text-blacklist.json",
-            br#"{"strip":["OLD_SECRET"]}"#,
+            br#"{"strip":["COLD_BERRY"]}"#,
         )
         .unwrap();
     let mut state = context.read_social_state().unwrap();
@@ -377,7 +803,7 @@ fn single_pass_blacklist_keeps_one_consistent_view_across_sections_and_snapshot(
         "seq": 1,
         "sender": "甲",
         "userId": "1001",
-        "text": "OLD_SECRET and NEW_SECRET",
+        "text": "COLD_BERRY and WARM_BERRY",
         "time": 1_000,
         "isSelf": false
     }]);
@@ -392,7 +818,7 @@ fn single_pass_blacklist_keeps_one_consistent_view_across_sections_and_snapshot(
                 .write_atomic(
                     RuntimeArea::Config,
                     "model-text-blacklist.json",
-                    br#"{"strip":["NEW_SECRET"]}"#,
+                    br#"{"strip":["WARM_BERRY"]}"#,
                 )
                 .unwrap();
         }))
@@ -401,14 +827,14 @@ fn single_pass_blacklist_keeps_one_consistent_view_across_sections_and_snapshot(
 
     let memory = section(&rendered.text, "impressions");
     assert!(
-        !memory.contains("OLD_SECRET") && memory.contains("NEW_SECRET"),
+        !memory.contains("COLD_BERRY") && memory.contains("【已隐藏】 WARM_BERRY"),
         "sections used the initial blacklist: {memory}"
     );
     let (_, snapshot) = rendered.text.rsplit_once("【本次消息快照】\n").unwrap();
     let (packet, _) = snapshot.split_once('\n').unwrap();
     let packet: Value = serde_json::from_str(packet).unwrap();
     assert_eq!(
-        packet["messages"][0]["text"], "【已隐藏】 and NEW_SECRET",
+        packet["messages"][0]["text"], "【已隐藏】 and WARM_BERRY",
         "the whole wake must use one blacklist snapshot without re-reading mid-wake: {packet}"
     );
 }
@@ -499,6 +925,214 @@ fn console_http_wake_snapshot_transport_applies_single_pass_blacklist() {
         "【已隐藏】 and NEW_HTTP_SECRET",
         "ConsoleHttpWakeSnapshot must use the single-pass blacklist overlay: {packet}"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn w2_wake_file_conflicts_do_not_restart_the_budget() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+
+    let (_root, context, cfg) = layered_wake_fixture("bounded file reads", true);
+    let conv = crate::conversation_state::ConversationState::for_runtime(&context)
+        .read(KEY)
+        .unwrap()
+        .unwrap();
+    context
+        .write_atomic(RuntimeArea::Data, "console-token", b"synthetic-credential")
+        .unwrap();
+    let mut late = Vec::new();
+    for leaf in [
+        "console-token",
+        "social-v2.json",
+        "identity.json",
+        "initial-prompts.json",
+    ] {
+        let gate = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(context.data_dir().join(leaf))
+            .unwrap();
+        let started = Instant::now();
+        let preview = crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
+            context: &context,
+            cfg: &cfg,
+            key: KEY,
+            reason: "atMention",
+            prebuilt: "",
+            conversation: Some(&conv),
+            include_token: false,
+            redact_model_view: true,
+            snapshot: &crate::briefing::InMemoryWakeSnapshot::empty(),
+            recall_store: None,
+        })
+        .unwrap();
+        let elapsed = started.elapsed();
+        drop(gate);
+        eprintln!(
+            "locked={leaf} elapsed={elapsed:?} path={:?}",
+            preview.recall_path
+        );
+        if elapsed > Duration::from_millis(250) {
+            late.push(leaf);
+        }
+        if matches!(leaf, "console-token" | "social-v2.json") {
+            assert!(preview.recalled.is_empty() && !preview.history_slot.present);
+            assert!(matches!(
+                preview.recall_path,
+                her_memory::RecallPath::SparseTimeout | her_memory::RecallPath::SparseUnavailable
+            ));
+        }
+    }
+    assert!(
+        late.is_empty(),
+        "file reads acquired another wait allowance: {late:?}"
+    );
+}
+
+#[test]
+fn w2_wake_ignores_locked_blacklist_diagnostics() {
+    use std::time::{Duration, Instant};
+    let (_root, context, cfg) = layered_wake_fixture("wake diagnostic lock", true);
+    let gate = context
+        .open_locked_file(RuntimeArea::Data, "locks/model-text-blacklist.lock")
+        .unwrap();
+    let started = Instant::now();
+    let live = wake(&context, &cfg, "locked-blacklist");
+    let live_elapsed = started.elapsed();
+    let started = Instant::now();
+    let chat = crate::briefing::build_chatonly_material(
+        &context,
+        &cfg,
+        KEY,
+        &crate::social_state::generation("epoch-18"),
+        &Default::default(),
+        &crate::chat::Prompt::from("deepseek-v4.1-flash v0.2.1"),
+        started,
+    );
+    let chat = crate::briefing::WakeRecallOutcome::finish_chatonly(&context, started, Ok(chat));
+    let chat_elapsed = started.elapsed();
+    drop(gate);
+    eprintln!("diagnostic lock live={live_elapsed:?} chat={chat_elapsed:?}");
+    assert!(
+        live_elapsed <= Duration::from_millis(250),
+        "live waited on diagnostic state"
+    );
+    assert!(
+        chat_elapsed <= Duration::from_millis(250),
+        "ChatOnly waited on diagnostic state"
+    );
+    assert_eq!(live.recalled, [1]);
+    assert_eq!(chat.recalled, [1]);
+}
+
+#[test]
+fn w2_read_only_wake_does_not_create_or_upgrade_memory() {
+    for preview in [true, false] {
+        for enabled in [true, false] {
+            for legacy in [false, true] {
+                let (_root, context) = card_wake_fixture("read only wake", "fixture-console-token");
+                let cfg = json!({"memory":{"enabled": enabled}});
+                let shared = crate::harness::TurnMemoryStore::new();
+                let conv = crate::conversation_state::Conversation::from_value(&json!({
+                    "unread":[{"seq":1,"text":"synthetic query","sender":"speaker"}]
+                }))
+                .unwrap();
+                if legacy {
+                    drop(initialize_fixture_memory_database(&context));
+                }
+                let path = crate::memory::db_path_for_runtime(&context).unwrap();
+                let before = legacy.then(|| std::fs::read(&path).unwrap());
+                let (ids, path_taken) = if preview {
+                    let wake =
+                        crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
+                            context: &context,
+                            cfg: &cfg,
+                            key: KEY,
+                            reason: "atMention",
+                            prebuilt: "",
+                            conversation: Some(&conv),
+                            include_token: false,
+                            redact_model_view: true,
+                            snapshot: &crate::briefing::InMemoryWakeSnapshot::empty(),
+                            recall_store: Some(&shared),
+                        })
+                        .unwrap();
+                    (wake.recalled, wake.recall_path)
+                } else {
+                    let started = std::time::Instant::now();
+                    let chat = crate::briefing::build_chatonly_material(
+                        &context,
+                        &cfg,
+                        KEY,
+                        "epoch",
+                        &conv,
+                        &crate::chat::Prompt::from("synthetic query"),
+                        started,
+                    );
+                    let chat = crate::briefing::WakeRecallOutcome::finish_chatonly(
+                        &context, started, Ok(chat),
+                    );
+                    (chat.recalled, chat.recall_path)
+                };
+                let case = format!("preview={preview}, enabled={enabled}, legacy={legacy}");
+                assert_eq!(
+                    path.try_exists().unwrap(),
+                    legacy,
+                    "created memory.db for {case}"
+                );
+                if let Some(bytes) = before {
+                    assert!(
+                        std::fs::read(&path).unwrap() == bytes,
+                        "upgraded memory.db for {case}"
+                    );
+                }
+                assert!(ids.is_empty(), "{case}");
+                if enabled && legacy {
+                    assert_eq!(
+                        path_taken,
+                        her_memory::RecallPath::SparseUnavailable,
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn w2_read_only_wake_projects_overdue_affinity_without_persisting_decay() {
+    let (_root, context, cfg) = layered_wake_fixture("preview overdue affinity", true);
+    let conn = crate::memory::open_for_runtime(&context).unwrap();
+    conn.execute(
+        "INSERT INTO person_affinity VALUES('1001', ?1, 82, 0, 3, 1, 2, 3)",
+        [KEY],
+    )
+    .unwrap();
+    let shared = crate::harness::TurnMemoryStore::new();
+    let preview = crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
+        context: &context,
+        cfg: &cfg,
+        key: KEY,
+        reason: "proactiveCheck",
+        prebuilt: "",
+        conversation: None,
+        include_token: false,
+        redact_model_view: true,
+        snapshot: &crate::briefing::InMemoryWakeSnapshot::empty(),
+        recall_store: Some(&shared),
+    })
+    .unwrap();
+    assert!(section(&preview.text, "impressions").contains("50/100"));
+    let state: (i64, i64, i64) = conn
+        .query_row(
+            "SELECT score, version, (SELECT count(*) FROM person_affinity_updates)
+         FROM person_affinity WHERE canonical_scope=?1 AND person_id='1001'",
+            [KEY],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state, (82, 3, 0), "preview persisted passive decay");
 }
 
 #[test]
@@ -662,7 +1296,7 @@ fn preview_wake_reads_harness_briefing_and_resets_on_persona_switch() {
     .unwrap();
     assert_eq!(w1.recalled.len(), 1);
     harness
-        .commit_test_wake_briefing(&cfg, KEY, &epoch, "t-prev-1", &w1.text, record)
+        .commit_test_wake_briefing(&cfg, KEY, &epoch, "t-prev-1", &w1, record)
         .unwrap();
 
     let preview_snapshot = crate::briefing::PreviewWakeSnapshot {
@@ -1111,4 +1745,846 @@ fn seam1_owner_private_briefing_injects_bounded_redacted_shared_history_via_sing
     .unwrap();
     assert!(gw.alerted.is_empty(), "history fixture triggered owner alerts: {:?}", gw.alerted);
     assert!(!gw.text.contains("海边散步"), "private shared_history must never appear in group briefing:\n{}", gw.text);
+}
+
+fn interrupt_wake_scan(delay: std::time::Duration) -> std::time::Duration {
+    let scan = rusqlite::Connection::open_in_memory().unwrap();
+    let began = std::time::Instant::now();
+    let guard = her_memory::SqlDeadlineGuard::arm(&scan, began + delay).unwrap();
+    let error = scan
+        .query_row(
+            "WITH RECURSIVE load(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM load)
+             SELECT sum(n) FROM load",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+    assert!(guard.finish());
+    began.elapsed()
+}
+
+fn mimic_handoff_fixture(
+    label: &str,
+    stall: std::time::Duration,
+) -> (
+    FixtureRoot,
+    RuntimeContext,
+    Value,
+    crate::turn_ledger::Recorder,
+    std::thread::JoinHandle<(std::time::Instant, std::time::Duration, std::time::Instant)>,
+) {
+    use std::time::{Duration, Instant};
+
+    let (root, context, mut cfg) = layered_wake_fixture(label, true);
+    cfg.as_object_mut().unwrap().remove("ownerQQ");
+    let turn = crate::turn_ledger::Recorder::begin_reserved2(
+        &context,
+        KEY,
+        "harness",
+        "atMention",
+        &crate::send_outbox::token_epoch("epoch-18"),
+        &[],
+    )
+    .unwrap();
+    let now = crate::turn_ledger::now_ms();
+    let cap = crate::wake::turn_budget(&cfg).hard_cap_ms;
+    turn.set_budget(now, now + cap, cap, now + cap).unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let context = context.with_console_port(listener.local_addr().unwrap().port());
+    let served = context.clone();
+    let served_cfg = context.load_config().unwrap();
+    let server = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stream = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let (socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .expect("missing mandatory snapshot request")
+                .unwrap();
+            socket.into_std().unwrap()
+        });
+        stream.set_nonblocking(false).unwrap();
+        let requested = Instant::now();
+        let stalled = if stall.is_zero() {
+            Duration::ZERO
+        } else {
+            interrupt_wake_scan(stall)
+        };
+        let released = Instant::now();
+        handle_conn(
+            stream,
+            served_cfg,
+            served,
+            std::sync::Arc::new(std::sync::Mutex::new(true)),
+        );
+        (requested, stalled, released)
+    });
+    (root, context, cfg, turn, server)
+}
+
+#[test]
+fn w2_wake_chatonly_saturation_drops_the_queued_read() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let (_root, context, cfg) = layered_wake_fixture("chatonly saturated pool", true);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (occupied, entered) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let blocker = runtime.spawn_blocking(move || {
+        occupied.send(()).unwrap();
+        held.recv_timeout(Duration::from_millis(600)).is_ok()
+    });
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    let probe = crate::memory::install_open_probe(&context);
+    let started = Instant::now();
+    let result = runtime.block_on(crate::briefing::chatonly_recall(
+        context.clone(),
+        cfg,
+        KEY.into(),
+        crate::social_state::generation("epoch-18"),
+        crate::chat::Prompt::from("deepseek-v4.1-flash v0.2.1"),
+        started,
+    ));
+    let recall = crate::briefing::WakeRecallOutcome::finish_chatonly(&context, started, result);
+    let elapsed = started.elapsed();
+    let _ = release.send(());
+    let released_by_caller = runtime.block_on(blocker).unwrap();
+    drop(runtime);
+    assert!(
+        released_by_caller && elapsed <= crate::briefing::WAKE_RECALL_BUDGET,
+        "ChatOnly waited {elapsed:?} for worker capacity"
+    );
+    assert_eq!(recall.recall_path, her_memory::RecallPath::SparseTimeout);
+    assert!(recall.recalled.is_empty() && !recall.wake_deadline_exceeded);
+    assert_eq!(probe.opens(), 0);
+}
+
+#[test]
+fn w2_wake_mimic_saturated_pool_returns_timeout_before_mandatory_worker_retires() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (_root, context, cfg, turn, server) =
+        mimic_handoff_fixture("saturated wake pool", Duration::ZERO);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (occupied, entered) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let blocker = runtime.spawn_blocking(move || {
+        occupied.send(()).unwrap();
+        held.recv_timeout(Duration::from_millis(600)).is_ok()
+    });
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    let started = Instant::now();
+    let mut received = None;
+    let result = runtime.block_on(crate::briefing::observe_mimic_handoff(
+        context,
+        cfg,
+        KEY,
+        "epoch-18",
+        turn.id.clone(),
+        started,
+        || {},
+        |ids, _, nanos| {
+            received = Some((started.elapsed(), ids.to_vec(), Duration::from_nanos(nanos)));
+            let _ = release.send(());
+        },
+    ));
+    let settled = started.elapsed();
+    let released_by_caller = runtime.block_on(blocker).unwrap();
+    server.join().unwrap();
+    turn.end("completed", "bounded worker saturation").unwrap();
+    let (wake, record) = result.unwrap();
+    let (elapsed, ids, observed) = received.unwrap();
+    eprintln!(
+        "mimic pool saturation observed={observed:?} returned={elapsed:?} settled={settled:?}"
+    );
+    assert!(
+        released_by_caller && elapsed <= crate::briefing::WAKE_RECALL_BUDGET,
+        "Mimic waited for the blocking pool before reporting failure"
+    );
+    assert!(observed > Duration::ZERO && observed <= elapsed && elapsed < settled);
+    assert_eq!(wake.wake_elapsed_ns, observed.as_nanos() as u64);
+    assert_eq!(wake.recall_path, her_memory::RecallPath::SparseTimeout);
+    assert!(ids.is_empty() && wake.recalled.is_empty() && wake.material_span.is_none());
+    assert!(wake.has_snapshot);
+    assert!(
+        record.is_none(),
+        "a late worker cannot replace an unverified plan"
+    );
+}
+
+#[tokio::test]
+async fn w2_wake_mimic_caller_receives_fitted_sparse_before_delayed_loopback() {
+    use std::time::{Duration, Instant};
+
+    let (_root, context, cfg, turn, server) =
+        mimic_handoff_fixture("slow snapshot handoff", Duration::from_millis(300));
+    let started = Instant::now();
+    let mut received = None;
+    let result = crate::briefing::observe_mimic_handoff(
+        context,
+        cfg,
+        KEY,
+        "epoch-18",
+        turn.id.clone(),
+        started,
+        || {},
+        |ids, fitted, nanos| {
+            received = Some((
+                Instant::now(),
+                ids.to_vec(),
+                fitted,
+                Duration::from_nanos(nanos),
+            ));
+        },
+    )
+    .await;
+    let settled = started.elapsed();
+    let (requested, stalled, released) = server.join().unwrap();
+    turn.end("completed", "loopback handoff").unwrap();
+    let (wake, record) = result.unwrap();
+    let (ready, ids, fitted, observed) = received.unwrap();
+    let elapsed = ready.duration_since(started);
+    eprintln!(
+        "mimic sparse observed={observed:?} returned={elapsed:?} request={:?} stalled={stalled:?} settled={settled:?}",
+        requested.duration_since(started)
+    );
+    assert!(stalled > crate::briefing::WAKE_RECALL_BUDGET);
+    assert!(
+        ready < released && elapsed <= crate::briefing::WAKE_RECALL_BUDGET,
+        "the caller was blocked on the mandatory loopback snapshot for {elapsed:?}"
+    );
+    assert!(observed > Duration::ZERO && observed <= elapsed);
+    assert_eq!(ids, [1]);
+    assert!(fitted && !wake.wake_deadline_exceeded);
+    assert!(wake.has_snapshot && wake.text.contains("【本次消息快照】"));
+    assert!(!wake.text.contains("epoch-18"));
+    assert_eq!(wake.recalled, ids);
+    let record = record.unwrap();
+    assert_eq!(record["pending"]["recalled"], json!([1]));
+    assert_eq!(record["pending"]["rpcId"], turn.id);
+    assert!(record["installed"].is_null());
+}
+
+#[tokio::test]
+async fn w2_wake_mimic_late_caller_cannot_publish_a_ready_worker_selection() {
+    use std::time::{Duration, Instant};
+
+    let (_root, context, cfg, turn, server) =
+        mimic_handoff_fixture("late worker handoff", Duration::ZERO);
+    let started = Instant::now();
+    let mut received = None;
+    let mut blocked = Duration::ZERO;
+    let result = crate::briefing::observe_mimic_handoff(
+        context,
+        cfg,
+        KEY,
+        "epoch-18",
+        turn.id.clone(),
+        started,
+        || blocked = interrupt_wake_scan(Duration::from_millis(260)),
+        |ids, _, nanos| {
+            received = Some((started.elapsed(), ids.to_vec(), Duration::from_nanos(nanos)))
+        },
+    )
+    .await;
+    server.join().unwrap();
+    turn.end("completed", "late receive").unwrap();
+    let (wake, record) = result.unwrap();
+    let (elapsed, ids, observed) = received.unwrap();
+    eprintln!(
+        "mimic worker receive blocked={blocked:?} observed={observed:?} returned={elapsed:?}"
+    );
+    assert!(
+        observed >= blocked && observed <= elapsed && wake.wake_deadline_exceeded,
+        "worker handoff delay is missing from the deadline"
+    );
+    assert_eq!(wake.recall_path, her_memory::RecallPath::SparseTimeout);
+    assert!(ids.is_empty() && wake.recalled.is_empty() && wake.recall_block.is_empty());
+    assert!(wake.material_span.is_none() && !wake.text.contains("层级材料戊"));
+    assert!(wake.has_snapshot);
+    assert_eq!(record.unwrap()["pending"]["recalled"], json!([]));
+}
+
+#[test]
+fn w2_wake_late_snapshot_preserves_ready_material_in_both_views_only() {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    struct LateSnapshot(Cell<Option<(Instant, Duration)>>);
+    impl crate::briefing::WakeSnapshot for LateSnapshot {
+        fn fetch(&self, _: &str, _: &str, _: &str) -> Result<Option<Value>, String> {
+            let began = Instant::now();
+            let stalled = interrupt_wake_scan(Duration::from_millis(260));
+            self.0.set(Some((began, stalled)));
+            Ok(Some(
+                json!({"messages": [{"seq": 1, "text": "snapshot-orchard"}]}),
+            ))
+        }
+    }
+
+    let (_root, context, cfg) = layered_wake_fixture("late mandatory snapshot", true);
+    let first = wake(&context, &cfg, "first");
+    assert_eq!(first.recalled, [1]);
+    let mut record = first.record;
+    assert!(crate::briefing_delivery::delivered(&mut record, "first", 1));
+    let conn = crate::memory::open_for_runtime(&context).unwrap();
+    let next = crate::memory::write_memory(
+        &conn,
+        &crate::memory::MemoryInput {
+            owner_type: "session",
+            owner_id: KEY,
+            scope: "group",
+            kind: "fact",
+            subject: None,
+            content: "deepseek-v4.1-flash v0.2.1 second-orchard",
+            tags: None,
+            source: "fixture",
+            importance: 1.0,
+        },
+    )
+    .unwrap();
+    drop(conn);
+    let assemble = |snapshot: &dyn crate::briefing::WakeSnapshot| {
+        crate::briefing::assemble_wake(
+            &crate::briefing::WakeRequest {
+                context: &context,
+                cfg: &cfg,
+                key: KEY,
+                sid: "sid-18",
+                alert_epoch: "epoch-18",
+                token: "epoch-18",
+                turn_id: "second",
+                receipt_id: "second",
+                reason: "atMention",
+                prebuilt: "",
+                include_token: false,
+                snapshot,
+                memory_store: None,
+            },
+            &mut record.clone(),
+        )
+        .unwrap()
+    };
+    let ordinary = assemble(&crate::briefing::InMemoryWakeSnapshot::empty());
+    assert_eq!(ordinary.recalled, [next]);
+    assert!(ordinary
+        .full_projection()
+        .unwrap()
+        .text
+        .contains("second-orchard"));
+
+    let snapshot = LateSnapshot(Cell::new(None));
+    let start = Instant::now();
+    let late = assemble(&snapshot);
+    let elapsed = start.elapsed();
+    let observed = Duration::from_nanos(late.wake_elapsed_ns);
+    let (fetch, stalled) = snapshot.0.get().unwrap();
+    let before_fetch = fetch.duration_since(start);
+    eprintln!(
+        "mimic both views observed={observed:?} before_fetch={before_fetch:?} snapshot={stalled:?} settled={elapsed:?}"
+    );
+    assert!(stalled > crate::briefing::WAKE_RECALL_BUDGET);
+    assert!(
+        observed > Duration::ZERO
+            && observed <= before_fetch
+            && before_fetch <= crate::briefing::WAKE_RECALL_BUDGET,
+        "both views must be ready before mandatory snapshot work"
+    );
+    assert!(elapsed >= before_fetch + stalled && !late.wake_deadline_exceeded);
+    assert_eq!(late.recall_path, ordinary.recall_path);
+    assert_eq!(late.record["pending"]["recalled"], json!([1, next]));
+    assert_eq!(late.recalled, [next]);
+    assert_eq!(late.recall_block, ordinary.recall_block);
+    let (start, end) = late.material_span.unwrap();
+    assert_eq!(&late.text[start..end], late.recall_block);
+    let full = late.full_projection().unwrap();
+    assert!(full
+        .text
+        .contains(crate::prompt::BRIEFING_RETRIEVAL_TEXT.trim_end()));
+    assert!(full.text.contains("second-orchard") && full.has_material());
+    for view in [&late.text, &full.text] {
+        assert!(view.contains("snapshot-orchard"));
+        assert!(view.find("second-orchard").unwrap() < view.find("snapshot-orchard").unwrap());
+    }
+}
+
+#[test]
+fn w2_audit_rebuild_never_starts_a_second_query() {
+    let (_root, context, cfg) = layered_wake_fixture("same generation audit", true);
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = calls.clone();
+    let _model = crate::memory::install_fixture_embeddings(&context, move |_| {
+        observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        None
+    });
+    let first = wake(&context, &cfg, "audit-first");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let model = crate::memory::dense_model_for_wake(&context).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while model.is_busy() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first query did not retire"
+        );
+        std::thread::yield_now();
+    }
+    let mut record = first.record;
+    assert!(crate::briefing_delivery::delivered(
+        &mut record,
+        "audit-first",
+        1
+    ));
+    let rebuilt = crate::briefing::reassemble_full_for_audit(
+        &context,
+        &cfg,
+        KEY,
+        "sid-18",
+        "epoch-18",
+        "audit-second",
+        "atMention",
+        "",
+        &mut record,
+        None,
+        "",
+    )
+    .unwrap();
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "audit issued another query"
+    );
+    assert_eq!(record["pending"]["recalled"], json!(first.recalled));
+    assert_eq!(rebuilt.generation, first.generation);
+    assert!(rebuilt.recalled.is_empty());
+}
+
+async fn chat_recall_probe(
+    context: &RuntimeContext,
+    cfg: &Value,
+) -> crate::briefing::WakeRecallOutcome {
+    let started = std::time::Instant::now();
+    let result = crate::briefing::chatonly_recall(
+        context.clone(),
+        cfg.clone(),
+        KEY.to_owned(),
+        crate::social_state::generation("epoch-18"),
+        crate::chat::Prompt::from("deepseek-v4.1-flash v0.2.1"),
+        started,
+    )
+    .await;
+    crate::briefing::WakeRecallOutcome::finish_chatonly(context, started, result)
+}
+
+async fn verify_stalled_dense_reader(mimic: bool) {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    let (_root, context, mut cfg, server) = if mimic {
+        let (root, context, cfg, turn, server) =
+            mimic_handoff_fixture("dense reader Mimic", Duration::ZERO);
+        (root, context, cfg, Some((turn, server)))
+    } else {
+        let (root, context, cfg) = layered_wake_fixture("dense reader chat", true);
+        (root, context, cfg, None)
+    };
+    cfg["memory"]["inject"]["relatedTopK"] = json!(2);
+    let second = crate::memory::write_memory(
+        &crate::memory::open_for_runtime(&context).unwrap(),
+        &crate::memory::MemoryInput {
+            owner_type: "session",
+            owner_id: KEY,
+            scope: "group",
+            kind: "fact",
+            subject: None,
+            content: "deepseek-v4.1-flash v0.2.1",
+            tags: None,
+            source: "fixture",
+            importance: 1.0,
+        },
+    )
+    .unwrap();
+    let baseline = chat_recall_probe(&context, &cfg).await;
+    assert_eq!(baseline.recalled, [second, 1]);
+
+    let (entered, began) = mpsc::channel();
+    let (release, hold) = mpsc::channel();
+    let mut stall = Some(move || {
+        entered.send(Instant::now()).unwrap();
+        // The bound also lets the original synchronous implementation retire.
+        let _ = hold.recv_timeout(Duration::from_secs(4));
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let submitted = calls.clone();
+    let root = context.clone();
+    let _fixture = crate::memory::install_fixture_embeddings(&context, move |inputs| {
+        submitted.fetch_add(1, Ordering::SeqCst);
+        if let Some(stall) = stall.take() {
+            // Install after encoding begins. The next actual open is the
+            // optional ranking connection, after the initial sparse reader.
+            crate::memory::on_next_fixture_open(&root, stall);
+        }
+        Some(vec![
+            vec![1.0; her_memory::MULTILINGUAL_E5_SMALL.dimensions];
+            inputs.len()
+        ])
+    });
+    let model = crate::memory::dense_model_for_wake(&context).unwrap();
+    let started = Instant::now();
+    let (ids, returned, measured, path) = if let Some((turn, server)) = server {
+        let mut handoff = None;
+        let response = crate::briefing::observe_mimic_handoff(
+            context.clone(),
+            cfg.clone(),
+            KEY,
+            "epoch-18",
+            turn.id.clone(),
+            started,
+            || {},
+            |ids, fitted, ns| handoff = Some((ids.to_vec(), started.elapsed(), ns, fitted)),
+        )
+        .await;
+        server.join().unwrap();
+        turn.end("completed", "dense reader handoff").unwrap();
+        let (wake, receipt) = response.unwrap();
+        let (ids, elapsed, ns, fitted) = handoff.unwrap();
+        assert_eq!(wake.recalled, ids);
+        assert!(fitted);
+        assert_eq!(receipt.unwrap()["pending"]["recalled"], json!(ids));
+        (ids, elapsed, ns, wake.recall_path)
+    } else {
+        let outcome = chat_recall_probe(&context, &cfg).await;
+        (
+            outcome.recalled,
+            started.elapsed(),
+            outcome.wake_elapsed_ns,
+            outcome.recall_path,
+        )
+    };
+    let entered = began.try_recv().expect("dense read never began");
+    let busy = model.is_busy();
+    let mut waiting = Vec::new();
+    for _ in 0..2 {
+        let result = chat_recall_probe(&context, &cfg).await;
+        waiting.push((result.recalled, result.recall_path, result.wake_elapsed_ns));
+    }
+    let _ = release.send(());
+    let bound = Instant::now() + Duration::from_secs(2);
+    while model.is_busy() {
+        assert!(Instant::now() < bound, "dense reader did not retire");
+        std::thread::yield_now();
+    }
+    eprintln!("dense reader mimic={mimic} started={:?} handoff={returned:?} measured_ns={measured} ids={ids:?} held={busy} subsequent={waiting:?} retired={:?}",
+        entered.duration_since(started), started.elapsed());
+    assert_eq!(
+        ids, baseline.recalled,
+        "a stalled optional reader displaced the fitted sparse result"
+    );
+    assert_eq!(
+        path,
+        her_memory::RecallPath::DenseFallback(her_memory::DenseFallbackReason::DeadlineExceeded)
+    );
+    assert!(returned <= crate::briefing::WAKE_RECALL_BUDGET);
+    assert!(measured > 0 && Duration::from_nanos(measured) <= returned);
+    assert!(
+        busy,
+        "a late dense reader released its permit before retirement"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a request queued behind the reader"
+    );
+    for (kept, path, ns) in waiting {
+        assert_eq!(kept, baseline.recalled);
+        assert_eq!(
+            path,
+            her_memory::RecallPath::DenseFallback(her_memory::DenseFallbackReason::Busy)
+        );
+        assert!(ns > 0 && Duration::from_nanos(ns) <= crate::briefing::WAKE_RECALL_BUDGET);
+    }
+    let fresh = chat_recall_probe(&context, &cfg).await;
+    assert_eq!(fresh.recalled, baseline.recalled);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn w2_wake_chat_stalled_dense_reader_keeps_the_fitted_sparse_result() {
+    verify_stalled_dense_reader(false).await;
+}
+
+#[tokio::test]
+async fn w2_wake_mimic_stalled_dense_reader_keeps_the_fitted_sparse_result() {
+    verify_stalled_dense_reader(true).await;
+}
+
+#[test]
+fn w2_wake_250ms_isolation_under_stalled_load_inference_restore_busy_and_incarnation() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    };
+    use std::time::{Duration, Instant};
+
+    let measure = |context: &RuntimeContext, cfg: &Value, label: &str| {
+        let started = Instant::now();
+        let result = wake(context, cfg, label);
+        let elapsed = started.elapsed();
+        eprintln!(
+            "{label} elapsed={elapsed:?} measured_ns={} path={:?} ordered_ids={:?}",
+            result.wake_elapsed_ns, result.recall_path, result.recalled,
+        );
+        assert!(
+            elapsed <= Duration::from_millis(250),
+            "{label} overran: {elapsed:?}"
+        );
+        assert!(
+            result.wake_elapsed_ns > 0 && !result.wake_deadline_exceeded,
+            "{label}"
+        );
+        assert!(Duration::from_nanos(result.wake_elapsed_ns) <= elapsed);
+        result
+    };
+
+    // Run both stalls against the identical database and the same independent sparse ranking.
+    let lexical = "deepseek-v4.1-flash v0.2.1";
+    let (_root, context, mut cfg) = layered_wake_fixture("w2-bounded-worker", true);
+    cfg.as_object_mut().unwrap().remove("ownerQQ");
+    cfg["memory"]["inject"]["relatedTopK"] = json!(2);
+    let conn = crate::memory::open_for_runtime(&context).unwrap();
+    let later = crate::memory::write_memory(
+        &conn,
+        &crate::memory::MemoryInput {
+            owner_type: "session",
+            owner_id: KEY,
+            scope: "group",
+            kind: "fact",
+            subject: None,
+            content: lexical,
+            tags: None,
+            source: "fixture",
+            importance: 1.0,
+        },
+    )
+    .unwrap();
+    drop(conn);
+    let mut sparse_context = context.clone();
+    sparse_context.shadow = Some(Arc::new(crate::eval::shadow::ShadowCapture::new_for_test(
+        crate::prompt::now_ms(),
+        false,
+        None,
+        None,
+        her_memory::RecallConfig::default(),
+    )));
+    let baseline = measure(&sparse_context, &cfg, "sparse-only");
+    assert_eq!(
+        baseline.recalled,
+        [later, 1],
+        "include the later, higher scoring row"
+    );
+
+    for phase in ["load", "inference"] {
+        let (entered, started) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (retired, finished) = mpsc::channel();
+        // Only the fixture worker takes this receiver mutex, inside its model
+        // callback. The controller signals it without holding any store gate.
+        let released = Mutex::new(released);
+        let peak = Arc::new(AtomicUsize::new(0));
+        let observed = peak.clone();
+        let active = AtomicUsize::new(0);
+        let stall = move || {
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            observed.fetch_max(now, Ordering::SeqCst);
+            entered.send(Instant::now()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            active.fetch_sub(1, Ordering::SeqCst);
+            retired.send(Instant::now()).unwrap();
+        };
+        let _fixture = if phase == "load" {
+            crate::memory::install_fixture_embedding_loader(&context, move || {
+                stall();
+                None
+            })
+        } else {
+            crate::memory::install_fixture_embeddings(&context, move |texts| {
+                stall();
+                Some(vec![
+                    vec![1.0; her_memory::MULTILINGUAL_E5_SMALL.dimensions];
+                    texts.len()
+                ])
+            })
+        };
+        let model = crate::memory::dense_model_for_wake(&context).unwrap();
+        let start = Instant::now();
+        let first = measure(&context, &cfg, phase);
+        let admission = started.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(model.is_busy(), "permit released before {phase} retired");
+        assert_eq!(
+            first.recall_path,
+            her_memory::RecallPath::DenseFallback(
+                her_memory::DenseFallbackReason::DeadlineExceeded,
+            )
+        );
+        assert_eq!(first.recalled, baseline.recalled);
+        assert_eq!(first.recall_block, baseline.recall_block);
+        for attempt in 1..=3 {
+            let busy = measure(&context, &cfg, &format!("{phase}-busy-{attempt}"));
+            assert_eq!(
+                busy.recall_path,
+                her_memory::RecallPath::DenseFallback(her_memory::DenseFallbackReason::Busy,)
+            );
+            assert_eq!(busy.recalled, baseline.recalled);
+            assert_eq!(busy.recall_block, baseline.recall_block);
+            assert!(model.is_busy());
+        }
+        release.send(()).unwrap();
+        let retirement = finished.recv_timeout(Duration::from_secs(1)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while model.is_busy() {
+            assert!(Instant::now() < deadline, "{phase} permit never retired");
+            std::thread::yield_now();
+        }
+        assert!(
+            started.try_recv().is_err(),
+            "a rejected query entered the worker"
+        );
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+        eprintln!(
+            "{phase} entered={:?} retired={:?} peak={} busy={}",
+            admission.duration_since(start),
+            retirement.duration_since(start),
+            peak.load(Ordering::SeqCst),
+            model.is_busy()
+        );
+    }
+    let recovered = measure(&sparse_context, &cfg, "sparse-after-retirement");
+    assert_eq!(recovered.recalled, baseline.recalled);
+    assert_eq!(recovered.recall_block, baseline.recall_block);
+
+    // A blocked initial memory read leaves time to report a bounded sparse failure.
+    let (_root_rg, ctx_rg, mut cfg_rg) = layered_wake_fixture("w2-restore-gate", true);
+    cfg_rg.as_object_mut().unwrap().remove("ownerQQ");
+    let lock_path = ctx_rg
+        .resolve_path(
+            crate::runtime::RuntimeArea::Data,
+            "locks/restore-writers.lock",
+            crate::runtime::PathIntent::WriteFile,
+        )
+        .unwrap();
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let gate = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).unwrap();
+    gate.lock().unwrap();
+    let w_rg = measure(&ctx_rg, &cfg_rg, "restore-gate");
+    assert_eq!(w_rg.recall_path, her_memory::RecallPath::SparseTimeout);
+    gate.unlock().unwrap();
+
+    // Rotation between the sparse snapshot and hybrid completion rejects stale work.
+    let (_root_inc, ctx_inc, _cfg_inc) = layered_wake_fixture("w2-incarnation", true);
+    let store = crate::memory::open_store(&ctx_inc, &cfg).unwrap();
+    let snapshot = her_memory::prepare_sparse_snapshot(
+        &store.for_reader(KEY),
+        lexical,
+        5,
+        &[],
+        &her_memory::RecallConfig::default(),
+        true,
+    )
+    .unwrap();
+    let conn = crate::memory::open_ready_for_runtime(&ctx_inc).unwrap();
+    her_memory::rotate_incarnation(&conn).unwrap();
+    let hybrid_after = her_memory::complete_hybrid_from_snapshot(
+        &store.for_reader(KEY),
+        &snapshot,
+        &vec![0u8; her_memory::MULTILINGUAL_E5_SMALL.dimensions * std::mem::size_of::<f32>()],
+        &her_memory::MULTILINGUAL_E5_SMALL.fingerprint(),
+        5,
+        &her_memory::RecallConfig::default(),
+    )
+    .unwrap();
+    assert!(matches!(hybrid_after, Err(her_memory::DenseFallbackReason::SnapshotChanged)));
+}
+
+#[test]
+fn w2_wake_sparse_timeout_and_sparse_unavailable_are_distinct() {
+    let (_root, context, mut cfg) = layered_wake_fixture("w2-sparse-unavail", true);
+    cfg.as_object_mut().unwrap().remove("ownerQQ");
+    std::fs::write(
+        context.resolve_path(RuntimeArea::Memory, "memory.db", crate::runtime::PathIntent::WriteFile).unwrap(),
+        b"corrupt non-sqlite bytes",
+    )
+    .unwrap();
+    let w = wake(&context, &cfg, "rpc-w2-corrupt");
+    assert_eq!(w.recall_path, her_memory::RecallPath::SparseUnavailable);
+}
+
+#[test]
+fn w2_wake_plan_summary_and_directory_share_one_session_reader() {
+    use crate::harness::store::INSPECT_BUSY_TIMEOUT_OBSERVER;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (_root, context, cfg) = layered_wake_fixture("one session read", true);
+    drop(crate::harness::store::open_write_connection(&context).unwrap());
+    let count = Rc::new(Cell::new(0usize));
+    let opens = Rc::clone(&count);
+    INSPECT_BUSY_TIMEOUT_OBSERVER.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_| opens.set(opens.get() + 1)));
+    });
+    let live = wake(&context, &cfg, "one-session-wake");
+    let live_opens = count.replace(0);
+    let generation = crate::social_state::generation("epoch-18");
+    let started = std::time::Instant::now();
+    let chat = crate::briefing::build_chatonly_material(
+        &context,
+        &cfg,
+        KEY,
+        &generation,
+        &Default::default(),
+        &crate::chat::Prompt::from("deepseek-v4.1-flash v0.2.1"),
+        started,
+    );
+    let chat = crate::briefing::WakeRecallOutcome::finish_chatonly(&context, started, Ok(chat));
+    let chat_opens = count.replace(0);
+    let social = context.read_social_state().unwrap();
+    let preview = crate::briefing::preview_recall(
+        &context,
+        &cfg,
+        &social["conversations"][KEY],
+        KEY,
+        std::time::Instant::now(),
+    );
+    let preview_opens = count.get();
+    INSPECT_BUSY_TIMEOUT_OBSERVER.with(|slot| drop(slot.borrow_mut().take()));
+    assert_eq!(live.recalled, [1]);
+    assert_eq!(chat.recalled, live.recalled);
+    assert!(preview.ok);
+    assert_eq!(preview.recalled, live.recalled);
+    assert_eq!(
+        [live_opens, chat_opens, preview_opens],
+        [1, 1, 1],
+        "plan, continuity and hints must share the same scoped conversations.db reader"
+    );
 }

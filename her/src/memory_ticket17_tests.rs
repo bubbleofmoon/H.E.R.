@@ -5,7 +5,7 @@ fn fts_dot_http_and_mcp_search_surface_safe_errors_and_preserve_valid_results() 
     let (_root, context) = fixture_runtime("fts dot callers", "fixture-console-token-17");
     context.write_atomic(RuntimeArea::Data, "social-v2.json",
         br#"{"conversations":{"group:101":{"agentToken":"group-token"}}}"#).unwrap();
-    let conn = initialize_fixture_memory_database(&context);
+    let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
     crate::memory::write_memory(&conn, &crate::memory::MemoryInput {
         owner_type: "session", owner_id: "group:101", scope: "group", kind: "fact",
         subject: None, content: "deepseek-v4.1-flash v0.2.1", tags: None,
@@ -342,6 +342,7 @@ fn ticket17_new_database_and_failed_index_write_are_atomic() {
 #[test]
 fn ticket17_http_and_mcp_share_history_acl_settings_archive_and_revocation() {
     let (_root, context) = fixture_runtime("ticket17 loop", "fixture-console-token-17");
+    allow_preview_group(&context);
     context.write_atomic(RuntimeArea::Data, "social-v2.json", br#"{"conversations":{"group:101":{"agentToken":"group-token"},"private:7001":{"agentToken":"owner-token"},"private:202":{"agentToken":"private-token"}}}"#).unwrap();
     let conn = initialize_fixture_memory_database(&context);
     conn.execute_batch("INSERT INTO memory(owner_type,owner_id,scope,kind,subject,content,source,created_at,archived) VALUES('session','group:303','group','fact','history','shared-history','import',1700000000000,0),('session','private:202','private','fact','secret','private-secret','import',1700000000000,0),('person','person:202','group','preference','person','person-history','import',1700000000000,0),('session','group:101','group','fact','archive','archived-history','import',1700000000000,1); INSERT INTO team_member VALUES('readers','session','group:101'),('writers','session','group:303');").unwrap();
@@ -520,6 +521,18 @@ fn ticket17_concurrent_writes_deduplicate_and_waiting_token_is_rechecked() {
 
 const RECALL_KEY: &str = "group:101";
 
+fn allow_preview_group(context: &RuntimeContext) {
+    let mut cfg = context.load_config_document().unwrap();
+    cfg["allow"]["groups"] = json!([101]);
+    context
+        .write_atomic(
+            RuntimeArea::Config,
+            "config.json",
+            cfg.to_string().as_bytes(),
+        )
+        .unwrap();
+}
+
 /// A DSH-ready conversation whose unread message matches two stored memories, `relatedTopK` 1.
 fn recall_wake_fixture(label: &str) -> (FixtureRoot, RuntimeContext, Value, rusqlite::Connection, Value) {
     let (root, context) = fixture_runtime(label, "fixture-console-token-17");
@@ -529,11 +542,9 @@ fn recall_wake_fixture(label: &str) -> (FixtureRoot, RuntimeContext, Value, rusq
         "unread":[{"seq":1,"sender":"甲","userId":"1001","text":"deepseek-v4.1-flash v0.2.1","time":1_000,"isSelf":false}],
         "recentMessages":[],"wakeConfig":{"mode":"diving","infinite":true,"confirmedAt":1,"triggers":{"atMention":true}}}}});
     context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
-    let mut allowed = context.load_config().unwrap();
-    allowed["allow"]["groups"] = json!([101]);
-    context.write_atomic(RuntimeArea::Config, "config.json", allowed.to_string().as_bytes()).unwrap();
+    allow_preview_group(&context);
     context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved2"}"#).unwrap();
-    let conn = initialize_fixture_memory_database(&context);
+    let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
     for (subject, content) in [("评测", "deepseek-v4.1-flash v0.2.1 评测记录一"), ("别的", "deepseek-v4.1-flash v0.2.1 评测记录二")] {
         crate::memory::write_memory(&conn, &crate::memory::MemoryInput {
             owner_type: "session", owner_id: key, scope: "group", kind: "fact",
@@ -786,6 +797,7 @@ fn hybrid_fixture(
     memories: &[(&str, &str, &str)],
 ) -> (FixtureRoot, RuntimeContext) {
     let (root, context) = fixture_runtime(label, HYBRID_CONSOLE);
+    allow_preview_group(&context);
     let state = json!({"conversations":{"group:101":{
         "agentToken":HYBRID_AGENT,
         "unread":[{"sender":"青竹","text":question}],
@@ -794,7 +806,7 @@ fn hybrid_fixture(
     context
         .write_atomic(RuntimeArea::Data, "social-v2.json", &serde_json::to_vec(&state).unwrap())
         .unwrap();
-    let conn = initialize_fixture_memory_database(&context);
+    let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
     for (owner_id, scope, content) in memories {
         let id = crate::memory::write_memory(&conn, &crate::memory::MemoryInput {
             owner_type: "session",
@@ -814,28 +826,46 @@ fn hybrid_fixture(
     (root, context)
 }
 
+#[track_caller]
 fn hybrid_preview(context: RuntimeContext) -> String {
     let (port, server) = start_http_fixture(context, 1);
+    let started = std::time::Instant::now();
     let (status, body) = http_json_with_agent(
         port, "POST", "/api/memory/preview", HYBRID_CONSOLE, Some(HYBRID_AGENT),
         Some(&json!({"key":"group:101"}).to_string()),
     );
+    let elapsed = started.elapsed();
     server.join().unwrap();
-    assert_eq!(status, 200, "{body}");
+    eprintln!("hybrid preview status={status} elapsed={elapsed:?}");
+    assert_eq!(status, 200, "preview after {elapsed:?}: {body}");
     body["block"].as_str().unwrap().to_string()
 }
 
 fn hybrid_fixture_embeddings(texts: &[String]) -> Option<Vec<Vec<f32>>> {
-    Some(texts.iter().map(|text| {
-        let semantic_match = if text.contains(HYBRID_QUESTION) {
-            text.contains("青竹") && !text.contains("天气") && !text.contains("阅读")
-        } else {
-            text.contains("幼童遇到风暴")
-        };
-        let mut vector = vec![0.0; her_memory::MULTILINGUAL_E5_SMALL.dimensions];
-        vector[if semantic_match { 0 } else { 1 }] = 1.0;
-        vector
-    }).collect())
+    Some(
+        texts
+            .iter()
+            .map(|text| {
+                let mut vector = vec![0.0; her_memory::MULTILINGUAL_E5_SMALL.dimensions];
+                let is_query = text.contains("青竹")
+                    && !text.contains("天气")
+                    && !text.contains("阅读")
+                    && text.contains(HYBRID_QUESTION);
+                if is_query
+                    || text.contains("白噪声")
+                    || text.contains("远离窗户")
+                {
+                    vector[0] = 1.0;
+                } else if text.contains("幼童遇到风暴") {
+                    vector[0] = 0.97;
+                    vector[1] = 0.243;
+                } else {
+                    vector[1] = 1.0;
+                }
+                vector
+            })
+            .collect(),
+    )
 }
 
 #[test]
@@ -846,6 +876,11 @@ fn hybrid_preview_recalls_a_chinese_paraphrase() {
     ]);
     assert!(!hybrid_preview(context.clone()).contains(HYBRID_MATCH), "the sparse channel must miss the paraphrase");
     let _embedding = crate::memory::install_fixture_embeddings(&context, hybrid_fixture_embeddings);
+    let _ = crate::memory::run_migration_once(
+        &context,
+        &std::sync::atomic::AtomicBool::new(false),
+        None,
+    );
     let block = hybrid_preview(context);
     assert!(block.contains(HYBRID_MATCH), "a Chinese paraphrase must reach the console preview");
     assert!(!block.contains("样本周末整理书柜"), "an unrelated vector must stay below the relevance bar");
@@ -860,6 +895,11 @@ fn hybrid_preview_limits_dense_recall_to_reader_scope() {
         ("group:101", "group", HYBRID_ARCHIVED),
     ]);
     let _embedding = crate::memory::install_fixture_embeddings(&context, hybrid_fixture_embeddings);
+    let _ = crate::memory::run_migration_once(
+        &context,
+        &std::sync::atomic::AtomicBool::new(false),
+        None,
+    );
     let block = hybrid_preview(context.clone());
     assert!(block.contains(HYBRID_MATCH), "the reader's own paraphrase must be recalled");
     assert!(
@@ -879,6 +919,14 @@ fn hybrid_preview_limits_dense_recall_to_reader_scope() {
         server.join().unwrap();
         assert_eq!(status, 200, "{body}");
     };
+    {
+        let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
+        conn.execute(
+            "UPDATE memory SET archived = 1 WHERE content = ?1",
+            [HYBRID_MATCH],
+        )
+        .unwrap();
+    }
     set_wildcard("grant");
     let granted = hybrid_preview(context.clone());
     assert!(granted.contains(HYBRID_OTHER_GROUP), "a grant must make the matching group row eligible");
@@ -958,6 +1006,11 @@ fn hybrid_preview_retries_failed_load_after_model_files_change() {
             b"new artifact",
         )
         .unwrap();
+    let _ = crate::memory::run_migration_once(
+        &context,
+        &std::sync::atomic::AtomicBool::new(false),
+        None,
+    );
     assert!(
         hybrid_preview(context).contains(HYBRID_MATCH),
         "changing one model file must permit a new load"
@@ -980,6 +1033,34 @@ fn write_hybrid_row(conn: &rusqlite::Connection, content: &str) {
         },
     )
     .unwrap();
+}
+
+#[test]
+fn hybrid_preview_reads_committed_rows_while_the_wal_writer_stays_open() {
+    use std::time::Instant;
+
+    let (_root, context) = hybrid_fixture("open idle writer", HYBRID_QUESTION, &[]);
+    let cfg = context.load_config().unwrap();
+    let writer = crate::memory::open_ready_for_runtime(&context).unwrap();
+    writer.execute_batch("PRAGMA wal_autocheckpoint=0;").unwrap();
+    write_hybrid_row(&writer, HYBRID_QUESTION);
+    assert!(writer.is_autocommit());
+    assert!(context.data_dir().join("memory.db-wal").metadata().unwrap().len() > 0);
+    let version = || writer.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0)).unwrap();
+    let before = version();
+    let deadline = Instant::now() + crate::briefing::WAKE_RECALL_BUDGET;
+    let store = crate::memory::open_read_only_for_wake(&context, &cfg, deadline).unwrap();
+    assert!(store.conn().is_readonly(rusqlite::MAIN_DB).unwrap());
+    let rows = store.for_reader("group:101").visible_hits_by_ids_within(
+        &[1], crate::prompt::now_ms(), Some(deadline),
+    ).unwrap();
+    drop(store);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].content, HYBRID_QUESTION);
+    let _encoder = crate::memory::install_fixture_embeddings(&context, |_| None);
+    assert!(hybrid_preview(context).contains(HYBRID_QUESTION));
+    assert!(writer.is_autocommit());
+    assert_eq!(before, version(), "preview wrote to the live database");
 }
 
 #[test]
@@ -1006,6 +1087,8 @@ fn hybrid_preview_backfills_past_bad_rows_and_keeps_cached_hits() {
         }
         Some(vectors)
     });
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    assert!(crate::memory::run_migration_once(&context, &stop, None).unwrap().complete);
     assert!(hybrid_preview(context.clone()).contains(HYBRID_MATCH));
 
     let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
@@ -1019,6 +1102,11 @@ fn hybrid_preview_backfills_past_bad_rows_and_keeps_cached_hits() {
                         BEGIN SELECT RAISE(ABORT, 'synthetic cache write failure'); END;",
     )
     .unwrap();
+    let failure = crate::memory::run_migration_once(&context, &stop, None)
+        .expect_err("the trigger must abort cache publication");
+    assert!(failure.contains("synthetic cache write failure"), "unexpected failure: {failure}");
+    // Keep the writer open to exercise the live WAL reader after rollback.
+    assert!(conn.is_autocommit());
     assert!(
         hybrid_preview(context.clone()).contains(HYBRID_MATCH),
         "a failed cache write must preserve previously cached hits"
@@ -1026,16 +1114,21 @@ fn hybrid_preview_backfills_past_bad_rows_and_keeps_cached_hits() {
     conn.execute_batch("DROP TRIGGER fixture_block_cache;")
         .unwrap();
 
-    let first = hybrid_preview(context.clone());
-    assert!(first.contains(HYBRID_MATCH));
-    assert!(
-        !first.contains(later_match),
-        "the first wake must backfill the newest sixteen rows"
-    );
+    assert!(crate::memory::run_migration_once(&context, &stop, None).unwrap().complete);
+    assert!(crate::memory::run_migration_once(&context, &stop, None).unwrap().complete);
+    {
+        let c = crate::memory::open_ready_for_runtime(&context).unwrap();
+        c.execute(
+            "UPDATE memory SET archived = 1 WHERE content = ?1",
+            [HYBRID_MATCH],
+        )
+        .unwrap();
+    }
     let next = hybrid_preview(context);
+    assert!(conn.is_autocommit());
     assert!(
         next.contains(later_match),
-        "bad vectors must not starve older rows on the next wake"
+        "bad vectors must not starve older rows across migration runs"
     );
     assert!(
         !next.contains("坏样本"),
@@ -1045,7 +1138,10 @@ fn hybrid_preview_backfills_past_bad_rows_and_keeps_cached_hits() {
 
 #[test]
 fn hybrid_preview_caps_inference_wait_and_preserves_cached_hits() {
-    use std::{sync::mpsc, time::Duration};
+    use std::{
+        sync::{atomic::AtomicBool, mpsc, Arc},
+        time::{Duration, Instant},
+    };
 
     let later_match = "幼童遇到风暴应远离窗户";
     let (_root, context) = hybrid_fixture(
@@ -1056,34 +1152,111 @@ fn hybrid_preview_caps_inference_wait_and_preserves_cached_hits() {
     let db = crate::memory::db_path_for_runtime(&context).unwrap();
     let (release, wait) = mpsc::channel();
     let (write_result, writer) = mpsc::channel();
+    let (retired, retirement) = mpsc::channel();
+    let mut stall = true;
     let _encoder = crate::memory::install_fixture_embeddings(&context, move |texts| {
-        if texts.iter().any(|text| text.contains(later_match)) {
+        if stall && texts.iter().any(|text| text.contains(later_match)) {
+            stall = false;
             let result = rusqlite::Connection::open(&db).and_then(|conn| {
                 conn.busy_timeout(Duration::ZERO)?;
                 conn.execute_batch("BEGIN IMMEDIATE; COMMIT;")
             });
-            write_result.send(result.is_ok()).unwrap();
-            let _ = wait.recv_timeout(Duration::from_secs(2));
+            write_result.send((Instant::now(), result)).unwrap();
+            let signal = wait.recv_timeout(Duration::from_secs(5));
+            retired.send((Instant::now(), signal)).unwrap();
         }
         hybrid_fixture_embeddings(texts)
     });
+    let stop = AtomicBool::new(false);
+    assert!(
+        crate::memory::run_migration_once(&context, &stop, None)
+            .unwrap()
+            .complete
+    );
     assert!(hybrid_preview(context.clone()).contains(HYBRID_MATCH));
 
     let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
+    write_hybrid_row(&conn, "小孩害怕时先慢慢呼吸");
+    write_hybrid_row(&conn, HYBRID_QUESTION);
     write_hybrid_row(&conn, later_match);
-    let block = hybrid_preview(context);
-    let _ = release.send(());
-    assert!(
-        writer.recv_timeout(Duration::from_secs(2)).unwrap(),
-        "inference must leave the database writable"
+    drop(conn);
+    let cfg = context.load_config().unwrap();
+    let view = crate::model_view::with_blacklist_checked(&context, &cfg).unwrap();
+    let state = context.read_social_state().unwrap();
+    let conversation = &state["conversations"]["group:101"];
+    let observe = |ctx: &RuntimeContext, label: &str| {
+        let start = Instant::now();
+        let preview = crate::briefing::preview_recall(ctx, &view, conversation, "group:101", start);
+        let elapsed = start.elapsed();
+        eprintln!(
+            "{label} elapsed={elapsed:?} path={:?} ids={:?}",
+            preview.recall_path, preview.recalled
+        );
+        assert!(
+            preview.ok && elapsed <= Duration::from_millis(250),
+            "{label}"
+        );
+        preview
+    };
+    let mut sparse = context.clone();
+    sparse.shadow = Some(Arc::new(crate::eval::shadow::ShadowCapture::new_for_test(
+        crate::prompt::now_ms(),
+        false,
+        None,
+        None,
+        her_memory::RecallConfig::default(),
+    )));
+    let baseline = observe(&sparse, "backfill-sparse");
+    assert_eq!(
+        baseline.recalled,
+        [3, 2],
+        "the later exact match must rank first"
     );
-    assert!(
-        block.contains(HYBRID_MATCH),
-        "a timed-out backfill must preserve cached hits"
+    let model = crate::memory::dense_model_for_wake(&context).unwrap();
+    std::thread::scope(|scope| {
+        // Dropping the sender also unblocks the scoped worker if an assertion unwinds.
+        let unblock = release;
+        let start = Instant::now();
+        let migration = scope.spawn(|| crate::memory::run_migration_once(&context, &stop, None));
+        let (admitted, write) = writer.recv_timeout(Duration::from_secs(2)).unwrap();
+        write.expect("migration inference must leave the database writable");
+        assert!(model.is_busy());
+        for attempt in 1..=3 {
+            let busy = observe(&context, &format!("backfill-busy-{attempt}"));
+            assert_eq!(
+                busy.recall_path,
+                her_memory::RecallPath::DenseFallback(her_memory::DenseFallbackReason::Busy,)
+            );
+            assert_eq!(busy.recalled, baseline.recalled);
+            assert_eq!(busy.block, baseline.block);
+        }
+        let published = hybrid_preview(context.clone());
+        assert_eq!(published, baseline.block);
+        assert!(
+            model.is_busy(),
+            "backfill retired before the caller received the result"
+        );
+        unblock.send(()).unwrap();
+        let (finished, signal) = retirement.recv_timeout(Duration::from_secs(2)).unwrap();
+        signal.expect("the worker must see the explicit release");
+        let status = migration.join().unwrap().unwrap();
+        assert!(status.complete && !model.is_busy());
+        eprintln!(
+            "backfill entered={:?} retired={:?}",
+            admitted.duration_since(start),
+            finished.duration_since(start)
+        );
+    });
+    let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
+    assert_eq!(
+        conn.execute("UPDATE memory SET archived=1 WHERE id>1", [])
+            .unwrap(),
+        3
     );
+    drop(conn);
     assert!(
-        !block.contains(later_match),
-        "a wake must not wait past its inference deadline"
+        hybrid_preview(context).contains(HYBRID_MATCH),
+        "the earlier cached hit survived"
     );
 }
 
@@ -1096,11 +1269,24 @@ fn hybrid_preview_prefers_a_match_ranked_by_both_channels() {
         ("group:101", "group", overlap),
     ]);
     let _embedding = crate::memory::install_fixture_embeddings(&context, hybrid_fixture_embeddings);
+    let _ = crate::memory::run_migration_once(
+        &context,
+        &std::sync::atomic::AtomicBool::new(false),
+        None,
+    );
     let block = hybrid_preview(context);
     let matches: Vec<_> = block.lines().filter(|line| line.starts_with("- [")).collect();
     assert!(
         matches.first().is_some_and(|line| line.contains(overlap)),
-        "a match supported by both channels must rank ahead of either single-channel match"
+        "a match supported by both channels must rank ahead of sparse-only matches"
     );
-    assert_eq!(matches.len(), 3, "fusion must carry each qualifying memory once");
+    assert!(
+        matches.get(1).is_some_and(|line| line.contains(HYBRID_QUESTION)),
+        "sparse overlap match must also be preserved: {matches:?}"
+    );
+    assert_eq!(
+        matches.len(),
+        2,
+        "Wave 1 two-tier RRF suppresses disjoint dense-only items on sparse-overlap queries: {matches:?}"
+    );
 }

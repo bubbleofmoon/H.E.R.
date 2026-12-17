@@ -8,7 +8,7 @@
 //! The rules live here for every engine; an engine adapter only reports facts:
 //! - `delivered`: the prompt with this receipt id reached the engine's history at `seq`;
 //! - `history_gap`: the engine's history has a gap the bridge never observed, through `through`;
-//! - `next_generation`: the session's history was compacted, or the persona switched.
+//! - `next_generation`: the persona switched. In-place Checkpoints keep the generation.
 //!
 //! Each new token generation starts with a fresh record.
 
@@ -56,7 +56,7 @@ pub(crate) fn plan(record: &Value) -> WakePlan {
     let installed = &record["installed"];
     let current = installed["generation"].as_u64() == Some(generation);
     let needs_briefing = record["needsBriefing"] == true;
-    let held = if current {
+    let mut held: Vec<i64> = if current {
         installed["recalled"]
             .as_array()
             .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
@@ -64,6 +64,15 @@ pub(crate) fn plan(record: &Value) -> WakePlan {
     } else {
         Vec::new()
     };
+    if record["confirmedGeneration"].as_u64() == Some(generation) {
+        if let Some(confirmed) = record["confirmedRecalled"].as_array() {
+            for id in confirmed.iter().filter_map(Value::as_i64) {
+                if !held.contains(&id) {
+                    held.push(id);
+                }
+            }
+        }
+    }
     let sections = installed["sections"]
         .as_object()
         .map(|sections| {
@@ -84,6 +93,44 @@ pub(crate) fn plan(record: &Value) -> WakePlan {
         admit_ai_through_seq,
         crisis_through_seq,
     }
+}
+
+/// Filter `held` IDs read from `conversations.db` against `active_incarnation` so a memory-only
+/// restore never excludes colliding integer IDs from a replaced database (legacy untagged IDs
+/// are also cleared when no matching incarnation proves their provenance).
+pub(crate) fn filter_held_for_incarnation(
+    record: &Value,
+    held: &mut Vec<i64>,
+    active_incarnation: Option<&str>,
+) {
+    let Some(active) = active_incarnation else {
+        held.clear();
+        return;
+    };
+    let generation = record["generation"].as_u64().unwrap_or(0);
+    let installed = &record["installed"];
+    let installed_matches = installed["generation"].as_u64() == Some(generation)
+        && installed["memoryIncarnation"].as_str() == Some(active);
+    let mut keep = if installed_matches {
+        installed["recalled"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(Value::as_i64).collect::<Vec<_>>())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if record["confirmedGeneration"].as_u64() == Some(generation) {
+        if let Some(by_inc) = record["confirmedIncarnations"].as_object() {
+            if let Some(arr) = by_inc.get(active).and_then(Value::as_array) {
+                for id in arr.iter().filter_map(Value::as_i64) {
+                    if !keep.contains(&id) {
+                        keep.push(id);
+                    }
+                }
+            }
+        }
+    }
+    held.retain(|id| keep.contains(id));
 }
 
 /// Hold a prepared prompt's briefing as pending under `receipt` (the id the engine reports on delivery), only while
@@ -163,13 +210,16 @@ pub(crate) fn history_gap(record: &mut Value, through: i64) -> bool {
     true
 }
 
-/// Start the next generation in the same session (a completed compaction, a persona switch): nothing is installed
+/// Start the next generation in the same session after a persona switch. Nothing is installed
 /// for it, so the next wake carries a full briefing and holds no recall; a pending briefing of the old generation is
 /// dropped and can no longer be installed.
 pub(crate) fn next_generation(record: &mut Value) {
     record["generation"] = json!(record["generation"].as_u64().unwrap_or(0) + 1);
     record["pending"] = Value::Null;
     record["needsBriefing"] = json!(true);
+    record["confirmedRecalled"] = Value::Null;
+    record["confirmedGeneration"] = Value::Null;
+    record["confirmedIncarnations"] = Value::Null;
 }
 
 #[cfg(test)]
@@ -321,5 +371,29 @@ mod tests {
         assert_eq!(plan(&record).crisis_through_seq, 0, "undelivered pending seq must not advance plan");
         assert!(delivered(&mut record, "rpc-1", 1));
         assert_eq!(plan(&record).crisis_through_seq, 5, "delivery installs crisisThroughSeq");
+    }
+
+    #[test]
+    fn filter_held_for_incarnation_clears_untagged_legacy_and_mismatched_ids() {
+        let mut record = fresh("group:1", "epoch-1");
+        record["installed"] = json!({
+            "generation": 0,
+            "recalled": [11, 22],
+        });
+        record["confirmedGeneration"] = json!(0);
+        record["confirmedRecalled"] = json!([22, 33]);
+        let mut held = vec![11, 22, 33];
+        filter_held_for_incarnation(&record, &mut held, Some("inc-restored"));
+        assert!(held.is_empty(), "legacy untagged IDs must be cleared across active incarnation: {held:?}");
+
+        record["installed"]["memoryIncarnation"] = json!("inc-active");
+        record["confirmedIncarnations"] = json!({"inc-active": [33], "inc-old": [44]});
+        let mut active_held = vec![11, 22, 33, 44];
+        filter_held_for_incarnation(&record, &mut active_held, Some("inc-active"));
+        assert_eq!(active_held, vec![11, 22, 33]);
+
+        let mut unknown_db = vec![11, 22];
+        filter_held_for_incarnation(&record, &mut unknown_db, None);
+        assert!(unknown_db.is_empty());
     }
 }

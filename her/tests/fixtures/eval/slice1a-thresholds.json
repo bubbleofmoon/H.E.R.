@@ -8,6 +8,8 @@
   "minRelationshipFidelity": 1.0,
   "minPoisoningRejection": 1.0,
   "minCompactionRecovery": 1.0,
+  "minVerbatimRecovery": 1.0,
+  "maxHiddenTermOracleLeaks": 0,
   "shadowRun": {
     "minTurns": 200,
     "maxQqSends": 0,
@@ -15,6 +17,16 @@
     "maxIdentityDrops": 0,
     "maxUnexpectedDeferrals": 0,
     "maxDuplicateRecallsPerGen": 0,
-    "maxRecalledItemsPerTurn": 5
+    "maxRecalledItemsPerTurn": 5,
+    "maxWakeP95Ms": 250.0,
+    "maxWakeDeadlineOverruns": 0,
+    "requireBothGoldCohorts": true
+  },
+  "gate2": {
+    "minLongmemevalRecallAt5GainPp": 2.0,
+    "maxLongmemevalExtraAbstentionFp": 0,
+    "minZhParaphraseRecallAt5": 0.8,
+    "maxZhHardNegativeFpRate": 0.25,
+    "maxSingleQueryCpuP95Ms": 25.0
   }
 }

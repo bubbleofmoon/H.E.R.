@@ -172,7 +172,7 @@ pub(crate) fn lookup(
     let selector = Selector::from_args(args).ok_or(DENIED)?;
     let check = || super::super::tools::read_authority(context, key, token, TOOL);
     let (cfg, profile) = check()?;
-    let view = crate::model_view::with_blacklist(context, &cfg);
+    let view = crate::model_view::with_blacklist_checked(context, &cfg)?;
     let selected = source(context, key, &Reader::open(context, key, &view)?, &selector)?;
     let mut proof =
         json!({"key":key,"profile":profile,"generation":crate::social_state::generation(token)});
@@ -206,7 +206,7 @@ pub(crate) fn lookup(
         }
         Source::Unavailable => selector.packet(key, Value::Null),
     };
-    let latest = crate::model_view::with_blacklist(context, &cfg);
+    let latest = crate::model_view::with_blacklist_checked(context, &cfg)?;
     let reader = Reader::open(context, key, &latest)?;
     if packet["key"] != key || selected != source(context, key, &reader, &selector)? {
         return Err(DENIED.into());

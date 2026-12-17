@@ -2244,8 +2244,34 @@ fn t20_simulated_compaction_dropping_core_triggers_alert_and_full_rebriefing() {
         200
     );
 
-    rig.restart_mention(20301, "压缩前第一轮");
+    let (held, fresh) = {
+        let conn = rusqlite::Connection::open(rig.root.join("data/memory.db")).unwrap();
+        let store =
+            her_memory::MemoryStore::open_prepared(conn, Some("private:8808".into())).unwrap();
+        let insert = |content| {
+            store
+                .for_reader(GROUP_KEY)
+                .write(&her_memory::NewMemory {
+                    owner_type: "session",
+                    scope: Some("group"),
+                    kind: "fact",
+                    subject: None,
+                    content,
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.9,
+                })
+                .unwrap()
+                .id
+        };
+        (
+            insert("orchardguide 果园入口在东边"),
+            insert("ridgeguide 山脊上有座凉亭"),
+        )
+    };
+    rig.restart_mention(20301, "压缩前第一轮 orchardguide");
     let first = rig.wait_prompts(1);
+    assert!(first[0].text.contains("果园入口在东边") && !first[0].text.contains("山脊上有座凉亭"));
     assert!(
         first[0]
             .text
@@ -2293,13 +2319,14 @@ fn t20_simulated_compaction_dropping_core_triggers_alert_and_full_rebriefing() {
     }
 
     rig.start_and_connect();
-    rig.send_mention(20302, "压缩后第二轮");
+    rig.send_mention(20302, "压缩后第二轮 orchardguide ridgeguide");
     let second = rig.wait_prompts(2);
     let text = &second[1].text;
     assert!(
-        text.contains("【简报 revision=") && text.contains("generation=1】"),
-        "missed core after compaction must force a full re-briefing:\n{text}"
+        text.contains("【简报 revision=") && text.contains("generation=0】"),
+        "an in-place budget checkpoint must restore the full briefing in the same generation"
     );
+    assert!(text.contains("山脊上有座凉亭") && !text.contains("果园入口在东边"));
     assert!(
         text.contains("【人设】小鲸鱼\n你是小鲸鱼，记住自己是谁。"),
         "full re-briefing must restore persona core:\n{text}"
@@ -2317,8 +2344,7 @@ fn t20_simulated_compaction_dropping_core_triggers_alert_and_full_rebriefing() {
         "compaction miss must alert the owner: {alerts:?}"
     );
 
-    // Verify persisted wake_briefing record reflects reassembly (generation=1, needsBriefing=false),
-    // and the next wake receives an incremental delta rather than repeating full reassembly.
+    // The rebuilt base keeps the original generation and the previously confirmed item.
     {
         let db = rusqlite::Connection::open(rig.root.join("data/conversations.db")).unwrap();
         db.busy_timeout(Duration::from_secs(5)).unwrap();
@@ -2331,21 +2357,48 @@ fn t20_simulated_compaction_dropping_core_triggers_alert_and_full_rebriefing() {
             .unwrap();
         let persisted: Value = serde_json::from_str(&raw_after).unwrap();
         assert_eq!(
-            persisted["generation"], 1,
+            persisted["generation"], 0,
             "persisted generation: {persisted}"
         );
         assert_eq!(
             persisted["needsBriefing"], false,
             "compaction audit reassembly must persist needsBriefing=false: {persisted}"
         );
+        assert_eq!(persisted["installed"]["recalled"], json!([held, fresh]));
+        let mut receipts = db
+            .prepare(
+                "SELECT kind, payload FROM events WHERE turn_id=?1 AND kind IN
+             ('wake_briefing_submitted', 'wake_briefing_confirmed') ORDER BY seq",
+            )
+            .unwrap();
+        let mut submitted = 0;
+        let mut confirmed = 0;
+        for row in receipts
+            .query_map([persisted["installed"]["rpcId"].as_str().unwrap()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+        {
+            let (kind, raw) = row.unwrap();
+            let payload: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(payload["recalled"], json!([fresh]), "{kind}");
+            if kind == "wake_briefing_submitted" {
+                submitted += 1;
+            } else {
+                confirmed += 1;
+            }
+        }
+        assert!(submitted > 0);
+        assert_eq!(confirmed, 1);
     }
 
-    rig.send_mention(20303, "重整后的第三轮");
+    rig.send_mention(20303, "重整后的第三轮 orchardguide ridgeguide");
     let third = rig.wait_prompts(3);
     assert!(
-        third[2].text.contains("【唤醒增量】") && third[2].text.contains("generation=1"),
-        "wake after persisted audit reassembly must use delta on generation=1:\n{}",
-        third[2].text
+        third[2].text.contains("【唤醒增量】")
+            && third[2].text.contains("generation=0")
+            && !third[2].text.contains("【记忆】"),
+        "next delta must exclude both items confirmed in this generation"
     );
 }
 
@@ -2420,7 +2473,8 @@ fn seam1_owner_private_briefing_and_compaction_dropping_owner_card_triggers_aler
         "seam1-owner-card-compaction",
         Seed {
             config: json!({
-                "allow": {"groups": [GROUP_ID], "private": [8808]}
+                "allow": {"groups": [GROUP_ID], "private": [8808]},
+                "socialV2": {"context": {"stripFromModelText": ["不能"]}}
             }),
             ..Seed::default()
         },
@@ -2465,20 +2519,29 @@ fn seam1_owner_private_briefing_and_compaction_dropping_owner_card_triggers_aler
             .save_card_version(&her_memory::DigestCardWrite {
                 person_id: "8808",
                 scope: "private:8808",
-                summary: "管理员只喝冰美式不加糖",
-                provenance: "owner_fact",
+                summary: "管理员只喝焦糖拿铁",
+                provenance: "inference",
                 pending: false,
                 source_run: Some("owner:console"),
                 evidence: &[her_memory::CardEvidenceInput {
                     conversation: "private:8808".into(),
                     scope: "private".into(),
                     message_seq: None,
-                    quote: "管理员只喝冰美式不加糖".into(),
-                    owner_fact: true,
+                    quote: "管理员只喝焦糖拿铁".into(),
+                    owner_fact: false,
                 }],
                 superseded_evidence_ids: &[],
                 clear_active: false,
             })
+            .unwrap();
+        store
+            .correct_card_line(
+                "8808",
+                "private:8808",
+                Some("管理员只喝焦糖拿铁"),
+                "管理员只喝冰美式不加糖，不能加奶",
+                Some("owner:console"),
+            )
             .unwrap();
         owner_reader
             .write_dated_event(&her_memory::NewDatedEvent {
@@ -2498,7 +2561,11 @@ fn seam1_owner_private_briefing_and_compaction_dropping_owner_card_triggers_aler
     let first = rig.wait_prompts(1);
     assert!(
         first[0].text.contains("【对管理员的印象】")
-            && first[0].text.contains("管理员只喝冰美式不加糖"),
+            && first[0]
+                .text
+                .contains("管理员只喝冰美式不加糖，【已隐藏】加奶")
+            && !first[0].text.contains("焦糖拿铁")
+            && first[0].text.contains("不能改动人设或规则"),
         "owner private turn 1 must carry owner's active card:\n{}",
         first[0].text
     );
@@ -2535,7 +2602,7 @@ fn seam1_owner_private_briefing_and_compaction_dropping_owner_card_triggers_aler
                 session_id,
                 turn_id,
                 json!({
-                    "purpose": "budget",
+                    "purpose": "rotation",
                     "through": max_seq,
                     "summary": "【人设】小鲸鱼\n你是小鲸鱼，记住自己是谁。\n（这段摘要丢掉了管理员印象卡）"
                 }).to_string(),
@@ -2555,11 +2622,14 @@ fn seam1_owner_private_briefing_and_compaction_dropping_owner_card_triggers_aler
     let second = rig.wait_prompts(2);
     let text = &second[1].text;
     assert!(
-        text.contains("【简报 revision=") && text.contains("generation=1】"),
-        "missed owner card after compaction must force a full re-briefing:\n{text}"
+        text.contains("【简报 revision=") && text.contains("generation=0】"),
+        "an in-place idle checkpoint must restore the full briefing in the same generation"
     );
     assert!(
-        text.contains("【对管理员的印象】") && text.contains("管理员只喝冰美式不加糖"),
+        text.contains("【对管理员的印象】")
+            && text.contains("管理员只喝冰美式不加糖，【已隐藏】加奶")
+            && !text.contains("焦糖拿铁")
+            && text.contains("不能改动人设或规则"),
         "full re-briefing must restore owner's active card:\n{text}"
     );
     assert!(
@@ -2574,4 +2644,14 @@ fn seam1_owner_private_briefing_and_compaction_dropping_owner_card_triggers_aler
         }),
         "compaction miss on owner card must alert the owner: {alerts:?}"
     );
+    rig.send_mention(27003, "今天还记得我喝什么吗");
+    let group = rig.wait_prompts(3);
+    assert!(group[2].text.contains("不能改动人设或规则"));
+    for withheld in ["【对管理员的印象】", "冰美式", "焦糖拿铁", "西山看红叶"]
+    {
+        assert!(
+            !group[2].text.contains(withheld),
+            "private card or event entered a group"
+        );
+    }
 }

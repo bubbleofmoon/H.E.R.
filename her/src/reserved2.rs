@@ -8132,7 +8132,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reserved2_harness_dispatch_opens_store_once_and_avoids_eager_prompt_builds() {
+    async fn reserved2_harness_dispatch_scopes_store_opens_and_avoids_eager_prompt_builds() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         async fn read_http_body(socket: &mut tokio::net::TcpStream) -> String {
@@ -8182,26 +8182,7 @@ mod tests {
 
         let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let model_port = model_listener.local_addr().unwrap().port();
-        let model_srv = tokio::spawn(async move {
-            let c1 = json!({"id":"fake-dispatch-once","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{"role":"assistant","content":"[SILENT]"},"finish_reason":null}]});
-            let c2 = json!({"id":"fake-dispatch-once","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}});
-            let body = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let (mut socket, _) =
-                tokio::time::timeout(std::time::Duration::from_secs(10), model_listener.accept())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            let req = read_http_body(&mut socket).await;
-            socket.write_all(response.as_bytes()).await.unwrap();
-            let _ = socket.shutdown().await;
-            req
-        });
-
-        let (root, mut hub) = queued_hub("dispatch-single-store").await;
+        let (root, mut hub) = queued_hub("dispatch-scoped-store").await;
         let _cleanup = CleanupRoot(root.clone());
         let key = "group:420042";
         hub.ready.retain(|(ready, _)| ready == key);
@@ -8266,6 +8247,26 @@ mod tests {
             "Hub::dispatch must not eagerly load with_blacklist before adapter selection"
         );
 
+        let model_srv = tokio::spawn(async move {
+            let c1 = json!({"id":"fake-dispatch-once","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{"role":"assistant","content":"[SILENT]"},"finish_reason":null}]});
+            let c2 = json!({"id":"fake-dispatch-once","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}});
+            let body = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (mut socket, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), model_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let req = read_http_body(&mut socket).await;
+            let opens_at_request = store_probe.opens();
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+            (req, opens_at_request, store_probe)
+        });
+
         drop(gate);
         let active = hub.active.remove(key).unwrap();
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), active.task)
@@ -8277,7 +8278,11 @@ mod tests {
             "expected completed harness wake: {outcome:?}"
         );
         let _ = console_srv.await;
-        let model_req = model_srv.await.unwrap();
+        let (model_req, opens_at_request, store_probe) = model_srv.await.unwrap();
+        assert_eq!(
+            opens_at_request, 2,
+            "recall and pre-request visibility checks each need a short-lived store"
+        );
         assert!(
             model_req.contains("recalled seed memory"),
             "briefing must recall memory: {model_req}"
@@ -8288,8 +8293,8 @@ mod tests {
         );
         assert_eq!(
             store_probe.opens(),
-            1,
-            "reserved2 Harness wake from Hub::dispatch must open MemoryStore exactly once"
+            3,
+            "confirmed delivery must open the store once more to record recall hits"
         );
     }
 

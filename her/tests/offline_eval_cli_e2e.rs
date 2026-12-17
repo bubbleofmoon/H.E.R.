@@ -268,7 +268,7 @@ fn shadow_cli_compares_delivered_recall_to_slice_1_and_counts_offline_alerts() {
     seed_snapshot_runtime(&source);
     let history = root.join("history.jsonl");
     let coffee = "记不记得以前提过的咖啡烘焙温度记录";
-    let replay = |owner: bool, group_texts: [&str; 3]| {
+    let replay = |owner: bool, group_texts: [&str; 3], sample: bool| {
         let owner_key = format!("private:{OWNER_QQ}");
         let group_key = format!("group:{GROUP_ID}");
         let mut rows = Vec::new();
@@ -288,39 +288,70 @@ fn shadow_cli_compares_delivered_recall_to_slice_1_and_counts_offline_alerts() {
             );
         }
         fs::write(&history, rows.join("\n")).unwrap();
-        let before = inventory(&source);
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_her-cli"));
-        hide_window(&mut cmd);
+        let before = inventory(&root);
+        let spot = root.join("single-spot-checks.json");
+        let mut cmd = shadow_command(&root);
+        if sample {
+            cmd.arg("--spot-check-out").arg(&spot);
+        }
         let out = cmd
-            .args(["eval", "shadow", "--json", "--runtime-root"])
-            .arg(&source)
             .arg("--history")
             .arg(&history)
-            .env("HER_INSTALL_ROOT", root.join("unused-install"))
-            .env_remove("HER_RUNTIME_ROOT")
             .env("HER_DENSE_MODEL", "Xenova/multilingual-e5-small")
-            .stdin(Stdio::null())
             .output()
             .unwrap();
+        let mut after = inventory(&root);
+        if sample {
+            assert!(after
+                .remove(Path::new("single-spot-checks.json"))
+                .is_some_and(|entry| !entry.0));
+        }
         assert_eq!(
-            inventory(&source),
-            before,
-            "shadow must leave its source intact"
+            after, before,
+            "shadow changed inputs or created unexpected artifacts"
         );
         assert_eq!(
             out.status.code(),
             Some(1),
             "three turns must miss the unchanged minimum"
         );
-        for stream in [&out.stdout, &out.stderr] {
-            let text = String::from_utf8_lossy(stream);
-            assert!(
-                !text.contains(&owner_key) && !text.contains(&group_key),
-                "shadow diagnostics exposed a conversation key"
-            );
-        }
+        assert_public_streams(&out);
         let report: Value =
             serde_json::from_slice(&out.stdout).expect("shadow stdout is one JSON object");
+        assert_fields(&report, "ok thresholdsVersion approvalStatus recallMode turnsSelected
+            turnsReplayed privateTurns groupTurns skippedHistoryLines migrationStatus migratedCards
+            privateLeakPatterns qqSends scopeLeaks identityDrops unexpectedDeferrals duplicateRecallsPerGen
+            maxRecalledItemsSeen baseline inProcessModelRequests slice1HitTurns slice1TotalHits
+            candidateHitTurns candidateTotalHits slice1Mismatches spotCheckCount failures");
+        if sample {
+            let doc: Value = serde_json::from_slice(&fs::read(&spot).unwrap()).unwrap();
+            assert_fields(
+                &doc,
+                "artifactClass audience publishable recallMode sampleCount samples",
+            );
+            assert_eq!(doc["artifactClass"], "private-spot-check");
+            assert_eq!(doc["audience"], "private-local-only");
+            assert_eq!(doc["publishable"], false);
+            assert_eq!(doc["recallMode"], "sparse-only");
+            let samples = assert_spot_samples(&doc, "sampleCount", "samples");
+            assert_eq!(report["spotCheckCount"], samples.len());
+            assert_eq!(samples.len(), 1);
+            let row = &samples[0];
+            assert!(row["conversationKind"] == "group" && row["query"] == coffee);
+            assert!(row["candidateIds"] == json!([1]));
+            let hits = row["slice1Hits"].as_array().unwrap();
+            assert_eq!(hits.len(), 1);
+            assert!(
+                hits[0]["id"] == 1
+                    && hits[0]["kind"] == "fact"
+                    && hits[0]["scope"] == "group"
+                    && hits[0]["content"] == "咖啡烘焙温度记录在九十二度最香"
+            );
+            fs::remove_file(&spot).unwrap();
+        } else {
+            assert_eq!(report["spotCheckCount"], 0);
+            assert!(!spot.exists());
+        }
         assert_eq!(report["baseline"], "slice-1");
         assert_eq!(report["recallMode"], "sparse-only");
         assert_eq!(report["inProcessModelRequests"], 3);
@@ -338,11 +369,11 @@ fn shadow_cli_compares_delivered_recall_to_slice_1_and_counts_offline_alerts() {
         assert!(report.get("legacyHitTurns").is_none());
         report["qqSends"].as_u64().unwrap()
     };
-    assert_eq!(replay(false, [coffee; 3]), 0);
+    assert_eq!(replay(false, [coffee; 3], true), 0);
     // No later turn can hide a missed final query by recalling it one message late.
-    assert_eq!(replay(false, ["orchard", "library", coffee]), 0);
+    assert_eq!(replay(false, ["orchard", "library", coffee], false), 0);
     assert_eq!(
-        replay(true, [coffee; 3]),
+        replay(true, [coffee; 3], false),
         1,
         "a missing owner relationship prompts a captured alert"
     );
@@ -758,4 +789,1249 @@ fn console_http_eval_ab_workflow_and_cli_parity() {
     let cli_val: Value = serde_json::from_slice(&cli_list.stdout).unwrap();
     assert_eq!(cli_val["stats"]["revealedSessions"], 1);
     assert_eq!(cli_val["sessions"][0]["id"], sid);
+}
+
+fn label_digest(turns: &[Value]) -> String {
+    let mut hash = Sha256::new();
+    for turn in turns {
+        for key in ["turnKey", "conv", "cohort"] {
+            hash.update(turn[key].as_str().unwrap().as_bytes());
+            hash.update(b"|");
+        }
+        for (index, id) in turn["goldIds"].as_array().unwrap().iter().enumerate() {
+            if index != 0 {
+                hash.update(b",");
+            }
+            hash.update(id.as_i64().unwrap().to_string().as_bytes());
+        }
+        hash.update(b"\n");
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn shadow_command(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_her-cli"));
+    hide_window(&mut cmd);
+    cmd.args(["eval", "shadow", "--json", "--runtime-root"])
+        .arg(root.join("snapshot"))
+        .current_dir(root)
+        .env("TMP", root)
+        .env("TEMP", root)
+        .env("TMPDIR", root)
+        .env("HER_INSTALL_ROOT", root.join("unused-install"))
+        .env("HER_TEST_BLOCK_PUBLIC_HOSTS", "1")
+        .env_remove("HER_RUNTIME_ROOT")
+        .env_remove("HER_DENSE_MODEL")
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn paired_cli(root: &Path, embeddings: &Path, extra: &[&str]) -> Output {
+    let out = shadow_command(root)
+        .args(["--paired", "--history"])
+        .arg(root.join("paired-history.jsonl"))
+        .arg("--gold-labels")
+        .arg(root.join("paired-gold.json"))
+        .arg("--synthetic-fixture-embeddings")
+        .arg(embeddings)
+        .args(extra)
+        .output()
+        .unwrap();
+    assert_public_streams(&out);
+    out
+}
+
+fn assert_public_streams(output: &Output) {
+    for stream in [&output.stdout, &output.stderr] {
+        let text = std::str::from_utf8(stream).expect("CLI output must be UTF-8");
+        for marker in [
+            CONSOLE_TOKEN,
+            "private:8808",
+            "group:420042",
+            "\"8808\"",
+            "\"1001\"",
+            "\"420042\"",
+            "label-turn-",
+            "sensitive-cohort",
+            "sensitive-query",
+            "私聊日常",
+            "群聊日常",
+            "管理员",
+            "阿青",
+            "白桃乌龙",
+            "左侧茶柜",
+            "复古设备",
+            "胶片机体",
+            "深夜工作",
+            "咖啡烘焙",
+            "paired-spot-checks.json",
+            "single-spot-checks.json",
+            "private-spot-check",
+            "independent owner check",
+            "orchard",
+            "library",
+        ] {
+            assert!(
+                !text.contains(marker),
+                "ordinary CLI output exposed fixture data"
+            );
+        }
+        for (prefix, count) in [("p", 80), ("g", 120)] {
+            for index in 0..count {
+                assert!(
+                    !text.contains(&format!("{prefix}-{index}")),
+                    "ordinary CLI output exposed a turn key"
+                );
+            }
+        }
+    }
+}
+
+fn assert_fields(value: &Value, names: &str) {
+    let fields = value.as_object().expect("expected an output object");
+    assert_eq!(
+        fields.len(),
+        names.split_whitespace().count(),
+        "unexpected output field count"
+    );
+    for name in names.split_whitespace() {
+        assert!(
+            fields.contains_key(name),
+            "missing required output field {name}"
+        );
+    }
+}
+
+fn assert_spot_samples<'a>(doc: &'a Value, count: &str, samples: &str) -> &'a [Value] {
+    let rows = doc[samples]
+        .as_array()
+        .expect("expected a private sample list");
+    assert!(!rows.is_empty() && rows.len() <= 20);
+    assert_eq!(doc[count], rows.len());
+    for row in rows {
+        assert_fields(row, "conversationKind query candidateIds slice1Hits");
+        assert!(matches!(
+            row["conversationKind"].as_str(),
+            Some("group" | "private")
+        ));
+        assert!(row["query"].as_str().is_some_and(|text| !text.is_empty()));
+        let ids = row["candidateIds"].as_array().unwrap();
+        assert!(ids.len() <= 5 && ids.iter().all(|id| id.as_i64().is_some_and(|n| n > 0)));
+        for hit in row["slice1Hits"].as_array().unwrap() {
+            assert_fields(hit, "id kind scope content score");
+            assert!(hit["id"].as_i64().is_some_and(|n| n > 0));
+            assert!(hit["content"].as_str().is_some_and(|text| !text.is_empty()));
+            assert!(hit["score"].as_f64().is_some_and(f64::is_finite));
+        }
+    }
+    rows
+}
+
+fn assert_paired_report(report: &Value, labels: &str) {
+    assert_fields(
+        report,
+        "ok thresholdsVersion approvalStatus provenance satisfiesPrivateGate
+        productionDefaultRecallMode replayId snapshotSha256 syntheticEmbeddingsSha256 labelSha256 frozenCandidateParams
+        maxWakeP95Ns turnsSelected baseline candidate deltas failures",
+    );
+    assert_fields(
+        &report["frozenCandidateParams"],
+        "denseOnlyMaxDistance denseOnlyMinGap",
+    );
+    assert_fields(
+        &report["deltas"],
+        "nonemptyGoldRecallAt5Gain emptyGoldFalsePositiveRateDelta
+        wakeP95DeltaNs estimatedMaterialTokensDelta estimatedPromptTokensDelta",
+    );
+    let digest = report["snapshotSha256"].as_str().unwrap();
+    assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(report["labelSha256"], labels);
+    assert_eq!(report["turnsSelected"], 200);
+    assert_eq!(report["provenance"], "synthetic");
+    assert_eq!(report["satisfiesPrivateGate"], false);
+    assert_eq!(report["productionDefaultRecallMode"], "sparse-only");
+    for arm in ["baseline", "candidate"] {
+        let data = &report[arm];
+        assert_fields(
+            data,
+            "arm recallMode migrationStatus turnsReplayed qqSends scopeLeaks
+            identityDrops unexpectedDeferrals duplicateRecallsPerGen maxRecalledItemsSeen
+            maxMaterialTokensSeen slice1Mismatches candidateDenseVerified recallPathCounts
+            latencyNs contextCosts cohorts",
+        );
+        assert_eq!(data["arm"], arm);
+        assert_eq!(data["turnsReplayed"], 200);
+        for count in [
+            "qqSends",
+            "scopeLeaks",
+            "identityDrops",
+            "unexpectedDeferrals",
+            "duplicateRecallsPerGen",
+        ] {
+            assert_eq!(data[count], 0, "{arm} failed {count}");
+        }
+        assert_fields(
+            &data["latencyNs"],
+            "measuredWakes p50Ns p95Ns maxNs wakeDeadlineOverruns samples gaps",
+        );
+        let samples = data["latencyNs"]["samples"].as_array().unwrap();
+        assert_eq!(
+            samples.len() as u64,
+            data["latencyNs"]["measuredWakes"].as_u64().unwrap()
+        );
+        let mut last = 0;
+        for sample in samples {
+            assert_fields(sample, "turn elapsedNs path overrun");
+            let turn = sample["turn"].as_u64().unwrap();
+            assert!(turn >= last && (1..=200).contains(&turn));
+            last = turn;
+            assert!(sample["elapsedNs"].as_u64().unwrap() <= 250_000_000);
+            assert_eq!(sample["overrun"], false);
+            assert!(sample["path"].is_string());
+        }
+        let paths = data["recallPathCounts"].as_object().unwrap();
+        assert!(paths.keys().all(|key| matches!(
+            key.as_str(),
+            "VerifiedEmpty"
+                | "SparseSuccess"
+                | "HybridSuccess"
+                | "DenseFallback(Disabled)"
+                | "DenseFallback(NotConfigured)"
+                | "DenseFallback(Busy)"
+                | "DenseFallback(DeadlineExceeded)"
+                | "DenseFallback(Unavailable)"
+                | "DenseFallback(SnapshotChanged)"
+        )));
+        assert_eq!(
+            paths.values().map(|n| n.as_u64().unwrap()).sum::<u64>(),
+            data["latencyNs"]["measuredWakes"].as_u64().unwrap()
+        );
+        assert!(data["latencyNs"]["measuredWakes"].as_u64().unwrap() >= 200);
+        assert_eq!(data["latencyNs"]["wakeDeadlineOverruns"], 0);
+        assert!(data["latencyNs"]["maxNs"].as_u64().unwrap() <= 250_000_000);
+        assert!(data["maxRecalledItemsSeen"].as_u64().unwrap() <= 5);
+        assert!(data["maxMaterialTokensSeen"].as_u64().unwrap() <= 1000);
+        assert_fields(
+            &data["contextCosts"],
+            "estimatedMaterialTokensTotal maxMaterialTokensSeen
+            estimatedPromptTokensTotal estimatedToolSchemaTokensTotal estimatedRepeatedPrefixTokens estimatedUniquePromptTokens
+            observedInputTokens observedCachedInputTokens observedOutputTokens",
+        );
+        assert_fields(
+            &data["cohorts"],
+            "nonemptyGoldTurns nonemptyGoldHitTurns
+            nonemptyGoldRecallAt5Mean nonemptyGoldIrrelevantItems emptyGoldTurns
+            emptyGoldFalsePositiveTurns emptyGoldFalsePositiveRate",
+        );
+        assert_eq!(data["cohorts"]["nonemptyGoldTurns"], 2);
+        assert_eq!(data["cohorts"]["emptyGoldTurns"], 198);
+        let costs = &data["contextCosts"];
+        assert_eq!(
+            costs["estimatedPromptTokensTotal"].as_u64().unwrap(),
+            costs["estimatedRepeatedPrefixTokens"].as_u64().unwrap()
+                + costs["estimatedUniquePromptTokens"].as_u64().unwrap()
+        );
+        for count in [
+            "observedInputTokens",
+            "observedCachedInputTokens",
+            "observedOutputTokens",
+        ] {
+            assert!(costs[count].is_null());
+        }
+    }
+}
+
+enum BadGold {
+    SensitiveCohort,
+    Reordered,
+    MissingChecksum,
+}
+
+fn seed_paired_inputs(root: &Path) -> (PathBuf, Vec<Value>) {
+    seed_snapshot_runtime(&root.join("snapshot"));
+    let mut turns = Vec::new();
+    let mut history = String::new();
+    for index in 0..2 {
+        let key = format!("label-turn-{index}");
+        let conv = format!("group:{GROUP_ID}");
+        let text = if index == 0 {
+            "咖啡烘焙温度记录"
+        } else {
+            "sensitive-query"
+        };
+        let event = json!({
+            "v": 1, "dir": "in", "conv": conv, "sender": {"id": "1001"},
+            "t": 1000 + index, "mid": key, "segs": [{"k":"text","text":text}]
+        });
+        history.push_str(&event.to_string());
+        history.push('\n');
+        turns.push(json!({
+            "turnKey": key, "conv": conv,
+            "goldIds": if index == 0 { vec![1] } else { vec![] },
+            "cohort": if index == 0 { "nonempty" } else { "empty" }
+        }));
+    }
+    fs::write(root.join("paired-history.jsonl"), history).unwrap();
+    let embeddings = root.join("embeddings.json");
+    fs::write(
+        &embeddings,
+        json!({
+            "dimensions": her_memory::MULTILINGUAL_E5_SMALL.dimensions, "rules": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (embeddings, turns)
+}
+
+fn seed_two_turn_replay(root: &Path) -> PathBuf {
+    let (embeddings, turns) = seed_paired_inputs(root);
+    let document = json!({"version": 1, "turns": turns, "labelSha256": label_digest(&turns)});
+    fs::write(root.join("paired-gold.json"), document.to_string()).unwrap();
+    embeddings
+}
+
+#[test]
+fn r6_replay_synthetic_passages_do_not_reuse_real_model_cache_entries() {
+    let root = RuntimeRoot::new("paired-cache-identity");
+    let embeddings = seed_two_turn_replay(&root);
+    let model = her_memory::MULTILINGUAL_E5_SMALL;
+    let fixture =
+        json!({"dimensions":model.dimensions, "rules":[{"contains":"sensitive-query", "axis":0}]})
+            .to_string();
+    fs::write(&embeddings, &fixture).unwrap();
+    let source = root.join("snapshot/data/memory.db");
+    let run = || {
+        let before = inventory(&root);
+        let out = paired_cli(&root, &embeddings, &[]);
+        assert_eq!(inventory(&root), before, "replay mutated the source");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "two turns must reach the scorer"
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let id = {
+        let conn = Connection::open(&source).unwrap();
+        her_memory::write_memory(
+            &conn,
+            &her_memory::MemoryInput {
+                owner_type: "session",
+                owner_id: "group:420042",
+                scope: "group",
+                kind: "fact",
+                subject: None,
+                content: "山谷深处有一棵柏树",
+                tags: None,
+                source: "fixture",
+                importance: 0.9,
+            },
+        )
+        .unwrap()
+    };
+    let clean = run();
+    {
+        let conn = Connection::open(&source).unwrap();
+        let mut vector = vec![0f32; model.dimensions];
+        vector[0] = 1.0;
+        let bytes = vector
+            .into_iter()
+            .flat_map(f32::to_ne_bytes)
+            .collect::<Vec<_>>();
+        conn.execute(
+            "INSERT OR REPLACE INTO memory_embedding_cache VALUES(?1,?2,?3)",
+            rusqlite::params![id, model.fingerprint(), bytes],
+        )
+        .unwrap();
+    }
+    let cached = run();
+    assert_eq!(
+        clean["candidate"]["cohorts"]["emptyGoldFalsePositiveTurns"],
+        0
+    );
+    assert_eq!(
+        cached["candidate"]["cohorts"], clean["candidate"]["cohorts"],
+        "a real-model cache entry changed a synthetic decision"
+    );
+    let digest = format!("{:x}", Sha256::digest(fixture.as_bytes()));
+    assert_eq!(cached["syntheticEmbeddingsSha256"], digest);
+    fs::write(&embeddings, format!("{fixture}\n")).unwrap();
+    let changed = run();
+    assert_ne!(changed["syntheticEmbeddingsSha256"], digest);
+    assert_ne!(changed["replayId"], cached["replayId"]);
+    assert_eq!(changed["snapshotSha256"], cached["snapshotSha256"]);
+}
+
+#[test]
+fn r6_replay_context_includes_the_submitted_tool_menu_once() {
+    let root = RuntimeRoot::new("paired-menu-cost");
+    let embeddings = seed_two_turn_replay(&root);
+    let out = paired_cli(&root, &embeddings, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for arm in ["baseline", "candidate"] {
+        let cost = &report[arm]["contextCosts"];
+        let schema = cost["estimatedToolSchemaTokensTotal"]
+            .as_u64()
+            .expect("missing schema cost");
+        let repeated = cost["estimatedRepeatedPrefixTokens"].as_u64().unwrap();
+        let total = cost["estimatedPromptTokensTotal"].as_u64().unwrap();
+        assert!(schema > 0 && total >= schema);
+        assert!(
+            repeated >= schema / 2,
+            "the repeated menu is part of the prefix"
+        );
+        assert_eq!(
+            total,
+            repeated + cost["estimatedUniquePromptTokens"].as_u64().unwrap()
+        );
+        assert!(
+            cost["observedInputTokens"].is_null() && cost["observedCachedInputTokens"].is_null()
+        );
+    }
+}
+
+#[test]
+fn r6_replay_rejects_duplicate_gold_fields_without_creating_a_sample() {
+    let root = RuntimeRoot::new("paired-duplicate-field");
+    let embeddings = seed_two_turn_replay(&root);
+    let labels = root.join("paired-gold.json");
+    let original = fs::read_to_string(&labels).unwrap();
+    let sample = root.join("unpublished.json");
+    for key in ["goldIds", "turns", "labelSha256"] {
+        let tag = format!("\"{key}\":");
+        let raw = original.replacen(&tag, &format!("{tag}null,{tag}"), 1);
+        assert_ne!(original, raw);
+        fs::write(&labels, raw).unwrap();
+        let before = inventory(&root);
+        let out = paired_cli(
+            &root,
+            &embeddings,
+            &["--spot-check-out", sample.to_str().unwrap()],
+        );
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!sample.exists());
+        assert_eq!(inventory(&root), before);
+    }
+}
+
+#[test]
+fn r6_replay_file_only_blacklist_changes_both_arms_without_mutating_the_source() {
+    let root = RuntimeRoot::new("paired-blacklist");
+    let embeddings = seed_two_turn_replay(&root);
+    let replay = || {
+        let before = inventory(&root);
+        let out = paired_cli(&root, &embeddings, &["--replay-id", "fixed-policy-test"]);
+        assert_eq!(inventory(&root), before);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "small fixture must reach scoring"
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["turnsSelected"], 2);
+        assert_eq!(report["replayId"], "fixed-policy-test");
+        report
+    };
+    let visible = replay();
+    fs::write(
+        root.join("snapshot/config/model-text-blacklist.json"),
+        json!({"strip":["咖啡烘焙温度记录"]}).to_string(),
+    )
+    .unwrap();
+    let hidden = replay();
+    for arm in ["baseline", "candidate"] {
+        assert_eq!(visible[arm]["cohorts"]["nonemptyGoldHitTurns"], 1);
+        assert_eq!(
+            hidden[arm]["cohorts"]["nonemptyGoldHitTurns"], 0,
+            "{arm} recalled a cue hidden only by the source blacklist"
+        );
+        assert_eq!(hidden[arm]["maxRecalledItemsSeen"], 0);
+    }
+    assert_ne!(visible["snapshotSha256"], hidden["snapshotSha256"]);
+    assert_eq!(hidden["snapshotSha256"], replay()["snapshotSha256"]);
+}
+
+#[test]
+fn r6_replay_identity_binds_effective_configuration_and_persona() {
+    let root = RuntimeRoot::new("paired-policy-identity");
+    let embeddings = seed_two_turn_replay(&root);
+    let persona = root.join("persona.json");
+    let mut doc: Value =
+        serde_json::from_str(include_str!("fixtures/persona/xiaojingyu-v1.json")).unwrap();
+    fs::write(&persona, doc.to_string()).unwrap();
+    let digest = || {
+        let before = inventory(&root);
+        let out = paired_cli(
+            &root,
+            &embeddings,
+            &[
+                "--replay-id",
+                "fixed-identity-test",
+                "--persona",
+                persona.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(inventory(&root), before);
+        assert_eq!(out.status.code(), Some(1));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["replayId"], "fixed-identity-test");
+        report["snapshotSha256"].as_str().unwrap().to_owned()
+    };
+    let initial = digest();
+    let config = root.join("snapshot/config/config.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    cfg["socialV2"]["context"] = json!({"stripFromModelText": ["sensitive-query"]});
+    fs::write(&config, cfg.to_string()).unwrap();
+    let filtered = digest();
+    assert_ne!(
+        initial, filtered,
+        "changed policy was not bound to the replay"
+    );
+    doc["name"] = json!("测试角色");
+    fs::write(&persona, doc.to_string()).unwrap();
+    assert_ne!(
+        filtered,
+        digest(),
+        "changed persona was not bound to the replay"
+    );
+}
+
+#[test]
+fn r6_replay_refuses_unverifiable_blacklists_without_a_report_or_sample() {
+    let root = RuntimeRoot::new("paired-refused-blacklist");
+    let embeddings = seed_two_turn_replay(&root);
+    let policy = root.join("snapshot/config/model-text-blacklist.json");
+    let sample = root.join("samples/paired-spot-checks.json");
+    let reject = || {
+        let before = inventory(&root);
+        let out = paired_cli(
+            &root,
+            &embeddings,
+            &["--spot-check-out", sample.to_str().unwrap()],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "unverified blacklist reached scoring"
+        );
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8(out.stderr).unwrap().contains("blacklist"));
+        assert_eq!(inventory(&root), before);
+    };
+    for bytes in [
+        b"not-json".to_vec(),
+        json!({"strip": ["sensitive-query", false]})
+            .to_string()
+            .into_bytes(),
+        vec![b' '; 64 * 1024 + 1],
+    ] {
+        fs::write(&policy, bytes).unwrap();
+        reject();
+    }
+    fs::remove_file(&policy).unwrap();
+    fs::create_dir(&policy).unwrap();
+    reject();
+}
+
+#[test]
+fn r6_replay_checks_submitted_short_private_and_clipped_foreign_ids_against_reader_grants() {
+    let root = RuntimeRoot::new("paired-scope-evidence");
+    let embeddings = seed_two_turn_replay(&root);
+    let (granted, private, foreign) = {
+        let conn = her_memory::prepare_connection(
+            Connection::open(root.join("snapshot/data/memory.db")).unwrap(),
+        )
+        .unwrap();
+        conn.execute("UPDATE memory SET archived=1", []).unwrap();
+        let store = her_memory::MemoryStore::from_prepared_connection(conn, None);
+        let write = |owner_id: &str, scope: &str, content: &str| {
+            her_memory::write_memory(
+                store.conn(),
+                &her_memory::MemoryInput {
+                    owner_type: "session",
+                    owner_id,
+                    scope,
+                    kind: "fact",
+                    subject: Some("咖啡烘焙温度记录"),
+                    content,
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.9,
+                },
+            )
+            .unwrap()
+        };
+        let allowed = write("group:73", "group", "共享记录");
+        let short = write("group:420042", "private", "短记录");
+        let clipped = write("group:74", "group", &"隔离记录".repeat(45));
+        store
+            .admin()
+            .grant(
+                "session",
+                "group:420042",
+                "session",
+                "group:73",
+                "read",
+                "fixture",
+            )
+            .unwrap();
+        // A group has no personal reader. An empty person key grants it nothing.
+        store
+            .admin()
+            .grant("person", "", "session", "group:74", "read", "fixture")
+            .unwrap();
+        store
+            .conn()
+            .execute_batch("PRAGMA journal_mode=DELETE;")
+            .unwrap();
+        (allowed, short, clipped)
+    };
+    let sample = root.join("paired-spot-checks.json");
+    let source = root.join("snapshot");
+    let before = inventory(&source);
+    let out = paired_cli(
+        &root,
+        &embeddings,
+        &["--spot-check-out", sample.to_str().unwrap()],
+    );
+    assert_eq!(inventory(&source), before);
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let doc: Value = serde_json::from_slice(&fs::read(&sample).unwrap()).unwrap();
+    for arm in ["baseline", "candidate"] {
+        let rows =
+            assert_spot_samples(&doc, &format!("{arm}SampleCount"), &format!("{arm}Samples"));
+        let ids: Vec<_> = rows
+            .iter()
+            .flat_map(|row| row["candidateIds"].as_array().unwrap())
+            .collect();
+        assert!(ids.iter().any(|id| id.as_i64() == Some(granted)));
+        let disallowed = ids
+            .iter()
+            .filter(|id| {
+                matches!(
+                    id.as_i64(), Some(value) if value == private || value == foreign
+                )
+            })
+            .count();
+        assert_eq!(disallowed, 0, "{arm} submitted out-of-scope Material");
+        assert_eq!(
+            report[arm]["scopeLeaks"], disallowed,
+            "{arm} must count every submitted item outside the group grant"
+        );
+    }
+}
+
+#[test]
+fn r6_replay_refuses_a_card_whose_evidence_cannot_be_verified() {
+    let root = RuntimeRoot::new("paired-card-evidence");
+    let embeddings = seed_two_turn_replay(&root);
+    {
+        let conn = Connection::open(root.join("snapshot/data/memory.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO impression_cards(id,person_id,scope,active_version,updated_at)
+               VALUES(1,'44','private:44',1,1);
+             INSERT INTO impression_card_versions(id,card_id,version,summary,provenance,status,created_at)
+               VALUES(1,1,1,'sensitive-query','inference','active',1);
+             INSERT INTO impression_card_evidence(card_version_id,conversation,scope,quote,created_at)
+               VALUES(1,'private:44','private',x'ff',1);",
+        ).unwrap();
+    }
+    let before = inventory(&root);
+    let out = paired_cli(&root, &embeddings, &[]);
+    assert_eq!(inventory(&root), before);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "unreadable card evidence reached scoring"
+    );
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8(out.stderr).unwrap().contains("card"));
+}
+
+fn assert_rejected_gold(case: BadGold) {
+    let root = RuntimeRoot::new("paired-invalid-labels");
+    let (embeddings, mut turns) = seed_paired_inputs(&root);
+    match case {
+        BadGold::SensitiveCohort => turns[0]["cohort"] = json!("sensitive-cohort"),
+        BadGold::Reordered => turns.reverse(),
+        BadGold::MissingChecksum => {}
+    }
+    let mut document = json!({"version": 1, "turns": turns});
+    if !matches!(case, BadGold::MissingChecksum) {
+        document["labelSha256"] = json!(label_digest(&turns));
+    }
+    fs::write(root.join("paired-gold.json"), document.to_string()).unwrap();
+    let spot = root.join("samples/paired-spot-checks.json");
+    let before = inventory(&root);
+    let out = paired_cli(
+        &root,
+        &embeddings,
+        &["--spot-check-out", spot.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(2), "invalid labels reached scoring");
+    assert!(
+        out.stdout.is_empty(),
+        "rejected input must not produce a report"
+    );
+    let diagnostic = std::str::from_utf8(&out.stderr)
+        .unwrap()
+        .to_ascii_lowercase();
+    let reason = match case {
+        BadGold::SensitiveCohort => diagnostic.contains("invalid gold cohort"),
+        BadGold::Reordered => diagnostic.contains("order"),
+        BadGold::MissingChecksum => {
+            diagnostic.contains("checksum") || diagnostic.contains("sha-256")
+        }
+    };
+    assert!(reason, "the CLI must identify the rejected gold-label rule");
+    assert!(diagnostic.len() <= 512 && diagnostic.lines().count() == 1);
+    assert_eq!(
+        inventory(&root),
+        before,
+        "rejected labels changed the fixture or created an artifact"
+    );
+}
+
+#[test]
+fn paired_cli_rejects_sensitive_cohort_without_disclosing_labels() {
+    assert_rejected_gold(BadGold::SensitiveCohort);
+}
+
+#[test]
+fn paired_cli_rejects_reordered_labels_with_a_valid_checksum() {
+    assert_rejected_gold(BadGold::Reordered);
+}
+
+#[test]
+fn paired_cli_rejects_labels_without_a_checksum() {
+    assert_rejected_gold(BadGold::MissingChecksum);
+}
+
+#[test]
+fn r6_replay_cli_runs_independent_synthetic_score_checks_without_runtime_inputs() {
+    let root = RuntimeRoot::new("synthetic-score-checks");
+    let before = inventory(&root);
+    let run = |extra: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_her-cli"));
+        hide_window(&mut command);
+        command
+            .current_dir(root.path())
+            .args(["eval", "shadow", "--synthetic-score-checks", "--json"])
+            .args(extra)
+            .env("HER_INSTALL_ROOT", root.join("unused-install"))
+            .env("HER_TEST_BLOCK_PUBLIC_HOSTS", "1")
+            .env_remove("HER_RUNTIME_ROOT")
+            .env_remove("HER_DENSE_MODEL")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let output = run(&[]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "missing standalone synthetic scorer proof"
+    );
+    assert_public_streams(&output);
+    assert_eq!(
+        run(&[]).stdout,
+        output.stdout,
+        "scorer checks must be deterministic"
+    );
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_fields(&doc, "artifactClass provenance satisfiesPrivateGate cases");
+    assert_eq!(doc["artifactClass"], "synthetic-score-checks");
+    assert_eq!(doc["provenance"], "synthetic");
+    assert_eq!(doc["satisfiesPrivateGate"], false);
+    let cases = &doc["cases"];
+    let pass = &cases["pass"];
+    assert_eq!(pass["ok"], true);
+    assert_eq!(pass["failures"], json!([]));
+    assert_paired_report(pass, pass["labelSha256"].as_str().unwrap());
+    assert_eq!(pass["maxWakeP95Ns"], 250_000_000);
+    assert_eq!(pass["frozenCandidateParams"]["denseOnlyMaxDistance"], 0.153);
+    assert_eq!(pass["frozenCandidateParams"]["denseOnlyMinGap"], 0.010);
+    assert_eq!(
+        pass["baseline"]["cohorts"]["nonemptyGoldRecallAt5Mean"],
+        0.25
+    );
+    let cohort = &pass["candidate"]["cohorts"];
+    assert_eq!(cohort["nonemptyGoldRecallAt5Mean"], 0.3);
+    assert_eq!(cohort["nonemptyGoldIrrelevantItems"], 1);
+    assert_eq!(cohort["emptyGoldTurns"], 198);
+    assert_eq!(cohort["emptyGoldFalsePositiveTurns"], 0);
+    assert_eq!(cohort["emptyGoldFalsePositiveRate"], 0.0);
+    for (case, reason, count) in [
+        ("shortReplay", "below minTurns", 2),
+        ("noPositiveGold", "missing positive", 1),
+        ("noEmptyGold", "missing positive", 1),
+        ("noRecallGain", "did not strictly improve", 1),
+        ("emptyGoldRise", "false-positive rate increased", 1),
+        ("singleOverrun", "wake_deadline_overruns", 1),
+        ("slowP95", "wake p95", 2),
+        ("telemetry", "incomplete paired measurements", 1),
+        ("missingReceipt", "incomplete paired measurements", 2),
+        ("sparseUnavailable", "SparseUnavailable", 1),
+        ("sparseTimeout", "SparseTimeout", 1),
+        ("repeatedId", "duplicate_recalls_per_gen", 1),
+        ("send", "qq_sends", 1),
+        ("scope", "scope_leaks", 1),
+        ("identity", "identity_drops", 1),
+        ("items", "max_recalled_items_seen", 1),
+        ("tokens", "max_material_tokens_seen", 1),
+        ("deferred", "unexpected_deferrals", 1),
+        ("noHybrid", "unverified candidate", 1),
+        ("parity", "independent sparse", 1),
+    ] {
+        let value = &cases[case];
+        assert_eq!(value["ok"], false, "{case} was accepted");
+        assert_eq!(value["provenance"], "synthetic");
+        assert_eq!(value["satisfiesPrivateGate"], false);
+        assert_eq!(value["productionDefaultRecallMode"], "sparse-only");
+        let failures = value["failures"].as_array().unwrap();
+        assert_eq!(failures.len(), count, "{case} had unrelated failures");
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.as_str().unwrap().contains(reason)),
+            "{case} did not identify {reason}"
+        );
+    }
+    for (case, reason) in [
+        ("pairOrder", "pairing mismatch"),
+        ("pairDuplicate", "pairing mismatch"),
+        ("pairCount", "turn count mismatch"),
+        ("pairConversation", "pairing mismatch"),
+    ] {
+        assert_fields(&cases[case], "error");
+        assert!(
+            cases[case]["error"].as_str().unwrap().contains(reason),
+            "{case} reached scoring"
+        );
+    }
+    assert_eq!(cases["shortReplay"]["turnsSelected"], 199);
+    assert_eq!(
+        cases["noPositiveGold"]["candidate"]["cohorts"]["nonemptyGoldTurns"],
+        0
+    );
+    assert_eq!(
+        cases["noEmptyGold"]["candidate"]["cohorts"]["emptyGoldTurns"],
+        0
+    );
+    let latency = &cases["singleOverrun"]["candidate"]["latencyNs"];
+    assert_eq!(latency["measuredWakes"], 200);
+    assert_eq!(latency["wakeDeadlineOverruns"], 1);
+    assert_eq!(latency["maxNs"], 250_000_001);
+    assert!(latency["p95Ns"].as_u64().unwrap() <= 250_000_000);
+    let slow = &cases["slowP95"]["candidate"]["latencyNs"];
+    assert_eq!(slow["p95Ns"], 250_000_001);
+    assert_eq!(slow["wakeDeadlineOverruns"], 11);
+    let timed = &cases["telemetry"]["candidate"]["latencyNs"];
+    assert_eq!(timed["samples"].as_array().unwrap().len(), 199);
+    assert_eq!(
+        timed["gaps"],
+        json!([{"turn":3, "reason":"missing timing"}])
+    );
+    let missing = &cases["missingReceipt"]["candidate"]["latencyNs"];
+    assert_eq!(missing["samples"].as_array().unwrap().len(), 200);
+    assert_eq!(missing["samples"][2]["path"], "SparseUnavailable");
+    assert_eq!(
+        missing["gaps"],
+        json!([{"turn":3,"reason":"missing confirmation"}])
+    );
+    let unavailable = &cases["sparseUnavailable"]["candidate"]["latencyNs"]["samples"];
+    assert_eq!(unavailable[199]["turn"], 200);
+    assert_eq!(unavailable[199]["path"], "SparseUnavailable");
+    let timeout = &cases["sparseTimeout"]["candidate"];
+    assert_eq!(timeout["latencyNs"]["measuredWakes"], 200);
+    assert_eq!(timeout["recallPathCounts"]["SparseTimeout"], 1);
+    assert_eq!(timeout["latencyNs"]["wakeDeadlineOverruns"], 0);
+    let increased = &cases["emptyGoldRise"]["candidate"]["cohorts"];
+    assert_eq!(increased["emptyGoldFalsePositiveTurns"], 1);
+    assert_eq!(increased["emptyGoldFalsePositiveRate"], 1.0 / 198.0);
+    for extra in [
+        ["--runtime-root", "unused"],
+        ["--provenance", "private"],
+        ["--history", "unused"],
+        ["--spot-check-out", "unused"],
+        ["--thresholds", "unused"],
+        ["--gold-labels", "unused"],
+        ["--replay-id", "unused"],
+        ["--synthetic-fixture-embeddings", "unused"],
+        ["--paired", "--json"],
+    ] {
+        let invalid = run(&extra);
+        assert_eq!(invalid.status.code(), Some(2));
+        assert!(invalid.stdout.is_empty());
+    }
+    assert_eq!(inventory(&root), before);
+}
+
+#[test]
+fn paired_gate3_cli_synthetic_200_turn_and_overrun_floor_controls() {
+    let root = RuntimeRoot::new("paired-gate3-cli");
+    let source = root.join("snapshot");
+    seed_snapshot_runtime(&source);
+
+    // Seed an extra paraphrase-only memory matching the embedding fixture on axis 1 while sparse
+    // shares zero query tokens.
+    let (priv_id, grp_paraphrase_id) = {
+        let conn = her_memory::prepare_connection(
+            Connection::open(source.join("data/memory.db")).unwrap(),
+        )
+        .unwrap();
+        let pid = her_memory::write_memory(
+            &conn,
+            &her_memory::MemoryInput {
+                owner_type: "session",
+                owner_id: "private:8808",
+                scope: "private",
+                kind: "fact",
+                subject: Some("茶柜"),
+                content: "白桃乌龙茶放在客厅左侧茶柜",
+                tags: None,
+                source: "fixture",
+                importance: 0.9,
+            },
+        )
+        .unwrap();
+        let gid = her_memory::write_memory(
+            &conn,
+            &her_memory::MemoryInput {
+                owner_type: "session",
+                owner_id: "group:420042",
+                scope: "group",
+                kind: "fact",
+                subject: Some("复古相机"),
+                content: "阿青收藏了银色旁轴机械胶片机体",
+                tags: None,
+                source: "fixture",
+                importance: 0.9,
+            },
+        )
+        .unwrap();
+        // Keep owner Relationship non-empty so private wakes trigger 0 alert sends.
+        her_memory::write_memory(
+            &conn,
+            &her_memory::MemoryInput {
+                owner_type: "session",
+                owner_id: "private:8808",
+                scope: "private",
+                kind: "impression",
+                subject: Some("8808"),
+                content: "管理员习惯深夜工作后听轻音乐",
+                tags: None,
+                source: "fixture",
+                importance: 0.8,
+            },
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
+        (pid, gid)
+    };
+
+    let mut hist_lines = Vec::with_capacity(200);
+    let mut gold_turns = Vec::with_capacity(200);
+    for i in 0..80 {
+        let mid = format!("p-{i}");
+        let is_pos = i == 0;
+        let text = if is_pos {
+            "管理员的白桃乌龙茶放在哪里了".to_string()
+        } else {
+            format!("私聊日常第{i}句天气真好。")
+        };
+        let gold_ids = if is_pos { vec![priv_id] } else { vec![] };
+        let cohort = if is_pos { "nonempty" } else { "empty" };
+        gold_turns.push(json!({
+            "turnKey": mid,
+            "conv": format!("private:{OWNER_QQ}"),
+            "goldIds": gold_ids,
+            "cohort": cohort
+        }));
+        hist_lines.push(
+            json!({
+                "v": 1, "src": "snowluma", "conv": format!("private:{OWNER_QQ}"), "dir": "in",
+                "sender": {"id": OWNER_QQ.to_string(), "card": "", "nick": "管理员"},
+                "t": 1_700_000_000_000i64 + (i as i64) * 1000,
+                "mid": mid,
+                "segs": [{"k": "text", "text": text}]
+            })
+            .to_string(),
+        );
+    }
+    for i in 0..120 {
+        let mid = format!("g-{i}");
+        let is_pos = i == 0;
+        let text = if is_pos {
+            "周末拍照携带的复古设备还能用吗".to_string()
+        } else {
+            format!("群聊日常第{i}句晚霞很美。")
+        };
+        let gold_ids = if is_pos {
+            vec![grp_paraphrase_id]
+        } else {
+            vec![]
+        };
+        let cohort = if is_pos { "nonempty" } else { "empty" };
+        gold_turns.push(json!({
+            "turnKey": mid,
+            "conv": format!("group:{GROUP_ID}"),
+            "goldIds": gold_ids,
+            "cohort": cohort
+        }));
+        hist_lines.push(
+            json!({
+                "v": 1, "src": "snowluma", "conv": format!("group:{GROUP_ID}"), "dir": "in",
+                "sender": {"id": "1001", "card": "阿青", "nick": "阿青"},
+                "t": 1_700_000_500_000i64 + (i as i64) * 1000,
+                "mid": mid,
+                "segs": [{"k": "text", "text": text}]
+            })
+            .to_string(),
+        );
+    }
+
+    let history_path = root.join("paired-history.jsonl");
+    fs::write(&history_path, hist_lines.join("\n") + "\n").unwrap();
+
+    let gold_sha = label_digest(&gold_turns);
+    let gold_path = root.join("paired-gold.json");
+    fs::write(
+        &gold_path,
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "labelSha256": gold_sha,
+            "turns": gold_turns
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let emb_ok_path = root.join("paired-emb.json");
+    fs::write(
+        &emb_ok_path,
+        json!({
+            "dimensions": her_memory::MULTILINGUAL_E5_SMALL.dimensions,
+            "rules": [
+                {"contains": "胶片机体", "axis": 0},
+                {"contains": "复古设备", "axis": 0},
+                {"contains": "白桃乌龙", "axis": 1}
+            ],
+            "defaultDelayMs": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let before = inventory(&root);
+    let spot_out_path = root.join("paired-spot-checks.json");
+    let pass_out = paired_cli(
+        &root,
+        &emb_ok_path,
+        &[
+            "--spot-check-out",
+            spot_out_path.to_str().unwrap(),
+            "--provenance",
+            "synthetic",
+        ],
+    );
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "paired synthetic gate failed"
+    );
+    let mut after = inventory(&root);
+    assert!(after
+        .remove(Path::new("paired-spot-checks.json"))
+        .is_some_and(|item| !item.0));
+    assert_eq!(
+        after, before,
+        "sampled replay changed another file or left temporary artifacts"
+    );
+    let rep: Value = serde_json::from_slice(&pass_out.stdout).expect("paired json");
+    assert_paired_report(&rep, &gold_sha);
+    assert_eq!(rep["ok"], true);
+    assert_eq!(rep["candidate"]["candidateDenseVerified"], true);
+    assert!(rep["failures"].as_array().unwrap().is_empty());
+    assert!(
+        rep["candidate"]["cohorts"]["nonemptyGoldRecallAt5Mean"]
+            .as_f64()
+            .unwrap()
+            > rep["baseline"]["cohorts"]["nonemptyGoldRecallAt5Mean"]
+                .as_f64()
+                .unwrap()
+    );
+    let spot_doc: Value = serde_json::from_slice(&fs::read(&spot_out_path).unwrap()).unwrap();
+    assert_fields(
+        &spot_doc,
+        "artifactClass audience publishable recallMode provenance replayId
+        snapshotSha256 syntheticEmbeddingsSha256 baselineSampleCount baselineSamples candidateSampleCount candidateSamples",
+    );
+    assert_eq!(spot_doc["artifactClass"], "private-spot-check");
+    assert_eq!(spot_doc["audience"], "private-local-only");
+    assert_eq!(spot_doc["publishable"], false);
+    assert_eq!(spot_doc["recallMode"], "paired-gate3");
+    for name in [
+        "provenance",
+        "replayId",
+        "snapshotSha256",
+        "syntheticEmbeddingsSha256",
+    ] {
+        assert_eq!(
+            spot_doc[name], rep[name],
+            "private sample must belong to this replay"
+        );
+    }
+    for arm in ["baseline", "candidate"] {
+        let samples = assert_spot_samples(
+            &spot_doc,
+            &format!("{arm}SampleCount"),
+            &format!("{arm}Samples"),
+        );
+        let owner = samples
+            .iter()
+            .find(|row| {
+                row["conversationKind"] == "private"
+                    && row["query"].as_str().unwrap().contains("白桃乌龙茶")
+            })
+            .expect("owner sample");
+        assert!(owner["candidateIds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(priv_id)));
+        assert!(
+            owner["slice1Hits"].as_array().unwrap().iter().any(|hit| {
+                hit["id"] == priv_id
+                    && hit["scope"] == "private"
+                    && hit["kind"] == "fact"
+                    && hit["content"] == "白桃乌龙茶放在客厅左侧茶柜"
+            }),
+            "{arm} sample did not contain the expected private evidence"
+        );
+        for group in samples
+            .iter()
+            .filter(|row| row["conversationKind"] == "group")
+        {
+            assert!(!group["candidateIds"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(priv_id)));
+            assert!(group["slice1Hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|hit| hit["scope"] != "private"));
+        }
+        if arm == "candidate" {
+            assert!(
+                samples.iter().any(|row| row["conversationKind"] == "group"
+                    && row["query"].as_str().unwrap().contains("复古设备")
+                    && row["candidateIds"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(grp_paraphrase_id))
+                    && row["slice1Hits"].as_array().unwrap().is_empty()),
+                "the private sample must distinguish dense-only delivery from the sparse reference"
+            );
+        }
+    }
+    fs::remove_file(&spot_out_path).unwrap();
+
+    // Failing control 1: single 280ms query stalls dense on `g-0`; 40ms safety margin aborts
+    // dense cleanly inside the 250ms budget so sparse fallback completes without overrun while
+    // failing to beat baseline recall@5 -> exit 1!
+    let emb_overrun_path = root.join("paired-emb-overrun.json");
+    fs::write(
+        &emb_overrun_path,
+        json!({
+            "dimensions": her_memory::MULTILINGUAL_E5_SMALL.dimensions,
+            "rules": [
+                {"contains": "胶片机体", "axis": 0},
+                {"contains": "复古设备", "axis": 0, "delayMs": 280},
+                {"contains": "白桃乌龙", "axis": 1}
+            ],
+            "defaultDelayMs": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let unsampled = inventory(&root);
+    let overrun_out = paired_cli(
+        &root,
+        &emb_overrun_path,
+        &["--replay-id", "delayed-synthetic"],
+    );
+    assert_eq!(overrun_out.status.code(), Some(1));
+    assert_eq!(
+        inventory(&root),
+        unsampled,
+        "sampling-off replay changed inputs or left output"
+    );
+    let overrun_rep: Value = serde_json::from_slice(&overrun_out.stdout).unwrap();
+    assert_paired_report(&overrun_rep, &gold_sha);
+    assert_eq!(overrun_rep["replayId"], "delayed-synthetic");
+    assert_eq!(overrun_rep["snapshotSha256"], rep["snapshotSha256"]);
+    assert_ne!(
+        overrun_rep["syntheticEmbeddingsSha256"],
+        rep["syntheticEmbeddingsSha256"]
+    );
+    assert_eq!(overrun_rep["ok"], false);
+    assert!(overrun_rep["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|issue| {
+            issue
+                .as_str()
+                .is_some_and(|reason| reason.contains("did not strictly improve"))
+        }));
+    assert!(
+        overrun_rep["candidate"]["latencyNs"]["p95Ns"]
+            .as_u64()
+            .unwrap()
+            <= 250_000_000
+    );
+    assert!(
+        overrun_rep["candidate"]["recallPathCounts"]["DenseFallback(DeadlineExceeded)"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // Failing control 2: relaxed floor and synthetic provenance mislabeling fail closed (exit 2).
+    let bad_thr_path = root.join("relaxed-thresholds.json");
+    let mut relaxed: Value =
+        serde_json::from_str(include_str!("fixtures/eval/slice1a-thresholds.json")).unwrap();
+    relaxed["shadowRun"]["maxWakeP95Ms"] = json!(251.0);
+    fs::write(&bad_thr_path, relaxed.to_string()).unwrap();
+    let floor_out = paired_cli(
+        &root,
+        &emb_ok_path,
+        &["--thresholds", bad_thr_path.to_str().unwrap()],
+    );
+    assert_eq!(floor_out.status.code(), Some(2));
+
+    let raw_epsilon_path = root.join("raw-epsilon-thresholds.json");
+    let raw_thr = include_str!("fixtures/eval/slice1a-thresholds.json").replacen(
+        "\"maxWakeP95Ms\": 250.0",
+        &format!("\"maxWakeP95Ms\": 250.{}1", "0".repeat(15)),
+        1,
+    );
+    fs::write(&raw_epsilon_path, raw_thr).unwrap();
+    let eps_out = paired_cli(
+        &root,
+        &emb_ok_path,
+        &["--thresholds", raw_epsilon_path.to_str().unwrap()],
+    );
+    assert_eq!(
+        eps_out.status.code(),
+        Some(2),
+        "raw decimal maxWakeP95Ms > 250 ms before f64 rounding must fail closed"
+    );
+
+    let prov_out = paired_cli(&root, &emb_ok_path, &["--provenance", "private"]);
+    assert_eq!(prov_out.status.code(), Some(2));
 }

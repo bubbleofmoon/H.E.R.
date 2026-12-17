@@ -676,24 +676,25 @@ pub(super) fn recheck_browser(
     context: &RuntimeContext,
     proof: &BrowserProof,
     token: Option<Generation>,
-) -> Result<bool, (u16, String)> {
+) -> Result<Option<std::ops::Range<i64>>, (u16, String)> {
     let now = crate::parity_clock::now_ms();
     let restore = restore_generation(context);
     let valid = session_write(context, |conn| {
         let Some((auth, expiry_clock)) = observe_browser_clock(conn, now)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let (Some(token), Some(restore)) = (token, restore.as_ref().ok().copied().flatten()) else {
-            return Ok(false);
+            return Ok(None);
         };
         if !digests_equal(&auth, &proof.auth_generation)
             || !digests_equal(&restore, &proof.restore_generation)
         {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(live_session(conn, &proof.id_digest, now, expiry_clock, proof, &token)?.is_some())
+        Ok(live_session(conn, &proof.id_digest, now, expiry_clock, proof, &token)?
+            .map(|session| session.last.max(expiry_clock.saturating_sub(60_000))..session.expires))
     })?
-    .unwrap_or(false);
+    .flatten();
     restore.map_err(unavailable)?;
     Ok(valid)
 }

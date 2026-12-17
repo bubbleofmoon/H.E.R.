@@ -43,10 +43,10 @@ A single bundled QQ forward message carrying a long reply instead of multiple se
 _Avoid_: long-msg image, text-to-image, bubble burst
 
 **Session generation (会话代次)**:
-The span of one agent session's history between two points where it was started, rotated or compacted; each generation begins with a full briefing.
+The span of a Session that shares a Briefing and confirmed recall IDs. A new token epoch or an active persona change starts a new generation with a full Briefing. In-place Checkpoints retain the generation and confirmed recall IDs, even when replay requires a fresh full Briefing.
 
 **Session rotation (会话轮换)**:
-Replacing a conversation's agent session with a fresh one while the bot sleeps, after saving what matters to memory, once the old session has grown past its cap; the old session is archived, never deleted. A harness session rotates in place instead: a checkpoint hands over a summary and its newest rounds.
+An in-place handover triggered by the route’s idle and input limits. A Checkpoint carries the summary and preserves the newest rounds. Budget pressure can trigger a separate Checkpoint.
 _Avoid_: reset, idle compaction, autocompact
 
 **Cache life (缓存寿命)**:
@@ -211,7 +211,7 @@ Real QQ conversations, de-identified and kept only on the owner's machines, used
 _Avoid_: dataset, benchmark
 
 **Shadow run (影子回放)**:
-A local, send-free replay of past real QQ turns against a read-only copy of production state on the Windows host, used to verify memory migration, scope isolation and recall before rollout; unlike an `Eval set`, it uses raw local history and never leaves the machine.
+A local, send-free replay of past real QQ turns against a read-only copy of production state on the Windows host, used to verify memory migration, scope isolation and recall (including paired `sparse-only` vs. `hybrid` comparison within the 250 ms wake budget) before rollout; unlike an `Eval set`, it uses raw local history and never leaves the machine.
 _Avoid_: dry run, replay eval, staging run
 
 **Playbook (策略手册)**:
@@ -235,7 +235,7 @@ An add-on from outside HER, such as a community package, that brings new abiliti
 _Avoid_: hand, skill, extension
 
 **Memory layers (记忆分层)**:
-Each layer has its own budget. The bridge always includes **Identity** (HER’s persona and red lines) and **Relationship** (impression cards and shared history with the people in the conversation). **Conversation** holds the current Checkpoint summary, recent verbatim rounds, History anchors and confirmed slang. **Material** supplies stored records only when relevant.
+Each layer has its own budget. The bridge always includes **Identity** (HER’s persona and red lines) and **Relationship** (impression cards and shared history with the people in the conversation). **Conversation** holds the current Checkpoint summary, recent verbatim rounds, History anchors and confirmed slang. **Material** supplies selective long-term recall (distilled records and a bounded topic index) only when relevant, never auto-injected unretrieved transcripts.
 _Avoid_: memory tiers, context blocks
 
 **Persona (人设)**:

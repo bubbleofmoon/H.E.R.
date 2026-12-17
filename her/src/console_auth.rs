@@ -531,6 +531,16 @@ impl ConsoleAuthority {
         context: &RuntimeContext,
         cfg: &serde_json::Value,
     ) -> Result<(), (u16, String)> {
+        self.recheck_for_preflight(context, cfg).map(|_| ())
+    }
+
+    /// Capture the same session clock bounds for an optimistic admission.
+    /// Publication also checks that no policy writer intervened.
+    pub(crate) fn recheck_for_preflight(
+        &self,
+        context: &RuntimeContext,
+        cfg: &serde_json::Value,
+    ) -> Result<Option<std::ops::Range<i64>>, (u16, String)> {
         let revoked = || (401, "console credential was revoked".into());
         let live = checked_console_token(context, cfg)?;
         let token_digest = match self {
@@ -540,18 +550,19 @@ impl ConsoleAuthority {
         };
         let matches_token =
             !live.is_empty() && digests_equal(token_digest, &credential_digest(&live));
+        let mut browser = None;
         let valid = match self {
             Self::Machine { .. } => matches_token,
             Self::Desktop { grant, .. } => {
                 matches_token && recheck_desktop(context, grant, token_digest)?
             }
             Self::Browser { grant, .. } => {
-                let valid = storage::recheck_browser(
+                browser = storage::recheck_browser(
                     context,
                     grant,
                     matches_token.then_some(*token_digest),
                 )?;
-                valid
+                browser.is_some()
                     && matches_token
                     && context
                         .console_port()
@@ -559,7 +570,7 @@ impl ConsoleAuthority {
             }
         };
         if valid {
-            Ok(())
+            Ok(browser)
         } else {
             Err(revoked())
         }

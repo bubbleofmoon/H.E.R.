@@ -1432,8 +1432,10 @@ impl SocialDocument {
     }
 
     pub(crate) fn active_tokens(&self) -> Vec<String> {
-        self.conversations()
-            .filter_map(|(_, c)| c.token().map(str::to_string))
+        self.conversations.values()
+            .filter_map(|v| v.get(AGENT_TOKEN).and_then(Value::as_str))
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
             .collect()
     }
 
@@ -1469,6 +1471,43 @@ impl<'a> ConversationState<'a> {
     pub(crate) fn read(&self, key: &str) -> Result<Option<Conversation>, Failure> {
         let doc = self.read_document()?;
         Ok(doc.conversation(key))
+    }
+
+    /// Browser admission excludes the required agent header and updates the settings
+    /// store. For explicit credentials follow restore's credential -> writers -> social
+    /// order. Release the social lock before the caller checks the selected database.
+    pub(crate) fn read_preview(
+        &self,
+        key: &str,
+        cfg: &Value,
+        deadline: Instant,
+    ) -> Result<(Option<Conversation>, Option<File>), Failure> {
+        let context = self.context;
+        let ((_credential, restore), _social) = acquire_after(context, deadline, || {
+            let credential = if let Some(proof) = &context.console_authority {
+                if matches!(proof, crate::console_auth::ConsoleAuthority::Browser { .. }) {
+                    return Err((403, "memory preview requires an agent token".into()));
+                }
+                let guard = crate::console_auth::credential_mutation_gate(context)
+                    .map_err(|error| (503, error))?;
+                let current =
+                    crate::console_auth::raw_token_config(context).map_err(|error| (503, error))?;
+                if current["consoleToken"] != cfg["consoleToken"] {
+                    return Err((401, "console credential was revoked".into()));
+                }
+                proof.recheck(context, &current)?;
+                Some(guard)
+            } else {
+                None
+            };
+            let restore = crate::restore::writer_gate_shared_within(context, Instant::now())
+                .map_err(|error| (503, error))?;
+            if crate::restore::recovery_pending(context) {
+                return Err((503, crate::restore::RECOVERY_REASON.into()));
+            }
+            Ok((credential, restore))
+        })?;
+        Ok((self.read(key)?, restore))
     }
 
     pub(crate) fn read_document(&self) -> Result<SocialDocument, Failure> {
@@ -1747,28 +1786,57 @@ pub(crate) fn on_gate_contention(notify: impl FnOnce() + 'static) {
     });
 }
 
-/// Acquire `locks/social-v2.lock` with bounded retry. If `context.console_authority` is present,
-/// recheck it under the gate so a request whose credential rotated while waiting commits nothing.
-fn acquire_social_state_lock(context: &RuntimeContext, wait: Duration) -> Result<File, Failure> {
-    let deadline = Instant::now() + wait;
-    let file = loop {
+/// Retry only social contention. Drop every outer guard before waiting and
+/// revalidate the complete admission on each attempt against the same deadline.
+pub(crate) fn acquire_after<T>(
+    context: &RuntimeContext,
+    deadline: Instant,
+    prepare: impl Fn() -> Result<T, Failure>,
+) -> Result<(T, Gate), Failure> {
+    let (outer, gate) = acquire_raw_after(context, deadline, prepare)?;
+    if gate._file.metadata().map_err(|_| marker_error())?.len() != 0 {
+        gate._file.set_len(0).map_err(|_| marker_error())?;
+    }
+    Ok((outer, gate))
+}
+
+fn acquire_raw_after<T>(
+    context: &RuntimeContext,
+    deadline: Instant,
+    prepare: impl Fn() -> Result<T, Failure>,
+) -> Result<(T, Gate), Failure> {
+    loop {
+        let outer = prepare()?;
         match context.open_locked_file(RuntimeArea::Data, SOCIAL_STATE_GATE) {
-            Ok(file) => break file,
+            Ok(file) => return Ok((outer, Gate { _file: file })),
             Err(error) if error == "runtime file is already locked" => {
+                drop(outer);
                 #[cfg(test)]
                 ON_GATE_CONTENTION.with(|hook| {
                     if let Some(notify) = hook.take() {
                         notify();
                     }
                 });
-                if Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return Err((503, "selected runtime social state is busy".into()));
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
             }
             Err(error) => return Err((503, format!("social-state/gate: {error}"))),
         }
-    };
+    }
+}
+
+fn lock_social_state_file(context: &RuntimeContext, wait: Duration) -> Result<File, Failure> {
+    let (_, gate) = acquire_after(context, Instant::now() + wait, || Ok(()))?;
+    Ok(gate._file)
+}
+
+/// Acquire `locks/social-v2.lock` with bounded retry. If `context.console_authority` is present,
+/// recheck it under the gate so a request whose credential rotated while waiting commits nothing.
+fn acquire_social_state_lock(context: &RuntimeContext, wait: Duration) -> Result<File, Failure> {
+    let file = lock_social_state_file(context, wait)?;
     if let Some(proof) = &context.console_authority {
         let cfg = context
             .load_console_proof_config()
@@ -1782,6 +1850,94 @@ fn acquire_social_state_lock(context: &RuntimeContext, wait: Duration) -> Result
 pub(crate) fn acquire(context: &RuntimeContext) -> Result<Gate, Failure> {
     let file = acquire_social_state_lock(context, SOCIAL_STATE_GATE_WAIT)?;
     Ok(Gate { _file: file })
+}
+
+/// A short read of settings must not hold restore or social locks. The
+/// existing social gate serializes configuration writers and revocation.
+/// Place a one-use marker in that gate before reading. Any intervening writer
+/// invalidates it, even if the writer finishes during the read.
+/// No process holds the file while waiting on SQLite.
+pub(crate) struct PolicyRead {
+    marker: Vec<u8>,
+    config: crate::runtime::ConfigStamp,
+    browser: Option<std::ops::Range<i64>>,
+}
+
+impl PolicyRead {
+    pub(crate) fn begin(
+        context: &RuntimeContext,
+        deadline: Instant,
+        read: impl FnOnce() -> Result<Value, Failure>,
+    ) -> Result<(Self, Value), Failure> {
+        use std::io::{Read, Write};
+        // Readers of the same policy share the marker. Otherwise simultaneous
+        // preflights could keep invalidating each other without a single write.
+        let mut marker = crate::turn_ledger::mint_id("read-").into_bytes();
+        {
+            let (_, mut gate) = acquire_raw_after(context, deadline, || Ok(()))?;
+            match gate._file.metadata().map_err(|_| marker_error())?.len() {
+                0 => gate._file.write_all(&marker).map_err(|_| marker_error())?,
+                size if size == marker.len() as u64 => {
+                    gate._file.read_exact(&mut marker).map_err(|_| marker_error())?;
+                }
+                _ => return Err(marker_error()),
+            }
+        }
+        let config = context.config_stamp().map_err(|e| (503, e.into()))?;
+        let cfg = read()?;
+        let browser = match &context.console_authority {
+            Some(proof) => proof.recheck_for_preflight(context, &cfg)?,
+            None => None,
+        };
+        Ok((Self { marker, config, browser }, cfg))
+    }
+
+    /// Called after restore exclusion. Never wait here. A competing writer
+    /// forces a complete retry after releasing all guards.
+    pub(crate) fn try_finish(
+        self,
+        context: &RuntimeContext,
+    ) -> Result<Option<Gate>, Failure> {
+        use std::io::Read;
+        let mut file = match context.open_locked_file(RuntimeArea::Data, SOCIAL_STATE_GATE) {
+            Ok(file) => file,
+            Err(error) if error == "runtime file is already locked" => return Ok(None),
+            Err(error) => return Err((503, format!("social-state/gate: {error}"))),
+        };
+        if file.metadata().map_err(|_| marker_error())?.len() != self.marker.len() as u64 {
+            return Ok(None);
+        }
+        let mut observed = vec![0; self.marker.len()];
+        file.read_exact(&mut observed).map_err(|_| marker_error())?;
+        if observed != self.marker {
+            return Ok(None);
+        }
+        file.set_len(0).map_err(|_| marker_error())?;
+        if context.config_stamp().map_err(|e| (503, e.into()))? != self.config {
+            return Ok(None);
+        }
+        if let Some(proof) = &context.console_authority {
+            let current = crate::console_auth::raw_token_config(context).map_err(|e| (503, e))?;
+            if let crate::console_auth::ConsoleAuthority::Browser { token_digest, grant } = proof {
+                let token = crate::console_auth::checked_console_token(context, &current)?;
+                if !self.browser.is_some_and(|range| range.contains(&crate::parity_clock::now_ms()))
+                    || token.is_empty()
+                    || !digests_equal(token_digest, &credential_digest(&token))
+                    || crate::console_auth::restore_generation(context).map_err(|e| (503, e))?
+                        != Some(grant.restore_generation)
+                {
+                    return Err((401, "console credential was revoked".into()));
+                }
+            } else {
+                proof.recheck(context, &current)?;
+            }
+        }
+        Ok(Some(Gate { _file: file }))
+    }
+}
+
+fn marker_error() -> Failure {
+    (503, "social policy preflight unavailable".into())
 }
 
 /// Trait cleanup must not queue behind another social writer while holding the restore gate.
@@ -1843,6 +1999,24 @@ mod tests {
                 "onebot": "http://127.0.0.1:3"
             }),
         )
+    }
+
+    #[test]
+    fn policy_read_allows_overlapping_readers_until_the_first_publication() {
+        let fixture = state_fixture();
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        let begin = || {
+            PolicyRead::begin(&context, Instant::now(), || Ok(json!({}))).unwrap().0
+        };
+        let first = begin();
+        let second = begin();
+        let gate = first.try_finish(&context).unwrap().expect("overlapping policy reads must reach a first publication");
+        drop(gate);
+        assert!(second.try_finish(&context).unwrap().is_none());
+        let next = begin();
+        drop(try_acquire(&context).unwrap());
+        assert!(next.try_finish(&context).unwrap().is_none());
+        assert!(begin().try_finish(&context).unwrap().is_some());
     }
 
     #[test]

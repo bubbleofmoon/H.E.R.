@@ -987,3 +987,85 @@ fn settings_read_store_until_caps_busy_timeout_and_skips_expired_deadline() {
         "contended read_store_until exceeded short deadline: {elapsed:?}"
     );
 }
+
+#[test]
+fn r5_02_overlay_checked_within_interrupts_slow_snapshot_sql_within_deadline() {
+    let (_root, context) = settings_fixture("r5_02 overlay deadline");
+    let (status, body) = set_quiet(&context, json!(1000));
+    assert_eq!(status, 200, "{body}");
+
+    // 1. Pre-expiry admission: expired deadline must reject before opening SQLite or running hook.
+    let pre_hook_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pre_flag = std::sync::Arc::clone(&pre_hook_called);
+    crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_| {
+            pre_flag.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }));
+    });
+    let mut pre_doc = json!({});
+    let pre_err = crate::settings::overlay_checked_within(
+        &context,
+        &mut pre_doc,
+        std::time::Instant::now() - std::time::Duration::from_millis(1),
+    )
+    .unwrap_err();
+    crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    assert!(pre_err.contains("budget expired"), "unexpected error: {pre_err}");
+    assert!(
+        !pre_hook_called.load(std::sync::atomic::Ordering::Acquire),
+        "expired Wake deadline must never enter overlay snapshot SQL"
+    );
+
+    // 2. Execution interruption on an already-open store: slow SQLite query inside overlay
+    //    must be interrupted by SqlDeadlineGuard and return inside the Wake budget.
+    let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let completed_uninterrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let interrupted_flag = std::sync::Arc::clone(&interrupted);
+    let completed_flag = std::sync::Arc::clone(&completed_uninterrupted);
+    crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |tx| {
+            let res: rusqlite::Result<i64> = tx.query_row(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50 * 1000 * 1000) SELECT COUNT(*) FROM cnt",
+                [],
+                |row| row.get(0),
+            );
+            match &res {
+                Err(rusqlite::Error::SqliteFailure(ffi, _))
+                    if ffi.code == rusqlite::ErrorCode::OperationInterrupted =>
+                {
+                    interrupted_flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Ok(_) => {
+                    completed_flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Err(_) => {}
+            }
+            res.map(|_| ())
+        }));
+    });
+    let mut doc = json!({});
+    let started = std::time::Instant::now();
+    let result = crate::settings::overlay_checked_within(
+        &context,
+        &mut doc,
+        started + std::time::Duration::from_millis(30),
+    );
+    let elapsed = started.elapsed();
+    crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    let err = result.expect_err("slow overlay snapshot SQL must fail when Wake deadline expires");
+    assert!(err.contains("budget expired"), "unexpected error: {err}");
+    assert!(
+        interrupted.load(std::sync::atomic::Ordering::Acquire)
+            && !completed_uninterrupted.load(std::sync::atomic::Ordering::Acquire),
+        "overlay_checked_within must interrupt slow SQLite execution via SqlDeadlineGuard (elapsed={elapsed:?})"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(250),
+        "overlay_checked_within overran Wake budget: {elapsed:?}"
+    );
+}

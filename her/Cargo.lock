@@ -1647,11 +1647,13 @@ dependencies = [
  "libc",
  "minisign",
  "minisign-verify",
+ "num-bigint",
  "regex",
  "reqwest",
  "roxmltree",
  "rpassword",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
  "sha1",
@@ -2649,6 +2651,16 @@ name = "nonzero_ext"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38bf9645c8b145698bb0b18a4637dcacbc421ea49bef2317e4fd8065a387cf21"
+
+[[package]]
+name = "num-bigint"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
 
 [[package]]
 name = "num-complex"

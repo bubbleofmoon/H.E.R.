@@ -1124,7 +1124,7 @@ fn create_memory_snapshot(
     check: Check<'_>,
     run: &mut RunHandle,
 ) -> Result<PathBuf, String> {
-    create_memory_snapshot_with(context, at, check, |warning| {
+    create_memory_snapshot_with(context, at, check, None, |warning| {
         run.log(LogStream::Meta, warning);
     })
 }
@@ -1132,17 +1132,25 @@ fn create_memory_snapshot(
 /// Create a verified memory-only backup ZIP before running first-time memory migration.
 pub(crate) fn create_pre_migration_memory_backup(
     context: &RuntimeContext,
+    source: &crate::memory::InitialStoreIdentity,
     check: Check<'_>,
 ) -> Result<PathBuf, String> {
-    create_memory_snapshot_with(context, crate::parity_clock::now_ms(), check, |warning| {
-        crate::safe_eprintln!("[backup] {warning}");
-    })
+    create_memory_snapshot_with(
+        context,
+        crate::parity_clock::now_ms(),
+        check,
+        Some(source),
+        |warning| {
+            crate::safe_eprintln!("[backup] {warning}");
+        },
+    )
 }
 
 fn create_memory_snapshot_with(
     context: &RuntimeContext,
     at: i64,
     check: Check<'_>,
+    migration_source: Option<&crate::memory::InitialStoreIdentity>,
     mut on_prune_warn: impl FnMut(&str),
 ) -> Result<PathBuf, String> {
     check()?;
@@ -1151,13 +1159,15 @@ fn create_memory_snapshot_with(
     let _ = sweep_stale_scratch_in(&destination);
     let scratch = Scratch::new(&destination)?;
     let database = scratch.0.join("memory.db");
-    let source = crate::memory::open_read_only_for_runtime(context)?;
-    online_snapshot(source, &database, "memory", check)?;
+    snapshot_memory_database(context, &database, migration_source, check)?;
     let snapshot_conn = Connection::open_with_flags(
         &database,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|e| e.to_string())?;
+    if let Some(identity) = migration_source {
+        identity.verify_backup_copy(&snapshot_conn)?;
+    }
     let fingerprint = memory_fingerprint(&snapshot_conn, check)?;
     snapshot_conn.close().map_err(|(_, e)| e.to_string())?;
     let candidate = scratch.0.join("archive.zip");
@@ -1189,7 +1199,13 @@ fn create_memory_snapshot_with(
     )?;
 
     let _lock = DestinationLock::acquire(&destination, check)?;
-    let target = publish_memory(&candidate, &destination, at, check)?;
+    let target = publish_memory(
+        &candidate,
+        &destination,
+        at,
+        check,
+        migration_source.map(|identity| (context, identity)),
+    )?;
     if let Err(error) = prune_memory(&destination, &target, check) {
         let name = target.file_name().unwrap_or_default().to_string_lossy();
         on_prune_warn(&format!(
@@ -1216,6 +1232,7 @@ fn publish_memory(
     destination: &Path,
     at: i64,
     check: Check<'_>,
+    migration: Option<(&RuntimeContext, &crate::memory::InitialStoreIdentity)>,
 ) -> Result<PathBuf, String> {
     let stem = archive_stem(at);
     for collision in 0u64.. {
@@ -1226,6 +1243,9 @@ fn publish_memory(
             format!("{stem}-{collision}.zip")
         };
         let target = destination.join(name);
+        let _restore = migration
+            .map(|(context, identity)| identity.backup_publication_guard(context))
+            .transpose()?;
         // Publish the synced file without exposing a partially copied archive or replacing a collision.
         match fs::hard_link(candidate, &target) {
             Ok(()) => return Ok(target),
@@ -1418,7 +1438,197 @@ fn online_snapshot_backoff(consecutive_busy: u32, remaining: Duration) -> Durati
     Duration::from_millis(ms).min(remaining)
 }
 
-fn online_snapshot(
+#[cfg(test)]
+thread_local! {
+    static DURING_MEMORY_COPY: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn observe_memory_copy() {
+    if let Some(action) = DURING_MEMORY_COPY.take() {
+        action();
+    }
+}
+
+/// Capture an offline input without letting SQLite recover, create or update sidecars there.
+pub(crate) fn freeze_memory_source(root: &Path, target: &Path) -> Result<(), String> {
+    let Some(files) = crate::memory::sqlite_files(root, "data", "memory.db")? else {
+        return Ok(());
+    };
+    if files.rollback {
+        return Err("shadow memory source has a pending rollback journal".into());
+    }
+    if !copy_verified_memory(root, &files, target, "shadow-memory", None, &|| Ok(()))? {
+        return Err("shadow memory changed during capture".into());
+    }
+    Ok(())
+}
+
+/// Only the owner-private scratch copy may rebuild a settings WAL index.
+/// The source tree is never opened by SQLite, even with a live writer.
+pub(crate) fn with_offline_settings<T>(
+    root: &Path,
+    read: impl FnOnce(Option<&Connection>) -> Result<T, String>,
+) -> Result<T, String> {
+    let Some(files) = crate::memory::sqlite_files(root, "data", "settings.db")? else {
+        return read(None);
+    };
+    if files.rollback {
+        return Err("offline settings source has a pending rollback journal".into());
+    }
+    let temp = fs::canonicalize(std::env::temp_dir()).map_err(|_| "offline staging unavailable")?;
+    crate::install_root::check_development_path(&temp)?;
+    let source = fs::canonicalize(root).map_err(|_| "offline source unavailable")?;
+    if temp.starts_with(source) {
+        return Err("offline staging overlaps the source".into());
+    }
+    let scratch = Scratch::new(&temp)?;
+    let private_db = stage_verified_sqlite(root, &files, &scratch, &|| Ok(()))?
+        .ok_or("offline settings changed during capture")?;
+    let db = Connection::open_with_flags(
+        private_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| "cannot open offline settings copy")?;
+    db.pragma_update(None, "query_only", true)
+        .map_err(|_| "cannot protect offline settings copy")?;
+    read(Some(&db))
+}
+
+/// A normal SQLite reader can create sidecars on a closed WAL database. Copy that
+/// source as verified bytes instead. Existing live journals use SQLite's locking
+/// and online backup protocol, including concurrent writer restart detection.
+fn snapshot_memory_database(
+    context: &RuntimeContext,
+    target: &Path,
+    migration: Option<&crate::memory::InitialStoreIdentity>,
+    check: Check<'_>,
+) -> Result<(), String> {
+    let root = context.runtime_root();
+    let started = Instant::now();
+    let check = || {
+        check()?;
+        if started.elapsed() >= ONLINE_SNAPSHOT_DEADLINE {
+            return Err("memory online backup timed out".into());
+        }
+        Ok(())
+    };
+    for attempt in 0..2 {
+        if attempt != 0 {
+            check()?;
+            if let Some(identity) = migration {
+                drop(identity.backup_publication_guard(context)?);
+            }
+        }
+        let files = crate::memory::sqlite_files(root, "data", "memory.db")?
+            .ok_or("missing memory database")?;
+        let legacy = match migration {
+            Some(crate::memory::InitialStoreIdentity::UntaggedLegacy { digest, .. }) => {
+                Some(digest)
+            }
+            _ => None,
+        };
+        if files.rollback && migration.is_some() {
+            return Err("migration source has a pending rollback journal".into());
+        }
+        // Migration must never reopen a replacement for SQLite recovery once
+        // the admission lease has been released. Rebuild its WAL only on a copy.
+        if migration.is_none() && (files.wal.is_some() || files.rollback) {
+            return online_snapshot(
+                crate::memory::open_read_only_for_runtime(context)?,
+                target,
+                "memory",
+                &check,
+            );
+        }
+        if copy_verified_memory(root, &files, target, "memory", legacy, &check)? {
+            return Ok(());
+        }
+    }
+    Err("memory database changed during snapshot".into())
+}
+
+fn copy_verified_memory(
+    root: &Path,
+    files: &crate::memory::SqliteFiles,
+    target: &Path,
+    label: &str,
+    legacy: Option<&[u8; 32]>,
+    check: Check<'_>,
+) -> Result<bool, String> {
+    let scratch = Scratch::new(target.parent().ok_or("missing snapshot directory")?)?;
+    let Some(private_db) = stage_verified_sqlite(root, files, &scratch, check)? else {
+        return Ok(false);
+    };
+    if let Some(expected) = legacy {
+        if crate::memory::db_file_fingerprint_at(&private_db)? != *expected {
+            return Err("memory database incarnation changed during migration".into());
+        }
+    }
+    let staged = Connection::open_with_flags(
+        private_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| "cannot open private SQLite snapshot")?;
+    online_snapshot(staged, target, label, check)?;
+    Ok(true)
+}
+
+/// Verify main and WAL bytes on both sides of the copy. Only the disposable
+/// replica may rebuild its WAL index. A moving source invalidates the attempt.
+fn stage_verified_sqlite(
+    root: &Path,
+    files: &crate::memory::SqliteFiles,
+    scratch: &Scratch,
+    check: Check<'_>,
+) -> Result<Option<PathBuf>, String> {
+    let name = files
+        .main
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("invalid SQLite source")?;
+    let sources = || std::iter::once(&files.main).chain(files.wal.iter());
+    let open = |path: &Path| {
+        crate::guarded_file::open_no_follow_regular(path, true)
+            .map_err(|_| "cannot read SQLite source")?
+            .ok_or("SQLite source disappeared")
+    };
+    let hash = || {
+        sources()
+            .map(|path| copy_digest(open(path)?, std::io::sink(), check))
+            .collect::<Result<Vec<_>, String>>()
+    };
+    let before = hash()?;
+    for (path, expected) in sources().zip(&before) {
+        let to = scratch
+            .0
+            .join(path.file_name().ok_or("invalid SQLite source")?);
+        let output = File::create_new(&to).map_err(|_| "cannot stage SQLite source")?;
+        #[cfg(test)]
+        let first = std::cell::Cell::new(true);
+        #[cfg(test)]
+        let writing: Check<'_> = &|| {
+            if !first.replace(false) {
+                observe_memory_copy();
+            }
+            check()
+        };
+        #[cfg(not(test))]
+        let writing = check;
+        if &copy_digest(open(path)?, output, writing)? != expected {
+            return Ok(None);
+        }
+    }
+    if hash()? != before
+        || crate::memory::sqlite_files(root, "data", name)?.as_ref() != Some(files)
+    {
+        return Ok(None);
+    }
+    Ok(Some(scratch.0.join(name)))
+}
+
+pub(crate) fn online_snapshot(
     db: Connection,
     snapshot: &Path,
     label: &str,
@@ -1477,6 +1687,10 @@ fn online_snapshot(
                             }
                             _ => {
                                 consecutive_busy = 0;
+                                #[cfg(test)]
+                                if label == "memory" {
+                                    observe_memory_copy();
+                                }
                                 std::thread::sleep(ONLINE_SNAPSHOT_INTER_STEP_YIELD.min(remaining));
                             }
                         }
@@ -1821,12 +2035,7 @@ fn create_snapshot(
         projection.rewind().map_err(|e| e.to_string())?;
         add(&mut archive, &mut manifest, social, projection, check)?;
     }
-    online_snapshot(
-        crate::memory::open_read_only_for_runtime(context)?,
-        &scratch.0.join("memory.db"),
-        "memory",
-        check,
-    )?;
+    snapshot_memory_database(context, &scratch.0.join("memory.db"), None, check)?;
     let mut databases = vec!["memory.db"];
     let mut library = None;
     let include_library = matches!(
@@ -2387,6 +2596,24 @@ mod tests {
     };
 
     struct Fixture(PathBuf);
+    #[test]
+    fn r6_offline_settings_rejects_source_changes_during_capture() {
+        let fixture = Fixture::new("offline-settings");
+        let root = crate::eval::validate_eval_root(&fixture.0).unwrap();
+        crate::settings::create_store(&fixture.context()).unwrap();
+        let probe = crate::settings::StoreProbe::at(&fixture.0);
+        probe.insert_value("memory.inject.relatedTopK", "2");
+        super::DURING_MEMORY_COPY.set(Some(Box::new(move || {
+            probe.set_value("memory.inject.relatedTopK", "4");
+        })));
+        let result = crate::eval::load_effective_config_readonly(&root);
+        let observed = super::DURING_MEMORY_COPY.take().is_none();
+        assert!(
+            observed && result.is_err_and(|e| e.contains("settings changed during capture")),
+            "offline settings did not verify the copied bytes against the source"
+        );
+    }
+
     #[test]
     fn nightly_memory_backup_keeps_fourteen_copies() {
         let fixture = Fixture::new("nightly-memory");
@@ -4714,6 +4941,183 @@ mod tests {
         assert_eq!(bytes2, 0);
     }
 
+    fn storage_files(path: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(path)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("memory.db"))
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files
+    }
+
+    fn cold_wal_fixture(tag: &str) -> (Fixture, RuntimeContext) {
+        let fixture = Fixture::new(tag);
+        let context = fixture.context();
+        let db = crate::memory::open_ready_for_runtime(&context).unwrap();
+        db.execute_batch(
+            "INSERT INTO memory(owner_type,owner_id,scope,kind,content,source,created_at)
+             VALUES('session','group:7','group','fact','fixture','test',1);
+             CREATE TABLE copy_epoch(id INTEGER PRIMARY KEY, revision INTEGER, padding BLOB);
+             WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<640)
+             INSERT INTO copy_epoch SELECT n,10,zeroblob(3000) FROM series;",
+        )
+        .unwrap();
+        db.close().unwrap();
+        let files = storage_files(context.data_dir());
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            &files[0].1[18..20],
+            &[2, 2],
+            "fixture needs a closed WAL database"
+        );
+        (fixture, context)
+    }
+
+    #[test]
+    fn r6_storage_nightly_backup_preserves_closed_wal_inventory() {
+        let (_fixture, context) = cold_wal_fixture("closed-nightly");
+        let before = storage_files(context.data_dir());
+        let archive =
+            super::create_memory_snapshot_with(&context, 17, &|| Ok(()), None, |_| {}).unwrap();
+        assert!(archive.is_file());
+        assert!(
+            storage_files(context.data_dir()) == before,
+            "nightly backup changed closed WAL files"
+        );
+    }
+
+    #[test]
+    fn r6_storage_full_backup_preserves_closed_wal_inventory() {
+        let (_fixture, context) = cold_wal_fixture("closed-full");
+        let before = storage_files(context.data_dir());
+        let archive = super::create(&context, &|| Ok(())).unwrap();
+        super::verify_archive(&archive, &|| Ok(())).unwrap();
+        assert!(
+            storage_files(context.data_dir()) == before,
+            "full backup changed closed WAL files"
+        );
+    }
+
+    fn checkpoint_during_migration_copy(replace: bool) {
+        use std::sync::atomic::AtomicBool;
+        use std::{cell::Cell, rc::Rc};
+
+        let (fixture, context) = cold_wal_fixture(if replace {
+            "replace-copy"
+        } else {
+            "writer-copy"
+        });
+        let observed = Rc::new(Cell::new(false));
+        let ran = Rc::clone(&observed);
+        let live = context.clone();
+        super::DURING_MEMORY_COPY.set(Some(Box::new(move || {
+            let gate = live
+                .open_locked_file(
+                    crate::runtime::RuntimeArea::Data,
+                    "locks/restore-writers.lock",
+                )
+                .expect("backup held restore exclusion across a slow copy");
+            drop(gate);
+            let writer = crate::memory::open_for_runtime(&live).unwrap();
+            writer.busy_timeout(Duration::ZERO).unwrap();
+            if replace {
+                her_memory::rotate_incarnation(&writer).unwrap();
+            }
+            assert_eq!(
+                writer
+                    .execute("UPDATE copy_epoch SET revision=20", [])
+                    .unwrap(),
+                640
+            );
+            let busy: i64 = writer
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                busy, 0,
+                "writer must be able to checkpoint between copy chunks"
+            );
+            writer.close().unwrap();
+            ran.set(true);
+        })));
+        let result = crate::memory::run_migration_once(&context, &AtomicBool::new(false), Some(0));
+        drop(super::DURING_MEMORY_COPY.take());
+        assert!(
+            observed.get(),
+            "the writer must actually checkpoint during a multi-page copy"
+        );
+        let files = storage_files(context.data_dir());
+        let source = crate::memory::open_read_only_at_root(context.runtime_root())
+            .unwrap()
+            .unwrap();
+        let committed: i64 = source
+            .query_row(
+                "SELECT count(*) FROM copy_epoch WHERE revision=20",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(committed, 640);
+        drop(source);
+        if replace {
+            assert!(result.is_err(), "the old job adopted a replacement");
+            let archives = fs::read_dir(fixture.0.join("backups/memory"))
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "zip"))
+                .count();
+            assert_eq!(
+                archives, 0,
+                "a changed incarnation reached backup publication"
+            );
+            assert_eq!(files.len(), 1, "obsolete migration created sidecars");
+            return;
+        }
+        let status = result.expect("a stable retry must still yield a usable backup");
+        let mut zip =
+            zip::ZipArchive::new(fs::File::open(status.backup_path.unwrap()).unwrap()).unwrap();
+        let copy = fixture.0.join("inspect.db");
+        std::io::copy(
+            &mut zip.by_name("memory.db").unwrap(),
+            &mut fs::File::create(&copy).unwrap(),
+        )
+        .unwrap();
+        let db = Connection::open(copy).unwrap();
+        let (min, max, count): (i64, i64, i64) = db
+            .query_row(
+                "SELECT min(revision), max(revision), count(*) FROM copy_epoch",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 640);
+        assert_eq!(
+            min, max,
+            "a single committed update was split across backup pages"
+        );
+        assert!(matches!(min, 10 | 20));
+        let integrity: String = db
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+    }
+
+    #[test]
+    fn r6_storage_migration_copy_never_mixes_two_committed_revisions() {
+        checkpoint_during_migration_copy(false);
+    }
+
+    #[test]
+    fn r6_storage_migration_copy_refuses_replaced_identity_before_publication() {
+        checkpoint_during_migration_copy(true);
+    }
+
     #[test]
     fn t570_memory_snapshot_does_not_pin_long_read_tx_across_online_snapshot() {
         let fixture = Fixture::new("t570-no-pinned-read-tx");
@@ -4753,6 +5157,7 @@ mod tests {
                 }
                 Ok(())
             },
+            None,
             |_| {},
         )
         .unwrap();

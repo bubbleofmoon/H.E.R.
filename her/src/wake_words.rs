@@ -250,7 +250,15 @@ pub(crate) fn briefing_line_for_model(
     conversation: &Value,
     view: &Value,
 ) -> String {
-    let names = crate::persona::wake_names(context, key);
+    briefing_line_for_names(crate::persona::wake_names(context, key), key, conversation, view)
+}
+
+pub(crate) fn briefing_line_for_names(
+    names: Vec<String>,
+    key: &str,
+    conversation: &Value,
+    view: &Value,
+) -> String {
     if names.is_empty() || key.starts_with("private:") {
         return String::new();
     }

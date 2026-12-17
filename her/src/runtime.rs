@@ -17,7 +17,14 @@ const REQUIRED_DEPENDENCIES: [&str; 2] = ["model", "onebot"];
 const OPTIONAL_DEPENDENCIES: [&str; 4] = ["dsh", "onebot_ws", "relay", "voice"];
 #[cfg(test)]
 thread_local! {
+    pub(crate) static ON_SETTINGS_CONTENTION: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    pub(crate) static ON_AUTHORITY_CONTENTION: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
     pub(crate) static AUTHORITY_WRITE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::new(None);
+    #[cfg(windows)]
+    pub(crate) static BEFORE_CANONICALIZE: std::cell::RefCell<Option<Box<dyn FnMut(&Path) -> std::io::Result<()>>>> =
+        const { std::cell::RefCell::new(None) };
     static ROOT_RESOLUTION_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
 #[cfg(test)]
@@ -88,6 +95,7 @@ impl std::fmt::Debug for TestOneShots {
 #[derive(Clone, Debug)]
 pub struct RuntimeContext {
     runtime_root: PathBuf,
+    retry_file_reads: bool,
     config_file: PathBuf,
     data_dir: PathBuf,
     resources_dir: PathBuf,
@@ -116,6 +124,7 @@ thread_local! {
     pub(crate) static APPEND_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str, &[u8]) -> Result<(), String>>>> = std::cell::RefCell::new(None);
     pub(crate) static APPEND_IO_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str) -> std::io::Result<()>>>> = std::cell::RefCell::new(None);
     pub(crate) static MODE_READ_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(std::time::Duration)>>> = std::cell::RefCell::new(None);
+    pub(crate) static OPTIONAL_TEXT_READS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -169,6 +178,14 @@ pub(crate) fn parse_evidence_jsonl(text: &str, file: &str, damaged: &str) -> Res
 }
 
 impl RuntimeContext {
+    /// A deadline-bound operation owns retries across its entire call chain. Preserve all
+    /// containment and authority checks, but never start a per-file sharing-conflict wait.
+    pub(crate) fn without_read_retries(&self) -> Self {
+        let mut scoped = self.clone();
+        scoped.retry_file_reads = false;
+        scoped
+    }
+
     /// A disposable evaluation must never fall through to the process cache,
     /// even if a retained context outlives the evaluator. Each cache is a leaf
     /// lock. Perform only in-memory updates inside it, then log or notify.
@@ -385,6 +402,7 @@ impl RuntimeContext {
 
         let mut context = Self {
             runtime_root: root.clone(),
+            retry_file_reads: true,
             config_file,
             data_dir,
             resources_dir,
@@ -525,19 +543,19 @@ impl RuntimeContext {
         relative: &str,
         intent: PathIntent,
     ) -> Result<PathBuf, &'static str> {
-        let base_rel = match area {
-            RuntimeArea::Config => "config",
-            RuntimeArea::Data | RuntimeArea::Memory => "data",
-            RuntimeArea::Resources => "resources",
-            RuntimeArea::DshUser => "user/dsh",
-            #[cfg(test)]
-            RuntimeArea::DshWork => "dsh/work",
-            RuntimeArea::Logs => "data",
-        };
-        resolve_contained_path(&self.runtime_root, base_rel, relative, intent).map_err(|_| "runtime path is unavailable")
+        self.resolve_path_checked(area, relative, intent).map_err(|_| "runtime path is unavailable")
     }
 
     pub(crate) fn resolve_path_detailed(&self, area: RuntimeArea, relative: &str, intent: PathIntent) -> Result<PathBuf, String> {
+        self.resolve_path_checked(area, relative, intent).map_err(PathResolutionError::diagnostic)
+    }
+
+    pub(crate) fn resolve_path_checked(
+        &self,
+        area: RuntimeArea,
+        relative: &str,
+        intent: PathIntent,
+    ) -> Result<PathBuf, PathResolutionError> {
         let base = match area {
             RuntimeArea::Config => "config",
             RuntimeArea::Data | RuntimeArea::Memory | RuntimeArea::Logs => "data",
@@ -546,7 +564,7 @@ impl RuntimeContext {
             #[cfg(test)]
             RuntimeArea::DshWork => "dsh/work",
         };
-        resolve_contained_path(&self.runtime_root, base, relative, intent)
+        resolve_contained_path_inner(&self.runtime_root, base, relative, intent)
     }
 
     fn resolve_read_path_once(
@@ -627,7 +645,9 @@ impl RuntimeContext {
         loop {
             match self.read_bytes_once(area, relative, optional) {
                 Ok(bytes) => return Ok(bytes),
-                Err(ReadAttemptError::Retry) if std::time::Instant::now() < deadline => {
+                Err(ReadAttemptError::Retry)
+                    if self.retry_file_reads && std::time::Instant::now() < deadline =>
+                {
                     std::thread::sleep(step);
                 }
                 Err(ReadAttemptError::Retry) => return Err("runtime path is unavailable"),
@@ -669,6 +689,12 @@ impl RuntimeContext {
         wait: std::time::Duration,
         step: std::time::Duration,
     ) -> Result<Option<String>, &'static str> {
+        #[cfg(test)]
+        OPTIONAL_TEXT_READS.with(|trace| {
+            if let Some(reads) = trace.borrow_mut().as_mut() {
+                reads.push(relative.to_owned());
+            }
+        });
         let result = self
             .read_bytes_retrying_for(area, relative, true, wait, step)?
             .map(|bytes| String::from_utf8(bytes).map_err(|_| "runtime file is invalid"))
@@ -948,6 +974,18 @@ impl RuntimeContext {
         } {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                if relative == "locks/settings-store.lock" {
+                    if let Some(release) = ON_SETTINGS_CONTENTION.take() {
+                        release();
+                    }
+                }
+                #[cfg(test)]
+                if relative == "locks/authority.lock" {
+                    if let Some(release) = ON_AUTHORITY_CONTENTION.take() {
+                        release();
+                    }
+                }
                 return Err("runtime file is already locked".to_string());
             }
             Err(std::fs::TryLockError::Error(error)) => {
@@ -972,16 +1010,23 @@ impl RuntimeContext {
     }
 
 
+    fn try_authority_gate(&self) -> Result<AuthorityGuard<'_>, String> {
+        let file = self.open_locked_file(RuntimeArea::Data, "locks/authority.lock")?;
+        Ok(AuthorityGuard {
+            _lock: file,
+            context: self,
+        })
+    }
+
     /// Coordinate authority publication with selected sticker request transmission.
     pub(crate) fn authority_gate(&self) -> Result<AuthorityGuard<'_>, String> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            match self.open_locked_file(RuntimeArea::Data, "locks/authority.lock") {
-                Ok(file) => return Ok(AuthorityGuard { _lock: file, context: self }),
+            match self.try_authority_gate() {
                 Err(error) if error == "runtime file is already locked" && std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                Err(error) => return Err(error),
+                outcome => return outcome,
             }
         }
     }
@@ -1044,8 +1089,22 @@ impl RuntimeContext {
     /// Persona writers hold social authority. Keep the ordinary plain-file
     /// checks, with one attempt at each resolution and replacement.
     pub(crate) fn write_personas_once(&self, contents: &[u8]) -> Result<(), String> {
+        self.write_data_once(crate::persona::FILE, contents)
+    }
+
+    /// Legacy cleanup already holds restore then social. Contention must defer the
+    /// whole cleanup so neither gate spans a wait for transport authority.
+    pub(crate) fn write_social_once(
+        &self,
+        _social: &crate::conversation_state::Gate,
+        contents: &[u8],
+    ) -> Result<(), String> {
+        let _authority = self.try_authority_gate()?;
+        self.write_data_once(crate::conversation_state::FILE, contents)
+    }
+
+    fn write_data_once(&self, file: &str, contents: &[u8]) -> Result<(), String> {
         let area = RuntimeArea::Data;
-        let file = crate::persona::FILE;
         let resolve = || self.resolve_path_detailed(area, file, PathIntent::WriteFile);
         let target = resolve()?;
         let mut check = || {
@@ -1282,10 +1341,58 @@ impl RuntimeContext {
             .map_err(|_| ConfigReadError::Unavailable(crate::settings::STORAGE_ERROR))
     }
 
+    /// Deadline-bounded variant of [`RuntimeContext::load_config_document`] for Wake reads.
+    pub(crate) fn load_config_document_within(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<Value, ConfigReadError> {
+        if std::time::Instant::now() >= deadline {
+            return Err(ConfigReadError::Unavailable("wake briefing read budget expired"));
+        }
+        let document = self.read_config_document_now()?;
+        if !document.is_object() {
+            return Ok(document);
+        }
+        self.overlay_config_checked_within(document, deadline)
+            .map_err(|_| ConfigReadError::Unavailable(crate::settings::STORAGE_ERROR))
+    }
+
+    fn read_config_document_now(&self) -> Result<Value, ConfigReadError> {
+        let text = self
+            .read_optional_text_for_wait(
+                RuntimeArea::Config,
+                "config.json",
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            )
+            .map_err(ConfigReadError::Unavailable)?
+            .ok_or(ConfigReadError::Unavailable(
+                "runtime config is unavailable",
+            ))?;
+        Self::parse_config_document(&text)
+    }
+
+    pub(crate) fn load_config_document_now(
+        &self,
+        deadline: std::time::Instant,
+        voice_conversation: Option<&str>,
+    ) -> Result<Value, ConfigReadError> {
+        let mut document = self.read_config_document_now()?;
+        if document.is_object() {
+            crate::settings::overlay_checked_now(self, &mut document, deadline, voice_conversation)
+                .map_err(|_| ConfigReadError::Unavailable(crate::settings::STORAGE_ERROR))?;
+        }
+        Ok(document)
+    }
+
     fn read_config_document(&self) -> Result<Value, ConfigReadError> {
         let text = self
             .read_text(RuntimeArea::Config, "config.json")
             .map_err(ConfigReadError::Unavailable)?;
+        Self::parse_config_document(&text)
+    }
+
+    fn parse_config_document(text: &str) -> Result<Value, ConfigReadError> {
         let document: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
             .map_err(|_| ConfigReadError::Invalid)?;
         crate::settings::warn_legacy_sticker_enabled(&document);
@@ -1296,6 +1403,15 @@ impl RuntimeContext {
     /// bootstrap defaults after the corresponding settings have moved out of the file.
     pub(crate) fn overlay_config_checked(&self, mut file: Value) -> Result<Value, String> {
         crate::settings::overlay_checked(self, &mut file)?;
+        Ok(apply_settings_overlay(file))
+    }
+
+    pub(crate) fn overlay_config_checked_within(
+        &self,
+        mut file: Value,
+        deadline: std::time::Instant,
+    ) -> Result<Value, String> {
+        crate::settings::overlay_checked_within(self, &mut file, deadline)?;
         Ok(apply_settings_overlay(file))
     }
 
@@ -1391,7 +1507,11 @@ impl RuntimeContext {
         Ok(config)
     }
 
-    fn normalized_in_mode(&self, raw: &Value, selected: Option<crate::config::Mode>) -> Result<Value, &'static str> {
+    pub(crate) fn normalized_in_mode(
+        &self,
+        raw: &Value,
+        selected: Option<crate::config::Mode>,
+    ) -> Result<Value, &'static str> {
         let mut config = self.validated_config(raw)?;
         // The live closed-agent process mirrors DSH's qq-mode owner override here so the
         // console and the turn worker enforce the same current administrator policy.
@@ -1503,12 +1623,52 @@ fn is_ntfs_deleted_path(path: &Path) -> bool {
     false
 }
 
+/// Retain the final canonicalization error so SQLite sidecar checks can distinguish an unlink
+/// from a rejected path without parsing diagnostics.
+pub(crate) enum PathResolutionError {
+    LeafMetadata(std::io::Error),
+    Canonicalize(std::io::Error),
+    Other(String),
+}
+
+impl PathResolutionError {
+    fn diagnostic(self) -> String {
+        match self {
+            Self::LeafMetadata(error) => runtime_io_error("leaf/metadata", &error),
+            Self::Canonicalize(error) => runtime_io_error("path/canonicalize", &error),
+            Self::Other(message) => message,
+        }
+    }
+}
+
+impl From<String> for PathResolutionError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for PathResolutionError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_owned())
+    }
+}
+
 pub(crate) fn resolve_contained_path(
     pinned_root: &Path,
     area_relative: &str,
     relative: &str,
     intent: PathIntent,
 ) -> Result<PathBuf, String> {
+    resolve_contained_path_inner(pinned_root, area_relative, relative, intent)
+        .map_err(PathResolutionError::diagnostic)
+}
+
+fn resolve_contained_path_inner(
+    pinned_root: &Path,
+    area_relative: &str,
+    relative: &str,
+    intent: PathIntent,
+) -> Result<PathBuf, PathResolutionError> {
     if relative.is_empty()
         && matches!(
             intent,
@@ -1571,7 +1731,8 @@ pub(crate) fn resolve_contained_path(
                     return Err("runtime path policy rejected class=path".into());
                 }
             }
-            Err(error) => return Err(runtime_io_error(if is_final {"leaf/metadata"} else {"parent/metadata"}, &error)),
+            Err(error) if is_final => return Err(PathResolutionError::LeafMetadata(error)),
+            Err(error) => return Err(runtime_io_error("parent/metadata", &error).into()),
         }
     }
     let canonical = if matches!(intent, PathIntent::WriteFile | PathIntent::ReadOptionalFile)
@@ -1579,13 +1740,19 @@ pub(crate) fn resolve_contained_path(
     {
         candidate.clone()
     } else {
-        fs::canonicalize(&candidate).map_err(|e| runtime_io_error("path/canonicalize", &e))?
+        #[cfg(all(test, windows))]
+        BEFORE_CANONICALIZE.with(|slot| {
+            if let Some(step) = slot.borrow_mut().as_mut() {
+                step(&candidate).map_err(PathResolutionError::Canonicalize)?;
+            }
+            Ok::<(), PathResolutionError>(())
+        })?;
+        fs::canonicalize(&candidate).map_err(PathResolutionError::Canonicalize)?
     };
     if !canonical.starts_with(pinned_root) {
         if cfg!(windows) && is_ntfs_deleted_path(&canonical) {
-            return Err(runtime_io_error(
-                "path/canonicalize",
-                &std::io::Error::from_raw_os_error(303),
+            return Err(PathResolutionError::Canonicalize(
+                std::io::Error::from_raw_os_error(303),
             ));
         }
         return Err("runtime path policy rejected class=path".into());

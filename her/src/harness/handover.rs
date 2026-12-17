@@ -8,7 +8,7 @@
 //! denied term the chat it summarises does not name.
 use super::store::{History, Round, verbatim::read::Anchor};
 use super::history::anchor;
-use super::{budget, check_bound, filter_model_messages_for, preview_tool_results, rotation, store, Failure, PromptSource, TurnRequest, PROMPT_SOURCE_TYPE};
+use super::{budget, check_bound, filter_model_messages_in_view, preview_tool_results, rotation, store, Failure, PromptSource, TurnRequest, PROMPT_SOURCE_TYPE};
 use crate::run_record::{Component, Outcome, Trigger};
 use crate::runtime::RuntimeContext;
 use genai::chat::{ChatMessage, ChatRole, ContentPart};
@@ -93,6 +93,15 @@ impl Purpose {
     }
 }
 
+/// Per-round Material tracking state aligned with `assemble_with_replay` / `prepare`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ReplayRoundMaterial {
+    pub confirmed: bool,
+    pub tracked_material: bool,
+    pub confirmed_recalled: Vec<i64>,
+    pub confirmed_incarnation: Option<String>,
+}
+
 /// The turn's messages and the index ranges of its history rounds, after the session's idle rotation and budget
 /// checkpoint. First the idle check: the session's last turn ended at `history.idle_from`, and once
 /// `rotation::due_at` for its last answered request (`store::last_call`) has passed, the session rotates. Then the
@@ -111,7 +120,7 @@ pub(super) async fn prepare(
     memory_store: &super::TurnMemoryStore,
     cancelled: &mut watch::Receiver<bool>,
     deadline: tokio::time::Instant,
-) -> Result<(Vec<ChatMessage>, Vec<Range<usize>>, bool), Failure> {
+) -> Result<(Vec<ChatMessage>, Vec<Range<usize>>, Vec<Option<ReplayRoundMaterial>>, bool), Failure> {
     let first_round = history.rounds.first().map(|round| round.through);
     let cfg = context.load_config()?;
     if let Some(previous)=&history.summary {
@@ -160,8 +169,8 @@ pub(super) async fn prepare(
         .await?;
     }
     let clipped = first_round != history.rounds.first().map(|round| round.through);
-    let (messages, rounds) = assemble(history, current);
-    Ok((messages, rounds, clipped))
+    let (messages, rounds, replay_rounds) = assemble_with_replay(history, current);
+    Ok((messages, rounds, replay_rounds, clipped))
 }
 
 /// What the turn's first request holds besides its history: the system instruction (when the turn has one), then the
@@ -175,14 +184,19 @@ fn current(user: ChatMessage, instruction: &str) -> Vec<ChatMessage> {
     messages
 }
 
-/// The turn's messages, `current`'s system instruction first and its user message last with the history between, and
-/// the index ranges of the history rounds: the summary alone, then each round.
-pub(super) fn assemble(history: History, mut current: Vec<ChatMessage>) -> (Vec<ChatMessage>, Vec<Range<usize>>) {
+/// The turn's messages, `current`'s system instruction first and its user message last with the history between,
+/// the index ranges of the history rounds, and parallel replay Material state for mid-turn revalidation.
+pub(super) fn assemble_with_replay(
+    history: History,
+    mut current: Vec<ChatMessage>,
+) -> (Vec<ChatMessage>, Vec<Range<usize>>, Vec<Option<ReplayRoundMaterial>>) {
     let user = current.pop();
     let mut messages = current;
     let mut rounds = Vec::new();
+    let mut replay_rounds = Vec::new();
     if let Some(summary) = &history.summary {
         rounds.push(messages.len()..messages.len() + 1);
+        replay_rounds.push(None);
         let mut message=summary_message(summary);
         if !history.anchors.is_empty() {
             message.content.push(ContentPart::from_custom(json!({"type":SUMMARY_RECEIPTS,"anchors":history.anchors}),None));
@@ -191,10 +205,24 @@ pub(super) fn assemble(history: History, mut current: Vec<ChatMessage>) -> (Vec<
     }
     for round in history.rounds {
         let start = messages.len();
+        replay_rounds.push(Some(ReplayRoundMaterial {
+            confirmed: round.confirmed,
+            tracked_material: round.tracked_material,
+            confirmed_recalled: round.confirmed_recalled,
+            confirmed_incarnation: round.confirmed_incarnation,
+        }));
         messages.extend(round.messages);
         rounds.push(start..messages.len());
     }
     messages.extend(user);
+    (messages, rounds, replay_rounds)
+}
+
+/// The turn's messages, `current`'s system instruction first and its user message last with the history between, and
+/// the index ranges of the history rounds: the summary alone, then each round.
+#[cfg(test)]
+pub(super) fn assemble(history: History, current: Vec<ChatMessage>) -> (Vec<ChatMessage>, Vec<Range<usize>>) {
+    let (messages, rounds, _) = assemble_with_replay(history, current);
     (messages, rounds)
 }
 
@@ -257,7 +285,6 @@ async fn checkpoint(
         let transcript = transcript(
             context,
             request,
-            cfg,
             history.summary.as_deref(),
             &history.rounds[..split],
         )?;
@@ -512,29 +539,89 @@ pub(crate) fn strip_protected_from_transcript_text(text: &str) -> String {
     kept.join("\n").trim().to_string()
 }
 
-fn prepare_round_for_transcript(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
-    messages
-        .into_iter()
-        .map(|mut message| {
-            if message.role == ChatRole::User {
-                let mut parts: Vec<ContentPart> = message.content.into_iter().collect();
-                if let Some(ContentPart::Custom(meta)) = parts.last_mut() {
-                    if meta.typ() == Some(PROMPT_SOURCE_TYPE) {
-                        if let Ok(PromptSource::Chat(mut chat_prompt)) =
-                            serde_json::from_value::<PromptSource>(meta.data["source"].clone())
-                        {
-                            chat_prompt.clear_prefix();
-                            if let Ok(value) = serde_json::to_value(PromptSource::Chat(chat_prompt)) {
-                                meta.data["source"] = value;
-                            }
-                        }
-                    }
+/// Remove bridge-owned fields while their boundaries still refer to the
+/// stored text. Blacklisting can change headings and byte offsets.
+fn prepare_round_for_transcript(
+    mut messages: Vec<ChatMessage>,
+) -> Result<Vec<ChatMessage>, String> {
+    for message in &mut messages {
+        if message.role != ChatRole::User {
+            continue;
+        }
+        super::project_relationships(message, None, false)?;
+        super::replace_material_in_message(message, "");
+        let mut parts: Vec<_> = std::mem::take(&mut message.content).into_iter().collect();
+        prepare_transcript_parts(&mut parts)?;
+        message.content = parts.into();
+    }
+    Ok(messages)
+}
+
+fn prepare_transcript_parts(parts: &mut [ContentPart]) -> Result<(), String> {
+    let (meta, body) = match parts.split_last_mut() {
+        Some((ContentPart::Custom(meta), body)) if meta.typ() == Some(PROMPT_SOURCE_TYPE) => {
+            (meta, body)
+        }
+        _ => {
+            for part in parts {
+                if let ContentPart::Text(text) = part {
+                    *text = strip_protected_from_transcript_text(text);
                 }
-                message.content = parts.into();
             }
-            message
-        })
-        .collect()
+            return Ok(());
+        }
+    };
+    let invalid = "invalid transcript prompt source";
+    let Some(ContentPart::Text(text)) = body.first_mut() else {
+        return Err(invalid.into());
+    };
+    let mut source: PromptSource =
+        serde_json::from_value(meta.data["source"].clone()).map_err(|_| invalid)?;
+    match &mut source {
+        PromptSource::Chat(chat) => {
+            // Ordinary chat can quote generated headings verbatim.
+            chat.clear_prefix();
+            chat.material.clear();
+        }
+        PromptSource::Rendered {
+            briefing,
+            snapshot,
+            history_slot,
+            instruction_spans,
+            ..
+        } => {
+            let directory = history_slot.take();
+            match (
+                *briefing,
+                *snapshot,
+                crate::model_view::snapshot_packet(text),
+            ) {
+                (true, true, Some((_, packet, _))) => {
+                    // Only the packet carries chat evidence. Both the prefix and
+                    // trailing guidance are generated by the bridge.
+                    *text = format!("【本次消息快照】\n{packet}");
+                }
+                _ if directory.is_some() => {
+                    // A typed Wake without a packet contains only generated context.
+                    text.clear();
+                }
+                _ => {
+                    let mut bound = text.len();
+                    for &(start, end) in instruction_spans.iter().rev() {
+                        if start >= end || end > bound || text.get(start..end).is_none() {
+                            return Err(invalid.into());
+                        }
+                        text.replace_range(start..end, "");
+                        bound = start;
+                    }
+                    *text = strip_protected_from_transcript_text(text);
+                }
+            }
+            instruction_spans.clear();
+        }
+    }
+    meta.data["source"] = serde_json::to_value(source).map_err(|_| invalid)?;
+    Ok(())
 }
 
 /// The summary input and exactly the identities that survived the cuts.
@@ -548,21 +635,21 @@ struct Transcript {
 fn transcript(
     context: &RuntimeContext,
     request: &TurnRequest,
-    cfg: &Value,
     previous: Option<&str>,
     covered: &[Round],
 ) -> Result<Transcript, String> {
+    let view = super::MessageView::load(context)?;
     let mut parts = Vec::new();
-    let mut anchors = Vec::new();
     let mut used = 0;
     for round in covered.iter().rev() {
-        let prepared = prepare_round_for_transcript(round.messages.clone());
-        let filtered = filter_model_messages_for(
+        let prepared = prepare_round_for_transcript(round.messages.clone())?;
+        let (filtered, _) = filter_model_messages_in_view(
             context,
             &request.conversation,
             request.limits.tool_result_chars,
             None,
             prepared,
+            &view,
         )?;
         let (text, pieces) = render(&filtered, &round.pieces);
         if text.is_empty() {
@@ -573,33 +660,47 @@ fn transcript(
             if parts.is_empty() {
                 let end = tail(&text, SUMMARY_INPUT_TOKENS as usize);
                 let start = text.len() - end.len();
-                anchors.extend(
-                    pieces
-                        .into_iter()
-                        .filter_map(|(pos, link)| (pos >= start).then_some(link)),
-                );
-                parts.push(end);
+                parts.push((end, pieces, start));
             }
             break;
         }
         used += cost;
-        anchors.extend(pieces.into_iter().map(|(_, link)| link));
-        parts.push(text);
+        parts.push((text, pieces, 0));
     }
-    parts.reverse();
-    let chat = parts.join("\n");
-    let text = match previous {
+    let mut joined = match previous {
         Some(previous) => {
-            let view = crate::model_view::with_blacklist(context, cfg);
-            let tokens = crate::activity::known_session_tokens(context);
-            let previous = super::history::anchor::redact_preserving_citations(previous, &view, &tokens);
-            format!("{PREVIOUS_LABEL}\n{previous}\n\n{CHAT_LABEL}\n{chat}")
+            let previous = anchor::redact_preserving_citations(previous, &view.cfg, &view.tokens);
+            format!("{PREVIOUS_LABEL}\n{previous}\n\n{CHAT_LABEL}")
         }
-        None => format!("{CHAT_LABEL}\n{chat}"),
+        None => CHAT_LABEL.to_owned(),
     };
+    let mut positions = Vec::new();
+    for (part, pieces, cut) in parts.into_iter().rev() {
+        joined.push('\n');
+        let offset = joined.len();
+        for (range, link) in pieces {
+            if range.start >= cut {
+                positions.push((offset + (range.start - cut)..offset + (range.end - cut), link));
+            }
+        }
+        joined.push_str(&part);
+    }
+    // Labels and separators can complete a literal. Only a source whose
+    // entire span survived the final join may supply an anchor.
+    let filter = |s: &str| anchor::redact_preserving_citations(s, &view.cfg, &view.tokens);
+    let text = filter(&joined);
+    let unchanged = text == joined;
+    let mut anchors = Vec::new();
+    for (range, link) in positions {
+        if unchanged || super::piecewise_transformed_bounds(
+            &joined, &text, range.start, range.end, &filter,
+        ).is_some_and(|(start, end)| text[start..end] == joined[range]) {
+            anchors.push(link);
+        }
+    }
     Ok(Transcript {
         text,
-        anchors: anchor::available(context, &request.conversation, cfg, &anchors)?,
+        anchors: anchor::available_with_view(context, &request.conversation, &view.cfg, &anchors)?,
     })
 }
 
@@ -618,7 +719,7 @@ fn clip(text: &str, chars: usize) -> String {
 fn render(
     messages: &[ChatMessage],
     pieces: &[Vec<anchor::Piece>],
-) -> (String, Vec<(usize, Anchor)>) {
+) -> (String, Vec<(std::ops::Range<usize>, Anchor)>) {
     let mut text = String::new();
     let mut positions = Vec::new();
     for (index, message) in messages.iter().enumerate() {
@@ -629,15 +730,14 @@ fn render(
         for (part_index, part) in message.content.iter().enumerate() {
             let start = text.len() + usize::from(!text.is_empty());
             let line = match (&message.role, part) {
-                (ChatRole::User, ContentPart::Text(raw)) => {
-                    let clean = strip_protected_from_transcript_text(raw);
+                (ChatRole::User, ContentPart::Text(clean)) => {
                     if clean.is_empty() {
                         continue;
                     }
                     if part_index == 0 {
                         anchor::positions(
                             links,
-                            &clean,
+                            clean,
                             false,
                             clean.len(),
                             start + "〔对方〕".len(),
@@ -1101,5 +1201,128 @@ mod tests {
         let sample = label_sample();
         assert!(denied_terms(&sample).is_empty(), "{:?}\n{sample}", denied_terms(&sample));
         assert!(sample.contains("〔我用了 web_search〕") && sample.contains("〔图片〕"), "{sample}");
+    }
+
+    #[test]
+    fn transcript_removes_owned_rules_before_filtering_older_briefings_without_a_packet() {
+        let rule = crate::rules::ADMIT_AI_INSTRUCTION;
+        let raw = format!("【简报节 identity】\nPRIVATE_ROLE\n【提醒】\n{rule}\n普通正文");
+        let pos = raw.find(rule).unwrap();
+        let prepared = prepare_round_for_transcript(vec![crate::harness::bridge_user_message(
+            ChatMessage::user(raw),
+            &PromptSource::Rendered {
+                snapshot: false,
+                briefing: true,
+                history_slot: None,
+                material_span: None,
+                material_tracked: true,
+                instruction_spans: vec![(pos, pos + rule.len())],
+            },
+        )])
+        .unwrap();
+        let shown = prepared[0].content.first_text().unwrap();
+        assert!(!shown.contains(rule) && !shown.contains("PRIVATE_ROLE"));
+        assert!(shown.contains("普通正文"));
+    }
+
+    #[test]
+    fn w2_handover_strips_material_from_rendered_and_chat_transcripts() {
+        let block = format!(
+            "{}\n- [手动·fact·秘密] 机密记忆片段\n{}\n\n",
+            crate::prompt::RECALL_HEADER,
+            crate::prompt::RECALL_FOOTER_SPARSE_ONLY
+        );
+        let prefix = "前缀\n\n";
+        let body = "用户正文第一句";
+        let rendered_with_mat = format!("{prefix}{block}{body}");
+        let mat_span = (prefix.len(), prefix.len() + block.len());
+
+        let prepared_tracked =
+            prepare_round_for_transcript(vec![crate::harness::bridge_user_message(
+                ChatMessage::user(rendered_with_mat.clone()),
+                &PromptSource::Rendered {
+                    snapshot: false,
+                    briefing: true,
+                    history_slot: None,
+                    material_span: Some(mat_span),
+                    material_tracked: true,
+                    instruction_spans: vec![],
+                },
+            )])
+            .unwrap();
+        let tracked_text =
+            strip_protected_from_transcript_text(prepared_tracked[0].content.first_text().unwrap());
+        assert!(
+            !tracked_text.contains("机密记忆片段") && tracked_text.contains("用户正文第一句"),
+            "tracked rendered transcript must strip Material while keeping ordinary text: {tracked_text}"
+        );
+
+        // Known-empty rendered message quoting RECALL_HEADER survives transcript preparation untouched.
+        let quoted_empty = format!(
+            "【本次消息快照】\n用户引用：{}\n普通正文保留",
+            crate::prompt::RECALL_HEADER
+        );
+        let prepared_empty =
+            prepare_round_for_transcript(vec![crate::harness::bridge_user_message(
+                ChatMessage::user(quoted_empty.clone()),
+                &PromptSource::Rendered {
+                    snapshot: true,
+                    briefing: true,
+                    history_slot: None,
+                    material_span: None,
+                    material_tracked: true,
+                    instruction_spans: vec![],
+                },
+            )])
+            .unwrap();
+        let empty_text =
+            strip_protected_from_transcript_text(prepared_empty[0].content.first_text().unwrap());
+        assert!(
+            empty_text.contains("普通正文保留") && empty_text.contains(crate::prompt::RECALL_HEADER),
+            "known-empty quoted text must survive handover transcript: {empty_text}"
+        );
+
+        // Legacy untracked rendered message containing RECALL_HEADER fails closed with gap (no guessed cut).
+        let prepared_legacy =
+            prepare_round_for_transcript(vec![crate::harness::bridge_user_message(
+                ChatMessage::user(rendered_with_mat),
+                &PromptSource::Rendered {
+                    snapshot: false,
+                    briefing: true,
+                    history_slot: None,
+                    material_span: None,
+                    material_tracked: false,
+                    instruction_spans: vec![],
+                },
+            )])
+            .unwrap();
+        let legacy_text = prepared_legacy[0].content.first_text().unwrap();
+        assert!(
+            !legacy_text.contains("机密记忆片段")
+                && !legacy_text.contains(crate::prompt::RECALL_HEADER)
+                && legacy_text.contains(crate::harness::LEGACY_MATERIAL_GAP),
+            "legacy untracked rendered message must emit gap without retaining Material: {legacy_text}"
+        );
+
+        let chat_prompt: crate::chat::Prompt = serde_json::from_value(serde_json::json!({
+            "prefix": "",
+            "material": format!(
+                "{}\n- [手动·fact·秘密] 会话记忆片段\n{}\n",
+                crate::prompt::RECALL_HEADER,
+                crate::prompt::RECALL_FOOTER_SPARSE_ONLY
+            ),
+            "sender": null,
+            "text": "用户正文第二句",
+            "suffix": "",
+            "prefix_instruction_spans": []
+        }))
+        .unwrap();
+        let chat_msg = crate::harness::bridge_user_message(
+            ChatMessage::user("placeholder"),
+            &PromptSource::Chat(chat_prompt),
+        );
+        let prepared = prepare_round_for_transcript(vec![chat_msg]).unwrap();
+        let raw_custom = serde_json::to_string(&prepared[0]).unwrap();
+        assert!(!raw_custom.contains("会话记忆片段"), "ChatPrompt.material must be cleared before transcript: {raw_custom}");
     }
 }

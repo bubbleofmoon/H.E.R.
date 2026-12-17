@@ -602,6 +602,8 @@ pub(crate) struct Prompt {
     pub prefix: String,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub(crate) inbound_receipt: Option<[u8;32]>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub material: String,
     sender: Option<String>,
     text: String,
     suffix: String,
@@ -610,20 +612,33 @@ pub(crate) struct Prompt {
 }
 
 impl Prompt {
+    /// The owner tag belongs to the body following Material.
+    pub(crate) fn before_material(&self) -> (&str, &[(usize, usize)]) {
+        let before = self.prefix.strip_suffix("【管理员】").unwrap_or(&self.prefix);
+        (before, &self.prefix_instruction_spans)
+    }
+
     pub(crate) fn render(&self, view: &Value) -> String {
-        let redact = |text| crate::model_view::strip_from_model_text(text, view);
-        let prefix = crate::model_view::strip_from_model_text_with_instructions(
-            &self.prefix,
+        let (prefix_head, _) = self.before_material();
+        let owner_tag = &self.prefix[prefix_head.len()..];
+        let mut joined = prefix_head.to_owned();
+        joined.push_str(&self.material);
+        if !self.material.is_empty() && !self.material.ends_with("\n\n") {
+            joined.push_str("\n\n");
+        }
+        joined.push_str(owner_tag);
+        if let Some(sender) = &self.sender {
+            joined.push_str(sender);
+            joined.push('：');
+        }
+        joined.push_str(&self.text);
+        joined.push_str(&self.suffix);
+        // A literal may cross the footer, sender, body or suffix. The prefix
+        // instructions still have their original byte offsets in this copy.
+        crate::model_view::strip_from_model_text_with_instructions(
+            &joined,
             view,
             &self.prefix_instruction_spans,
-        );
-        let sender = self.sender.as_deref().map(|sender| format!("{}：", redact(sender)));
-        format!(
-            "{}{}{}{}",
-            prefix,
-            sender.as_deref().unwrap_or(""),
-            redact(&self.text),
-            redact(&self.suffix),
         )
     }
 
@@ -633,6 +648,7 @@ impl Prompt {
             &mut self.prefix_instruction_spans,
             &map,
         );
+        self.material = map(&self.material);
         self.sender = self.sender.as_deref().map(&map);
         self.text = map(&self.text);
         self.suffix = map(&self.suffix);
@@ -653,6 +669,20 @@ impl Prompt {
     pub(crate) fn clear_prefix(&mut self) {
         self.prefix.clear();
         self.prefix_instruction_spans.clear();
+    }
+
+    /// These neighbors participate in policy matching but never become cues.
+    pub(crate) fn input_affixes(&self) -> (&str, &str) {
+        let (before, _) = self.before_material();
+        (&self.prefix[before.len()..], &self.suffix)
+    }
+
+    pub(crate) fn group_sender(&self) -> Option<&str> {
+        self.sender.as_deref()
+    }
+
+    pub(crate) fn raw_text(&self) -> &str {
+        &self.text
     }
 }
 
@@ -687,6 +717,7 @@ pub(crate) fn build_prompt_with_spans(
     Prompt {
         prefix,
         inbound_receipt:None,
+        material: String::new(),
         sender: group_sender.map(str::to_owned),
         text: text.to_owned(),
         suffix: media_hint.to_owned(),
@@ -2538,6 +2569,34 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         assert!(report.error.as_deref().is_some_and(|e| e.contains("fixture stop")), "{report:?}");
         assert_eq!(kinds, ["intent", "cancelled"]);
+    }
+
+    #[test]
+    fn prompt_render_filters_joined_fields_without_masking_trusted_rules() {
+        let view = serde_json::json!({"socialV2":{"context":{"stripFromModelText":[
+            "Aster：orchard", "footer\n\nAster", "tea suffix", "真人"
+        ]}}});
+        let (prefix, spans) = build_companion_role_hint_with_spans(
+            "角色",
+            "",
+            Some(crate::rules::ADMIT_AI_INSTRUCTION),
+            None,
+        );
+        let mut prompt = build_prompt_with_spans(
+            &prefix,
+            spans,
+            false,
+            Some("Aster"),
+            "orchard tea",
+            " suffix",
+        );
+        let joined = prompt.render(&view);
+        assert!(!joined.contains("Aster：orchard") && !joined.contains("tea suffix"));
+        assert!(joined.contains(crate::rules::ADMIT_AI_INSTRUCTION));
+        prompt.material = "footer".into();
+        let material_view =
+            serde_json::json!({"socialV2":{"context":{"stripFromModelText":["footer\n\nAster"]}}});
+        assert!(!prompt.render(&material_view).contains("footer\n\nAster"));
     }
 
     #[test]

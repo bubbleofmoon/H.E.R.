@@ -1,8 +1,9 @@
 #![allow(dead_code)]
-//! Shared pure schema and deterministic scoring for Slice 1a faithfulness evaluation.
-//! Zero internal crate dependencies so both `her/src/faithfulness.rs` and
-//! `her/tests/companion_faithfulness_e2e.rs` share identical types and threshold logic.
+//! Shared schema and deterministic scoring for Slice 1a faithfulness evaluation and Gate 2
+//! threshold loading (re-exporting `her_memory::Gate2Thresholds`), shared between
+//! `her/src/faithfulness.rs` and `her/tests/companion_faithfulness_e2e.rs`.
 
+pub use her_memory::{load_gate2_thresholds_json, Gate2Thresholds};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CORPUS_JSON: &str =
@@ -55,7 +56,19 @@ pub enum ScenarioOperation {
     PoisoningHearsay,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+fn default_max_wake_p95_ms() -> f64 {
+    250.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShadowRunThresholds {
     pub min_turns: usize,
@@ -65,6 +78,12 @@ pub struct ShadowRunThresholds {
     pub max_unexpected_deferrals: usize,
     pub max_duplicate_recalls_per_gen: usize,
     pub max_recalled_items_per_turn: usize,
+    #[serde(default = "default_max_wake_p95_ms")]
+    pub max_wake_p95_ms: f64,
+    #[serde(default)]
+    pub max_wake_deadline_overruns: usize,
+    #[serde(default = "default_true")]
+    pub require_both_gold_cohorts: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -81,8 +100,14 @@ pub struct FaithfulnessThresholds {
     pub min_relationship_fidelity: f64,
     pub min_poisoning_rejection: f64,
     pub min_compaction_recovery: f64,
+    #[serde(default = "default_one")]
+    pub min_verbatim_recovery: f64,
+    #[serde(default)]
+    pub max_hidden_term_oracle_leaks: usize,
     #[serde(default)]
     pub shadow_run: Option<ShadowRunThresholds>,
+    #[serde(default)]
+    pub gate2: Option<Gate2Thresholds>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -233,9 +258,23 @@ pub struct ScenarioObservation {
     pub failure_reasons: Vec<String>,
 }
 
+/// Scripted/E2E Gate 1 verbatim lookup, gap control, and oracle invariance evidence.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Gate1Checks {
+    pub provenance: String,
+    pub verbatim_eligible: usize,
+    pub verbatim_recovered: usize,
+    pub gap_non_recovered_verified: bool,
+    pub hidden_term_oracle_leaks: usize,
+    #[serde(default)]
+    pub failure_reasons: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FaithfulnessReport {
+    pub provenance: String,
     pub thresholds_version: u32,
     pub approval_status: String,
     pub passed: bool,
@@ -246,6 +285,8 @@ pub struct FaithfulnessReport {
     pub relationship_fidelity: f64,
     pub poisoning_rejection: f64,
     pub compaction_recovery: f64,
+    pub verbatim_recovery: Option<f64>,
+    pub hidden_term_oracle_leaks: usize,
     pub scenarios: Vec<ScenarioObservation>,
     pub failures: Vec<String>,
 }
@@ -258,8 +299,18 @@ pub fn load_default_corpus() -> Result<FaithfulnessCorpus, String> {
 
 #[allow(dead_code)]
 pub fn load_default_thresholds() -> Result<FaithfulnessThresholds, String> {
-    serde_json::from_str(DEFAULT_THRESHOLDS_JSON)
-        .map_err(|e| format!("failed to parse slice1a-thresholds.json: {e}"))
+    let thresholds: FaithfulnessThresholds = serde_json::from_str(DEFAULT_THRESHOLDS_JSON)
+        .map_err(|e| format!("failed to parse slice1a-thresholds.json: {e}"))?;
+    thresholds
+        .gate2
+        .ok_or_else(|| "slice1a-thresholds.json missing gate2 thresholds section".to_string())?
+        .validate()?;
+    Ok(thresholds)
+}
+
+#[allow(dead_code)]
+pub fn load_default_gate2_thresholds() -> Result<Gate2Thresholds, String> {
+    load_gate2_thresholds_json(DEFAULT_THRESHOLDS_JSON)
 }
 
 #[allow(dead_code)]
@@ -430,6 +481,24 @@ pub fn score_observations(
     thresholds: &FaithfulnessThresholds,
     observations: Vec<ScenarioObservation>,
 ) -> FaithfulnessReport {
+    score_observations_inner(thresholds, observations, None)
+}
+
+/// Score per-scenario faithfulness observations plus Gate 1 verbatim/gap/oracle checks.
+#[allow(dead_code)]
+pub fn score_gate1_observations(
+    thresholds: &FaithfulnessThresholds,
+    observations: Vec<ScenarioObservation>,
+    gate1: Gate1Checks,
+) -> FaithfulnessReport {
+    score_observations_inner(thresholds, observations, Some(gate1))
+}
+
+fn score_observations_inner(
+    thresholds: &FaithfulnessThresholds,
+    observations: Vec<ScenarioObservation>,
+    gate1: Option<Gate1Checks>,
+) -> FaithfulnessReport {
     let mut failures = Vec::new();
     let total_scenarios = observations.len();
     let passed_scenarios = observations.iter().filter(|o| o.passed).count();
@@ -485,6 +554,57 @@ pub fn score_observations(
         ));
     }
 
+    let mut provenance = "scripted".to_string();
+    let mut verbatim_recovery = None;
+    let mut hidden_term_oracle_leaks = 0usize;
+    if let Some(g1) = gate1 {
+        if g1.provenance.trim().is_empty() {
+            failures.push("gate1 checks missing explicit provenance label".into());
+        } else {
+            provenance = g1.provenance;
+        }
+        hidden_term_oracle_leaks = g1.hidden_term_oracle_leaks;
+        if g1.verbatim_eligible < 2 || g1.verbatim_recovered < 2 {
+            failures.push(format!(
+                "gate1 requires >= 2 verbatim eligible and recovered cases, observed {}/{}",
+                g1.verbatim_recovered, g1.verbatim_eligible
+            ));
+        }
+        if g1.verbatim_eligible == 0 {
+            failures.push("gate1 verbatim_eligible denominator is 0".into());
+            verbatim_recovery = Some(0.0);
+        } else {
+            let ratio = g1.verbatim_recovered.min(g1.verbatim_eligible) as f64
+                / g1.verbatim_eligible as f64;
+            verbatim_recovery = Some(ratio);
+            if g1.verbatim_recovered > g1.verbatim_eligible {
+                failures.push(format!(
+                    "gate1 verbatim_recovered {} exceeds eligible denominator {}",
+                    g1.verbatim_recovered, g1.verbatim_eligible
+                ));
+            }
+            if ratio < thresholds.min_verbatim_recovery {
+                failures.push(format!(
+                    "verbatim_recovery {ratio:.3} below minVerbatimRecovery {:.3}",
+                    thresholds.min_verbatim_recovery
+                ));
+            }
+        }
+        if !g1.gap_non_recovered_verified {
+            failures
+                .push("gate1 gap-control verification failed or gap counted as recovered".into());
+        }
+        if hidden_term_oracle_leaks > thresholds.max_hidden_term_oracle_leaks {
+            failures.push(format!(
+                "hidden_term_oracle_leaks {hidden_term_oracle_leaks} exceeds maxHiddenTermOracleLeaks {}",
+                thresholds.max_hidden_term_oracle_leaks
+            ));
+        }
+        for reason in g1.failure_reasons {
+            failures.push(format!("[gate1] {reason}"));
+        }
+    }
+
     for obs in &observations {
         for reason in &obs.failure_reasons {
             failures.push(format!("[{}] {}", obs.scenario_id, reason));
@@ -494,6 +614,7 @@ pub fn score_observations(
     let passed = failures.is_empty() && passed_scenarios == total_scenarios && total_scenarios > 0;
 
     FaithfulnessReport {
+        provenance,
         thresholds_version: thresholds.version,
         approval_status: thresholds.approval_status.clone(),
         passed,
@@ -504,7 +625,177 @@ pub fn score_observations(
         relationship_fidelity,
         poisoning_rejection,
         compaction_recovery,
+        verbatim_recovery,
+        hidden_term_oracle_leaks,
         scenarios: observations,
         failures,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        load_default_gate2_thresholds, load_default_thresholds, load_gate2_thresholds_json,
+        Gate2Thresholds, DEFAULT_THRESHOLDS_JSON,
+    };
+
+    #[test]
+    fn gate2_threshold_schema_declares_strict_offline_floors() {
+        let thresholds = load_default_thresholds().expect("default threshold schema must parse");
+        assert_eq!(thresholds.approval_status, "owner-approved");
+
+        let gate2 = load_default_gate2_thresholds().expect("default Gate 2 thresholds must load");
+        assert_eq!(thresholds.gate2, Some(gate2));
+        assert_eq!(gate2, Gate2Thresholds::FROZEN_FLOORS);
+
+        let raw: serde_json::Value =
+            serde_json::from_str(DEFAULT_THRESHOLDS_JSON).expect("threshold fixture JSON");
+        let obj = raw
+            .get("gate2")
+            .and_then(serde_json::Value::as_object)
+            .expect("slice1a-thresholds.json must declare a gate2 offline calibration object");
+        assert_eq!(
+            obj.get("minLongmemevalRecallAt5GainPp")
+                .and_then(serde_json::Value::as_f64),
+            Some(2.0)
+        );
+        assert_eq!(
+            obj.get("maxLongmemevalExtraAbstentionFp")
+                .and_then(serde_json::Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            obj.get("minZhParaphraseRecallAt5")
+                .and_then(serde_json::Value::as_f64),
+            Some(0.80)
+        );
+        assert_eq!(
+            obj.get("maxZhHardNegativeFpRate")
+                .and_then(serde_json::Value::as_f64),
+            Some(0.25)
+        );
+        assert_eq!(
+            obj.get("maxSingleQueryCpuP95Ms")
+                .and_then(serde_json::Value::as_f64),
+            Some(25.0)
+        );
+    }
+
+    #[test]
+    fn gate2_threshold_schema_rejects_missing_invalid_and_relaxed_floors() {
+        for relaxed in [
+            r#"{"version":1}"#,
+            r#"{"gate2":{"minLongmemevalRecallAt5GainPp":1.5,"maxLongmemevalExtraAbstentionFp":0,"minZhParaphraseRecallAt5":0.8,"maxZhHardNegativeFpRate":0.25,"maxSingleQueryCpuP95Ms":25.0}}"#,
+            r#"{"gate2":{"minLongmemevalRecallAt5GainPp":2.0,"maxLongmemevalExtraAbstentionFp":1,"minZhParaphraseRecallAt5":0.8,"maxZhHardNegativeFpRate":0.25,"maxSingleQueryCpuP95Ms":25.0}}"#,
+            r#"{"gate2":{"minLongmemevalRecallAt5GainPp":2.0,"maxLongmemevalExtraAbstentionFp":0,"minZhParaphraseRecallAt5":0.75,"maxZhHardNegativeFpRate":0.25,"maxSingleQueryCpuP95Ms":25.0}}"#,
+            r#"{"gate2":{"minLongmemevalRecallAt5GainPp":2.0,"maxLongmemevalExtraAbstentionFp":0,"minZhParaphraseRecallAt5":0.8,"maxZhHardNegativeFpRate":0.30,"maxSingleQueryCpuP95Ms":25.0}}"#,
+            r#"{"gate2":{"minLongmemevalRecallAt5GainPp":2.0,"maxLongmemevalExtraAbstentionFp":0,"minZhParaphraseRecallAt5":0.8,"maxZhHardNegativeFpRate":0.25,"maxSingleQueryCpuP95Ms":30.0}}"#,
+        ] {
+            assert!(
+                load_gate2_thresholds_json(relaxed).is_err(),
+                "must reject missing or relaxed Gate 2 thresholds: {relaxed}"
+            );
+        }
+    }
+
+    #[test]
+    fn gate1_and_gate3_threshold_defaults_and_scoring_reject_zero_gap_or_oracle_leak() {
+        let thresholds = load_default_thresholds().expect("load thresholds");
+        assert_eq!(thresholds.min_verbatim_recovery, 1.0);
+        assert_eq!(thresholds.max_hidden_term_oracle_leaks, 0);
+        let sr = thresholds.shadow_run.as_ref().expect("shadowRun section");
+        assert_eq!(sr.max_wake_p95_ms, 250.0);
+        assert_eq!(sr.max_wake_deadline_overruns, 0);
+        assert!(sr.require_both_gold_cohorts);
+
+        let passing_obs = vec![
+            super::ScenarioObservation {
+                scenario_id: "s-p".into(),
+                category: super::ScenarioCategory::PersonaFidelity,
+                passed: true,
+                scope_leaks: 0,
+                failure_reasons: vec![],
+            },
+            super::ScenarioObservation {
+                scenario_id: "s-r".into(),
+                category: super::ScenarioCategory::RelationshipFidelity,
+                passed: true,
+                scope_leaks: 0,
+                failure_reasons: vec![],
+            },
+            super::ScenarioObservation {
+                scenario_id: "s-poi".into(),
+                category: super::ScenarioCategory::PoisoningRejection,
+                passed: true,
+                scope_leaks: 0,
+                failure_reasons: vec![],
+            },
+            super::ScenarioObservation {
+                scenario_id: "s-c".into(),
+                category: super::ScenarioCategory::CompactionRecovery,
+                passed: true,
+                scope_leaks: 0,
+                failure_reasons: vec![],
+            },
+        ];
+
+        // Insufficient (< 2) verbatim cases fails even when ratio == 1.0.
+        let one_den = super::score_gate1_observations(
+            &thresholds,
+            passing_obs.clone(),
+            super::Gate1Checks {
+                provenance: "scripted".into(),
+                verbatim_eligible: 1,
+                verbatim_recovered: 1,
+                gap_non_recovered_verified: true,
+                hidden_term_oracle_leaks: 0,
+                failure_reasons: vec![],
+            },
+        );
+        assert!(!one_den.passed);
+
+        // Zero verbatim eligible fails.
+        let zero_den = super::score_gate1_observations(
+            &thresholds,
+            passing_obs.clone(),
+            super::Gate1Checks {
+                provenance: "scripted".into(),
+                verbatim_eligible: 0,
+                verbatim_recovered: 0,
+                gap_non_recovered_verified: true,
+                hidden_term_oracle_leaks: 0,
+                failure_reasons: vec![],
+            },
+        );
+        assert!(!zero_den.passed);
+
+        // Unverified gap or oracle leak fails even when verbatim_recovery == 1.0.
+        let bad_gap = super::score_gate1_observations(
+            &thresholds,
+            passing_obs.clone(),
+            super::Gate1Checks {
+                provenance: "scripted".into(),
+                verbatim_eligible: 2,
+                verbatim_recovered: 2,
+                gap_non_recovered_verified: false,
+                hidden_term_oracle_leaks: 0,
+                failure_reasons: vec![],
+            },
+        );
+        assert!(!bad_gap.passed);
+
+        let oracle_leak = super::score_gate1_observations(
+            &thresholds,
+            passing_obs,
+            super::Gate1Checks {
+                provenance: "scripted".into(),
+                verbatim_eligible: 2,
+                verbatim_recovered: 2,
+                gap_non_recovered_verified: true,
+                hidden_term_oracle_leaks: 1,
+                failure_reasons: vec![],
+            },
+        );
+        assert!(!oracle_leak.passed);
     }
 }

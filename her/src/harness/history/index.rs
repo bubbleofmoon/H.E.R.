@@ -14,15 +14,35 @@ pub(crate) struct Index {
     pub cut: usize,
 }
 
-pub(crate) fn current(
-    context: &RuntimeContext,
-    key: &str,
+#[derive(Default)]
+pub(crate) struct Collected {
+    offered: usize,
+    candidates: Vec<(Index, usize)>,
+}
+
+impl Collected {
+    /// Fit pre-validated directory prefixes against `capacity` without touching SQLite or views.
+    pub(crate) fn fit(self, capacity: usize) -> Index {
+        self.candidates
+            .into_iter()
+            .find(|(_, tokens)| *tokens <= capacity)
+            .map(|(idx, _)| idx)
+            .unwrap_or(Index {
+                cut: self.offered,
+                ..Default::default()
+            })
+    }
+}
+
+/// Use the same authorized reader and remaining Wake time as the query cues.
+/// Ordinary delivery refreshes use their own fresh reader without a Wake deadline.
+pub(crate) fn collect(
+    reader: &Reader<'_>,
     view: &Value,
-    capacity: usize,
-) -> Result<Index, String> {
-    let reader = Reader::open(context, key, view)?;
+    deadline: Option<std::time::Instant>,
+) -> Result<Collected, String> {
     let mut lines = Vec::new();
-    reader.checkpoints(|window, expected| {
+    reader.checkpoints(deadline, |window, expected| {
         let links = anchor::visible_links(window);
         if !links.is_empty() {
             let mut line = anchor::header(&links, view, 96);
@@ -37,21 +57,39 @@ pub(crate) fn current(
         lines.len() < LIMIT
     })?;
     let offered = lines.len();
+    let mut candidates = Vec::new();
     while !lines.is_empty() {
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("wake briefing read budget expired".into());
+        }
         let text = format!("{SECTION}{}\n\n", lines.join("\n"));
-        if estimate_tokens(&text) <= capacity && reader.visible(&text) == text {
-            return Ok(Index {
-                text,
-                count: lines.len(),
-                cut: offered - lines.len(),
-            });
+        if reader.visible(&text) == text {
+            let tokens = estimate_tokens(&text);
+            candidates.push((
+                Index {
+                    text,
+                    count: lines.len(),
+                    cut: offered - lines.len(),
+                },
+                tokens,
+            ));
         }
         lines.pop();
     }
-    Ok(Index {
-        cut: offered,
-        ..Default::default()
+    Ok(Collected {
+        offered,
+        candidates,
     })
+}
+
+pub(crate) fn current(
+    context: &RuntimeContext,
+    key: &str,
+    view: &Value,
+    capacity: usize,
+) -> Result<Index, String> {
+    let reader = Reader::open(context, key, view)?;
+    Ok(collect(&reader, view, None)?.fit(capacity))
 }
 
 /// Only an admitted, typed wake can have this slot. Clock and live directory
@@ -70,6 +108,7 @@ impl Slot {
         self,
         text: &str,
         spans: &mut Vec<(usize, usize)>,
+        material_span: Option<&mut Option<(usize, usize)>>,
         replacement: &str,
     ) -> Result<String, String> {
         let after = |start| {
@@ -84,15 +123,17 @@ impl Slot {
         {
             return Err("invalid history directory boundary".into());
         }
-        Ok(crate::model_view::transform_preserving_spans(
+        crate::model_view::transform_preserving_spans_and_material(
             text,
             spans,
+            material_span,
             |part| {
                 if part.len() < end {
                     return part.to_owned();
                 }
                 format!("{}{}{}", &part[..start], replacement, &part[end..])
             },
-        ))
+        )
+        .ok_or_else(|| "invalid Material boundary during directory refresh".to_string())
     }
 }
