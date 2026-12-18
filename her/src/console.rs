@@ -18719,6 +18719,12 @@ pub(super) mod tests {
     #[test]
     fn seam4_owner_card_correction_persists_as_owner_fact_and_survives_next_digest_run() {
         let (root, context) = fixture_runtime("seam4 correction survives digest", TOKEN);
+        let config_path = root.0.join("config/config.json");
+        let mut raw: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        raw["allow"]["groups"] = json!(["7002"]);
+        context
+            .write_atomic(RuntimeArea::Config, "config.json", raw.to_string().as_bytes())
+            .unwrap();
         let cfg = context.load_config().unwrap();
         let store = crate::memory::open_store(&context, &cfg).unwrap();
         store
@@ -18779,6 +18785,15 @@ pub(super) mod tests {
             .to_string(),
         )
         .unwrap();
+        // The seeded group must remain eligible for the scheduled Digest.
+        let cfg = context.load_config().unwrap();
+        assert!(crate::digest::scope_admitted(
+            &context,
+            &cfg,
+            crate::social_state::mode_checked(&context).unwrap(),
+            "group:7002",
+        )
+        .unwrap());
         struct OverwriteAttempt;
         impl crate::harness::one_shot::OneShot for OverwriteAttempt {
             fn complete(&self, _system: &str, _input: &str) -> Result<String, crate::harness::one_shot::ModelError> {

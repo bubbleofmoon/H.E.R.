@@ -5002,18 +5002,25 @@ mod tests {
     #[tokio::test]
     async fn mimic_first_ingress_uses_the_admitted_wake_defaults_under_the_store_gate() {
         let (_root, hub, _console) = harness_cap_fixture("mode-new", None).await;
-        let cfg = hub.context.load_config().unwrap();
+        let key = "group:420044";
+        let mut cfg = hub.context.load_config().unwrap();
+        // Distinguish the admitted wake defaults from a fresh config read.
+        cfg["socialV2"]["wake"]["batchWindowMs"] = json!(12_345);
         let stamp = hub.mode_stamp.as_ref().unwrap();
+        // The journal admits the event before the publication call.
+        let admission = social_state::capture_admission(&hub.context, key).unwrap();
+        assert_eq!(&admission.mode, stamp);
         let waits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let seen = waits.clone();
         crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move |wait| seen.borrow_mut().push(wait)));
         });
-        let stored = social_state::record_mimic_incoming(
+        let stored = social_state::record_mimic_incoming_admitted(
             &hub.context,
             &cfg,
             stamp,
-            "group:420044",
+            Some(&admission),
+            key,
             "incoming",
             json!({}),
             None,
@@ -5021,7 +5028,10 @@ mod tests {
         crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
         assert_eq!(stored.unwrap(), Some(1));
         assert_eq!(*waits.borrow(), [std::time::Duration::ZERO]);
-        assert!(hub.state().unwrap()["conversations"]["group:420044"]["wakeConfig"].is_object());
+        let state = hub.state().unwrap();
+        let wake = &state["conversations"][key]["wakeConfig"];
+        assert!(wake.is_object());
+        assert_eq!(wake["batchWindowMs"], 12_345);
     }
 
     #[tokio::test]
@@ -5058,9 +5068,13 @@ mod tests {
         let cfg = hub.context.load_config().unwrap();
         let stamp = hub.mode_stamp.as_ref().unwrap();
         let key = "group:420044";
+        let admission = social_state::capture_admission(&hub.context, key).unwrap();
+        assert_eq!(&admission.mode, stamp);
         let before = hub.state().unwrap();
         std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"mimic","revision":"after"}"#).unwrap();
-        let stored = social_state::record_mimic_incoming(&hub.context, &cfg, stamp, key, "incoming", json!({}), None).unwrap();
+        let stored = social_state::record_mimic_incoming_admitted(
+            &hub.context, &cfg, stamp, Some(&admission), key, "incoming", json!({}), None,
+        ).unwrap();
         assert!(stored.is_none());
         assert_eq!(hub.state().unwrap(), before);
     }
