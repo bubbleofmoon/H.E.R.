@@ -9,6 +9,8 @@ Binary-only Rust crate. Package all three executables together.
 
 `src/live_bridge.rs` owns `src/reserved2.rs` and runs the `--live` gateway and the `mimic` wake drivers. `src/mode.rs` owns participation names and input aliases. Only `src/turn_engine.rs` executes turns beneath `chat.rs` and `reserved2.rs`.
 
+The development-only [known-control and Stop fixture](examples/control_stop/README.md) is a standalone Cargo example. Its interactive grant is confined to its own disposable Win32 window, with private synthetic evidence and separately scoped diagnostic runs.
+
 Read the topic doc before changing its implementation:
 
 - Runtime selection, configuration, containment, ACLs and fixture sockets: `docs/agents/runtime-paths.md`.
