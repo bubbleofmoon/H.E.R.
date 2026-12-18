@@ -846,6 +846,7 @@ export const ModelRoutesTab: React.FC = () => {
             {curatedModelSettings.map((item) => (
               <div
                 key={item.key}
+                data-setting-key={item.key}
                 role={item.key === 'harness.routes' ? 'group' : undefined}
                 aria-label={item.key === 'harness.routes' ? '路由链设置项' : undefined}
                 className="rounded-md border border-hairline bg-subtle/35 p-3"

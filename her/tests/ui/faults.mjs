@@ -375,8 +375,15 @@ export async function runFaultSuite({
 
       await runCheck(results, page, watcher, 'ctrl-s-precedence',
         'Ctrl+S saves dirty setting InspectorDrawer before page StickySaveBar and calls preventDefault', async () => {
+          await openPage(page, canonical, '/settings', pages.settings);
+          const { settings } = await fixture.api('/api/settings');
+          const original = settings.find(({ key }) => key === 'reply.wakeQuietMs');
+          assert(typeof original?.editRevision === 'string' && original.editRevision.length > 0,
+            'Expected the settings catalogue to supply an edit revision before opening the drawer');
+
           const modelCard = page.locator('[data-setting-key="harness.model"]').first();
-          await modelCard.locator('input[type="text"]').first().fill('ctrl-s-page-draft');
+          const modelInput = modelCard.locator('input[type="text"]').first();
+          await modelInput.fill('ctrl-s-page-draft');
           const stickySaveLabel = page.getByText('全局设置有 1 项未保存更改');
           await stickySaveLabel.waitFor({ state: 'visible', timeout: 5000 });
 
@@ -384,7 +391,10 @@ export async function runFaultSuite({
           await quietCard.getByRole('button', { name: '详情抽屉' }).click();
           const drawer = page.getByRole('complementary', { name: '右侧详情检视抽屉' });
           await drawer.waitFor({ state: 'visible', timeout: 5000 });
-          await drawer.locator('input[type="number"]').first().fill('3005');
+          const drawerInput = drawer.locator('input[type="number"]').first();
+          assert.equal(await drawerInput.inputValue(), String(original.value));
+          await drawerInput.fill('3005');
+          await drawer.getByText('有未保存的更改').waitFor({ state: 'visible', timeout: 5000 });
 
           const posted = [];
           const onRequest = req => {
@@ -413,9 +423,12 @@ export async function runFaultSuite({
               return window.__herCtrlSPrevented;
             });
             assert.equal(prevented, true, 'Ctrl+S did not call preventDefault()');
-            assert.deepEqual(posted, [{ setting: 'reply.wakeQuietMs', value: 3005 }]);
-            assert.equal(await stickySaveLabel.isVisible(), true, 'Page StickySaveBar should still be dirty');
             await drawer.getByText('与服务端同步').waitFor({ state: 'visible', timeout: 5000 });
+            assert.deepEqual(posted, [{ setting: original.key, value: 3005, expectedRevision: original.editRevision }]);
+            assert.equal(await stickySaveLabel.isVisible(), true, 'Page StickySaveBar should still be dirty');
+            assert.equal(await modelInput.inputValue(), 'ctrl-s-page-draft');
+            const { settings: savedSettings } = await fixture.api('/api/settings');
+            assert.equal(savedSettings.find(({ key }) => key === original.key)?.value, 3005);
           } finally {
             page.off('request', onRequest);
           }
@@ -427,6 +440,12 @@ export async function runFaultSuite({
 
       await runCheck(results, page, watcher, 'toast-lifted',
         'ToastHost uses bottom-16 and sits above StickySaveBar without overlap', async () => {
+          await openPage(page, canonical, '/settings', pages.settings);
+          const modelCard = page.locator('[data-setting-key="harness.model"]').first();
+          await modelCard.locator('input[type="text"]').first().fill('toast-page-draft');
+          const saveBar = page.locator('div.fixed.bottom-0').filter({ hasText: '全局设置有 1 项未保存更改' });
+          await saveBar.waitFor({ state: 'visible', timeout: 5000 });
+
           const quietCard = page.locator('[data-setting-key="reply.wakeQuietMs"]').first();
           await quietCard.getByRole('button', { name: '详情抽屉' }).click();
           const drawer = page.getByRole('complementary', { name: '右侧详情检视抽屉' });
@@ -442,9 +461,8 @@ export async function runFaultSuite({
           await drawer.getByText('与服务端同步').waitFor({ state: 'visible', timeout: 5000 });
 
           const toastHost = page.locator('[aria-live="polite"]').first();
-          await toastHost.waitFor({ state: 'visible', timeout: 5000 });
-          const saveBar = page.locator('div.fixed.bottom-0').filter({ hasText: '放弃' }).first();
-          await saveBar.waitFor({ state: 'visible', timeout: 5000 });
+          const toastCard = toastHost.getByRole('status').filter({ hasText: '已保存设置 reply.wakeQuietMs' });
+          await toastCard.waitFor({ state: 'visible', timeout: 5000 });
 
           const cls = await toastHost.getAttribute('class') ?? '';
           assert(cls.includes('bottom-16'), `Expected bottom-16 on ToastHost, got: ${cls}`);
@@ -456,7 +474,7 @@ export async function runFaultSuite({
 
           await drawer.getByRole('button', { name: '关闭抽屉' }).click();
           await drawer.waitFor({ state: 'hidden', timeout: 5000 });
-          await page.getByRole('button', { name: '放弃', exact: true }).click();
+          await saveBar.getByRole('button', { name: '放弃', exact: true }).click();
           await saveBar.waitFor({ state: 'hidden', timeout: 5000 });
           await fixture.api('/api/settings/reset', { setting: 'reply.wakeQuietMs' });
         });
@@ -506,6 +524,7 @@ export async function runFaultSuite({
 
       await runCheck(results, page, watcher, 'overlay-stacking-order',
         'Overlays follow drawer < palette < modal < toast z-index ladder and hit-test above scrims', async () => {
+          await openPage(page, canonical, '/settings', pages.settings);
           const quietCard = page.locator('[data-setting-key="reply.wakeQuietMs"]').first();
           await quietCard.getByRole('button', { name: '详情抽屉' }).click();
           const drawer = page.getByRole('complementary', { name: '右侧详情检视抽屉' });
@@ -540,9 +559,12 @@ export async function runFaultSuite({
           await drawer.getByText('与服务端同步').waitFor({ state: 'visible', timeout: 5000 });
 
           const toastHost = page.locator('[aria-live="polite"]').first();
-          await toastHost.waitFor({ state: 'visible', timeout: 5000 });
-          const toastCard = toastHost.locator('[role="status"], [role="alert"]').first();
+          const toastCard = toastHost.getByRole('status').filter({ hasText: '已保存设置 reply.wakeQuietMs' });
           await toastCard.waitFor({ state: 'visible', timeout: 5000 });
+          const footer = await drawer.locator('footer').boundingBox();
+          const notification = await toastHost.boundingBox();
+          assert(footer && notification && notification.y + notification.height <= footer.y,
+            'The success notification must leave the inspector footer clickable');
           const zToast = await toastHost.evaluate(el => Number(getComputedStyle(el).zIndex));
           assert.equal(zToast, 70, `Expected ToastHost z-index 70, got ${zToast}`);
 
@@ -624,6 +646,7 @@ export async function runFaultSuite({
 
       await runCheck(results, page, watcher, 'input-focus-visible',
         'Keyboard Tab activates :focus-visible ring on input, select, textarea and distinguishes invalid focus color', async () => {
+          await openPage(page, canonical, '/settings', pages.settings);
           const readFocusState = () => page.evaluate(() => {
             const el = document.activeElement;
             if (!el) return null;
@@ -705,8 +728,9 @@ export async function runFaultSuite({
             `Expected invalid outlineColor (${invalidNumFocus.outlineColor}) to differ from valid (${validNumFocus.outlineColor})`,
           );
 
-          await page.getByRole('button', { name: '放弃', exact: true }).click();
-          await page.locator('div.fixed.bottom-0').filter({ hasText: '放弃' }).waitFor({ state: 'hidden', timeout: 5000 });
+          const saveBar = page.locator('div.fixed.bottom-0').filter({ hasText: '全局设置有 1 项未保存更改' });
+          await saveBar.getByRole('button', { name: '放弃', exact: true }).click();
+          await saveBar.waitFor({ state: 'hidden', timeout: 5000 });
         });
 
       await runCheck(results, page, watcher, 'mid-edit-401-expiry',

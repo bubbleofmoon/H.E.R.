@@ -35,7 +35,7 @@ Defined as light (`:root`) and dark (`.dark`) `--ds-*` custom properties in `her
 - **4-step radius ladder:** `rounded-sm` (`4px`, chips, keyboard badges, inner segmented options), `rounded-md` (`6px`, buttons, icon buttons, inputs, selects, textareas, badges, callouts), `rounded-lg` (`8px`, cards, toasts), `rounded-xl` (`12px`, modals, command palette), plus `rounded-full` for switches.
 - **Control heights:** `28px` (`sm` / `h-7`) and `32px` (`md` / `h-8`).
 - **3 elevation shadows:** `shadow-control` (inputs, secondary buttons), `shadow-floating` (cards/popovers/toasts), `shadow-overlay` (drawers, command palette, modals).
-- **6-tier z-index stack and scrim:** `z-sticky` (`20`) < `z-drawer` (`30`) < `z-nav` (`40`) < `z-palette` (`50`) < `z-modal` (`60`) < `z-toast` (`70`), paired with the single `bg-scrim` backdrop token.
+- **6-tier z-index stack and scrim:** `z-sticky` (`20`) < `z-drawer` (`30`) < `z-nav` (`40`) < `z-palette` (`50`) < `z-modal` (`60`) < `z-toast` (`70`), paired with the single `bg-scrim` backdrop token. Keep notifications above the sticky save bar and the open inspector footer so the next save stays clickable.
 
 ## Focus and Windows High Contrast
 

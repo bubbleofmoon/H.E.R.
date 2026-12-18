@@ -236,7 +236,7 @@ describe('ConfirmModal', () => {
 });
 
 const ToastProbe: React.FC = () => {
-  const { pushToast, setDirtyEntry } = useConsole();
+  const { pushToast, setDirtyEntry, setInspector } = useConsole();
   return (
     <div>
       <button type="button" onClick={() => pushToast('普通消息', 'info')}>
@@ -267,6 +267,12 @@ const ToastProbe: React.FC = () => {
       </button>
       <button type="button" onClick={() => setDirtyEntry(null)}>
         clear-dirty
+      </button>
+      <button type="button" onClick={() => setInspector({ kind: 'conversation', id: 'fixture' })}>
+        open-inspector
+      </button>
+      <button type="button" onClick={() => setInspector(null)}>
+        close-inspector
       </button>
       <ToastHost />
     </div>
@@ -309,6 +315,28 @@ describe('ToastHost', () => {
 
     await act(async () => {
       screen.getByRole('button', { name: 'clear-dirty' }).click();
+    });
+    expect(host?.className).toContain('bottom-4');
+  });
+
+  it('keeps a success notification clear of the inspector footer until the drawer closes', async () => {
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ToastProbe />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'open-inspector' }).click();
+      screen.getByRole('button', { name: 'push-success' }).click();
+    });
+    const host = screen.getByText('保存成功').closest('[aria-live="polite"]');
+    expect(host?.className).toContain('bottom-16');
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'close-inspector' }).click();
     });
     expect(host?.className).toContain('bottom-4');
   });

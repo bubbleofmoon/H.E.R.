@@ -152,6 +152,126 @@ const suggestionRow = (page, id) => page.getByRole('listitem').filter({ has: pag
 const settingCard = (page, key) => page.locator('main div.rounded-md, main div.rounded-lg')
   .filter({ has: page.locator('code, .font-mono', { hasText: key }) }).first();
 
+async function observeSpend(page, action) {
+  const [series, summary, provider, attribution, recent] = await Promise.all([
+    observe(page, 'GET', '/api/tokens/series', async () => {}),
+    observe(page, 'GET', '/api/tokens/summary', async () => {}),
+    observe(page, 'GET', '/api/tokens/by-provider', async () => {}),
+    observe(page, 'GET', '/api/usage/attribution', async () => {}),
+    observe(page, 'GET', '/api/tokens/recent', async () => {}),
+    action(),
+  ]);
+  return { series, summary, provider, attribution, recent };
+}
+
+const spendSummaryRow = page => page.getByRole('table')
+  .filter({ has: page.getByRole('columnheader', { name: '回合 / 步数', exact: true }) })
+  .getByRole('row').filter({ hasText: GROUP_KEY });
+
+const conversationSettingsPath = '/api/settings/conversations';
+const conversationRoute = { key: 'conversation.route', label: '单会话模型路由', usesRevision: true };
+const conversationOverrides = [
+  [conversationRoute, 'second'],
+  [{ key: 'conversation.search', label: '单会话检索限制', usesRevision: true }, 'off'],
+  [{ key: 'conversation.temporary', label: '单会话临时模式', usesRevision: true }, true],
+  [{ key: 'conversation.voiceTranscription', label: '单会话语音转文字' }, true],
+  [{ key: 'conversation.voiceTts', label: '单会话语音合成' }, true],
+  [{ key: 'conversation.forwardLongReplies', label: '单会话长回复合并转发' }, 'on'],
+];
+
+function checkedConversationSettings(view) {
+  assert.equal(view.ok, true);
+  assert.equal(view.storeError ?? null, null);
+  const row = view.conversations.find(entry => entry.conversation === GROUP_KEY);
+  assert.equal(row?.admitted, true, 'Expected the fixture conversation in the checked settings');
+  return { settings: row.settings, revisions: view.editRevisions[GROUP_KEY] };
+}
+
+async function waitForConversationSettings(drawer) {
+  // Voice and forwarding fields can look clean while the reload is still pending.
+  await usable(drawer.getByLabel(conversationRoute.label).and(drawer.locator('select:enabled')));
+  await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
+}
+
+async function openConversationSettings(page, opener) {
+  const drawer = inspectorDrawer(page);
+  if (await drawer.isVisible()) {
+    await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+    await drawer.waitFor({ state: 'hidden' });
+  }
+  const view = await click(page, opener, 'GET', conversationSettingsPath);
+  await switchTab(drawer, '单会话设置');
+  await waitForConversationSettings(drawer);
+  return checkedConversationSettings(view);
+}
+
+async function writeConversationOverride(page, { key, label, usesRevision }, value, before) {
+  const drawer = inspectorDrawer(page);
+  const select = drawer.getByLabel(label);
+  const choice = value === null ? '' : String(value);
+  const reset = value === null;
+  const route = `/api/settings/conversation/${reset ? 'reset' : 'set'}`;
+  const revision = before.revisions[key];
+  assert(typeof revision === 'string' && revision, `Missing checked edit revision for ${key}`);
+  assert.equal(await select.inputValue(), String(before.settings[key].stored ?? ''), key);
+  await select.selectOption({ value: choice });
+  await usable(drawer.getByText('有未保存的更改', { exact: true }));
+
+  const save = drawer.getByRole('button', { name: '保存', exact: true });
+  await usable(save, true);
+  let posted = false;
+  const reload = page.waitForResponse(response => {
+    if (responseMatches(response, 'POST', route)) posted = true;
+    return posted && responseMatches(response, 'GET', conversationSettingsPath);
+  });
+  const preflight = usesRevision
+    ? page.waitForResponse(response => !posted && responseMatches(response, 'GET', conversationSettingsPath))
+    : undefined;
+  const [saved, reloaded, checked] = await Promise.all([
+    observe(page, 'POST', route, () => save.click(), 200, true, req => {
+      assert.deepEqual(req.postDataJSON(), {
+        conversation: GROUP_KEY,
+        setting: key,
+        ...(reset ? {} : { value }),
+        ...(usesRevision ? { expectedRevision: revision } : {}),
+      });
+    }),
+    reload,
+    preflight,
+  ]);
+  if (checked) {
+    assert.equal(checked.status(), 200, `GET before saving ${key}`);
+    const latest = checkedConversationSettings(await checked.json());
+    assert.deepEqual(latest.settings[key], before.settings[key]);
+    assert.equal(latest.revisions[key], revision);
+  }
+  assert.equal(saved.ok, true);
+  assert.equal(saved.conversation, GROUP_KEY);
+  assert.equal(saved.setting, key);
+  assert.equal(saved.value, value);
+  assert.equal(saved.changed, true);
+  assert.equal(reloaded.status(), 200, `GET after saving ${key}`);
+  const after = checkedConversationSettings(await reloaded.json());
+  assert(typeof after.revisions[key] === 'string' && after.revisions[key], `Missing edit revision after saving ${key}`);
+  assert.notEqual(after.revisions[key], revision);
+  assert.equal(after.settings[key].stored, value);
+  const routeStoredNone = reset && key === conversationRoute.key;
+  assert.equal(after.settings[key].storedNone, routeStoredNone);
+  if (!reset || routeStoredNone) assert.equal(after.settings[key].value, value);
+
+  await waitForConversationSettings(drawer);
+  assert.equal(await select.inputValue(), choice, `Settled value for ${key}`);
+  if (key === conversationRoute.key) {
+    const source = reset ? /当前生效来源：本会话已设为空/ : `当前生效来源：本会话指定（${value}）。`;
+    await usable(drawer.getByText(source));
+  } else if (key === 'conversation.search') {
+    await usable(drawer.getByText(reset ? /当前限制：.*（继承全局）/ : /当前限制：.*（本会话指定）/));
+  } else if (key === 'conversation.temporary') {
+    await usable(drawer.getByText(reset ? /当前(?:开启|关闭)（继承全局）/ : /当前开启（本会话指定）/));
+  }
+  return after;
+}
+
 export const walks = {
   overview: {
     refresh: async ({ page }) => {
@@ -208,13 +328,14 @@ export const walks = {
       await page.getByPlaceholder('输入纯数字 ID，例如 123456').fill(extraId);
       await clickConfirm(page, page.getByRole('button', { name: '确认接入' }), 'POST', '/api/conversations/scope', 200, /确认接入/);
       const row = page.locator('table tbody tr').filter({ hasText: extraKey }).first();
-      await usable(row, true);
-      await row.click();
+      await usable(row);
+      // Admission opens the inspector. Finish its scoped reads before revoking access.
       const drawer = inspectorDrawer(page);
-      await usable(drawer);
       await switchTab(drawer, '单会话设置');
-      await clickConfirm(page, drawer.getByRole('button', { name: '移出会话' }), 'POST', '/api/conversations/scope', 200, /移出|确认/);
-      await drawer.getByRole('button', { name: '关闭抽屉' }).click().catch(() => {});
+      await waitForConversationSettings(drawer);
+      const removed = await clickConfirm(page, drawer.getByRole('button', { name: '移出会话' }),
+        'POST', '/api/conversations/scope', 200, /^确认移出$/);
+      assert.equal(removed.conversation, extraKey);
       await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     'wake-state': async ({ page }) => {
@@ -269,104 +390,31 @@ export const walks = {
       await usable(drawer);
     },
     'settings-list': async ({ page }) => {
+      const view = await openConversationSettings(page, convRow(page));
       const drawer = inspectorDrawer(page);
-      await switchTab(drawer, '单会话设置');
-      const routeSelect = drawer.getByLabel('单会话模型路由');
-      await usable(routeSelect);
-      await routeSelect.locator('option[value="second"]').waitFor({ state: 'attached', timeout: 8000 });
-      assert.equal(await routeSelect.locator('option[value="second"]').count(), 1);
-      assert.equal(await routeSelect.inputValue(), '');
-      const voiceSelect = drawer.getByLabel('单会话语音转文字');
-      await usable(voiceSelect);
-      assert.equal(await voiceSelect.inputValue(), '');
-      const ttsSelect = drawer.getByLabel('单会话语音合成');
-      await usable(ttsSelect);
-      assert.equal(await ttsSelect.inputValue(), '');
-      const fwdSelect = drawer.getByLabel('单会话长回复合并转发');
-      await usable(fwdSelect);
-      assert.equal(await fwdSelect.inputValue(), '');
+      for (const [{ key, label }] of conversationOverrides) {
+        const select = drawer.getByLabel(label);
+        await usable(select);
+        assert.equal(await select.inputValue(), '', key);
+        assert.equal(view.settings[key].stored, null, key);
+        assert.equal(view.settings[key].storedNone, false, key);
+      }
+      await drawer.getByLabel(conversationRoute.label).locator('option[value="second"]')
+        .waitFor({ state: 'attached', timeout: 8000 });
+      await usable(drawer.getByText(/当前生效来源：全局/));
     },
     'settings-set': async ({ page }) => {
-      const drawer = inspectorDrawer(page);
-      await drawer.getByLabel('单会话模型路由').selectOption('second');
-      await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/settings/conversation/set');
-      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
-      await drawer.getByLabel('单会话语音转文字').selectOption('true');
-      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
-        'POST', '/api/settings/conversation/set', 200, true,
-        req => {
-          const body = req.postDataJSON();
-          assert.equal(body.conversation, GROUP_KEY);
-          assert.equal(body.setting, 'conversation.voiceTranscription');
-          assert.equal(body.value, true);
-        });
-      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
-      await drawer.getByLabel('单会话语音合成').selectOption('true');
-      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
-        'POST', '/api/settings/conversation/set', 200, true,
-        req => {
-          const body = req.postDataJSON();
-          assert.equal(body.conversation, GROUP_KEY);
-          assert.equal(body.setting, 'conversation.voiceTts');
-          assert.equal(body.value, true);
-        });
-      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
-      await drawer.getByLabel('单会话长回复合并转发').selectOption('on');
-      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
-        'POST', '/api/settings/conversation/set', 200, true,
-        req => {
-          const body = req.postDataJSON();
-          assert.equal(body.conversation, GROUP_KEY);
-          assert.equal(body.setting, 'conversation.forwardLongReplies');
-          assert.equal(body.value, 'on');
-        });
-      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
+      let view = await openConversationSettings(page, convRow(page));
+      for (const [setting, value] of conversationOverrides) {
+        view = await writeConversationOverride(page, setting, value, view);
+      }
     },
     'settings-reset': async ({ page }) => {
-      const drawer = inspectorDrawer(page);
-      await convRow(page).click();
-      await usable(drawer);
-      await switchTab(drawer, '单会话设置');
-      const routeSelect = drawer.getByLabel('单会话模型路由');
-      await routeSelect.selectOption('');
-      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
-        'POST', '/api/settings/conversation/reset', 200, true,
-        req => {
-          const body = req.postDataJSON();
-          assert.equal(body.conversation, GROUP_KEY);
-          assert.equal(body.setting, 'conversation.route');
-        });
-      await page.waitForFunction(el => el.value === '', await routeSelect.elementHandle());
-      const voiceSelect = drawer.getByLabel('单会话语音转文字');
-      await voiceSelect.selectOption('');
-      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
-        'POST', '/api/settings/conversation/reset', 200, true,
-        req => {
-          const body = req.postDataJSON();
-          assert.equal(body.conversation, GROUP_KEY);
-          assert.equal(body.setting, 'conversation.voiceTranscription');
-        });
-      await page.waitForFunction(el => el.value === '', await voiceSelect.elementHandle());
-      const ttsSelect = drawer.getByLabel('单会话语音合成');
-      await ttsSelect.selectOption('');
-      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
-        'POST', '/api/settings/conversation/reset', 200, true,
-        req => {
-          const body = req.postDataJSON();
-          assert.equal(body.conversation, GROUP_KEY);
-          assert.equal(body.setting, 'conversation.voiceTts');
-        });
-      await page.waitForFunction(el => el.value === '', await ttsSelect.elementHandle());
-      const fwdSelect = drawer.getByLabel('单会话长回复合并转发');
-      await fwdSelect.selectOption('');
-      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
-        'POST', '/api/settings/conversation/reset', 200, true,
-        req => {
-          const body = req.postDataJSON();
-          assert.equal(body.conversation, GROUP_KEY);
-          assert.equal(body.setting, 'conversation.forwardLongReplies');
-        });
-      await page.waitForFunction(el => el.value === '', await fwdSelect.elementHandle());
+      let view = await openConversationSettings(page, convRow(page));
+      for (const [setting, value] of conversationOverrides) {
+        assert.equal(view.settings[setting.key].stored, value, setting.key);
+        view = await writeConversationOverride(page, setting, null, view);
+      }
     },
   },
 
@@ -876,32 +924,27 @@ export const walks = {
       await usable(page.getByText('second').first());
     },
     set: async ({ page }) => {
-      const row = page.locator('table tbody tr').filter({ hasText: GROUP_KEY }).first();
-      await usable(row, true);
-      await row.getByRole('button', { name: '检视' }).click();
-      const drawer = inspectorDrawer(page);
-      await usable(drawer);
-      await switchTab(drawer, '单会话设置');
-      await drawer.getByLabel('单会话模型路由').selectOption('first');
-      await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/settings/conversation/set');
-      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
+      const inspect = convRow(page).getByRole('button', { name: '检视' });
+      const view = await openConversationSettings(page, inspect);
+      await writeConversationOverride(page, conversationRoute, 'first', view);
     },
     reset: async ({ page }) => {
       const drawer = inspectorDrawer(page);
-      await drawer.getByLabel('单会话模型路由').selectOption('');
-      await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/settings/conversation/reset');
-      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
+      const inspect = convRow(page).getByRole('button', { name: '检视' });
+      const view = await openConversationSettings(page, inspect);
+      assert.equal(view.settings[conversationRoute.key].stored, 'first');
+      await writeConversationOverride(page, conversationRoute, null, view);
       await drawer.getByRole('button', { name: '关闭抽屉' }).click();
       await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     'provider-order': async ({ page }) => {
-      const card = settingCard(page, 'webSearch.providerOrder');
-      await usable(card);
+      const key = 'webSearch.providerOrder';
+      const card = page.locator(`[data-setting-key="${key}"]`);
       const list = card.getByRole('list', { name: /优先级列表/ });
       await usable(list);
-      const itemsText = () => list.locator('[role="listitem"] .font-mono.text-compact').allTextContents();
+      const itemsText = () => list.getByRole('listitem').locator('.font-mono.text-compact').allTextContents();
       assert.deepEqual(await itemsText(), ['deepseek', 'bing']);
-      await card.getByRole('button', { name: 'tavily' }).click();
+      await card.getByRole('button', { name: 'tavily', exact: true }).click();
       assert.deepEqual(await itemsText(), ['deepseek', 'bing', 'tavily']);
       await card.getByRole('button', { name: '上移 tavily' }).click();
       await card.getByRole('button', { name: '上移 tavily' }).click();
@@ -911,58 +954,59 @@ export const walks = {
       await card.getByRole('button', { name: '上移 tavily' }).click();
       assert.deepEqual(await itemsText(), ['tavily', 'deepseek', 'bing']);
       await card.getByRole('button', { name: '移除 deepseek' }).click();
-      assert.deepEqual(await itemsText(), ['tavily', 'bing']);
-      await usable(card.getByRole('button', { name: 'deepseek' }));
-      await observe(page, 'GET', '/api/settings', () =>
-        click(
-          page,
-          page.getByRole('button', { name: '保存', exact: true }),
-          'POST',
-          '/api/settings/set',
-          200,
-          true,
-          req => {
+      const savedOrder = ['tavily', 'bing'];
+      assert.deepEqual(await itemsText(), savedOrder);
+      await usable(card.getByRole('button', { name: 'deepseek', exact: true }));
+      const observeOrder = order => page.waitForResponse(async response => {
+        if (!responseMatches(response, 'GET', '/api/settings') || !response.ok()) return false;
+        const { settings } = await response.json();
+        return settings.some(item => item.key === key && JSON.stringify(item.value) === JSON.stringify(order));
+      });
+      let initialRevision;
+      await Promise.all([
+        observeOrder(savedOrder),
+        click(page, page.getByRole('button', { name: '保存', exact: true }),
+          'POST', '/api/settings/set', 200, true, req => {
             const body = req.postDataJSON();
-            assert.equal(body.setting, 'webSearch.providerOrder');
-            assert.deepEqual(body.value, ['tavily', 'bing']);
-          },
-        ),
-      );
-      await page.locator('div.fixed.bottom-0').filter({ hasText: '放弃' }).waitFor({ state: 'hidden', timeout: 5000 });
-      await list.getByRole('listitem').first().getByText('tavily').waitFor({ state: 'visible', timeout: 5000 });
-      assert.deepEqual(await itemsText(), ['tavily', 'bing']);
-      await observe(page, 'GET', '/api/settings', () =>
-        clickConfirm(
-          page,
-          card.getByRole('button', { name: /恢复默认|重置/ }).first(),
-          'POST',
-          '/api/settings/reset',
-          200,
-          /确认恢复/,
-          req => assert.equal(req.postDataJSON().setting, 'webSearch.providerOrder'),
-        ),
-      );
-      await page.locator('[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 });
-      await list.getByRole('listitem').first().getByText('deepseek').waitFor({ state: 'visible', timeout: 5000 });
+            assert.equal(body.setting, key);
+            assert.deepEqual(body.value, savedOrder);
+            assert.equal(typeof body.expectedRevision, 'string');
+            initialRevision = body.expectedRevision;
+          }),
+      ]);
+      await page.getByRole('button', { name: '放弃', exact: true }).waitFor({ state: 'hidden', timeout: 5000 });
+      await list.getByRole('listitem').first().getByText('tavily', { exact: true })
+        .waitFor({ state: 'visible', timeout: 5000 });
+      assert.deepEqual(await itemsText(), savedOrder);
+      await Promise.all([
+        observeOrder(['deepseek', 'bing']),
+        clickConfirm(page, card.getByRole('button', { name: '恢复默认', exact: true }),
+          'POST', '/api/settings/reset', 200, /^确认恢复$/, req => {
+            const body = req.postDataJSON();
+            assert.equal(body.setting, key);
+            assert.equal(typeof body.expectedRevision, 'string');
+            assert.notEqual(body.expectedRevision, initialRevision);
+          }),
+      ]);
+      await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 5000 });
+      await list.getByRole('listitem').first().getByText('deepseek', { exact: true })
+        .waitFor({ state: 'visible', timeout: 5000 });
       assert.deepEqual(await itemsText(), ['deepseek', 'bing']);
     },
     'spend-series': async ({ page, state }) => {
-      await switchTab(page, '用量与花费');
-      const [series, summary, provider, attribution, recent] = await Promise.all([
-        observe(page, 'GET', '/api/tokens/series', async () => {}),
-        observe(page, 'GET', '/api/tokens/summary', async () => {}),
-        observe(page, 'GET', '/api/tokens/by-provider', async () => {}),
-        observe(page, 'GET', '/api/usage/attribution', async () => {}),
-        observe(page, 'GET', '/api/tokens/recent', async () => {}),
-        page.getByRole('button', { name: '刷新数据' }).click(),
-      ]);
-      state.spendData = { series, summary, provider, attribution, recent };
-      await usable(page.getByText(/时间序列趋势/).first());
+      const refresh = page.getByRole('button', { name: '刷新数据', exact: true });
+      await observeSpend(page, () => switchTab(page, '用量与花费'));
+      await usable(refresh, true);
+      // Isolate the manual batch from the 15-second background refresh.
+      await page.getByRole('switch', { name: '15 秒自动刷新' }).click();
+      state.spendData = await observeSpend(page, () => refresh.click());
+      await usable(refresh, true);
+      await usable(page.getByRole('img', { name: '花费时间序列柱状图' }));
     },
     'spend-summary': async ({ page, state }) => {
       assert.equal(state.spendData?.summary?.ok, true);
       await usable(page.getByText('按会话花费排行与回合钻取').first());
-      await usable(convRow(page));
+      await usable(spendSummaryRow(page));
     },
     'spend-provider': async ({ page, state }) => {
       assert.equal(state.spendData?.provider?.ok, true);
@@ -973,7 +1017,13 @@ export const walks = {
       assert.equal(state.spendData?.attribution?.ok, true);
       await usable(page.getByText(/用量归因对照/).first());
     },
-    'spend-turns': ({ page }) => click(page, convRow(page), 'GET', '/api/tokens/turns'),
+    'spend-turns': async ({ page }) => {
+      const turns = await click(page, spendSummaryRow(page).getByRole('cell').first(),
+        'GET', '/api/tokens/turns', 200, true,
+        req => assert.equal(new URL(req.url()).searchParams.get('key'), GROUP_KEY));
+      assert(turns.turns.some(turn => turn.model === 'fixture' && turn.provider === 'fixture'));
+      await usable(page.getByRole('cell', { name: 'fixture (fixture)', exact: true }));
+    },
     'spend-recent': async ({ page, state }) => {
       assert.equal(state.spendData?.recent?.ok, true);
       await usable(page.getByText('最近用量流水（Usage fact）').first());
@@ -985,9 +1035,13 @@ export const walks = {
       assert(state.spendData?.summary?.priceTable);
       await usable(page.getByText(/当前计费价目表/).first());
     },
-    'spend-reset': ({ page }) =>
-      clickConfirm(page, page.getByRole('button', { name: '重置用量账本' }),
-        'POST', '/api/tokens/reset', 200, /确认|重置/),
+    'spend-reset': async ({ page }) => {
+      await clickConfirm(page, page.getByRole('button', { name: '重置用量账本', exact: true }),
+        'POST', '/api/tokens/reset', 200, /^确认清空账本$/);
+      await page.getByRole('dialog').waitFor({ state: 'hidden' });
+      await usable(page.getByText('暂无会话花费记录', { exact: true }));
+      await usable(page.getByText('暂无最近调用流水', { exact: true }));
+    },
   },
 
   settings: {

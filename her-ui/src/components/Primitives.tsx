@@ -846,10 +846,10 @@ const ToastCard: React.FC<{
 };
 
 export const ToastHost: React.FC = () => {
-  const { toasts, dismissToast, dirtyEntry } = useConsole();
+  const { toasts, dismissToast, dirtyEntry, inspector } = useConsole();
   if (!toasts.length) return null;
 
-  const lifted = Boolean(dirtyEntry && dirtyEntry.count > 0);
+  const lifted = inspector !== null || (dirtyEntry?.count ?? 0) > 0;
 
   return (
     <div
