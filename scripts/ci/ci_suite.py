@@ -8,6 +8,7 @@ error, timeout or count mismatch is never known. ticket: the open issue that tra
 lines and lines starting with '#' are ignored; any other malformed line is an error.
 """
 import http.client
+import os
 from pathlib import PurePosixPath
 import re
 import tarfile
@@ -150,7 +151,14 @@ def parse_shard(spec):
 
 def shard(items, index, count, key=lambda item: item):
     """Items of part `index` (1-based) of `count`, split greedily heaviest first; input order kept."""
-    weight = lambda position: WEIGHTS.get(key(items[position]), DEFAULT_WEIGHT)
+    # The serial unit suite can occupy over forty minutes on a hosted
+    # Windows runner. Quick batches have their own budget and use WEIGHTS.
+    def weight(position):
+        target = key(items[position])
+        if target == 'unit' and os.name == 'nt':
+            return 42
+        return WEIGHTS.get(target, DEFAULT_WEIGHT)
+
     loads = [0.0] * count
     owner = {}
     for position in sorted(range(len(items)), key=lambda p: (-weight(p), key(items[p]))):
