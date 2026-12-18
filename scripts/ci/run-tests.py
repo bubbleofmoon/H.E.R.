@@ -99,7 +99,7 @@ snapshot_ok = False
 if run_scripts:
     shutil.rmtree(script_bins, ignore_errors=True)
 if shard:
-    commands = [c for c in commands if c[0] == 'build'] + ci_suite.shard([c for c in commands if c[0] != 'build'], *shard, key=lambda c: c[0])
+    commands = ci_suite.shard_commands(commands, *shard, filtered=args.filter is not None)
     print(f'SHARD {shard[0]}/{shard[1]}: ' + ', '.join(c[0] for c in commands), flush=True)
 scripts_selected = any(name == 'scripts' for name, _ in commands)
 results = []
