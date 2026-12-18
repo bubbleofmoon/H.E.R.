@@ -660,6 +660,38 @@ async fn search_refuses_if_blacklist_becomes_unreadable_while_the_model_proposes
 }
 
 #[tokio::test]
+async fn harness_usage_h06_managed_lookup_is_recorded_before_the_provider_replies() {
+    let fixture = managed_provider().await;
+    let mut turn = fixture.admit("managed-metering");
+    let (mut first, _) = receive(&fixture).await;
+    let query = "documentation for metering";
+    first.write_all(proposal("metering-call", query).as_bytes()).await.unwrap();
+    let (mut provider, isolated) = receive(&fixture).await;
+    assert_eq!(isolated["model"], "lookup-model");
+    let raw = std::fs::read_to_string(fixture.root.join("data/token-usage-rust.jsonl")).unwrap();
+    let marker = raw.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["k"] == "request" && row["job"] == "search")
+        .expect("a held managed lookup has durable unknown usage");
+    assert_eq!(marker["usage"]["state"], "unavailable");
+    assert!(!marker.to_string().contains(query));
+
+    let item = search_item("metered", json!([]));
+    let response = completed(json!([item, annotated()]))["response"].clone();
+    provider.write_all(json_reply(response).as_bytes()).await.unwrap();
+    let (mut next, _) = receive(&fixture).await;
+    next.write_all(answer("accepted").as_bytes()).await.unwrap();
+    assert_eq!(ended(&mut turn).await, Ok("accepted".into()));
+    let rows = usage_rows(&fixture);
+    let settlement = rows.iter().find(|row| row["job"] == "search").unwrap();
+    assert_eq!(settlement["attemptId"], marker["attemptId"]);
+    assert!(settlement["b"].is_object());
+    let ledger = crate::ledger::Ledger::load_all_for_runtime(&fixture.context).unwrap();
+    let coverage = ledger.request_summary(&fixture.context, &Default::default()).unwrap();
+    assert_eq!(coverage["count"], 3, "the lookup marker and settlement are one request");
+    fixture.no_more_requests().await;
+}
+
+#[tokio::test]
 async fn search_managed_sends_only_the_checked_query_and_returns_a_paired_result() {
     let mut fixture = managed_provider().await;
     let mut pending = request(&fixture, "managed", "private:8808", Mode::ClosedAgent);

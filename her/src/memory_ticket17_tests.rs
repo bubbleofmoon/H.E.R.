@@ -1317,7 +1317,9 @@ fn extraction_model_memory_write_cannot_borrow_the_explicit_console_maintenance_
         403,
         "unbound tool dispatch must recheck the actual scope"
     );
-    assert!(crate::memory_actions::prepare_tool_action(&context, "write", &args, |_, _, _| Ok(())).is_err());
+    assert!(crate::memory_actions::prepare_tool_action(
+        &context, "write", &args, crate::memory_actions::WriteLearning::Current, |_, _, _| Ok(()),
+    ).is_err());
     let (port, server) = start_http_fixture(context.clone(), 1);
     let (status, body) = http_json_with_agent(
         port,

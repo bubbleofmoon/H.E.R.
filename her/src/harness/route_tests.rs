@@ -943,6 +943,11 @@ async fn harness_routes_quota_on_every_route_ends_the_turn_after_two_requests_ea
     assert!(result.as_ref().is_err_and(|reason| class(reason) == "quota"), "{result:?}");
     assert_eq!(models(&server.await.unwrap()), ["model-a", "model-a", "model-b", "model-b"]);
     let routes: Vec<String> = turn.route_failures().into_iter().map(|failure| failure.route).collect();
+    let reopened = RuntimeContext::from_root(&rig.root).unwrap();
+    let (events, _) = store::inspect_events(&reopened, "all-quota-1", "private:8808", 0, &Default::default()).unwrap();
+    let terminal = &events.last().unwrap()["payload"];
+    assert_eq!(terminal["cause"], "route-exhausted");
+    assert_eq!(terminal["providerCause"], "quota");
     assert_eq!(routes, ["a", "b"]);
     rig.no_more_requests().await;
 }
@@ -1333,7 +1338,7 @@ async fn capacity_usage_preserves_cache_zero_missing_contradictory_and_late_coun
     let missing_details = full.clone();
     full["prompt_tokens_details"] = json!({"cached_tokens":99,"cache_creation_tokens":1});
     let mut cold = full.clone();
-    cold["prompt_tokens_details"] = json!({"cached_tokens":0});
+    cold["prompt_tokens_details"] = json!({"cached_tokens":0,"cache_creation_tokens":0});
     let mut inconsistent = full.clone();
     inconsistent["total_tokens"] = json!(200);
     let zero = json!({"prompt_tokens":0, "completion_tokens":0, "total_tokens":0});

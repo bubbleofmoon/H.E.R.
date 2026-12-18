@@ -32,6 +32,80 @@ async fn idle_cold_admission_reads_only_a_recent_tail_and_reports_the_gap() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn idle_admission_ignores_metadata_outside_the_retained_turns() {
+    let rig = rig("displaced", window_40k(), |_| panic!("foreground started a summary")).await;
+    rig.seed(1..=65, |n| format!("original-{n}."), json!({}));
+    // An invalid legacy section in the discarded round must not be read or
+    // associated with the retained 64 rounds. Its independent history stays intact.
+    let db = rig.db();
+    db.execute(
+        "INSERT INTO events(session_id,turn_id,kind,payload,created_ms)
+         SELECT session_id,id,'wake_briefing',?1,1 FROM turns WHERE id='seed-1'",
+        [json!({"pending":{"full":"invalid"}}).to_string()],
+    ).unwrap();
+    drop(db);
+    let body = rig.turn("bounded", "latest", answer("done", 20)).await;
+    let sent = texts(&body);
+    assert!(!contains(&sent, "original-1."));
+    assert!(contains(&sent, "original-2."));
+    assert_eq!(sent.last().unwrap(), "latest");
+    assert_eq!(rig.events("history_window").last().unwrap()["facts"], 128);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn idle_policy_uses_the_same_route_lifetime_and_threshold_as_the_worker() {
+    let rig = rig("idle-policy", json!({
+        "routes":[{"id":"a","model":"first"},{"id":"b","model":"second"}],
+        "cacheTtlMinutes":{"a":2.5},
+        "rotation":{"caps":{"a":4200,"default":5300}}
+    }), |_| panic!("preview invoked the model")).await;
+    let (status, body) = crate::console::admin_request(&rig.context, "GET", "/api/settings/models", None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["routes"][0]["idlePolicy"], json!({"cacheTtlMinutes":2.5,"inputTokenCap":4200}));
+    assert_eq!(body["routes"][1]["idlePolicy"], json!({"cacheTtlMinutes":null,"inputTokenCap":5300}));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn idle_stale_selection_cannot_repeat_a_later_joint_attempt() {
+    let mut rig = rig("stale-scan", rotating(json!({})), |_| Err(ModelError("timeout"))).await;
+    rig.cfg["memory"]["learning"]["mode"] = json!("shared");
+    rig.mimic();
+    let original = rig.history_row(OWNER, 1, "first eligible");
+    rig.history_seed("selected", json!({"messages":[original],"padding":"山".repeat(5_000)}));
+    rig.sleep(10);
+    let mut scan = store::preparation::Cursor::default();
+    let page = scan.page(&rig.context).unwrap();
+    let selected = page.iter().find(|row| row.key == OWNER).unwrap();
+    assert!(matches!(rig.run_digest(), crate::task_runs::Finish::Failed { .. }));
+    let first = rig.summaries();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].1.contains("【仅整理这些原话】"));
+    let result = crate::digest::prepare_checkpoint(&rig.context, &selected.key, &AtomicBool::new(false));
+    assert_eq!(rig.summaries().len(), 1, "stale selection paid for the same checkpoint twice");
+    assert_eq!(result, Ok(false));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn idle_lease_claim_cannot_grant_learning_to_a_newly_temporary_conversation() {
+    let mut rig = rig("veto-after-claim", rotating(json!({})), |_| {
+        Ok(json!({"memory":{"complete":true,"sources":[1],"memories":[],"cards":[],"events":[]}}).to_string())
+    }).await;
+    rig.mimic();
+    rig.history_row(OWNER, 1, "unshared original");
+    let context = rig.context.clone();
+    store::extraction::AFTER_CLAIM.set(Some(Box::new(move || {
+        crate::settings::apply_conversation(
+            &context, OWNER, "conversation.temporary", &json!(true), "fixture", "console",
+        ).unwrap();
+    })));
+    rig.digest();
+    assert!(store::extraction::AFTER_CLAIM.take().is_none(), "lease was never acquired");
+    assert!(rig.summaries().is_empty(), "scheduled learning ignored the new scoped veto");
+    let memory = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+    assert!(memory.for_reader(OWNER).digest_cursor("msg").unwrap().is_none());
+}
+
 fn bytes_of_candidate(rig: &Rig) -> String {
     rig.db()
         .query_row(
@@ -268,6 +342,7 @@ async fn idle_schedule_pause_withdraws_a_shared_reading_before_publication() {
         .digest_cursor("msg")
         .unwrap()
         .is_none());
+    rig.resume_after_failed_reading();
     assert_eq!(rig.prepare(), Ok(true));
     let readings = rig.summaries();
     assert_eq!(readings.len(), 2);

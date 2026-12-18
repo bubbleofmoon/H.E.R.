@@ -108,12 +108,33 @@ impl Managed<'_> {
             Err(reason) => return (refused(&reason), None),
         };
         let prefix = route.prefix(&payload);
-        let options = ChatOptions::default()
-            .with_extra_body(payload)
-            .with_capture_raw_body(true);
         if let Err(reason) = check_time(self.cancelled, deadline) {
             return (refused("search cancelled"), Some(reason));
         }
+        let at = crate::parity_clock::now_ms();
+        if let Err(reason) = usage::record_submission(self.context, route, usage::SEARCH, run, &prefix, at) {
+            usage::withdraw_submission(self.context, run, at, usage::SEARCH);
+            return (refused(&reason), None);
+        }
+        // Check the authorized request again after the ledger write, which can wait.
+        match self.payload(route, args, deadline) {
+            Ok(checked) if checked == payload => (),
+            Ok(_) => {
+                usage::withdraw_submission(self.context, run, at, usage::SEARCH);
+                return (refused("search request changed"), None);
+            }
+            Err(reason) => {
+                usage::withdraw_submission(self.context, run, at, usage::SEARCH);
+                return (refused(&reason), None);
+            }
+        }
+        if let Err(reason) = check_time(self.cancelled, deadline) {
+            usage::withdraw_submission(self.context, run, at, usage::SEARCH);
+            return (refused("search cancelled"), Some(reason));
+        }
+        let options = ChatOptions::default()
+            .with_extra_body(payload)
+            .with_capture_raw_body(true);
         let mut cancel = routes::Cancellation::from_watch(self.cancelled.clone());
         let call = self.client.exec_chat(
             ModelSpec::Target(route.target.clone()),
@@ -138,7 +159,7 @@ impl Managed<'_> {
             },
             &route.id,
             &route.model,
-            "search",
+            usage::SEARCH,
             measured.as_ref(),
             Some(run),
             Some((Protocol::Responses, &prefix)),

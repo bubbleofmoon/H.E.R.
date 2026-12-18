@@ -26,6 +26,14 @@ function makeSetting(
 }
 
 describe('parseSettingDraftForSave & settingValuesEqual & isSettingDraftDirty', () => {
+  it('explains when exclusive model capacity disables background preparation', () => {
+    const exclusive = localizeSettingItem(makeSetting({
+      key: 'harness.preparation.exclusive', kind: { type: 'switch' },
+    }));
+    expect(exclusive.hint).toContain('一次只能处理一个请求');
+    expect(exclusive.hint).toContain('跳过后台检查点准备');
+  });
+
   it('parses numeric strings, endpoint clears, id/conversation lists, owner ids, and route lists', () => {
     const intItem = makeSetting({ key: 'socialV2.sticker.promptMaxStickers', kind: { type: 'integer', min: 1, max: 30 } });
     expect(parseSettingDraftForSave(intItem, '24')).toBe(24);
@@ -222,6 +230,25 @@ describe('useSettingsDrafts validation & Ctrl+S guard', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('captures the displayed revision when editing as soon as settings appear', () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ok: true })));
+    const initial = makeSetting({ key: 'webSearch.mode', value: 'route', editRevision: 'seen',
+      kind: { type: 'choice', options: ['route', 'off'] } });
+    const observed: (string | undefined)[] = [];
+    function FirstEdit({ items }: { items: SettingItemView[] }) {
+      const { setDraft, getDraftBaseline } = useSettingsDrafts(items, '测试', { checkLiveBaseline: true });
+      React.useLayoutEffect(() => {
+        if (!items.length) return;
+        setDraft(initial.key, 'off');
+        observed.push(getDraftBaseline(initial.key)?.editRevision);
+      }, [getDraftBaseline, items, setDraft]);
+      return null;
+    }
+    const view = render(<ConsoleProvider><FirstEdit items={[]} /></ConsoleProvider>);
+    view.rerender(<ConsoleProvider><FirstEdit items={[initial]} /></ConsoleProvider>);
+    expect(observed).toEqual(['seen']);
   });
 
   it('disables StickySaveBar Save and blocks Ctrl+S and saveAll while any dirty setting draft is invalid', async () => {

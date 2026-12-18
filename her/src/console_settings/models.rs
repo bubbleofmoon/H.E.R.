@@ -123,6 +123,10 @@ pub(super) fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
                 "reasoningEffort": route.effort,
                 "maxInputTokens": route.max_input_tokens,
                 "maxOutputTokens": route.max_output_tokens,
+                "idlePolicy": {
+                    "cacheTtlMinutes": crate::harness::rotation::cache_life_minutes(cfg, &route.id),
+                    "inputTokenCap": crate::harness::rotation::cap(cfg, &route.id),
+                },
                 "retry429": route.retry_429,
                 "health": match seen {
                     Some(entry) => entry.as_object().map(|map| map.iter().filter(|(key, _)| *key != "id").map(|(key, value)| (key.clone(), value.clone())).collect::<serde_json::Map<_, _>>().into()).unwrap_or_else(|| json!({"state": "unknown"})),

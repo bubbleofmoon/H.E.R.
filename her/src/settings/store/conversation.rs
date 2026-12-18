@@ -161,17 +161,8 @@ fn temporary_value(
     cfg: &Value,
     key: &str,
 ) -> Result<bool, InspectError> {
-    let fallback = crate::settings::TEMPORARY.switch(cfg);
-    let Some(db) = db else { return Ok(fallback) };
-    if schema_version_checked(db)? < 2 {
-        return Ok(fallback);
-    }
-    let Some((raw, _)) = stored_row_sqlite(db, key, "conversation.temporary")
-        .map_err(InspectError::from_sqlite)?
-    else {
-        return Ok(fallback);
-    };
-    serde_json::from_str(&raw).map_err(|_| InspectError::Fatal(STORAGE_ERROR.into()))
+    Ok(scoped_switch_override(db, key, "conversation.temporary")?
+        .unwrap_or_else(|| crate::settings::TEMPORARY.switch(cfg)))
 }
 
 /// Bound discovery and execution both check the current permission. An
@@ -245,23 +236,50 @@ fn temporary_snapshot(
     key: &str,
     include_schedule: bool,
 ) -> Result<(bool, i64), InspectError> {
-    let Some(db) = db else {
-        return Ok((temporary_value(None, cfg, key)?, 0));
+    let scope = match db {
+        Some(db) => super::read_snapshot_tx(db, |tx| learning_scope_snapshot(tx, key, include_schedule))?,
+        None => LearningScope::default(),
     };
-    super::read_snapshot_tx(db, |tx| {
-        let temporary = temporary_value(Some(tx), cfg, key)?;
-        let revision = tx
-            .query_row(
-                "SELECT coalesce(max(id),0) FROM settings_audit
-                 WHERE key IN ('memory.learning.mode','memory.temporary')
-                    OR (scope=?1 AND key='conversation.temporary')
-                    OR (?2 AND key='memory.autoFlush.enabled')",
-                params![key, include_schedule],
-                |r| r.get(0),
-            )
-            .map_err(InspectError::from_sqlite)?;
-        Ok((temporary, revision))
-    })
+    Ok((scope.temporary(cfg), scope.revision))
+}
+
+#[derive(Default)]
+pub(crate) struct LearningScope {
+    temporary_override: Option<bool>,
+    revision: i64,
+}
+
+impl LearningScope {
+    fn temporary(&self, cfg: &Value) -> bool {
+        self.temporary_override
+            .unwrap_or_else(|| crate::settings::TEMPORARY.switch(cfg))
+    }
+
+    pub(crate) fn revision_if_allowed(&self, cfg: &Value) -> Option<i64> {
+        (crate::settings::LEARNING_MODE.read(cfg) != "disabled" && !self.temporary(cfg))
+            .then_some(self.revision)
+    }
+}
+
+pub(super) fn learning_scope_snapshot(
+    tx: &Connection,
+    key: &str,
+    include_schedule: bool,
+) -> Result<LearningScope, InspectError> {
+    let key = canonical_conversation(key)
+        .ok_or_else(|| InspectError::Fatal(CONVERSATION_ERROR.into()))?;
+    let temporary_override = scoped_switch_override(Some(tx), &key, "conversation.temporary")?;
+    let revision = tx
+        .query_row(
+            "SELECT coalesce(max(id),0) FROM settings_audit
+             WHERE key IN ('memory.learning.mode','memory.temporary')
+                OR (scope=?1 AND key='conversation.temporary')
+                OR (?2 AND key='memory.autoFlush.enabled')",
+            params![key, include_schedule],
+            |r| r.get(0),
+        )
+        .map_err(InspectError::from_sqlite)?;
+    Ok(LearningScope { temporary_override, revision })
 }
 
 fn stored_row_sqlite(
@@ -283,12 +301,21 @@ pub(super) fn submitted_voice_override(
     conn: &Connection,
     key: &str,
 ) -> Result<Option<bool>, InspectError> {
+    scoped_switch_override(Some(conn), key, crate::settings::CONVERSATION_VOICE_TTS.key)
+}
+
+fn scoped_switch_override(
+    conn: Option<&Connection>,
+    key: &str,
+    setting: &str,
+) -> Result<Option<bool>, InspectError> {
+    let Some(conn) = conn else { return Ok(None) };
     if schema_version_checked(conn)? < 2 {
         return Ok(None);
     }
     let key = canonical_conversation(key)
         .ok_or_else(|| InspectError::Fatal(CONVERSATION_ERROR.to_string()))?;
-    let row = stored_row_sqlite(conn, &key, crate::settings::CONVERSATION_VOICE_TTS.key)
+    let row = stored_row_sqlite(conn, &key, setting)
         .map_err(InspectError::from_sqlite)?;
     row.map(|(text, _)| {
         serde_json::from_str::<bool>(&text)

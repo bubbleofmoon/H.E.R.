@@ -56,7 +56,12 @@ describe('ModelRoutesTab context thresholds', () => {
       if (url === '/api/auth/status') return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
       if (url === '/api/settings') return Response.json({ ok: true, settings, searchPolicy, storeError: storeError ? 'unavailable' : null });
       if (url === '/api/settings/models') return Response.json({
-        ok: true, routes, conversations: [],
+        ok: true, routes: routes.map((route, idx) => ({
+          ...route,
+          idlePolicy: idx === 0
+            ? { cacheTtlMinutes: 2.5, inputTokenCap: 4200 }
+            : { cacheTtlMinutes: null, inputTokenCap: 5300 },
+        })), conversations: [],
         turnLimits: { chatSeconds: 120, chatSource: 'file', mimicHardCapMs: 420_000, mimicCeilingMs: 1_800_000 },
         workCoverage: noReceipts ? {
           digest: null, pendingPackets: null, joint: null, sharing: 'eligible', lastPreparation: null,
@@ -80,6 +85,17 @@ describe('ModelRoutesTab context thresholds', () => {
 
     return writes;
   }
+
+  it('displays each saved route’s idle policy separately from window pressure', async () => {
+    await renderRoutes();
+    const table = screen.getByRole('table', { name: '上下文软阈值' });
+    expect(within(table).getByRole('row', { name: /primary/ })).toHaveTextContent(
+      /缓存有效期 2.5 分钟.*上次输入至少 4,200/,
+    );
+    expect(within(table).getByRole('row', { name: /backup/ })).toHaveTextContent(
+      /未设置缓存有效期.*不按空闲时间触发/,
+    );
+  });
 
   it('shows saved deadlines and separates verified work, gaps and pending receipts', async () => {
     const writes = await renderRoutes({ policy: true });
@@ -398,6 +414,42 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getByRole('button', { name: '保存密钥' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
+  });
+
+  it('clears a refreshed credential only against the revision that opened the draft', async () => {
+    let revision = 'a'.repeat(64);
+    const original = revision;
+    const writes: Record<string, unknown>[] = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      if (path === '/api/auth/status') return Response.json({ ok: true, authenticated: true, authKind: 'browser' });
+      if (path === '/api/settings') return Response.json({ ok: true, settings: [
+        { key: 'harness.apiKey', label: 'Key', hint: '', kind: { type: 'password' }, editRevision: revision,
+          isSet: revision === original, boundElsewhere: revision !== original, applies: 'live', group: 'endpoint credentials' },
+      ] });
+      if (path === '/api/settings/models') return Response.json({ ok: true, routes: [], conversations: [] });
+      if (path === '/api/settings/reset' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        writes.push(body);
+        if (body.expectedRevision !== revision) {
+          return Response.json({ ok: false, code: 'settingsRevisionConflict', error: 'changed' }, { status: 409 });
+        }
+      }
+      return Response.json({ ok: true });
+    }));
+    await act(async () => render(<ConsoleProvider><ModelRoutesTab /><ConfirmModal /><ToastHost /></ConsoleProvider>));
+    const key = await screen.findByLabelText('对话模型接口 API 密钥（harness.apiKey）');
+    fireEvent.change(key, { target: { value: 'test-draft-value' } });
+    revision = 'b'.repeat(64);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '刷新路由' })); });
+    expect(await screen.findByText('端点已变更，需重新输入')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '清空凭据' }));
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认清空' }));
+    });
+    expect(writes).toEqual([{ setting: 'harness.apiKey', expectedRevision: original }]);
+    expect(await screen.findByText(/草稿已保留/)).toBeInTheDocument();
+    expect(key).toHaveValue('test-draft-value');
   });
 
   it.each([

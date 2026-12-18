@@ -83,7 +83,8 @@ pub(crate) fn scope_admitted(
 fn current_scope(context: &RuntimeContext, key: &str) -> Result<(Value, bool), DigestError> {
     let cfg = context.load_config().map_err(|_| DigestError::Evidence)?;
     let mode = crate::social_state::mode_checked(context).map_err(|_| DigestError::Evidence)?;
-    let admitted = scope_admitted(context, &cfg, mode, key).map_err(|_| DigestError::Evidence)?;
+    let admitted = scope_admitted(context, &cfg, mode, key).map_err(|_| DigestError::Evidence)?
+        && !crate::settings::temporary(context, &cfg, key).map_err(|_| DigestError::Evidence)?.0;
     Ok((cfg, admitted))
 }
 
@@ -175,11 +176,6 @@ pub fn run(context: &RuntimeContext, def: &TaskDef, log: &mut RunHandle, cancel:
             drop(gate.take());
             extraction::scheduled(context, &key, &limits, &hold)
         } else {
-            match crate::settings::temporary(context, &key_cfg, &key) {
-                Ok((true, _)) => continue,
-                Err(_) => return failed("digest permissions unavailable"),
-                _ => {}
-            }
             if gate.is_none() {
                 let Ok(lock) =
                     context.open_locked_file(RuntimeArea::Data, "locks/memory-digest.lock")

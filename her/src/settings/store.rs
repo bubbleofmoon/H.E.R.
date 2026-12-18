@@ -20,6 +20,7 @@ pub(crate) use conversation::{
     canonical_conversation, conversation_admitted, conversation_value, conversation_value_checked,
     conversation_value_checked_now, conversation_view, edit_conversation, learning_allowed, learning_allowed_now, temporary, learning_scope_within, CONVERSATION_ERROR,
 };
+pub(crate) use conversation::LearningScope;
 
 use super::{
     find, find_conversation, registry, Setting, ADMINISTRATOR_PASSWORD,
@@ -186,7 +187,9 @@ pub(crate) fn overlay_checked(context: &RuntimeContext, document: &mut Value) ->
         None,
         true,
         None,
+        None,
     )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -206,7 +209,8 @@ pub(crate) fn overlay_checked_within(
     if std::time::Instant::now() >= deadline {
         return Err(WAKE_READ_EXPIRED.to_string());
     }
-    overlay_checked_inner(context, document, deadline, Some(deadline), true, None)
+    overlay_checked_inner(context, document, deadline, Some(deadline), true, None, None)
+        .map(|_| ())
 }
 
 /// Resolve the Wake's optional speech grant without starting a fresh retry
@@ -240,8 +244,11 @@ pub(crate) fn overlay_checked_now(
     document: &mut Value,
     deadline: std::time::Instant,
     voice_conversation: Option<&str>,
-) -> Result<(), String> {
-    overlay_checked_inner(context, document, deadline, Some(deadline), false, voice_conversation)
+    learning_conversation: Option<&str>,
+) -> Result<Option<LearningScope>, String> {
+    overlay_checked_inner(
+        context, document, deadline, Some(deadline), false, voice_conversation, learning_conversation,
+    )
 }
 
 fn overlay_checked_inner(
@@ -251,7 +258,8 @@ fn overlay_checked_inner(
     hard_deadline: Option<std::time::Instant>,
     retry: bool,
     voice_conversation: Option<&str>,
-) -> Result<(), String> {
+    learning_conversation: Option<&str>,
+) -> Result<Option<LearningScope>, String> {
     let retained: Vec<_> = registry().filter(|s| retained_text(s, document)).collect();
     let overlay = read_store_bounded(context, retry_deadline, hard_deadline, retry, |conn| {
         check_read_deadline(hard_deadline)?;
@@ -259,7 +267,7 @@ fn overlay_checked_inner(
             None => {
                 migration::require_live_store(context, document, None)
                     .map_err(InspectError::Fatal)?;
-                Ok((Vec::new(), Vec::new(), Vec::new()))
+                Ok((Vec::new(), Vec::new(), Vec::new(), learning_conversation.map(|_| LearningScope::default())))
             }
             Some(conn) => {
                 let guard = match hard_deadline {
@@ -300,7 +308,10 @@ fn overlay_checked_inner(
                         check_read_deadline(hard_deadline)?;
                     }
                     let snowluma = read_snowluma_overrides_checked_within(tx, hard_deadline)?;
-                    Ok((values, snowluma, hashes))
+                    let learning = learning_conversation
+                        .map(|key| conversation::learning_scope_snapshot(tx, key, false))
+                        .transpose()?;
+                    Ok((values, snowluma, hashes, learning))
                 });
                 if guard.is_some_and(her_memory::SqlDeadlineGuard::finish)
                     || hard_deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
@@ -311,7 +322,7 @@ fn overlay_checked_inner(
             }
         }
     })?;
-    let (values, snowluma, hashes) = overlay;
+    let (values, snowluma, hashes, learning) = overlay;
     if !retained.is_empty() {
         let credentials = bootstrap_credentials(document);
         for setting in retained {
@@ -325,7 +336,7 @@ fn overlay_checked_inner(
     }
     overlay_policy_checked(document, &values)?;
     apply_snowluma_overrides(document, &snowluma);
-    Ok(())
+    Ok(learning)
 }
 
 pub(crate) fn snowluma_overrides(context: &RuntimeContext) -> Result<Vec<(&'static str, Option<String>)>, String> {

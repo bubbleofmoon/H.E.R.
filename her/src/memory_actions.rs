@@ -223,6 +223,40 @@ struct ScopedLearning {
     allowed: Result<bool, String>,
 }
 
+/// A journal-bound interaction keeps the original learning decision.
+#[derive(Clone, Copy)]
+pub(crate) enum WriteLearning {
+    Current,
+    Original(Option<i64>),
+}
+
+impl WriteLearning {
+    pub(crate) fn permits_revision(self, revision: Option<i64>) -> bool {
+        revision.is_some()
+            && match self {
+                Self::Current => true,
+                Self::Original(original) => original == revision,
+            }
+    }
+
+    pub(crate) fn allowed_within(
+        self,
+        context: &RuntimeContext,
+        cfg: &Value,
+        key: &str,
+        deadline: std::time::Instant,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Current => crate::settings::learning_allowed_now(context, cfg, key, deadline),
+            Self::Original(None) => Ok(false),
+            Self::Original(Some(_)) => crate::social_state::learning_revision_within(
+                context, cfg, key, deadline,
+            )
+            .map(|revision| self.permits_revision(revision)),
+        }
+    }
+}
+
 struct ActionSnapshot {
     restore: Option<std::fs::File>,
     gate: crate::conversation_state::Gate,
@@ -237,6 +271,7 @@ fn admit_action(
     context: &RuntimeContext,
     deadline: std::time::Instant,
     learning_key: Option<&str>,
+    write_learning: WriteLearning,
     read: impl Fn(crate::config::Mode) -> Result<Value, (u16, String)>,
 ) -> Result<ActionSnapshot, (u16, String)> {
     let unavailable = |reason: &str| (503, reason.to_string());
@@ -252,7 +287,7 @@ fn admit_action(
         let (policy, cfg) = crate::conversation_state::PolicyRead::begin(context, deadline, || {
             let cfg = read(mode.mode)?;
             learning = learning_key.map(|key| {
-                let allowed = crate::settings::learning_allowed_now(context, &cfg, key, deadline);
+                let allowed = write_learning.allowed_within(context, &cfg, key, deadline);
                 #[cfg(test)]
                 if let Some(publish) = AFTER_SCOPED_LEARNING_READ.take() {
                     publish();
@@ -289,6 +324,7 @@ pub(crate) fn prepare_tool_action(
     context: &RuntimeContext,
     action: &str,
     args: &Value,
+    write_learning: WriteLearning,
     verify: impl FnOnce(&RuntimeContext, &Value, crate::config::Mode) -> Result<(), (u16, String)>,
 ) -> Result<AuthorizedToolAction, (u16, String)> {
     let context = &context.without_read_retries();
@@ -304,7 +340,7 @@ pub(crate) fn prepare_tool_action(
         cfg,
         mode,
         learning,
-    } = admit_action(context, deadline, learning_key.as_deref(), |mode| {
+    } = admit_action(context, deadline, learning_key.as_deref(), write_learning, |mode| {
         let raw = context
             .load_config_document_now(deadline, None)
             .map_err(|error| match error {
@@ -970,9 +1006,10 @@ fn handle_inner(
                 cfg,
                 learning,
                 ..
-            } = admit_action(context, deadline, learning_key.as_deref(), |mode| {
-                action_config(context, action, mode, deadline)
-            })?;
+            } = admit_action(
+                context, deadline, learning_key.as_deref(), WriteLearning::Current,
+                |mode| action_config(context, action, mode, deadline),
+            )?;
             let op = match parse_and_authorize(
                 action,
                 headers,

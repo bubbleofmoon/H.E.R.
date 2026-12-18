@@ -945,6 +945,10 @@ fn backdate_ended_turns(ctx: &RuntimeContext, minutes: i64) -> Result<(), String
         [minutes * 60_000],
     )
     .map_err(|e| format!("failed to backdate turns for idle rotation: {e}"))?;
+    if db.table_exists(None, "checkpoint_attempts").map_err(|e| e.to_string())? {
+        db.execute("UPDATE checkpoint_attempts SET at_ms=at_ms-?1", [minutes * 60_000])
+            .map_err(|e| format!("failed to backdate preparation for idle rotation: {e}"))?;
+    }
     Ok(())
 }
 

@@ -325,10 +325,11 @@ fn call_tool_with_source_and_store(
     args: &Value,
     context: &RuntimeContext,
     turn_store: &crate::harness::TurnMemoryStore,
+    write_learning: crate::memory_actions::WriteLearning,
     verify: impl FnOnce(&RuntimeContext, &Value, crate::config::Mode) -> Result<(), (u16, String)>,
 ) -> Result<(String, Value), (u16, String)> {
     let action = memory_tool_action_name(name, args)?;
-    let prepared = crate::memory_actions::prepare_tool_action(context, action, args, verify)?;
+    let prepared = crate::memory_actions::prepare_tool_action(context, action, args, write_learning, verify)?;
     #[cfg(test)]
     if let Some(probe) = AFTER_MEMORY_AUTHORIZATION.take() {
         probe(context);
@@ -698,13 +699,14 @@ pub(crate) fn call_prepared_recorded_with_store(
     args: &Value,
     context: &RuntimeContext,
     turn_store: &crate::harness::TurnMemoryStore,
+    write_learning: crate::memory_actions::WriteLearning,
     verify: impl FnOnce(&RuntimeContext, &Value, crate::config::Mode) -> Result<(), (u16, String)>,
 ) -> Value {
     format_memory_tool_outcome(
         name,
         args,
         true,
-        call_tool_with_source_and_store(name, args, context, turn_store, verify),
+        call_tool_with_source_and_store(name, args, context, turn_store, write_learning, verify),
     )
 }
 
@@ -1007,9 +1009,10 @@ mod tests {
                 );
             }));
             let result =
-                call_prepared_recorded_with_store(name, &args, &context, &provider, |_, _, _| {
-                    Ok(())
-                });
+                call_prepared_recorded_with_store(
+                    name, &args, &context, &provider, crate::memory_actions::WriteLearning::Current,
+                    |_, _, _| Ok(()),
+                );
             assert!(AFTER_MEMORY_AUTHORIZATION.take().is_none());
             assert_ne!(result["isError"], true);
             drop(

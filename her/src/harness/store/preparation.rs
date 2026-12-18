@@ -263,19 +263,8 @@ impl Cursor {
             let Some((turn, ended)) = latest(&db, &session)? else {
                 continue;
             };
-            if let Some(previous) = last(&db, &self.key)? {
-                // No automatic repeat on a quiet conversation, even after a
-                // restart or expiry. Later activity still respects cooldown.
-                let delay = if previous.outcome == "adopted" {
-                    60_000
-                } else {
-                    300_000
-                };
-                if previous.turn == turn
-                    || crate::parity_clock::now_ms() < previous.at.saturating_add(delay)
-                {
-                    continue;
-                }
+            if cooling_down(&db, &self.key, &turn)? {
+                continue;
             }
             activity.push(Activity {
                 key: self.key.clone(),
@@ -300,6 +289,15 @@ pub(super) struct Previous {
     turn: String,
     at: i64,
     pub outcome: String,
+}
+
+// The idle scanner and a scheduled joint reading share the same rule.
+// A quiet conversation never triggers a repeat, even after a restart.
+fn cooling_down(db: &Connection, key: &str, turn: &str) -> Result<bool, String> {
+    Ok(last(db, key)?.is_some_and(|previous| {
+        let delay = if previous.outcome == "adopted" { 60_000 } else { 300_000 };
+        previous.turn == turn || crate::parity_clock::now_ms() < previous.at.saturating_add(delay)
+    }))
 }
 
 pub(super) fn last(db: &Connection, key: &str) -> Result<Option<Previous>, String> {
@@ -352,10 +350,8 @@ pub(crate) struct Reservation<'a> {
 
 impl<'a> Reservation<'a> {
     pub(crate) fn reserve(
-        context: &'a RuntimeContext,
-        key: &str,
+        lease: &'a super::extraction::Lease<'_>,
         captured: &str,
-        id: &'a str,
         day: &str,
         tokens: i64,
         cap: i64,
@@ -363,7 +359,13 @@ impl<'a> Reservation<'a> {
         if tokens > cap {
             return Ok(None);
         }
+        let (context, key, id) = (lease.context, lease.key, lease.id.as_str());
         let db = open_write_connection(context)?;
+        // A page may have been selected before another producer acquired
+        // this lease. Check again while this attempt owns the conversation.
+        if cooling_down(&db, key, captured)? {
+            return Ok(None);
+        }
         ensure_receipts(&db).map_err(|_| STORAGE_ERROR)?;
         // This one SQLite statement serializes the aggregate and reservation.
         let count = db.execute(

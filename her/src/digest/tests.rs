@@ -2263,7 +2263,17 @@ fn legacy_digest_leaves_a_conflicting_optional_reply_pending() {
 
 #[test]
 fn legacy_digest_skips_rollout_revocation_and_continues_other_conversations() {
+    revoked_digest_continues(false);
+}
+
+#[test]
+fn legacy_digest_skips_temporary_revocation_and_continues_other_conversations() {
+    revoked_digest_continues(true);
+}
+
+fn revoked_digest_continues(temporary: bool) {
     struct Revoke {
+        temporary: bool,
         context: RuntimeContext,
         cfg: Value,
         seen: Mutex<Vec<String>>,
@@ -2272,7 +2282,11 @@ fn legacy_digest_skips_rollout_revocation_and_continues_other_conversations() {
         fn complete(&self, _: &str, input: &str) -> Result<String, ModelError> {
             let mut seen = self.seen.lock().unwrap();
             seen.push(input.to_owned());
-            if seen.len() == 1 {
+            if seen.len() == 1 && self.temporary {
+                crate::settings::apply_conversation(
+                    &self.context, "group:1", "conversation.temporary", &json!(true), "test", "console",
+                ).unwrap();
+            } else if seen.len() == 1 {
                 let _gate = crate::conversation_state::try_acquire(&self.context).unwrap();
                 let mut cfg = self.cfg.clone();
                 cfg["rollout"]["rustGroups"] = json!(["group:3"]);
@@ -2290,7 +2304,7 @@ fn legacy_digest_skips_rollout_revocation_and_continues_other_conversations() {
         "group:2":{"recentMessages":[{"seq":1,"sender":"甲","text":"excluded before request"}]},
         "group:3":{"recentMessages":[{"seq":1,"sender":"甲","text":"still admitted"}]},
     }}).to_string()).unwrap();
-    let model = Arc::new(Revoke {context: context.clone(), cfg, seen: Mutex::new(Vec::new())});
+    let model = Arc::new(Revoke {temporary, context: context.clone(), cfg, seen: Mutex::new(Vec::new())});
     crate::harness::one_shot::install_test_model(&context, crate::harness::one_shot::Job::Digest, model.clone());
     let tasks = crate::task_runs::TaskStore::open(context.data_dir().join("tasks"), crate::task_runs::StoreLimits::default(), crate::task_runs::credential_redactor(Vec::new())).unwrap();
     let crate::task_runs::Claim::Started(mut handle) = tasks.claim("memory-digest", crate::task_runs::RunSource::Manual, None, None, "test", crate::parity_clock::now_ms()) else { panic!("claim Digest") };

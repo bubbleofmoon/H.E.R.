@@ -1,4 +1,4 @@
-import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiRequestError, fetchSettingsList, isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
 import { useConsole } from '../stores/consoleStore';
 import { formatErrorMessage } from './format';
@@ -50,8 +50,8 @@ const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
     hint: '空闲或窗口压力满足条件时准备检查点。会话请求不等待后台结果。',
   },
   'harness.preparation.exclusive': {
-    label: '独占后台准备资源',
-    hint: '仅在后台准备与对话不会争用服务器资源时开启。',
+    label: '模型仅支持单个请求',
+    hint: '模型一次只能处理一个请求时请开启。开启后 HER 会跳过后台检查点准备。',
   },
   'harness.preparation.dailyTokenCap': {
     label: '后台准备每日用量上限',
@@ -484,7 +484,8 @@ export function useSettingsDrafts(
   const extraDirty = options.extraDirty ?? null;
   const onSettledRef = useRef(options.onSettled);
 
-  useEffect(() => {
+  // An edit can arrive as soon as a newly loaded control is visible.
+  useLayoutEffect(() => {
     itemsRef.current = items;
     activeEndpointRef.current = options.activeEndpoint;
     onSettledRef.current = options.onSettled;

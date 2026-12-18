@@ -321,14 +321,26 @@ impl Rig {
             .collect()
     }
 
-    /// The session slept: every ended turn ended `minutes` earlier.
+    /// A failed attempt cannot be repeated on an unchanged conversation.
+    /// Simulate a later completed round after the worker has relinquished it.
+    fn resume_after_failed_reading(&self) {
+        assert_eq!(self.prepare(), Ok(false), "a quiet session must not resubmit");
+        self.history_seed("later-activity", json!({"messages":[]}));
+        self.sleep(10);
+    }
+
+    /// Advance the simulated idle interval for completed turns and preparation receipts.
     fn sleep(&self, minutes: i64) {
-        self.db()
-            .execute(
-                "UPDATE turns SET ended_ms = ended_ms - ?1 WHERE ended_ms IS NOT NULL",
-                [minutes * 60_000],
-            )
-            .unwrap();
+        let db = self.db();
+        let elapsed = minutes * 60_000;
+        db.execute(
+            "UPDATE turns SET ended_ms = ended_ms - ?1 WHERE ended_ms IS NOT NULL",
+            [elapsed],
+        )
+        .unwrap();
+        if db.table_exists(None, "checkpoint_attempts").unwrap() {
+            db.execute("UPDATE checkpoint_attempts SET at_ms=at_ms-?1", [elapsed]).unwrap();
+        }
     }
 
     /// The reasons of the run-record entries named `event`, newest first.
@@ -2011,6 +2023,7 @@ async fn history_anchors_reuse_only_the_prior_receipts_and_invalidate_a_restored
         "more",
         json!({"padding":"山".repeat(6_000),"messages":[four]}),
     );
+    rig.sleep(2);
     assert_eq!(
         rig.prepare(),
         Err(crate::digest::DigestError::Output("wording"))
@@ -4424,6 +4437,10 @@ async fn extraction_one_reading_persists_the_candidate_and_digest_without_coveri
 
 impl Rig {
     fn digest(&self) {
+        assert_eq!(self.run_digest(), crate::task_runs::Finish::Succeeded);
+    }
+
+    fn run_digest(&self) -> crate::task_runs::Finish {
         let tasks = crate::task_runs::TaskStore::open(
             self.context.data_dir().join("tasks"),
             crate::task_runs::StoreLimits::default(),
@@ -4446,8 +4463,8 @@ impl Rig {
             &mut log,
             &AtomicBool::new(false),
         );
-        assert_eq!(status, crate::task_runs::Finish::Succeeded);
-        log.finish(status, crate::parity_clock::now_ms()).unwrap();
+        log.finish(status.clone(), crate::parity_clock::now_ms()).unwrap();
+        status
     }
 }
 

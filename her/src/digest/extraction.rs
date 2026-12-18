@@ -224,7 +224,7 @@ impl Job<'_> {
             self.check()?;
             let cap = settings::PREPARATION_DAILY_TOKEN_CAP.integer(cfg);
             let captured = &plan.as_ref().ok_or(DigestError::Evidence)?.last_turn;
-            Reservation::reserve(context, key, captured, &lease.id, &day, tokens, cap)
+            Reservation::reserve(lease, captured, &day, tokens, cap)
                 .map_err(|_| DigestError::Storage)
         };
         let mut reservation = None;
@@ -336,6 +336,11 @@ impl Job<'_> {
                 permit.withdraw().map_err(|_| DigestError::Storage)?;
             }
         }
+        // A paid failure starts the same per-conversation cooldown as the
+        // legacy Digest. It grants no coverage and never advances a cursor.
+        let failed_space = reading.as_ref()
+            .filter(|_| meter.was_sent() && limits.min_interval_ms > 0)
+            .map(|batch| batch.review.space.clone());
         let result = dispatch?;
         // Missing counters keep their reservation. An explicit measured zero
         // releases it. A refused or truncated answer can still be billable.
@@ -351,11 +356,16 @@ impl Job<'_> {
         let charge = measured
             .filter(|_| reading.is_some() && meter.was_sent())
             .map(|n| (day, n));
-        let settle = || -> Result<(), DigestError> {
+        let settle = |failure: Option<&str>| -> Result<(), DigestError> {
+            if charge.is_none() && failure.is_none() {
+                return Ok(());
+            }
+            let store = self.store()?;
             if let Some((day, spent)) = &charge {
-                self.store()?
-                    .settle_digest(day, &lease.id, *spent)
-                    .map_err(|_| DigestError::Storage)?;
+                store.settle_digest(day, &lease.id, *spent).map_err(|_| DigestError::Storage)?;
+            }
+            if let Some(space) = failure {
+                store.for_reader(key).digest_failed(space).map_err(|_| DigestError::Storage)?;
             }
             Ok(())
         };
@@ -368,25 +378,25 @@ impl Job<'_> {
                 "received"
             };
             if permit.settle(measured, state, reason).is_err() {
-                settle()?;
+                settle(None)?;
                 return Err(DigestError::Storage);
             }
         }
         if cancelled || checked.is_err() {
-            settle()?;
+            settle(if cancelled { None } else { failed_space.as_deref() })?;
             checked?;
             return Err(DigestError::Cancelled);
         }
         let envelope = match result {
             Err(error) => {
-                settle()?;
+                settle(failed_space.as_deref())?;
                 return Err(DigestError::Model(error.0));
             }
             Ok((answer, _)) if reading.is_some() => {
                 match serde_json::from_str::<Envelope>(answer.trim()) {
                     Ok(result) => result,
                     Err(_) => {
-                        settle()?;
+                        settle(failed_space.as_deref())?;
                         return Err(DigestError::Output("malformed-envelope"));
                     }
                 }
@@ -460,14 +470,14 @@ impl Job<'_> {
                 Err(error) => {
                     // There is no durable pending result to settle on restart.
                     // An acknowledged provider charge survives a failed publication.
-                    settle()?;
+                    settle(None)?;
                     return Err(error);
                 }
             }
         }
         let ready = matches!(continuation, Ok(Some(_)));
         if memory.is_err() {
-            settle()?;
+            settle(failed_space.as_deref())?;
         }
         let outcome = match memory {
             Ok(Some(pending)) => self.commit(lease, &pending)?,
@@ -586,8 +596,7 @@ fn run(
     } else {
         None
     };
-    let learning = blocked.is_none();
-    if !learning && scheduled.is_some() {
+    if blocked.is_some() && scheduled.is_some() {
         return Ok((false, Outcome::Quiet));
     }
     let timeout = one_shot::digest_timeout(cfg);
@@ -595,12 +604,18 @@ fn run(
     let Some(lease) = Lease::claim(context, key, timeout).map_err(|_| DigestError::Storage)? else {
         return Ok((false, Outcome::Quiet));
     };
-    if learning
+    if blocked.is_none()
         && !crate::memory::db_exists_for_runtime(context).map_err(|_| DigestError::Storage)?
     {
         drop(crate::memory::open_store(context, cfg).map_err(|_| DigestError::Storage)?);
     }
     let binding = Binding::current(context, cfg, key).map_err(|_| DigestError::Evidence)?;
+    // The claim can wait. A newly temporary scope can narrow the original
+    // decision, but a later grant cannot expand this attempt.
+    let blocked = blocked.or(binding.temporary.then_some(Sharing::Temporary));
+    if blocked.is_some() && scheduled.is_some() {
+        return Ok((false, Outcome::Quiet));
+    }
     let limits = Limits {
         min_messages: 1,
         min_interval_ms: settings::AUTO_FLUSH_MIN_INTERVAL.integer(cfg) * 60_000,
@@ -610,7 +625,7 @@ fn run(
         cfg,
         key,
         hold,
-        shared: learning && scheduled.is_none(),
+        shared: blocked.is_none() && scheduled.is_none(),
         binding,
         deadline,
     };

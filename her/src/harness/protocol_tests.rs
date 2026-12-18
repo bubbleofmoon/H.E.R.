@@ -368,6 +368,10 @@ async fn protocol_only_matching_complete_streams_authorize_calls() {
     );
     let mut chat = chat_calls();
     chat[2]["choices"][0]["delta"]["tool_calls"][0]["id"] = json!("lookup");
+    let mut malformed = chat_calls();
+    let mut extra = malformed[2].clone();
+    extra["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = json!({"unexpected":true});
+    malformed.insert(4, extra);
     let mut anonymous = chat_calls();
     anonymous[0]["choices"][0]["delta"]["tool_calls"][0]
         .as_object_mut()
@@ -379,6 +383,7 @@ async fn protocol_only_matching_complete_streams_authorize_calls() {
         ("refused", "responses", refusal, "refusal", 1),
         ("length", "responses", truncated, "output-truncated", 1),
         ("dropped", "responses", calls()[..6].to_vec(), "network", 2),
+        ("chat-malformed-arguments", "chat_completions", malformed, "backend", 1),
         ("chat-crossed", "chat_completions", chat, "backend", 1),
         (
             "chat-anonymous",

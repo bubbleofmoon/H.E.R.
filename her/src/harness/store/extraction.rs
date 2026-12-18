@@ -281,8 +281,8 @@ pub(crate) fn revision(
 /// Independent durable slots for a verified continuation and the Digest's
 /// unacknowledged work. Neither slot implies a commit by the other owner.
 pub(crate) struct Lease<'a> {
-    context: &'a RuntimeContext,
-    key: &'a str,
+    pub(super) context: &'a RuntimeContext,
+    pub(super) key: &'a str,
     pub id: String,
     pub pending: Option<Value>,
     pub ready: bool,
@@ -397,6 +397,10 @@ impl<'a> Lease<'a> {
             )
             .map_err(|_| STORAGE_ERROR)?;
         tx.commit().map_err(|_| STORAGE_ERROR)?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_CLAIM.take() {
+            hook();
+        }
         let mut lease = Self {
             context,
             key,
@@ -540,6 +544,8 @@ impl Drop for Lease<'_> {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static AFTER_CLAIM: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
     pub(crate) static BEFORE_COMMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
 }

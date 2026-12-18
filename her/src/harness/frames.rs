@@ -4,7 +4,7 @@ use super::routes::Protocol;
 use crate::model_failure::Failure;
 use genai::chat::{ContentPart, StopReason, StreamEnd};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 
 #[derive(Default)]
 pub(super) struct Frames {
@@ -96,23 +96,28 @@ impl Frames {
                 if !part["type"].is_null() && part["type"] != "function" {
                     return Err(invalid());
                 }
-                if let Some(call) = self.calls.get_mut(&index) {
-                    if (!part["id"].is_null() && part["id"] != call.id)
-                        || (!function["name"].is_null() && function["name"] != call.name)
-                    {
-                        return Err(invalid());
+                let call = match self.calls.entry(index) {
+                    Entry::Occupied(slot) => {
+                        let call = slot.into_mut();
+                        if (!part["id"].is_null() && part["id"] != call.id)
+                            || (!function["name"].is_null() && function["name"] != call.name)
+                        {
+                            return Err(invalid());
+                        }
+                        call
                     }
-                } else {
-                    self.calls.insert(
-                        index,
-                        Proposal {
-                            item: None,
-                            id: field(part, "id")?.to_owned(),
-                            name: field(function, "name")?.to_owned(),
-                            arguments: String::new(),
-                            done: false,
-                        },
-                    );
+                    Entry::Vacant(slot) => slot.insert(Proposal {
+                        item: None,
+                        id: field(part, "id")?.to_owned(),
+                        name: field(function, "name")?.to_owned(),
+                        arguments: String::new(),
+                        done: false,
+                    }),
+                };
+                // The SDK drops a non-string fragment. Verify the original
+                // stream before accepting its reconstructed call.
+                if let Some(piece) = function.get("arguments") {
+                    call.arguments.push_str(piece.as_str().ok_or_else(invalid)?);
                 }
             }
         }
@@ -261,7 +266,10 @@ impl Frames {
                 .iter()
                 .zip(self.calls.values())
                 .any(|(call, proposal)| {
-                    call.call_id != proposal.id || call.fn_name != proposal.name
+                    call.call_id != proposal.id
+                        || call.fn_name != proposal.name
+                        || !serde_json::from_str::<Value>(&proposal.arguments)
+                            .is_ok_and(|args| args.is_object() && args == call.fn_arguments)
                 })
         {
             return Err(invalid());
@@ -285,9 +293,7 @@ impl Proposal {
         if self.arguments.is_empty() {
             self.arguments.push_str(arguments);
         }
-        if self.arguments != arguments
-            || !serde_json::from_str::<Value>(arguments).is_ok_and(|args| args.is_object())
-        {
+        if self.arguments != arguments {
             return Err(invalid());
         }
         self.done = true;

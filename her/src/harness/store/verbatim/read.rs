@@ -487,16 +487,75 @@ impl<'a> Reader<'a> {
         let Some(db) = self.history.verbatim() else {
             return Ok(true);
         };
-        let installed:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='digest_excluded')",
-            [],|r|r.get(0)).map_err(|_|STORAGE_ERROR)?;
-        if !installed {
+        let tx = db.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
+        let condition = super::excluded_original_sql(&tx, "?2").map_err(|_| STORAGE_ERROR)?;
+        let mut denied = tx
+            .prepare_cached(&format!("SELECT {condition}"))
+            .map_err(|_| STORAGE_ERROR)?;
+        denied
+            .query_row(params![self.key, seq], |row| row.get(0))
+            .map_err(|_| STORAGE_ERROR.into())
+    }
+
+    pub(crate) fn has_denied_replies(
+        &self,
+        positions: &[i64],
+        revision: i64,
+    ) -> Result<bool, String> {
+        if positions.is_empty() {
             return Ok(false);
         }
+        let Some(db) = self.history.verbatim() else {
+            return Ok(false);
+        };
+        let tx = db.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
+        let cleared = super::cleared_reply_sql(&tx).map_err(|_| STORAGE_ERROR)?;
+        let stale = super::super::denied_reply_grant_sql("?3", true);
+        let mut denied = tx
+            .prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM events e JOIN sessions s ON s.id=e.session_id
+                 WHERE s.conversation=?1 AND e.seq=?2 AND e.kind='assistant'
+                   AND ({cleared} OR {stale}))"
+            ))
+            .map_err(|_| STORAGE_ERROR)?;
+        for position in positions {
+            if denied
+                .query_row(params![self.key, position, revision], |row| {
+                    row.get::<_, bool>(0)
+                })
+                .map_err(|_| STORAGE_ERROR)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Check the receipt on the exact latest Checkpoint read by preparation.
+    pub(crate) fn checkpoint_learning_current(
+        &self,
+        session: &str,
+        through: i64,
+        summary: &str,
+        reply_epoch: &str,
+        revision: i64,
+    ) -> Result<bool, String> {
+        let Some(db) = self.history.verbatim() else {
+            return Ok(false);
+        };
         db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM digest_excluded WHERE conversation=?1 AND seq=?2)",
-            params![self.key, seq],
-            |r| r.get(0),
+            "SELECT json_extract(e.payload,'$.through') IS ?3
+                AND json_extract(e.payload,'$.summary') IS ?4
+                AND json_extract(e.payload,'$.learningBasis.replyEpoch') IS ?5
+                AND json_extract(e.payload,'$.learningBasis.revision') IS ?6
+             FROM events e JOIN sessions s ON s.id=e.session_id
+             WHERE s.conversation=?1 AND s.id=?2 AND e.kind='checkpoint'
+             ORDER BY e.seq DESC LIMIT 1",
+            params![self.key, session, through, summary, reply_epoch, revision],
+            |row| row.get(0),
         )
+        .optional()
+        .map(Option::unwrap_or_default)
         .map_err(|_| STORAGE_ERROR.into())
     }
 

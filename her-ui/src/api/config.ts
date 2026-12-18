@@ -77,6 +77,7 @@ export interface DetailedModelRoute {
   reasoningEffort?: string | null;
   maxOutputTokens?: number | null;
   retry429?: boolean;
+  idlePolicy?: { cacheTtlMinutes: number | null; inputTokenCap: number } | null;
   health?: {
     state: 'ok' | 'failed' | 'unknown' | string;
     since?: number | null;

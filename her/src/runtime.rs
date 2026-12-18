@@ -1377,12 +1377,26 @@ impl RuntimeContext {
         deadline: std::time::Instant,
         voice_conversation: Option<&str>,
     ) -> Result<Value, ConfigReadError> {
+        self.load_config_document_now_with_menu(deadline, voice_conversation, None)
+            .map(|(document, _)| document)
+    }
+
+    pub(crate) fn load_config_document_now_with_menu(
+        &self,
+        deadline: std::time::Instant,
+        voice_conversation: Option<&str>,
+        learning_conversation: Option<&str>,
+    ) -> Result<(Value, Option<crate::settings::LearningScope>), ConfigReadError> {
         let mut document = self.read_config_document_now()?;
-        if document.is_object() {
-            crate::settings::overlay_checked_now(self, &mut document, deadline, voice_conversation)
-                .map_err(|_| ConfigReadError::Unavailable(crate::settings::STORAGE_ERROR))?;
-        }
-        Ok(document)
+        let learning = if document.is_object() {
+            crate::settings::overlay_checked_now(
+                self, &mut document, deadline, voice_conversation, learning_conversation,
+            )
+            .map_err(|_| ConfigReadError::Unavailable(crate::settings::STORAGE_ERROR))?
+        } else {
+            None
+        };
+        Ok((document, learning))
     }
 
     fn read_config_document(&self) -> Result<Value, ConfigReadError> {

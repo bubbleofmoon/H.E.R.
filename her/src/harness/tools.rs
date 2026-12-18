@@ -1,6 +1,7 @@
 //! Admission-scoped capabilities over HER's existing handlers, without ambient MCP sessions.
 //! The turn's mode profile (`profile.rs`) decides which tools it may call.
 use super::profile::Profile;
+use crate::memory_actions::WriteLearning;
 use crate::runtime::RuntimeContext;
 use genai::chat::{Tool, ToolCall};
 use serde_json::{json, Value};
@@ -91,6 +92,7 @@ struct Authority {
     /// The participation mode the pipeline admitted the turn under.
     mode: crate::config::Mode,
     profile: Profile,
+    write_learning: WriteLearning,
 }
 
 // Only confirmed revocation cancels a turn; unreadable authority state stays a failure.
@@ -114,15 +116,27 @@ impl Tools {
         crate::social_state::mode_checked(context).map_err(|e| e.to_string())
     }
 
-    /// Capture the tools of a turn the pipeline admitted under `mode`. Refused: a mode the harness
-    /// does not run, a conversation no mode profile serves, and a current mode, owner or
-    /// conversation authority other than the admitted one.
-    pub fn capture(
+    #[cfg(test)]
+    pub(crate) fn capture(
         context: &RuntimeContext,
         cfg: &Value,
         mode: crate::config::Mode,
         conversation: &str,
         generation: &str,
+    ) -> Result<Self, String> {
+        Self::capture_with_learning(context, cfg, mode, conversation, generation, WriteLearning::Current)
+    }
+
+    /// Capture the tools of a turn the pipeline admitted under `mode`. Refused: a mode the harness
+    /// does not run, a conversation no mode profile serves, and a current mode, owner or
+    /// conversation authority other than the admitted one.
+    pub(crate) fn capture_with_learning(
+        context: &RuntimeContext,
+        cfg: &Value,
+        mode: crate::config::Mode,
+        conversation: &str,
+        generation: &str,
+        write_learning: WriteLearning,
     ) -> Result<Self, String> {
         if !crate::turn_engine::Adapter::Harness.supports(mode) {
             return Err(crate::turn_engine::UNSUPPORTED_MODE.into());
@@ -138,6 +152,7 @@ impl Tools {
             token,
             mode,
             profile,
+            write_learning,
         };
         authority.check().map_err(String::from)?;
         // #140: read from the settings store with this turn's configuration, so an edit is in
@@ -148,7 +163,7 @@ impl Tools {
             .unwrap_or_default();
         Ok(Self {
             search: super::search::Policy::read(context, cfg, conversation)?,
-            definitions: definitions_for_context(Some(context), cfg, profile, conversation),
+            definitions: authority.definitions(cfg),
             authority: Some(authority),
             interactions: None,
             memory_store: super::TurnMemoryStore::new(),
@@ -243,8 +258,11 @@ impl Tools {
                     .any(|tool| tool.name.as_str() == "qq_say_voice")
             })
             .map(|a| a.conversation.as_str());
-        let raw = context
-            .load_config_document_now(deadline, voice_conversation)
+        let learning_conversation = self.authority.as_ref()
+            .filter(|_| offered.iter().any(|tool| tool.name.as_str() == "memory_write"))
+            .map(|a| a.conversation.as_str());
+        let (raw, learning) = context
+            .load_config_document_now_with_menu(deadline, voice_conversation, learning_conversation)
             .map_err(|_| unavailable("settings"))?;
         let mode = crate::social_state::mode_stamp_now(&context)
             .map_err(|_| unavailable("mode"))?
@@ -254,10 +272,13 @@ impl Tools {
             .map_err(|_| unavailable("config"))?;
         if let Some(authority) = &self.authority {
             authority.check_with(&context, &cfg, mode)?;
-            // The effective voice switch is already resolved in this snapshot.
-            // Passing a runtime here would reopen settings with ordinary retries.
-            let current =
-                definitions_for_context(None, &cfg, authority.profile, &authority.conversation);
+            // Both scoped grants came from this snapshot. Keep the learning
+            // override separate from the configuration used by the model view.
+            let current = definitions_for_menu(None, &cfg, authority.profile, &authority.conversation, || {
+                authority.write_learning.permits_revision(
+                    learning.as_ref().and_then(|scope| scope.revision_if_allowed(&cfg)),
+                )
+            });
             // Never expand the fitted menu here. A withdrawn or changed
             // definition would require fitting a different request.
             if !offered.iter().all(|tool| {
@@ -333,7 +354,7 @@ impl Tools {
                     .context
                     .load_config()
                     .map_err(|reason| CheckError::Unavailable(reason.into()))?;
-                Some(definitions_for_context(Some(&authority.context), &cfg, authority.profile, &authority.conversation))
+                Some(authority.definitions(&cfg))
             }
             None => None,
         };
@@ -371,7 +392,7 @@ impl Tools {
             }
             Err(CheckError::Revoked(_)) => return Err(error("tool authority changed")),
         };
-        if !definitions_for_context(Some(&authority.context), &current, authority.profile, &authority.conversation)
+        if !authority.definitions(&current)
             .iter()
             .any(|d| d["name"] == call.fn_name)
         {
@@ -453,6 +474,7 @@ impl Tools {
                 args,
                 &authority.context,
                 &self.memory_store,
+                authority.write_learning,
                 |context, cfg, mode| {
                     authority
                         .check_with(context, cfg, mode)
@@ -490,7 +512,7 @@ impl Tools {
         let Ok(cfg) = authority.context.load_config() else {
             return error("tool authority changed");
         };
-        if !definitions_for_context(Some(&authority.context), &cfg, authority.profile, &authority.conversation)
+        if !authority.definitions(&cfg)
             .iter()
             .any(|d| d["name"] == call.fn_name)
         {
@@ -659,6 +681,7 @@ pub(super) fn read_authority(
         token: token.to_owned(),
         mode,
         profile,
+        write_learning: WriteLearning::Current,
     }
     .check_with(context, &cfg, mode)
     .map_err(String::from)?;
@@ -666,6 +689,24 @@ pub(super) fn read_authority(
 }
 
 impl Authority {
+    fn definitions(&self, cfg: &Value) -> Vec<Value> {
+        definitions_for_menu(Some(&self.context), cfg, self.profile, &self.conversation, || {
+            match self.write_learning {
+                WriteLearning::Current => matches!(
+                    crate::settings::learning_allowed(Some(&self.context), cfg, Some(&self.conversation)),
+                    Ok(true),
+                ),
+                original => matches!(
+                    original.allowed_within(
+                        &self.context, cfg, &self.conversation,
+                        std::time::Instant::now() + crate::conversation_state::SOCIAL_STATE_GATE_WAIT,
+                    ),
+                    Ok(true),
+                ),
+            }
+        })
+    }
+
     /// The current mode, allow-list, owner (through the profile) and token must all still be the
     /// admitted ones.
     fn check(&self) -> Result<(), CheckError> {
@@ -724,16 +765,19 @@ impl Authority {
 
 /// The definitions of `profile`'s menu that `cfg` registers, in registration order: a tool the
 /// configuration switches off (#153) drops out of every menu, the direct-send switches included.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn definitions(cfg: &Value, profile: Profile, conversation: &str) -> Vec<Value> {
-    definitions_for_context(None, cfg, profile, conversation)
+    definitions_for_menu(None, cfg, profile, conversation, || {
+        matches!(crate::settings::learning_allowed(None, cfg, Some(conversation)), Ok(true))
+    })
 }
 
-fn definitions_for_context(
+fn definitions_for_menu(
     context: Option<&RuntimeContext>,
     cfg: &Value,
     profile: Profile,
     conversation: &str,
+    permit_write: impl Fn() -> bool,
 ) -> Vec<Value> {
     let mut tools = crate::mcp::tool_list(cfg)["tools"]
         .as_array()
@@ -747,7 +791,7 @@ fn definitions_for_context(
         .into_iter()
         .filter(|d| {
             d["name"].as_str().is_some_and(|name| {
-                profile.allows_tool_for_runtime(context, cfg, Some(conversation), name)
+                profile.allows_tool_with_learning(context, cfg, Some(conversation), name, &permit_write)
             })
         })
         .map(|mut definition| {
@@ -1752,6 +1796,71 @@ mod tests {
     }
 
     #[test]
+    fn menu_final_snapshot_resolves_scoped_learning_without_changing_global_settings() {
+        let fixture = Fixture::new("menu-learning-grant", "chat");
+        let set_temporary = |value: bool| {
+            crate::settings::apply_conversation(
+                &fixture.context,
+                GROUP_KEY,
+                "conversation.temporary",
+                &json!(value),
+                "fixture",
+                "console",
+            )
+            .unwrap();
+        };
+        fixture.edit_config(|cfg| cfg["memory"] = json!({"temporary": true}));
+        set_temporary(false);
+        let tools = fixture
+            .capture(crate::config::Mode::ChatOnly, GROUP_KEY)
+            .unwrap();
+        let menu = tools
+            .model_tools()
+            .unwrap_or_else(|_| panic!("expected a live menu"));
+        assert!(menu.iter().any(|tool| tool.name.as_str() == "memory_write"));
+        let submit = || {
+            tools.submission_view(
+                &fixture.context,
+                &menu,
+                std::time::Instant::now() + crate::briefing::WAKE_RECALL_BUDGET,
+            )
+        };
+        let view = submit().unwrap_or_else(|_| panic!("the final menu lost the scoped learning grant"));
+        assert!(crate::settings::TEMPORARY.switch(&view), "the scoped grant changed global policy");
+        fixture.edit_config(|cfg| cfg["memory"]["temporary"] = json!(false));
+        set_temporary(true);
+        assert!(
+            matches!(submit(), Err(CheckError::Revoked(_))),
+            "the final menu kept a withdrawn scoped learning grant"
+        );
+        let db =
+            rusqlite::Connection::open(fixture.context.data_dir().join("settings.db")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE conversation_settings SET value='42' WHERE conversation=?1 AND key='conversation.temporary'",
+                [GROUP_KEY],
+            )
+            .unwrap(),
+            1
+        );
+        assert!(
+            matches!(submit(), Err(CheckError::Unavailable(_))),
+            "the final menu inherited learning permission from an unreadable scope"
+        );
+        let without_write = tools
+            .model_tools()
+            .unwrap_or_else(|_| panic!("expected ordinary conversation tools"));
+        assert!(!without_write.iter().any(|tool| tool.name.as_str() == "memory_write"));
+        assert!(tools
+            .submission_view(
+                &fixture.context,
+                &without_write,
+                std::time::Instant::now() + crate::briefing::WAKE_RECALL_BUDGET,
+            )
+            .is_ok(), "an unreadable learning scope blocked an ordinary request");
+    }
+
+    #[test]
     fn extraction_tool_grant_narrows_on_withdrawal_and_stays_narrow_after_reopening() {
         for policy in ["temporary", "disabled"] {
             let fixture = Fixture::new(policy, "closed-agent");
@@ -1805,6 +1914,49 @@ mod tests {
             assert!(owner.active_memories_for_hygiene().unwrap().is_empty());
             assert!(owner.dated_events(Some(OWNER_KEY), 10).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn extraction_prepared_memory_write_rechecks_the_original_learning_revision() {
+        let fixture = Fixture::new("prepared-learning", "closed-agent");
+        let generation = fixture.generation(OWNER_KEY);
+        let context = &fixture.context;
+        let cfg = context.load_config().unwrap();
+        let admission = crate::social_state::capture_admission(context, OWNER_KEY).unwrap();
+        assert!(admission.learning_revision.is_some());
+        let tools = Tools::capture_with_learning(
+            context,
+            &cfg,
+            crate::config::Mode::ClosedAgent,
+            OWNER_KEY,
+            &generation,
+            WriteLearning::Original(admission.learning_revision),
+        )
+        .unwrap();
+        let menu = tools.model_tools().unwrap_or_else(|_| panic!("expected a live menu"));
+        let write = call(
+            "memory_write",
+            json!({"key":OWNER_KEY,"token":"","content":"a pending observation"}),
+        );
+        let arguments = tools.prepare(&write).unwrap();
+        for temporary in [true, false] {
+            crate::settings::apply_conversation(
+                context, OWNER_KEY, "conversation.temporary", &json!(temporary), "fixture", "console",
+            )
+            .unwrap();
+        }
+        assert!(crate::settings::learning_allowed(
+            Some(context), &context.load_config().unwrap(), Some(OWNER_KEY),
+        ).unwrap());
+        let outcome = tools.dispatch(&write, &arguments);
+        assert_eq!(outcome["structuredContent"]["class"], "refusal", "{outcome}");
+        assert!(!crate::memory::db_exists_for_runtime(context).unwrap());
+        assert!(matches!(
+            tools.submission_view(
+                context, &menu, std::time::Instant::now() + crate::briefing::WAKE_RECALL_BUDGET,
+            ),
+            Err(CheckError::Revoked(_)),
+        ));
     }
 
     #[test]
@@ -3104,6 +3256,7 @@ mod tests {
                 &fixture.context,
                 "write",
                 &json!({"key": GROUP_KEY, "token": token, "content": "blocked"}),
+                WriteLearning::Current,
                 |_, _, _| Ok(()),
             )
             .err()
@@ -3136,6 +3289,7 @@ mod tests {
             &fixture.context,
             "search",
             &json!({"key": GROUP_KEY, "token": token, "query": "x"}),
+            WriteLearning::Current,
             |_, _, _| Ok(()),
         )
         .unwrap();

@@ -1895,7 +1895,13 @@ impl Harness {
             {
                 result = Status::ObservationSleep;
             }
-            let reason = matches!(result, Status::ObservationSleep).then_some("observationSleep");
+            let reason = match &result {
+                Status::ObservationSleep => Some("observationSleep"),
+                Status::Failed(_) if progress_for_task.lock().unwrap_or_else(|p| p.into_inner()).route_chain_exhausted => {
+                    Some("route-exhausted")
+                }
+                _ => None,
+            };
             let confirm_ids = (assistant.is_some() && !matches!(result, Status::ObservationSleep) && !briefing_confirmed)
                 .then_some(recalled.as_slice());
             if let Err(err) = store.finish_confirming_briefing(

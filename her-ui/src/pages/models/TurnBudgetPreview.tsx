@@ -134,7 +134,9 @@ export function TurnBudgetPreview({ routes, implicit, settings, searchPolicy, dr
           </thead>
           <tbody className="divide-y divide-hairline">
             {rows.map((id) => {
-              const live = display(routes.find((route) => route.id === id), current, searchPolicy);
+              const saved = routes.find((route) => route.id === id);
+              const live = display(saved, current, searchPolicy);
+              const idle = saved?.idlePolicy;
               const next = draft ? display(
                 nextRoutes?.find((route) => route.id === (routesChanged ? id : nextId ?? id)),
                 draft,
@@ -168,6 +170,13 @@ export function TurnBudgetPreview({ routes, implicit, settings, searchPolicy, dr
                   <td className="px-2 py-1 text-right tabular-nums">{values('input')} / {values('output')}</td>
                   <td className="break-all px-2 py-1 text-left">
                     {live && routeDetail(live)}
+                    {idle && (
+                      <span className="block text-fg-muted">
+                        {idle.cacheTtlMinutes === null
+                          ? '未设置缓存有效期，不按空闲时间触发。'
+                          : `缓存有效期 ${idle.cacheTtlMinutes} 分钟，上次输入至少 ${number.format(idle.inputTokenCap)} 个词元时，最早在缓存到期前一分钟尝试整理。`}
+                      </span>
+                    )}
                     {next && (!live || next.protocol !== live.protocol || next.model !== live.model ||
                       next.search.route !== live.search.route || next.search.interactive !== live.search.interactive ||
                       next.search.automation !== live.search.automation || next.search.warning !== live.search.warning) && (

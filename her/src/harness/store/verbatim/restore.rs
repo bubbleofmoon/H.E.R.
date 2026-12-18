@@ -3,7 +3,7 @@
 use super::{projection_floor, STORAGE_ERROR};
 use crate::conversation_state::ConversationState;
 use crate::runtime::RuntimeContext;
-use rusqlite::{params, TransactionBehavior};
+use rusqlite::{params, Transaction, TransactionBehavior};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -71,6 +71,62 @@ pub(crate) fn check_retained_projection(
 pub(crate) struct Boundary {
     floors: BTreeMap<String, i64>,
     receipts: Option<PathBuf>,
+}
+
+fn merge_digest_denials(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let prior = Some("prior_history");
+    if tx.table_exists(prior, "digest_excluded")? {
+        super::create_digest_excluded(tx)?;
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO digest_excluded(conversation,seq)
+             SELECT conversation,seq FROM prior_history.digest_excluded",
+        )?;
+    }
+    let carried_originals = tx.table_exists(prior, "digest_cleared_originals")?;
+    let carried_replies = tx.table_exists(prior, "digest_cleared_replies")?;
+    let cleared: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM prior_history.verbatim_state WHERE cleared_through>0 OR event_floor>0)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !(cleared || carried_originals || carried_replies) {
+        return Ok(());
+    }
+    // The Verbatim high-water prevents later sources from reusing cleared
+    // positions. Harness event sequences can be reused in the restored DB.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS digest_cleared_originals(
+            conversation TEXT PRIMARY KEY, through_seq INTEGER NOT NULL
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS digest_cleared_replies(
+            conversation TEXT NOT NULL, turn_id TEXT NOT NULL, seq INTEGER NOT NULL,
+            PRIMARY KEY(conversation,turn_id,seq)
+         ) WITHOUT ROWID;
+         INSERT INTO digest_cleared_originals(conversation,through_seq)
+         SELECT conversation,cleared_through FROM prior_history.verbatim_state WHERE cleared_through>0
+         ON CONFLICT(conversation) DO UPDATE SET
+            through_seq=max(digest_cleared_originals.through_seq,excluded.through_seq);
+         INSERT OR IGNORE INTO digest_cleared_replies(conversation,turn_id,seq)
+         SELECT v.conversation,e.turn_id,e.seq FROM prior_history.verbatim_state v
+         JOIN prior_history.sessions s ON s.conversation=v.conversation
+         JOIN prior_history.events e ON e.session_id=s.id
+         WHERE v.event_floor>0 AND e.kind='assistant' AND e.seq<=v.event_floor;",
+    )?;
+    if carried_originals {
+        tx.execute_batch(
+            "INSERT INTO digest_cleared_originals(conversation,through_seq)
+             SELECT conversation,through_seq FROM prior_history.digest_cleared_originals WHERE 1
+             ON CONFLICT(conversation) DO UPDATE SET
+                through_seq=max(digest_cleared_originals.through_seq,excluded.through_seq)",
+        )?;
+    }
+    if carried_replies {
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO digest_cleared_replies(conversation,turn_id,seq)
+             SELECT conversation,turn_id,seq FROM prior_history.digest_cleared_replies",
+        )?;
+    }
+    Ok(())
 }
 
 impl Boundary {
@@ -145,6 +201,9 @@ impl Boundary {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| STORAGE_ERROR)?;
         super::super::extraction::invalidate(&tx, None).map_err(|_| STORAGE_ERROR)?;
+        if self.receipts.is_some() {
+            merge_digest_denials(&tx).map_err(|_| STORAGE_ERROR)?;
+        }
         for (key, floor) in self.floors {
             tx.execute(
                 "INSERT INTO verbatim_state(conversation,high_water,uncaptured_through,reply_epoch)
@@ -155,22 +214,6 @@ impl Boundary {
             )
             .map_err(|_| STORAGE_ERROR)?;
             if self.receipts.is_some() {
-                // Forward restore can intentionally restore text. A live Clear
-                // still bars learning from the discarded originals.
-                let cleared:i64=tx.query_row("SELECT coalesce((SELECT cleared_through FROM prior_history.verbatim_state WHERE conversation=?1),0)",
-                    [&key],|row|row.get(0)).map_err(|_| STORAGE_ERROR)?;
-                let excluded:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM prior_history.sqlite_schema WHERE type='table' AND name='digest_excluded')",
-                    [],|row|row.get(0)).map_err(|_| STORAGE_ERROR)?;
-                if cleared > 0 || excluded {
-                    tx.execute_batch("CREATE TABLE IF NOT EXISTS digest_excluded(
-                        conversation TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(conversation,seq)) WITHOUT ROWID").map_err(|_| STORAGE_ERROR)?;
-                    tx.execute("INSERT OR IGNORE INTO digest_excluded SELECT conversation,seq FROM verbatim_messages WHERE conversation=?1 AND seq<=?2",
-                        params![key,cleared]).map_err(|_|STORAGE_ERROR)?;
-                    if excluded {
-                        tx.execute("INSERT OR IGNORE INTO digest_excluded SELECT conversation,seq FROM prior_history.digest_excluded WHERE conversation=?1",
-                            [&key]).map_err(|_|STORAGE_ERROR)?;
-                    }
-                }
                 tx.execute(
                     "INSERT INTO verbatim_receipts(conversation,identity,transport,seq,source)
                      SELECT conversation,identity,transport,0,'' FROM prior_history.verbatim_receipts

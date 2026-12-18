@@ -3,7 +3,7 @@
 use super::{try_open_write_connection, STORAGE_ERROR};
 use crate::conversation_state::{Conversation, ConversationState};
 use crate::runtime::RuntimeContext;
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -549,13 +549,55 @@ pub(crate) fn record(
 
 /// A later permission change cannot turn a previously temporary message into evidence.
 pub(super) fn exclude(tx: &Transaction<'_>, key: &str, seq: i64) -> rusqlite::Result<()> {
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS digest_excluded(
-        conversation TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(conversation,seq)) WITHOUT ROWID")?;
+    create_digest_excluded(tx)?;
     tx.execute(
         "INSERT INTO digest_excluded VALUES(?1,?2) ON CONFLICT DO NOTHING",
         params![key, seq],
     )?;
     Ok(())
+}
+
+fn create_digest_excluded(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS digest_excluded(
+            conversation TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(conversation,seq)
+         ) WITHOUT ROWID",
+    )
+}
+
+/// Both callers bind the conversation at ?1 and supply a fixed SQL expression
+/// for the original position. The restore cutoff is independent of visibility.
+pub(super) fn excluded_original_sql(db: &Connection, position: &str) -> rusqlite::Result<String> {
+    let mut predicate = format!(
+        "EXISTS(SELECT 1 FROM verbatim_state WHERE conversation=?1
+          AND cleared_through>0 AND {position}<=cleared_through)"
+    );
+    if db.table_exists(Some("main"), "digest_cleared_originals")? {
+        predicate.push_str(&format!(
+            " OR EXISTS(SELECT 1 FROM digest_cleared_originals WHERE conversation=?1
+              AND {position}<=through_seq)"
+        ));
+    }
+    if db.table_exists(Some("main"), "digest_excluded")? {
+        predicate.push_str(&format!(
+            " OR EXISTS(SELECT 1 FROM digest_excluded WHERE conversation=?1 AND seq={position})"
+        ));
+    }
+    Ok(predicate)
+}
+
+/// Called with a bound conversation at ?1 and the candidate event aliased as e.
+pub(super) fn cleared_reply_sql(db: &Connection) -> rusqlite::Result<String> {
+    let mut predicate = String::from(
+        "e.seq <= coalesce((SELECT event_floor FROM verbatim_state WHERE conversation=?1),0)",
+    );
+    if db.table_exists(Some("main"), "digest_cleared_replies")? {
+        predicate.push_str(
+            " OR EXISTS(SELECT 1 FROM digest_cleared_replies
+              WHERE conversation=?1 AND turn_id=e.turn_id AND seq=e.seq)",
+        );
+    }
+    Ok(predicate)
 }
 
 fn insert(

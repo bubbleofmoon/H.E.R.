@@ -1346,7 +1346,7 @@ impl PendingUsage<'_> {
         if let Some((request, at)) = submitted.as_ref().and_then(|request| {
             request.provisional_at.map(|at| (request, at))
         }) {
-            usage::withdraw_submission(&self.cfg.context, &request.id, at);
+            usage::withdraw_submission(&self.cfg.context, &request.id, at, self.cfg.usage_job);
             return;
         }
         if let Some(meter) = self.extraction.filter(|_| submitted.is_some()) {

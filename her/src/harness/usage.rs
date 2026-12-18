@@ -4,6 +4,7 @@
 //! The console's token views read these samples with every other sample and price
 //! them by model at read time; `/api/usage/attribution` leaves them out of its comparison with DSH's own total, which
 //! never saw these requests (`Ledger::dsh_comparable_samples`).
+use crate::pricing::{self, Buckets, Cost, PriceTable, Rates};
 use crate::run_record::{Component, Outcome, Trigger};
 use crate::runtime::RuntimeContext;
 use genai::chat::Usage;
@@ -25,6 +26,8 @@ pub(crate) const DIGEST: &str = "digest";
 pub(crate) const SUMMARY: &str = "summary";
 /// One physical request with two independently authorized uses.
 pub(crate) const EXTRACTION: &str = "extraction";
+/// The `job` of a Managed Responses lookup.
+pub(super) const SEARCH: &str = "search";
 
 /// A single-attempt job may fail validation after the provider has already
 /// reported usage. Expose its durable attempt identity and nullable charge
@@ -64,12 +67,11 @@ impl ExtractionMeter {
     }
 
     pub(super) fn observed(&self, usage: Option<&Usage>) {
-        let measured = usage.map(Counts::from).and_then(|c| {
-            if c.state() == "reported" {
-                Some(c.input? + c.output?)
-            } else {
-                None
+        let measured = usage.map(Measurements::from).and_then(|counts| {
+            if !counts.consistent() {
+                return None;
             }
+            i64::try_from(counts.input?.checked_add(counts.output?)?).ok()
         });
         self.measured.get_or_init(|| measured);
     }
@@ -163,42 +165,73 @@ pub(crate) fn parse(value: &Value) -> Option<Usage> {
     Some(usage)
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Counts {
-    input: Option<i64>,
-    output: Option<i64>,
-    total: Option<i64>,
-    cached_input: Option<i64>,
-    cache_write: Option<i64>,
-    reasoning: Option<i64>,
+pub(crate) struct Measurements {
+    pub(crate) input: Option<u64>,
+    pub(crate) output: Option<u64>,
+    pub(crate) total: Option<u64>,
+    pub(crate) cached_input: Option<u64>,
+    pub(crate) cache_write: Option<u64>,
+    pub(crate) reasoning: Option<u64>,
+    #[serde(skip)]
+    negative: bool,
 }
 
-impl From<&Usage> for Counts {
+impl From<&Usage> for Measurements {
     fn from(usage: &Usage) -> Self {
         let details = usage.prompt_tokens_details.as_ref();
+        let reported = [
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.total_tokens,
+            details.and_then(|d| d.cached_tokens),
+            details.and_then(|d| d.cache_creation_tokens),
+            usage.completion_tokens_details.as_ref().and_then(|d| d.reasoning_tokens),
+        ];
+        let [input, output, total, cached_input, cache_write, reasoning] =
+            reported.map(|count| count.and_then(|n| u64::try_from(n).ok()));
         Self {
-            input: usage.prompt_tokens.map(i64::from),
-            output: usage.completion_tokens.map(i64::from),
-            total: usage.total_tokens.map(i64::from),
-            cached_input: details.and_then(|d| d.cached_tokens).map(i64::from),
-            cache_write: details.and_then(|d| d.cache_creation_tokens).map(i64::from),
-            reasoning: usage.completion_tokens_details.as_ref().and_then(|d| d.reasoning_tokens).map(i64::from),
+            input,
+            output,
+            total,
+            cached_input,
+            cache_write,
+            reasoning,
+            negative: reported.into_iter().flatten().any(|n| n < 0),
         }
     }
 }
 
-impl Counts {
+impl Measurements {
+    pub(crate) fn from_evidence(value: &Value) -> Option<Self> {
+        if value["state"] == "contradictory" {
+            return None;
+        }
+        let counts = serde_json::from_value::<Self>(value.clone()).ok()?;
+        counts.consistent().then_some(counts)
+    }
+
+    pub(crate) fn consistent(&self) -> bool {
+        let Some(classified) = self.cached_input.unwrap_or(0).checked_add(self.cache_write.unwrap_or(0)) else {
+            return false;
+        };
+        let reasoning = self.reasoning.unwrap_or(0);
+        let Some(minimum_total) = self.input.unwrap_or(classified).checked_add(self.output.unwrap_or(reasoning)) else {
+            return false;
+        };
+        !self.negative
+            && self.input.is_none_or(|input| input >= classified)
+            && self.output.is_none_or(|output| output >= reasoning)
+            && self.total.is_none_or(|total| {
+                minimum_total <= total
+                    && (self.input.is_none() || self.output.is_none() || minimum_total == total)
+            })
+    }
+
     fn state(&self) -> &'static str {
         let values = [self.input, self.output, self.total, self.cached_input, self.cache_write, self.reasoning];
-        if values.iter().flatten().any(|n| *n < 0)
-            || self.input.is_some_and(|n| self.cached_input.unwrap_or(0) + self.cache_write.unwrap_or(0) > n)
-            || self.output.is_some_and(|n| self.reasoning.unwrap_or(0) > n)
-            || self.total.is_some_and(|n| {
-                let known = self.input.unwrap_or(0) + self.output.unwrap_or(0);
-                known > n || (self.input.is_some() && self.output.is_some() && known != n)
-            })
-        {
+        if !self.consistent() {
             "contradictory"
         } else if self.input.is_some() && self.output.is_some() {
             "reported"
@@ -207,6 +240,48 @@ impl Counts {
         } else {
             "unavailable"
         }
+    }
+
+    pub(crate) fn price(&self, model: &str, at: i64, table: &PriceTable) -> Option<(Rates, Cost)> {
+        let input = self.input?;
+        let output = self.output?;
+        if at <= 0 || !self.consistent() {
+            return None;
+        }
+        let rates = pricing::rates_at(model, at, table);
+        let hits = self.cached_input.unwrap_or(0);
+        let writes = self.cache_write.unwrap_or(0);
+        let remainder = input.checked_sub(hits)?.checked_sub(writes)?;
+        // Unclassified input can be priced if its possible buckets have the same rate.
+        if rates.estimated || (remainder > 0
+            && ((self.cached_input.is_none() && rates.cache_hit != rates.cache_miss)
+                || (self.cache_write.is_none() && rates.cache_write != rates.cache_miss)))
+        {
+            return None;
+        }
+        let cost = pricing::cost_of(&Buckets {
+            cache_hit: hits as f64,
+            cache_miss: remainder as f64,
+            cache_write: writes as f64,
+            output: output as f64,
+            reasoning: 0.0,
+        }, &rates);
+        cost.total.is_finite().then_some((rates, cost))
+    }
+
+    fn buckets(&self) -> Option<Value> {
+        if !self.consistent() || (self.input.is_none() && self.output.is_none()) {
+            return None;
+        }
+        let hit = self.cached_input.unwrap_or(0);
+        let write = self.cache_write.unwrap_or(0);
+        Some(json!({
+            "cacheMiss": self.input.map_or(0, |input| input - hit - write),
+            "cacheHit": hit,
+            "cacheWrite": write,
+            "output": self.output.unwrap_or(0),
+            "reasoning": self.reasoning.unwrap_or(0),
+        }))
     }
 }
 
@@ -315,7 +390,7 @@ pub(crate) fn request_prefix_modified(prior: &str, later: &str) -> Option<bool> 
 /// Nullable measurements preserve distinctions that the numeric ledger buckets
 /// alone cannot represent, including absent cache details and a cold request.
 pub(crate) fn evidence(usage: Option<&Usage>) -> Value {
-    let counts = usage.map(Counts::from).unwrap_or_default();
+    let counts = usage.map(Measurements::from).unwrap_or_default();
     let mut fields = json!(counts);
     fields["state"] = json!(counts.state());
     fields
@@ -325,19 +400,7 @@ pub(crate) fn evidence(usage: Option<&Usage>) -> Value {
 /// Reasoning is already included in output. The unclassified remainder of a
 /// prompt still consumes context, even when the cache detail is missing.
 pub(crate) fn buckets(usage: &Usage) -> Option<Value> {
-    let counts = Counts::from(usage);
-    if counts.state() == "contradictory" || (counts.input.is_none() && counts.output.is_none()) {
-        return None;
-    }
-    let hit = counts.cached_input.unwrap_or(0);
-    let write = counts.cache_write.unwrap_or(0);
-    Some(json!({
-        "cacheMiss": counts.input.map_or(0, |input| input - hit - write),
-        "cacheHit": hit,
-        "cacheWrite": write,
-        "output": counts.output.unwrap_or(0),
-        "reasoning": counts.reasoning.unwrap_or(0),
-    }))
+    Measurements::from(usage).buckets()
 }
 
 /// The ledger record of one request on route `route` (model `model`) of job `job`, at `at` ms.
@@ -354,6 +417,19 @@ pub(crate) fn row_for_attempt(
     at: i64,
     attempt_id: Option<&str>,
 ) -> Value {
+    row_with_evidence(place, route, model, job, &evidence(usage), at, attempt_id)
+}
+
+fn row_with_evidence(
+    place: &Place,
+    route: &str,
+    model: &str,
+    job: &str,
+    usage: &Value,
+    at: i64,
+    attempt_id: Option<&str>,
+) -> Value {
+    let buckets = Measurements::from_evidence(usage).and_then(|counts| counts.buckets());
     let mut record = json!({
         "k": "turn",
         "t": at,
@@ -368,8 +444,8 @@ pub(crate) fn row_for_attempt(
         "engine": ENGINE,
         "route": route,
         "job": job,
-        "usage": evidence(usage),
-        "b": usage.and_then(buckets).unwrap_or(Value::Null),
+        "usage": usage,
+        "b": buckets,
     });
     if let (Some(id), Some(obj)) = (attempt_id, record.as_object_mut()) {
         obj.insert("attemptId".into(), json!(id));
@@ -378,7 +454,7 @@ pub(crate) fn row_for_attempt(
 }
 
 pub(super) fn durable_one_shot(job: &str) -> bool {
-    matches!(job, DIGEST | SUMMARY | EXTRACTION)
+    matches!(job, DIGEST | SUMMARY | EXTRACTION | SEARCH)
 }
 
 /// Publish nullable evidence before a paid one-shot request can leave. Only a
@@ -410,18 +486,22 @@ pub(super) fn record_submission(
 
 /// A known local refusal cancels its provisional marker. Use the original
 /// timestamp so merged ledgers preserve write order even after a clock change.
-pub(super) fn withdraw_submission(context: &RuntimeContext, id: &str, at: i64) {
+pub(super) fn withdraw_submission(context: &RuntimeContext, id: &str, at: i64, job: &str) {
     let row = json!({"k":"request-withheld","engine":ENGINE,"attemptId":id,"t":at});
     if crate::ledger::LedgerStorage::append_durable_for_runtime(context, &row).is_err() {
         crate::recovery_log::record(
             context,
-            Trigger::Digest,
+            usage_trigger(job),
             Component::ModelChain,
             "usage-unrecorded",
             Outcome::Failed,
             "one-shot withdrawal receipt unavailable",
         );
     }
+}
+
+fn usage_trigger(job: &str) -> Trigger {
+    if job == DIGEST { Trigger::Digest } else { Trigger::Turn }
 }
 
 /// Redact any configured secrets in `route` or `model` before persisting a usage fact or failure.
@@ -469,10 +549,9 @@ pub(crate) fn record_attempt(
         crate::ledger::append_record_for_runtime(context, &row)
     };
     if let Err(error) = write {
-        let trigger = if job == DIGEST { Trigger::Digest } else { Trigger::Turn };
         crate::recovery_log::record(
             context,
-            trigger,
+            usage_trigger(job),
             Component::ModelChain,
             "usage-unrecorded",
             Outcome::Failed,
@@ -484,34 +563,31 @@ pub(crate) fn record_attempt(
     }
 }
 
-/// Reconcile completed model attempts from `conversations.db` into `token-usage-rust.jsonl`
-/// at startup so usage from a response that ended just before a crash is captured once without
-/// double-counting already-recorded facts (even across ledger compaction or reset).
+/// Recover durable attempt evidence at startup, including usage measured before
+/// a crash that prevented saving a response or appending its usage row.
 pub(crate) fn reconcile_startup(context: &RuntimeContext) -> Result<usize, String> {
     let after_seq = crate::ledger::LedgerStorage::read_reconcile_seq(context)?;
-    let completed = super::store::completed_attempts_after(context, after_seq)?;
-    if completed.is_empty() {
+    let attempts = super::store::attempt_usage_after(context, after_seq)?;
+    if attempts.is_empty() {
         return Ok(0);
     }
     let existing = crate::ledger::Ledger::load_all_for_runtime(context)?;
-    let candidates: Vec<crate::ledger::ReconcileCandidate> = completed
+    let candidates: Vec<crate::ledger::ReconcileCandidate> = attempts
         .iter()
         .map(|attempt| crate::ledger::ReconcileCandidate {
             attempt_id: attempt.attempt_id.clone(),
             key: attempt.conversation.clone(),
             model: redact_field(context, &attempt.model),
             ended_ms: attempt.ended_ms,
-            buckets: attempt
-                .usage
-                .as_ref()
-                .and_then(buckets)
+            buckets: Measurements::from_evidence(&attempt.usage)
+                .and_then(|counts| counts.buckets())
                 .as_ref()
                 .map(|u| crate::pricing::normalize_usage(Some(u))),
         })
         .collect();
     let missing = crate::ledger::plan_harness_reconciliation(&existing, &candidates);
     for idx in &missing {
-        let attempt = &completed[*idx];
+        let attempt = &attempts[*idx];
         let safe_route = redact_field(context, &attempt.route);
         let safe_model = redact_field(context, &attempt.model);
         let place = Place {
@@ -520,12 +596,12 @@ pub(crate) fn reconcile_startup(context: &RuntimeContext) -> Result<usize, Strin
             step: 0,
             retry: 0,
         };
-        let mut row = row_for_attempt(
+        let mut row = row_with_evidence(
             &place,
             &safe_route,
             &safe_model,
             TURN,
-            attempt.usage.as_ref(),
+            &attempt.usage,
             attempt.ended_ms,
             Some(&attempt.attempt_id),
         );
@@ -533,9 +609,9 @@ pub(crate) fn reconcile_startup(context: &RuntimeContext) -> Result<usize, Strin
             row["protocol"] = json!(protocol);
             row["prefix"] = json!(prefix);
         }
-        crate::ledger::append_record_for_runtime(context, &row)?;
+        crate::ledger::LedgerStorage::append_durable_for_runtime(context, &row)?;
     }
-    if let Some(max_seq) = completed.iter().map(|c| c.seq).max() {
+    if let Some(max_seq) = attempts.iter().map(|c| c.seq).max() {
         crate::ledger::LedgerStorage::advance_reconcile_seq(context, max_seq)?;
     }
     Ok(missing.len())
@@ -1132,6 +1208,24 @@ mod tests {
     }
 
     #[test]
+    fn harness_usage_h06_rejects_impossible_partial_counters() {
+        for wire in [
+            json!({"prompt_tokens": 8, "total_tokens": 10,
+                "completion_tokens_details": {"reasoning_tokens": 4}}),
+            json!({"completion_tokens": 3, "total_tokens": 10,
+                "prompt_tokens_details": {"cached_tokens": 5, "cache_creation_tokens": 3}}),
+        ] {
+            let parsed = parse(&wire).unwrap();
+            assert_eq!(evidence(Some(&parsed))["state"], "contradictory", "{wire}");
+            assert_eq!(buckets(&parsed), None, "impossible counts cannot enter billing");
+        }
+        let valid = parse(&json!({"prompt_tokens": 8, "total_tokens": 12,
+            "completion_tokens_details": {"reasoning_tokens": 4}})).unwrap();
+        assert_eq!(evidence(Some(&valid))["state"], "partial");
+        assert_eq!(buckets(&valid).unwrap()["cacheMiss"], 8);
+    }
+
+    #[test]
     fn harness_usage_rows_read_back_as_ledger_samples_once_per_place() {
         let reported = usage(json!({"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15}));
         let first = row(&place("group:1", 1000, 0, 0), "a", "model-a", TURN, Some(&reported), 2000);
@@ -1527,6 +1621,89 @@ mod tests {
         crate::ledger::LedgerStorage::reset(&fixture.context).unwrap();
         assert_eq!(reconcile_startup(&fixture.context).unwrap(), 0);
         assert_eq!(fixture.rows().len(), 0);
+    }
+
+    #[test]
+    fn harness_usage_h06_reconciles_durable_receipts_without_a_saved_answer() {
+        let fixture = Fixture::new("reconcile-receipts", json!({"model": "rec-model"}), 1);
+        let store = crate::harness::store::Store::open(&fixture.context).unwrap();
+        let conn = rusqlite::Connection::open(fixture.root.join("data/conversations.db")).unwrap();
+        for (index, (turn, id, outcome, has_usage)) in [
+            ("refused-turn", "refused-attempt", Some("refused"), true),
+            ("cancelled-turn", "cancelled-attempt", Some("cancelled"), true),
+            ("unknown-turn", "unknown-attempt", Some("unconfirmed"), false),
+            ("withdrawn-turn", "withdrawn-attempt", None, false),
+            ("native-turn", "native-attempt", None, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let conversation = format!("group:{index}");
+            conn.execute(
+                "INSERT INTO sessions(id,conversation,generation) VALUES(?1,?2,'g1')",
+                rusqlite::params![id, conversation],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO turns(id,session_id,conversation,profile,state,begun_ms)
+                 VALUES(?1,?2,?3,'chat','running',1000)",
+                rusqlite::params![turn, id, conversation],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO model_attempts(id,turn_id,model,endpoint,state,begun_ms)
+                 VALUES(?1,?2,'rec-model','http://127.0.0.1:1','running',1000)",
+                rusqlite::params![id, turn],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events(session_id,turn_id,attempt_id,kind,payload,created_ms)
+                 VALUES(?2,?1,?2,'model_attempt_started','{\"route\":\"route-rec\"}',1000)",
+                rusqlite::params![turn, id],
+            )
+            .unwrap();
+            if let Some(outcome) = outcome {
+                let measured = has_usage.then(|| usage(json!({"prompt_tokens": 7, "completion_tokens": 3})));
+                store.model_receipt(turn, id, outcome, measured.as_ref(), false).unwrap();
+            }
+            if id == "refused-attempt" {
+                store.fail_attempt(turn).unwrap();
+            }
+            if matches!(id, "native-attempt" | "withdrawn-attempt") {
+                conn.execute(
+                    "INSERT INTO events(session_id,turn_id,attempt_id,kind,payload,created_ms)
+                     VALUES(?2,?1,?2,'search_granted','null',1001)",
+                    rusqlite::params![turn, id],
+                )
+                .unwrap();
+            }
+            if id == "withdrawn-attempt" {
+                store.not_submitted(turn, id).unwrap();
+            }
+        }
+        drop(conn);
+        drop(store);
+
+        assert_eq!(reconcile_startup(&fixture.context).unwrap(), 4, "recover measured and unknown attempts");
+        assert_eq!(reconcile_startup(&fixture.context).unwrap(), 0, "reopen without repeating a charge");
+        let rows = fixture.rows();
+        assert_eq!(rows.len(), 4);
+        for (row, id) in rows.iter().zip(["refused-attempt", "cancelled-attempt", "unknown-attempt", "native-attempt"]) {
+            assert_eq!(row["route"], "route-rec");
+            assert_eq!(row["attemptId"], id);
+            if matches!(id, "unknown-attempt" | "native-attempt") {
+                assert!(row["b"].is_null());
+            } else {
+                assert_eq!(row["b"]["cacheMiss"], 7);
+                assert_eq!(row["b"]["output"], 3);
+            }
+        }
+        let ledger = Ledger::load_all_for_runtime(&fixture.context).unwrap();
+        let summary = ledger.request_summary(&fixture.context, &Default::default()).unwrap();
+        assert_eq!(summary["hostedSearch"]["possibleCharge"], 1);
+        crate::ledger::LedgerStorage::reset(&fixture.context).unwrap();
+        assert_eq!(reconcile_startup(&fixture.context).unwrap(), 0, "reset keeps the cursor");
+        assert!(fixture.rows().is_empty());
     }
 
     #[test]

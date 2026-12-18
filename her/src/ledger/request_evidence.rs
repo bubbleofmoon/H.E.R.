@@ -1,47 +1,13 @@
 //! Nullable measurements for retained physical requests. They never change legacy billing samples.
 
 use crate::harness::store::{request_evidence_links, unadopted_preparations, RequestEvidenceLink};
-use crate::pricing::{cost_of, rates_at, Buckets, PriceTable};
+use crate::harness::usage::{Measurements, ENGINE};
+use crate::pricing::PriceTable;
 use crate::runtime::RuntimeContext;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{hash_map::Entry, HashMap};
 
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Measurements {
-    input: Option<u64>,
-    output: Option<u64>,
-    total: Option<u64>,
-    cached_input: Option<u64>,
-    cache_write: Option<u64>,
-    reasoning: Option<u64>,
-}
-
 impl Measurements {
-    fn consistent(&self) -> bool {
-        let Some(classified) = self
-            .cached_input
-            .unwrap_or(0)
-            .checked_add(self.cache_write.unwrap_or(0))
-        else {
-            return false;
-        };
-        let Some(total_known) = self
-            .input
-            .unwrap_or(0)
-            .checked_add(self.output.unwrap_or(0))
-        else {
-            return false;
-        };
-        !self.input.is_some_and(|n| classified > n)
-            && !self.output.is_some_and(|n| self.reasoning.unwrap_or(0) > n)
-            && !self.total.is_some_and(|n| {
-                total_known > n
-                    || (self.input.is_some() && self.output.is_some() && total_known != n)
-            })
-    }
-
     fn merge(&mut self, next: Self) -> bool {
         fn unite<T: Eq>(a: &mut Option<T>, b: Option<T>) -> bool {
             if a.is_none() {
@@ -60,46 +26,6 @@ impl Measurements {
             && self.consistent()
     }
 
-    fn price(&self, model: &str, at: i64, table: &PriceTable) -> Option<f64> {
-        let input = self.input?;
-        let output = self.output?;
-        if at <= 0 {
-            return None;
-        }
-        let rates = rates_at(model, at, table);
-        if rates.estimated {
-            return None;
-        }
-        // An unspecified bucket can be priced when it cannot change the total.
-        let hits = match self.cached_input {
-            Some(count) => count,
-            None if input == self.cache_write.unwrap_or(0)
-                || (rates.cache_hit == rates.cache_miss
-                    && (self.cache_write.is_some() || rates.cache_hit == rates.cache_write)) =>
-            {
-                0
-            }
-            None => return None,
-        };
-        let writes = match self.cache_write {
-            Some(count) => count,
-            None if input == hits || rates.cache_write == rates.cache_miss => 0,
-            None => return None,
-        };
-        let miss = input.checked_sub(hits)?.checked_sub(writes)?;
-        let price = cost_of(
-            &Buckets {
-                cache_hit: hits as f64,
-                cache_miss: miss as f64,
-                cache_write: writes as f64,
-                output: output as f64,
-                reasoning: 0.0,
-            },
-            &rates,
-        )
-        .total;
-        price.is_finite().then_some(price)
-    }
 }
 
 struct Receipt {
@@ -116,13 +42,12 @@ struct Receipt {
 
 impl Receipt {
     fn read(row: &Value) -> Option<Self> {
-        let usage = row.get("usage")?.as_object()?;
-        if row["engine"] != crate::harness::usage::ENGINE {
+        let usage = row.get("usage").filter(|usage| usage.is_object())?;
+        if row["engine"] != ENGINE {
             return None;
         }
-        let decoded = serde_json::from_value::<Measurements>(row["usage"].clone()).ok();
-        let contradictory = usage.get("state").and_then(Value::as_str) == Some("contradictory")
-            || !decoded.as_ref().is_some_and(Measurements::consistent);
+        let decoded = Measurements::from_evidence(usage);
+        let contradictory = decoded.is_none();
         Some(Self {
             at: row
                 .pointer("/requestMeta/at")
@@ -149,11 +74,7 @@ impl Receipt {
                 .as_str()
                 .filter(|p| crate::harness::usage::is_request_prefix(p))
                 .map(str::to_owned),
-            counts: if contradictory {
-                Measurements::default()
-            } else {
-                decoded.unwrap_or_default()
-            },
+            counts: decoded.unwrap_or_default(),
             contradictory,
             paid: row["k"] == "turn" && row["b"].is_object(),
         })
@@ -306,7 +227,8 @@ impl Requests {
             let u = &r.counts;
             let cost = (!r.contradictory)
                 .then(|| u.price(&r.model, r.at, table))
-                .flatten();
+                .flatten()
+                .map(|(_, cost)| cost.total);
             let accumulate = |total: Option<f64>| {
                 total
                     .zip(cost)
@@ -422,5 +344,23 @@ impl Requests {
 fn add(sum: &mut Option<u64>, value: Option<u64>) {
     if let Some(n) = value {
         *sum = Some(sum.unwrap_or(0).saturating_add(n));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_usage_h06_merged_receipts_cannot_cross_the_reported_total() {
+        let mut requests = Requests::default();
+        for usage in [json!({"input": 8, "total": 10}), json!({"reasoning": 4})] {
+            assert!(requests.ingest(&json!({
+                "k":"request", "engine":"harness", "attemptId":"sample-attempt", "usage":usage
+            })));
+        }
+        let mut merged = json!({});
+        requests.attach("sample-attempt", &mut merged);
+        assert_eq!(merged["usage"], json!({"state":"contradictory"}));
     }
 }

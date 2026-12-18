@@ -593,6 +593,9 @@ export const ModelRoutesTab: React.FC = () => {
 
   const handleClearSecret = (item: SettingItemView) => {
     if (secretBusyKey !== null) return;
+    const expectedRevision = Object.hasOwn(secretDraftRevisions.current, item.key)
+      ? secretDraftRevisions.current[item.key]
+      : item.editRevision;
     openConfirm({
       title: `确认清空凭据 ${item.key}？`,
       description: '清空后该外部端点凭据将恢复为未设置状态，对应工具可能暂停服务。',
@@ -601,7 +604,7 @@ export const ModelRoutesTab: React.FC = () => {
       onConfirm: async () => {
         setSecretBusyKey(item.key);
         try {
-          await resetSetting(item.key, Boolean(item.confirm), item.editRevision);
+          await resetSetting(item.key, Boolean(item.confirm), expectedRevision);
           if (!mountedRef.current) return;
           delete secretDraftRevisions.current[item.key];
           setSecretDrafts((prev) => {

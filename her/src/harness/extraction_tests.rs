@@ -234,6 +234,7 @@ async fn extraction_four_limits_restart_on_the_exact_uncovered_round_for_both_re
                 .unwrap();
             assert_eq!(reopened.through, positions[1]);
             assert_eq!(reopened.rounds[0].through, positions[2]);
+            rig.resume_after_failed_reading();
         }
         assert_eq!(rig.prepare(), Ok(true), "slice {slice}");
         let seen = rig.summaries();
@@ -368,6 +369,7 @@ async fn extraction_valid_memory_survives_invalid_summary_and_does_not_run_twice
     let initial = rig.memory_cursor("msg").unwrap();
     assert_eq!(initial.through, 1);
     assert!(rig.events("checkpoint").is_empty());
+    rig.resume_after_failed_reading();
     assert_eq!(rig.prepare(), Ok(true));
     assert_eq!(rig.summaries()[1].0, SUMMARY_PROMPT);
     rig.turn("later", "continue", answer("ok", 2)).await;
@@ -462,6 +464,7 @@ async fn extraction_keeps_fresh_digest_work_when_a_prior_only_anchor_changes() {
             );
             assert_eq!(rig.memory_cursor("msg").unwrap().through, 2);
             assert_eq!((fresh_receipts, notes), (1, 1));
+            rig.resume_after_failed_reading();
             assert_eq!(rig.prepare(), Ok(true));
             assert_eq!(rig.summaries()[2].0, SUMMARY_PROMPT);
             rig.digest();
@@ -789,6 +792,57 @@ async fn extraction_one_wire_charge_for_a_shared_success_and_no_coverage_for_a_t
             1
         );
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn extraction_failed_scheduled_attempt_keeps_the_minimum_interval_without_coverage() {
+    for mode in ["refused", "malformed", "missing"] {
+        let mut rig = rig(mode, rotating(json!({})), move |n| {
+            if n > 1 {
+                return Ok(json!({"memory":complete(&[1])}).to_string());
+            }
+            match mode {
+                "refused" => Err(ModelError("refusal")),
+                "malformed" => Ok("{".into()),
+                _ => Ok("{}".into()),
+            }
+        }).await;
+        rig.sharing();
+        rig.cfg["memory"]["autoFlush"]["minIntervalMinutes"] = json!(60);
+        rig.save_config();
+        rig.history_row(KEY, 1, "one admissible original");
+        assert!(matches!(rig.run_digest(), crate::task_runs::Finish::Failed { .. }), "{mode}");
+        rig.digest();
+        assert_eq!(rig.summaries().len(), 1, "retried {mode} before the interval");
+        let cursor = rig.memory_cursor("msg").unwrap();
+        assert_eq!(cursor.through, 0);
+        assert_eq!(cursor.digested_at, 0);
+        assert!(cursor.failed_at > 0);
+        rig.cfg["memory"]["autoFlush"]["minIntervalMinutes"] = json!(0);
+        rig.save_config();
+        rig.digest();
+        assert_eq!(rig.summaries().len(), 2);
+        assert_eq!(rig.memory_cursor("msg").unwrap().through, 1);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn extraction_scheduled_digest_respects_checkpoint_cooldown_without_losing_its_own_work() {
+    let mut rig = rig("joint-cooldown", rotating(json!({})), |n| {
+        if n == 1 {
+            return Err(ModelError("timeout"));
+        }
+        Ok(json!({"summary":"ready", "memory":complete(&[1])}).to_string())
+    }).await;
+    rig.sharing();
+    rig.slice(1, "original for digest");
+    rig.sleep(10);
+    assert_eq!(rig.prepare(), Err(crate::digest::DigestError::Model("timeout")));
+    rig.digest();
+    let calls = rig.summaries();
+    assert_eq!(calls.len(), 2);
+    assert!(!calls[1].1.contains("【仅整理这些原话】"), "retried the same checkpoint from scheduled Digest");
+    assert_eq!(rig.memory_cursor("msg").unwrap().through, 1);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1436,6 +1490,210 @@ async fn extraction_reply_context_never_revives_a_temporary_or_disabled_turn() {
     );
     // Working continuity and durable delivery evidence remain available.
     assert_eq!(rig.events("assistant").len(), 3);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn extraction_after_restore_denies_replies_from_retired_originals() {
+    let mut rig = rig("restore-reply-provenance", rotating(json!({})), |_| unreachable!()).await;
+    rig.sharing();
+    rig.cfg["allow"] = json!({"private":[8808]});
+    rig.save_config();
+    rig.history_row(KEY, 1, "first original");
+    drop(crate::memory::open_for_runtime(&rig.context).unwrap());
+    let archive = crate::backup::create(&rig.context, &|| Ok(())).unwrap();
+    let old = rig.history_row(KEY, 2, "cleared original");
+    rig.reset(true);
+    crate::restore::restore_fixture(&rig.context, &archive);
+    rig.renew_generation();
+    let fresh = rig.history_row(KEY, 3, "fresh original");
+    std::fs::write(rig.root.join("data/mode.json"), r#"{"mode":"chatonly"}"#).unwrap();
+    let grant = crate::social_state::capture_admission(&rig.context, KEY).unwrap();
+    assert!(grant.learning_revision.is_some());
+    let store = store::Store::open(&rig.context).unwrap();
+    for (row, text) in [(old, "reply to retired original"), (fresh, "fresh reply")] {
+        let recorder = crate::turn_ledger::Recorder::begin(
+            &rig.context,
+            KEY,
+            "harness",
+            "chat",
+            &rig.generation,
+            &[row["inboundKey"].as_str().unwrap().to_owned()],
+            None,
+        )
+        .unwrap();
+        let request = rig.request(&recorder.id, "question");
+        let delivery = TurnDelivery {
+            recorder: Some(recorder),
+            inbound_learning_revision: grant.learning_revision,
+            ..Default::default()
+        };
+        store
+            .admit_with_briefing(&request, &mut request.user_message(), None, Some(&delivery))
+            .unwrap();
+        store.start_test_attempt(&request).unwrap();
+        store
+            .finish(
+                &request.id,
+                &Status::Completed(text.into()),
+                Some(&Event::Assistant {
+                    text: text.into(),
+                    message: ChatMessage::assistant(text),
+                    raw: json!({}),
+                }),
+            )
+            .unwrap();
+    }
+    let replies = store::reply_page(&rig.context, KEY, (0, 0), Some(&rig.generation), 10).unwrap();
+    assert_eq!(
+        replies.iter().map(|row| row.2.as_str()).collect::<Vec<_>>(),
+        ["fresh reply"],
+        "a reply inherited learning permission from a retired original"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn extraction_after_restore_keeps_cleared_anchorless_replies_out_of_shared_digest() {
+    let mut rig = rig("restore-shared-reply", rotating(json!({})), |_| unreachable!()).await;
+    rig.sharing();
+    let cleared = rig.history_seed("anchorless", json!({"messages":[]}));
+    drop(crate::memory::open_for_runtime(&rig.context).unwrap());
+    let archive = crate::backup::create(&rig.context, &|| Ok(())).unwrap();
+    rig.reset(true);
+    crate::restore::restore_fixture(&rig.context, &archive);
+    rig.renew_generation();
+    rig.slice(1, "newly eligible original");
+    rig.slice(2, "another eligible original");
+    rig.sleep(10);
+
+    let binding = store::extraction::Binding::current(&rig.context, &rig.cfg, KEY).unwrap();
+    let plan = crate::harness::handover::Plan::capture(
+        &rig.context,
+        &rig.cfg,
+        KEY,
+        &binding,
+        true,
+        &|| false,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(plan.text.contains("newly eligible original"));
+    assert!(plan.replies.contains(&cleared));
+    assert!(
+        !plan.scoped,
+        "a checkpoint with a cleared anchorless reply may enter shared Digest"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn extraction_shared_learning_omits_a_restored_checkpoint_summary() {
+    const ARCHIVED: &str = "archived reply detail";
+    let mut rig = rig("restored-summary", rotating(json!({})), |call| {
+        Ok(match call {
+            1 => ARCHIVED.to_string(),
+            2 => "working continuation".into(),
+            3 => json!({"memory":complete(&[1])}).to_string(),
+            _ => panic!("unexpected submission"),
+        })
+    })
+    .await;
+    rig.sharing();
+    rig.turn("summarized-reply", &"山".repeat(5_000), answer(ARCHIVED, 30_000))
+        .await;
+    rig.sleep(10);
+    assert_eq!(rig.prepare(), Ok(true));
+    // Adopt without adding an assistant reply to the fresh tail. Only
+    // the inherited summary now carries the pre-Clear reply.
+    {
+        let store = store::Store::open(&rig.context).unwrap();
+        let request = rig.request("adopt-archived-summary", "continue");
+        store.admit(&request).unwrap();
+        store.finish(
+            &request.id, &Status::Failed("fixture ended after adoption".into()), None,
+        ).unwrap();
+    }
+    let checkpoints = rig.events("checkpoint");
+    assert_eq!(checkpoints.len(), 1);
+    assert_eq!(checkpoints[0]["summary"], ARCHIVED);
+    drop(crate::memory::open_for_runtime(&rig.context).unwrap());
+    let archive = crate::backup::create(&rig.context, &|| Ok(())).unwrap();
+
+    rig.reset(true);
+    crate::restore::restore_fixture(&rig.context, &archive);
+    rig.renew_generation();
+    let working = store::Store::history_for_extraction(&rig.context, KEY, &rig.generation)
+        .unwrap()
+        .unwrap();
+    assert_eq!(working.summary.as_deref(), Some(ARCHIVED));
+    assert!(working.rounds.is_empty());
+    rig.slice(1, "new eligible detail");
+    rig.sleep(10);
+    let prepared = rig.prepare();
+    let seen = rig.summaries();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1].1.contains("new eligible detail"));
+    assert!(seen[1].1.contains(ARCHIVED));
+    assert_eq!(
+        seen[1].0,
+        SUMMARY_PROMPT,
+        "shared extraction replayed a cleared reply through the restored summary"
+    );
+    assert_eq!(prepared, Ok(true));
+    rig.digest();
+    let seen = rig.summaries();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[2].1.contains("new eligible detail"));
+    assert!(
+        !seen[2].1.contains(ARCHIVED),
+        "the standalone Digest read the restored working summary"
+    );
+    assert_eq!(rig.memory_cursor("msg").unwrap().through, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn extraction_shared_learning_fences_denied_and_stale_chat_replies() {
+    let mut rig = rig("stale-shared-replies", rotating(json!({})), |_| unreachable!()).await;
+    rig.sharing();
+    std::fs::write(rig.root.join("data/mode.json"), r#"{"mode":"chatonly"}"#).unwrap();
+    rig.turn("later-revoked", "older question", answer("stale reply", 3))
+        .await;
+    let temporary = |value| {
+        crate::settings::apply_conversation(
+            &rig.context,
+            KEY,
+            "conversation.temporary",
+            &json!(value),
+            "fixture",
+            "console",
+        )
+        .unwrap();
+    };
+    temporary(true);
+    rig.turn("never-permitted", "temporary question", answer("denied reply", 3))
+        .await;
+    temporary(false);
+    let replies = store::reply_page(&rig.context, KEY, (0, 0), Some(&rig.generation), 10).unwrap();
+    assert!(replies.is_empty());
+
+    std::fs::write(rig.root.join("data/mode.json"), r#"{"mode":"mimic"}"#).unwrap();
+    rig.slice(1, "fresh eligible original");
+    rig.sleep(10);
+    let binding = store::extraction::Binding::current(&rig.context, &rig.cfg, KEY).unwrap();
+    let plan = crate::harness::handover::Plan::capture(
+        &rig.context,
+        &rig.cfg,
+        KEY,
+        &binding,
+        true,
+        &|| false,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(plan.text.contains("fresh eligible original"));
+    assert!(plan.text.contains("stale reply") && plan.text.contains("denied reply"));
+    assert!(
+        !plan.scoped,
+        "a checkpoint with stale or denied Chat replies may enter shared Digest"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

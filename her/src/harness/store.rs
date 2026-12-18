@@ -1278,13 +1278,19 @@ impl Store {
             let (facts, gap) = window
                 .facts(tx, &session, through)
                 .map_err(|_| STORAGE_ERROR)?;
+            // Only the retained turns can contribute metadata to this replay.
+            // Pending hit recovery has its own independent scan.
+            let retained = serde_json::to_string(
+                &facts.iter().map(|fact| &fact.1).collect::<std::collections::BTreeSet<_>>(),
+            ).map_err(|_| STORAGE_ERROR)?;
             let mut confirmed_stmt = tx
-                .prepare("SELECT turn_id, payload FROM events WHERE session_id=?1 AND kind='wake_briefing_confirmed'")
+                .prepare("SELECT turn_id, payload FROM json_each(?2) AS page CROSS JOIN events
+                    WHERE turn_id=page.value AND session_id=?1 AND kind='wake_briefing_confirmed' ORDER BY seq")
                 .map_err(|_| STORAGE_ERROR)?;
             let mut confirmed_turns: std::collections::HashMap<String, (Vec<i64>, Option<String>)> =
                 std::collections::HashMap::new();
             for row in confirmed_stmt
-                .query_map([&session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .query_map(params![session, retained], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                 .map_err(|_| STORAGE_ERROR)?
             {
                 let (t_id, p_str) = row.map_err(|_| STORAGE_ERROR)?;
@@ -1309,11 +1315,12 @@ impl Store {
                     json_extract(payload,'$.pending.sections.shared_history'),
                     json_extract(payload,'$.installed.sections.impressions'),
                     json_extract(payload,'$.installed.sections.shared_history')
-                    FROM events WHERE session_id=?1 AND seq>?2 AND kind='wake_briefing' ORDER BY seq")
+                    FROM json_each(?3) AS page CROSS JOIN events
+                    WHERE turn_id=page.value AND session_id=?1 AND seq>?2 AND kind='wake_briefing' ORDER BY seq")
                 .map_err(|_| STORAGE_ERROR)?;
             let mut wb_turns = std::collections::HashMap::new();
             let receipts = wb_stmt
-                .query_map(params![session, through], |r| {
+                .query_map(params![session, through, retained], |r| {
                     let revisions = |i| -> rusqlite::Result<[Option<String>; 2]> {
                         Ok([r.get(i)?, r.get(i + 1)?])
                     };
@@ -1344,10 +1351,11 @@ impl Store {
             }
             drop(wb_stmt);
             let mut legacy_stmt = tx
-                .prepare("SELECT DISTINCT turn_id FROM events WHERE session_id=?1 AND kind='assistant'")
+                .prepare("SELECT DISTINCT turn_id FROM json_each(?2) AS page CROSS JOIN events
+                    WHERE turn_id=page.value AND session_id=?1 AND kind='assistant'")
                 .map_err(|_| STORAGE_ERROR)?;
             let legacy_confirmed: std::collections::HashSet<String> = legacy_stmt
-                .query_map([&session], |r| r.get::<_, String>(0))
+                .query_map(params![session, retained], |r| r.get::<_, String>(0))
                 .map_err(|_| STORAGE_ERROR)?
                 .collect::<Result<_, _>>()
                 .map_err(|_| STORAGE_ERROR)?;
@@ -1478,7 +1486,8 @@ impl Store {
     ) -> Result<History, String> {
         let now = crate::parity_clock::now_ms();
         let known = record_credentials(&self.context)?;
-        let reply_revision = request.tools.admitted_mode()
+        let admitted_mode = request.tools.admitted_mode();
+        let reply_revision = admitted_mode
             .filter(|mode| *mode != crate::config::Mode::Mimic)
             .and_then(|mode| reply_learning_revision(&self.context, &request.conversation, mode))
             .filter(|revision| delivery.is_none_or(|d| {
@@ -1541,6 +1550,7 @@ impl Store {
             None,
             "turn_admitted",
             json!({"generation":request.generation,"profile":request.profile,"tools":request.tools.definitions(),
+                "admittedMimic":admitted_mode.map(|mode| mode == crate::config::Mode::Mimic),
                 "replyLearningRevision":reply_revision,
                 "limits":{"imageInput":request.limits.image_input,"toolResultChars":request.limits.tool_result_chars,
                     "deadlineMs":deadline}}),
@@ -2078,7 +2088,12 @@ impl Store {
             terminal["lastFact"] = Value::Null;
         }
         if let Some(reason) = reason {
-            terminal["reason"] = json!(reason);
+            if reason == "route-exhausted" {
+                terminal["providerCause"] = terminal["cause"].take();
+                terminal["cause"] = json!(reason);
+            } else {
+                terminal["reason"] = json!(reason);
+            }
         }
         append(
             &known,
@@ -2538,25 +2553,17 @@ fn reply_learning_revision(
 /// A delayed turn can start after temporary mode has ended. Bind the reply
 /// to the eligibility of its original incoming messages in this transaction.
 fn reply_sources_permitted(tx: &Transaction<'_>, request: &TurnRequest) -> rusqlite::Result<bool> {
-    let excluded: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='digest_excluded')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !excluded {
-        return Ok(true);
-    }
+    let condition = verbatim::excluded_original_sql(tx, "r.seq")?;
     let mut inbound = tx.prepare_cached(
         "SELECT i.value FROM turn_ledger_turns t, json_each(t.inbound) i WHERE t.id=?1 AND t.key=?2",
     )?;
     let keys = inbound.query_map(params![request.id, request.conversation], |row| {
         row.get::<_, String>(0)
     })?;
-    let mut denied = tx.prepare_cached(
+    let mut denied = tx.prepare_cached(&format!(
         "SELECT EXISTS(SELECT 1 FROM verbatim_receipts r
-         JOIN digest_excluded x ON x.conversation=r.conversation AND x.seq=r.seq
-         WHERE r.conversation=?1 AND r.identity=?2)",
-    )?;
+         WHERE r.conversation=?1 AND r.identity=?2 AND (r.seq=0 OR {condition}))",
+    ))?;
     for key in keys {
         let identity = verbatim::inbound_receipt(&key?);
         if denied.query_row(params![request.conversation, identity], |row| {
@@ -2566,6 +2573,23 @@ fn reply_sources_permitted(tx: &Transaction<'_>, request: &TurnRequest) -> rusql
         }
     }
     Ok(true)
+}
+
+/// The caller binds the conversation at ?1 and aliases its reply event as e.
+/// In a shared Checkpoint, Mimic still uses its original anchors for consent.
+pub(super) fn denied_reply_grant_sql(revision: &str, allow_mimic: bool) -> String {
+    let mimic = if allow_mimic {
+        // Legacy admissions prove their participation mode through the ledger.
+        "AND coalesce(json_extract(a.payload,'$.admittedMimic'), EXISTS(
+            SELECT 1 FROM turn_ledger_turns l WHERE l.id=e.turn_id AND l.key=?1
+              AND l.reserved2=1)) IS NOT 1"
+    } else {
+        ""
+    };
+    format!(
+        "EXISTS(SELECT 1 FROM events a WHERE a.turn_id=e.turn_id AND a.kind='turn_admitted'
+          AND json_extract(a.payload,'$.replyLearningRevision') IS NOT {revision} {mimic})"
+    )
 }
 
 /// Only this generation's completed, post-Clear replies can accompany
@@ -2584,32 +2608,31 @@ pub(crate) fn reply_page(
     let Some(revision) = reply_learning_revision(context, conversation, mode) else {
         return Ok(Vec::new());
     };
-    let floor = if version >= 4 {
-        conn.query_row(
-            "SELECT event_floor FROM verbatim_state WHERE conversation=?1",
-            [conversation],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()
-        .map_err(|_| STORAGE_ERROR)?
-        .unwrap_or_default()
+    let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
+    let cleared = if version >= 4 {
+        verbatim::cleared_reply_sql(&tx).map_err(|_| STORAGE_ERROR)?
     } else {
-        0
+        String::from("e.seq<=0")
     };
-    let mut stmt = conn
-        .prepare(
+    let denied = denied_reply_grant_sql("?6", false);
+    let mut stmt = tx
+        .prepare(&format!(
             "SELECT e.created_ms,e.seq,e.payload FROM events e
         JOIN turns t ON e.turn_id=t.id JOIN sessions s ON s.id=e.session_id
         WHERE t.conversation=?1 AND s.conversation=?1 AND t.state='completed' AND e.kind='assistant'
-          AND (e.created_ms>?2 OR (e.created_ms=?2 AND e.seq>?3)) AND e.seq>?4
-          AND (?5 IS NULL OR (s.generation=?5 AND NOT EXISTS(SELECT 1 FROM events w
+          AND (e.created_ms>?2 OR (e.created_ms=?2 AND e.seq>?3)) AND NOT ({cleared})
+          AND (?4 IS NULL OR (s.generation=?4 AND NOT EXISTS(SELECT 1 FROM events w
              WHERE w.session_id=e.session_id AND w.turn_id=e.turn_id AND w.kind='wake_briefing')))
-          AND NOT EXISTS(SELECT 1 FROM events a WHERE a.turn_id=e.turn_id
-            AND a.kind='turn_admitted'
-            AND json_extract(a.payload,'$.replyLearningRevision') IS NOT ?7)
-        ORDER BY e.created_ms,e.seq LIMIT ?6").map_err(|_|STORAGE_ERROR)?;
-    let rows=stmt.query_map(params![conversation,after.0,after.1,floor,generation,limit,revision],
-        |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?))).map_err(|_|STORAGE_ERROR)?;
+          AND NOT {denied}
+        ORDER BY e.created_ms,e.seq LIMIT ?5"
+        ))
+        .map_err(|_| STORAGE_ERROR)?;
+    let rows = stmt
+        .query_map(
+            params![conversation, after.0, after.1, generation, limit, revision],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+        )
+        .map_err(|_| STORAGE_ERROR)?;
     let mut out = Vec::new();
     for row in rows {
         let (at, seq, payload) = row.map_err(|_| STORAGE_ERROR)?;
@@ -2736,11 +2759,10 @@ fn inspector_usage(
     receipt["cost"] = Value::Null;
     if let Some(buckets) = usage.as_ref().and_then(super::usage::buckets) {
         let normalized = crate::pricing::normalize_usage(Some(&buckets));
-        let (rates, cost) = crate::pricing::price_usage(&normalized, model, at, prices);
         receipt["tokens"] = json!(normalized.total());
         receipt["buckets"] = buckets;
-        if !rates.estimated && receipt["state"] == "reported"
-            && (receipt["input"] == 0 || !receipt["cachedInput"].is_null())
+        if let Some((rates, cost)) = super::usage::Measurements::from_evidence(&receipt)
+            .and_then(|counts| counts.price(model, at, prices))
         {
             receipt["cost"] = json!(cost.total);
             receipt["currency"] = json!(rates.currency);
@@ -2795,40 +2817,49 @@ fn attempt_route(model: String, started: &str) -> String {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct CompletedAttemptRecord {
+pub(crate) struct AttemptUsageRecord {
     pub seq: i64,
     pub attempt_id: String,
     pub conversation: String,
     pub model: String,
     pub route: String,
     pub ended_ms: i64,
-    pub usage: Option<genai::chat::Usage>,
+    pub usage: Value,
     pub request: Option<(super::routes::Protocol, String)>,
 }
 
-/// Completed model attempts committed after `after_seq` (`events.seq` of `model_attempt_ended`)
-/// that carry a saved response, for startup usage-ledger crash reconciliation. Never creates or
-/// migrates `conversations.db`.
-pub(crate) fn completed_attempts_after(
+/// Read the model receipt, legacy saved response, or unresolved Native grant
+/// for each attempt above the usage ledger's event cursor. Withdrawn attempts
+/// are excluded. This reader never creates or migrates `conversations.db`.
+pub(crate) fn attempt_usage_after(
     context: &RuntimeContext,
     after_seq: i64,
-) -> Result<Vec<CompletedAttemptRecord>, String> {
+) -> Result<Vec<AttemptUsageRecord>, String> {
     let Some(conn) = switch_reader(context)? else {
         return Ok(Vec::new());
     };
     let mut stmt = conn
         .prepare(
-            "SELECT e.seq, a.id, s.conversation, a.model, a.ended_ms, a.begun_ms, a.response,
+            "SELECT e.seq, a.id, s.conversation, a.model, e.kind,
+                CASE WHEN e.kind='model_attempt_ended' THEN coalesce(a.ended_ms, a.begun_ms)
+                     ELSE e.created_ms END,
+                CASE e.kind WHEN 'model_receipt' THEN e.payload
+                            WHEN 'model_attempt_ended' THEN a.response END,
                 (SELECT es.payload FROM events es
-                 WHERE es.attempt_id = a.id AND es.kind = 'model_attempt_started'
+                 WHERE es.turn_id=e.turn_id AND es.attempt_id=a.id AND es.kind='model_attempt_started'
                  ORDER BY es.seq DESC LIMIT 1) AS started_payload
              FROM events e
              JOIN model_attempts a ON a.id = e.attempt_id
              JOIN sessions s ON s.id = e.session_id
-             WHERE e.kind = 'model_attempt_ended'
-               AND a.state = 'completed'
-               AND a.response IS NOT NULL
-               AND e.seq > ?1
+             WHERE e.seq > ?1
+               AND NOT EXISTS (SELECT 1 FROM events w WHERE w.turn_id=e.turn_id
+                   AND w.attempt_id=a.id AND w.kind='model_not_submitted')
+               AND (e.kind='model_receipt' OR (
+                   ((e.kind='model_attempt_ended' AND a.state='completed' AND a.response IS NOT NULL)
+                    OR (e.kind='search_granted' AND (a.state!='completed' OR a.response IS NULL)))
+                   AND NOT EXISTS (SELECT 1 FROM events r WHERE r.turn_id=e.turn_id
+                       AND r.attempt_id=a.id AND r.kind='model_receipt')
+               ))
              ORDER BY e.seq ASC",
         )
         .map_err(|_| STORAGE_ERROR)?;
@@ -2839,9 +2870,9 @@ pub(crate) fn completed_attempts_after(
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
-                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, String>(4)?,
                 r.get::<_, i64>(5)?,
-                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<String>>(7)?,
             ))
         })
@@ -2849,11 +2880,21 @@ pub(crate) fn completed_attempts_after(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| STORAGE_ERROR)?;
     let mut out = Vec::with_capacity(rows.len());
-    for (seq, attempt_id, conversation, model, ended_ms, begun_ms, response_raw, started) in rows {
-        let Ok(response) = serde_json::from_str::<Value>(&response_raw) else {
-            continue;
+    for (seq, attempt_id, conversation, model, kind, ended_ms, payload, started) in rows {
+        let usage = match (kind.as_str(), payload.as_deref()) {
+            ("model_receipt", Some(receipt)) => {
+                let receipt: Value = serde_json::from_str(receipt).map_err(|_| STORAGE_ERROR)?;
+                receipt.get("usage").cloned().ok_or(STORAGE_ERROR)?
+            }
+            ("model_attempt_ended", Some(response)) => {
+                let Ok(response) = serde_json::from_str::<Value>(response) else {
+                    continue;
+                };
+                let reported = response.get("captured_usage").and_then(super::usage::parse);
+                super::usage::evidence(reported.as_ref())
+            }
+            _ => super::usage::evidence(None),
         };
-        let usage = response.get("captured_usage").and_then(super::usage::parse);
         let request = started.as_ref().and_then(|entry| {
             let metadata: Value = serde_json::from_str(entry).ok()?;
             let protocol = serde_json::from_value(metadata.get("protocol")?.clone()).ok()?;
@@ -2864,13 +2905,13 @@ pub(crate) fn completed_attempts_after(
             Some((protocol, prefix.to_owned()))
         });
         let route = attempt_route(model.clone(), started.as_deref().unwrap_or(""));
-        out.push(CompletedAttemptRecord {
+        out.push(AttemptUsageRecord {
             seq,
             attempt_id,
             conversation,
             model,
             route,
-            ended_ms: ended_ms.unwrap_or(begun_ms),
+            ended_ms,
             usage,
             request,
         });
@@ -2878,8 +2919,8 @@ pub(crate) fn completed_attempts_after(
     Ok(out)
 }
 
-/// Highest `events.seq` among `model_attempt_ended` events (all events when `attempt_ids` is
-/// `None`, or those matching `attempt_ids` when `Some`). Returns `0` when no database exists.
+/// Highest `events.seq` that can serve as a usage-reconciliation cursor.
+/// Covers all attempts when `attempt_ids` is `None`. No database returns `0`.
 pub(crate) fn max_attempt_event_seq(
     context: &RuntimeContext,
     attempt_ids: Option<&[String]>,
@@ -2890,7 +2931,8 @@ pub(crate) fn max_attempt_event_seq(
     match attempt_ids {
         None => conn
             .query_row(
-                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE kind = 'model_attempt_ended'",
+                "SELECT COALESCE(MAX(seq), 0) FROM events
+                 WHERE kind IN ('model_receipt','model_attempt_ended','search_granted')",
                 [],
                 |r| r.get(0),
             )
@@ -2902,7 +2944,8 @@ pub(crate) fn max_attempt_event_seq(
                 let placeholders = vec!["?"; chunk.len()].join(",");
                 let sql = format!(
                     "SELECT COALESCE(MAX(seq), 0) FROM events
-                     WHERE kind = 'model_attempt_ended' AND attempt_id IN ({placeholders})"
+                     WHERE kind IN ('model_receipt','model_attempt_ended','search_granted')
+                       AND attempt_id IN ({placeholders})"
                 );
                 let seq: i64 = conn
                     .query_row(&sql, rusqlite::params_from_iter(chunk.iter()), |r| r.get(0))
@@ -2920,6 +2963,21 @@ mod tests {
     use crate::harness::{Limits, ModelRoute, Tools};
     use crate::runtime::tests::runtime_fixture;
     use genai::chat::{Binary, BinarySource, ContentPart};
+
+    #[test]
+    fn harness_usage_h06_inspector_withholds_cost_for_unknown_billing_buckets() {
+        let raw = json!({"captured_usage": {"input_tokens": 8, "output_tokens": 2,
+            "input_tokens_details": {"cached_tokens": 3}}});
+        let model = "deepseek-flash";
+        let prices = crate::pricing::resolve(Some(&json!({
+            "models": {"deepseek-flash": {"off": {"cacheMiss": 2, "cacheWrite": 4}}}
+        })));
+        let receipt = inspector_usage(&raw, Some(model), 1000, &prices).unwrap();
+        assert!(receipt["cost"].is_null(), "unknown cache writes can change the charge");
+        assert_eq!(receipt["tokens"].as_f64(), Some(10.0));
+        let equal = inspector_usage(&raw, Some(model), 1000, &crate::pricing::PriceTable::default()).unwrap();
+        assert!(equal["cost"].as_f64().is_some());
+    }
 
     #[test]
     fn ticket219_core_harness_records_mask_stored_credentials() {

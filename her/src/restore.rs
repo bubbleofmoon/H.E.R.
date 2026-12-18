@@ -2035,6 +2035,9 @@ fn queue_inner(
 }
 
 #[cfg(test)]
+pub(crate) use tests::restore_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::backup::archive_location as location;
@@ -2076,11 +2079,27 @@ mod tests {
         fn backup(&self) -> PathBuf {
             crate::backup::create(&self.context(), &|| Ok(())).unwrap()
         }
+        fn restore_full(&self, archive: &Path) {
+            restore_fixture(&self.context(), archive);
+        }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    pub(crate) fn restore_fixture(context: &RuntimeContext, archive: &Path) {
+        let plan = preview(context, archive, false).unwrap();
+        execute_with(
+            context,
+            archive,
+            false,
+            plan["confirmation"].as_str().unwrap(),
+            "fixture-admin",
+            &mut FakeControl::default(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -4484,6 +4503,129 @@ mod tests {
                 .unwrap()
                 .messages,
             after
+        );
+    }
+
+    #[test]
+    fn full_restore_clear_denies_originals_missing_from_an_intermediate_archive() {
+        use crate::harness::store::verbatim::read::{Detail, Reader};
+        let f = Fixture::new();
+        let context = f.context();
+        let cfg = json!({});
+        let key = "group:41";
+        let peer = "group:42";
+        let receive = |scope: &str, event: &str| {
+            crate::social_state::record_reserved2_incoming(
+                &context,
+                &cfg,
+                scope,
+                event,
+                json!({"text":event,"time":42,"userId":"41"}),
+            )
+            .unwrap()
+        };
+        assert_eq!(receive(key, "earliest"), 1);
+        let before_original = f.backup();
+        assert_eq!(receive(key, "later cleared original"), 2);
+        assert_eq!(receive(peer, "peer's first original"), 1);
+        assert_eq!(receive(peer, "peer's later original"), 2);
+        let with_original = f.backup();
+        let (status, body) = crate::console::admin_request(
+            &context,
+            "POST",
+            "/api/session/clear-history",
+            Some(&json!({"key":key,"confirm":true})),
+        );
+        assert_eq!(status, 200, "{body}");
+
+        f.restore_full(&before_original);
+        assert!(matches!(
+            Reader::open(&context, key, &cfg).unwrap().sequence(2).unwrap(),
+            Detail::Unavailable(_)
+        ));
+        f.restore_full(&with_original);
+
+        let original = Reader::open(&context, key, &cfg).unwrap();
+        assert!(matches!(
+            original.sequence(2).unwrap(),
+            Detail::Found(row) if row.text == "later cleared original"
+        ));
+        assert!(
+            original.excluded(2).unwrap(),
+            "a missing row lost the live Clear denial between full restores"
+        );
+        assert!(!Reader::open(&context, peer, &cfg)
+            .unwrap()
+            .excluded(2)
+            .unwrap());
+        assert_eq!(receive(key, "new original"), 3);
+        assert!(!original.excluded(3).unwrap());
+    }
+
+    #[test]
+    fn full_restore_clear_denies_legacy_replies_without_denying_reused_sequences() {
+        use crate::harness::store::{reply_page, Store};
+        let f = Fixture::new();
+        let context = f.context();
+        let key = "group:41";
+        let peer = "group:42";
+        let generation = "fixture-generation";
+        drop(Store::open(&context).unwrap());
+        crate::social_state::record_reserved2_incoming(
+            &context,
+            &json!({}),
+            key,
+            "seed",
+            json!({"text":"seed","time":40,"userId":"41"}),
+        )
+        .unwrap();
+        let before_reply = f.backup();
+        // A legacy completed reply has no admission event with a learning revision.
+        let legacy_reply = |scope: &str, id: &str, text: &str| {
+            let db = rusqlite::Connection::open(f.0.join("data/conversations.db")).unwrap();
+            db.execute(
+                "INSERT INTO sessions(id,conversation,generation) VALUES(?1,?2,?3)",
+                rusqlite::params![id, scope, generation],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO turns(id,session_id,conversation,profile,state,begun_ms)
+                 VALUES(?1,?1,?2,'chat','completed',41)",
+                rusqlite::params![id, scope],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO events(session_id,turn_id,kind,payload,created_ms)
+                 VALUES(?1,?1,'assistant',?2,42)",
+                rusqlite::params![id, json!({"text":text}).to_string()],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+        let page = |scope| reply_page(&context, scope, (0, 0), Some(generation), 10).unwrap();
+        let cleared_seq = legacy_reply(key, "old-turn", "cleared reply");
+        let peer_seq = legacy_reply(peer, "peer-turn", "peer reply");
+        assert_eq!(page(key), [(42, cleared_seq, "cleared reply".to_string())]);
+        let with_reply = f.backup();
+        let (status, body) = crate::console::admin_request(
+            &context,
+            "POST",
+            "/api/session/clear-history",
+            Some(&json!({"key":key,"confirm":true})),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(page(key).is_empty(), "Clear must fence the live reply");
+
+        f.restore_full(&before_reply);
+        let new_seq = legacy_reply(key, "new-turn", "fresh reply");
+        assert_eq!(new_seq, cleared_seq);
+        assert_eq!(page(key), [(42, new_seq, "fresh reply".to_string())]);
+        f.restore_full(&with_reply);
+
+        assert_eq!(page(peer), [(42, peer_seq, "peer reply".to_string())]);
+        assert!(
+            page(key).is_empty(),
+            "a full restore made a cleared legacy reply available to Digest"
         );
     }
 

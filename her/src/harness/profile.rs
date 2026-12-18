@@ -234,9 +234,21 @@ impl Profile {
         conversation: Option<&str>,
         name: &str,
     ) -> bool {
+        self.allows_tool_with_learning(context, cfg, conversation, name, || {
+            matches!(crate::settings::learning_allowed(context, cfg, conversation), Ok(true))
+        })
+    }
+
+    pub(super) fn allows_tool_with_learning(
+        self,
+        context: Option<&crate::runtime::RuntimeContext>,
+        cfg: &Value,
+        conversation: Option<&str>,
+        name: &str,
+        permit_write: impl FnOnce() -> bool,
+    ) -> bool {
         self.allows_configured_tool(context, cfg, conversation, name)
-            && (name != "memory_write"
-                || matches!(crate::settings::learning_allowed(context, cfg, conversation), Ok(true)))
+            && (name != "memory_write" || permit_write())
     }
 
     /// Tool, profile and rule gates for a prepared memory action whose learning

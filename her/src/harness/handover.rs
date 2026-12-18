@@ -229,6 +229,7 @@ pub(crate) struct Plan {
     pub anchors: Vec<Anchor>,
     pub replies: Vec<i64>,
     pub scoped: bool,
+    learning_revision: Option<i64>,
     links: Vec<Anchor>,
     revision: String,
 }
@@ -359,14 +360,53 @@ impl Plan {
         }
         let revision = store::extraction::revision(context, key, &links)?;
         let reader = store::verbatim::read::Reader::open(context, key, cfg)?;
-        let mut scoped =
-            !binding.temporary && crate::settings::LEARNING_MODE.read(cfg) != "disabled";
-        for link in &links {
-            if reader.excluded(link.seq)? {
-                scoped = false;
-                break;
+        let replies: Vec<_> = history.rounds[..=last]
+            .iter()
+            .flat_map(|round| round.messages.iter().zip(&round.positions))
+            .filter_map(|(message, position)| {
+                (message.role == ChatRole::Assistant
+                    && message.content.iter().any(|part| {
+                        matches!(part, ContentPart::Text(text) if anchor::visible(text))
+                    }))
+                .then_some(*position)
+            })
+            .collect();
+        let learning_revision = (|| -> Result<Option<i64>, String> {
+            if binding.temporary {
+                return Ok(None);
             }
-        }
+            let Some(grant) = crate::social_state::learning_revision_within(
+                context,
+                cfg,
+                key,
+                std::time::Instant::now() + crate::conversation_state::SOCIAL_STATE_GATE_WAIT,
+            )? else {
+                return Ok(None);
+            };
+            // The shared transcript includes the inherited summary and the fresh replies.
+            let prior_current = match &history.summary {
+                Some(prior) => reader.checkpoint_learning_current(
+                    &history.session,
+                    history.through,
+                    prior,
+                    &binding.restore,
+                    grant,
+                )?,
+                None => true,
+            };
+            if !prior_current {
+                return Ok(None);
+            }
+            if reader.has_denied_replies(&replies, grant)? {
+                return Ok(None);
+            }
+            for link in &links {
+                if reader.excluded(link.seq)? {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(grant))
+        })()?;
         Ok(Some(Self {
             session: history.session,
             last_turn: last_turn.clone(),
@@ -377,16 +417,9 @@ impl Plan {
             anchors: transcript.anchors,
             links,
             revision,
-            scoped,
-            replies: history.rounds[..=last]
-                .iter()
-                .flat_map(|round| round.messages.iter().zip(&round.positions))
-                .filter_map(|(message, position)| {
-                    (message.role == ChatRole::Assistant
-                        && message.content.first_text().is_some_and(anchor::visible))
-                    .then_some(*position)
-                })
-                .collect(),
+            scoped: learning_revision.is_some(),
+            learning_revision,
+            replies,
         }))
     }
 
@@ -414,6 +447,9 @@ impl Plan {
         let clean = anchor::citations(summary, links);
         let text = accept(&self.text, &clean)?;
         let displayed = anchor::summary(&text, links, cfg, false);
+        let learning_basis = self.learning_revision.map(|revision| {
+            json!({"replyEpoch":binding.restore,"revision":revision})
+        });
         Ok(Candidate {
             session: self.session.clone(),
             prior: self.prior,
@@ -422,7 +458,8 @@ impl Plan {
             expires: 0,
             checksum: String::new(),
             checkpoint: json!({"purpose":self.purpose.name(),"through":self.through,"summary":displayed,
-                "anchors":links,"freshAnchors":self.anchors,"newSummary":self.scoped,"extractionId":id}),
+                "anchors":links,"freshAnchors":self.anchors,"newSummary":self.scoped,
+                "extractionId":id,"learningBasis":learning_basis}),
         })
     }
 }
