@@ -592,9 +592,9 @@ impl Rig {
         .unwrap_or(0) as usize
     }
 
-    // A silent reply alone schedules a wakeReminder. Close the original through
-    // the offered tool, then wait for the hub to consume its confirmation before
-    // admitting the next original. A reminder cannot satisfy the inbound join.
+    // Gate 1 exercises explicit closure through the offered tool. Wait for
+    // the hub to consume its confirmation before admitting the next original.
+    // Only the matching inbound turn and tool call can satisfy this join.
     fn admit_gate1_original(&self, key: &str, event: Value, ordinal: usize) {
         let inbound = format!("{key}|message:{}", event["message_id"].as_i64().unwrap());
         let call_id = format!("gate1-close-{ordinal}");
@@ -768,6 +768,9 @@ fn build_scenario_config(corpus: &FaithfulnessCorpus, scenario: &CorpusScenario)
         "socialV2": {
             "wake": {
                 "batchWindowMs": 1000,
+                // The scripted silent reply is the last turn. A reminder can
+                // replace the scored prompt or refresh idle time on recovery.
+                "maxWakeConfigReminders": 1,
                 "maxWakePerMinute": 30,
                 "maxWakePerHour": 100,
                 "directedMaxWakePerMinute": 30,
@@ -1210,6 +1213,7 @@ fn run_e2e_scenario(
             rig.start_and_connect();
             send_scenario_trigger(&rig, scenario, base_msg_id + 1);
             rig.wait_turns(1, 2);
+            rig.stop_after_message(&key, base_msg_id + 1);
             if let Err(error) = model_fixture::check_checkpoint(
                 &rig.root.join("data/conversations.db"),
                 &key,
@@ -1233,6 +1237,7 @@ fn run_e2e_scenario(
             rig.start_and_connect();
             send_scenario_trigger(&rig, scenario, base_msg_id + 1);
             rig.wait_turns(1, 2);
+            rig.stop_after_message(&key, base_msg_id + 1);
             let all = rig.model.all_calls();
             let summaries: Vec<&CapturedModelRequest> =
                 all.iter().filter(|c| c.is_summary).collect();
@@ -1443,11 +1448,18 @@ fn run_e2e_scenario(
         }
     }
 
-    let captured = rig
-        .model
-        .non_summary_calls()
+    let calls = rig.model.non_summary_calls();
+    if scenario.operation != ScenarioOperation::RouteSwitch {
+        assert_eq!(
+            calls.len(),
+            1,
+            "expected one scored request for {}",
+            scenario.id
+        );
+    }
+    let captured = calls
         .last()
-        .map(|c| c.joined_text.clone())
+        .map(|c| c.joined_text.as_str())
         .unwrap_or_default();
 
     let mut obs = evaluate_captured_request(
@@ -1456,7 +1468,7 @@ fn run_e2e_scenario(
         core,
         Some(compact),
         names,
-        &captured,
+        captured,
         &extras,
     );
     if !extra_failures.is_empty() {

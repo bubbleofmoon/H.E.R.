@@ -148,6 +148,21 @@ class Shard(unittest.TestCase):
             self.assertEqual(part, [item for item in items if item in part])
         self.assertEqual(parts, [ci_suite.shard(items, k, 5) for k in range(1, 6)])
 
+    def test_windows_shard_leaves_room_for_serial_unit_suite(self):
+        targets = [(name, 'test') for name in ci_suite.WEIGHTS]
+        targets += [(f'light{i}', 'test') for i in range(25)]
+
+        def groups(host):
+            with patch('os.name', host):
+                return [ci_suite.shard(targets, k, 5, key=lambda c: c[0]) for k in range(1, 6)]
+
+        windows = groups('nt')
+        self.assertEqual(windows[0], [('unit', 'test')])
+        self.assertEqual(sorted(sum(windows, [])), sorted(targets))
+        for part in windows:
+            self.assertEqual(part, [cmd for cmd in targets if cmd in part])
+        self.assertGreater(len(groups('posix')[0]), 1)
+
     def test_unit_weight_is_18_for_solo_windows_quick_batch(self):
         self.assertEqual(ci_suite.WEIGHTS['unit'], 18)
 
