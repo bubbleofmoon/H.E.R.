@@ -350,6 +350,21 @@ describe('ToastHost', () => {
     expect(host?.className).not.toMatch(/\bz-\d+/);
   });
 
+  it('keeps same-tick notifications independent when one is dismissed', async () => {
+    await act(async () => {
+      render(<ConsoleProvider><ToastProbe /></ConsoleProvider>);
+    });
+    vi.spyOn(Math, 'random').mockReturnValue(0.25);
+    act(() => {
+      screen.getByRole('button', { name: 'push-info' }).click();
+      screen.getByRole('button', { name: 'push-warn' }).click();
+    });
+    expect(screen.getAllByRole('button', { name: '关闭通知' })).toHaveLength(2);
+    fireEvent.click(screen.getAllByRole('button', { name: '关闭通知' })[0]);
+    expect(screen.queryByText('普通消息')).toBeNull();
+    expect(screen.getByText('注意警告')).toBeInTheDocument();
+  });
+
   it('auto-dismisses info/success at 4500ms and warn/danger/undo at 8000ms', async () => {
     await act(async () => {
       render(

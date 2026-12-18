@@ -193,6 +193,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [settingsSearchPolicy, setSettingsSearchPolicy] = useState<SettingsSearchPolicy | null>(null);
   const [settingsMutationSeq, setSettingsMutationSeq] = useState(0);
   const [conversations, setConversations] = useState<ConversationStateSummary[]>([]);
+  const nextToastId = useRef(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [confirmBusy, setConfirmBusyState] = useState(false);
@@ -260,7 +261,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const pushToast = useCallback(
     (message: string, tone: ToastTone = 'info', undo?: { label: string; run: () => void }) => {
-      const id = `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+      const id = String(nextToastId.current++);
       const durationMs = tone === 'warn' || tone === 'danger' || Boolean(undo) ? 8000 : 4500;
       setToasts((prev) => [
         ...prev.slice(-3),
