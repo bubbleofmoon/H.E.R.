@@ -68,6 +68,8 @@ pub(crate) const SCHEMA_V3_IMPLICIT: [(&str, &str, &str, Option<&str>); 2] = [
 
 #[cfg(test)]
 thread_local! {
+    static BEFORE_BROWSER_SESSION_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
     static FAIL_AUTH_MIGRATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -677,9 +679,15 @@ pub(super) fn recheck_browser(
     proof: &BrowserProof,
     token: Option<Generation>,
 ) -> Result<Option<std::ops::Range<i64>>, (u16, String)> {
-    let now = crate::parity_clock::now_ms();
     let restore = restore_generation(context);
+    #[cfg(test)]
+    if let Some(renew) = BEFORE_BROWSER_SESSION_READ.take() {
+        renew();
+    }
     let valid = session_write(context, |conn| {
+        // Another request can renew the session while this recheck waits for
+        // the writer. Compare the row with the clock in the same transaction.
+        let now = crate::parity_clock::now_ms();
         let Some((auth, expiry_clock)) = observe_browser_clock(conn, now)? else {
             return Ok(None);
         };
@@ -1060,11 +1068,11 @@ pub(super) fn list_browser_sessions_raw(
     let Some(restore) = restore_generation(context).map_err(unavailable)? else {
         return Ok(Vec::new());
     };
-    let now = crate::parity_clock::now_ms();
-    if now < 0 {
-        return Err(unavailable(STORAGE_ERROR.to_string()));
+    #[cfg(test)]
+    if let Some(renew) = BEFORE_BROWSER_SESSION_READ.take() {
+        renew();
     }
-    let Some((auth, mark, rows)) = read_store(context, |conn| {
+    let snapshot = read_store(context, |conn| {
         let Some(conn) = conn else {
             return Ok(None);
         };
@@ -1074,9 +1082,6 @@ pub(super) fn list_browser_sessions_raw(
             return Ok(None);
         }
         let (auth, mark) = browser_clock_state_checked(conn)?;
-        if now < mark.saturating_sub(60_000) {
-            return Ok(None);
-        }
         let mut stmt = conn
             .prepare(
                 "SELECT id_digest, origin, token_digest, auth_generation, restore_generation,
@@ -1103,10 +1108,18 @@ pub(super) fn list_browser_sessions_raw(
             .map_err(InspectError::from_sqlite)?;
         Ok(Some((auth, mark, rows)))
     })
-    .map_err(unavailable)?
-    else {
+    .map_err(unavailable)?;
+    // A store read can retry. Sample time after reading the final snapshot.
+    let now = crate::parity_clock::now_ms();
+    if now < 0 {
+        return Err(unavailable(STORAGE_ERROR.to_string()));
+    }
+    let Some((auth, mark, rows)) = snapshot else {
         return Ok(Vec::new());
     };
+    if now < mark.saturating_sub(60_000) {
+        return Ok(Vec::new());
+    }
     let expiry_clock = now.max(mark);
     let mut views = Vec::new();
     for (id_raw, origin, tok_raw, auth_raw, res_raw, created, last, expires) in rows {
@@ -1399,6 +1412,58 @@ mod tests {
             .is_none(),
             "a session must expire at its exact seven-day boundary"
         );
+    }
+
+    fn renew_before_read(context: &RuntimeContext, id: Generation, last: i64, anchor: Instant) {
+        // A second page read renews the same session after this read has
+        // started but before it can see the stored session.
+        let reader = context.clone();
+        super::BEFORE_BROWSER_SESSION_READ.set(Some(Box::new(move || {
+            let started = Instant::now();
+            let before = crate::parity_clock::now_ms();
+            let next = loop {
+                let now = crate::parity_clock::now_ms();
+                if now > before {
+                    break now;
+                }
+                assert!(started.elapsed() < std::time::Duration::from_secs(2));
+                std::thread::yield_now();
+            };
+            let elapsed = std::time::Duration::from_millis((next - last) as u64);
+            assert!(check_at(&reader, id, next, anchor + elapsed).unwrap().renewed);
+        })));
+    }
+
+    #[test]
+    fn browser_recheck_observes_a_renewal_committed_while_waiting_for_the_store() {
+        let last = crate::parity_clock::now_ms();
+        let (_root, context, id) = browser_clock_fixture(last);
+        let anchor = Instant::now();
+        let admission = check_at(&context, id, last, anchor).unwrap();
+        let token = context.effective_console_token(&context.load_config().unwrap());
+
+        renew_before_read(&context, id, last, anchor);
+        let valid = super::recheck_browser(&context, &admission.proof, Some(credential_digest(&token)))
+            .unwrap()
+            .expect("a recheck must not discard a concurrent renewal");
+        assert!(valid.start > last);
+        assert_eq!(valid.end, valid.start + BROWSER_IDLE_MS);
+    }
+
+    #[test]
+    fn browser_list_includes_a_renewal_committed_while_waiting_for_the_store() {
+        let last = crate::parity_clock::now_ms();
+        let (_root, context, id) = browser_clock_fixture(last);
+        let anchor = Instant::now();
+        check_at(&context, id, last, anchor).unwrap();
+        let token = context.effective_console_token(&context.load_config().unwrap());
+
+        renew_before_read(&context, id, last, anchor);
+        let rows = super::list_browser_sessions_raw(&context, credential_digest(&token), Some(id))
+            .unwrap();
+        assert_eq!(rows.len(), 1, "a concurrent renewal must stay visible");
+        assert!(rows[0].current);
+        assert!(rows[0].last_used_ms > last);
     }
 
     #[test]
