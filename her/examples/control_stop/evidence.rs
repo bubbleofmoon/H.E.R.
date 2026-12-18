@@ -161,9 +161,6 @@ fn read_lines<T: for<'de> Deserialize<'de>>(path: &Path, limit: usize) -> io::Re
 }
 
 fn ordinary(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return false;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -172,7 +169,7 @@ fn ordinary(metadata: &fs::Metadata) -> bool {
             return false;
         }
     }
-    true
+    !metadata.file_type().is_symlink()
 }
 
 #[cfg(windows)]
