@@ -239,7 +239,10 @@ class RunTests(unittest.TestCase):
         out = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, out)
         self.assertEqual(self.run_names(result.stdout), ['build', 'control_stop'], out)
-        self.assertIn('--example control_stop -- --test-threads=1', self.cargo_log.read_text())
+        self.assertEqual(self.cargo_log.read_text(encoding='utf-8').splitlines(), [
+            'build --locked --features parity-clock --bins',
+            'test --locked --features parity-clock --example control_stop -- --test-threads=1',
+        ])
 
     def test_only_unknown_name_exits_2_listing_valid_names(self):
         result = self.run_tests('--only', 'nope')

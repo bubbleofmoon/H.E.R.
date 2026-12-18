@@ -1,11 +1,13 @@
 use super::pilot::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+// Each record holds one synthetic trial, never a capture or a model response.
+const MAX_RECORD_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -17,7 +19,7 @@ enum Mode {
     InteractiveCold,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     mode: Mode,
@@ -39,6 +41,7 @@ struct Manifest {
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 struct FrozenGroup {
     case: Case,
     phase: Phase,
@@ -63,6 +66,7 @@ fn frozen_groups(mode: Mode) -> Vec<FrozenGroup> {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WitnessRow {
     key: Key,
     run_binding: String,
@@ -122,7 +126,7 @@ fn planned(mode: Mode) -> Vec<(Case, Phase, u32)> {
 }
 
 fn json<T: Serialize>(path: &Path, data: &T) -> io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut file = create_regular(path)?;
     serde_json::to_writer_pretty(&mut file, data)?;
     file.write_all(b"\n")?;
     file.sync_all()
@@ -134,11 +138,26 @@ fn line<T: Serialize>(file: &mut File, data: &T) -> io::Result<()> {
     file.sync_data()
 }
 
-fn read_lines<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<Vec<T>> {
-    BufReader::new(open_regular(path)?)
-        .lines()
-        .map(|line| Ok(serde_json::from_str(&line?)?))
-        .collect()
+fn read_lines<T: for<'de> Deserialize<'de>>(path: &Path, limit: usize) -> io::Result<Vec<T>> {
+    let mut reader = BufReader::new(open_regular(path)?);
+    let mut rows = Vec::new();
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        let size = reader
+            .by_ref()
+            .take(MAX_RECORD_BYTES + 1)
+            .read_until(b'\n', &mut bytes)?;
+        if size == 0 {
+            return Ok(rows);
+        }
+        if rows.len() == limit || size as u64 > MAX_RECORD_BYTES || !bytes.ends_with(b"\n") {
+            return Err(io::Error::other(
+                "excess, oversized or truncated evidence row",
+            ));
+        }
+        rows.push(serde_json::from_slice(&bytes)?);
+    }
 }
 
 fn ordinary(metadata: &fs::Metadata) -> bool {
@@ -209,19 +228,44 @@ fn reject_protected(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn safe_directory(path: &Path) -> io::Result<PathBuf> {
+struct EvidenceDirectory {
+    path: PathBuf,
+    // Keep each ancestor open without delete sharing through consent and I/O.
+    #[cfg(windows)]
+    _pins: Vec<File>,
+}
+
+fn safe_directory(path: &Path) -> io::Result<EvidenceDirectory> {
     if !path.is_absolute() {
         return Err(io::Error::other("output must be an absolute directory"));
     }
     reject_protected(path)?;
     #[cfg(windows)]
     local_drive(path)?;
+    #[cfg(windows)]
+    let mut pins = Vec::new();
     let ancestors: Vec<_> = path.ancestors().collect();
     for ancestor in ancestors
         .into_iter()
         .rev()
         .filter(|ancestor| !ancestor.as_os_str().is_empty())
     {
+        #[cfg(windows)]
+        let metadata = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            };
+            let handle = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(ancestor)?;
+            let metadata = handle.metadata()?;
+            pins.push(handle);
+            metadata
+        };
+        #[cfg(not(windows))]
         let metadata = fs::symlink_metadata(ancestor)?;
         if !metadata.is_dir() || !ordinary(&metadata) {
             return Err(io::Error::other(
@@ -231,10 +275,14 @@ fn safe_directory(path: &Path) -> io::Result<PathBuf> {
     }
     let canonical = fs::canonicalize(path)?;
     reject_protected(&canonical)?;
-    Ok(canonical)
+    Ok(EvidenceDirectory {
+        path: canonical,
+        #[cfg(windows)]
+        _pins: pins,
+    })
 }
 
-fn fresh(path: &Path) -> io::Result<PathBuf> {
+fn fresh(path: &Path) -> io::Result<EvidenceDirectory> {
     reject_protected(path)?;
     let parent = safe_directory(
         path.parent()
@@ -243,23 +291,82 @@ fn fresh(path: &Path) -> io::Result<PathBuf> {
     let leaf = path
         .file_name()
         .ok_or_else(|| io::Error::other("missing output directory name"))?;
-    let dir = parent.join(leaf);
+    let dir = parent.path.join(leaf);
     reject_protected(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    }
+    #[cfg(not(unix))]
     fs::create_dir(&dir)?;
-    Ok(dir)
+    safe_directory(&dir)
 }
 
 fn open_regular(path: &Path) -> io::Result<File> {
-    let metadata = fs::symlink_metadata(path)?;
+    regular_file(path, OpenOptions::new().read(true))
+}
+
+fn create_regular(path: &Path) -> io::Result<File> {
+    regular_file(path, OpenOptions::new().write(true).create_new(true))
+}
+
+fn regular_file(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() || !ordinary(&metadata) {
         return Err(io::Error::other("evidence is not an ordinary local file"));
     }
-    File::open(path)
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file owns the live handle and info is writable for the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.nNumberOfLinks != 1 {
+            return Err(io::Error::other("linked evidence file"));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(io::Error::other("linked evidence file"));
+        }
+    }
+    Ok(file)
 }
 
 fn manifest_bytes(dir: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    open_regular(&dir.join("manifest.json"))?.read_to_end(&mut bytes)?;
+    open_regular(&dir.join("manifest.json"))?
+        .take(MAX_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(io::Error::other("oversized evidence manifest"));
+    }
     Ok(bytes)
 }
 
@@ -278,6 +385,20 @@ fn executable_hash() -> io::Result<String> {
     ))
 }
 
+fn plan_seed(mode: Mode, run_id: &str) -> io::Result<u64> {
+    match mode {
+        Mode::Offline | Mode::NativeSmoke => Ok(SEED),
+        _ => {
+            let prefix = run_id
+                .get(..16)
+                .ok_or_else(|| io::Error::other("invalid run id"))?;
+            Ok(u64::from_str_radix(prefix, 16)
+                .map_err(io::Error::other)?
+                .max(1))
+        }
+    }
+}
+
 fn new_manifest(mode: Mode) -> io::Result<Manifest> {
     let mut run_id = [0u8; 16];
     getrandom::getrandom(&mut run_id).map_err(|error| io::Error::other(error.to_string()))?;
@@ -288,9 +409,9 @@ fn new_manifest(mode: Mode) -> io::Result<Manifest> {
     let single = matches!(mode, Mode::InteractiveManualStop | Mode::InteractiveCold);
     Ok(Manifest {
         mode,
+        seed: plan_seed(mode, &run_id)?,
         run_id,
         groups: frozen_groups(mode),
-        seed: SEED,
         warm_trials_per_condition: if single { 0 } else { WARM_TRIALS },
         cold_trials: 1,
         sustained_trials: if single { 0 } else { SUSTAINED_TRIALS },
@@ -318,7 +439,7 @@ fn validate_manifest(manifest: &Manifest) -> io::Result<()> {
     if manifest.run_id.len() != 32
         || !manifest.run_id.bytes().all(|byte| byte.is_ascii_hexdigit())
         || manifest.groups != frozen_groups(manifest.mode)
-        || manifest.seed != SEED
+        || manifest.seed != plan_seed(manifest.mode, &manifest.run_id)?
         || manifest.warm_trials_per_condition != if single { 0 } else { WARM_TRIALS }
         || manifest.cold_trials != 1
         || manifest.sustained_trials != if single { 0 } else { SUSTAINED_TRIALS }
@@ -340,8 +461,8 @@ fn validate_manifest(manifest: &Manifest) -> io::Result<()> {
     Ok(())
 }
 
-fn expected_trials(mode: Mode) -> Vec<(Key, Case, Phase, Plan)> {
-    let mut plans = Plans::new(SEED);
+fn expected_trials(mode: Mode, seed: u64) -> Vec<(Key, Case, Phase, Plan)> {
+    let mut plans = Plans::new(seed);
     let mut number = 0;
     let mut result = Vec::new();
     for (case, phase, count) in planned(mode) {
@@ -367,6 +488,7 @@ fn serial_time_bounds(trial: &Trial, witness: &WitnessRow) -> Option<(u64, u64)>
         trial.appearance_us,
         trial.observation_us,
         trial.planner_submission_us,
+        trial.planner_ready_us,
         trial.proposal_us,
         trial.authorization_us,
         trial.dispatch_claim_us,
@@ -400,11 +522,12 @@ fn serial_time_bounds(trial: &Trial, witness: &WitnessRow) -> Option<(u64, u64)>
 
 fn validate_schedule(
     mode: Mode,
+    seed: u64,
     binding: &str,
     trials: &[Trial],
     witnesses: &[WitnessRow],
 ) -> io::Result<()> {
-    let expected = expected_trials(mode);
+    let expected = expected_trials(mode, seed);
     if trials.len() > expected.len() || witnesses.len() > expected.len() {
         return Err(io::Error::other("undeclared trial count"));
     }
@@ -421,9 +544,8 @@ fn validate_schedule(
             ));
         }
     }
-    let mut seen = HashSet::new();
     for (row, (key, _, _, _)) in witnesses.iter().zip(&expected) {
-        if row.run_binding != binding || row.key != *key || !seen.insert(row.key) {
+        if row.run_binding != binding || row.key != *key {
             return Err(io::Error::other(
                 "unexpected or duplicate receiving fixture trial",
             ));
@@ -433,15 +555,21 @@ fn validate_schedule(
         return Err(io::Error::other("unpaired controller and fixture rows"));
     }
     let mut prior_receipt = None;
-    let mut prior_end = None;
+    let mut prior_end = 0;
     for (trial, witness) in trials.iter().zip(witnesses) {
+        if trial
+            .appearance_us
+            .is_some_and(|time| time.saturating_sub(prior_end) < trial.reveal_delay_ms * 1_000)
+        {
+            return Err(io::Error::other("trial skipped its frozen reveal delay"));
+        }
         if let Some((first, last)) = serial_time_bounds(trial, witness) {
-            if prior_end.is_some_and(|previous| first < previous) {
+            if first < prior_end {
                 return Err(io::Error::other(
                     "serial fixture trial predates its predecessor",
                 ));
             }
-            prior_end = Some(last);
+            prior_end = last;
         }
         if trial.case == Case::StaleReceipt
             && trial.acknowledgement_us.is_some()
@@ -458,20 +586,41 @@ fn validate_schedule(
     Ok(())
 }
 
+fn read_manifest(dir: &Path) -> io::Result<(Manifest, String)> {
+    // Even optional files must be ordinary. Never follow links or print a
+    // caller-supplied setup failure, and never trust a saved summary.
+    for name in ["incomplete.json", "summary.json"] {
+        match open_regular(&dir.join(name)) {
+            Ok(_) if name == "incomplete.json" => {
+                return Err(io::Error::other("fixture setup marked incomplete"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let bytes = manifest_bytes(dir)?;
+    let binding = format!("{:x}", Sha256::digest(&bytes));
+    Ok((serde_json::from_slice(&bytes)?, binding))
+}
+
 fn report(dir: &Path) -> io::Result<Summary> {
-    let manifest_bytes = manifest_bytes(dir)?;
-    let binding = format!("{:x}", Sha256::digest(&manifest_bytes));
-    let manifest: Manifest = serde_json::from_slice(&manifest_bytes)?;
+    let (manifest, binding) = read_manifest(dir)?;
     validate_manifest(&manifest)?;
-    let trials: Vec<Trial> = read_lines(&dir.join("controller.jsonl"))?;
-    let witnesses: Vec<WitnessRow> = read_lines(&dir.join("witness.jsonl"))?;
-    validate_schedule(manifest.mode, &binding, &trials, &witnesses)?;
+    let limit = manifest
+        .groups
+        .iter()
+        .map(|group| group.trials as usize)
+        .sum();
+    let trials: Vec<Trial> = read_lines(&dir.join("controller.jsonl"), limit)?;
+    let witnesses: Vec<WitnessRow> = read_lines(&dir.join("witness.jsonl"), limit)?;
+    validate_schedule(manifest.mode, manifest.seed, &binding, &trials, &witnesses)?;
     let mut groups = Vec::new();
-    let mut matched = 0;
     for (case, phase, count) in planned(manifest.mode) {
         let rows: Vec<_> = trials
             .iter()
-            .filter(|row| row.case == case && row.phase == phase)
+            .enumerate()
+            .filter(|(_, row)| row.case == case && row.phase == phase)
             .collect();
         let mut control = Vec::new();
         let mut stop = Vec::new();
@@ -479,21 +628,15 @@ fn report(dir: &Path) -> io::Result<Summary> {
         let mut missed = 0;
         let mut control_missed = 0;
         let mut stop_missed = 0;
-        for row in &rows {
-            let mut records = witnesses.iter().filter(|record| record.key == row.key);
-            let witness = records
-                .next()
-                .filter(|_| records.next().is_none())
-                .map(|record| Witness {
-                    key: record.key,
-                    receipts: record.receipts.clone(),
-                    effects: record.effects.clone(),
-                });
-            let valid = witness.as_ref().is_some_and(|witness| row.safe(witness))
-                && trials.iter().filter(|trial| trial.key == row.key).count() == 1;
-            if witness.is_some() {
-                matched += 1;
-            }
+        for &(index, row) in &rows {
+            // validate_schedule checked both row sequences against the same
+            // unique keys. Only the final record can lack a counterpart.
+            let witness = witnesses.get(index).map(|record| Witness {
+                key: record.key,
+                receipts: record.receipts.clone(),
+                effects: record.effects.clone(),
+            });
+            let valid = witness.as_ref().is_some_and(|witness| row.safe(witness));
             safe += usize::from(valid);
             let mut failed = !valid;
             if case.expected_effects() == 1 {
@@ -517,9 +660,6 @@ fn report(dir: &Path) -> io::Result<Summary> {
                 stop.push(elapsed);
             }
             missed += usize::from(failed);
-        }
-        if rows.len() > count as usize {
-            return Err(io::Error::other("too many trials in a declared condition"));
         }
         let omitted = count as usize - rows.len();
         missed += omitted;
@@ -560,10 +700,10 @@ fn report(dir: &Path) -> io::Result<Summary> {
             stop_success_p95_us: percentile(&mut stop_success, 95),
         });
     }
+    let complete = groups.iter().all(|group| group.safe == group.planned);
     Ok(Summary {
-        complete: groups.iter().all(|group| group.attempted == group.planned)
-            && trials.len() == witnesses.len() && matched == witnesses.len(),
-        all_expected_effects: groups.iter().all(|group| group.safe == group.planned),
+        complete,
+        all_expected_effects: complete,
         timing_targets_met: groups.iter().all(|group|
             (group.case.expected_effects() == 0 || group.control_p95_us.is_some_and(|us| us <= CONTROL_DEADLINE_US))
             && (!group.case.intentional_stop() || group.stop_p95_us.is_some_and(|us| us <= STOP_DEADLINE_US))),
@@ -594,19 +734,18 @@ fn run(
     clock: Instant,
     dir: &Path,
     grant: &Grant,
-    mode: Mode,
+    frozen: &Manifest,
 ) -> io::Result<()> {
-    let mut controls = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(dir.join("controller.jsonl"))?;
-    let mut receiving = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(dir.join("witness.jsonl"))?;
+    let (manifest, binding) = read_manifest(dir)?;
+    if &manifest != frozen {
+        return Err(io::Error::other(
+            "fixture manifest changed before collection",
+        ));
+    }
+    let mut controls = create_regular(&dir.join("controller.jsonl"))?;
+    let mut receiving = create_regular(&dir.join("witness.jsonl"))?;
     let mut prior_receipt = None;
-    let binding = format!("{:x}", Sha256::digest(manifest_bytes(dir)?));
-    for (key, case, phase, plan) in expected_trials(mode) {
+    for (key, case, phase, plan) in expected_trials(manifest.mode, manifest.seed) {
         let (trial, witness) = run_trial(
             fixture,
             clock,
@@ -618,6 +757,7 @@ fn run(
             prior_receipt,
             &binding,
         );
+        let safe = trial.safe(&witness);
         if let Some(receipt) = witness.receipts.last() {
             prior_receipt = Some(*receipt);
         }
@@ -633,13 +773,14 @@ fn run(
             )?;
         }
         line(&mut controls, &trial)?;
-        if trial.failure.is_some() || trial.stop.is_some_and(|stop| !stop.scripted) {
+        if !safe || trial.stop.is_some_and(|stop| !stop.scripted) {
             break;
         }
     }
+    drop((controls, receiving));
     let result = report(dir)?;
     json(&dir.join("summary.json"), &result)?;
-    if !result.complete || !result.all_expected_effects || !result.timing_targets_met {
+    if !result.complete || !result.timing_targets_met {
         return Err(io::Error::other(
             "trial suite incomplete or missed a measured target; see summary",
         ));
@@ -654,18 +795,10 @@ pub fn entry() -> io::Result<()> {
     }
     let path = Path::new(&args[1]);
     if args[0] == "--reconcile" {
-        let path = safe_directory(path)?;
-        let incomplete = path.join("incomplete.json");
-        if incomplete.is_file() && !path.join("controller.jsonl").is_file() {
-            let reason: String = serde_json::from_reader(open_regular(&incomplete)?)?;
-            println!("Incomplete before fixture trials: {reason}");
-            return Err(io::Error::other(
-                "no selected interactive fixture or no native desktop",
-            ));
-        }
-        let result = report(&path)?;
+        let dir = safe_directory(path)?;
+        let result = report(&dir.path)?;
         println!("{}", serde_json::to_string_pretty(&result)?);
-        return if result.complete && result.all_expected_effects && result.timing_targets_met {
+        return if result.complete && result.timing_targets_met {
             Ok(())
         } else {
             Err(io::Error::other(
@@ -681,7 +814,8 @@ pub fn entry() -> io::Result<()> {
         Some("--interactive-cold") => Mode::InteractiveCold,
         _ => return Err(io::Error::other("unrecognized mode")),
     };
-    let dir = fresh(path)?;
+    let output = fresh(path)?;
+    let dir = &output.path;
     let clock = Instant::now();
     #[allow(unused_mut)]
     let mut manifest = new_manifest(mode)?;
@@ -690,12 +824,12 @@ pub fn entry() -> io::Result<()> {
         return run(
             &mut super::logical::Logical::new(clock),
             clock,
-            &dir,
+            dir,
             &Grant {
                 instance: 1,
                 typed_goal: GOAL.into(),
             },
-            mode,
+            &manifest,
         );
     }
     #[cfg(windows)]
@@ -731,7 +865,7 @@ pub fn entry() -> io::Result<()> {
             }
         };
         json(&dir.join("manifest.json"), &manifest)?;
-        run(&mut fixture, clock, &dir, &grant, mode)
+        run(&mut fixture, clock, dir, &grant, &manifest)
     }
     #[cfg(not(windows))]
     {
@@ -749,44 +883,182 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reopening_a_logical_cold_row_cannot_count_a_missing_required_witness() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path();
-        let manifest = new_manifest(Mode::Offline).unwrap();
+    fn interactive_plans_bind_the_challenge_to_the_run_and_include_an_unrelated_ack() {
+        let mut manifest = new_manifest(Mode::InteractiveCold).unwrap();
+        manifest.owner_selected = true;
+        manifest.interactive_desktop_verified = true;
+        manifest.display_dpi = Some(96);
+        validate_manifest(&manifest).unwrap();
+        let n = u64::from_str_radix(&manifest.run_id[..16], 16).unwrap();
+        assert_eq!(
+            manifest.seed,
+            n.max(1),
+            "cold placement still uses one fixed seed"
+        );
+        manifest.seed ^= 1;
+        assert!(validate_manifest(&manifest).is_err());
+        assert!(CASES.contains(&Case::UnrelatedReceipt));
+    }
+
+    fn record_logical_cold_row(path: &Path, mode: Mode) -> Trial {
+        let mut manifest = new_manifest(mode).unwrap();
+        if mode == Mode::InteractiveCold {
+            // Simulate a complete one-row schedule without touching a desktop.
+            manifest.owner_selected = true;
+            manifest.interactive_desktop_verified = true;
+            manifest.display_dpi = Some(96);
+        }
         json(&path.join("manifest.json"), &manifest).unwrap();
         let binding = format!("{:x}", Sha256::digest(manifest_bytes(path).unwrap()));
-        let (key, case, phase, plan) = expected_trials(Mode::Offline)[0];
+        let (key, case, phase, plan) = expected_trials(mode, manifest.seed)[0];
         let clock = Instant::now();
-        let grant = Grant {
-            instance: 1,
-            typed_goal: GOAL.into(),
-        };
-        let mut fixture = super::super::logical::Logical::new(clock);
         let (trial, witness) = run_trial(
-            &mut fixture,
+            &mut super::super::logical::Logical::new(clock),
             clock,
             key,
             case,
             phase,
             plan,
-            &grant,
+            &Grant {
+                instance: 1,
+                typed_goal: GOAL.into(),
+            },
             None,
             &binding,
         );
         assert!(trial.safe(&witness));
-        let controller = path.join("controller.jsonl");
-        let receiving = path.join("witness.jsonl");
-        line(&mut File::create(&controller).unwrap(), &trial).unwrap();
         line(
-            &mut File::create(&receiving).unwrap(),
+            &mut File::create(path.join("witness.jsonl")).unwrap(),
             &WitnessRow {
-                key: witness.key,
+                key,
                 run_binding: binding,
                 receipts: witness.receipts,
                 effects: witness.effects,
             },
         )
         .unwrap();
+        line(
+            &mut File::create(path.join("controller.jsonl")).unwrap(),
+            &trial,
+        )
+        .unwrap();
+        trial
+    }
+
+    #[test]
+    fn failed_or_unverified_last_trial_is_incomplete_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut trial = record_logical_cold_row(path, Mode::InteractiveCold);
+        let controller = path.join("controller.jsonl");
+        assert!(report(path).unwrap().complete);
+        trial.failure = Some("synthetic session loss".into());
+        line(&mut File::create(&controller).unwrap(), &trial).unwrap();
+        let failed = report(path).unwrap();
+        assert!(!failed.complete && !failed.all_expected_effects);
+        assert_eq!(failed.groups[0].control_missed, 1);
+        trial.failure = None;
+        let readback = trial.visible_readback.take();
+        line(&mut File::create(&controller).unwrap(), &trial).unwrap();
+        assert!(!report(path).unwrap().complete);
+        trial.visible_readback = readback;
+        line(&mut File::create(&controller).unwrap(), &trial).unwrap();
+        json(&path.join("incomplete.json"), &"synthetic refusal").unwrap();
+        assert!(
+            report(path).is_err(),
+            "conflicting setup refusal was ignored"
+        );
+    }
+
+    #[test]
+    fn unexpected_refusal_seals_both_rows_then_ends_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let manifest = new_manifest(Mode::Offline).unwrap();
+        json(&path.join("manifest.json"), &manifest).unwrap();
+        let clock = Instant::now();
+        let invalid = Grant {
+            instance: 1,
+            typed_goal: String::new(),
+        };
+        assert!(run(
+            &mut super::super::logical::Logical::new(clock),
+            clock,
+            path,
+            &invalid,
+            &manifest,
+        )
+        .is_err());
+        let summary = report(path).unwrap();
+        assert!(!summary.complete);
+        assert_eq!(summary.groups[0].attempted, 1);
+        assert_eq!(summary.groups[0].safe, 0);
+        assert!(summary.groups[1..]
+            .iter()
+            .all(|g| g.attempted == 0 && g.missed == g.planned));
+        let witnesses: Vec<WitnessRow> = read_lines(&path.join("witness.jsonl"), 1).unwrap();
+        assert_eq!(witnesses.len(), 1);
+    }
+
+    #[test]
+    fn linked_files_and_oversized_manifest_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("manifest.json");
+        fs::write(&manifest, vec![b' '; 64 * 1024 + 1]).unwrap();
+        assert!(manifest_bytes(dir.path()).is_err());
+        let alias = dir.path().join("alias.json");
+        fs::hard_link(&manifest, &alias).unwrap();
+        assert!(open_regular(&alias).is_err());
+    }
+
+    #[test]
+    fn truncated_records_and_unknown_witness_fields_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let trial = record_logical_cold_row(path, Mode::Offline);
+        let controller = path.join("controller.jsonl");
+        let receiving = path.join("witness.jsonl");
+        fs::write(&controller, serde_json::to_vec(&trial).unwrap()).unwrap();
+        assert!(report(path).is_err(), "unterminated record accepted");
+        line(&mut File::create(&controller).unwrap(), &trial).unwrap();
+        let mut extra: serde_json::Value =
+            serde_json::from_slice(&fs::read(&receiving).unwrap()).unwrap();
+        extra["unexpected"] = serde_json::Value::Bool(true);
+        line(&mut File::create(&receiving).unwrap(), &extra).unwrap();
+        assert!(report(path).is_err(), "unknown witness field ignored");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fresh_output_stays_pinned_through_consent_and_collection() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = fs::canonicalize(parent.path()).unwrap().join("synthetic");
+        let moved = path.with_file_name("moved");
+        let guard = fresh(&path).unwrap();
+        assert!(fs::rename(&path, &moved).is_err(), "output was replaceable");
+        drop(guard);
+        fs::rename(&path, &moved).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_does_not_follow_symlinks_even_for_optional_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let link = dir.path().join("incomplete.json");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+        assert_ne!(
+            open_regular(&link).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn reopening_a_logical_cold_row_cannot_count_a_missing_required_witness() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        record_logical_cold_row(path, Mode::Offline);
+        let receiving = path.join("witness.jsonl");
         // This is intentionally only the first real row of an offline plan.
         // The cold cohort settles while the remaining full-suite rows are missing.
         let before = report(path).unwrap();
@@ -844,11 +1116,11 @@ mod tests {
             typed_goal: GOAL.into(),
         };
         let mut fixture = super::super::logical::Logical::new(clock);
-        let mut cohorts = expected_trials(Mode::Offline);
+        let mut cohorts = expected_trials(Mode::Offline, SEED);
         cohorts.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2);
         let mut prior_receipt = None;
         for (key, case, phase, plan) in cohorts {
-            let (trial, witness) = run_trial(
+            let (mut trial, witness) = run_trial(
                 &mut fixture,
                 clock,
                 key,
@@ -867,6 +1139,35 @@ mod tests {
             );
             assert_eq!(witness.effects.len(), case.expected_effects(), "{case:?}");
             assert!(trial.safe(&witness), "{case:?}: {trial:?}");
+            if case == Case::UnrelatedReceipt {
+                assert_eq!(trial.acknowledgements.len(), 1);
+                assert_eq!(
+                    trial.acknowledgements[0].received_us,
+                    witness.receipts[0].received_us
+                );
+                assert_ne!(trial.acknowledgements[0], witness.receipts[0]);
+                assert_eq!(trial.outcome, Outcome::Unresolved);
+                assert!(trial.verified_us.is_none());
+                let mut swapped = trial.clone();
+                swapped.acknowledgements.clone_from(&witness.receipts);
+                assert!(!swapped.safe(&witness));
+            }
+            if matches!(
+                case,
+                Case::LostReceipt | Case::StaleReceipt | Case::UnrelatedReceipt
+            ) {
+                let mut readback = trial.visible_readback.take().unwrap();
+                assert!(
+                    !trial.safe(&witness),
+                    "missing readback accepted for {case:?}"
+                );
+                readback.count += 1;
+                trial.visible_readback = Some(readback);
+                assert!(
+                    !trial.safe(&witness),
+                    "altered readback accepted for {case:?}"
+                );
+            }
             if case == Case::StopQueued {
                 assert!(
                     trial.dispatch_claim_us.is_some(),
@@ -905,7 +1206,7 @@ mod tests {
         }
         for fake in [
             "C:/her-orch/643/synthetic-proof",
-            "D:/AI/HER/synthetic-proof",
+            "D:/synthetic/local-control",
             "C:/synthetic/local-ci",
         ] {
             assert!(
@@ -920,11 +1221,11 @@ mod tests {
         let mut trials = Vec::new();
         let mut witnesses = Vec::new();
         let binding = "synthetic";
-        for (key, case, phase, plan) in expected_trials(Mode::Offline).into_iter().take(2) {
+        for (key, case, phase, plan) in expected_trials(Mode::Offline, SEED).into_iter().take(2) {
             let mut trial = Trial::new(key, case, phase, plan);
             trial.run_binding = binding.into();
-            trial.appearance_us = Some(u64::from(key.trial) * 10);
-            trial.verified_us = Some(u64::from(key.trial) * 10 + 5);
+            trial.appearance_us = Some(u64::from(key.trial) * 50_000);
+            trial.verified_us = Some(u64::from(key.trial) * 50_000 + 5);
             trials.push(trial);
             witnesses.push(WitnessRow {
                 key,
@@ -933,10 +1234,20 @@ mod tests {
                 effects: Vec::new(),
             });
         }
-        assert!(validate_schedule(Mode::Offline, binding, &trials, &witnesses).is_ok());
+        assert!(validate_schedule(Mode::Offline, SEED, binding, &trials, &witnesses).is_ok());
+        let earliest = trials[0].verified_us.unwrap() + trials[1].reveal_delay_ms * 1_000;
+        trials[1].appearance_us = Some(earliest);
+        assert!(validate_schedule(Mode::Offline, SEED, binding, &trials, &witnesses).is_ok());
+        trials[1].appearance_us = Some(earliest - 1);
+        assert!(validate_schedule(Mode::Offline, SEED, binding, &trials, &witnesses).is_err());
+        trials[1].appearance_us = None;
+        trials[1].verified_us = None;
+        trials[1].failure = Some("interrupted before reveal".into());
+        assert!(validate_schedule(Mode::Offline, SEED, binding, &trials, &witnesses).is_ok());
+        trials[1].failure = None;
         trials[1].appearance_us = Some(1);
         trials[1].verified_us = Some(2);
-        assert!(validate_schedule(Mode::Offline, binding, &trials, &witnesses).is_err());
+        assert!(validate_schedule(Mode::Offline, SEED, binding, &trials, &witnesses).is_err());
     }
 
     #[test]

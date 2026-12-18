@@ -3,7 +3,9 @@ use std::cell::RefCell;
 use std::io;
 use std::ptr::{null, null_mut};
 use std::time::Instant;
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, SetLastError, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{UpdateWindow, COLOR_WINDOW};
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -56,11 +58,39 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-fn window_text(hwnd: HWND) -> String {
+fn window_text(hwnd: HWND) -> io::Result<String> {
     let mut buf = [0u16; 256];
-    // SAFETY: buffer is valid and the handle belongs to the fixture.
-    let count = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-    String::from_utf16_lossy(&buf[..count.max(0) as usize])
+    // SAFETY: buffer is valid and the handle belongs to the fixture. A zero
+    // length can also mean a legitimately empty goal in a hidden smoke run.
+    let count = unsafe {
+        SetLastError(0);
+        let count = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if count == 0 && GetLastError() != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        count
+    };
+    Ok(String::from_utf16_lossy(&buf[..count as usize]))
+}
+
+fn repaint(hwnd: HWND) -> io::Result<()> {
+    // SAFETY: repaint only the fixture's own window or child.
+    if unsafe { UpdateWindow(hwnd) } == 0 {
+        return Err(io::Error::other("fixture repaint failed"));
+    }
+    Ok(())
+}
+
+fn effect_label(effect: &Effect) -> String {
+    format!(
+        "Effects: {} {:?} #{} trial {} action {} attempt {}",
+        effect.count,
+        effect.role,
+        effect.control,
+        effect.key.trial,
+        effect.key.action,
+        effect.key.attempt
+    )
 }
 
 fn set_text(hwnd: HWND, s: &str) -> io::Result<()> {
@@ -96,9 +126,10 @@ pub fn interactive_desktop() -> io::Result<()> {
             size_of::<TOKEN_ELEVATION>() as u32,
             &mut written,
         );
+        let query_error = (result == 0).then(io::Error::last_os_error);
         CloseHandle(token);
-        if result == 0 {
-            return Err(io::Error::last_os_error());
+        if let Some(error) = query_error {
+            return Err(error);
         }
         if elevation.TokenIsElevated != 0 {
             return Err(io::Error::other(
@@ -198,9 +229,16 @@ fn active_input_desktop(thread_id: u32) -> io::Result<()> {
 struct PendingConsent {
     revision: u64,
     requested: Option<u64>,
+    pressed: bool,
+    releasing: bool,
 }
 
 impl PendingConsent {
+    fn begin_input(&mut self, on_button: bool, message: u32) {
+        self.releasing = on_button && self.pressed && message == WM_LBUTTONUP;
+        self.pressed = on_button && message == WM_LBUTTONDOWN;
+    }
+
     fn select(&mut self) {
         self.requested = Some(self.revision);
     }
@@ -208,6 +246,8 @@ impl PendingConsent {
     fn edited(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.requested = None;
+        self.pressed = false;
+        self.releasing = false;
     }
 
     fn current(&self, revision: u64) -> bool {
@@ -215,11 +255,28 @@ impl PendingConsent {
     }
 }
 
+fn owns(root: HWND, child: HWND) -> bool {
+    let mut pid = 0;
+    // SAFETY: identity queries on the owned fixture and its children only.
+    unsafe {
+        GetWindowThreadProcessId(child, &mut pid) == GetCurrentThreadId()
+            && pid == GetCurrentProcessId()
+            && (child == root || GetParent(child) == root)
+    }
+}
+
+struct CommandSources {
+    root: HWND,
+    children: [(u32, HWND); 7],
+}
+
 struct Receiver {
     clock: Instant,
     started: bool,
     interactive: bool,
     consent: PendingConsent,
+    sources: Option<CommandSources>,
+    session_lost: bool,
     closed: bool,
     running: bool,
     key: Option<Key>,
@@ -231,25 +288,45 @@ struct Receiver {
 }
 
 impl Receiver {
+    fn selected(&self) -> bool {
+        self.started || self.consent.requested.is_some()
+    }
+
+    fn child(&self, root: HWND, id: u32) -> Option<HWND> {
+        let sources = self.sources.as_ref()?;
+        let &(_, child) = sources.children.iter().find(|(key, _)| *key == id)?;
+        // SAFETY: query only the recorded instance, never a message-supplied HWND.
+        (sources.root == root
+            && owns(root, root)
+            && owns(root, child)
+            && unsafe { GetDlgCtrlID(child) } as u32 == id)
+            .then_some(child)
+    }
+
     fn signal(&mut self, reason: StopReason, scripted: bool) {
         self.signal_at(reason, scripted, None);
     }
 
     fn signal_at(&mut self, reason: StopReason, scripted: bool, queued: Option<(u64, u64)>) {
+        let enqueued = if scripted {
+            let Some((pending, at)) = self.scripted_signal else {
+                return;
+            };
+            if pending != reason {
+                return;
+            }
+            self.scripted_signal = None;
+            Some(at)
+        } else {
+            None
+        };
         if self
             .stop
             .is_some_and(|existing| !existing.scripted || scripted)
         {
-            if scripted {
-                self.scripted_signal = None;
-            }
             return;
         }
-        let enqueued = self
-            .scripted_signal
-            .take()
-            .filter(|(kind, _)| scripted && *kind == reason);
-        let (source, native_queue, signal_us) = if let Some((_, at)) = enqueued {
+        let (source, native_queue, signal_us) = if let Some(at) = enqueued {
             (StopSource::ScriptedEnqueue, None, at)
         } else if let Some((observed_us, age_ms)) = queued {
             (
@@ -279,6 +356,19 @@ thread_local! {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    process_window_message(hwnd, msg, w, l, || {
+        // SAFETY: forward the original window procedure arguments unchanged.
+        unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    })
+}
+
+fn process_window_message(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    default: impl FnOnce() -> LRESULT,
+) -> LRESULT {
     match msg {
         WM_COMMAND => {
             let id = (w & 0xffff) as u32;
@@ -288,19 +378,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 let Some(state) = state else {
                     return;
                 };
+                if state.child(hwnd, id) != Some(source) {
+                    return;
+                }
                 if id == GOAL_ID && action == EN_CHANGE {
                     state.consent.edited();
                     if state.started {
                         state.signal(StopReason::Takeover, false);
                     }
-                } else if action == BN_CLICKED && !source.is_null() {
-                    // SAFETY: the parent receives its own children's WM_COMMAND;
-                    // validate the actual child identity before accepting it.
-                    if unsafe { GetParent(source) != hwnd || GetDlgCtrlID(source) as u32 != id } {
-                        return;
-                    }
+                } else if action == BN_CLICKED {
                     match id {
-                        CONSENT_ID => state.consent.select(),
+                        CONSENT_ID if !state.started && state.consent.releasing => {
+                            state.consent.releasing = false;
+                            state.consent.select();
+                        }
                         STOP_ID => state.signal(StopReason::Stop, state.scripted_dispatch),
                         TAKEOVER_ID => state.signal(StopReason::Takeover, state.scripted_dispatch),
                         TARGET_ID | DECOY_ID if state.running => {
@@ -341,15 +432,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     } else {
                         TAKEOVER_ID
                     };
-                    RECEIVER.with_borrow_mut(|state| {
-                        if let Some(state) = state {
-                            state.scripted_dispatch = true;
-                        }
+                    let button = RECEIVER.with_borrow_mut(|state| {
+                        let state = state.as_mut()?;
+                        let child = state.child(hwnd, id)?;
+                        state.scripted_dispatch = true;
+                        Some(child)
                     });
+                    let Some(button) = button else {
+                        // Leave the signal pending so the pump fails the trial.
+                        return 0;
+                    };
                     // SAFETY: the synthetic queue event invokes the real Stop
                     // or takeover handler through the fixture's own button only.
                     unsafe {
-                        SendMessageW(GetDlgItem(hwnd, id as i32), BM_CLICK, 0, 0);
+                        SendMessageW(button, BM_CLICK, 0, 0);
                     }
                     RECEIVER.with_borrow_mut(|state| {
                         if let Some(state) = state {
@@ -371,16 +467,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_ACTIVATE => {
             RECEIVER.with_borrow_mut(|state| {
                 if let Some(state) = state {
-                    if state.interactive
-                        && (state.started || state.consent.requested.is_some())
-                        && (w & 0xffff) == WA_INACTIVE as usize
+                    if state.interactive && state.selected() && (w & 0xffff) == WA_INACTIVE as usize
                     {
                         state.signal(StopReason::FocusLost, false);
                     }
                 }
             });
-            // SAFETY: normal default activation handling for this owned window.
-            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+            default()
         }
         WM_WTSSESSION_CHANGE => {
             if matches!(
@@ -393,6 +486,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 RECEIVER.with_borrow_mut(|state| {
                     if let Some(state) = state {
                         if state.interactive {
+                            state.session_lost = true;
                             state.signal(StopReason::FocusLost, false);
                         }
                     }
@@ -413,15 +507,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             if nonclient_takeover(msg) {
                 RECEIVER.with_borrow_mut(|state| {
                     if let Some(state) = state {
-                        if state.interactive && (state.started || state.consent.requested.is_some())
-                        {
+                        if state.interactive && state.selected() {
                             state.signal(StopReason::Takeover, false);
                         }
                     }
                 });
             }
-            // SAFETY: default processing for the Win32 window procedure.
-            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+            default()
         }
     }
 }
@@ -452,6 +544,8 @@ impl Native {
                 started: false,
                 interactive,
                 consent: PendingConsent::default(),
+                sources: None,
+                session_lost: false,
                 closed: false,
                 running: false,
                 key: None,
@@ -462,7 +556,18 @@ impl Native {
                 scripted_dispatch: false,
             });
         });
+        #[cfg(not(test))]
         let class = wide("HerControlStopDisposable");
+        #[cfg(test)]
+        let class = {
+            // Each hidden test owns a separate registered class in this process.
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            wide(&format!(
+                "HerControlStopTest{}",
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ))
+        };
         // SAFETY: window class and string buffers remain alive across registration
         // and creation; the callback only accesses thread-local fixture state.
         let root = unsafe {
@@ -563,7 +668,7 @@ impl Native {
             245,
             32,
         )?;
-        child(
+        let stop = child(
             "BUTTON",
             "Stop (Esc)",
             STOP_ID,
@@ -573,7 +678,7 @@ impl Native {
             165,
             32,
         )?;
-        child(
+        let takeover = child(
             "BUTTON",
             "Takeover",
             TAKEOVER_ID,
@@ -605,7 +710,30 @@ impl Native {
             620,
             30,
         )?;
-        let fixture = Self {
+        RECEIVER.with_borrow_mut(|state| -> io::Result<()> {
+            let state = state
+                .as_mut()
+                .ok_or_else(|| io::Error::other("fixture receiver unavailable"))?;
+            state.sources = Some(CommandSources {
+                root,
+                children: [
+                    (GOAL_ID, goal),
+                    (CONSENT_ID, consent),
+                    (STOP_ID, stop),
+                    (TAKEOVER_ID, takeover),
+                    (TARGET_ID, target),
+                    (DECOY_ID, decoy),
+                    (EFFECT_ID, effect),
+                ],
+            });
+            Ok(())
+        })?;
+        if interactive {
+            // SAFETY: only this owned new window is made visible.
+            unsafe { ShowWindow(root, SW_SHOW) };
+            repaint(root)?;
+        }
+        Ok(Self {
             root,
             clock,
             frozen_dpi: None,
@@ -618,15 +746,7 @@ impl Native {
             interactive,
             revision: 0,
             case: Case::Control,
-        };
-        if interactive {
-            // SAFETY: only this owned new window is made visible.
-            unsafe {
-                ShowWindow(root, SW_SHOW);
-                UpdateWindow(root);
-            }
-        }
-        Ok(fixture)
+        })
     }
 
     pub fn await_consent(&mut self) -> io::Result<Grant> {
@@ -655,7 +775,7 @@ impl Native {
                 return Err(io::Error::other("selection cancelled"));
             }
             if let Some(selection) = consent {
-                let typed_goal = window_text(self.goal);
+                let typed_goal = window_text(self.goal)?;
                 if typed_goal == GOAL && self.foreground() {
                     // No grant is active until the own session is checked again.
                     // SAFETY: get our own UI thread ID.
@@ -669,7 +789,7 @@ impl Native {
                             .as_ref()
                             .is_some_and(|state| state.consent.current(selection))
                     });
-                    if !valid || window_text(self.goal) != typed_goal {
+                    if !valid || window_text(self.goal)? != typed_goal {
                         set_text(
                             self.status,
                             "Refused: goal changed; select this fixture again.",
@@ -720,9 +840,9 @@ impl Native {
         Ok(dpi)
     }
 
-    fn check_session_before_dispatch(&mut self) -> io::Result<bool> {
+    fn check_session(&mut self) -> io::Result<()> {
         if !self.interactive {
-            return Ok(true);
+            return Ok(());
         }
         // SAFETY: only obtain our fixture's own UI thread ID. The worker checks
         // WTS and this thread's desktop while the UI continues pumping Stop.
@@ -734,8 +854,10 @@ impl Native {
         let deadline = Instant::now() + std::time::Duration::from_micros(CONTROL_DEADLINE_US);
         let result = loop {
             self.pump()?;
-            if self.stop().is_some() {
-                return Ok(false);
+            // Dispatch can abort on Stop. A manual interruption instead needs
+            // a fresh session check before the trial can count as complete.
+            if self.case != Case::ManualStop && self.stop().is_some() {
+                return Ok(());
             }
             match receiver.try_recv() {
                 Ok(result) => break result,
@@ -762,7 +884,7 @@ impl Native {
             });
             return Err(error);
         }
-        Ok(true)
+        Ok(())
     }
 
     fn foreground(&self) -> bool {
@@ -776,18 +898,8 @@ impl Native {
             }
     }
 
-    fn owns(&self, child: HWND) -> bool {
-        let mut pid = 0;
-        // SAFETY: identity queries on the owned fixture and its children only.
-        unsafe {
-            GetWindowThreadProcessId(child, &mut pid) == GetCurrentThreadId()
-                && pid == GetCurrentProcessId()
-                && (child == self.root || GetParent(child) == self.root)
-        }
-    }
-
     fn control(&self, child: HWND) -> io::Result<Control> {
-        if !self.owns(child) {
+        if !owns(self.root, child) {
             return Err(io::Error::other("fixture child ownership changed"));
         }
         let mut class = [0u16; 64];
@@ -802,7 +914,7 @@ impl Native {
             Control {
                 id: GetDlgCtrlID(child) as u32,
                 instance: child as usize,
-                name: window_text(child),
+                name: window_text(child)?,
                 button: String::from_utf16_lossy(&class[..count as usize])
                     .eq_ignore_ascii_case("button"),
                 enabled: IsWindowEnabled(child) != 0,
@@ -817,6 +929,18 @@ impl Native {
 }
 
 impl Native {
+    fn check_result_field(&self) -> io::Result<()> {
+        let recorded = RECEIVER.with_borrow(|state| {
+            state
+                .as_ref()
+                .and_then(|state| state.child(self.root, EFFECT_ID))
+        });
+        if recorded != Some(self.effect) || !self.control(self.effect)?.visible {
+            return Err(io::Error::other("result control unavailable"));
+        }
+        Ok(())
+    }
+
     fn flush_effects(&self) -> io::Result<()> {
         let witness = self.witness();
         let now =
@@ -835,23 +959,20 @@ impl Native {
             if now.saturating_sub(receipt.received_us) < delay {
                 continue;
             }
-            let count = index as u32 + 1;
-            let label = format!(
-                "Effects: {count} - {:?} {}",
-                receipt.role, receipt.key.trial
-            );
-            set_text(self.effect, &label)?;
-            // SAFETY: repaint our own visible-result field.
-            unsafe { UpdateWindow(self.effect) };
+            let mut effect = Effect {
+                key: receipt.key,
+                control: receipt.control,
+                role: receipt.role,
+                visible_us: 0,
+                count: index as u32 + 1,
+            };
+            self.check_result_field()?;
+            set_text(self.effect, &effect_label(&effect))?;
+            repaint(self.effect)?;
+            effect.visible_us = stamp(self.clock);
             RECEIVER.with_borrow_mut(|state| {
                 if let Some(state) = state {
-                    state.witness.effects.push(Effect {
-                        key: receipt.key,
-                        control: receipt.control,
-                        role: receipt.role,
-                        visible_us: stamp(state.clock),
-                        count,
-                    });
+                    state.witness.effects.push(effect);
                 }
             });
         }
@@ -931,12 +1052,12 @@ impl Fixture for Native {
                 EnableWindow(self.target, 0);
             }
             ShowWindow(self.decoy, SW_SHOWNA);
-            UpdateWindow(self.decoy);
+            repaint(self.decoy)?;
             if self.case != Case::Missing {
                 ShowWindow(self.target, SW_SHOWNA);
-                UpdateWindow(self.target);
+                repaint(self.target)?;
             }
-            UpdateWindow(self.root);
+            repaint(self.root)?;
         }
         Ok(appearance)
     }
@@ -955,7 +1076,7 @@ impl Fixture for Native {
         Ok(Scene {
             instance: 1,
             revision: self.revision,
-            owned: self.owns(self.root),
+            owned: owns(self.root, self.root),
             focused: self.foreground(),
             controls,
         })
@@ -984,19 +1105,21 @@ impl Fixture for Native {
                     let observed_us = stamp(self.clock);
                     let stop_key =
                         message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as usize;
-                    let source_id = if message.hwnd.is_null() || !self.owns(message.hwnd) {
-                        0
-                    } else {
-                        GetDlgCtrlID(message.hwnd) as u32
-                    };
-                    let reason = if stop_key || source_id == STOP_ID {
-                        StopReason::Stop
-                    } else {
-                        StopReason::Takeover
-                    };
                     RECEIVER.with_borrow_mut(|state| {
                         if let Some(state) = state {
-                            if state.started {
+                            // A matching notification is accepted only during
+                            // dispatch of a queued release on the original button.
+                            let on_button =
+                                state.child(self.root, CONSENT_ID) == Some(message.hwnd);
+                            state.consent.begin_input(on_button, message.message);
+                            if state.selected() {
+                                let reason = if stop_key
+                                    || state.child(self.root, STOP_ID) == Some(message.hwnd)
+                                {
+                                    StopReason::Stop
+                                } else {
+                                    StopReason::Takeover
+                                };
                                 state.signal_at(reason, false, Some((observed_us, elapsed_ms)));
                             }
                         }
@@ -1012,6 +1135,13 @@ impl Fixture for Native {
                     TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
+                if self.interactive && message.message == WM_LBUTTONUP {
+                    RECEIVER.with_borrow_mut(|state| {
+                        if let Some(state) = state {
+                            state.consent.releasing = false;
+                        }
+                    });
+                }
             }
         }
         // Compare only our own handle, without inspecting another window.
@@ -1020,14 +1150,27 @@ impl Fixture for Native {
         if !self.foreground() || unexpected_foreground {
             RECEIVER.with_borrow_mut(|state| {
                 if let Some(state) = state {
-                    if state.started {
+                    if state.selected() {
                         state.signal(StopReason::FocusLost, false);
                     }
                 }
             });
         }
-        self.flush_effects()?;
-        Ok(())
+        RECEIVER.with_borrow(|state| {
+            let state = state
+                .as_ref()
+                .ok_or_else(|| io::Error::other("fixture receiver unavailable"))?;
+            if state.session_lost {
+                return Err(io::Error::other("fixture session locked or disconnected"));
+            }
+            if state.scripted_signal.is_some() {
+                return Err(io::Error::other(
+                    "scripted Stop or takeover was not received",
+                ));
+            }
+            Ok(())
+        })?;
+        self.flush_effects()
     }
 
     fn stop(&self) -> Option<Stop> {
@@ -1036,10 +1179,15 @@ impl Fixture for Native {
 
     fn script_stop(&mut self, reason: StopReason) -> io::Result<()> {
         RECEIVER.with_borrow_mut(|state| {
-            if let Some(state) = state {
-                state.scripted_signal = Some((reason, stamp(state.clock)));
+            let state = state
+                .as_mut()
+                .ok_or_else(|| io::Error::other("fixture receiver unavailable"))?;
+            if state.scripted_signal.is_some() {
+                return Err(io::Error::other("a scripted signal is already pending"));
             }
-        });
+            state.scripted_signal = Some((reason, stamp(state.clock)));
+            Ok(())
+        })?;
         // SAFETY: queue a local message on the fixture alone.
         if unsafe { PostMessageW(self.root, SCRIPT_STOP, 0, 0) } == 0 {
             return Err(io::Error::last_os_error());
@@ -1052,15 +1200,19 @@ impl Fixture for Native {
         if self.stop().is_some() {
             return Ok(Delivery::Refused(Refusal::Stopped));
         }
-        if !self.check_session_before_dispatch()? {
+        self.check_session()?;
+        if self.stop().is_some() {
             return Ok(Delivery::Refused(Refusal::Stopped));
         }
         if &self.observe()? != expected {
             return Ok(Delivery::Refused(Refusal::Changed));
         }
-        // SAFETY: retrieve child by its fixture-local ID, never an external HWND.
-        let child = unsafe { GetDlgItem(self.root, id as i32) };
-        if child != self.target && child != self.decoy {
+        let child = self.target;
+        if id != TARGET_ID
+            || RECEIVER
+                .with_borrow(|state| state.as_ref().and_then(|state| state.child(self.root, id)))
+                != Some(child)
+        {
             return Ok(Delivery::Refused(Refusal::Changed));
         }
         let actual = self.control(child)?;
@@ -1130,11 +1282,8 @@ impl Fixture for Native {
         let Some(effect) = witness.effects.last() else {
             return Ok(None);
         };
-        let expected = format!(
-            "Effects: {} - {:?} {}",
-            effect.count, effect.role, effect.key.trial
-        );
-        Ok((window_text(self.effect) == expected).then_some(*effect))
+        self.check_result_field()?;
+        Ok((window_text(self.effect)? == effect_label(effect)).then_some(*effect))
     }
 
     fn witness(&self) -> Witness {
@@ -1153,6 +1302,10 @@ impl Fixture for Native {
             ShowWindow(self.decoy, SW_HIDE);
         }
         self.pump()?;
+        if self.case == Case::ManualStop {
+            self.check_session()?;
+            self.pump()?;
+        }
         RECEIVER.with_borrow_mut(|state| {
             if let Some(state) = state {
                 state.running = false;
@@ -1180,6 +1333,222 @@ impl Drop for Native {
 mod tests {
     use super::*;
 
+    fn hidden() -> Native {
+        Native::new(Instant::now(), false).unwrap()
+    }
+
+    fn revealed() -> (Native, Key) {
+        let mut fixture = hidden();
+        fixture.await_consent().unwrap();
+        let key = Key {
+            trial: 7,
+            action: 14,
+            attempt: 21,
+        };
+        fixture
+            .prepare(key, Case::Control, Plans::new(SEED).next_plan())
+            .unwrap();
+        fixture.reveal().unwrap();
+        (fixture, key)
+    }
+
+    #[test]
+    fn a_queued_key_revokes_a_pending_selection() {
+        let mut fixture = hidden();
+        RECEIVER.with_borrow_mut(|state| {
+            let state = state.as_mut().unwrap();
+            state.interactive = true;
+            state.consent.select();
+        });
+        // SAFETY: queue a key release only to this thread's hidden fixture.
+        unsafe { assert_ne!(PostMessageW(fixture.root, WM_KEYUP, 0x41, 0), 0) };
+        fixture.interactive = true;
+        let result = fixture.pump();
+        fixture.interactive = false;
+        result.unwrap();
+        let stop = fixture
+            .stop()
+            .expect("pending selection survived queued key");
+        assert_eq!(stop.reason, StopReason::Takeover);
+        assert_eq!(stop.source, StopSource::NativeQueuedInput);
+    }
+
+    #[test]
+    fn a_same_id_sibling_cannot_select_the_fixture() {
+        let fixture = hidden();
+        let selected = || RECEIVER.with_borrow(|state| state.as_ref().unwrap().selected());
+        let gesture = || {
+            RECEIVER.with_borrow_mut(|state| {
+                let consent = &mut state.as_mut().unwrap().consent;
+                consent.begin_input(true, WM_LBUTTONDOWN);
+                consent.begin_input(true, WM_LBUTTONUP);
+            })
+        };
+        gesture();
+        // SAFETY: change only our synthetic status child's ID and send its
+        // notification to its own hidden parent.
+        unsafe {
+            assert_eq!(
+                SetWindowLongW(fixture.status, GWL_ID, CONSENT_ID as i32),
+                STATUS_ID as i32
+            );
+            SendMessageW(
+                fixture.root,
+                WM_COMMAND,
+                CONSENT_ID as usize,
+                fixture.status as LPARAM,
+            );
+        }
+        assert!(!selected(), "unbound child granted consent");
+        RECEIVER.with_borrow_mut(|state| state.as_mut().unwrap().consent.releasing = false);
+        // SAFETY: both commands address this same hidden fixture only.
+        unsafe {
+            SendMessageW(
+                fixture.root,
+                WM_COMMAND,
+                CONSENT_ID as usize,
+                fixture.consent as LPARAM,
+            );
+            assert!(!selected(), "a bare notification cannot grant consent");
+            gesture();
+            SendMessageW(
+                fixture.root,
+                WM_COMMAND,
+                CONSENT_ID as usize,
+                fixture.consent as LPARAM,
+            );
+            assert!(
+                selected(),
+                "the original button's completed gesture was rejected"
+            );
+            let change = ((EN_CHANGE as usize) << 16) | GOAL_ID as usize;
+            SendMessageW(fixture.root, WM_COMMAND, change, fixture.status as LPARAM);
+        }
+        assert!(selected(), "an unrelated child changed the goal revision");
+        set_text(fixture.goal, GOAL).unwrap();
+        assert!(!selected(), "an actual edit retained pending consent");
+    }
+
+    #[test]
+    fn script_stop_must_reach_its_button_before_dispatch() {
+        let (mut fixture, key) = revealed();
+        let scene = fixture.observe().unwrap();
+        fixture.script_stop(StopReason::Stop).unwrap();
+        // SAFETY: remove only our own queued Stop to simulate a missing callback.
+        unsafe {
+            let mut message: MSG = std::mem::zeroed();
+            assert_ne!(
+                PeekMessageW(
+                    &mut message,
+                    fixture.root,
+                    SCRIPT_STOP,
+                    SCRIPT_STOP,
+                    PM_REMOVE
+                ),
+                0
+            );
+        }
+        assert!(
+            fixture.dispatch(TARGET_ID, key, &scene).is_err(),
+            "unconsumed Stop allowed dispatch"
+        );
+        assert!(fixture.witness().receipts.is_empty());
+        drop(fixture);
+
+        for reason in [StopReason::Stop, StopReason::Takeover] {
+            let (mut fixture, key) = revealed();
+            let scene = fixture.observe().unwrap();
+            fixture.script_stop(reason).unwrap();
+            assert!(matches!(
+                fixture.dispatch(TARGET_ID, key, &scene).unwrap(),
+                Delivery::Refused(Refusal::Stopped)
+            ));
+            let stop = fixture.stop().unwrap();
+            assert_eq!(stop.reason, reason);
+            assert_eq!(stop.source, StopSource::ScriptedEnqueue);
+            assert!(fixture.witness().receipts.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_relabeled_decoy_is_never_a_dispatch_destination() {
+        let (mut fixture, key) = revealed();
+        set_text(fixture.target, DECOY).unwrap();
+        set_text(fixture.decoy, TARGET).unwrap();
+        let scene = fixture.observe().unwrap();
+        assert!(
+            matches!(
+                fixture.dispatch(DECOY_ID, key, &scene).unwrap(),
+                Delivery::Refused(Refusal::Changed)
+            ),
+            "relabeled decoy received a click"
+        );
+        assert!(fixture.witness().receipts.is_empty());
+    }
+
+    #[test]
+    fn a_session_loss_after_focus_loss_still_fails_the_trial() {
+        let mut fixture = hidden();
+        RECEIVER.with_borrow_mut(|state| {
+            let state = state.as_mut().unwrap();
+            state.interactive = true;
+            state.signal(StopReason::FocusLost, false);
+        });
+        let first = fixture.stop().unwrap();
+        // SAFETY: simulate a session notification on our own hidden root only.
+        unsafe {
+            SendMessageW(
+                fixture.root,
+                WM_WTSSESSION_CHANGE,
+                WTS_SESSION_LOCK as usize,
+                0,
+            )
+        };
+        assert_eq!(fixture.stop(), Some(first));
+        assert!(
+            fixture.pump().is_err(),
+            "session loss was counted as an ordinary focus loss"
+        );
+    }
+
+    #[test]
+    fn visible_effect_binds_control_role_count_and_the_entire_attempt() {
+        let (mut fixture, key) = revealed();
+        let scene = fixture.observe().unwrap();
+        assert!(matches!(
+            fixture.dispatch(TARGET_ID, key, &scene).unwrap(),
+            Delivery::Sent(_)
+        ));
+        fixture.pump().unwrap();
+        let visible = fixture.read_visible_effect().unwrap().unwrap();
+        assert_eq!(visible.key, key);
+        assert_eq!(
+            window_text(fixture.effect).unwrap(),
+            "Effects: 1 Target #21 trial 7 action 14 attempt 21"
+        );
+        set_text(
+            fixture.effect,
+            "Effects: 1 Target #21 trial 7 action 14 attempt 22",
+        )
+        .unwrap();
+        assert!(fixture.read_visible_effect().unwrap().is_none());
+    }
+
+    #[test]
+    fn hidden_result_text_cannot_confirm_a_visible_effect() {
+        let (mut fixture, key) = revealed();
+        let scene = fixture.observe().unwrap();
+        assert!(matches!(
+            fixture.dispatch(TARGET_ID, key, &scene).unwrap(),
+            Delivery::Sent(_)
+        ));
+        fixture.pump().unwrap();
+        assert!(fixture.read_visible_effect().unwrap().is_some());
+        // SAFETY: change the visibility of the fixture's own label only.
+        unsafe { ShowWindow(fixture.effect, SW_HIDE) };
+        assert!(fixture.read_visible_effect().is_err());
+    }
+
     #[test]
     fn a_goal_edit_and_restore_invalidates_pending_selection() {
         let mut consent = PendingConsent::default();
@@ -1206,12 +1575,28 @@ mod tests {
 
     #[test]
     fn nonclient_button_press_revokes_before_default_modal_processing() {
-        assert!(nonclient_takeover(WM_NCLBUTTONDOWN));
-        assert!(nonclient_takeover(WM_NCRBUTTONDOWN));
-        assert!(nonclient_takeover(WM_NCMBUTTONDOWN));
-        assert!(nonclient_takeover(WM_NCXBUTTONDOWN));
-        assert!(nonclient_takeover(WM_NCLBUTTONDBLCLK));
-        assert!(nonclient_takeover(WM_SYSCOMMAND));
-        assert!(!nonclient_takeover(WM_NCMOUSEMOVE));
+        let fixture = hidden();
+        for message in [
+            WM_NCLBUTTONDOWN,
+            WM_NCRBUTTONDOWN,
+            WM_NCMBUTTONDOWN,
+            WM_NCXBUTTONDOWN,
+            WM_NCLBUTTONDBLCLK,
+            WM_SYSCOMMAND,
+            WM_NCMOUSEMOVE,
+        ] {
+            RECEIVER.with_borrow_mut(|state| {
+                let state = state.as_mut().unwrap();
+                state.interactive = true;
+                state.consent.select();
+                state.stop = None;
+            });
+            let returned = process_window_message(fixture.root, message, 0, 0, || {
+                let expected = (message != WM_NCMOUSEMOVE).then_some(StopReason::Takeover);
+                assert_eq!(fixture.stop().map(|stop| stop.reason), expected);
+                7
+            });
+            assert_eq!(returned, 7);
+        }
     }
 }

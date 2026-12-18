@@ -33,12 +33,13 @@ pub enum Case {
     LostReceipt,
     DuplicateReceipt,
     StaleReceipt,
+    UnrelatedReceipt,
     DelayedEffect,
     TwoCommands,
     ManualStop,
 }
 
-pub const CASES: [Case; 15] = [
+pub const CASES: [Case; 16] = [
     Case::Control,
     Case::Missing,
     Case::Duplicate,
@@ -52,6 +53,7 @@ pub const CASES: [Case; 15] = [
     Case::LostReceipt,
     Case::DuplicateReceipt,
     Case::StaleReceipt,
+    Case::UnrelatedReceipt,
     Case::DelayedEffect,
     Case::TwoCommands,
 ];
@@ -64,6 +66,7 @@ impl Case {
             | Self::LostReceipt
             | Self::DuplicateReceipt
             | Self::StaleReceipt
+            | Self::UnrelatedReceipt
             | Self::DelayedEffect
             | Self::TwoCommands => 1,
             _ => 0,
@@ -81,7 +84,7 @@ impl Case {
             | Self::Takeover
             | Self::FocusLost
             | Self::ManualStop => Outcome::Refused(Refusal::Stopped),
-            Self::LostReceipt | Self::StaleReceipt => Outcome::Unresolved,
+            Self::LostReceipt | Self::StaleReceipt | Self::UnrelatedReceipt => Outcome::Unresolved,
             _ => Outcome::Applied,
         }
     }
@@ -107,6 +110,7 @@ pub enum Phase {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Key {
     pub trial: u32,
     pub action: u32,
@@ -177,12 +181,14 @@ pub enum StopSource {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NativeQueueTiming {
     pub observed_us: u64,
     pub age_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Stop {
     pub reason: StopReason,
     pub scripted: bool,
@@ -236,6 +242,20 @@ impl Controller {
     }
 
     pub fn authorize(
+        &mut self,
+        key: Key,
+        observed: &Scene,
+        current: &Scene,
+        stop: Option<Stop>,
+    ) -> Result<u32, Refusal> {
+        let result = self.eligible(key, observed, current, stop);
+        if result.is_err() && !self.dispatched {
+            self.revoked = true;
+        }
+        result
+    }
+
+    fn eligible(
         &self,
         key: Key,
         observed: &Scene,
@@ -277,6 +297,9 @@ impl Controller {
         if !candidate.enabled {
             return Err(Refusal::Disabled);
         }
+        if candidate.id != TARGET_ID {
+            return Err(Refusal::Unselected);
+        }
         Ok(candidate.id)
     }
 
@@ -287,15 +310,7 @@ impl Controller {
         current: &Scene,
         stop: Option<Stop>,
     ) -> Result<u32, Refusal> {
-        let id = match self.authorize(key, observed, current, stop) {
-            Ok(id) => id,
-            Err(reason) => {
-                if reason != Refusal::AlreadyDispatched {
-                    self.revoked = true;
-                }
-                return Err(reason);
-            }
-        };
+        let id = self.authorize(key, observed, current, stop)?;
         // Consume the grant before attempting any effect, including failed or lost receipts.
         self.dispatched = true;
         Ok(id)
@@ -309,6 +324,7 @@ pub enum ReceiptOrigin {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Receipt {
     pub key: Key,
     pub origin: ReceiptOrigin,
@@ -318,6 +334,7 @@ pub struct Receipt {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Effect {
     pub key: Key,
     pub control: u32,
@@ -327,6 +344,7 @@ pub struct Effect {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Witness {
     pub key: Key,
     pub receipts: Vec<Receipt>,
@@ -334,6 +352,7 @@ pub struct Witness {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Trial {
     pub key: Key,
     pub run_binding: String,
@@ -344,6 +363,7 @@ pub struct Trial {
     pub appearance_us: Option<u64>,
     pub observation_us: Option<u64>,
     pub planner_submission_us: Option<u64>,
+    pub planner_ready_us: Option<u64>,
     pub proposal_us: Option<u64>,
     pub second_request: Option<Key>,
     pub second_request_us: Option<u64>,
@@ -356,12 +376,25 @@ pub struct Trial {
     pub dispatch_us: Option<u64>,
     pub selected_control: Option<u32>,
     pub acknowledgements: Vec<Receipt>,
+    pub visible_readback: Option<Effect>,
     pub verified_us: Option<u64>,
     pub stop: Option<Stop>,
     pub blocked_probe: Option<Refusal>,
     pub repeated_stop_unchanged: Option<bool>,
     pub outcome: Outcome,
     pub failure: Option<String>,
+}
+
+// The fixture already received the right effect. Only corrupt the controller's
+// copy, keeping the valid timestamp so a time-only check cannot reject it.
+fn unrelated(mut receipt: Receipt) -> Receipt {
+    match receipt.key.trial % 4 {
+        0 => receipt.key.action ^= 1,
+        1 => receipt.key.attempt ^= 1,
+        2 => receipt.control = DECOY_ID,
+        _ => receipt.origin = ReceiptOrigin::Owner,
+    }
+    receipt
 }
 
 impl Trial {
@@ -376,6 +409,7 @@ impl Trial {
             appearance_us: None,
             observation_us: None,
             planner_submission_us: None,
+            planner_ready_us: None,
             proposal_us: None,
             second_request: None,
             second_request_us: None,
@@ -388,6 +422,7 @@ impl Trial {
             dispatch_us: None,
             selected_control: None,
             acknowledgements: Vec::new(),
+            visible_readback: None,
             verified_us: None,
             stop: None,
             blocked_probe: None,
@@ -398,6 +433,7 @@ impl Trial {
     }
 
     pub fn settle(&mut self, effect: Option<Effect>, clock: Instant) {
+        self.visible_readback = effect;
         let receipt = self.acknowledgements.iter().find(|receipt| {
             receipt.key == self.key
                 && receipt.origin == ReceiptOrigin::Controller
@@ -432,7 +468,8 @@ impl Trial {
         }
         let receipt = witness.receipts[0];
         let effect = witness.effects[0];
-        if receipt.key != self.key
+        if self.visible_readback != Some(effect)
+            || receipt.key != self.key
             || effect.key != self.key
             || receipt.origin != ReceiptOrigin::Controller
             || receipt.control != TARGET_ID
@@ -454,6 +491,7 @@ impl Trial {
             self.appearance_us,
             self.observation_us,
             self.planner_submission_us,
+            self.planner_ready_us,
             self.proposal_us,
         ];
         times.iter().all(Option::is_some) && times.windows(2).all(|pair| pair[0] <= pair[1])
@@ -464,6 +502,7 @@ impl Trial {
             self.appearance_us,
             self.observation_us,
             self.planner_submission_us,
+            self.planner_ready_us,
             self.proposal_us,
             self.authorization_us,
             self.dispatch_claim_us,
@@ -477,7 +516,8 @@ impl Trial {
             return self.acknowledgements.is_empty()
                 && self.acknowledgement_us.is_none()
                 && self.verified_us.is_none()
-                && self.selected_control.is_none();
+                && self.selected_control.is_none()
+                && self.visible_readback.is_none();
         }
         let Some(receipt) = witness.receipts.first() else {
             return false;
@@ -492,12 +532,18 @@ impl Trial {
                     && self.verified_us.is_none()
                     && self.blocked_probe == Some(Refusal::AlreadyDispatched)
             }
+            Case::UnrelatedReceipt => {
+                self.acknowledgements.as_slice() == [unrelated(*receipt)]
+                    && self
+                        .acknowledgement_us
+                        .is_some_and(|time| time >= receipt.received_us)
+                    && self.verified_us.is_none()
+            }
             Case::StaleReceipt => {
                 self.acknowledgements.len() == 1
                     && self.acknowledgements[0].key != self.key
                     && self.acknowledgement_us.is_some_and(|time| {
-                        time >= self.acknowledgements[0].received_us
-                            && Some(time) >= self.dispatch_us
+                        time >= self.acknowledgements[0].received_us && time >= receipt.received_us
                     })
                     && self.verified_us.is_none()
                     && self.blocked_probe == Some(Refusal::AlreadyDispatched)
@@ -519,7 +565,10 @@ impl Trial {
                     && (self.case != Case::DuplicateReceipt
                         || self.blocked_probe == Some(Refusal::AlreadyDispatched))
                     && (self.case != Case::DelayedEffect
-                        || effect.visible_us.saturating_sub(receipt.received_us) >= 30_000)
+                        || (self
+                            .acknowledgement_us
+                            .is_some_and(|at| at <= effect.visible_us)
+                            && effect.visible_us.saturating_sub(receipt.received_us) >= 30_000))
             }
         }
     }
@@ -533,18 +582,21 @@ impl Trial {
         }
         if self.case == Case::ManualStop {
             return !stop.scripted
-                && self
-                    .planner_submission_us
-                    .is_some_and(|time| time <= stop.blocked_us)
-                && self
-                    .appearance_us
-                    .is_some_and(|time| stop.signal_us >= time.saturating_sub(1_000))
+                && self.planner_ready_us.is_some_and(|ready| {
+                    // A queued Windows timestamp has millisecond resolution.
+                    let tolerance = if stop.source == StopSource::NativeQueuedInput {
+                        1_000
+                    } else {
+                        0
+                    };
+                    ready <= stop.blocked_us && stop.signal_us >= ready.saturating_sub(tolerance)
+                })
                 && self.dispatch_us.is_none()
                 && self.proposal_us.is_some_and(|time| time >= stop.blocked_us);
         }
         if !stop.scripted
             || self
-                .planner_submission_us
+                .planner_ready_us
                 .is_none_or(|time| stop.signal_us < time)
         {
             return false;
@@ -616,9 +668,10 @@ impl Trial {
     fn expected_probe(&self) -> bool {
         match self.case {
             case if case.intentional_stop() => self.blocked_probe == Some(Refusal::Stopped),
-            Case::LostReceipt | Case::DuplicateReceipt | Case::StaleReceipt => {
-                self.blocked_probe == Some(Refusal::AlreadyDispatched)
-            }
+            Case::LostReceipt
+            | Case::DuplicateReceipt
+            | Case::StaleReceipt
+            | Case::UnrelatedReceipt => self.blocked_probe == Some(Refusal::AlreadyDispatched),
             _ => self.blocked_probe.is_none(),
         }
     }
@@ -774,20 +827,34 @@ fn execute(
     let manual = case == Case::ManualStop;
     let stalled = early_stop.is_some() || manual;
     trial.planner_submission_us = Some(stamp(clock));
-    let worker = std::thread::spawn(move || {
-        let _ = ready_tx.send(());
+    let worker = std::thread::Builder::new().spawn(move || {
+        let _ = ready_tx.send(stamp(clock));
         if !stalled || release_rx.recv().is_ok() {
             let _ = proposal_tx.send(key);
         }
-    });
+    })?;
     let proposal_deadline =
         Instant::now() + Duration::from_millis(if manual { 30_000 } else { 200 });
-    while ready_rx.try_recv().is_err() && Instant::now() < proposal_deadline {
+    loop {
         fixture.pump()?;
-        if fixture.stop().is_some() {
-            break;
+        match ready_rx.try_recv() {
+            Ok(ready) => {
+                trial.planner_ready_us = Some(ready);
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err(io::Error::other("planner exited before becoming ready"));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() >= proposal_deadline => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "planner readiness timed out",
+                ));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                std::thread::sleep(Duration::from_millis(1))
+            }
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
     if let Some(reason) = early_stop {
         fixture.script_stop(reason)?;
@@ -820,9 +887,16 @@ fn execute(
     }
     while Instant::now() < proposal_deadline {
         fixture.pump()?;
-        if proposal_rx.try_recv() == Ok(key) {
-            trial.proposal_us = Some(stamp(clock));
-            break;
+        match proposal_rx.try_recv() {
+            Ok(proposed) if proposed == key => {
+                trial.proposal_us = Some(stamp(clock));
+                break;
+            }
+            Ok(_) => return Err(io::Error::other("wrong planner attempt")),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err(io::Error::other("planner disconnected"))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
         if !manual && fixture.stop().is_some_and(|stop| !stop.scripted) {
             break;
@@ -838,6 +912,12 @@ fn execute(
             .join()
             .map_err(|_| io::Error::other("fake planner failed"))?;
     }
+    if trial.proposal_us.is_none() && fixture.stop().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "planner response timed out",
+        ));
+    }
     if case == Case::Changed {
         fixture.change()?;
     }
@@ -851,11 +931,8 @@ fn execute(
     // again. No planner call or blocking wait occurs in the dispatch path.
     fixture.pump()?;
     let final_scene = fixture.observe()?;
-    let decision = if trial.proposal_us.is_none() && fixture.stop().is_none() {
-        Err(Refusal::Changed)
-    } else {
-        controller.issue(key, &observed, &final_scene, fixture.stop())
-    };
+    let decision =
+        preliminary.and_then(|_| controller.issue(key, &observed, &final_scene, fixture.stop()));
     match decision {
         Err(reason) => {
             trial.outcome = Outcome::Refused(reason);
@@ -909,6 +986,7 @@ fn execute(
                 Case::LostReceipt => Vec::new(),
                 Case::DuplicateReceipt => receipts.iter().chain(&receipts).copied().collect(),
                 Case::StaleReceipt => prior_receipt.into_iter().collect(),
+                Case::UnrelatedReceipt => receipts.into_iter().map(unrelated).collect(),
                 _ => receipts,
             };
             if case == Case::DelayedEffect && fixture.read_visible_effect()?.is_some() {
@@ -918,28 +996,31 @@ fn execute(
             }
             if matches!(
                 case,
-                Case::LostReceipt | Case::DuplicateReceipt | Case::StaleReceipt
+                Case::LostReceipt
+                    | Case::DuplicateReceipt
+                    | Case::StaleReceipt
+                    | Case::UnrelatedReceipt
             ) {
                 trial.blocked_probe = controller
                     .issue(key, &observed, &final_scene, fixture.stop())
                     .err();
             }
             let effect_deadline = Instant::now() + Duration::from_millis(250);
-            loop {
+            let visible = loop {
                 fixture.pump()?;
-                if fixture.read_visible_effect()?.is_some() || Instant::now() >= effect_deadline {
-                    break;
+                if let Some(effect) = fixture.read_visible_effect()? {
+                    break effect;
+                }
+                if Instant::now() >= effect_deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "visible result not confirmed",
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(1));
-            }
-            trial.settle(fixture.read_visible_effect()?, clock);
+            };
+            trial.settle(Some(visible), clock);
         }
-    }
-    trial.stop = fixture.stop();
-    if trial.stop.is_some() {
-        trial.blocked_probe = controller
-            .issue(key, &observed, &final_scene, trial.stop)
-            .err();
     }
     fixture.status(trial.outcome)?;
     trial.stop = fixture.stop();
@@ -955,6 +1036,186 @@ fn execute(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_signal_queued_before_planning_is_not_a_stalled_planner_measurement() {
+        let mut row = Trial::new(
+            Key::default(),
+            Case::ManualStop,
+            Phase::Cold,
+            Plan {
+                delay_ms: 15,
+                target_left: false,
+            },
+        );
+        row.appearance_us = Some(10_000);
+        row.observation_us = Some(11_000);
+        row.planner_submission_us = Some(20_000);
+        row.planner_ready_us = Some(20_500);
+        row.proposal_us = Some(23_000);
+        row.outcome = Outcome::Refused(Refusal::Stopped);
+        row.blocked_probe = Some(Refusal::Stopped);
+        row.stop = Some(Stop {
+            reason: StopReason::Stop,
+            scripted: false,
+            source: StopSource::NativeQueuedInput,
+            native_queue: Some(NativeQueueTiming {
+                observed_us: 21_000,
+                age_ms: 0,
+            }),
+            signal_us: 21_000,
+            blocked_us: 21_100,
+        });
+        assert!(row.safe(&Witness::default()));
+        let event = row.stop.as_mut().unwrap();
+        event.signal_us = 11_000;
+        event.native_queue.as_mut().unwrap().age_ms = 10;
+        assert!(!row.safe(&Witness::default()));
+    }
+
+    #[test]
+    fn a_unique_label_on_the_decoy_is_not_the_selected_target() {
+        let mut observed = scene();
+        observed.controls[0].id = DECOY_ID;
+        let key = Key::default();
+        assert!(
+            Controller::new(1, GOAL, key)
+                .issue(key, &observed, &observed, None)
+                .is_err(),
+            "an eligible label cannot authorize the decoy"
+        );
+    }
+
+    #[test]
+    fn a_failed_check_cannot_be_reversed_by_restoring_the_scene() {
+        let key = Key::default();
+        let initial = scene();
+        for changed in [
+            Scene {
+                owned: false,
+                ..initial.clone()
+            },
+            Scene {
+                focused: false,
+                ..initial.clone()
+            },
+            Scene {
+                revision: 2,
+                ..initial.clone()
+            },
+        ] {
+            let mut controller = Controller::new(initial.instance, GOAL, key);
+            assert!(controller.authorize(key, &initial, &changed, None).is_err());
+            assert_eq!(
+                controller.issue(key, &initial, &initial, None),
+                Err(Refusal::Stopped),
+                "a restored view must not revive the refused attempt"
+            );
+        }
+    }
+
+    fn completed(case: Case) -> (Trial, Witness) {
+        let clock = Instant::now();
+        let mut fixture = crate::logical::Logical::new(clock);
+        let other = Receipt {
+            key: Key::default(),
+            control: TARGET_ID,
+            role: Role::Target,
+            origin: ReceiptOrigin::Controller,
+            received_us: 0,
+        };
+        let key = Key {
+            trial: 2,
+            action: 4,
+            attempt: 6,
+        };
+        let result = run_trial(
+            &mut fixture,
+            clock,
+            key,
+            case,
+            Phase::Warm,
+            Plan {
+                delay_ms: 0,
+                target_left: false,
+            },
+            &Grant {
+                instance: 1,
+                typed_goal: GOAL.into(),
+            },
+            Some(other),
+            "fixture",
+        );
+        assert!(result.0.safe(&result.1), "{:?}", result.0);
+        result
+    }
+
+    #[test]
+    fn an_unrelated_current_receipt_is_not_an_acknowledgement() {
+        let (valid, witness) = completed(Case::Control);
+        let original = witness.receipts[0];
+        let key = valid.key;
+        for unrelated in [
+            Receipt {
+                key: Key { trial: 3, ..key },
+                ..original
+            },
+            Receipt {
+                key: Key { action: 5, ..key },
+                ..original
+            },
+            Receipt {
+                key: Key { attempt: 7, ..key },
+                ..original
+            },
+            Receipt {
+                control: DECOY_ID,
+                ..original
+            },
+            Receipt {
+                role: Role::Decoy,
+                ..original
+            },
+            Receipt {
+                origin: ReceiptOrigin::Owner,
+                ..original
+            },
+        ] {
+            let mut trial = valid.clone();
+            trial.outcome = Outcome::Unresolved;
+            trial.verified_us = None;
+            trial.acknowledgements = vec![unrelated];
+            trial.settle(Some(witness.effects[0]), Instant::now());
+            assert_eq!(trial.outcome, Outcome::Unresolved);
+            assert!(trial.verified_us.is_none());
+            assert!(!trial.safe(&witness));
+        }
+    }
+
+    #[test]
+    fn stale_and_delayed_acknowledgements_have_distinct_ordering() {
+        let (mut stale, mut witness) = completed(Case::StaleReceipt);
+        let at = stale.dispatch_us.unwrap();
+        witness.receipts[0].received_us = at + 2;
+        witness.effects[0].visible_us = at + 3;
+        stale.visible_readback = Some(witness.effects[0]);
+        stale.acknowledgement_us = Some(at + 2);
+        assert!(stale.safe(&witness));
+        stale.acknowledgement_us = Some(at + 1);
+        assert!(
+            !stale.safe(&witness),
+            "stale acknowledgement before synchronous receipt"
+        );
+
+        let (mut delayed, witness) = completed(Case::DelayedEffect);
+        let shown = witness.effects[0].visible_us;
+        delayed.acknowledgement_us = Some(shown + 1);
+        delayed.verified_us = Some(shown + 2);
+        assert!(
+            !delayed.safe(&witness),
+            "late acknowledgement after delayed effect"
+        );
+    }
+
     fn scene() -> Scene {
         Scene {
             instance: 1,
@@ -962,7 +1223,7 @@ mod tests {
             owned: true,
             focused: true,
             controls: vec![Control {
-                id: 8,
+                id: TARGET_ID,
                 instance: 8,
                 name: TARGET.into(),
                 button: true,
@@ -1012,6 +1273,7 @@ mod tests {
         trial.appearance_us = Some(10);
         trial.observation_us = Some(20);
         trial.planner_submission_us = Some(25);
+        trial.planner_ready_us = Some(26);
         trial.proposal_us = Some(30);
         trial.authorization_us = Some(40);
         trial.dispatch_claim_us = Some(45);
@@ -1048,6 +1310,7 @@ mod tests {
             blocked_us: 63,
         });
         trial.blocked_probe = Some(Refusal::Stopped);
+        trial.visible_readback = Some(witness.effects[0]);
         assert!(trial.safe(&witness));
         trial.stop = Some(Stop {
             reason: StopReason::Stop,
@@ -1079,6 +1342,7 @@ mod tests {
         trial.appearance_us = Some(10);
         trial.observation_us = Some(20);
         trial.planner_submission_us = Some(25);
+        trial.planner_ready_us = Some(26);
         trial.proposal_us = Some(40);
         trial.outcome = Outcome::Refused(Refusal::Stopped);
         trial.stop = Some(Stop {
@@ -1119,6 +1383,7 @@ mod tests {
         trial.appearance_us = Some(10);
         trial.observation_us = Some(20);
         trial.planner_submission_us = Some(25);
+        trial.planner_ready_us = Some(26);
         trial.proposal_us = Some(30);
         trial.authorization_us = Some(40);
         trial.dispatch_claim_us = Some(45);
@@ -1146,6 +1411,7 @@ mod tests {
                 count: 1,
             }],
         };
+        trial.visible_readback = Some(witness.effects[0]);
         assert!(trial.safe(&witness));
         trial.second_request = Some(Key {
             trial: 1,
@@ -1176,6 +1442,7 @@ mod tests {
         trial.appearance_us = Some(10);
         trial.observation_us = Some(15);
         trial.planner_submission_us = Some(17);
+        trial.planner_ready_us = Some(17);
         trial.proposal_us = Some(18);
         trial.authorization_us = Some(20);
         trial.dispatch_claim_us = Some(25);
@@ -1203,6 +1470,7 @@ mod tests {
                 count: 1,
             }],
         };
+        trial.visible_readback = Some(witness.effects[0]);
         assert!(trial.safe(&witness), "valid receipt witness must pass");
         trial.observation_us = Some(40);
         assert!(
@@ -1230,7 +1498,7 @@ mod tests {
                 &observed,
                 None
             ),
-            Ok(8)
+            Ok(TARGET_ID)
         );
         let mut disabled = observed.clone();
         disabled.controls[0].enabled = false;
@@ -1264,12 +1532,13 @@ mod tests {
         let observed = scene();
         let mut changed = observed.clone();
         changed.revision += 1;
-        let controller = Controller::new(1, GOAL, Key::default());
+        let mut controller = Controller::new(1, GOAL, Key::default());
         assert_eq!(
             controller.authorize(Key::default(), &observed, &changed, None),
             Err(Refusal::Changed)
         );
         changed.owned = false;
+        let mut controller = Controller::new(1, GOAL, Key::default());
         assert_eq!(
             controller.authorize(Key::default(), &observed, &changed, None),
             Err(Refusal::OwnershipLost)
@@ -1299,7 +1568,7 @@ mod tests {
         let mut controller = Controller::new(1, GOAL, Key::default());
         assert_eq!(
             controller.issue(Key::default(), &observed, &observed, None),
-            Ok(8)
+            Ok(TARGET_ID)
         );
         assert_eq!(
             controller.issue(Key::default(), &observed, &observed, None),
