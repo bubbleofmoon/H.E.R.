@@ -1515,6 +1515,10 @@ mod tests {
             );
         }
         assert!(
+            tools.prepare(&call("qq_status", json!("{"))).is_err(),
+            "unparseable Chat arguments must be refused even for a tool with no required fields"
+        );
+        assert!(
             tools.prepare(&call("qq_status", json!({}))).is_ok(),
             "the menu's own tools still pass"
         );

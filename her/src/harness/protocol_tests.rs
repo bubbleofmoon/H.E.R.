@@ -349,6 +349,39 @@ async fn protocol_last_policy_read_rejects_withdrawn_or_narrowed_routes_even_wit
     }
 }
 
+#[test]
+fn protocol_chat_preserves_only_the_matching_unparseable_call_for_local_refusal() {
+    use genai::chat::{StopReason, ToolCall};
+
+    let protocol = routes::Protocol::ChatCompletions;
+    for (raw, captured, paired) in [
+        ("{}", json!({}), true),
+        ("{", json!({}), false),
+        ("{", json!("{changed"), false),
+        ("", json!(""), false),
+        ("[]", json!([]), false),
+        ("{", json!("{"), true),
+    ] {
+        let mut frames = frames::Frames::new(routes::Search::Off);
+        let item = json!({"index":0, "id":"call", "type":"function",
+            "function":{"name":"qq_status", "arguments":raw}});
+        frames.observe(protocol, &json!({"choices":[{"delta":{"tool_calls":[item]}}]}));
+        frames.observe(protocol, &stop("tool_calls"));
+        let call = ToolCall {
+            call_id: "call".into(),
+            fn_name: "qq_status".into(),
+            fn_arguments: captured,
+            thought_signatures: None,
+        };
+        let mut end = StreamEnd {
+            captured_stop_reason: Some(StopReason::ToolCall("tool_calls".into())),
+            captured_content: Some(vec![ContentPart::ToolCall(call)].into()),
+            ..Default::default()
+        };
+        assert_eq!(frames.finish(protocol, &mut end).is_ok(), paired, "{raw:?}");
+    }
+}
+
 #[tokio::test]
 async fn protocol_only_matching_complete_streams_authorize_calls() {
     let mut crossed = calls();

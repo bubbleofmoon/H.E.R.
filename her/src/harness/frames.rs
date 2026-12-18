@@ -268,8 +268,7 @@ impl Frames {
                 .any(|(call, proposal)| {
                     call.call_id != proposal.id
                         || call.fn_name != proposal.name
-                        || !serde_json::from_str::<Value>(&proposal.arguments)
-                            .is_ok_and(|args| args.is_object() && args == call.fn_arguments)
+                        || !proposal.matches_arguments(protocol, &call.fn_arguments)
                 })
         {
             return Err(invalid());
@@ -289,6 +288,19 @@ impl Frames {
 }
 
 impl Proposal {
+    fn matches_arguments(&self, protocol: Protocol, captured: &Value) -> bool {
+        match serde_json::from_str::<Value>(&self.arguments) {
+            Ok(args) => args.is_object() && &args == captured,
+            // Chat retains unparseable JSON verbatim. Only the exact text can
+            // reach schema validation for a paired refusal instead of dispatch.
+            Err(_) => {
+                protocol == Protocol::ChatCompletions
+                    && !self.arguments.trim().is_empty()
+                    && captured.as_str() == Some(self.arguments.as_str())
+            }
+        }
+    }
+
     fn finish(&mut self, arguments: &str) -> Result<(), Failure> {
         if self.arguments.is_empty() {
             self.arguments.push_str(arguments);
