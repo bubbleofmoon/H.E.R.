@@ -69,6 +69,7 @@ commands = [
     ('build', 'build --locked --features parity-clock --bins'),
     ('unit', 'test --locked --features parity-clock --bin her -- --test-threads=1'),
     ('herupdate', 'test --locked --features parity-clock --bin herupdate -- --test-threads=1'),
+    ('control_stop', 'test --locked --features parity-clock --example control_stop -- --test-threads=1'),
     ('memory_library', 'test --locked --lib --bins -- --test-threads=1'),
     ('voice_helper', 'test --locked --all-targets -- --test-threads=1'),
 ]

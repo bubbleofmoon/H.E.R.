@@ -234,6 +234,13 @@ class RunTests(unittest.TestCase):
         self.assertEqual(self.run_names(result.stdout), ['build', 'herupdate'], out)
         self.assertIn('--bin herupdate -- --test-threads=1', self.cargo_log.read_text())
 
+    def test_control_stop_runs_the_example_tests(self):
+        result = self.run_tests('--only', 'control_stop')
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertEqual(self.run_names(result.stdout), ['build', 'control_stop'], out)
+        self.assertIn('--example control_stop -- --test-threads=1', self.cargo_log.read_text())
+
     def test_only_unknown_name_exits_2_listing_valid_names(self):
         result = self.run_tests('--only', 'nope')
         self.assertEqual(result.returncode, 2)
