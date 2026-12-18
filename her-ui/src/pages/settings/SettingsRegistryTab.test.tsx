@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { StickySaveBar, ToastHost } from '../../components/Primitives';
 import { ConsoleProvider } from '../../stores/consoleStore';
@@ -30,8 +30,8 @@ it('keeps a registry draft when its checked edit revision becomes stale', async 
   render(<ConsoleProvider><SettingsRegistryTab /><StickySaveBar /><ToastHost /></ConsoleProvider>);
   const mode = await screen.findByRole('combobox', { name: '互动检索权限' });
   fireEvent.change(mode, { target: { value: 'off' } });
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
+  fireEvent.click(screen.getByRole('button', { name: '保存' }));
+  expect(await screen.findByText(/草稿已保留/)).toBeInTheDocument();
   expect(writes).toEqual([{ setting: key, value: 'off', expectedRevision: revision }]);
   expect(mode).toHaveValue('off');
-  expect(screen.getByText(/草稿已保留/)).toBeInTheDocument();
 });

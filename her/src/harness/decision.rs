@@ -957,36 +957,60 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn decision_call_single_attempt_scrubs_records_usage_and_propagates_quota_backoff() {
+        check_decision_call(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn decision_responses_keeps_the_menu_empty_and_stops_after_one_attempt() {
+        check_decision_call(true).await;
+    }
+
+    async fn check_decision_call(responses: bool) {
+        let mut routes = json!([
+            {"id": "fast", "model": "openai/gpt-4o-mini", "maxOutputTokens": 4096, "retry429": true},
+            {"id": "backup", "model": "anthropic/claude-3-5-sonnet"}
+        ]);
+        if responses {
+            routes[0]["protocol"] = json!("responses");
+            routes[0]["search"] = json!("native");
+        }
         let mut fx = DecisionFixture::new(
-            "loopback",
-            json!([
-                {"id": "fast", "model": "openai/gpt-4o-mini", "maxOutputTokens": 4096, "retry429": true},
-                {"id": "backup", "model": "anthropic/claude-3-5-sonnet"}
-            ]),
+            if responses { "responses" } else { "loopback" },
+            routes,
             json!({"route": "fast", "timeoutMs": 3000}),
         )
         .await;
         assert_eq!(configured_route_id(&fx.cfg).as_deref(), Some("fast"));
         assert_eq!(timeout_from_config(&fx.cfg), Duration::from_millis(3000));
 
-        assert!(
-            !scrub_prompt_input(&fx.context, "SECRET_PHRASE_574 synthetic-agent-tok-574 ok", 200)
-                .contains("SECRET_PHRASE_574")
-        );
+        assert!(!scrub_prompt_input(
+            &fx.context,
+            "SECRET_PHRASE_574 synthetic-agent-tok-574 ok",
+            200
+        )
+        .contains("SECRET_PHRASE_574"));
         let listener = fx.listener.take().unwrap();
         let srv = tokio::spawn(async move {
             let mut captured = Vec::new();
             let err_body = json!({"error":{"message":"rate limit"}}).to_string();
-            let resp1 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                json_ok_body(r#"{"wake":true}"#).len(),
-                json_ok_body(r#"{"wake":true}"#),
-            );
-            let resp2 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                json_ok_body("malformed-not-json").len(),
-                json_ok_body("malformed-not-json"),
-            );
+            let reply = |content: &str| {
+                let body = if responses {
+                    json!({
+                        "id":"dec-1", "object":"response", "status":"completed", "model":"openai/gpt-4o-mini",
+                        "output":[{"id":"output-1","type":"message","role":"assistant","status":"completed",
+                            "content":[{"type":"output_text","text":content}]}],
+                        "usage":{"input_tokens":11,"output_tokens":4,"total_tokens":15}
+                    }).to_string()
+                } else {
+                    json_ok_body(content)
+                };
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                )
+            };
+            let resp1 = reply(r#"{"wake":true}"#);
+            let resp2 = reply("malformed-not-json");
             let resp3 = format!(
                 "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 120\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
                 err_body.len()
@@ -1000,7 +1024,7 @@ mod tests {
                 sock.write_all(raw.as_bytes()).await.unwrap();
                 let _ = sock.shutdown().await;
             }
-            captured
+            (captured, listener)
         });
 
         let gate = DecisionGate::new(4, 12);
@@ -1080,27 +1104,72 @@ mod tests {
             .await;
         assert!(!wake4);
 
-        let requests = srv.await.unwrap();
-        assert_eq!(requests.len(), 3, "no failover or retry on 429, and backed-off call makes 0 requests");
-        assert_eq!(requests[0]["tools"], json!([]));
-        assert_eq!(requests[0]["max_tokens"], json!(128));
+        let (requests, listener) = srv.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "unexpected retry, fallback or backed-off request"
+        );
+        for request in &requests {
+            assert_eq!(request["tools"], json!([]));
+            if responses {
+                assert_eq!(request["store"], false);
+                assert!(request["input"].is_array());
+                assert!(request.get("previous_response_id").is_none());
+                assert_eq!(request["max_output_tokens"], 128);
+            } else {
+                assert_eq!(request["max_tokens"], 128);
+            }
+        }
         let dumped = requests[0].to_string();
-        assert!(!dumped.contains("SECRET_PHRASE_574"), "blacklist term leaked: {dumped}");
-        assert!(!dumped.contains("synthetic-agent-tok-574"), "agent token leaked: {dumped}");
+        assert!(
+            !dumped.contains("SECRET_PHRASE_574"),
+            "blacklist term leaked: {dumped}"
+        );
+        assert!(
+            !dumped.contains("synthetic-agent-tok-574"),
+            "agent token leaked: {dumped}"
+        );
 
         let route = ModelRoute::from_runtime(&fx.context, &fx.cfg).unwrap();
-        let pool_fast = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[0].spec);
-        let pool_backup = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[1].spec);
+        let pool_fast =
+            crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[0].spec);
+        let pool_backup =
+            crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[1].spec);
         let now_ms = crate::parity_clock::now_ms() as i64;
-        assert!(crate::quota_backoff::is_backed_off(&fx.context, &fx.cfg, &pool_fast, now_ms).is_some());
-        assert!(crate::quota_backoff::is_backed_off(&fx.context, &fx.cfg, &pool_backup, now_ms).is_none());
+        assert!(
+            crate::quota_backoff::is_backed_off(&fx.context, &fx.cfg, &pool_fast, now_ms).is_some()
+        );
+        assert!(
+            crate::quota_backoff::is_backed_off(&fx.context, &fx.cfg, &pool_backup, now_ms)
+                .is_none()
+        );
 
         let usage_text = fx
             .context
             .read_optional_text(RuntimeArea::Data, "token-usage-rust.jsonl")
             .unwrap()
             .unwrap_or_default();
-        assert!(usage_text.contains(r#""job":"decision""#), "expected job:decision usage: {usage_text}");
+        // Decision records a settlement per physical call without a provisional request row.
+        let settlements: Vec<Value> = usage_text
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["k"] == "turn")
+            .collect();
+        let protocol = if responses {
+            "responses"
+        } else {
+            "chat_completions"
+        };
+        assert_eq!(settlements.len(), 3);
+        let mut ids = std::collections::HashSet::new();
+        for row in &settlements {
+            assert_eq!(row["job"], "decision");
+            assert_eq!(row["route"], "fast");
+            assert_eq!(row["protocol"], protocol);
+            assert!(ids.insert(row["attemptId"].as_str().unwrap()));
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -41,7 +41,9 @@
     model_attempt_started: '模型请求', model_attempt_ended: '模型请求结束',
     tool_started: '调用工具', tool_result: '工具结果', turn_ended: '回合结束',
     turn_paused: '回合暂停', checkpoint: '历史检查点', checkpoint_failed: '历史检查点失败',
-    wake_briefing: '背景提示'
+    wake_briefing: '背景提示', history_window: '历史窗口', model_receipt: '模型用量回执',
+    search_granted: '允许检索', search_observed: '已观察到检索', search_possible_charge: '检索可能收费',
+    search_uncertain: '检索结果未知', search: '检索记录'
   };
 
   function link(path, values = {}) {
@@ -120,26 +122,41 @@
     };
   }
 
+  function tokenCount({state, total, tokens, input, output}) {
+    if (state === 'contradictory' || state === 'unavailable') return null;
+    if (Number.isFinite(total)) return total;
+    if (state === 'partial') return null;
+    if (Number.isFinite(input) && Number.isFinite(output)) return input + output;
+    return tokens;
+  }
+
   function appendEvent(event) {
     const row = document.createElement('li');
     const heading = document.createElement('div');
     heading.className = 'heading';
     const {kind, at, attemptId, payload} = event;
     heading.append(time(at), element('strong', labels[kind] || kind));
-    const name = payload.route || payload.call?.fn_name || payload.state || payload.purpose;
+    row.dataset.kind = kind;
+    const name = payload?.route || payload?.call?.fn_name || payload?.state || payload?.purpose;
     if (name) heading.append(element('span', name));
-    const key = kind.startsWith('tool_') ? payload.id : attemptId;
+    const key = kind.startsWith('tool_') ? payload?.id : attemptId;
     if (key && (kind === 'tool_started' || kind === 'model_attempt_started')) started.set(key, at);
     if (key && started.has(key) && (kind === 'tool_result' || kind === 'model_attempt_ended')) {
       const elapsed = element('span', Math.max(0, at - started.get(key)) + ' ms');
       elapsed.className = 'elapsed';
       heading.append(elapsed);
     }
-    if (payload.usage) {
-      const {tokens, cost, currency, estimated} = payload.usage;
-      heading.append(element('span', tokens + ' tokens · ' + (estimated ? '≈ ' : '') + cost.toPrecision(4) + ' ' + currency));
+    if (payload?.usage) {
+      const {cost, currency, estimated} = payload.usage;
+      const count = tokenCount(payload.usage);
+      const amount = Number.isFinite(count) ? count + ' tokens' : '用量未知';
+      const price = Number.isFinite(cost) && currency
+        ? (estimated ? '≈ ' : '') + cost.toPrecision(4) + ' ' + currency
+        : '费用未知';
+      heading.append(element('span', amount + ' · ' + price));
     }
-    row.append(heading, details('详细记录', payload));
+    row.append(heading);
+    if (payload != null) row.append(details('详细记录', payload));
     rows.append(row);
   }
 

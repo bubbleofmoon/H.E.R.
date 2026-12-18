@@ -4557,3 +4557,35 @@ async fn fit_after_withdrawal(shrink_after_fit: bool) {
         assert_eq!(receipts.last().unwrap()["recalled"], json!([]), "{kind}");
     }
 }
+
+/// Use the same model as the default Chat fixture through an explicit Responses route.
+fn responses_rotation() -> Value {
+    rotating(json!({"routes":[{"id":"fake-chat","model":"fake-chat","protocol":"responses"}]}))
+}
+
+/// Both the one-shot JSON and foreground stream carry the same usage receipt.
+fn responses_fixture(text: &str, streaming: bool) -> String {
+    let response = json!({"id":"fixture-response","object":"response","model":"fake-chat",
+        "status":"completed","output":[{"id":"result","type":"message","role":"assistant",
+        "status":"completed","content":[{"type":"output_text","text":text}]}],
+        "usage":{"input_tokens":80,"output_tokens":12,"total_tokens":92,
+            "input_tokens_details":{"cached_tokens":70},"output_tokens_details":{"reasoning_tokens":4}}});
+    if streaming {
+        sse(&[
+            json!({"type":"response.output_text.delta","delta":text,"output_index":0,"item_id":"result"}),
+            json!({"type":"response.completed","response":response}),
+        ])
+    } else {
+        let body = response.to_string();
+        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+}
+
+fn responses_texts(wire: &Value) -> Vec<String> {
+    wire["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_str().map(str::to_owned))
+        .collect()
+}

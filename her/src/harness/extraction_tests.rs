@@ -1757,3 +1757,136 @@ async fn extraction_omits_a_header_that_would_block_the_first_source() {
     assert!(!seen[0].1.contains(title));
     assert_eq!(rig.memory_cursor("msg").unwrap().through, 1);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn extraction_responses_joint_wire_preserves_bounded_coverage_and_independent_results() {
+    for case in [
+        "empty",
+        "missing-memory",
+        "memory-write",
+        "checkpoint-write",
+    ] {
+        let mut rig = rig(case, responses_rotation(), |_| {
+            panic!("unexpected synthetic model request")
+        })
+        .await;
+        rig.sharing();
+        rig.cfg["memory"]["digest"] = json!({"dailyTokenCap":1_000_000,"maxInputChars":100_000});
+        rig.save_config();
+        let positions: Vec<_> = (1..=3)
+            .map(|i| {
+                let row = rig.history_row(
+                    KEY,
+                    i,
+                    &format!("source-{i}-start {} end-{i}", "史".repeat(10_000)),
+                );
+                rig.history_seed(&format!("seed-{i}"), json!({"messages":[row]}))
+            })
+            .collect();
+        rig.sleep(10);
+
+        if case == "memory-write" {
+            drop(crate::memory::open_store(&rig.context, &rig.cfg).unwrap());
+            crate::memory::open_for_runtime(&rig.context)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER fail_digest BEFORE INSERT ON digest_cursor
+                 BEGIN SELECT RAISE(ABORT,'digest fault');END;",
+                )
+                .unwrap();
+        } else if case == "checkpoint-write" {
+            rig.db()
+                .execute_batch(
+                    "CREATE TRIGGER fail_adopt BEFORE INSERT ON events WHEN NEW.kind='checkpoint'
+                 BEGIN SELECT RAISE(ABORT,'adoption fault');END;",
+                )
+                .unwrap();
+        }
+        let mut packet = json!({"summary":"verified continuation #1"});
+        if case != "missing-memory" {
+            packet["memory"] = complete(&[1, 2]);
+        }
+        let server = serve(
+            rig.model.clone(),
+            vec![responses_fixture(&packet.to_string(), false)],
+        );
+        let context = RuntimeContext::from_root(&rig.root).unwrap();
+        let result = tokio::task::spawn_blocking(move || {
+            crate::digest::prepare_checkpoint(&context, KEY, &AtomicBool::new(false))
+        })
+        .await
+        .unwrap();
+        let wire = server.await.unwrap().remove(0);
+        assert_eq!(wire["stream"], false);
+        assert_eq!(wire["store"], false);
+        assert_eq!(wire["tools"], json!([]));
+        assert!(wire.get("previous_response_id").is_none());
+        let lines = responses_texts(&wire);
+        assert!(contains(&lines, "source-1-start") && contains(&lines, "source-2-start"));
+        assert!(
+            !contains(&lines, "source-3-start"),
+            "only the submitted prefix is covered"
+        );
+        if case == "memory-write" {
+            assert_eq!(result, Err(crate::digest::DigestError::Storage));
+            assert!(rig.memory_cursor("msg").is_none());
+        } else {
+            assert_eq!(result, Ok(true));
+            assert_eq!(
+                rig.memory_cursor("msg").map(|c| c.through),
+                (case != "missing-memory").then_some(2)
+            );
+        }
+        if case == "checkpoint-write" {
+            assert!(store::Store::open(&rig.context)
+                .unwrap()
+                .admit(&rig.request("failed-adoption", "pending"))
+                .is_err());
+            assert!(rig.events("checkpoint").is_empty());
+            rig.db().execute_batch("DROP TRIGGER fail_adopt").unwrap();
+        }
+        let body = rig
+            .turn("resume", "new correction", responses_fixture("yes", true))
+            .await;
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["store"], false);
+        assert!(contains(&responses_texts(&body), "verified continuation"));
+        assert!(contains(&responses_texts(&body), "new correction"));
+        let checkpoints = rig.events("checkpoint");
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0]["through"], positions[1]);
+        if case == "memory-write" {
+            crate::memory::open_for_runtime(&rig.context)
+                .unwrap()
+                .execute_batch("DROP TRIGGER fail_digest")
+                .unwrap();
+            rig.digest();
+            assert_eq!(rig.memory_cursor("msg").unwrap().through, 2);
+        }
+        let memory = crate::memory::open_for_runtime(&rig.context).unwrap();
+        let receipts: i64 = memory
+            .query_row(
+                "SELECT count(*) FROM digest_coverage WHERE gap IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(receipts, if case == "missing-memory" { 0 } else { 2 });
+        if case == "missing-memory" {
+            assert!(rig.memory_cursor("msg").is_none());
+        }
+        let rows: Vec<Value> =
+            std::fs::read_to_string(rig.root.join("data/token-usage-rust.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|row| row["job"] == "extraction")
+                .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["k"], "request");
+        assert_eq!(rows[1]["k"], "turn");
+        assert_eq!(rows[0]["attemptId"], rows[1]["attemptId"]);
+        assert_eq!(rows[1]["usage"]["total"], 92);
+        assert_eq!(checkpoints[0]["extractionId"], rows[0]["attemptId"]);
+    }
+}

@@ -989,3 +989,196 @@ async fn deadline_reconciles_ready_answers_before_timeout_and_preserves_explicit
     assert!(matches!(outcome, Err(Failure::Cancelled)));
     assert!(matches!(interrupted, Some(Status::Failed(reason)) if reason == DEADLINE_EXCEEDED));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn protocol_responses_refuses_unfit_mandatory_input_without_a_submission() {
+    let mut config = responses_route();
+    config["contextTokens"] = json!({"primary": 1_000});
+    let fixture = rig("responses-capacity-fixed", config, None).await;
+    let mut turn = fixture.admit("required");
+    let reason = tokio::select! {
+        result = ended(&mut turn) => result.unwrap_err(),
+        _ = fixture.model.accept() => panic!("unfit Responses request was submitted"),
+    };
+    assert_eq!(class(&reason), "capacity");
+    assert!(matches!(
+        Harness::open(&fixture.context).unwrap().status("required").unwrap(),
+        Some(Status::Failed(stored)) if stored == reason
+    ));
+    assert!(turn.route_failures().is_empty());
+    assert!(fixture.attempts().is_empty());
+    assert!(!fixture.root.join("data/token-usage-rust.jsonl").exists());
+    fixture.no_more_requests().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn protocol_responses_shortens_large_replayed_tool_result_once_after_length_rejection() {
+    for recovered in [true, false] {
+        let console = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let fixture = rig(
+            "responses-capacity-replay",
+            responses_route(),
+            Some(console.local_addr().unwrap().port()),
+        )
+        .await;
+        let result = json!({
+            "ok":true,
+            "result":format!("report {} original-tail", "sample ".repeat(700))
+        });
+        let receiver = serve(console.clone(), vec![json_reply(result)]);
+        let send = sse(&[completed(json!([{
+            "type":"function_call","id":"item-once","call_id":"once",
+            "name":"qq_send_private_message","status":"completed",
+            "arguments":json!({"userId":8808,"message":"once"}).to_string()
+        }]))]);
+        let rejected = status_with_code(400, "", Some("context_length_exceeded"));
+        let final_response = if recovered {
+            answer("done")
+        } else {
+            rejected.clone()
+        };
+        let provider = serve(
+            fixture.model.clone(),
+            vec![send, answer("delivered"), rejected, final_response],
+        );
+        assert_eq!(
+            ended(&mut fixture.admit("confirmed")).await,
+            Ok("delivered".into())
+        );
+        let mut review = fixture.admit("review");
+        let result = ended(&mut review).await;
+        if recovered {
+            assert_eq!(result, Ok("done".into()));
+        } else {
+            assert_eq!(class(&result.unwrap_err()), "input-length");
+        }
+        let requests = provider.await.unwrap();
+        assert_eq!(receiver.await.unwrap()[0]["message"], "once");
+        for body in &requests[1..=2] {
+            assert!(body.to_string().contains("original-tail"));
+        }
+        let original = &requests[2];
+        let smaller = &requests[3];
+        let before = budget::measure(original);
+        let after = budget::measure(smaller);
+        assert!(after.bytes < before.bytes && after.input < before.input);
+        assert_eq!(smaller["store"], false);
+        assert_eq!(smaller["tools"], original["tools"]);
+        assert_eq!(smaller["max_output_tokens"], 512);
+        let items = smaller["input"].as_array().unwrap();
+        let response = items
+            .iter()
+            .position(|item| item["type"] == "function_call_output" && item["call_id"] == "once")
+            .expect("the old call/result pair must be shortened before dropping its round");
+        assert_eq!(items[response - 1]["type"], "function_call");
+        assert_eq!(items[response - 1]["call_id"], "once");
+        assert_eq!(items[response - 1]["name"], "qq_send_private_message");
+        assert!(items[response]["output"]
+            .as_str()
+            .unwrap()
+            .contains("report"));
+        assert!(!smaller.to_string().contains("original-tail"));
+        assert!(smaller.to_string().contains("delivered"));
+        let (events, _) = store::inspect_events(
+            &fixture.context,
+            "confirmed",
+            "private:8808",
+            0,
+            &crate::pricing::resolve(None),
+        )
+        .unwrap();
+        let result = events
+            .iter()
+            .find(|event| event["kind"] == "tool_result")
+            .unwrap();
+        assert!(result["payload"]["result"]
+            .to_string()
+            .contains("original-tail"));
+        assert_eq!(fixture.attempts().len(), 4);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), console.accept())
+                .await
+                .is_err()
+        );
+        fixture.no_more_requests().await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn protocol_capacity_refits_the_actual_payload_for_a_smaller_fallback_on_both_adapters() {
+    for protocol in ["chat_completions", "responses"] {
+        let reply = |body: &str| {
+            if protocol == "responses" {
+                answer(body)
+            } else {
+                text(body)
+            }
+        };
+        let mut fixture = rig(
+            "smaller-fallback",
+            json!({
+                "routes": [
+                    {"id":"a","model":"model-a","protocol":protocol,"maxOutputTokens":4096},
+                    {"id":"b","model":"model-b","protocol":protocol,"maxOutputTokens":512}
+                ],
+                "historyShare":0.95
+            }),
+            None,
+        )
+        .await;
+        let old = format!("older-history-marker {}", "sample ".repeat(1600));
+        let previous = serve(
+            fixture.model.clone(),
+            vec![reply(&old), reply("latest correction")],
+        );
+        assert_eq!(ended(&mut fixture.admit("older")).await, Ok(old));
+        assert_eq!(
+            ended(&mut fixture.admit("recent")).await,
+            Ok("latest correction".into())
+        );
+        let earlier = previous.await.unwrap();
+
+        // Give the smaller route room for its required menu, current input
+        // and recent correction, but not the large old round. Derive this
+        // capacity from the fixture's actual initial request on each adapter.
+        let mandatory = budget::measure(&earlier[0]).input;
+        let window = mandatory + 512 + 800;
+        fixture.cfg["harness"]["contextTokens"] = json!({"a":64000,"b":window});
+        fixture
+            .context
+            .write_atomic(
+                RuntimeArea::Config,
+                "config.json",
+                fixture.cfg.to_string().as_bytes(),
+            )
+            .unwrap();
+        let provider = serve(fixture.model.clone(), vec![status(500, ""), reply("done")]);
+        let mut turn = fixture.admit("fallback");
+        assert_eq!(ended(&mut turn).await, Ok("done".into()));
+        let requests = provider.await.unwrap();
+        assert_eq!(models(&requests), ["model-a", "model-b"]);
+        let (primary, fallback) = (&requests[0], &requests[1]);
+        assert!(primary.to_string().contains("older-history-marker"));
+        assert!(budget::measure(primary).input > window - 512);
+        assert!(budget::measure(fallback).input <= window - 512);
+        assert!(budget::measure(fallback).bytes < budget::measure(primary).bytes);
+        assert!(!fallback.to_string().contains("older-history-marker"));
+        assert!(fallback.to_string().contains("latest correction"));
+        assert_eq!(primary["tools"], fallback["tools"]);
+        let cap = if protocol == "responses" {
+            "max_output_tokens"
+        } else {
+            "max_tokens"
+        };
+        assert_eq!(primary[cap], 4096);
+        assert_eq!(fallback[cap], 512);
+        assert_eq!(fixture.attempts().len(), 4);
+        assert_eq!(fixture.attempts()[2], attempt("a", "model-a", "failed"));
+        assert_eq!(fixture.attempts()[3], attempt("b", "model-b", "completed"));
+        assert!(matches!(
+            Harness::open(&fixture.context).unwrap().status("fallback").unwrap(),
+            Some(Status::Completed(answer)) if answer == "done"
+        ));
+        fixture.no_more_requests().await;
+    }
+}

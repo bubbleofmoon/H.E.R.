@@ -146,30 +146,44 @@ fn seed_other(rig: &Rig, marker: &str) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn idle_owner_rollback_does_not_revive_a_rejected_draft() {
-    let mut rig = rig(
-        "rollback",
-        rotating(json!({"preparation":{"enabled":true}})),
-        |_| Ok("old draft".into()),
-    )
-    .await;
-    rig.seed(
-        1..=3,
-        long_prompt,
-        json!({"captured_usage":{"prompt_tokens":20_000}}),
-    );
-    rig.sleep(4);
-    assert_eq!(rig.prepare(), Ok(true));
-    for (id, enabled) in [("off", false), ("on", true)] {
-        rig.cfg["harness"]["preparation"]["enabled"] = json!(enabled);
-        std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
-        let body = rig.turn(id, "new correction", answer("reply", 12)).await;
-        assert!(
-            !contains(&texts(&body), "old draft"),
-            "a withdrawn draft revived after rollback"
+    for responses in [false, true] {
+        let mut policy = if responses {
+            responses_rotation()
+        } else {
+            rotating(json!({}))
+        };
+        policy["preparation"] = json!({"enabled":true});
+        let mut rig = rig("rollback", policy, |_| Ok("old draft".into())).await;
+        rig.seed(
+            1..=3,
+            long_prompt,
+            json!({"captured_usage":{"prompt_tokens":20_000}}),
         );
+        rig.sleep(4);
+        assert_eq!(rig.prepare(), Ok(true));
+        for (id, enabled) in [("off", false), ("on", true)] {
+            rig.cfg["harness"]["preparation"]["enabled"] = json!(enabled);
+            std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+            let reply = if responses {
+                responses_fixture("reply", true)
+            } else {
+                answer("reply", 12)
+            };
+            let body = rig.turn(id, "new correction", reply).await;
+            let lines = if responses {
+                responses_texts(&body)
+            } else {
+                texts(&body)
+            };
+            assert_eq!(lines.last().unwrap(), "new correction");
+            assert!(
+                !contains(&lines, "old draft"),
+                "a withdrawn draft revived after rollback"
+            );
+        }
+        assert!(rig.events("checkpoint").is_empty());
+        assert_eq!(rig.summaries().len(), 1);
     }
-    assert!(rig.events("checkpoint").is_empty());
-    assert_eq!(rig.summaries().len(), 1);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -908,4 +922,81 @@ async fn idle_unproven_packets_never_displace_the_previous_checkpoint() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn idle_responses_foreground_dispatches_and_finishes_while_preparation_is_held() {
+    let rig = rig("responses-held", responses_rotation(), |_| {
+        Ok("verified draft".into())
+    })
+    .await;
+    rig.seed(
+        1..=3,
+        long_prompt,
+        json!({"captured_usage":{"input_tokens":20_000,"output_tokens":3,"total_tokens":20_003}}),
+    );
+    rig.sleep(4);
+    let (release, worker) = rig.stall(Arc::new(AtomicBool::new(false))).await;
+    assert_eq!(rig.summaries().len(), 1);
+
+    // Hold the background model's completion until the foreground wire and
+    // useful reply are both observed. No timing threshold proves causality.
+    let before = std::time::Instant::now();
+    let mut turn = rig.admit("return", "latest correction");
+    let (mut foreground, _) = tokio::time::timeout(Duration::from_secs(10), rig.model.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let wire = read_body(&mut foreground).await;
+    let received = before.elapsed();
+    assert_eq!(wire["stream"], true);
+    assert_eq!(wire["store"], false);
+    let lines = responses_texts(&wire);
+    assert!(contains(&lines, "第3轮"));
+    assert_eq!(lines.last().unwrap(), "latest correction");
+    assert!(!contains(&lines, "verified draft"));
+    foreground
+        .write_all(responses_fixture("useful answer", true).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), turn.wait())
+            .await
+            .unwrap(),
+        Ok("useful answer".into())
+    );
+    let useful = before.elapsed();
+    assert!(
+        !worker.is_finished(),
+        "foreground waited for the background job to retire"
+    );
+    assert_eq!(
+        rig.events("history_window").last().unwrap()["candidate"],
+        "pending"
+    );
+    assert!(rig.events("checkpoint").is_empty());
+    let terminal = rig.events("turn_ended").last().unwrap().clone();
+    assert_eq!(terminal["requests"], 1);
+    assert_eq!(terminal["waitMs"], 0);
+    let mut metrics = json!({"protocol":"responses","case":"held","receivedUs":received.as_micros(),
+        "usefulUs":useful.as_micros(),"requests":terminal["requests"]});
+    for (name, value) in turn.timing(before, Duration::ZERO) {
+        metrics[name] = json!(value);
+    }
+    assert!(metrics["firstDispatchMs"].is_number() && metrics["firstUsefulReplyMs"].is_number());
+    println!("idle-responses-trial {metrics}");
+
+    release.send(()).unwrap();
+    assert_eq!(worker.await.unwrap(), Ok(true));
+    let next = rig
+        .turn("later", "continue", responses_fixture("done", true))
+        .await;
+    let next_lines = responses_texts(&next);
+    assert!(contains(&next_lines, "verified draft"));
+    assert!(contains(&next_lines, "latest correction"));
+    assert_eq!(rig.events("checkpoint").len(), 1);
+    assert_eq!(
+        rig.events("history_window").last().unwrap()["candidate"],
+        "adopted"
+    );
 }

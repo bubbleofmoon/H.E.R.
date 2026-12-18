@@ -106,3 +106,4 @@ Pair `result` and `message` call ID with user/assistant facts and apply `model_v
 ## Session inspector
 
 - Mounted behind `console_front.rs` (`/inspector`): `GET /api/inspector/conversations` (<=100 conv keys; `?conversation=<key>&limit=50[1..100]&before=<cursor>` -> `nextBefore`), `GET /api/inspector/turn?turnId=<id>&after=<seq>` (<=50 events, 512 KiB cap, `more`, 2s poll while open; event >64 KiB omitted with position/time/kind; masks tokens, omits canonical replay msgs).
+- Render every event in sequence. Events with a null payload show the marker without a details panel. Report usage and price independently. Use the reported total or the sum of known input and output without adding reasoning again. A missing or contradictory count stays unknown, and a measured zero remains visible.
