@@ -271,7 +271,12 @@ impl Tools {
                 return Err(CheckError::Revoked("harness tool permissions changed"));
             }
         }
-        crate::model_view::with_blacklist_checked(&context, &cfg).map_err(|_| unavailable("filter"))
+        let view = crate::model_view::with_blacklist_checked(&context, &cfg)
+            .map_err(|_| unavailable("filter"))?;
+        if std::time::Instant::now() >= deadline {
+            return Err(unavailable("deadline"));
+        }
+        Ok(view)
     }
 
     pub(super) fn revoke(&self) -> Result<Option<String>, String> {
@@ -1594,6 +1599,34 @@ mod tests {
     }
 
     #[test]
+    fn menu_final_snapshot_cannot_outlive_its_deadline_after_settings() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let fixture = Fixture::new("expired-menu", "mimic");
+        let tools = fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
+        let menu = tools.model_tools().unwrap_or_else(|_| panic!("expected a live menu"));
+        let (_hold, held) = mpsc::channel::<()>();
+        let (entered, observed) = mpsc::channel();
+        let deadline = Instant::now() + crate::briefing::WAKE_RECALL_BUDGET;
+        crate::runtime::MODE_READ_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |wait| {
+                entered.send(wait).unwrap();
+                assert_eq!(
+                    held.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                );
+            }));
+        });
+        let result = tools.submission_view(&fixture.context, &menu, deadline);
+        crate::runtime::MODE_READ_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(observed.try_recv().unwrap(), std::time::Duration::ZERO);
+        assert!(Instant::now() >= deadline);
+        assert!(matches!(result, Err(CheckError::Unavailable(_))),
+            "an expired authority snapshot was accepted after the mode read");
+    }
+
+    #[test]
     fn menu_final_snapshot_reopens_a_transient_settings_read_once_and_still_checks_permissions() {
         use std::cell::Cell;
         use std::rc::Rc;
@@ -1611,10 +1644,16 @@ mod tests {
         let tools = fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
         let menu = tools.model_tools().unwrap_or_else(|_| panic!("expected a live menu"));
         assert!(menu.iter().any(|tool| tool.name.as_str() == "qq_say_voice"));
-        let submit = |failures: usize, code, revoke| {
+        let submit = |failures: usize, code, revoke: bool| {
             let reads = Rc::new(Cell::new(0));
             let observed = reads.clone();
-            let db = context.data_dir().join("settings.db");
+            // The writer is part of the stimulus. Open it before the read's
+            // deadline, but revoke only inside the first live read snapshot.
+            let writer = revoke.then(|| {
+                let writer = rusqlite::Connection::open(context.data_dir().join("settings.db")).unwrap();
+                writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+                writer
+            });
             crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move |tx| {
                     let current = observed.get() + 1;
@@ -1624,8 +1663,7 @@ mod tests {
                     if current > failures {
                         return Ok(());
                     }
-                    if revoke && current == 1 {
-                        let other = rusqlite::Connection::open(&db)?;
+                    if let Some(other) = writer.as_ref().filter(|_| current == 1) {
                         assert_eq!(other.execute(
                             "UPDATE conversation_settings SET value='false' WHERE conversation=?1 AND key='conversation.voiceTts'",
                             [GROUP_KEY],
@@ -1634,10 +1672,17 @@ mod tests {
                     Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None))
                 }));
             });
-            let bound = Instant::now() + crate::briefing::WAKE_RECALL_BUDGET;
+            let started = Instant::now();
+            let bound = started + crate::briefing::WAKE_RECALL_BUDGET;
             let result = tools.submission_view(context, &menu, bound);
+            let returned = Instant::now();
             crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
-            assert!(Instant::now() < bound);
+            assert!(
+                returned < bound,
+                "submission took {:?} for {failures} failures (code {code}, revoke {revoke}, reads {})",
+                returned.duration_since(started),
+                reads.get(),
+            );
             (result, reads.get())
         };
         let (recovered, reads) = submit(1, rusqlite::ffi::SQLITE_BUSY, false);

@@ -256,6 +256,193 @@ async fn deadline_mimic_preserves_a_terminal_answer_received_before_the_cap() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn submission_view_elapsed_bounds_and_cancellation_are_distinct() {
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    #[derive(Clone, Copy)]
+    enum Boundary {
+        ViewOnly,
+        HardTurn,
+        CancelledHardTurn,
+        LiveCap,
+        CancelledCapacity,
+    }
+
+    let mut outcomes = Vec::new();
+    for boundary in [
+        Boundary::ViewOnly,
+        Boundary::HardTurn,
+        Boundary::CancelledHardTurn,
+        Boundary::LiveCap,
+        Boundary::CancelledCapacity,
+    ] {
+        let mut fixture = rig(
+            "submission-view-deadline",
+            json!({"model":"fake","summaries":false}),
+            None,
+        )
+        .await;
+        let key = "private:8808";
+        let id = "expired-submission-view";
+        fixture.cfg["allow"] = json!({"private":[8808]});
+        fixture
+            .context
+            .write_atomic(
+                RuntimeArea::Config,
+                "config.json",
+                fixture.cfg.to_string().as_bytes(),
+            )
+            .unwrap();
+        fixture
+            .context
+            .write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"mimic"}"#)
+            .unwrap();
+        let began = crate::turn_ledger::now_ms();
+        let limit = Duration::from_secs(6);
+        let cap_ms = if matches!(boundary, Boundary::LiveCap) {
+            1_000
+        } else {
+            6_000
+        };
+        let budget = crate::pipeline::Reserved2Budget {
+            began,
+            deadline: began + cap_ms,
+            cap_ms,
+            ceiling: began + 6_000,
+        };
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(began));
+        let harness = Harness::open(&fixture.context).unwrap();
+        let earliest_turn_end = Instant::now() + limit;
+        let mut turn = harness
+            .admit_with_delivery(
+                TurnRequest {
+                    id: id.into(),
+                    conversation: key.into(),
+                    generation: fixture.generation.clone(),
+                    prompt: "current wake".into(),
+                    media: Vec::new(),
+                    profile: MIMIC_PROFILE.into(),
+                    route: ModelRoute::for_conversation(&fixture.context, &fixture.cfg, key)
+                        .unwrap(),
+                    deadline: limit,
+                    tools: Tools::capture(
+                        &fixture.context,
+                        &fixture.cfg,
+                        crate::config::Mode::Mimic,
+                        key,
+                        &fixture.generation,
+                    )
+                    .unwrap(),
+                    limits: fixture.limits(),
+                },
+                TurnDelivery {
+                    reserved2_budget: Some(budget),
+                    // Keep the dynamic cap independent of the captured wall deadline.
+                    cap_clock: Some(clock.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Admission has already captured its clock. The upper bound guarantees
+        // the original turn deadline has passed even if local setup took time.
+        let turn_bound = Instant::now() + limit;
+        let cancel = turn.cancel.clone();
+        let (_release, hold) = mpsc::channel::<()>();
+        let (entered, observed) = mpsc::channel();
+        if matches!(boundary, Boundary::CancelledCapacity) {
+            // The successful submission view has already returned here. Let
+            // the same deadline expire before the endpoint binding is read.
+            BEFORE_FINAL_CAPACITY.set(Some(Box::new(move |view_deadline| {
+                entered.send(()).unwrap();
+                assert_eq!(
+                    hold.recv_timeout(view_deadline.saturating_duration_since(Instant::now())),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                assert!(Instant::now() < earliest_turn_end);
+                cancel.send_replace(true);
+            })));
+        } else {
+            AFTER_ATTEMPT_RESERVED.set(Some(Box::new(move || {
+                let mut hold = Some(hold);
+                crate::runtime::MODE_READ_TEST_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |wait| {
+                        if let Some(hold) = hold.take() {
+                            assert_eq!(wait, Duration::ZERO);
+                            entered.send(()).unwrap();
+                            let end = match boundary {
+                                Boundary::HardTurn | Boundary::CancelledHardTurn => turn_bound,
+                                _ => Instant::now() + crate::briefing::WAKE_RECALL_BUDGET,
+                            };
+                            assert_eq!(
+                                hold.recv_timeout(end.saturating_duration_since(Instant::now())),
+                                Err(mpsc::RecvTimeoutError::Timeout)
+                            );
+                            if matches!(boundary, Boundary::LiveCap) {
+                                assert!(Instant::now() < earliest_turn_end);
+                                clock.store(began + cap_ms, std::sync::atomic::Ordering::Release);
+                            }
+                            if matches!(boundary, Boundary::CancelledHardTurn) {
+                                cancel.send_replace(true);
+                            }
+                        }
+                    }));
+                });
+            })));
+        }
+
+        let result = tokio::select! {
+            result = ended(&mut turn) => result,
+            _ = fixture.model.accept() => panic!("expired authority snapshot reached the model"),
+        };
+        crate::runtime::MODE_READ_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert!(AFTER_ATTEMPT_RESERVED.take().is_none());
+        assert!(BEFORE_FINAL_CAPACITY.take().is_none());
+        observed.try_recv().unwrap();
+        fixture.no_more_requests().await;
+
+        let reopened = RuntimeContext::from_root(&fixture.root).unwrap();
+        let (events, more) =
+            store::inspect_events(&reopened, id, key, 0, &Default::default()).unwrap();
+        assert!(!more);
+        let of_kind = |kind: &str| {
+            events
+                .iter()
+                .filter(|event| event["kind"] == kind)
+                .collect::<Vec<_>>()
+        };
+        let started = of_kind("model_attempt_started");
+        let withdrawn = of_kind("model_not_submitted");
+        assert_eq!(started.len(), 1);
+        assert_eq!(withdrawn.len(), 1);
+        assert_eq!(withdrawn[0]["attemptId"], started[0]["attemptId"]);
+        assert!(of_kind("model_receipt").is_empty());
+        let ended = of_kind("turn_ended");
+        assert_eq!(ended.len(), 1);
+        let terminal = &ended[0]["payload"];
+        assert_eq!(terminal["requests"], 0);
+        assert_eq!(terminal["unknownUsage"], 0);
+        assert!(terminal["lastAttemptId"].is_null());
+        outcomes.push((result, terminal["cause"].clone()));
+    }
+
+    assert_eq!(
+        outcomes,
+        [
+            (
+                Err("model view unavailable at submission (deadline)".into()),
+                json!("execution"),
+            ),
+            (Err(DEADLINE_EXCEEDED.into()), json!("deadline")),
+            (Err("回合已取消（harness）".into()), json!("cancelled")),
+            (Err(DEADLINE_EXCEEDED.into()), json!("deadline")),
+            (Err("回合已取消（harness）".into()), json!("cancelled")),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn ticket159_reserved2_harness_does_not_complete_a_response_after_the_cap() {
     let (rig, result) = reserved2_response_after_cap(text("late internal output"), false).await;

@@ -584,7 +584,10 @@ impl Store {
         wait: Duration,
         deadline: Option<std::time::Instant>,
     ) -> Result<Option<(Connection, i64)>, String> {
-        let path = database_path_with_wait(context, PathIntent::ReadOptionalFile, wait)?;
+        // A short SQLite busy timeout need not shorten Windows sidecar
+        // validation. A timed Wake must still use only its remaining budget.
+        let path_wait = if deadline.is_some() { wait } else { wait.max(TRY_READ_WAIT) };
+        let path = database_path_with_wait(context, PathIntent::ReadOptionalFile, path_wait)?;
         if !path.try_exists().map_err(|_| STORAGE_ERROR)? {
             return Ok(None);
         }
@@ -3239,6 +3242,38 @@ mod tests {
         drop(conn);
         assert!(assistant_texts(&context, "group:1", (0, 0)).is_err(), "assistant_texts must fail closed on unsupported user_version");
         assert!(last_call(&context, "group:1", "g1").is_err(), "last_call must fail closed on unsupported user_version");
+    }
+
+    #[test]
+    fn idle_probe_uses_a_short_busy_timeout_and_refuses_a_held_writer() {
+        let root = std::env::temp_dir().join(crate::turn_ledger::mint_id("her-foreground-"));
+        let fixture = runtime_fixture(
+            root,
+            &json!({"consoleToken": "fixture-console"}),
+            &json!({"model": "http://127.0.0.1:2", "onebot": "http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        seed_session(&context, "group:1", "s1", "tok-1");
+        assert_eq!(preparation::foreground(&context), Ok(false));
+
+        let writer = open_write_connection(&context).unwrap();
+        writer.execute_batch(
+            "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;
+             INSERT INTO turns(id,session_id,conversation,profile,state,begun_ms)
+             VALUES('t1','s1','group:1','chat','running',1);",
+        ).unwrap();
+        let wait = std::rc::Rc::new(std::cell::Cell::new(-1));
+        let observed = wait.clone();
+        INSPECT_BUSY_TIMEOUT_OBSERVER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |ms| observed.set(ms)));
+        });
+        let blocked = preparation::foreground(&context);
+        INSPECT_BUSY_TIMEOUT_OBSERVER.with(|slot| *slot.borrow_mut() = None);
+        assert!(blocked.is_err(), "a blocked reader cannot assume the foreground is idle");
+        writer.execute_batch("COMMIT").unwrap();
+        drop(writer);
+        assert_eq!(preparation::foreground(&context), Ok(true));
+        assert_eq!(wait.get(), 10, "the idle worker must use the bounded WAL wait");
     }
 
     #[test]

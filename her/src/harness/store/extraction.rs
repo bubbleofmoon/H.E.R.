@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(crate) const MAX_PACKET_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_POLICY_CHECKS: usize = 2;
 const VALID_FOR_MS: i64 = 24 * 60 * 60 * 1000;
 
 pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> String {
@@ -607,7 +608,7 @@ impl Store {
         // Optional policy reads can retry a settings WAL transition for many
         // seconds. Bound both their time on this path and the number left in
         // flight. No gate is held while reading settings or waiting on the worker.
-        static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_POLICY_CHECKS);
         let Ok(permit) = CHECKS.try_acquire() else {
             return Ok(Skip("busy"));
         };

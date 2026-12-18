@@ -2496,6 +2496,7 @@ fn audit_request_identity(
 #[cfg(test)]
 std::thread_local! {
     static AFTER_ATTEMPT_RESERVED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static BEFORE_FINAL_CAPACITY: std::cell::Cell<Option<Box<dyn FnOnce(std::time::Instant)>>> = const { std::cell::Cell::new(None) };
     static BEFORE_MODEL_RECEIPT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static BEFORE_MODEL_SUBMISSION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
@@ -3057,58 +3058,69 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 if let Err(failure) = check_time(self.cancelled, self.deadline) {
                     return withdraw(failure);
                 }
-                let (reserve_again, submitted_material) = match project(
+                let validation = project(
                     &mut fitted,
                     &mut material_start,
                     self.messages,
                     self.effective_recalled,
                     self.effective_incarnation,
                     self.effective_full_prompt,
-                ) {
-                    Ok(projected) => projected,
-                    Err(reason) => return withdraw(Failure::Failed(reason)),
-                };
-
-                let view_deadline = self
-                    .deadline
-                    .into_std()
-                    .min(std::time::Instant::now() + crate::briefing::WAKE_RECALL_BUDGET);
-                let fresh = match self.request.tools.submission_view(
-                    self.context,
-                    &authority_menu,
-                    view_deadline,
-                ) {
-                    Ok(view) => view,
-                    Err(tools::CheckError::Revoked(_)) => return withdraw(Failure::Cancelled),
-                    Err(tools::CheckError::Unavailable(reason)) => {
-                        return withdraw(Failure::Failed(reason))
+                )
+                .map_err(Failure::Failed)
+                .and_then(|projected| {
+                    let view_deadline = self
+                        .deadline
+                        .into_std()
+                        .min(std::time::Instant::now() + crate::briefing::WAKE_RECALL_BUDGET);
+                    let fresh = self.request.tools.submission_view(
+                        self.context,
+                        &authority_menu,
+                        view_deadline,
+                    ).map_err(|error| match error {
+                        tools::CheckError::Revoked(_) => Failure::Cancelled,
+                        tools::CheckError::Unavailable(reason) => Failure::Failed(reason),
+                    })?;
+                    #[cfg(test)]
+                    if let Some(change) = BEFORE_FINAL_CAPACITY.take() {
+                        change(view_deadline);
                     }
-                };
-                let capacity = match current_capacity(&fresh, Some(view_deadline)) {
-                    Ok(current) => current,
-                    Err(failure) => return withdraw(failure),
-                };
-                if let Err(reason) = destination.check(fitted.size, capacity) {
-                    return withdraw(Failure::Failed(reason));
-                }
-                if fresh["socialV2"]["context"]["stripFromModelText"]
-                    != projection_view["socialV2"]["context"]["stripFromModelText"]
-                    || fresh["memory"] != projection_view["memory"]
-                    || crate::config::owner_id(&fresh) != crate::config::owner_id(&projection_view)
-                {
-                    return withdraw(Failure::Failed(
-                        "model view changed before submission".into(),
-                    ));
-                }
-                if let Err(reason) = self.delivery.check_deadline(
-                    &self.context.without_read_retries(),
-                    &self.request.conversation,
-                ) {
-                    return withdraw(Failure::Failed(reason));
+                    let capacity = current_capacity(&fresh, Some(view_deadline))?;
+                    destination.check(fitted.size, capacity)?;
+                    if fresh["socialV2"]["context"]["stripFromModelText"]
+                        != projection_view["socialV2"]["context"]["stripFromModelText"]
+                        || fresh["memory"] != projection_view["memory"]
+                        || crate::config::owner_id(&fresh) != crate::config::owner_id(&projection_view)
+                    {
+                        return Err(Failure::Failed("model view changed before submission".into()));
+                    }
+                    Ok(projected)
+                });
+
+                // Any synchronous policy read can cross a turn boundary. Preserve
+                // an explicit revocation, then check the hard and live clocks
+                // even when validation failed. Only a confirmed cap overrides
+                // the original policy error.
+                if matches!(validation, Err(Failure::Cancelled)) {
+                    return withdraw(Failure::Cancelled);
                 }
                 if let Err(failure) = check_time(self.cancelled, self.deadline) {
                     return withdraw(failure);
                 }
+                let live_cap = self.delivery.check_deadline(
+                    &self.context.without_read_retries(),
+                    &self.request.conversation,
+                );
+                if let Err(failure) = check_time(self.cancelled, self.deadline) {
+                    return withdraw(failure);
+                }
+                let (reserve_again, submitted_material) = match (validation, live_cap) {
+                    (_, Err(reason)) if reason == DEADLINE_EXCEEDED => {
+                        return withdraw(Failure::Failed(reason));
+                    }
+                    (Err(failure), _) => return withdraw(failure),
+                    (Ok(_), Err(reason)) => return withdraw(Failure::Failed(reason)),
+                    (Ok(projected), Ok(())) => projected,
+                };
                 if reserve_again {
                     if !can_refit {
                         return withdraw(Failure::Failed(

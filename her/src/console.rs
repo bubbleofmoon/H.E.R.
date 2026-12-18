@@ -12634,6 +12634,13 @@ pub(super) mod tests {
     fn spawn_single_fake_onebot(
         listener: TcpListener,
     ) -> std::thread::JoinHandle<Result<Option<String>, String>> {
+        spawn_onebot_body_fixture(listener, None)
+    }
+
+    fn spawn_onebot_body_fixture(
+        listener: TcpListener,
+        mut reading_body: Option<std::sync::mpsc::Sender<()>>,
+    ) -> std::thread::JoinHandle<Result<Option<String>, String>> {
         std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             let (mut stream, _) = loop {
@@ -12655,6 +12662,11 @@ pub(super) mod tests {
                     Err(error) => return Err(format!("fake OneBot accept failed: {error}")),
                 }
             };
+            // Windows can propagate the listener's nonblocking mode to the
+            // accepted socket. A partial request must wait for its body.
+            stream
+                .set_nonblocking(false)
+                .map_err(|error| format!("set fake OneBot stream mode: {error}"))?;
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                 .map_err(|error| format!("set fake OneBot timeout: {error}"))?;
@@ -12681,6 +12693,9 @@ pub(super) mod tests {
                         .ok_or_else(|| "fake OneBot request has no content length".to_string())?;
                     if request.len() >= header_end + 4 + body_length {
                         break;
+                    }
+                    if let Some(notify) = reading_body.take() {
+                        notify.send(()).map_err(|_| "body observer disconnected".to_owned())?;
                     }
                 }
                 if request.len() > 64 * 1024 {
@@ -19475,6 +19490,32 @@ pub(super) mod tests {
             mem.calls().is_empty(),
             "never ask for an old message after clear"
         );
+    }
+
+    #[test]
+    fn selected_send_fixture_waits_for_the_remaining_request_body() {
+        use std::io::ErrorKind;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
+        let headers = "POST /send HTTP/1.1\r\nContent-Length: 2\r\n\r\n";
+        client.write_all(headers.as_bytes()).unwrap();
+        let (parsed, headers_read) = std::sync::mpsc::channel();
+        let gateway = spawn_onebot_body_fixture(listener, Some(parsed));
+        headers_read.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // The server has parsed the headers. Neither a response nor EOF is
+        // valid while it waits for the outstanding body.
+        let pending = client.peek(&mut [0]);
+        let sent = client.write_all(b"{}");
+        let request = gateway.join().unwrap().unwrap().unwrap();
+        sent.unwrap();
+        assert!(matches!(pending, Err(error)
+            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)));
+        assert_eq!(request, format!("{headers}{{}}"));
     }
 
     #[test]

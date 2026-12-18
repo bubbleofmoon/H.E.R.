@@ -139,7 +139,9 @@ pub(crate) fn restore(db: &Connection, live: &[Charge]) -> rusqlite::Result<()> 
 /// Cross-process priority check, including other conversations. A busy
 /// database cannot grant permission for speculative model work.
 pub(crate) fn foreground(context: &RuntimeContext) -> Result<bool, String> {
-    let Some(db) = Store::open_read_only(context, Duration::ZERO)? else {
+    // The background check can coincide with its own submission receipt.
+    // Let SQLite resolve a short WAL conflict without retrying the request.
+    let Some(db) = Store::open_read_only(context, Duration::from_millis(10))? else {
         return Ok(false);
     };
     db.query_row(

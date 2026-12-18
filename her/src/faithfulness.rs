@@ -23,6 +23,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const PARALLEL_CASES: usize = 4;
+// Compaction scenarios must see the checkpoint they prepare. Limit them
+// across suites before starting workers, without waiting inside admission.
+const CHECKPOINT_CASE_PERMITS: u32 =
+    PARALLEL_CASES.div_ceil(crate::harness::store::extraction::MAX_POLICY_CHECKS) as u32;
+
+fn case_permits(operation: ScenarioOperation) -> u32 {
+    match operation {
+        ScenarioOperation::BudgetCompaction | ScenarioOperation::IdleRotation => CHECKPOINT_CASE_PERMITS,
+        _ => 1,
+    }
+}
+
 // The auto-edit path can hold the live turn gates. Acquire the case permit
 // before spawning a blocking worker or entering any disposable fixture gates.
 // No store gate is held while waiting for shared route runtime capacity.
@@ -1357,15 +1369,16 @@ impl Suite {
 
 async fn collect_evaluations<T, F: std::future::Future<Output = Result<T, String>>>(
     slots: &Arc<tokio::sync::Semaphore>,
-    cases: impl Iterator<Item = impl FnOnce(tokio::sync::OwnedSemaphorePermit) -> F>,
+    cases: impl Iterator<Item = (u32, impl FnOnce(tokio::sync::OwnedSemaphorePermit) -> F)>,
 ) -> Result<Vec<T>, String> {
     use futures_util::{stream, StreamExt};
 
-    // Keep all four slots useful even when an earlier scenario takes longer. Drain
-    // every case before dropping the root or returning the first error in corpus order.
+    // Acquire the whole weight at once so competing suites cannot hold one
+    // permit each while waiting for another. Drain every case before dropping
+    // the root or returning the first error in corpus order.
     let mut results = stream::iter(cases.enumerate())
-        .map(|(index, case)| async move {
-            let result = match slots.clone().acquire_owned().await {
+        .map(|(index, (permits, case))| async move {
+            let result = match slots.clone().acquire_many_owned(permits).await {
                 Ok(permit) => case(permit).await,
                 Err(_) => Err("persona evaluator unavailable".to_owned()),
             };
@@ -1418,8 +1431,9 @@ pub(crate) fn evaluate_persona_with_fixtures(
     });
     let observations = crate::harness::routes::block_on_shared(async move {
         let cases = (0..suite.corpus.scenarios.len()).map(|idx| {
+            let permits = case_permits(suite.corpus.scenarios[idx].operation);
             let suite = suite.clone();
-            move |permit: tokio::sync::OwnedSemaphorePermit| async move {
+            let run = move |permit: tokio::sync::OwnedSemaphorePermit| async move {
                 // Each case does synchronous setup and SQLite work. Leave the shared
                 // runtime's two async workers available for the loopback endpoints.
                 tokio::task::spawn_blocking(move || {
@@ -1431,7 +1445,8 @@ pub(crate) fn evaluate_persona_with_fixtures(
                 })
                 .await
                 .map_err(|_| "persona scenario worker failed")?
-            }
+            };
+            (permits, run)
         });
         collect_evaluations(&CASE_SLOTS, cases).await
     })
@@ -1459,7 +1474,7 @@ async fn gate1_with_directory(show_directory: bool) -> Result<Gate1Checks, Strin
     use futures_util::FutureExt;
     let permit = CASE_SLOTS
         .clone()
-        .acquire_owned()
+        .acquire_many_owned(CHECKPOINT_CASE_PERMITS)
         .await
         .map_err(|_| "persona evaluator unavailable")?;
     tokio::task::spawn_blocking(move || {
@@ -2056,6 +2071,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checkpoint_scenarios_share_policy_capacity_across_suites() {
+        use ScenarioOperation::{BudgetCompaction, IdleRotation, NormalTurn};
+
+        let started = &std::cell::Cell::new(0);
+        let release = &tokio::sync::Notify::new();
+        let slots = &Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
+        let batch = |operations: [ScenarioOperation; 2]| {
+            collect_evaluations(
+                slots,
+                operations.into_iter().map(move |operation| {
+                    let run = move |permit| async move {
+                        let _slot = permit;
+                        started.set(started.get() + 1);
+                        release.notified().await;
+                        Ok(operation)
+                    };
+                    (case_permits(operation), run)
+                }),
+            )
+        };
+        let mut first = std::pin::pin!(batch([BudgetCompaction, NormalTurn]));
+        let mut second = std::pin::pin!(batch([NormalTurn, IdleRotation]));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert_eq!(slots.available_permits(), 1);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(started.get(), 3);
+        release.notify_waiters();
+        assert_eq!(first.await.unwrap(), [BudgetCompaction, NormalTurn]);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(started.get(), 4);
+        assert_eq!(slots.available_permits(), 2);
+        release.notify_waiters();
+        assert_eq!(second.await.unwrap(), [NormalTurn, IdleRotation]);
+        assert_eq!(slots.available_permits(), PARALLEL_CASES);
+    }
+
+    #[tokio::test]
     async fn scenario_batch_shares_worker_capacity_between_suites() {
         let started = &std::cell::Cell::new(0);
         let release = &tokio::sync::Notify::new();
@@ -2064,12 +2116,13 @@ mod tests {
             collect_evaluations(
                 slots,
                 (0..4).map(|i| {
-                    move |permit| async move {
+                    let run = move |permit| async move {
                         let _slot = permit;
                         started.set(started.get() + 1);
                         release.notified().await;
                         Ok(i)
-                    }
+                    };
+                    (case_permits(ScenarioOperation::NormalTurn), run)
                 }),
             )
         };
@@ -2152,7 +2205,7 @@ mod tests {
             Ok(index)
         });
         let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
-        let mut results = std::pin::pin!(collect_evaluations(&slots, cases));
+        let mut results = std::pin::pin!(collect_evaluations(&slots, cases.map(|run| (1, run))));
         assert!(futures_util::poll!(&mut results).is_pending());
         assert_eq!(running.get(), 4);
         ready.notify_waiters();
@@ -2180,7 +2233,7 @@ mod tests {
             Err::<(), _>("second".to_owned())
         });
         let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
-        let mut results = std::pin::pin!(collect_evaluations(&slots, cases));
+        let mut results = std::pin::pin!(collect_evaluations(&slots, cases.map(|run| (1, run))));
         assert!(
             futures_util::poll!(&mut results).is_pending(),
             "do not drop the fixture root while other work can use it"
