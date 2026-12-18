@@ -1571,8 +1571,6 @@ fn assemble_core(
         history_view = crate::model_view::with_blacklist_checked(context, cfg)?;
         &history_view
     };
-    #[cfg(test)]
-    let history_started = clock.started.elapsed();
     let WakeCues {
         credentials,
         query: wake_query,
@@ -1605,8 +1603,6 @@ fn assemble_core(
         ),
     };
 
-    #[cfg(test)]
-    let history_ready = clock.started.elapsed();
     let operator_text = crate::initial_prompts::format_injection(context, cfg, key);
     let participation_text = format!(
         "参与参考基准：最后活动时间 {activity_at}\n{}",
@@ -1658,10 +1654,6 @@ fn assemble_core(
         WakeSource::Live if memory_enabled => WakeStore::Live(recall_store),
         _ => WakeStore::ReadOnly,
     };
-    #[cfg(test)]
-    let before_open = clock.started.elapsed();
-    #[cfg(test)]
-    let mut opened = None;
     let mut stage = "memory open";
     let (initial_data, effective_held) = match with_wake_store_within(
         context,
@@ -1669,10 +1661,6 @@ fn assemble_core(
         access,
         wake_deadline,
         |store| {
-            #[cfg(test)]
-            {
-                opened = Some(clock.started.elapsed());
-            }
             stage = "memory identity";
             let mut effective_held = delivery.held.clone();
             let cur_inc = Some(wake_incarnation(store, wake_deadline)?);
@@ -1754,13 +1742,6 @@ fn assemble_core(
             delivery.held.clone(),
         ),
     };
-    #[cfg(test)]
-    if context.shadow.is_some() && clock.started.elapsed() >= Duration::from_millis(100) {
-        eprintln!(
-            "shadow elapsed history_start={history_started:?} history_ready={history_ready:?} before_open={before_open:?} opened={opened:?} after_read={:?}",
-            clock.started.elapsed()
-        );
-    }
     if initial_data.recall_error.is_some() && !matches!(source, WakeSource::Audit(_)) {
         if let Some(shadow) = &context.shadow {
             shadow.failed_read(stage);
