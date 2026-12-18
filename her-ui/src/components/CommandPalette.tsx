@@ -225,6 +225,7 @@ const CommandPaletteDialog: React.FC = () => {
               setActiveIndex(0);
             }}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 setActiveIndex((prev) => (filtered.length ? (prev + 1) % filtered.length : 0));

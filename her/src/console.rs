@@ -1957,6 +1957,9 @@ fn handle_tokens_summary(context: &RuntimeContext, cfg: &Value, limit: i64) -> R
     let ledger = ledger_for_runtime(context)?;
     let limit = limit.clamp(1, 500) as usize;
     let mut out = ledger.summary(&table, limit);
+    if let Some(requests) = ledger.request_summary(context, &table) {
+        out["requests"] = requests;
+    }
     if let Some(obj) = out.as_object_mut() {
         obj.insert("ledger".into(), ledger.stats(&table, crate::ledger::DEFAULT_MAX_LINES));
     }
@@ -3121,6 +3124,21 @@ pub(super) fn handle_wait_post(
             wb["used"] = json!(used_now);
             wb["refunds"] = json!(refunds + 1);
             entry_conv.set_field("waitBudget", wb);
+        } else if same_scope && !reply_wait && !keeps_turn_alive && budget_ended {
+            // The live one-use lease and the social write gate are still held.
+            // A late poll may arrive after Drop has retired the lease.
+            if let Some((turn, deadline)) = current_budget.as_ref() {
+                let owns_wait = lease.published.as_ref().is_some_and(|(_, id)| {
+                    entry_val["activeWait"]["id"].as_str() == Some(id.as_str())
+                        && entry_val["activeWait"]["turn"] == *turn
+                        && entry_val["activeWait"]["purpose"] == "messages"
+                        && entry_val["activeWait"]["epoch"] == epoch
+                });
+                if owns_wait && start < *deadline && now >= *deadline {
+                    wb["observationDeadline"] = json!(deadline);
+                    entry_conv.set_field("waitBudget", wb);
+                }
+            }
         }
         note_wait_budget(&mut out, used_now, batch.max_per_turn);
         // Keep the consumed slot, but give a handed-over message (an urgent @/owner one, or one for
@@ -10334,6 +10352,61 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn observation_cap_survives_lease_retirement_only_when_the_messages_wait_spanned_the_deadline() {
+        for (purpose, cross_cap, expected) in [
+            ("messages", false, false),
+            ("reply", true, false),
+            ("messages", true, true),
+        ] {
+            let (_root, context, config, headers) =
+                hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0}));
+            let epoch = crate::send_outbox::token_epoch("hf94-agent");
+            let turn = crate::turn_ledger::Recorder::begin(
+                &context, HF94_KEY, "harness", "atMention", &epoch, &[], None,
+            ).unwrap();
+            let deadline = HF94_T0 + 25_000;
+            turn.set_budget(HF94_T0, deadline, 0, deadline).unwrap();
+            let live = context.clone();
+            let expected_turn = turn.id.clone();
+            test_clock::install(HF94_T0, move |now| {
+                if cross_cap && now < deadline {
+                    test_clock::set(deadline);
+                    if purpose == "messages" {
+                        assert_eq!(observation_wait_turn(&live, HF94_KEY).unwrap().as_deref(), Some(expected_turn.as_str()));
+                    }
+                }
+            });
+            let _clock = Hf94Clock;
+            let out = handle_wait_post(&context, &config, &headers, &json!({
+                "key":HF94_KEY,"purpose":purpose,"timeoutMs":15_000,
+            }).to_string()).unwrap();
+            assert_eq!(out["turnBudgetExhausted"], true, "{purpose}, {cross_cap}");
+            assert_eq!(observation_wait_turn(&context, HF94_KEY).unwrap(), None);
+            let state = load_social_state_for(&context).unwrap();
+            let conv = &state["conversations"][HF94_KEY];
+            assert_eq!(conv["turnBudgetEnded"], turn.id);
+            assert_eq!(conv["waitBudget"]["observationDeadline"].as_i64(), expected.then_some(deadline),
+                "only a live messages lease at the actual cap can certify observation sleep");
+            let cap = crate::pipeline::Reserved2Budget {
+                deadline, cap_ms: 0, began: HF94_T0, ceiling: deadline,
+            };
+            let observed = |id: &str, budget| {
+                crate::social_state::observation_at_cap(&context, HF94_KEY, id, Some(budget))
+            };
+            assert_eq!(observed(&turn.id, cap), expected);
+            assert!(!observed("another-turn", cap));
+            let later = deadline + 1;
+            assert!(!observed(&turn.id, crate::pipeline::Reserved2Budget {
+                deadline: later, ceiling: later, ..cap
+            }));
+            let mut rotated = state;
+            rotated["conversations"][HF94_KEY]["agentToken"] = json!("different-agent");
+            context.write_atomic(RuntimeArea::Data, "social-v2.json", rotated.to_string().as_bytes()).unwrap();
+            assert!(!observed(&turn.id, cap));
+        }
+    }
+
+    #[test]
     fn hf136_little_turn_budget_returns_end_turn_without_observation() {
         let (_root, context, config, headers) = hf94_wait_fixture(json!({"minMs":100}));
         test_clock::install(HF94_T0, |_| {});
@@ -13657,6 +13730,213 @@ pub(super) mod tests {
         server_a.join().unwrap();
         server_b.join().unwrap();
         drop((root_a, root_b));
+    }
+
+    #[test]
+    fn request_usage_summary_pairs_known_cache_without_changing_the_legacy_ledger() {
+        let token = "fixture-request-usage-token";
+        let (root, context) = fixture_runtime("request coverage", token);
+        let row = |id: &str, turn: u64, usage: Value, buckets: Value| {
+            json!({
+                "k": "turn", "sid": "fixture-usage", "turn": turn, "step": 0, "seq": 0,
+                "t": now_ms(), "model": "deepseek-flash", "job": "turn", "engine": "harness",
+                "attemptId": id, "usage": usage, "b": buckets,
+            })
+        };
+        let rows = [
+            row(
+                "known",
+                1,
+                json!({"input":100,"cachedInput":20,"output":10,"reasoning":3}),
+                json!({"cacheMiss":80,"cacheHit":20,"output":10,"reasoning":3}),
+            ),
+            row(
+                "missing-cache",
+                2,
+                json!({"input":30,"output":0,"reasoning":0}),
+                json!({"cacheMiss":30}),
+            ),
+            row(
+                "cold",
+                3,
+                json!({"input":40,"cachedInput":0,"output":10}),
+                json!({"cacheMiss":40,"output":10}),
+            ),
+            row(
+                "contradictory",
+                4,
+                json!({"input":2,"cachedInput":8,"output":5}),
+                Value::Null,
+            ),
+            row(
+                "unknown",
+                5,
+                json!({"input":null,"cachedInput":null,"output":null}),
+                Value::Null,
+            ),
+            row(
+                "known",
+                6,
+                json!({"input":null,"cachedInput":null,"output":null}),
+                Value::Null,
+            ),
+        ];
+        std::fs::write(
+            root.0.join("data/token-usage-rust.jsonl"),
+            rows.iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let (port, server) = start_http_fixture(context, 1);
+        let (status, body) = http_json(port, "GET", "/api/tokens/summary", token, None);
+        assert_eq!(status, 200, "{body}");
+        let evidence = &body["requests"];
+        assert_eq!(evidence["count"], 5);
+        assert_eq!(evidence["input"], 170);
+        assert_eq!(evidence["output"], 20);
+        assert_eq!(evidence["includedReasoning"], 3);
+        assert_eq!(evidence["knownInput"], 140);
+        assert_eq!(evidence["knownCachedInput"], 20);
+        assert_eq!(evidence["coldStarts"], 1);
+        assert_eq!(evidence["unknownUsage"], 2);
+        assert_eq!(evidence["missingCache"], 3);
+        assert_eq!(evidence["estimatedCost"], Value::Null);
+        assert_eq!(body["totals"]["steps"], 3);
+        assert_eq!(body["totals"]["totalTokens"], 190.0);
+        assert!(!evidence.to_string().contains("fixture-usage"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn request_usage_summary_preserves_measured_zero_and_unknown_during_compaction() {
+        let (root, context) =
+            fixture_runtime("request coverage compacted", "fixture-usage-compact-token");
+        let at = now_ms();
+        let rows = [
+            json!({"k":"turn","sid":"fixture","seq":0,"turn":1,"step":0,"t":at,
+                "model":"deepseek-flash","engine":"harness","attemptId":"fixture-measured",
+                "b":{},"usage":{"input":0,"output":0,"cachedInput":0,"reasoning":0}}),
+            json!({"k":"turn","sid":"fixture","seq":0,"turn":2,"step":0,"t":at+1,
+                "model":"deepseek-flash","engine":"harness","attemptId":"fixture-partial",
+                "b":null,"usage":{"input":null,"output":null,"cachedInput":null,"reasoning":null}}),
+        ];
+        let path = root.0.join("data/token-usage-rust.jsonl");
+        std::fs::write(&path, format!("{}\n", rows[0])).unwrap();
+        let before = handle_tokens_summary(&context, &json!({}), 100).unwrap();
+        assert_eq!(before["requests"]["knownInput"], 0);
+        assert_eq!(before["requests"]["knownCachedInput"], 0);
+        assert_eq!(before["requests"]["coldStarts"], 0);
+        assert_eq!(before["requests"]["estimatedCost"], 0.0);
+        std::fs::write(&path, format!("{}\n{}\n{}\n", rows[0], rows[0], rows[1])).unwrap();
+        let table = crate::pricing::PriceTable::default();
+        assert!(crate::ledger::LedgerStorage::compact_for_runtime(&context, &table, 1, 4).unwrap());
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"k\":\"request\""));
+        let compact = handle_tokens_summary(&context, &json!({}), 100).unwrap();
+        assert_eq!(compact["requests"]["count"], 2);
+        assert_eq!(compact["requests"]["unknownUsage"], 1);
+        assert_eq!(compact["requests"]["missingCache"], 1);
+        assert_eq!(compact["requests"]["estimatedCost"], Value::Null);
+        assert_eq!(compact["totals"]["steps"], 1);
+    }
+
+    #[test]
+    fn request_usage_summary_links_only_finished_unadopted_preparation_and_prices_it_once() {
+        let (root, context) = fixture_runtime("preparation pricing", "fixture-preparation-token");
+        let path = root.0.join("data/token-usage-rust.jsonl");
+        let at = now_ms();
+        let pricing = json!({"pricing":{"unit":1000,"peakMultiplier":1,
+            "models":{"fixture":{"off":{"cacheHit":1,"cacheMiss":3,"cacheWrite":6,"output":4}}}}});
+        let row = |id: &str, job: &str, model: &str| json!({
+            "k":"turn","sid":"fixture","t":at,"model":model,"engine":"harness","job":job,
+            "attemptId":id,"usage":{"input":10,"output":5,"cachedInput":0,"cacheWrite":0},
+            "b":{"cacheMiss":10,"output":5},
+        });
+        let summary = || handle_tokens_summary(&context, &pricing, 10).unwrap()["requests"].clone();
+        let mut rows = String::new();
+        for id in ["adopted", "live", "expired", "invalidated", "shared", "shared", "busy", "cancelled"] {
+            let job = if id == "shared" { "extraction" } else { "summary" };
+            rows.push_str(&format!("{}\n", row(id, job, "fixture")));
+        }
+        std::fs::write(&path, &rows).unwrap();
+        let db = rusqlite::Connection::open(root.0.join("data/conversations.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE checkpoint_attempts(id TEXT PRIMARY KEY,conversation TEXT,outcome TEXT,
+                 submitted_ms INTEGER,candidate_expires_ms INTEGER);
+             CREATE TABLE history_extraction(conversation TEXT PRIMARY KEY,lease TEXT,until_ms INTEGER,candidate TEXT,
+                 owner_pid INTEGER,owner_start INTEGER);",
+        ).unwrap();
+        let owner = crate::process_identity::current_identity().unwrap();
+        for (id, outcome, expiry) in [
+            ("adopted", "adopted", 1), ("live", "ready", at + 600_000),
+            ("expired", "ready", 1), ("invalidated", "ready", at + 600_000),
+            ("shared", "failed", 0), ("busy", "received", 0),
+            ("cancelled", "cancelled", 0), ("evicted", "failed", 0),
+        ] {
+            db.execute("INSERT INTO checkpoint_attempts VALUES(?1,?1,?2,1,?3)",
+                rusqlite::params![id, outcome, expiry]).unwrap();
+        }
+        for id in ["live", "expired", "invalidated", "busy"] {
+            let candidate = if id == "invalidated" { "replacement" } else { id };
+            let packet = json!({"checkpoint":{"extractionId":candidate},"summary":"private test content"});
+            db.execute("INSERT INTO history_extraction VALUES(?1,?2,?3,?4,?5,?6)",
+                rusqlite::params![id, if id == "busy" { id } else { "" }, at + 600_000,
+                    packet.to_string(), owner.pid, owner.start as i64]).unwrap();
+        }
+        let first = summary();
+        assert_eq!(first["count"], 7);
+        let subset = &first["unadoptedPreparation"];
+        assert_eq!(subset["count"], 4, "{first}");
+        assert!((subset["estimatedCost"].as_f64().unwrap() - 0.2).abs() < 1.0e-12);
+        assert!((first["estimatedCost"].as_f64().unwrap() - 0.35).abs() < 1.0e-12);
+        assert!(!first.to_string().contains("private test content"));
+        db.execute("DELETE FROM history_extraction WHERE conversation='busy'", []).unwrap();
+        assert_eq!(summary()["unadoptedPreparation"]["count"], 5);
+        rows.push_str(&format!("{}\n", row("old", "summary", "fixture")));
+        std::fs::write(&path, &rows).unwrap();
+        assert_eq!(summary()["unadoptedPreparation"], json!({"count":null,"estimatedCost":null}));
+        db.execute("INSERT INTO checkpoint_attempts VALUES('old','old','ready',NULL,NULL)", []).unwrap();
+        assert_eq!(summary()["unadoptedPreparation"], json!({"count":null,"estimatedCost":null}));
+        std::fs::write(&path, format!("{}\n", row("shared", "extraction", "no-tariff"))).unwrap();
+        assert_eq!(summary()["unadoptedPreparation"], json!({"count":1,"estimatedCost":null}));
+        std::fs::write(&path, format!("{}\n", row("adopted", "summary", "fixture"))).unwrap();
+        assert_eq!(summary()["unadoptedPreparation"], json!({"count":0,"estimatedCost":0.0}));
+        db.execute("DROP TABLE history_extraction", []).unwrap();
+        assert_eq!(summary()["unadoptedPreparation"], json!({"count":null,"estimatedCost":null}));
+    }
+
+    #[test]
+    fn request_usage_summary_prices_measured_buckets_and_exposes_unknown_price() {
+        let (root, context) = fixture_runtime("request pricing", "fixture-request-price-token");
+        let path = root.0.join("data/token-usage-rust.jsonl");
+        let pricing = json!({"pricing":{"unit":1000,"peakMultiplier":1,
+            "models":{"priced-fixture":{"off":{"cacheHit":1,"cacheMiss":3,"cacheWrite":6,"output":4}}}}});
+        let mut row = json!({
+            "k":"turn","sid":"priced","seq":0,"turn":1,"step":0,"t":now_ms(),
+            "model":"priced-fixture","engine":"harness","attemptId":"priced-model",
+            "usage":{"input":100,"output":30,"cachedInput":20,"cacheWrite":5,"reasoning":10},
+            "b":{"cacheMiss":75,"cacheHit":20,"cacheWrite":5,"output":30,"reasoning":10},
+        });
+        std::fs::write(&path, format!("{row}\n")).unwrap();
+        let bill = handle_tokens_summary(&context, &pricing, 10).unwrap();
+        // 75 cold input at 3, 20 hits at 1, 5 writes at 6, 30 output at 4.
+        // The 10 reasoning tokens are already in the output.
+        assert!((bill["requests"]["estimatedCost"].as_f64().unwrap() - 0.395).abs() < 1.0e-12);
+        let mut disagreed = row.clone();
+        disagreed["usage"]["input"] = json!(101);
+        std::fs::write(&path, format!("{row}\n{disagreed}\n")).unwrap();
+        let bill = handle_tokens_summary(&context, &pricing, 10).unwrap();
+        assert_eq!(bill["requests"]["count"], 1);
+        assert_eq!(bill["requests"]["contradictoryUsage"], 1);
+        assert!(bill["requests"]["input"].is_null() && bill["requests"]["estimatedCost"].is_null());
+
+        row["model"] = json!("no-price-for-this-model");
+        std::fs::write(&path, format!("{row}\n")).unwrap();
+        let bill = handle_tokens_summary(&context, &pricing, 10).unwrap();
+        assert_eq!(bill["requests"]["estimatedCost"], Value::Null);
+        assert_eq!(bill["requests"]["knownCachedInput"], 20);
     }
 
     #[test]

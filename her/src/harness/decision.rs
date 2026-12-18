@@ -319,9 +319,7 @@ impl GateShared {
             fail_action: "the decision request ends",
             deadline_error: "timeout",
             retry_unit: Duration::from_secs(1),
-            max_steps: 1,
-            max_tokens: Some(DECISION_MAX_TOKENS),
-            job_max_tokens: DECISION_MAX_TOKENS,
+            job_max_tokens: Some(DECISION_MAX_TOKENS),
             deadline,
         };
         let mut adapter = crate::harness::routes::OneShotStep {
@@ -541,7 +539,7 @@ fn resolve_unthrottled_decision_route(
     let chain = crate::harness::routes::chain(cfg).ok()?;
     let spec = chain.into_iter().find(|spec| spec.id == route_id)?;
     let route =
-        crate::harness::routes::ModelRoute::for_specs(context, vec![spec.clone()], Vec::new())
+        crate::harness::routes::ModelRoute::for_walk(context, vec![spec.clone()], true)
             .ok()?;
     if crate::quota_backoff::is_daily_cap_exceeded(context, cfg, now_ms).exceeded {
         return None;
@@ -1084,7 +1082,7 @@ mod tests {
 
         let requests = srv.await.unwrap();
         assert_eq!(requests.len(), 3, "no failover or retry on 429, and backed-off call makes 0 requests");
-        assert!(requests[0]["tools"].is_null());
+        assert_eq!(requests[0]["tools"], json!([]));
         assert_eq!(requests[0]["max_tokens"], json!(128));
         let dumped = requests[0].to_string();
         assert!(!dumped.contains("SECRET_PHRASE_574"), "blacklist term leaked: {dumped}");

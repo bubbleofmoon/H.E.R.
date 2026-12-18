@@ -1816,6 +1816,7 @@ pub(crate) async fn run(
         runtime_context.clone(),
         std::time::Duration::from_secs(30),
     );
+    let _preparation = crate::digest::preparation::Worker::start(runtime_context.clone());
     // Reconnect pacing: doubling waits up to 30 s, reset only by a connection that delivered frames (no storm
     // during a long outage); a warning at the third failure in a row.
     let mut gateway_backoff = dependency::ReconnectBackoff::gateway();
@@ -4938,6 +4939,7 @@ mod tests {
             ),
             reset_epoch: String::new(),
             reset_count: 99,
+            learning_revision: None,
         };
         let valid_adm = social_state::capture_admission(&context, "group:42").unwrap();
         let mk_row = |seq: i64, key: &str, adm: Option<social_state::Admission>| {

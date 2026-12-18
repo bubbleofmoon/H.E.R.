@@ -64,10 +64,136 @@ fn dropped_stream_before_tools_retries_once_with_a_fresh_durable_attempt() {
 }
 
 fn harness_rig(name: &str, model: &FakeModel) -> Rig {
+    configured_rig(name, model, json!({"harness":{"model":"fake-chat"}}))
+}
+
+#[test]
+fn idle_worker_yields_to_the_returning_user_and_to_another_conversation() {
+    for key in [GROUP_KEY, OWNER_KEY] {
+        let (handoff, pending) = std::sync::mpsc::channel();
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let model = FakeModel::script(vec![
+            ModelReply::Text("first answer".into()),
+            ModelReply::HandOff(handoff),
+            ModelReply::Active {
+                text: "useful answer".into(),
+                started: started.clone(),
+                release: release.clone(),
+            },
+        ]);
+        let lifetime = if cfg!(feature = "parity-clock") { 5 } else { 1 };
+        let mut rig = configured_rig(
+            "idle-worker",
+            &model,
+            json!({
+                "harness":{"model":"fake-chat","summaries":true,
+                    "cacheTtlMinutes":{"fake-chat":lifetime},"rotation":{"caps":{"fake-chat":12}}},
+                "rollout":{"rustGroups":[GROUP_KEY,OWNER_KEY]}
+            }),
+        );
+        let advance = rig.root.join("advance");
+        fs::write(&advance, "0").unwrap();
+        rig.start_with_clock(Some(&advance));
+        says(
+            &rig,
+            GROUP_KEY,
+            1001,
+            "tester",
+            &format!("opening {}", "山".repeat(4300)),
+        );
+        assert_eq!(rig.wait_texts(GROUP_KEY, 2)[1], "first answer");
+        assert!(wait_for(LONG, || rig
+            .ledger()
+            .iter()
+            .any(|r| r["k"] == "ended")));
+        #[cfg(feature = "parity-clock")]
+        advance_clock(&advance, 240_000);
+        let held = pending
+            .recv_timeout(Duration::from_secs(20))
+            .expect("eligible idle conversation never reached the background provider");
+        {
+            let requests = lock(&model.requests);
+            assert_eq!(requests.len(), 2);
+            assert_ne!(requests[1]["stream"], true);
+            assert!(requests[1]["tools"].as_array().is_none_or(Vec::is_empty));
+            assert!(requests[1]["messages"].to_string().contains("opening"));
+        }
+        let before = Instant::now();
+        let sender = if key == GROUP_KEY { 1001 } else { OWNER };
+        says(&rig, key, sender, "tester", "latest correction");
+        assert!(
+            wait_for(Duration::from_secs(15), || started.load(Ordering::SeqCst)),
+            "a held background provider delayed the first foreground request"
+        );
+        let dispatch = before.elapsed();
+        assert!(
+            wait_for(Duration::from_secs(8), || rig
+                .data_lines("token-usage-rust.jsonl")
+                .iter()
+                .any(|r| r["k"] == "turn"
+                    && r["job"] == "summary"
+                    && r["usage"]["state"] == "unavailable")),
+            "a foreground request must preempt the in-flight summary"
+        );
+        release.store(true, Ordering::SeqCst);
+        assert!(wait_for(LONG, || rig
+            .texts_to(key)
+            .iter()
+            .any(|line| line == "useful answer")));
+        let useful = before.elapsed();
+        assert!(wait_for(LONG, || rig
+            .ledger()
+            .iter()
+            .filter(|r| r["k"] == "ended")
+            .count()
+            == 2));
+        let timing = rig.data_lines("logs/turn-timing.jsonl").pop().unwrap();
+        for field in [
+            "firstDispatchMs",
+            "firstUsefulReplyMs",
+            "setupMs",
+            "historyUs",
+            "writerWaitUs",
+            "capacityWaitUs",
+        ] {
+            assert!(timing[field].is_number(), "missing {field}");
+        }
+        assert!(
+            timing["firstDispatchMs"].as_i64().unwrap()
+                <= timing["firstUsefulReplyMs"].as_i64().unwrap()
+        );
+        println!(
+            "idle-held same={} dispatch={dispatch:?} observed-reply={useful:?}",
+            key == GROUP_KEY
+        );
+        let requests = lock(&model.requests);
+        assert_eq!(
+            requests.len(),
+            3,
+            "a reply must not start a replacement job"
+        );
+        assert_eq!(requests[2]["stream"], true);
+        assert!(requests[2]["messages"]
+            .to_string()
+            .contains("latest correction"));
+        let facts = conversation_facts(&rig);
+        assert_eq!(facts["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(facts["attempts"].as_array().unwrap().len(), 2);
+        assert!(facts["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["kind"] != "checkpoint"));
+        drop(held);
+    }
+}
+
+fn configured_rig(name: &str, model: &FakeModel, config: Value) -> Rig {
     let rig = Rig::new(
         name,
         Seed {
-            config: json!({"harness": {"model": "fake-chat"}}),
+            config,
             ..Seed::default()
         },
     );
@@ -1145,73 +1271,88 @@ fn mcp_images_reach_model_vision_and_replay_as_persisted_image_parts() {
 }
 
 #[test]
-fn harness_loop_budget_records_the_step_limit_without_more_model_requests() {
-    let replies = (0..10).map(|step| ModelReply::ToolCalls(vec![json!({"id":format!("loop-{step}"),"name":"bash","arguments":{"command":"unoffered"}})])).collect();
+fn harness_loop_finishes_after_eight_tool_rounds_with_a_retired_step_setting() {
+    finish_after_lookups(8);
+}
+
+#[test]
+fn harness_loop_stops_at_a_settled_eighth_answer_or_allows_an_eleventh() {
+    finish_after_lookups(7);
+    finish_after_lookups(10);
+}
+
+fn finish_after_lookups(rounds: usize) {
+    let mut replies: Vec<_> = (0..rounds)
+        .map(|step| {
+            ModelReply::ToolCalls(vec![
+                json!({"id":format!("lookup-{step}"),"name":"memory_search","arguments":{"directory":true,"key":GROUP_KEY,"token":""}}),
+            ])
+        })
+        .collect();
+    replies.push(ModelReply::Text("finished after the lookups".into()));
     let model = FakeModel::script(replies);
-    let mut rig = harness_rig("harness-step-budget", &model);
-    set_harness_config(&rig, json!({"maxSteps":2}), 10);
+    let mut rig = harness_rig("harness-retired-step-budget", &model);
+    set_harness_config(&rig, json!({"maxSteps":8}), 30);
     rig.start();
-    says(&rig, GROUP_KEY, 1001, "tester", "bounded tool loop");
+    says(&rig, GROUP_KEY, 1001, "tester", "summarize the lookups");
     assert!(wait_for(LONG, || rig
         .ledger()
         .iter()
         .any(|r| r["k"] == "ended")));
     assert_eq!(
         lock(&model.requests).len(),
-        2,
-        "configured step budget was ignored"
+        rounds + 1,
+        "the last tool result needs a continuation"
     );
-    let facts = conversation_facts(&rig);
-    assert_eq!(facts["turns"][0]["state"], "failed");
-    assert!(facts["events"]
+    let last_id = format!("lookup-{}", rounds - 1);
+    let final_request = lock(&model.requests).last().unwrap().clone();
+    assert!(final_request["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|e| e["kind"] == "turn_ended"
-            && e["payload"]["result"]
-                .as_str()
-                .is_some_and(|r| r.contains("step limit"))));
-    assert_eq!(facts["tools"].as_array().unwrap().len(), 2);
+        .any(|message| message["role"] == "tool" && message["tool_call_id"] == last_id));
+    let facts = conversation_facts(&rig);
+    assert_eq!(facts["attempts"].as_array().unwrap().len(), rounds + 1);
+    assert_eq!(facts["turns"][0]["state"], "completed");
+    assert_eq!(facts["tools"].as_array().unwrap().len(), rounds);
     assert!(facts["tools"]
         .as_array()
         .unwrap()
         .iter()
-        .all(|r| r["state"] == "refused"));
-    assert_eq!(rig.texts_to(GROUP_KEY), vec![ACK.to_string()]);
+        .all(|r| r["state"] == "completed"));
+    assert_eq!(rig.texts_to(GROUP_KEY), [ACK, "finished after the lookups"]);
 }
 
 #[test]
-fn harness_loop_budget_records_token_exhaustion_before_a_requested_effect() {
-    let model = FakeModel::script(vec![ModelReply::ToolCalls(vec![
-        json!({"id":"over-token-budget","name":"memory_write","arguments":{"key":GROUP_KEY,"token":"","content":"must not be written after exhaustion"}}),
-    ])]);
-    let mut rig = harness_rig("harness-token-budget", &model);
-    set_harness_config(&rig, json!({"maxTokens":10}), 10);
+fn retired_limits_do_not_cap_tools_or_the_next_routes_output() {
+    let model = FakeModel::script(vec![
+        ModelReply::UsedTools {
+            calls: vec![
+                json!({"id":"over-old-budget","name":"memory_search","arguments":{"directory":true,"key":GROUP_KEY,"token":""}}),
+            ],
+            total_tokens: 500,
+        },
+        ModelReply::Text("lookup complete".into()),
+    ]);
+    let mut rig = harness_rig("harness-retired-token-limit", &model);
+    set_harness_config(
+        &rig,
+        json!({"maxTokens":10,"routes":[{"id":"test","model":"fake-chat","maxOutputTokens":700}]}),
+        20,
+    );
     rig.start();
-    says(&rig, GROUP_KEY, 1001, "tester", "bounded token use");
+    says(&rig, GROUP_KEY, 1001, "tester", "look up context");
     assert!(wait_for(LONG, || rig
         .ledger()
         .iter()
         .any(|r| r["k"] == "ended")));
     let facts = conversation_facts(&rig);
-    assert!(
-        facts["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["kind"] == "turn_ended"
-                && e["payload"]["result"]
-                    .as_str()
-                    .is_some_and(|r| r.contains("token limit"))),
-        "token exhaustion had no recorded reason: {facts}"
-    );
-    assert_eq!(
-        facts["tools"][0]["state"], "refused",
-        "a tool ran after token exhaustion"
-    );
-    assert_eq!(lock(&model.requests).len(), 1);
-    assert_eq!(lock(&model.requests)[0]["max_tokens"], 10);
-    assert_eq!(rig.texts_to(GROUP_KEY), vec![ACK.to_string()]);
+    assert_eq!(facts["turns"][0]["state"], "completed");
+    assert_eq!(facts["tools"][0]["state"], "completed");
+    assert_eq!(rig.texts_to(GROUP_KEY), [ACK, "lookup complete"]);
+    let requests = lock(&model.requests);
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| request["max_tokens"] == 700));
 }
 
 #[test]
@@ -1881,32 +2022,23 @@ fn version_one_plain_chat_history_migrates_without_rewriting_its_append_only_fac
 }
 
 #[test]
-fn reported_token_exhaustion_records_the_completed_model_fact_without_sending_final_text() {
-    let model = FakeModel::start(vec!["over-budget final text"]); // reported total usage: 15
+fn retired_limits_preserve_actual_usage_and_the_completed_reply() {
+    let model = FakeModel::start(vec!["record the full charge"]);
     let mut rig = harness_rig("harness-reported-token-budget", &model);
     set_harness_config(&rig, json!({"maxTokens":10}), 10);
     rig.start();
-    says(&rig, GROUP_KEY, 1001, "tester", "reported usage budget");
+    says(&rig, GROUP_KEY, 1001, "tester", "reported usage");
     assert!(wait_for(LONG, || rig
         .ledger()
         .iter()
         .any(|r| r["k"] == "ended")));
     let facts = conversation_facts(&rig);
-    assert_eq!(facts["turns"][0]["state"], "failed");
+    assert_eq!(facts["turns"][0]["state"], "completed");
     assert_eq!(facts["attempts"][0]["state"], "completed");
-    assert!(facts["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["kind"] == "assistant"
-            && e["payload"]["raw"]["captured_usage"]["total_tokens"] == 15));
-    assert!(facts["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["kind"] == "turn_ended"
-            && e["payload"]["result"] == "harness token limit exceeded"));
-    assert_eq!(rig.texts_to(GROUP_KEY), vec![ACK.to_string()]);
+    assert!(facts["events"].as_array().unwrap().iter().any(|e| {
+        e["kind"] == "assistant" && e["payload"]["raw"]["captured_usage"]["total_tokens"] == 15
+    }));
+    assert_eq!(rig.texts_to(GROUP_KEY), [ACK, "record the full charge"]);
     assert_eq!(lock(&model.requests).len(), 1);
 }
 
@@ -2330,63 +2462,49 @@ fn reset_during_a_submitted_send_records_its_result_before_ending() {
 }
 
 #[test]
-fn a_completed_send_followed_by_budget_exhaustion_is_not_repeated_after_restart() {
+fn retired_limits_preserve_a_completed_send_once_across_restart() {
     let model = FakeModel::script(vec![
         ModelReply::UsedTools {
             calls: vec![
-                json!({"id":"send-before-budget","name":"qq_send_private_message","arguments":{"userId":OWNER,"message":"one send before exhausted budget"}}),
+                json!({"id":"send-before-budget","name":"qq_send_private_message","arguments":{"userId":OWNER,"message":"one verified delivery"}}),
             ],
             total_tokens: 990,
         },
-        ModelReply::Text("final text exceeds remaining token budget".into()),
+        ModelReply::Text("internal continuation after delivery".into()),
     ]);
     let mut rig = owner_harness_rig("harness-sent-then-budget", &model);
-    // The send consumes 990 tokens, then the final model step consumes 15 of the remaining 10.
+    // Repeated input is metered even when cumulative usage passes the retired limit.
     set_harness_config(&rig, json!({"maxTokens":1000}), 10);
     rig.start();
-    says(
-        &rig,
-        OWNER_KEY,
-        OWNER,
-        "owner",
-        "send once then exhaust the token budget",
-    );
+    says(&rig, OWNER_KEY, OWNER, "owner", "deliver once and finish");
     assert!(wait_for(LONG, || rig
         .ledger()
         .iter()
         .any(|r| r["k"] == "ended")));
     let facts = conversation_facts(&rig);
     assert_eq!(facts["tools"][0]["state"], "completed");
-    assert!(facts["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["kind"] == "turn_ended"
-            && e["payload"]["result"]
-                .as_str()
-                .unwrap()
-                .contains("token limit")));
+    assert_eq!(facts["turns"][0]["state"], "completed");
+    assert_eq!(facts["attempts"].as_array().unwrap().len(), 2);
     stop_bridge(&mut rig);
     rig.start();
-    thread::sleep(Duration::from_millis(700));
+    assert_eq!(conversation_facts(&rig)["turns"][0]["state"], "completed");
     assert_eq!(lock(&model.requests).len(), 2);
-    assert_eq!(lock(&model.requests)[1]["max_tokens"], 10);
+    assert_eq!(lock(&model.requests)[1]["max_tokens"], 4096);
     assert!(!rig
         .texts_to(OWNER_KEY)
         .iter()
-        .any(|s| s == "final text exceeds remaining token budget"));
+        .any(|s| s == "internal continuation after delivery"));
     assert_eq!(
         rig.texts_to(OWNER_KEY)
             .iter()
-            .filter(|s| s.as_str() == "one send before exhausted budget")
+            .filter(|s| s.as_str() == "one verified delivery")
             .count(),
         1
     );
     assert_eq!(
         rig.data_lines("send-outbox.jsonl")
             .iter()
-            .filter(|r| r["k"] == "intent"
-                && r["messages"] == json!(["one send before exhausted budget"]))
+            .filter(|r| r["k"] == "intent" && r["messages"] == json!(["one verified delivery"]))
             .count(),
         1
     );
@@ -3620,35 +3738,48 @@ fn menu_chat_group_turns_offer_the_chat_menu_and_refuse_other_her_tools_without_
 }
 
 #[test]
-fn menu_a_model_looping_on_an_off_menu_tool_stops_at_the_step_budget_without_effects() {
-    let replies = (0..10)
+fn retired_limits_leave_off_menu_tools_refused_and_the_deadline_in_force() {
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _guard = ReleaseTool(release.clone());
+    let mut replies: Vec<_> = (0..2)
         .map(|step| {
             ModelReply::ToolCalls(vec![json!({"id":format!("off-menu-loop-{step}"),"name":"qq_send_group_message","arguments":{"groupId":GROUP_ID,"message":"looped off-menu send"}})])
         })
         .collect();
+    replies.push(ModelReply::Active {
+        text: "late reply".into(),
+        started: started.clone(),
+        release,
+    });
     let model = FakeModel::script(replies);
     let mut rig = harness_rig("harness-160-off-menu-budget", &model);
-    set_harness_config(&rig, json!({"maxSteps":2}), 10);
+    set_harness_config(&rig, json!({"maxSteps":2}), 3);
     rig.start();
     says(&rig, GROUP_KEY, 1001, "tester", "loop on an off-menu tool");
     assert!(wait_for(LONG, || rig
         .ledger()
         .iter()
         .any(|r| r["k"] == "ended")));
-    assert_eq!(
-        lock(&model.requests).len(),
-        2,
-        "the step budget did not bound the loop"
-    );
+    assert!(started.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(lock(&model.requests).len(), 3);
     let facts = conversation_facts(&rig);
     assert_eq!(facts["turns"][0]["state"], "failed");
+    assert!(facts["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "turn_ended"
+            && e["payload"]["result"]
+                .as_str()
+                .is_some_and(|r| r.contains("deadline exceeded"))));
     let tools = facts["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 2, "{facts}");
+    assert_eq!(tools.len(), 2);
     for tool in tools {
-        assert_eq!(tool["state"], "refused", "{facts}");
-        assert!(tool["result"].to_string().contains("not found"), "{facts}");
+        assert_eq!(tool["state"], "refused");
+        assert!(tool["result"].to_string().contains("not found"));
     }
-    assert_eq!(rig.texts_to(GROUP_KEY), vec![ACK.to_string()]);
+    assert_eq!(rig.texts_to(GROUP_KEY), [ACK]);
 }
 
 #[test]
@@ -3874,7 +4005,13 @@ fn t48_harness_policy_refusal_does_not_send_a_persona_line() {
     assert_eq!(rig.texts_to(GROUP_KEY), [ACK]);
 }
 
-/// The owner's notices of a turn that failed over and then ended in the step limit (a non-model failure).
+/// Two actions cannot share a call identity. The bridge must refuse the pair before dispatch.
+fn conflicting_calls() -> ModelReply {
+    let call = json!({"id":"duplicate","name":"memory_search","arguments":{"directory":true,"key":GROUP_KEY,"token":""}});
+    ModelReply::ToolCalls(vec![call.clone(), call])
+}
+
+/// A bridge failure must keep its own notice even after a separate provider failure.
 fn owner_failover_notices(alerts: &[String]) {
     assert_eq!(
         alerts.len(),
@@ -3890,7 +4027,7 @@ fn owner_failover_notices(alerts: &[String]) {
     assert!(
         alerts
             .iter()
-            .any(|t| t.contains("回合失败") && t.contains("harness step limit exceeded")),
+            .any(|t| t.contains("回合失败") && t.contains("duplicate or empty tool call id")),
         "the turn failure notice is still sent: {alerts:?}"
     );
     assert!(
@@ -3900,26 +4037,23 @@ fn owner_failover_notices(alerts: &[String]) {
 }
 
 #[test]
-fn harness_routes_failover_then_step_limit_keeps_the_turn_failure_notice_across_turns() {
-    // Turn one fails over from route a to route b and completes; turn two starts on route b and loops to the step limit.
-    let loop_call = |id: &str| {
-        ModelReply::ToolCalls(vec![
-            json!({"id":id,"name":"bash","arguments":{"command":"unoffered"}}),
-        ])
-    };
+fn harness_routes_failover_then_invalid_calls_keep_the_turn_failure_notice_across_turns() {
+    // The first turn switches to route b. A distinct turn on b hits a local dispatch error.
     let model = FakeModel::script(vec![
         ModelReply::Error {
             status: 500,
             message: "CHAT_SECRET service".into(),
         },
         ModelReply::Text("from b".into()),
-        loop_call("loop-1"),
-        loop_call("loop-2"),
+        ModelReply::ToolCalls(vec![
+            json!({"id":"lookup","name":"memory_search","arguments":{"directory":true,"key":GROUP_KEY,"token":""}}),
+        ]),
+        conflicting_calls(),
     ]);
-    let mut rig = harness_rig("harness-routes-failover-then-step-limit", &model);
+    let mut rig = harness_rig("harness-routes-failover-then-invalid-calls", &model);
     set_harness_config(
         &rig,
-        json!({"maxSteps": 2, "routes": [{"id": "a", "model": "model-a"}, {"id": "b", "model": "model-b"}]}),
+        json!({"routes": [{"id": "a", "model": "model-a"}, {"id": "b", "model": "model-b"}]}),
         10,
     );
     rig.start();
@@ -3951,20 +4085,21 @@ fn harness_routes_failover_then_step_limit_keeps_the_turn_failure_notice_across_
 }
 
 #[test]
-fn harness_routes_failover_then_step_limit_in_one_turn_reports_both() {
+fn harness_routes_failover_then_invalid_calls_in_one_turn_reports_both() {
     let model = FakeModel::script(vec![
         ModelReply::Error {
             status: 500,
             message: "CHAT_SECRET service".into(),
         },
-        ModelReply::ToolCalls(vec![
-            json!({"id":"loop-1","name":"bash","arguments":{"command":"unoffered"}}),
-        ]),
+        conflicting_calls(),
     ]);
-    let mut rig = harness_rig("harness-routes-failover-then-step-limit-one-turn", &model);
+    let mut rig = harness_rig(
+        "harness-routes-failover-then-invalid-calls-one-turn",
+        &model,
+    );
     set_harness_config(
         &rig,
-        json!({"maxSteps": 2, "routes": [{"id": "a", "model": "model-a"}, {"id": "b", "model": "model-b"}]}),
+        json!({"routes": [{"id": "a", "model": "model-a"}, {"id": "b", "model": "model-b"}]}),
         10,
     );
     rig.start();
@@ -4041,8 +4176,7 @@ fn task_state(rig: &Rig, id: &str) -> Value {
 #[test]
 fn one_shot_job_digest_of_a_harness_conversation_survives_a_console_kill_and_rerun() {
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let digest =
-        r#"[{"subject":"打球","content":"tester 约周六打球","seq":1,"quote":"周六一起打球吗"}]"#;
+    let digest = r#"{"memory":{"complete":true,"sources":[1],"memories":[{"content":"周六一起打球吗","seq":1,"quote":"周六一起打球吗"}],"cards":[],"events":[]}}"#;
     let model = FakeModel::script(vec![
         ModelReply::Text("周六下午见".into()),
         ModelReply::Delayed {
@@ -4051,7 +4185,14 @@ fn one_shot_job_digest_of_a_harness_conversation_survives_a_console_kill_and_rer
         },
         ModelReply::Text(digest.into()),
     ]);
-    let mut rig = harness_rig("harness-digest-kill", &model);
+    let mut rig = configured_rig(
+        "harness-digest-kill",
+        &model,
+        json!({
+            "harness":{"model":"fake-chat"},
+            "rollout":{"rustGroups":[GROUP_KEY]}
+        }),
+    );
     rig.start();
     says(&rig, GROUP_KEY, 1001, "tester", "周六一起打球吗");
     assert_eq!(rig.wait_texts(GROUP_KEY, 2)[1], "周六下午见");
@@ -4114,7 +4255,7 @@ fn one_shot_job_digest_of_a_harness_conversation_survives_a_console_kill_and_rer
         "the digest asks one non-streaming completion"
     );
     assert!(
-        requests[2].get("tools").is_none(),
+        requests[2]["tools"] == json!([]),
         "the digest offers no tool"
     );
     let input = requests[2]["messages"].to_string();
@@ -4228,7 +4369,7 @@ fn one_shot_job_slang_learning_learns_once_on_the_first_route_without_tools() {
         request["stream"], true,
         "the learner asks one non-streaming completion"
     );
-    assert!(request.get("tools").is_none(), "the learner offers no tool");
+    assert!(request["tools"] == json!([]), "the learner offers no tool");
     let messages = request["messages"].as_array().unwrap();
     assert_eq!(
         messages.len(),
@@ -5282,6 +5423,39 @@ fn refusal_model_call_index_counts_retry_and_failover() {
 }
 
 #[test]
+fn reserved2_continues_after_eight_steps_and_sends_once_before_sleep() {
+    let mut replies: Vec<_> = (0..8)
+        .map(|step| {
+            ModelReply::ToolCalls(vec![
+                json!({"id":format!("read-{step}"),"name":"memory_search","arguments":{"directory":true,"key":GROUP_KEY,"token":""}}),
+            ])
+        })
+        .collect();
+    replies.push(ModelReply::ToolCalls(vec![
+        reserved2_send(),
+        reserved2_sleep(),
+    ]));
+    replies.push(ModelReply::Text("private wrap-up".into()));
+    let model = FakeModel::script(replies);
+    let mut rig = reserved2_fixture("reserved2-long-tool-turn", &model);
+    rig.start();
+    reserved2_push_mention(&rig, 15951, "finish this turn");
+    assert!(wait_for(LONG, || reserved2_group_ends(&rig) == 1));
+    assert_eq!(lock(&model.requests).len(), 10);
+    assert_eq!(rig.texts_to(GROUP_KEY), ["simulation fixture reply"]);
+    let facts = conversation_facts(&rig);
+    assert_eq!(facts["turns"][0]["state"], "completed");
+    assert_eq!(facts["attempts"].as_array().unwrap().len(), 10);
+    assert_eq!(
+        reserved2_group_outbox(&rig)
+            .iter()
+            .filter(|r| *r == "intent")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn ticket159_reserved2_parity_first_delta_urgent_silence_and_sleep() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let release = Arc::new(AtomicBool::new(false));
@@ -5658,19 +5832,23 @@ fn ticket159_reserved2_model_start_and_captured_budget_are_used() {
 }
 
 #[test]
-fn ticket159_reserved2_thinking_begins_after_checkpoint_preparation() {
+fn ticket159_reserved2_thinking_begins_on_the_reply_without_a_foreground_summary() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let release = Arc::new(AtomicBool::new(false));
     let model = FakeModel::script(vec![
-        ModelReply::Text("ordinary history ".repeat(400)),
+        ModelReply::Text("合成记录".repeat(1_700)),
         ModelReply::Delayed {
-            text: "Earlier discussion.".into(),
+            text: "private deliberation".into(),
             release: release.clone(),
         },
-        ModelReply::Text("private deliberation".into()),
     ]);
     let mut rig = reserved2_fixture("ticket159-thinking", &model);
+    set_harness_config(
+        &rig,
+        json!({"routes":[{"id":"fake-chat","model":"fake-chat","maxOutputTokens":8192}]}),
+        180,
+    );
     rig.start();
     reserved2_push_mention(&rig, 15941, "first turn to create history");
     assert!(wait_for(LONG, || reserved2_group_ends(&rig) == 1));
@@ -5678,7 +5856,18 @@ fn ticket159_reserved2_thinking_begins_after_checkpoint_preparation() {
         rig.console(
             "POST",
             "/api/settings/set",
-            Some(&json!({"setting": "harness.contextTokens", "value": {"fake-chat": 1000}})),
+            Some(&json!({"setting": "harness.contextTokens", "value": {"fake-chat": 32_800}})),
+        )
+        .0,
+        200
+    );
+    // Keep the same transcript / pressure ratio (6800 / 3280) while the
+    // complete reassembled briefing, tools and output reserve fit the route.
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/settings/set",
+            Some(&json!({"setting": "harness.historyShare", "value": 0.1})),
         )
         .0,
         200
@@ -5696,9 +5885,9 @@ fn ticket159_reserved2_thinking_begins_after_checkpoint_preparation() {
     reserved2_push_mention(&rig, 15942, "second turn after a budget change");
     assert!(
         wait_for(LONG, || lock(&model.requests).len() == 2),
-        "the second turn must request a checkpoint summary"
+        "the second turn must start its reply without a summary"
     );
-    assert_ne!(lock(&model.requests)[1]["stream"], true);
+    assert_eq!(lock(&model.requests)[1]["stream"], true);
     let records = rig.ledger();
     let latest = records
         .iter()
@@ -5707,18 +5896,36 @@ fn ticket159_reserved2_thinking_begins_after_checkpoint_preparation() {
         .unwrap();
     let id = latest["turn"].as_str().unwrap();
     assert!(
-        !records
+        records
             .iter()
             .any(|r| r["turn"] == id && r["k"] == "started"),
-        "checkpoint preparation must not count as thinking time"
+        "the received request must already be the foreground attempt"
     );
     release.store(true, Ordering::SeqCst);
 
-    assert!(wait_for(LONG, || reserved2_group_ends(&rig) == 2));
+    assert!(wait_for(LONG, || rig
+        .ledger()
+        .iter()
+        .any(|row| row["k"] == "ended" && row["turn"] == id)));
+    assert_eq!(reserved2_group_ends(&rig), 2);
+    let events = conversation_facts(&rig)["events"].clone();
+    let terminal = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["turn"] == id && event["kind"] == "turn_ended")
+        .unwrap();
+    assert_eq!(terminal["payload"]["state"], "completed", "{terminal}");
+    assert_eq!(terminal["payload"]["requests"], 1);
     let requests = lock(&model.requests);
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 2);
+    assert!(events
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["kind"] != "checkpoint"));
     assert!(
-        reserved2_current_prompt(&requests[2]).contains("【简报 revision="),
+        reserved2_current_prompt(&requests[1]).contains("【简报 revision="),
         "a request that clipped the briefing base must carry a full briefing"
     );
     assert_eq!(

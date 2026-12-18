@@ -29,7 +29,7 @@ const CLAIM_TTL_MS: i64 = 60_000;
 pub(crate) const ALERT_KEY: &str = "model-routes-all-failed";
 /// The failure classes a state may carry (`model_failure::Failure::class`, without `refusal`: see `apply`); anything
 /// else reads as `backend`.
-const CLASSES: [&str; 5] = ["quota", "timeout", "network", "empty-response", "backend"];
+const CLASSES: [&str; 7] = ["quota", "timeout", "network", "empty-response", "backend", "input-length", "output-truncated"];
 
 /// What one request on a route ended with.
 #[derive(Clone, Copy, Debug, PartialEq)]

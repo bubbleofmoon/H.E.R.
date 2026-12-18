@@ -446,6 +446,7 @@ fn verbatim_overlapping_current_and_retired_values_hide_the_entire_original_span
             format!("{:x}", sha2::Sha256::digest(retired.as_bytes())),
         )];
         let credentials = super::Credentials {
+            no_learning: false,
             known: known.clone(),
             retired: hashes.clone(),
         };

@@ -538,13 +538,14 @@ impl<'a> MemoryMigrator<'a> {
         &self,
         batch: &PendingEmbeddingBatch,
         model_hash: [u8; 32],
-        vectors: Vec<Vec<u8>>,
+        vectors: impl AsRef<[Vec<u8>]>,
     ) -> rusqlite::Result<StepOutcome> {
+        let vectors = vectors.as_ref();
         let Some(model) = self.model else {
             return Ok(StepOutcome::EmbeddingsUnavailable);
         };
         if batch.fingerprint != model_hash
-            || !valid_embedding_batch(&model.spec, model_hash, batch.rows.len(), &vectors)
+            || !valid_embedding_batch(&model.spec, model_hash, batch.rows.len(), vectors)
         {
             return Err(Self::embedding_mismatch_err());
         }
@@ -574,7 +575,7 @@ impl<'a> MemoryMigrator<'a> {
                 &model_hash,
                 model.spec.vector_bytes(),
                 &batch.rows,
-                &vectors,
+                vectors,
             )?;
             let last_id = first_skipped_id
                 .map(|id| (id - 1).max(batch.prev_last_id))

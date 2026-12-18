@@ -20,6 +20,9 @@ pub use migrate::{
     PendingEmbeddingBatch, StepOutcome,
 };
 use parity_clock::now_ms;
+pub use store::coverage::{
+    digest_counts, DigestCounts, DigestCoverage, DigestReceipt, JointCounts,
+};
 pub use store::{
     affinity_band, ActiveMemoryRecord, Admin, AffinityAdminAction, AffinityAdminConflict,
     AffinityRejectReason, AffinityUpdateOutcome, AffinityView, CardEvidenceInput,
@@ -256,7 +259,42 @@ pub fn prepare_connection_with_timeout(
     conn: Connection,
     busy_timeout: std::time::Duration,
 ) -> Result<Connection, String> {
-    prepare_in_place(&conn, busy_timeout, None)?;
+    prepare_in_place(&conn, busy_timeout, None).map_err(MigrationError::into_message)?;
+    Ok(conn)
+}
+
+/// Preserve the SQLite status through open, schema preparation and write
+/// so migration can retry contention without retrying a policy refusal.
+#[derive(Debug)]
+pub enum MigrationError {
+    Sqlite(rusqlite::Error),
+    Refused(String),
+}
+
+impl From<rusqlite::Error> for MigrationError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+impl From<String> for MigrationError {
+    fn from(reason: String) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl MigrationError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Sqlite(error) => error.to_string(),
+            Self::Refused(reason) => reason,
+        }
+    }
+}
+
+/// Prepare without a SQLite busy wait, preserving its error code for migration retries.
+pub fn prepare_connection_for_migration(conn: Connection) -> Result<Connection, MigrationError> {
+    prepare_in_place(&conn, std::time::Duration::ZERO, None)?;
     Ok(conn)
 }
 
@@ -269,7 +307,8 @@ pub fn prepare_connection_within(
     run_sql_within(&conn, deadline, || {
         prepare_in_place(&conn, busy_timeout, Some(deadline))
     })
-    .map_err(str::to_owned)??;
+    .map_err(str::to_owned)?
+    .map_err(MigrationError::into_message)?;
     Ok(conn)
 }
 
@@ -277,8 +316,8 @@ fn prepare_in_place(
     conn: &Connection,
     busy_timeout: std::time::Duration,
     deadline: Option<std::time::Instant>,
-) -> Result<(), String> {
-    let check = || check_sql_deadline(deadline).map_err(|e| e.to_string());
+) -> Result<(), MigrationError> {
+    let check = || check_sql_deadline(deadline);
     // SQLite's busy sleep does not run VM progress callbacks. A timed connection must
     // not acquire a fresh wait allowance with every later statement.
     let busy_timeout = if deadline.is_some() {
@@ -286,25 +325,22 @@ fn prepare_in_place(
     } else {
         busy_timeout
     };
-    conn.busy_timeout(busy_timeout).map_err(|e| e.to_string())?;
+    conn.busy_timeout(busy_timeout)?;
     // A newer schema is refused before the first write: the journal_mode change below rewrites the header.
     check()?;
-    let stored: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
+    let stored: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if stored > SCHEMA_VERSION {
-        return Err("unsupported memory database version".to_string());
+        return Err(MigrationError::Refused(
+            "unsupported memory database version".into(),
+        ));
     }
     check()?;
-    let journal: String = conn
-        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
+    let journal: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
     if !journal.eq_ignore_ascii_case("wal") {
         // journal_mode cannot change in a transaction. Set it first; the schema's same-mode
         // PRAGMA is then harmless inside the transaction containing every DDL/seed operation.
         check()?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|e| e.to_string())?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
     }
     check()?;
     let has_meta: bool = conn
@@ -312,16 +348,14 @@ fn prepare_in_place(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_runtime_meta')",
             [],
             |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
     let has_incarnation = if has_meta {
         check()?;
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM memory_runtime_meta WHERE id = 1)",
             [],
             |r| r.get::<_, bool>(0),
-        )
-        .map_err(|e| e.to_string())?
+        )?
     } else {
         false
     };
@@ -331,13 +365,14 @@ fn prepare_in_place(
             let v = migrate(tx)?;
             ensure_runtime_meta(tx)?;
             Ok(v)
-        })
-        .map_err(|e| e.to_string())?;
+        })?;
         if version != SCHEMA_VERSION {
-            return Err("unsupported memory database version".to_string());
+            return Err(MigrationError::Refused(
+                "unsupported memory database version".into(),
+            ));
         }
         // The frozen v1 initializer sets a default 5 s timeout on the connection.
-        conn.busy_timeout(busy_timeout).map_err(|e| e.to_string())?;
+        conn.busy_timeout(busy_timeout)?;
     }
     Ok(())
 }

@@ -3,6 +3,7 @@
 //! Separate files avoid non-atomic interleaved appends on Windows; records are sorted by timestamp `t` on load
 //! so turn `seq` monotonicity and baseline precedence apply consistently across files.
 
+mod request_evidence;
 mod storage;
 
 pub use storage::{LedgerStorage, DEFAULT_MAX_LINES};
@@ -82,6 +83,7 @@ pub struct Ledger {
     pub resolved: HashMap<String, String>,
     /// Attempt ids already present in ingested `"turn"` records (`attemptId`).
     pub recorded_attempts: HashSet<String>,
+    requests: request_evidence::Requests,
     /// Timestamp `"t"` recorded on each `"evict"` row, kept separate from `session_seen`.
     pub(crate) evicted_ts: HashMap<String, i64>,
     /// Per-session 15-minute UTC token slot map (`slot -> tokens`) from `"evict"` `"slots"` fields.
@@ -160,6 +162,26 @@ impl Ledger {
 
     /// Apply one already-parsed record; reports stream projected records through the same deduplication rules.
     pub(crate) fn apply(&mut self, record: &Value) -> bool {
+        if record["k"] == "request-withheld" {
+            if record["engine"] == crate::harness::usage::ENGINE {
+                if let Some(id) = record["attemptId"].as_str() {
+                    if self.requests.withdraw(id) {
+                        self.recorded_attempts.remove(id);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if record["k"] == "request" {
+            if !self.requests.ingest(record) {
+                return false;
+            }
+            if let Some(id) = record["attemptId"].as_str() {
+                self.recorded_attempts.insert(id.to_owned());
+            }
+            return true;
+        }
         let Some(sid) = record.get("sid").and_then(|v| v.as_str()) else {
             return false;
         };
@@ -235,6 +257,7 @@ impl Ledger {
                 true
             }
             "turn" => {
+                self.requests.ingest(record);
                 if let Some(id) = record
                     .get("attemptId")
                     .and_then(Value::as_str)
@@ -330,6 +353,14 @@ impl Ledger {
             .get(session_id)
             .cloned()
             .or_else(|| self.session_keys.get(session_id).cloned())
+    }
+
+    pub(crate) fn request_summary(
+        &self,
+        context: &RuntimeContext,
+        table: &PriceTable,
+    ) -> Option<Value> {
+        self.requests.summary(context, table)
     }
 
     /// The samples DSH's own usage total can contain, in ledger order: every sample except the harness route module's
@@ -2521,8 +2552,17 @@ impl Ledger {
             records.push(row);
         }
         for (_, s) in to_keep {
-            records.push(sample_to_record(s));
+            let mut record = sample_to_record(s);
+            if let Some(id) = &s.attempt_id {
+                self.requests.attach(id, &mut record);
+            }
+            records.push(record);
         }
+        // Keep a smaller tail of submitted requests that had no billing sample.
+        // Their compact records do not affect the legacy ledger totals.
+        let (unbilled, obsolete_ids) = self.requests.unbilled_tail(keep_samples / 2);
+        records.extend(unbilled);
+        evicted_attempt_ids.extend(obsolete_ids);
 
         let jsonl: String = records.iter().map(|r| format!("{r}\n")).collect();
         let compacted = evict_count > 0 || self.journal_lines > records.len();

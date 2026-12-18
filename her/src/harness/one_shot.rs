@@ -68,6 +68,16 @@ pub(crate) trait OneShot: Send + Sync {
         self.complete(system, input).map(|text| (text, 0))
     }
 
+    fn complete_guarded(
+        &self,
+        system: &str,
+        input: &str,
+        _within: Duration,
+        _held: &dyn Fn() -> bool,
+    ) -> Result<(String, u64), ModelError> {
+        self.complete_with_usage(system, input)
+    }
+
     /// One completion returning the classified `Failure` (preserving `errorCode`) on miss.
     fn complete_failure(&self, system: &str, input: &str) -> Result<String, Failure> {
         self.complete(system, input)
@@ -117,6 +127,9 @@ pub(crate) fn normalize_failure(failure: Failure) -> Failure {
         "refusal" => Failure::new("refusal", "MODEL_REFUSAL"),
         "empty-response" => Failure::new("empty-response", "EMPTY_ANSWER"),
         "network" => Failure::new("network", "MODEL_CONNECTION_ERROR"),
+        "capacity" => Failure::new("capacity", "INPUT_CAPACITY_EXCEEDED"),
+        "input-length" => Failure::new("input-length", "CONTEXT_LENGTH_EXCEEDED"),
+        "output-truncated" => Failure::new("output-truncated", "MAX_OUTPUT_TOKENS"),
         "cancelled" | "unconfigured" | "backend" => failure,
         other => Failure::classify("", other),
     }
@@ -169,6 +182,12 @@ pub(crate) struct Walk {
     pub chain: bool,
 }
 
+impl Walk {
+    fn bind(self, context: &RuntimeContext) -> Result<(ModelRoute, bool), String> {
+        ModelRoute::for_walk(context, self.routes, self.chain).map(|route| (route, self.chain))
+    }
+}
+
 /// Retry and failover policy for a `RouteWalk`.
 #[derive(Clone, Copy, Debug)]
 struct WalkPolicy {
@@ -188,7 +207,6 @@ impl WalkPolicy {
         }
     }
 
-    #[cfg(test)]
     fn single_route() -> Self {
         Self {
             allow_retries: false,
@@ -247,84 +265,50 @@ pub(crate) fn digest_model(
     )
 }
 
-/// Sets its flag when dropped so a cancelled summary's test fake stops waiting.
-#[cfg(test)]
-struct AbandonOnExit(Arc<AtomicBool>);
-
-#[cfg(test)]
-impl Drop for AbandonOnExit {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+/// Use the same complete tool-free wire image and output reserve as OneShotStep.
+pub(crate) fn extraction_tokens(cfg: &Value, system: &str, input: &str) -> Result<i64, ModelError> {
+    let route = digest_walk_of(cfg)
+        .and_then(|w| w.routes.into_iter().next())
+        .ok_or(ModelError("unconfigured"))?;
+    let request = super::wire::tool_free_request(system.to_owned(), input.to_owned());
+    let output = route.max_output_tokens.min(DIGEST_MAX_TOKENS);
+    let payload = super::wire::payload(&route, &request, output, false)
+        .map_err(|_| ModelError("capacity"))?;
+    let size = super::budget::measure(&payload).input;
+    let window = super::budget::window(cfg, &route.id);
+    if size > super::budget::input_capacity(window, &route, output) {
+        return Err(ModelError("capacity"));
     }
+    Ok((size + u64::from(output)) as i64)
 }
 
-/// Async digest route walk (or installed test fake) bounded by `within` and
-/// `memory.digest.timeoutSecs`, attributing usage under `key` and `usage_job`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn digest_summarise_async(
+/// A background extraction is one physical attempt with a separate accounting
+/// key. It cannot affect a turn's route memory, retry count or timeout.
+pub(crate) fn extraction_model(
     context: &RuntimeContext,
     cfg: &Value,
     key: &str,
     usage_job: &'static str,
-    system: &str,
-    input: &str,
-    within: Duration,
-    cancel: &mut Cancellation,
-) -> Result<String, ModelError> {
+    meter: Option<Arc<usage::ExtractionMeter>>,
+) -> Result<Arc<dyn OneShot>, ModelError> {
     #[cfg(test)]
-    if let Some(model) = context.test_one_shot(Job::Digest) {
-        if cancel.is_cancelled() {
-            return Err(ModelError("cancelled"));
-        }
-        if within.is_zero() {
-            return Err(ModelError("timeout"));
-        }
-        let system = system.to_string();
-        let input = input.to_string();
-        let abandoned = Arc::new(AtomicBool::new(false));
-        let _abandon = AbandonOnExit(abandoned.clone());
-        let flag = abandoned.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            model.complete_within(&system, &input, within, &flag)
-        });
-        let joined = tokio::select! { biased;
-            joined = tokio::time::timeout(within, task) => joined,
-            _ = cancel.cancelled() => return Err(ModelError("cancelled")),
-        };
-        if cancel.is_cancelled() {
-            return Err(ModelError("cancelled"));
-        }
-        return match joined {
-            Err(_elapsed) => Err(ModelError("timeout")),
-            Ok(Err(_join)) => Err(ModelError("worker")),
-            Ok(Ok(res)) => res,
-        };
+    if let Some(fake) = context.test_one_shot(Job::Digest) {
+        return Ok(Arc::new(NormalizedTestModel(fake)));
     }
     let walk = digest_walk_of(cfg).ok_or(ModelError("unconfigured"))?;
-    let route = ModelRoute::for_specs(context, walk.routes.clone(), walk.routes)
-        .map_err(|_| ModelError("unconfigured"))?;
-    if within.is_zero() {
-        return Err(ModelError("timeout"));
-    }
-        run_walk_async(
-        WalkRequest {
-            context: context.clone(),
-            route,
-            chain: walk.chain,
-            key: key.to_string(),
-            usage_job,
-            timeout: digest_timeout(cfg),
-            max_tokens: DIGEST_MAX_TOKENS,
-            unit: Duration::from_secs(1),
-            system: system.to_string(),
-            input: input.to_string(),
-            within,
-            loopback_only: false,
-            policy: WalkPolicy::for_job(Job::Digest),
-        },
-        cancel,
-    )
-    .await
+    let mut model = RouteWalk::new(
+        context,
+        Job::Digest,
+        key,
+        walk,
+        digest_timeout(cfg),
+        DIGEST_MAX_TOKENS,
+    )?;
+    model.usage_job = usage_job;
+    model.route.bind_digest_routes();
+    model.meter = meter;
+    model.policy = WalkPolicy::single_route();
+    Ok(Arc::new(model))
 }
 
 /// Runs one slang-learning completion on `context` across the configured harness route chain (or
@@ -550,7 +534,7 @@ pub(crate) fn playbook_offline_complete(
         failure: Failure::new("unconfigured", "unconfigured"),
         model: "unspecified".to_string(),
     })?;
-    let route = ModelRoute::for_specs(context, walk.routes.clone(), walk.routes).map_err(|_| {
+    let (route, chain) = walk.bind(context).map_err(|_| {
         JobFailure {
             failure: Failure::new("unconfigured", "unconfigured"),
             model: first_model.clone(),
@@ -559,7 +543,7 @@ pub(crate) fn playbook_offline_complete(
     let request = WalkRequest {
         context: context.clone(),
         route,
-        chain: walk.chain,
+        chain,
         key: usage::PLAYBOOK_OFFLINE_KEY.to_string(),
         usage_job: usage::PLAYBOOK_OFFLINE,
         timeout,
@@ -570,6 +554,7 @@ pub(crate) fn playbook_offline_complete(
         within: timeout,
         loopback_only: require_loopback,
         policy: WalkPolicy::for_job(Job::PlaybookOffline),
+        meter: None,
     };
     let mut cancel = Cancellation::none();
     let (text, _spent, answered) = routes::block_on_shared(async move {
@@ -606,9 +591,11 @@ pub(crate) fn walk_for(
         return Ok(Arc::new(NormalizedTestModel(model)));
     }
     let walk = walk.ok_or(ModelError("unconfigured"))?;
-    Ok(Arc::new(RouteWalk::new(
-        context, job, key, walk, timeout, max_tokens,
-    )?))
+    let mut model = RouteWalk::new(context, job, key, walk, timeout, max_tokens)?;
+    if job == Job::Digest {
+        model.route.bind_digest_routes();
+    }
+    Ok(Arc::new(model))
 }
 
 /// Single-route non-retrying relay model for digest unit tests.
@@ -635,6 +622,7 @@ fn chain_failure(error: ChainError) -> Failure {
     match error {
         ChainError::Cancelled => Failure::new("cancelled", "cancelled"),
         ChainError::Aborted(reason) if reason == "timeout" => Failure::new("timeout", "TIMEOUT"),
+        ChainError::Aborted(reason) if reason.starts_with("model/backend ") => Failure::classify("", &reason),
         ChainError::Aborted(_) => Failure::new("network", "MODEL_CONNECTION_ERROR"),
         ChainError::Missed { class, summary } => {
             let parsed = Failure::classify("", &summary);
@@ -647,7 +635,7 @@ fn chain_failure(error: ChainError) -> Failure {
     }
 }
 
-/// Request configuration for `run_walk_async`.
+/// Request configuration for the one-shot route executor.
 struct WalkRequest {
     context: RuntimeContext,
     route: ModelRoute,
@@ -662,6 +650,7 @@ struct WalkRequest {
     within: Duration,
     loopback_only: bool,
     policy: WalkPolicy,
+    meter: Option<Arc<usage::ExtractionMeter>>,
 }
 
 /// Async one-shot route walk over `request.route` via `routes::ChainExecutor` and `OneShotStep`,
@@ -687,11 +676,6 @@ async fn run_walk_with_route_async(
         routes::select_start(&request.context, &mut request.route, &request.key, "");
     }
     let default_model = fallback_model(&request.route);
-    let max_steps = if request.policy.allow_retries {
-        usize::MAX
-    } else {
-        1
-    };
     let mut executor = ChainExecutor::new(ChainConfig {
         context: request.context.clone(),
         route: request.route,
@@ -710,11 +694,10 @@ async fn run_walk_with_route_async(
         fail_action: "the request ends",
         deadline_error: "timeout",
         retry_unit: request.unit,
-        max_steps,
-        max_tokens: None,
-        job_max_tokens: request.max_tokens,
+        job_max_tokens: Some(request.max_tokens),
         deadline: tokio::time::Instant::now() + request.within.min(request.timeout),
     });
+    executor.extraction_meter = request.meter;
     let mut adapter = OneShotStep {
         context: request.context,
         system: request.system,
@@ -730,7 +713,7 @@ async fn run_walk_with_route_async(
         .map(|success| {
             (
                 success.value,
-                u64::from(success.spent_tokens),
+                success.spent_tokens,
                 adapter.answered_route,
             )
         })
@@ -749,17 +732,6 @@ async fn run_walk_failure_with_usage_async(
     run_walk_with_route_async(request, cancel)
         .await
         .map(|(value, spent, _)| (value, spent))
-}
-
-/// Async one-shot route walk over `request.route` via `routes::ChainExecutor` and `OneShotStep`.
-async fn run_walk_async(
-    request: WalkRequest,
-    cancel: &mut Cancellation,
-) -> Result<String, ModelError> {
-    run_walk_failure_with_usage_async(request, cancel)
-        .await
-        .map(|(value, _)| value)
-        .map_err(|err| ModelError(err.failure.class))
 }
 
 /// One-shot requests over routes in order, as a harness turn walks its chain
@@ -781,6 +753,7 @@ pub(crate) struct RouteWalk {
     /// The base wait of retries (`routes::Situation::unit`): one second; tests shorten it.
     unit: Duration,
     policy: WalkPolicy,
+    meter: Option<Arc<usage::ExtractionMeter>>,
 }
 
 impl RouteWalk {
@@ -792,18 +765,18 @@ impl RouteWalk {
         timeout: Duration,
         max_tokens: u32,
     ) -> Result<Self, ModelError> {
-        let route = ModelRoute::for_specs(context, walk.routes.clone(), walk.routes)
-            .map_err(|_| ModelError("unconfigured"))?;
+        let (route, chain) = walk.bind(context).map_err(|_| ModelError("unconfigured"))?;
         Ok(Self {
             context: context.clone(),
             route,
-            chain: walk.chain,
+            chain,
             key: key.to_string(),
             usage_job: job.usage_job(),
             timeout,
             max_tokens,
             unit: Duration::from_secs(1),
             policy: WalkPolicy::for_job(job),
+            meter: None,
         })
     }
 
@@ -828,6 +801,7 @@ impl RouteWalk {
             max_tokens,
             unit: Duration::from_secs(1),
             policy: WalkPolicy::single_route(),
+            meter: None,
         })
     }
 
@@ -836,6 +810,25 @@ impl RouteWalk {
     pub(crate) fn with_unit(mut self, unit: Duration) -> Self {
         self.unit = unit;
         self
+    }
+
+    fn request(&self, system: &str, input: &str, within: Duration) -> WalkRequest {
+        WalkRequest {
+            context: self.context.clone(),
+            route: self.route.clone(),
+            chain: self.chain,
+            key: self.key.clone(),
+            usage_job: self.usage_job,
+            timeout: self.timeout,
+            max_tokens: self.max_tokens,
+            unit: self.unit,
+            system: system.to_string(),
+            input: input.to_string(),
+            within,
+            loopback_only: false,
+            policy: self.policy,
+            meter: self.meter.clone(),
+        }
     }
 
     fn run_within_failure_with_usage(
@@ -850,21 +843,7 @@ impl RouteWalk {
             .routes
             .first()
             .map_or_else(|| "unspecified".to_string(), |r| r.model.clone());
-        let request = WalkRequest {
-            context: self.context.clone(),
-            route: self.route.clone(),
-            chain: self.chain,
-            key: self.key.clone(),
-            usage_job: self.usage_job,
-            timeout: self.timeout,
-            max_tokens: self.max_tokens,
-            unit: self.unit,
-            system: system.to_string(),
-            input: input.to_string(),
-            within,
-            loopback_only: false,
-            policy: self.policy,
-        };
+        let request = self.request(system, input, within);
         routes::block_on_shared(async move {
             run_walk_failure_with_usage_async(request, &mut cancel).await
         })
@@ -889,6 +868,55 @@ impl RouteWalk {
 }
 
 impl OneShot for RouteWalk {
+    fn complete_guarded(
+        &self,
+        system: &str,
+        input: &str,
+        within: Duration,
+        held: &dyn Fn() -> bool,
+    ) -> Result<(String, u64), ModelError> {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+
+        enum Event {
+            Authorize(tokio::sync::oneshot::Sender<bool>),
+            Finished(Result<(String, u64), JobFailure>),
+        }
+
+        if held() {
+            return Err(ModelError("cancelled"));
+        }
+        let request = self.request(system, input, within);
+        let (stop, cancelled) = tokio::sync::watch::channel(false);
+        let (events, receive) = channel();
+        // Only the blocking caller can evaluate its borrowed task guard.
+        // Authorize on request just before dispatch, and monitor in flight.
+        let runtime = routes::shared_runtime().map_err(|_| ModelError("network"))?;
+        runtime.spawn(async move {
+            let ask = events.clone();
+            let mut cancel = Cancellation::from_watch(cancelled)
+                .with_authority(move |reply| ask.send(Event::Authorize(reply)).is_ok());
+            let answer = run_walk_failure_with_usage_async(request, &mut cancel).await;
+            let _ = events.send(Event::Finished(answer));
+        });
+        let mut stopped = false;
+        loop {
+            match receive.recv_timeout(Duration::from_millis(100)) {
+                Ok(Event::Authorize(reply)) => {
+                    stopped = stopped || held();
+                    let _ = reply.send(!stopped);
+                }
+                Ok(Event::Finished(answer)) => return answer.map_err(|err| ModelError(err.failure.class)),
+                Err(RecvTimeoutError::Disconnected) => return Err(ModelError("network")),
+                Err(RecvTimeoutError::Timeout) if !stopped && held() => {
+                    stopped = true;
+                    // Let the route owner finish its single usage receipt.
+                    stop.send_replace(true);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
     fn complete(&self, system: &str, input: &str) -> Result<String, ModelError> {
         self.complete_failure(system, input)
             .map_err(|f| ModelError(f.class))
@@ -932,6 +960,13 @@ mod tests {
     use serde_json::json;
     use std::collections::VecDeque;
     use std::sync::Mutex;
+
+    fn install_routes(context: &RuntimeContext, routes: Value) -> Value {
+        let mut cfg = context.load_config().unwrap();
+        cfg["harness"]["routes"] = routes;
+        std::fs::write(context.config_file(), cfg.to_string()).unwrap();
+        context.load_config().unwrap()
+    }
 
     /// A relay that answers one request with a completion of `content`; the handle yields the
     /// request body.
@@ -995,9 +1030,12 @@ mod tests {
         let (url, request) = relay("[]");
         let (_root, context) = capture::runtime("one-shot-alone", &url);
         let spec = RouteSpec {
+            protocol: Default::default(),
+            search: None,
             id: "route-a".into(),
             model: "fake-chat".into(),
             effort: None,
+            max_input_tokens: None,
             max_output_tokens: 321,
             retry_429: false,
             pool: None,
@@ -1020,7 +1058,7 @@ mod tests {
             "no effort is sent when omitted: {body}"
         );
         assert_ne!(body["stream"], true, "a one-shot job does not stream: {body}");
-        assert!(body.get("tools").is_none(), "a one-shot job offers no tool: {body}");
+        assert!(body["tools"] == json!([]), "a one-shot job offers no tool: {body}");
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 1, "an empty system text is left out: {body}");
         assert_eq!(
@@ -1035,9 +1073,12 @@ mod tests {
         let (url, request) = relay("[]");
         let (_root, context) = capture::runtime("one-shot-effort-relay", &url);
         let spec = RouteSpec {
+            protocol: Default::default(),
+            search: None,
             id: "route-a".into(),
             model: "fake-chat".into(),
             effort: Some("high".into()),
+            max_input_tokens: None,
             max_output_tokens: 321,
             retry_429: false,
             pool: None,
@@ -1057,22 +1098,15 @@ mod tests {
 
         let (url, request) = relay("[]");
         let (_root, context) = capture::runtime("one-shot-effort-walk", &url);
-        let walk = Walk {
-            routes: vec![RouteSpec {
-                id: "route-m".into(),
-                model: "fake-chat".into(),
-                effort: Some("medium".into()),
-                max_output_tokens: 4096,
-                retry_429: true,
-                pool: None,
-            }],
-            chain: false,
-        };
+        let cfg = install_routes(
+            &context,
+            json!([{"id":"route-m","model":"fake-chat","reasoningEffort":"medium"}]),
+        );
         let walker = walk_for(
             &context,
             Job::Digest,
             "internal:digest",
-            Some(walk),
+            digest_walk_of(&cfg),
             Duration::from_secs(5),
             256,
         )
@@ -1088,9 +1122,12 @@ mod tests {
         let (_root, context) = capture::runtime("one-shot-capture", &url);
         capture::arm(&context, "harness");
         let spec = RouteSpec {
+            protocol: Default::default(),
+            search: None,
             id: "route-a".into(),
             model: "fake-chat".into(),
             effort: None,
+            max_input_tokens: None,
             max_output_tokens: 321,
             retry_429: false,
             pool: None,
@@ -1126,9 +1163,10 @@ mod tests {
     fn harness_usage_the_slang_one_shot_records_one_fact_under_its_key() {
         let (url, request) = relay("[]");
         let (root, context) = capture::runtime("one-shot-usage", &url);
-        let cfg = json!({
-            "harness": {"routes": [{"id": "route-a", "model": "fake-chat", "maxOutputTokens": 321}]}
-        });
+        let cfg = install_routes(
+            &context,
+            json!([{"id":"route-a","model":"fake-chat","maxOutputTokens":321}]),
+        );
         assert_eq!(
             slang_complete(
                 &context,
@@ -1182,9 +1220,12 @@ mod tests {
         capture::arm(&context, "harness");
         let route_id = format!("route-{secret}");
         let bad_spec = RouteSpec {
+            protocol: Default::default(),
+            search: None,
             id: route_id.clone(),
             model: format!("fake-chat-{secret}"),
             effort: None,
+            max_input_tokens: None,
             max_output_tokens: 321,
             retry_429: false,
             pool: None,
@@ -1202,9 +1243,12 @@ mod tests {
             "one-shot route with credential in model must fail closed"
         );
         let spec = RouteSpec {
+            protocol: Default::default(),
+            search: None,
             id: route_id,
             model: "fake-chat".to_string(),
             effort: None,
+            max_input_tokens: None,
             max_output_tokens: 321,
             retry_429: false,
             pool: None,
@@ -1226,13 +1270,14 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(
-            (rows[0]["route"].as_str(), rows[0]["model"].as_str()),
-            (Some("route-[REDACTED]"), Some("fake-chat")),
-            "{}",
-            rows[0]
-        );
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for row in rows {
+            assert_eq!(
+                (row["route"].as_str(), row["model"].as_str()),
+                (Some("route-[REDACTED]"), Some("fake-chat")),
+                "{row}"
+            );
+        }
         assert!(
             !text.contains(secret),
             "the ledger never keeps the harness credential: {text}"
@@ -1422,14 +1467,10 @@ mod tests {
             }
         });
         let (_root, context) = capture::runtime("slang-failover", &url);
-        let cfg = json!({
-            "harness": {
-                "routes": [
-                    {"id": "a", "model": "model-a"},
-                    {"id": "b", "model": "model-b"}
-                ]
-            }
-        });
+        let cfg = install_routes(
+            &context,
+            json!([{"id":"a","model":"model-a"},{"id":"b","model":"model-b"}]),
+        );
         // Call 1: model-a returns 500 -> fails over to model-b -> returns "[]".
         assert_eq!(
             slang_complete(&context, &cfg, "group:fo", "p1", Duration::from_secs(5)).unwrap(),
@@ -1465,50 +1506,33 @@ mod tests {
 
     #[test]
     fn one_shot_jobs_use_route_max_output_tokens_above_legacy_caps() {
-        let cfg = json!({
-            "harness": {
-                "routes": [{
-                    "id": "reasoning-high",
-                    "model": "fake-chat",
-                    "reasoningEffort": "high",
-                    "maxOutputTokens": 393_216
-                }]
-            }
-        });
+        let routes = json!([{
+            "id": "reasoning-high",
+            "model": "fake-chat",
+            "reasoningEffort": "high",
+            "maxInputTokens": 64_000,
+            "maxOutputTokens": 393_216
+        }]);
         for name in [
             "digest_model",
-            "digest_summarise_async",
+            "extraction_model",
             "slang_complete",
             "persona_checker_complete",
             "playbook_offline_complete",
         ] {
             let (url, request) = relay("[]");
             let (_root, context) = capture::runtime(&format!("route-max-{name}"), &url);
+            let cfg = install_routes(&context, routes.clone());
             let timeout = Duration::from_secs(5);
             match name {
                 "digest_model" => {
                     let model = digest_model(&context, &cfg).unwrap();
                     assert_eq!(model.complete("sys", "digest"), Ok("[]".to_string()));
                 }
-                "digest_summarise_async" => {
-                    let ctx_owned = context.clone();
-                    let cfg_owned = cfg.clone();
-                    let out = routes::block_on_shared(async move {
-                        let mut cancel = Cancellation::none();
-                        digest_summarise_async(
-                            &ctx_owned,
-                            &cfg_owned,
-                            "group:1",
-                            usage::DIGEST,
-                            "sys",
-                            "digest-async",
-                            timeout,
-                            &mut cancel,
-                        )
-                        .await
-                    })
-                    .unwrap();
-                    assert_eq!(out, Ok("[]".to_string()));
+                "extraction_model" => {
+                    let port =
+                        extraction_model(&context, &cfg, "group:1", usage::SUMMARY, None).unwrap();
+                    assert_eq!(port.complete("sys", "summary"), Ok("[]".into()));
                 }
                 "slang_complete" => {
                     assert_eq!(

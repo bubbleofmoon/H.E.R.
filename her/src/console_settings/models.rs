@@ -2,8 +2,8 @@
 //! catalog views for harness conversations: the selected runtime's harness chain in configured order, each route with
 //! its settings, its health (`harness::route_health::report`) and its price now (`pricing::rates_at`), and per
 //! conversation the selected route (asked first only when in the chain) and the order they walk (the rules of `harness::routes::selected`
-//! on the stored values, `harness::routes::conversation_order`). It reads only the configuration, the settings store and
-//! the route health file, never DSH or a model. A conversation's route is the conversation setting `conversation.route`:
+//! on the stored values, `harness::routes::conversation_order`). It reads local settings, health and work receipts,
+//! never DSH or a model. A conversation's route is the conversation setting `conversation.route`:
 //! set, reset, undone and listed in history through the settings routes, which check admission under the configuration
 //! gate.
 
@@ -45,7 +45,8 @@ pub(super) fn redact_route_settings(context: &RuntimeContext, reply: &mut Value)
 }
 
 /// `GET /api/settings/models`: `setting` (the conversation setting the page sets), `firstRoute` (the global
-/// `harness.firstRoute`, `null` for none), `routes` in configured order (`id`, `model`, `reasoningEffort`,
+/// `harness.firstRoute`, `null` for none), `routes` in configured order (`id`, `model`, `protocol`, `search`,
+/// `reasoningEffort`, `maxInputTokens`,
 /// `maxOutputTokens`, `retry429`, `health` with `state` `ok`, `failed` or `unknown` and, when known, `since` and `class`,
 /// `price` with its label, currency, symbol, unit, tier, whether it is an estimate and its four rates), `allFailed`, and
 /// `conversations` (each admitted conversation or one with a stored value: `conversation`, `admitted`, `stored`,
@@ -53,6 +54,8 @@ pub(super) fn redact_route_settings(context: &RuntimeContext, reply: &mut Value)
 /// only when `inChain`—or `null`, `inChain`, and `order`, the route ids its next turn walks). A chain that is not
 /// configured or invalid gives `error` and no routes; `healthError` and `storeError` say why route health or stored
 /// values cannot be read. Route ids and models are shown with credentials redacted.
+/// A successful settings snapshot reports effective Chat and Mimic deadlines in `turnLimits`.
+/// `workCoverage` reports retained work receipts and effective preparation sharing policy when available.
 pub(super) fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     let models_snap = crate::settings::models_snapshot(context, super::conversation::admitted_conversations)?;
     let cfg = &models_snap.cfg;
@@ -65,6 +68,19 @@ pub(super) fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
         None => "[REDACTED]".to_string(),
     };
     let mut reply = json!({"ok": true, "setting": CONVERSATION_ROUTE.key});
+    if models_snap.store_error.is_none() {
+        let chat_source = if cfg.pointer("/socialV2/turnTimeoutSecs").and_then(Value::as_u64).is_some() {
+            "file"
+        } else {
+            "default"
+        };
+        reply["turnLimits"] = json!({
+            "chatSeconds": crate::pipeline::turn_timeout_secs(cfg),
+            "chatSource": chat_source,
+            "mimicHardCapMs": crate::wake::turn_budget(cfg).hard_cap_ms,
+            "mimicCeilingMs": crate::wake::turn_ceiling_ms(cfg),
+        });
+    }
     reply["firstRoute"] = json!(HARNESS_FIRST_ROUTE.read(cfg).as_str().map(shown));
     let raw_decision_route = HARNESS_DECISION_ROUTE
         .read(cfg)
@@ -102,7 +118,10 @@ pub(super) fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
             json!({
                 "id": shown(&route.id),
                 "model": shown(&route.model),
+                "protocol": route.protocol,
+                "search": route.search,
                 "reasoningEffort": route.effort,
+                "maxInputTokens": route.max_input_tokens,
                 "maxOutputTokens": route.max_output_tokens,
                 "retry429": route.retry_429,
                 "health": match seen {
@@ -163,5 +182,7 @@ pub(super) fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
         })
         .unwrap_or_default();
     reply["conversations"] = json!(conversations);
+    reply["workCoverage"] =
+        crate::digest::work_coverage(context, models_snap.store_error.is_none().then_some(cfg));
     Ok(reply)
 }

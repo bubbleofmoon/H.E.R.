@@ -201,7 +201,9 @@ impl<'a> Reader<'a> {
 
     /// The Checkpoint must refer to this reader's conversation and requested generation.
     pub(crate) fn checkpoint_summary(
-        &self, generation: &str, deadline: Option<std::time::Instant>,
+        &self,
+        generation: &str,
+        deadline: Option<std::time::Instant>,
     ) -> Result<Option<(String, Vec<Anchor>)>, String> {
         super::super::Store::latest_checkpoint_summary_within(
             &self.history,
@@ -336,7 +338,9 @@ impl<'a> Reader<'a> {
             None => None,
         };
         let res = (|| {
-            let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR.to_string())?;
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|_| STORAGE_ERROR.to_string())?;
             let bounds = Bounds::load(&tx, self.key).map_err(|_| STORAGE_ERROR.to_string())?;
             self.pinned_window_within(&tx, &bounds, links, deadline)
         })();
@@ -396,7 +400,12 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let links: Vec<Anchor> =
-                serde_json::from_value(checkpoint["anchors"].take()).map_err(|_| STORAGE_ERROR)?;
+                serde_json::from_value(if checkpoint.get("freshAnchors").is_some() {
+                    checkpoint["freshAnchors"].take()
+                } else {
+                    checkpoint["anchors"].take()
+                })
+                .map_err(|_| STORAGE_ERROR)?;
             if !links.is_empty() {
                 let window = self.pinned_window_within(&tx, &bounds, &links, deadline)?;
                 if !visit(window, links.len()) {
@@ -456,6 +465,39 @@ impl<'a> Reader<'a> {
             });
         }
         Ok(window)
+    }
+
+    /// Resolve from the journal's immutable event key, never by text or sequence.
+    pub(crate) fn inbound(&self, event_key: &str) -> Result<Option<Message>, String> {
+        let Some(db) = self.history.verbatim() else {
+            return Ok(None);
+        };
+        let sql=format!("{SELECT} JOIN verbatim_receipts r ON r.conversation=m.conversation
+            AND r.seq=m.seq AND r.source=m.source WHERE {SCOPED_ROW} AND r.identity=?2 AND m.direction='inbound'");
+        db.query_row(
+            &sql,
+            params![self.key, super::inbound_receipt(event_key)],
+            |r| self.message(r),
+        )
+        .optional()
+        .map_err(|_| STORAGE_ERROR.into())
+    }
+
+    pub(crate) fn excluded(&self, seq: i64) -> Result<bool, String> {
+        let Some(db) = self.history.verbatim() else {
+            return Ok(true);
+        };
+        let installed:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='digest_excluded')",
+            [],|r|r.get(0)).map_err(|_|STORAGE_ERROR)?;
+        if !installed {
+            return Ok(false);
+        }
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM digest_excluded WHERE conversation=?1 AND seq=?2)",
+            params![self.key, seq],
+            |r| r.get(0),
+        )
+        .map_err(|_| STORAGE_ERROR.into())
     }
 
     pub(crate) fn sequence(&self, seq: i64) -> Result<Detail, String> {

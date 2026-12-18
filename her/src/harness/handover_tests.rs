@@ -2,10 +2,18 @@
 //! scripted summariser (the digest's model port); no real model service is contacted.
 use super::*;
 use crate::harness::budget::{text_tokens, MESSAGE_TOKENS};
-use crate::harness::handover::{CHAT_LABEL, HANDOVER_TOKENS, PREVIOUS_LABEL, SUMMARY_INPUT_TOKENS, SUMMARY_LABEL, SUMMARY_PROMPT};
+use crate::harness::handover::{
+    CHAT_LABEL, HANDOVER_TOKENS, PREVIOUS_LABEL, SUMMARY_INPUT_TOKENS, SUMMARY_LABEL,
+    SUMMARY_PROMPT,
+};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+#[path = "extraction_tests.rs"]
+mod extraction_tests;
+#[path = "idle_tests.rs"]
+mod idle_tests;
 
 const CHUNK: &str = "chat.completion.chunk";
 const OWNER: &str = "private:8808";
@@ -56,14 +64,18 @@ async fn read_body(socket: &mut tokio::net::TcpStream) -> Value {
                 .map(|(_, value)| value.trim().parse::<usize>().unwrap())
                 .unwrap_or(0);
             if bytes.len() >= split + 4 + length {
-                return serde_json::from_slice(&bytes[split + 4..split + 4 + length]).unwrap_or(Value::Null);
+                return serde_json::from_slice(&bytes[split + 4..split + 4 + length])
+                    .unwrap_or(Value::Null);
             }
         }
     }
 }
 
 /// Answers one request per connection with `responses`, in order, and returns each request body.
-fn serve(listener: Arc<TcpListener>, responses: Vec<String>) -> tokio::task::JoinHandle<Vec<Value>> {
+fn serve(
+    listener: Arc<TcpListener>,
+    responses: Vec<String>,
+) -> tokio::task::JoinHandle<Vec<Value>> {
     tokio::spawn(async move {
         let mut requests = Vec::new();
         for response in responses {
@@ -89,19 +101,27 @@ type Answer = Box<dyn Fn(usize) -> Result<String, ModelError> + Send + Sync>;
 struct Summariser {
     seen: std::sync::Mutex<Vec<(String, String)>>,
     answer: Answer,
-    hold: AtomicBool,
+    hold: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    started: tokio::sync::Notify,
 }
 
 impl OneShot for Summariser {
+    fn complete_with_usage(&self, system: &str, input: &str) -> Result<(String, u64), ModelError> {
+        self.complete(system, input).map(|answer| (answer, 92))
+    }
+
     fn complete(&self, system: &str, input: &str) -> Result<String, ModelError> {
         let count = {
             let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
             seen.push((system.to_string(), input.to_string()));
             seen.len()
         };
-        let begun = std::time::Instant::now();
-        while self.hold.load(Ordering::SeqCst) && begun.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(5));
+        self.started.notify_one();
+        let held = self.hold.lock().unwrap().take();
+        if let Some(release) = held {
+            release
+                .recv_timeout(Duration::from_secs(15))
+                .expect("scripted worker not released");
         }
         (self.answer)(count)
     }
@@ -152,7 +172,8 @@ async fn rig(
         }
     });
     let endpoint = format!("http://{}", model.local_addr().unwrap());
-    let cfg = json!({"ownerQQ":8808, "consoleToken":"synthetic-console-token-6", "harness":harness});
+    let cfg =
+        json!({"ownerQQ":8808, "consoleToken":"synthetic-console-token-6", "harness":harness});
     std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
     std::fs::write(root.join("config/harness-api-key"), "synthetic-model-key-6").unwrap();
     std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
@@ -166,7 +187,8 @@ async fn rig(
     let summariser = Arc::new(Summariser {
         seen: std::sync::Mutex::new(Vec::new()),
         answer: Box::new(answer),
-        hold: AtomicBool::new(false),
+        hold: std::sync::Mutex::new(None),
+        started: tokio::sync::Notify::new(),
     });
     install_test_model(&context, Job::Digest, summariser.clone());
     let token = crate::social_state::ensure_or_rotate(&context, OWNER, false).unwrap();
@@ -187,7 +209,9 @@ impl Rig {
     /// Re-reads the conversation's generation after a stopped turn: a stop revokes the admitted token
     /// (`harness.rs`, the cancel path calls `Tools::revoke`), and the generation is that token's epoch.
     fn renew_generation(&mut self) {
-        let token = crate::social_state::token(&self.context, OWNER).unwrap().unwrap();
+        let token = crate::social_state::token(&self.context, OWNER)
+            .unwrap()
+            .unwrap();
         self.generation = crate::send_outbox::token_epoch(&token);
     }
 
@@ -199,7 +223,12 @@ impl Rig {
             generation: self.generation.clone(),
             prompt: prompt.into(),
             media: Vec::new(),
-            profile: if mode == crate::config::Mode::Mimic { MIMIC_PROFILE } else { "closed-agent" }.into(),
+            profile: if mode == crate::config::Mode::Mimic {
+                MIMIC_PROFILE
+            } else {
+                "closed-agent"
+            }
+            .into(),
             route: ModelRoute::from_runtime(&self.context, &self.cfg).unwrap(),
             deadline: self.deadline,
             tools: Tools::capture(&self.context, &self.cfg, mode, OWNER, &self.generation).unwrap(),
@@ -207,8 +236,34 @@ impl Rig {
         }
     }
 
+    async fn stall(
+        &self,
+        cancel: Arc<AtomicBool>,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        tokio::task::JoinHandle<Result<bool, crate::digest::DigestError>>,
+    ) {
+        let (release, rx) = std::sync::mpsc::channel();
+        *self.summariser.hold.lock().unwrap() = Some(rx);
+        let context = self.context.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            crate::digest::prepare_checkpoint(&context, OWNER, &cancel)
+        });
+        tokio::time::timeout(Duration::from_secs(15), self.summariser.started.notified())
+            .await
+            .unwrap();
+        (release, worker)
+    }
+
+    fn prepare(&self) -> Result<bool, crate::digest::DigestError> {
+        crate::digest::prepare_checkpoint(&self.context, OWNER, &AtomicBool::new(false))
+    }
+
     fn admit(&self, id: &str, prompt: &str) -> Turn {
-        Harness::open(&self.context).unwrap().admit(self.request(id, prompt)).unwrap()
+        Harness::open(&self.context)
+            .unwrap()
+            .admit(self.request(id, prompt))
+            .unwrap()
     }
 
     /// One turn that the model answers with `reply`; returns the request the model received.
@@ -224,7 +279,12 @@ impl Rig {
 
     /// Completed past turns written straight to storage: prompt `prompt(i)`, answer `好的{i}`, and `raw` as each
     /// answer's provider record.
-    fn seed(&self, rounds: std::ops::RangeInclusive<usize>, prompt: impl Fn(usize) -> String, raw: Value) {
+    fn seed(
+        &self,
+        rounds: std::ops::RangeInclusive<usize>,
+        prompt: impl Fn(usize) -> String,
+        raw: Value,
+    ) {
         let store = store::Store::open(&self.context).unwrap();
         for i in rounds {
             let request = self.request(&format!("seed-{i}"), &prompt(i));
@@ -235,7 +295,9 @@ impl Rig {
                 raw: raw.clone(),
                 message: ChatMessage::assistant(text.clone()),
             };
-            store.finish(&request.id, &Status::Completed(text), Some(&event)).unwrap();
+            store
+                .finish(&request.id, &Status::Completed(text), Some(&event))
+                .unwrap();
         }
     }
 
@@ -246,13 +308,17 @@ impl Rig {
     /// The payload of each event of `kind`, in order.
     fn events(&self, kind: &str) -> Vec<Value> {
         let db = self.db();
-        let mut statement = db.prepare("SELECT payload FROM events WHERE kind = ?1 ORDER BY seq").unwrap();
+        let mut statement = db
+            .prepare("SELECT payload FROM events WHERE kind = ?1 ORDER BY seq")
+            .unwrap();
         let rows = statement
             .query_map([kind], |r| r.get::<_, String>(0))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        rows.iter().map(|payload| serde_json::from_str(payload).unwrap()).collect()
+        rows.iter()
+            .map(|payload| serde_json::from_str(payload).unwrap())
+            .collect()
     }
 
     /// The session slept: every ended turn ended `minutes` earlier.
@@ -278,8 +344,31 @@ impl Rig {
 
     /// Each summary request so far: (system, input).
     fn summaries(&self) -> Vec<(String, String)> {
-        self.summariser.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.summariser
+            .seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn extraction_an_admission_without_a_candidate_never_starts_inference_or_advances_coverage() {
+    let rig = rig("absent", window_40k(), |_| Ok("must not be called".into())).await;
+    rig.seed(1..=19, long_prompt, json!({}));
+    let body = rig
+        .turn("cold", "latest correction", answer("done", 12))
+        .await;
+    assert!(
+        rig.summaries().is_empty(),
+        "a foreground turn ran the summariser"
+    );
+    assert!(rig.events("checkpoint").is_empty());
+    assert!(contains(&texts(&body), "第19轮"));
+    assert_eq!(texts(&body).last().unwrap(), "latest correction");
+    let reopened = store::Store::open(&rig.context).unwrap();
+    let history = reopened.admit(&rig.request("next", "again")).unwrap();
+    assert_eq!(history.rounds.len(), 20);
 }
 
 /// A long round's prompt: about 1750 estimated tokens.
@@ -295,7 +384,11 @@ fn texts(body: &Value) -> Vec<String> {
         .iter()
         .map(|message| match &message["content"] {
             Value::String(text) => text.clone(),
-            Value::Array(parts) => parts.iter().filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join(""),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join(""),
             _ => String::new(),
         })
         .collect()
@@ -303,7 +396,10 @@ fn texts(body: &Value) -> Vec<String> {
 
 /// The estimated tokens of a delivered text-only request (`budget::estimate` of its messages).
 fn request_tokens(body: &Value) -> u64 {
-    texts(body).iter().map(|text| MESSAGE_TOKENS + text_tokens(text)).sum()
+    texts(body)
+        .iter()
+        .map(|text| MESSAGE_TOKENS + text_tokens(text))
+        .sum()
 }
 
 fn contains(texts: &[String], needle: &str) -> bool {
@@ -315,9 +411,60 @@ fn window_40k() -> Value {
     json!({"model":"fake-chat","contextTokens":{"fake-chat":40_000}})
 }
 
+// Leave 11,904 tokens for the Mimic prompt and tool menu after reserving output.
+// The seeded round fits the 15,200-token soft threshold but not the shared window.
+fn projection_window() -> Value {
+    json!({
+        "model":"fake-chat",
+        "contextTokens":{"fake-chat":16_000},
+        "historyShare":0.95,
+        "summaries":false
+    })
+}
+
+const PROJECTION_HISTORY_TOKENS: usize = 12_500;
+
 #[tokio::test(flavor = "current_thread")]
-async fn harness_summary_a_history_over_the_budget_is_summarised_and_its_newest_rounds_kept_verbatim() {
-    let rig = rig("budget", window_40k(), |_| Ok("甲和乙约好周六一起爬山。".to_string())).await;
+async fn capacity_pressure_rounds_share_before_testing_the_exact_boundary() {
+    // The implicit 64k route with 400 thousandths has 25,600 tokens.
+    // Three messages use 12 framing tokens, "好的1" uses 3 and "now!" uses 1.
+    // The remaining 25,584 tokens hold exactly 102,336 ASCII characters.
+    for (share, chars, expected) in [
+        (0.40049, 102_336, false),
+        (0.40049, 102_337, true),
+        (0.40051, 102_337, false),
+    ] {
+        let cfg = json!({"model":"fake-chat","historyShare":share,"maxSteps":8,"maxTokens":20_000});
+        let rig = rig("pressure-edge", cfg, |_| Ok("accepted handover".into())).await;
+        rig.seed(1..=1, |_| "x".repeat(chars), json!({}));
+        let mut request = rig.request("edge", "now!");
+        request.tools = Tools::empty();
+        let server = serve(rig.model.clone(), vec![answer("done", 12)]);
+        let mut turn = Harness::open(&rig.context).unwrap().admit(request).unwrap();
+        assert_eq!(turn.wait().await, Ok("done".into()));
+        let body = server.await.unwrap().remove(0);
+        assert_eq!(
+            rig.events("model_attempt_started").last().unwrap()["omittedRounds"],
+            usize::from(expected),
+            "{share} at {chars}"
+        );
+        assert!(rig.events("checkpoint").is_empty());
+        assert!(rig.summaries().is_empty());
+        assert_eq!(contains(&texts(&body), &"x".repeat(80)), !expected);
+        assert_eq!(texts(&body).last().map(String::as_str), Some("now!"));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn harness_summary_a_history_over_the_budget_is_summarised_and_its_newest_rounds_kept_verbatim(
+) {
+    let mut harness = window_40k();
+    // Exercise pressure at 32,800 while allowing room for the tool menu.
+    harness["routes"] = json!([{"id":"fake-chat","model":"fake-chat","maxInputTokens":40_000}]);
+    let rig = rig("budget", harness, |_| {
+        Ok("甲和乙约好周六一起爬山。".to_string())
+    })
+    .await;
     // 18 rounds of about 1764 tokens each and a short request stay within the budget of 32800.
     rig.seed(1..=18, long_prompt, json!({}));
     let within = rig.turn("budget-19", "现在回复", answer("好的", 12)).await;
@@ -331,9 +478,23 @@ async fn harness_summary_a_history_over_the_budget_is_summarised_and_its_newest_
     );
     // One more long round puts the history over the budget.
     rig.seed(20..=20, long_prompt, json!({}));
+    assert_eq!(rig.prepare(), Ok(true));
+    assert!(
+        rig.events("checkpoint").is_empty(),
+        "preparation is not adoption"
+    );
+    assert_eq!(
+        rig.prepare(),
+        Ok(false),
+        "a ready candidate coalesces further work"
+    );
     let body = rig.turn("budget-21", "再回复", answer("好的", 12)).await;
     let checkpoints = rig.events("checkpoint");
-    assert_eq!(checkpoints.len(), 1, "one budget checkpoint: {checkpoints:?}");
+    assert_eq!(
+        checkpoints.len(),
+        1,
+        "one budget checkpoint: {checkpoints:?}"
+    );
     assert_eq!(checkpoints[0]["purpose"], "budget");
     assert_eq!(checkpoints[0]["summary"], "甲和乙约好周六一起爬山。");
     let seen = rig.summaries();
@@ -342,87 +503,129 @@ async fn harness_summary_a_history_over_the_budget_is_summarised_and_its_newest_
     let input = &seen[0].1;
     assert!(input.starts_with(CHAT_LABEL), "no earlier summary");
     assert!(
-        input.contains("第16轮") && !input.contains("第17轮"),
-        "the newest covered round is summarised; the three rounds kept verbatim are not"
+        input.contains("第1轮 "),
+        "summary omitted the earliest uncovered round"
     );
-    assert!(!input.contains("第1轮 "), "the oldest covered rounds past the summary input bound are left out");
+    assert!(input.contains("第13轮 ") && !input.contains("第14轮 "));
+    let covered: i64 = rig
+        .db()
+        .query_row(
+            "SELECT seq FROM events WHERE turn_id='seed-13' AND kind='assistant'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        checkpoints[0]["through"], covered,
+        "coverage stops at the last complete input"
+    );
     assert!(
-        text_tokens(input) <= SUMMARY_INPUT_TOKENS + 16,
+        text_tokens(input) <= SUMMARY_INPUT_TOKENS,
         "the summary request is bounded: {}",
         text_tokens(input)
     );
-    assert!(!input.contains("Tool session"), "the system instruction is never summarised");
+    assert!(
+        !input.contains("Tool session"),
+        "the system instruction is never summarised"
+    );
     let texts = texts(&body);
-    assert_eq!(body["messages"][0]["role"], "system", "the system instruction stays first");
-    assert!(texts[1].starts_with(SUMMARY_LABEL) && texts[1].contains("甲和乙约好周六一起爬山。"), "{}", texts[1]);
+    assert_eq!(
+        body["messages"][0]["role"], "system",
+        "the system instruction stays first"
+    );
+    assert!(
+        texts[1].starts_with(SUMMARY_LABEL) && texts[1].contains("甲和乙约好周六一起爬山。"),
+        "{}",
+        texts[1]
+    );
     for kept in ["第17轮", "第18轮", "现在回复", "第20轮"] {
         assert!(contains(&texts, kept), "{kept} is kept verbatim");
     }
-    assert!(!contains(&texts, "第16轮"), "a summarised round is not replayed");
-    assert_eq!(texts.last().map(String::as_str), Some("再回复"), "the owner's latest message stays last");
+    assert!(
+        !contains(&texts, "第13轮"),
+        "a summarised round is not replayed"
+    );
+    assert!(contains(&texts, "第14轮") && contains(&texts, "第16轮"));
+    assert_eq!(
+        texts.last().map(String::as_str),
+        Some("再回复"),
+        "the owner's latest message stays last"
+    );
     assert!(request_tokens(&body) <= 32_800, "{}", request_tokens(&body));
     assert_eq!(rig.records("history-checkpoint").len(), 1);
     // The next turn replays the summary and every round after the checkpoint, without asking again.
     let next = rig.turn("budget-22", "又回复", answer("好", 12)).await;
-    assert_eq!(rig.summaries().len(), 1, "a history within the budget is not summarised again");
+    assert_eq!(
+        rig.summaries().len(),
+        1,
+        "a history within the budget is not summarised again"
+    );
     let texts = self::texts(&next);
     assert!(texts[1].starts_with(SUMMARY_LABEL));
-    assert!(contains(&texts, "第17轮") && contains(&texts, "再回复"), "the rounds after the checkpoint are replayed");
+    assert!(
+        contains(&texts, "第17轮") && contains(&texts, "再回复"),
+        "the rounds after the checkpoint are replayed"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_summary_a_summary_with_new_ai_wording_is_refused_and_the_oldest_rounds_leave_without_one() {
-    let rig = rig("wording", window_40k(), |_| Ok("作为AI，我记得周六爬山。".to_string())).await;
+async fn harness_summary_a_summary_with_new_ai_wording_never_advances_coverage() {
+    let rig = rig("wording", window_40k(), |_| {
+        Ok("作为AI，我记得周六爬山。".to_string())
+    })
+    .await;
     rig.seed(1..=19, long_prompt, json!({}));
-    let body = rig.turn("wording-20", "现在回复", answer("好的", 12)).await;
-    assert_eq!(rig.events("checkpoint_failed"), [json!({"purpose":"budget","class":"wording"})]);
-    let checkpoints = rig.events("checkpoint");
-    assert_eq!(checkpoints.len(), 1, "the older rounds still leave: {checkpoints:?}");
-    assert!(checkpoints[0]["summary"].is_null(), "without a summary");
-    let texts = texts(&body);
-    assert!(
-        !contains(&texts, "作为AI") && !texts.iter().any(|text| text.starts_with(SUMMARY_LABEL)),
-        "the refused summary never reaches the model"
+    assert_eq!(
+        rig.prepare(),
+        Err(crate::digest::DigestError::Output("wording"))
     );
-    assert!(contains(&texts, "第19轮") && !contains(&texts, "第16轮"));
+    let body = rig.turn("wording-20", "现在回复", answer("好的", 12)).await;
+    assert!(rig.events("checkpoint").is_empty());
+    let lines = texts(&body);
+    assert!(
+        !contains(&lines, "作为AI") && !lines.iter().any(|text| text.starts_with(SUMMARY_LABEL))
+    );
+    assert!(contains(&lines, "第19轮"));
     assert_eq!(rig.records("summary-failed").len(), 1);
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_summary_a_stopped_mid_summary_turn_writes_nothing_keeps_every_fact_and_its_late_answer_writes_nothing() {
-    let mut rig = rig("mid-summary", window_40k(), |n| Ok(format!("第{n}次摘要：周六爬山。"))).await;
+async fn harness_summary_stopped_preparation_has_no_late_checkpoint_or_turn_effects() {
+    let rig = rig("mid-summary", window_40k(), |n| {
+        Ok(format!("第{n}次摘要：周六爬山。"))
+    })
+    .await;
     rig.seed(1..=19, long_prompt, json!({}));
     let users = rig.events("user").len();
-    rig.summariser.hold.store(true, Ordering::SeqCst);
-    let mut turn = rig.admit("mid-summary-20", "现在回复");
-    let begun = std::time::Instant::now();
-    while rig.summaries().is_empty() {
-        assert!(begun.elapsed() < Duration::from_secs(10), "the summary was never asked for");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    turn.cancel();
-    let result = tokio::time::timeout(Duration::from_secs(5), turn.wait())
-        .await
-        .expect("the stopped turn did not end");
-    assert!(result.is_err(), "{result:?}");
-    assert!(
-        rig.events("checkpoint").is_empty() && rig.events("checkpoint_failed").is_empty(),
-        "a summary that never finished leaves no checkpoint"
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (release, worker) = rig.stall(cancel.clone()).await;
+    assert_eq!(
+        rig.prepare(),
+        Ok(false),
+        "a second producer must not submit a second reading"
     );
-    rig.summariser.hold.store(false, Ordering::SeqCst);
-    // The stop rotated the conversation's generation, so the next turn is admitted in a new session with no
-    // completed history: it is under the budget and asks for no summary. The released first summary writes nothing.
-    rig.renew_generation();
+    cancel.store(true, Ordering::SeqCst);
+    release.send(()).unwrap();
+    assert_eq!(
+        worker.await.unwrap(),
+        Err(crate::digest::DigestError::Cancelled)
+    );
     let body = rig.turn("mid-summary-21", "再回复", answer("好", 12)).await;
-    assert!(rig.events("checkpoint").is_empty(), "the released summary writes no checkpoint");
-    assert_eq!(rig.summaries().len(), 1, "only the stopped turn asked for a summary");
-    assert_eq!(rig.events("user").len(), users + 2, "every stored fact stays");
-    assert!(texts(&body).iter().all(|text| !text.starts_with(SUMMARY_LABEL)));
+    assert!(rig.events("checkpoint").is_empty());
+    assert_eq!(rig.summaries().len(), 1);
+    assert_eq!(rig.events("user").len(), users + 1);
+    assert!(texts(&body)
+        .iter()
+        .all(|text| !text.starts_with(SUMMARY_LABEL)));
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_summary_a_turn_left_running_by_a_crash_is_resolved_and_the_next_turn_in_its_generation_summarises() {
-    let rig = rig("crash-mid-summary", window_40k(), |n| Ok(format!("第{n}次摘要：周六爬山。"))).await;
+async fn harness_summary_a_turn_left_running_by_a_crash_is_resolved_and_the_next_turn_in_its_generation_summarises(
+) {
+    let rig = rig("crash-mid-summary", window_40k(), |n| {
+        Ok(format!("第{n}次摘要：周六爬山。"))
+    })
+    .await;
     rig.seed(1..=19, long_prompt, json!({}));
     // The crash: turn 20 was admitted and left `running` in storage, mid-summary, with no live owner. It wrote no
     // checkpoint, and its generation is not revoked.
@@ -446,66 +649,80 @@ async fn harness_summary_a_turn_left_running_by_a_crash_is_resolved_and_the_next
             rusqlite::params![session, json!({"text": "现在回复"}).to_string()],
         )
         .unwrap();
-    assert!(rig.events("checkpoint").is_empty(), "a crash mid-summary writes no checkpoint");
+    assert!(
+        rig.events("checkpoint").is_empty(),
+        "a crash mid-summary writes no checkpoint"
+    );
     crate::harness::resolve_interrupted(&rig.context, "crash-20").unwrap();
+    assert_eq!(rig.prepare(), Ok(true));
     let body = rig.turn("crash-next", "再回复", answer("好", 12)).await;
-    assert_eq!(rig.summaries().len(), 1, "the next turn in the same generation asks for the summary");
+    assert_eq!(
+        rig.summaries().len(),
+        1,
+        "the worker can resume once the interrupted turn has settled"
+    );
     let checkpoints = rig.events("checkpoint");
     assert_eq!(checkpoints.len(), 1);
     assert_eq!(checkpoints[0]["summary"], "第1次摘要：周六爬山。");
-    assert!(texts(&body).iter().any(|text| text.starts_with(SUMMARY_LABEL)));
+    assert!(texts(&body)
+        .iter()
+        .any(|text| text.starts_with(SUMMARY_LABEL)));
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_summary_a_summary_still_running_at_the_turn_deadline_fails_as_a_timeout_and_the_turn_answers() {
-    let mut rig = rig("summary-deadline", window_40k(), |n| Ok(format!("第{n}次摘要：周六爬山。"))).await;
+async fn harness_summary_slow_preparation_never_uses_the_turn_deadline_and_preserves_appends() {
+    let mut rig = rig(
+        "summary-deadline",
+        window_40k(),
+        |_| Ok("继续爬山。".into()),
+    )
+    .await;
     rig.seed(1..=19, long_prompt, json!({}));
-    let users = rig.events("user").len();
     let token = crate::social_state::token(&rig.context, OWNER).unwrap();
-    // The summariser holds past the turn's 8 s deadline; `SUMMARY_RESERVE` (5 s) bounds the summary to 3 s of it.
-    rig.deadline = Duration::from_secs(8);
-    rig.summariser.hold.store(true, Ordering::SeqCst);
-    let body = rig.turn("summary-deadline-20", "现在回复", answer("好", 12)).await;
-    rig.summariser.hold.store(false, Ordering::SeqCst);
+    let (release, worker) = rig.stall(Arc::new(AtomicBool::new(false))).await;
+    rig.deadline = Duration::from_secs(4);
+    let body = rig
+        .turn("held-arrival", "latest correction", answer("settled", 12))
+        .await;
     assert_eq!(
         crate::social_state::token(&rig.context, OWNER).unwrap(),
-        token,
-        "no revoke: the token stands"
+        token
     );
-    assert_eq!(rig.summaries().len(), 1, "the summary was asked for");
-    let failed = rig.events("checkpoint_failed");
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0]["class"], "timeout");
-    let checkpoints = rig.events("checkpoint");
-    assert_eq!(checkpoints.len(), 1, "the budget checkpoint still covers the older rounds");
-    assert!(checkpoints[0]["summary"].is_null(), "with no earlier summary");
-    assert_eq!(rig.events("user").len(), users + 1, "every stored fact stays");
-    assert!(!texts(&body).iter().any(|text| text.starts_with(SUMMARY_LABEL)), "no summary reaches the model");
+    assert!(rig.events("checkpoint").is_empty() && rig.summaries().len() == 1);
+    assert!(!contains(&texts(&body), SUMMARY_LABEL));
+    release.send(()).unwrap();
+    assert_eq!(worker.await.unwrap(), Ok(true));
+    let next = rig.turn("after-release", "now", answer("done", 12)).await;
+    let lines = texts(&next);
+    assert!(contains(&lines, "latest correction") && contains(&lines, "settled"));
+    assert!(contains(&lines, "继续爬山。"));
+    assert_eq!(rig.events("checkpoint").len(), 1);
+    assert_eq!(rig.events("model_attempt_started").len(), 21);
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_summary_a_summary_whose_bound_has_already_passed_is_not_sent_and_fails_as_a_timeout() {
-    let mut rig = rig("summary-passed-bound", window_40k(), |n| Ok(format!("第{n}次摘要：周六爬山。"))).await;
+async fn harness_summary_a_short_turn_deadline_does_not_start_a_replacement_summary() {
+    let mut rig = rig("summary-passed-bound", window_40k(), |_| {
+        panic!("foreground extraction")
+    })
+    .await;
     rig.seed(1..=19, long_prompt, json!({}));
-    // A 4 s deadline is already past its summary bound (the deadline less `SUMMARY_RESERVE`, 5 s) when the summary is
-    // about to be asked for: no provider call is made, and the summary fails as `timeout` like one that outlives it.
     rig.deadline = Duration::from_secs(4);
-    let body = rig.turn("summary-passed-20", "现在回复", answer("好", 12)).await;
-    assert_eq!(rig.summaries().len(), 0, "a summary past its bound is never sent to the provider");
-    let failed = rig.events("checkpoint_failed");
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0]["class"], "timeout");
-    let checkpoints = rig.events("checkpoint");
-    assert_eq!(checkpoints.len(), 1, "the budget checkpoint still covers the older rounds");
-    assert!(checkpoints[0]["summary"].is_null(), "with no earlier summary");
-    assert!(!texts(&body).iter().any(|text| text.starts_with(SUMMARY_LABEL)), "no summary reaches the model");
+    let body = rig
+        .turn("summary-passed-20", "现在回复", answer("好", 12))
+        .await;
+    assert!(rig.summaries().is_empty());
+    assert!(rig.events("checkpoint").is_empty() && rig.events("checkpoint_failed").is_empty());
+    assert!(!contains(&texts(&body), SUMMARY_LABEL));
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn harness_summary_text_only_facts_from_before_tools_are_summarised_on_an_unchanged_schema() {
-    let rig = rig("v1", json!({"model":"fake-chat","contextTokens":{"fake-chat":1_000}}), |_| {
-        Ok("旧的约定还在。".to_string())
-    })
+    let rig = rig(
+        "v1",
+        json!({"model":"fake-chat","contextTokens":{"fake-chat":16_000},"historyShare":0.1}),
+        |_| Ok("旧的约定还在。".to_string()),
+    )
     .await;
     drop(store::Store::open(&rig.context).unwrap());
     let db = rig.db();
@@ -520,14 +737,22 @@ async fn harness_summary_text_only_facts_from_before_tools_are_summarised_on_an_
         [OWNER],
     )
     .unwrap();
-    for (kind, payload) in [("user", json!({"text":"旧的消息"})), ("assistant", json!({"text":"旧的回答","raw":{}}))] {
+    for (kind, payload) in [
+        ("user", json!({"text":"旧的消息"})),
+        ("assistant", json!({"text":"旧的回答","raw":{}})),
+    ] {
         db.execute(
             "INSERT INTO events(session_id,turn_id,kind,payload,created_ms) VALUES('v1-session','v1-turn',?1,?2,1)",
             rusqlite::params![kind, payload.to_string()],
         )
         .unwrap();
     }
-    rig.seed(1..=1, |i| format!("第{i}轮 {}", "y".repeat(4_000)), json!({}));
+    rig.seed(
+        1..=1,
+        |i| format!("第{i}轮 {}", "y".repeat(12_000)),
+        json!({}),
+    );
+    assert_eq!(rig.prepare(), Ok(true));
     let body = rig.turn("v1-next", "现在回复", answer("好的", 12)).await;
     let seen = rig.summaries();
     assert_eq!(seen.len(), 1, "the history over the budget is summarised");
@@ -535,32 +760,67 @@ async fn harness_summary_text_only_facts_from_before_tools_are_summarised_on_an_
         seen[0].1.contains("〔对方〕旧的消息") && seen[0].1.contains("〔我〕旧的回答"),
         "old text-only facts are summarised"
     );
-    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, store::SCHEMA_VERSION, "checkpoints need no schema change");
+    let version: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        version,
+        store::SCHEMA_VERSION,
+        "checkpoints need no schema change"
+    );
     assert!(texts(&body)[1].starts_with(SUMMARY_LABEL));
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_history_budget_a_failover_to_a_smaller_window_leaves_out_the_oldest_rounds() {
-    let harness = json!({"routes":[{"id":"a","model":"model-a"},{"id":"b","model":"model-b"}],
-        "contextTokens":{"a":40_000,"b":1_000}});
-    let rig = rig("failover", harness, |_| Ok("never asked".to_string())).await;
-    // Three rounds of about 370 tokens: within route a's budget, over route b's 820.
-    rig.seed(1..=3, |i| format!("第{i}轮 {}", "y".repeat(1_400)), json!({}));
-    let server = serve(rig.model.clone(), vec![status(500), answer("from b", 12)]);
-    let mut turn = rig.admit("failover-4", "现在回复");
-    let result = tokio::time::timeout(Duration::from_secs(15), turn.wait())
-        .await
-        .expect("the turn did not end");
-    assert_eq!(result, Ok("from b".to_string()));
-    let requests = server.await.unwrap();
-    assert!(contains(&texts(&requests[0]), "第1轮"), "route a's budget holds the whole history");
-    let to_b = texts(&requests[1]);
-    assert!(!contains(&to_b, "第1轮"), "route b's budget leaves out the oldest round");
-    assert_eq!(to_b.last().map(String::as_str), Some("现在回复"), "the owner's latest message stays");
-    assert!(request_tokens(&requests[1]) <= 820, "{}", request_tokens(&requests[1]));
-    assert!(rig.events("checkpoint").is_empty(), "a request's own budget writes no checkpoint");
-    assert!(rig.summaries().is_empty());
+async fn capacity_refits_history_for_shared_and_independent_fallback_limits() {
+    // All three rounds fit both soft thresholds. The second route has 16k
+    // available for input under either contract, even with a larger output cap.
+    for (input, output) in [(None, 16_000), (Some(16_000), 32_000)] {
+        let harness = json!({"routes":[{"id":"a","model":"model-a"},
+            {"id":"b","model":"model-b","maxInputTokens":input,"maxOutputTokens":output}],
+            "contextTokens":{"a":64_000,"b":32_000}});
+        let rig = rig("failover", harness, |_| Ok("unexpected summary".into())).await;
+        rig.seed(
+            1..=3,
+            |i| {
+                format!(
+                    "第{i}轮 {}",
+                    "y".repeat(if i == 3 { 4_000 } else { 40_000 })
+                )
+            },
+            json!({}),
+        );
+        let server = serve(rig.model.clone(), vec![status(500), answer("from b", 12)]);
+        let mut turn = rig.admit("failover-4", "改用中文");
+        let result = tokio::time::timeout(Duration::from_secs(15), turn.wait())
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            Ok("from b".to_string()),
+            "independent limit {input:?}"
+        );
+        let requests = server.await.unwrap();
+        assert!(contains(&texts(&requests[0]), "第1轮"));
+        let to_b = texts(&requests[1]);
+        assert!(!contains(&to_b, "第1轮"));
+        assert!(contains(&to_b, "第3轮") && contains(&to_b, "好的3"));
+        assert_eq!(to_b.last().map(String::as_str), Some("改用中文"));
+        assert_eq!(requests[1]["max_tokens"], output);
+        assert!(
+            requests[1].to_string().len() < 64_000,
+            "entire body must fit, including tools"
+        );
+        assert!(
+            rig.events("checkpoint").is_empty(),
+            "request fitting must not advance the checkpoint"
+        );
+        assert!(rig.summaries().is_empty());
+        assert!(rig.events("user")[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("第1轮"));
+    }
 }
 
 /// Rotation settings: a cache life of 5 minutes and a cap of 20000 input tokens on the `harness.model` route.
@@ -573,32 +833,75 @@ fn rotating(extra: Value) -> Value {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_idle_rotation_a_long_conversation_stays_inside_its_budget_and_rotates_once_after_idle() {
+async fn harness_idle_rotation_a_long_conversation_stays_inside_its_budget_and_rotates_once_after_idle(
+) {
     let harness = rotating(json!({"contextTokens":{"fake-chat":40_000}}));
-    let rig = rig("long", harness, |n| Ok(format!("第{n}份摘要：甲和乙约好周六爬山。"))).await;
+    let rig = rig("long", harness, |n| {
+        Ok(format!("第{n}份摘要：甲和乙约好周六爬山。"))
+    })
+    .await;
     let mut bodies = Vec::new();
     for n in 1..=24 {
+        if n == 20 {
+            assert_eq!(rig.prepare(), Ok(true));
+        }
         // Every answer reports 30000 input tokens, over the cap: only the idle time decides.
-        let body = rig.turn(&format!("long-{n}"), &long_prompt(n), answer(&format!("好的{n}"), 30_000)).await;
-        assert!(request_tokens(&body) <= 32_800, "request {n} stays inside the budget: {}", request_tokens(&body));
+        let body = rig
+            .turn(
+                &format!("long-{n}"),
+                &long_prompt(n),
+                answer(&format!("好的{n}"), 30_000),
+            )
+            .await;
+        assert!(
+            request_tokens(&body) <= 32_800,
+            "request {n} stays inside the budget: {}",
+            request_tokens(&body)
+        );
         bodies.push(body);
     }
     let checkpoints = rig.events("checkpoint");
-    assert_eq!(checkpoints.len(), 1, "one budget checkpoint in 24 back-to-back turns: {checkpoints:?}");
-    assert_eq!(checkpoints[0]["purpose"], "budget", "turns in quick succession never rotate");
-    assert!(texts(&bodies[18])[1].starts_with(SUMMARY_LABEL), "turn 19 replays the summary");
+    assert_eq!(
+        checkpoints.len(),
+        1,
+        "one budget checkpoint in 24 back-to-back turns: {checkpoints:?}"
+    );
+    assert_eq!(
+        checkpoints[0]["purpose"], "budget",
+        "turns in quick succession never rotate"
+    );
+    assert!(
+        texts(&bodies[19])[1].starts_with(SUMMARY_LABEL),
+        "turn 20 adopts the prepared summary"
+    );
     rig.sleep(10);
-    let rotated = rig.turn("long-25", &long_prompt(25), answer("好的25", 30_000)).await;
+    assert_eq!(rig.prepare(), Ok(true));
+    let rotated = rig
+        .turn("long-25", &long_prompt(25), answer("好的25", 30_000))
+        .await;
     let checkpoints = rig.events("checkpoint");
     assert_eq!(checkpoints.len(), 2, "{checkpoints:?}");
     assert_eq!(checkpoints[1]["purpose"], "rotation");
     assert_eq!(checkpoints[1]["summary"], "第2份摘要：甲和乙约好周六爬山。");
     let texts = texts(&rotated);
-    assert!(texts[1].starts_with(SUMMARY_LABEL) && texts[1].contains("第2份摘要"), "{}", texts[1]);
+    assert!(
+        texts[1].starts_with(SUMMARY_LABEL) && texts[1].contains("第2份摘要"),
+        "{}",
+        texts[1]
+    );
     let handover = &texts[2..texts.len() - 1];
-    assert!(contains(handover, "第23轮") && contains(handover, "第24轮"), "the newest rounds are handed over verbatim");
-    assert!(!contains(&texts, "第22轮"), "older rounds are in the summary");
-    let handover_tokens: u64 = handover.iter().map(|text| MESSAGE_TOKENS + text_tokens(text)).sum();
+    assert!(
+        contains(handover, "第23轮") && contains(handover, "第24轮"),
+        "the newest rounds are handed over verbatim"
+    );
+    assert!(
+        !contains(&texts, "第22轮"),
+        "older rounds are in the summary"
+    );
+    let handover_tokens: u64 = handover
+        .iter()
+        .map(|text| MESSAGE_TOKENS + text_tokens(text))
+        .sum();
     assert!(handover_tokens <= HANDOVER_TOKENS, "{handover_tokens}");
     let seen = rig.summaries();
     assert_eq!(seen.len(), 2);
@@ -608,70 +911,121 @@ async fn harness_idle_rotation_a_long_conversation_stays_inside_its_budget_and_r
     );
     assert_eq!(rig.records("history-checkpoint").len(), 2);
     // The next turn comes soon after: the session does not rotate again.
-    let after = rig.turn("long-26", &long_prompt(26), answer("好的26", 30_000)).await;
-    assert_eq!(rig.events("checkpoint").len(), 2, "the session rotates once");
+    let after = rig
+        .turn("long-26", &long_prompt(26), answer("好的26", 30_000))
+        .await;
+    assert_eq!(
+        rig.events("checkpoint").len(),
+        2,
+        "the session rotates once"
+    );
     assert_eq!(rig.summaries().len(), 2);
     assert!(contains(&self::texts(&after), "第25轮"));
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn harness_idle_rotation_a_failed_summary_leaves_the_session_unrotated_and_is_recorded() {
-    let rig = rig("rotation-failed", rotating(json!({})), |_| Err(ModelError("timeout"))).await;
-    rig.seed(1..=5, long_prompt, json!({"captured_usage":{"prompt_tokens":30_000}}));
+    let rig = rig("rotation-failed", rotating(json!({})), |_| {
+        Err(ModelError("timeout"))
+    })
+    .await;
+    rig.seed(
+        1..=5,
+        long_prompt,
+        json!({"captured_usage":{"prompt_tokens":30_000}}),
+    );
     rig.sleep(10);
-    let body = rig.turn("rotation-failed-6", "现在回复", answer("好的", 30_000)).await;
-    assert_eq!(rig.summaries().len(), 1, "the rotation asked for one summary");
-    assert_eq!(rig.events("checkpoint_failed"), [json!({"purpose":"rotation","class":"timeout"})]);
-    assert!(rig.events("checkpoint").is_empty(), "a failed summary never rotates the session");
+    assert_eq!(
+        rig.prepare(),
+        Err(crate::digest::DigestError::Model("timeout"))
+    );
+    let body = rig
+        .turn("rotation-failed-6", "现在回复", answer("好的", 30_000))
+        .await;
+    assert_eq!(
+        rig.summaries().len(),
+        1,
+        "the rotation asked for one summary"
+    );
+    assert!(
+        rig.events("checkpoint_failed").is_empty(),
+        "a background failure is not a turn event"
+    );
+    assert!(
+        rig.events("checkpoint").is_empty(),
+        "a failed summary never rotates the session"
+    );
     let texts = texts(&body);
     for n in 1..=5 {
-        assert!(contains(&texts, &format!("第{n}轮")), "round {n} is still replayed");
+        assert!(
+            contains(&texts, &format!("第{n}轮")),
+            "round {n} is still replayed"
+        );
     }
     assert_eq!(rig.records("summary-failed").len(), 1);
-    rig.turn("rotation-failed-7", "再回复", answer("好", 30_000)).await;
-    assert_eq!(rig.summaries().len(), 1, "a turn soon after does not try again");
+    rig.turn("rotation-failed-7", "再回复", answer("好", 30_000))
+        .await;
+    assert_eq!(
+        rig.summaries().len(),
+        1,
+        "a turn soon after does not try again"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_idle_rotation_without_summaries_hands_over_the_newest_rounds_only() {
-    let rig = rig("rotation-plain", rotating(json!({"summaries":false})), |_| Ok("never asked".to_string())).await;
-    rig.seed(1..=5, long_prompt, json!({"captured_usage":{"prompt_tokens":30_000}}));
+async fn harness_idle_rotation_without_summaries_preserves_coverage_and_relies_on_request_fitting()
+{
+    let rig = rig(
+        "rotation-plain",
+        rotating(json!({"summaries":false})),
+        |_| Ok("never asked".to_string()),
+    )
+    .await;
+    rig.seed(
+        1..=5,
+        long_prompt,
+        json!({"captured_usage":{"prompt_tokens":30_000}}),
+    );
     // Due one minute before the 5-minute cache life runs out: 3 minutes asleep is not yet due.
     rig.sleep(3);
-    let early = rig.turn("rotation-plain-6", "现在回复", answer("好的", 30_000)).await;
-    assert!(rig.events("checkpoint").is_empty(), "three minutes asleep does not rotate");
+    let early = rig
+        .turn("rotation-plain-6", "现在回复", answer("好的", 30_000))
+        .await;
+    assert!(
+        rig.events("checkpoint").is_empty(),
+        "three minutes asleep does not rotate"
+    );
     assert!(contains(&texts(&early), "第1轮 "));
     rig.sleep(4);
-    let body = rig.turn("rotation-plain-7", "再回复", answer("好", 30_000)).await;
-    let checkpoints = rig.events("checkpoint");
-    assert_eq!(checkpoints.len(), 1, "four minutes asleep rotates: {checkpoints:?}");
-    assert_eq!(checkpoints[0]["purpose"], "rotation");
-    assert!(checkpoints[0]["summary"].is_null(), "no summary without summaries");
-    assert!(rig.summaries().is_empty(), "no summary is asked for");
-    let texts = texts(&body);
-    assert!(!texts.iter().any(|text| text.starts_with(SUMMARY_LABEL)));
-    assert!(contains(&texts, "第4轮") && contains(&texts, "第5轮") && contains(&texts, "现在回复"));
-    assert!(
-        !contains(&texts, "第3轮"),
-        "rounds past the 4000-token handover leave"
-    );
+    assert_eq!(rig.prepare(), Ok(false));
+    let body = rig
+        .turn("rotation-plain-7", "再回复", answer("好", 30_000))
+        .await;
+    assert!(rig.events("checkpoint").is_empty());
+    assert!(rig.summaries().is_empty());
+    let lines = texts(&body);
+    assert!(!contains(&lines, SUMMARY_LABEL));
+    assert!(contains(&lines, "第1轮") && contains(&lines, "第5轮"));
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn transcript_filters_owned_content_before_blacklisting_and_preserves_quoted_headings() {
     let mut rig = rig(
         "protected-summary",
-        json!({"model":"fake-chat","contextTokens":{"fake-chat":1500}}),
+        json!({"model":"fake-chat","contextTokens":{"fake-chat":16_000},"historyShare":0.1}),
         |_| Ok("周末去爬山".into()),
     )
     .await;
+    rig.mimic();
     rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["简报节"]);
     std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
     let store = store::Store::open(&rig.context).unwrap();
     let quoted = "普通原文\n【人设】只是引文\n山顶留影";
     let chat = crate::chat::build_prompt("private instructions", false, None, quoted, "");
     let rule = crate::rules::ADMIT_AI_INSTRUCTION;
-    let rendered = format!("【替换简报节 impressions】\nPRIVATE_IMPRESSION\n\n【简报节 rules】\nPRIVATE_POLICY\n\n【此刻状态】\n{rule}\n\n【本次消息快照】\n{{\"messages\":[{{\"text\":\"周末去爬山\"}}]}}\nPRIVATE_GUIDANCE");
+    let row = rig.history_row(OWNER, 1, "周末去爬山");
+    let packet = json!({"messages":[row]});
+    let rendered = format!("【替换简报节 impressions】\nPRIVATE_IMPRESSION\n\n【简报节 rules】\nPRIVATE_POLICY\n\n【此刻状态】\n{rule}\n\n【本次消息快照】\n{packet}\nPRIVATE_GUIDANCE");
     let pos = rendered.find(rule).unwrap();
     let messages = [
         ("ordinary-chat", quoted, PromptSource::Chat(chat)),
@@ -690,9 +1044,12 @@ async fn transcript_filters_owned_content_before_blacklisting_and_preserves_quot
     ];
     for (id, raw, source) in messages {
         let request = rig.request(id, raw);
-        let user = bridge_user_message(request.user_message(), &source);
-        store.admit_with_briefing(&request, &user, None).unwrap();
-        let reply = "山".repeat(1700);
+        let mut user = bridge_user_message(request.user_message(), &source);
+        store
+            .admit_with_briefing(&request, &mut user, None, None)
+            .unwrap();
+        store.start_test_attempt(&request).unwrap();
+        let reply = "山".repeat(3000);
         let event = Event::Assistant {
             text: reply.clone(),
             raw: json!({}),
@@ -702,6 +1059,7 @@ async fn transcript_filters_owned_content_before_blacklisting_and_preserves_quot
             .finish(id, &Status::Completed("ok".into()), Some(&event))
             .unwrap();
     }
+    assert_eq!(rig.prepare(), Ok(true));
     rig.turn("after-protected", "继续", answer("好", 12)).await;
     let summaries = rig.summaries();
     assert_eq!(summaries.len(), 1);
@@ -857,11 +1215,7 @@ async fn w2_material_relationship_end_prefix_collision_and_in_section_masking() 
             .expect("prior card inside relationship span");
         let after_end = wake.text[rel_end..].lines().next().unwrap_or("");
         assert!(!after_end.is_empty());
-        let crossing = format!(
-            "{}{}",
-            &wake.text[tail_start..rel_end],
-            after_end
-        );
+        let crossing = format!("{}{}", &wake.text[tail_start..rel_end], after_end);
         rig.cfg["gateway"]["accessToken"] = json!(crossing);
         std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
         let request = rig.request("crossing-card-end", &wake.text);
@@ -963,7 +1317,13 @@ async fn w2_material_relationship_end_prefix_collision_and_in_section_masking() 
 
         crate::memory::open_store(&rig.context, &rig.cfg)
             .unwrap()
-            .correct_card_line("8808", OWNER, Some(&prior), corrected, Some("owner:console"))
+            .correct_card_line(
+                "8808",
+                OWNER,
+                Some(&prior),
+                corrected,
+                Some("owner:console"),
+            )
             .unwrap();
         let replay = rig.model_wake(OWNER).await.join("\n");
         assert!(replay.contains(corrected));
@@ -1123,12 +1483,7 @@ async fn w2_material_ambiguous_mask_drops_the_dependent_directory_and_relationsh
 #[tokio::test]
 async fn w2_material_masked_header_cannot_orphan_a_tracked_block_on_current_full_or_replay() {
     for full in [false, true] {
-        let mut rig = rig(
-            "masked-header",
-            json!({"model":"fake-chat","contextTokens":{"fake-chat":8000},"summaries":false}),
-            |_| unreachable!(),
-        )
-        .await;
+        let mut rig = rig("masked-header", projection_window(), |_| unreachable!()).await;
         rig.mimic();
         let hidden = "源于本地记忆库";
         rig.cfg["gateway"]["accessToken"] = json!(hidden);
@@ -1172,7 +1527,7 @@ async fn w2_material_masked_header_cannot_orphan_a_tracked_block_on_current_full
             )
         };
         if full {
-            rig.seed(1..=1, |_| "山".repeat(9000), json!({}));
+            rig.seed(1..=1, |_| "山".repeat(PROJECTION_HISTORY_TOKENS), json!({}));
         }
         let head = if full { "full head" } else { "short head" };
         let current = rig
@@ -1184,6 +1539,10 @@ async fn w2_material_masked_header_cannot_orphan_a_tracked_block_on_current_full
                 &inc,
             )
             .await;
+        assert_eq!(
+            rig.events("model_attempt_started").last().unwrap()["omittedRounds"],
+            usize::from(full)
+        );
         let replay = texts(&rig.turn("masked-next", "continue", answer("ok", 40)).await).join("\n");
         for text in [current, replay] {
             assert!(
@@ -1309,14 +1668,19 @@ async fn owner_card_requires_the_owner_identity_as_well_as_private_scope() {
 async fn handover_prepare_filters_literals_formed_by_the_final_transcript_labels() {
     let mut rig = rig(
         "summary-joined",
-        json!({"model":"fake-chat","contextTokens":{"fake-chat":1_500}}),
+        json!({"model":"fake-chat","contextTokens":{"fake-chat":16_000},"historyShare":0.1}),
         |_| Ok("周末去公园。".into()),
     )
     .await;
     rig.cfg["socialV2"]["context"]["stripFromModelText"] =
         json!(["〔对方〕orchard", "end\n〔我〕好的"]);
     std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
-    rig.seed(1..=5, |_| format!("orchard visible {}end", "p".repeat(1_800)), json!({}));
+    rig.seed(
+        1..=5,
+        |_| format!("orchard visible {}end", "p".repeat(2_400)),
+        json!({}),
+    );
+    assert_eq!(rig.prepare(), Ok(true));
     rig.turn("after-join", "继续", answer("好", 12)).await;
     let seen = rig.summaries();
     assert_eq!(seen.len(), 1);
@@ -1327,10 +1691,14 @@ async fn handover_prepare_filters_literals_formed_by_the_final_transcript_labels
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn handover_prepare_excludes_system_instructions_and_protected_briefing_sections_from_summary_transcript() {
-    let rig = rig("no-protected-summary", json!({"model":"fake-chat","contextTokens":{"fake-chat":1_500}}), |_| {
-        Ok("摘要：聊了周六去爬山。".to_string())
-    }).await;
+async fn handover_prepare_excludes_system_instructions_and_protected_briefing_sections_from_summary_transcript(
+) {
+    let rig = rig(
+        "no-protected-summary",
+        json!({"model":"fake-chat","contextTokens":{"fake-chat":16_000},"historyShare":0.1}),
+        |_| Ok("摘要：聊了周六去爬山。".to_string()),
+    )
+    .await;
     let briefing_prompt = concat!(
         "【当前时间】2026/12/2 14:00:00（UTC）\n\n",
         "【简报 revision=abc generation=0】\n以下各节是本代会话的当前完整简报。\n\n",
@@ -1358,20 +1726,29 @@ async fn handover_prepare_excludes_system_instructions_and_protected_briefing_se
     for (id, prompt) in [("prot-1", briefing_prompt), ("prot-2", delta_prompt)] {
         let request = rig.request(id, prompt);
         store.admit(&request).unwrap();
-        let reply = format!("好的{id} {}", "p".repeat(1_800));
+        let reply = format!("好的{id} {}", "p".repeat(12_000));
         let event = Event::Assistant {
             text: reply.clone(),
             raw: json!({}),
             message: ChatMessage::assistant(reply),
         };
-        store.finish(&request.id, &Status::Completed("ok".into()), Some(&event)).unwrap();
+        store
+            .finish(&request.id, &Status::Completed("ok".into()), Some(&event))
+            .unwrap();
     }
+    assert_eq!(rig.prepare(), Ok(true));
     let _body = rig.turn("prot-3", "现在回复", answer("好", 12)).await;
     let seen = rig.summaries();
-    assert_eq!(seen.len(), 1, "budget checkpoint should trigger one summary");
+    assert_eq!(
+        seen.len(),
+        1,
+        "budget checkpoint should trigger one summary"
+    );
     let transcript = &seen[0].1;
     for secret in [
         "Tool session",
+        "回忆：上次聊到",
+        "回忆：继续聊计划",
         "PROTECTED_BEHAVIOUR_RULE",
         "PROTECTED_PERSONA_PARA_1",
         "PROTECTED_PERSONA_PARA_2",
@@ -1397,10 +1774,19 @@ async fn handover_prepare_excludes_system_instructions_and_protected_briefing_se
 
 #[tokio::test(flavor = "current_thread")]
 async fn chatonly_preset_named_mimic_does_not_start_a_wake_after_compaction() {
-    let mut rig = rig("chatonly-profile", rotating(json!({})), |_| Ok("聊天摘要".into())).await;
-    rig.seed(1..=5, long_prompt, json!({"captured_usage":{"prompt_tokens":30_000}}));
+    let mut rig = rig("chatonly-profile", rotating(json!({})), |_| {
+        Ok("聊天摘要".into())
+    })
+    .await;
+    rig.seed(
+        1..=5,
+        long_prompt,
+        json!({"captured_usage":{"prompt_tokens":30_000}}),
+    );
     rig.sleep(10);
-    rig.turn("checkpoint", "现在回复", answer("好的", 30_000)).await;
+    assert_eq!(rig.prepare(), Ok(true));
+    rig.turn("checkpoint", "现在回复", answer("好的", 30_000))
+        .await;
     assert_eq!(rig.events("checkpoint").len(), 1);
     let mut request = rig.request("chat-only", "普通聊天");
     rig.cfg["allow"] = json!({"private":[8808]});
@@ -1409,11 +1795,23 @@ async fn chatonly_preset_named_mimic_does_not_start_a_wake_after_compaction() {
     // A wake identity audit would detect a damaged library and try to rebuild the briefing.
     std::fs::write(rig.root.join("data/personas.json"), "{bad").unwrap();
     request.profile = "mimic".into();
-    request.tools = Tools::capture(&rig.context, &rig.cfg, crate::config::Mode::ChatOnly, OWNER, &rig.generation).unwrap();
+    request.tools = Tools::capture(
+        &rig.context,
+        &rig.cfg,
+        crate::config::Mode::ChatOnly,
+        OWNER,
+        &rig.generation,
+    )
+    .unwrap();
     let server = serve(rig.model.clone(), vec![answer("收到", 100)]);
     let mut turn = Harness::open(&rig.context).unwrap().admit(request).unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(10), turn.wait()).await.unwrap();
-    assert!(rig.events("wake_briefing").is_empty(), "a chat preset cannot select wake behavior");
+    let result = tokio::time::timeout(Duration::from_secs(10), turn.wait())
+        .await
+        .unwrap();
+    assert!(
+        rig.events("wake_briefing").is_empty(),
+        "a chat preset cannot select wake behavior"
+    );
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(server.await.unwrap().len(), 1);
 }
@@ -1451,7 +1849,7 @@ impl Rig {
     fn history_seed(&self, id: &str, packet: Value) -> i64 {
         let prompt = format!("【本次消息快照】\n{packet}");
         let request = self.request(id, &prompt);
-        let user = bridge_user_message(
+        let mut user = bridge_user_message(
             request.user_message(),
             &PromptSource::Rendered {
                 snapshot: true,
@@ -1463,7 +1861,10 @@ impl Rig {
             },
         );
         let store = store::Store::open(&self.context).unwrap();
-        store.admit_with_briefing(&request, &user, None).unwrap();
+        store
+            .admit_with_briefing(&request, &mut user, None, None)
+            .unwrap();
+        store.start_test_attempt(&request).unwrap();
         let event = Event::Assistant {
             text: "thought #82".into(),
             message: ChatMessage::assistant("thought #82"),
@@ -1487,15 +1888,43 @@ impl Rig {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn history_anchors_come_only_from_visible_supplied_pieces_of_the_clipped_round() {
-    let mut rig=rig("sources",rotating(json!({})), |_|Ok(concat!(
-        "〔记录 #92–#93｜2099-01-01〕\n可见 #3 和 #5；缺口 #1 #2 #4 #6 #82 #86 #92。\n",
-        "EVENTS_JSON:[{\"occurredAt\":\"1970-01-04\",\"summary\":\"路标 #3 #2 #92\",\"sourceSeqs\":[2,3,4,5,6,82,92]}]"
-    ).to_string())).await;
+async fn extraction_an_oversized_first_round_never_covers_a_tail_or_later_round() {
+    let rig = rig("oversize", window_40k(), |_| {
+        panic!("a clipped round must not be summarized")
+    })
+    .await;
+    rig.seed(
+        1..=2,
+        |i| {
+            format!(
+                "early-{i} {} end-{i}",
+                "土".repeat(SUMMARY_INPUT_TOKENS as usize + 1)
+            )
+        },
+        json!({}),
+    );
+    assert_eq!(rig.prepare(), Ok(false));
+    let body = rig.turn("after-oversize", "latest", answer("ok", 2)).await;
+    assert!(rig.summaries().is_empty() && rig.events("checkpoint").is_empty());
+    assert_eq!(rig.records("summary-failed").len(), 1);
+    assert_eq!(texts(&body).last().unwrap(), "latest");
+    let history = store::Store::open(&rig.context)
+        .unwrap()
+        .admit(&rig.request("open-again", "later"))
+        .unwrap();
+    assert_eq!(history.through, 0);
+    assert_eq!(history.rounds.len(), 3);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn history_anchors_come_only_from_visible_supplied_pieces_of_a_complete_round() {
+    let mut rig = rig("sources", rotating(json!({})), |_| {
+        Ok("〔记录 #92–#93｜2099-01-01〕\n可见 #3 和 #5；缺口 #1 #2 #4 #6 #82 #86 #92。".into())
+    })
+    .await;
     rig.mimic();
-    let first = rig.history_row(OWNER, 1, "absentfirst");
-    let mut clipped = rig.history_row(OWNER, 2, "absentsecond");
-    clipped["padding"] = json!("层".repeat(SUMMARY_INPUT_TOKENS as usize + 100));
+    rig.history_row(OWNER, 1, "absentfirst");
+    rig.history_row(OWNER, 2, "absentsecond");
     let third = rig.history_row(OWNER, 3, "hill #92");
     let hidden = rig.history_row(OWNER, 4, "HIDDEN");
     let fifth = rig.history_row(OWNER, 5, "grove");
@@ -1504,10 +1933,11 @@ async fn history_anchors_come_only_from_visible_supplied_pieces_of_the_clipped_r
     wrong["seq"] = json!(6);
     let cursor = rig.history_seed(
         "earlier",
-        json!({"messages":[first,clipped,third,hidden,fifth,wrong],
+        json!({"padding":"木".repeat(5_000),"messages":[third,hidden,fifth,wrong],
         "recent":[{"seq":86,"text":"legacy"}]}),
     );
     rig.sleep(10);
+    assert_eq!(rig.prepare(), Ok(true));
     let body = rig.turn("later", "now", answer("yes", 30_000)).await;
     let input = &rig.summaries()[0].1;
     assert!(input.contains("hill #92") && input.contains("grove") && input.contains("【已隐藏】"));
@@ -1515,6 +1945,10 @@ async fn history_anchors_come_only_from_visible_supplied_pieces_of_the_clipped_r
         !input.contains("absentfirst")
             && !input.contains("absentsecond")
             && !input.contains("HIDDEN")
+    );
+    assert!(
+        !input.contains("different receipt"),
+        "foreign projection leaked into the transcript"
     );
     let checkpoint = &rig.events("checkpoint")[0];
     assert_eq!(checkpoint["through"], cursor);
@@ -1539,29 +1973,13 @@ async fn history_anchors_come_only_from_visible_supplied_pieces_of_the_clipped_r
         assert!(!summary.contains(invalid), "{summary}");
     }
     assert!(summary.contains("可见 #3 和 #5"));
-    let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
-    let events = store
-        .for_reader(OWNER)
-        .dated_events(Some(OWNER), 10)
-        .unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(
-        events[0]
-            .sources
-            .iter()
-            .filter_map(|s| s.message_seq)
-            .collect::<Vec<_>>(),
-        [3, 5]
-    );
-    assert_eq!(events[0].occurred_at, "1970-01-04");
-    assert!(!events[0].summary.contains("#92") && !events[0].summary.contains("#2"));
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn history_anchors_reuse_only_the_prior_receipts_and_invalidate_a_restored_source() {
     let mut rig = rig(
         "sources-reuse",
-        rotating(json!({"contextTokens":{"fake-chat":3_000}})),
+        rotating(json!({"contextTokens":{"fake-chat":16_000},"historyShare":0.1})),
         |n| {
             if n == 1 {
                 Ok("原路 #1 #3；错误范围 #1–#3。".to_string())
@@ -1579,6 +1997,7 @@ async fn history_anchors_reuse_only_the_prior_receipts_and_invalidate_a_restored
         "roots",
         json!({"padding":"山".repeat(6_000),"messages":[one,three]}),
     );
+    assert_eq!(rig.prepare(), Ok(true));
     rig.turn("first", "now", answer("yes", 30_000)).await;
     let first = &rig.events("checkpoint")[0];
     let initial = first["summary"].as_str().unwrap();
@@ -1592,15 +2011,24 @@ async fn history_anchors_reuse_only_the_prior_receipts_and_invalidate_a_restored
         "more",
         json!({"padding":"山".repeat(6_000),"messages":[four]}),
     );
+    assert_eq!(
+        rig.prepare(),
+        Err(crate::digest::DigestError::Output("wording"))
+    );
     rig.turn("second", "continue", answer("yes", 30_000)).await;
-    let later = &rig.events("checkpoint")[1];
-    assert!(later["through"].as_i64().unwrap() > first["through"].as_i64().unwrap());
-    assert_eq!(later["summary"], initial);
-    assert_eq!(later["anchors"], first["anchors"]);
-    assert_eq!(rig.events("checkpoint_failed")[0]["class"], "wording");
+    assert_eq!(
+        rig.events("checkpoint").as_slice(),
+        std::slice::from_ref(first)
+    );
+    assert_eq!(rig.records("summary-failed").len(), 1);
 
     let conn = rig.db();
     conn.execute("UPDATE verbatim_messages SET source='fork',text='replacement' WHERE conversation=?1 AND seq=1",[OWNER]).unwrap();
+    // The failed reading did not hide the second large round. Give the
+    // unchanged checkpoint room to replay alongside that round.
+    rig.cfg["harness"]["historyShare"] = json!(0.95);
+    rig.cfg["harness"]["contextTokens"]["fake-chat"] = json!(64_000);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
     let partial = rig.turn("after-fork", "again", answer("yes", 30_000)).await;
     let partial = texts(&partial)
         .into_iter()
@@ -1630,6 +2058,7 @@ async fn history_anchors_are_rechecked_on_a_prepared_delivery_after_prune_or_cle
         json!({"padding":"路".repeat(6_000),"messages":[one,two]}),
     );
     rig.sleep(10);
+    assert_eq!(rig.prepare(), Ok(true));
     rig.turn("fresh", "now", answer("yes", 30_000)).await;
     let request = rig.request("prepared", "pending");
     let store = store::Store::open(&rig.context).unwrap();
@@ -1718,6 +2147,7 @@ impl Rig {
             json!({"padding":"树".repeat(6_000),"messages":messages}),
         );
         self.sleep(10);
+        assert_eq!(self.prepare(), Ok(true));
     }
 }
 
@@ -1765,6 +2195,9 @@ impl Rig {
         incarnation: &str,
     ) -> String {
         let request = self.request(id, &current.text);
+        let route = &request.route.routes[request.route.start];
+        let window = budget::window(&self.cfg, &route.id);
+        let capacity = budget::input_capacity(window, &route.spec, route.spec.max_output_tokens);
         let delivery = TurnDelivery {
             briefing: Some(json!({
                 "generation": 0,
@@ -1792,26 +2225,39 @@ impl Rig {
             .await
             .unwrap();
         assert!(result.is_ok(), "{id}: {result:?}");
-        texts(&server.await.unwrap()[0]).pop().unwrap()
+        let body = server.await.unwrap().remove(0);
+        let size = budget::measure(&body);
+        let attempt = self.events("model_attempt_started").pop().unwrap();
+        assert_eq!(attempt["requestBytes"], size.bytes);
+        assert_eq!(attempt["estimatedInputTokens"], size.input);
+        assert!(size.input <= capacity, "{id}: input exceeds {capacity}");
+        texts(&body).pop().unwrap()
     }
 }
 
 #[tokio::test]
 async fn w2_delivery_reopens_the_submitted_full_projection_after_budget_clipping() {
     use crate::prompt::BRIEFING_RETRIEVAL_TEXT as rule;
-    let mut rig = rig(
-        "full-after-clip",
-        json!({
-            "model":"fake-chat", "contextTokens":{"fake-chat":8_000}, "summaries":false
-        }),
-        |_| unreachable!(),
-    )
-    .await;
+    let mut rig = rig("full-after-clip", projection_window(), |_| unreachable!()).await;
     rig.mimic();
     rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["不能"]);
     std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
-    rig.seed(1..=1, |_| "山".repeat(9_000), json!({}));
+    let old = "山".repeat(PROJECTION_HISTORY_TOKENS);
     let short = "【唤醒增量】\n引用不能丢";
+    let request = rig.request("clipped", short);
+    let route = &request.route.routes[request.route.start];
+    let history_and_current = [
+        ChatMessage::system(request.tools.instruction()),
+        ChatMessage::user(old.clone()),
+        ChatMessage::assistant("好的1"),
+        request.user_message(),
+    ];
+    assert!(
+        budget::estimate(&history_and_current, request.limits.image_input)
+            <= budget::limit(&rig.cfg, &route.id),
+        "the soft threshold must leave the old round eligible"
+    );
+    rig.seed(1..=1, |_| old.clone(), json!({}));
     let prefix = "【简报 revision=fixture generation=0】\n";
     let full = RenderedProjection::tracked(
         format!("{prefix}{rule}引用不能丢"),
@@ -1829,9 +2275,10 @@ async fn w2_delivery_reopens_the_submitted_full_projection_after_budget_clipping
         .await;
     assert_eq!(sent, format!("{prefix}{rule}引用【已隐藏】丢"));
     assert_eq!(
-        rig.events("checkpoint").last().unwrap()["purpose"],
-        "budget"
+        rig.events("model_attempt_started").last().unwrap()["omittedRounds"],
+        1
     );
+    assert!(rig.events("checkpoint").is_empty());
     let replay = texts(&rig.turn("after-clip", "继续", answer("ok", 40)).await);
     assert!(
         replay.contains(&sent),
@@ -1893,11 +2340,12 @@ async fn recover_stale_receipt(tag: &str, replace: impl FnOnce(&RuntimeContext))
         let record = json!({"generation":0,"pending":{
             "rpcId":request.id,"generation":0,"full":true,"recalled":[1],"memoryIncarnation":"original",
         }});
-        let history = store
-            .admit_with_briefing(&request, &request.user_message(), Some(record))
-            .unwrap();
         store
-            .record_wake_briefing_submitted(&request.id, &history.attempt, &[1], Some("original"))
+            .admit_with_briefing(&request, &mut request.user_message(), Some(record), None)
+            .unwrap();
+        let attempt = store.start_test_attempt(&request).unwrap();
+        store
+            .record_wake_briefing_submitted(&request.id, &attempt, &[1], Some("original"))
             .unwrap();
         store
             .finish_confirming_briefing(
@@ -1967,7 +2415,7 @@ async fn w2_material_legacy_owner_receipt_cannot_replay_an_unauthorized_section(
         format!("【简报 revision=old generation=0】\n\n【简报节 impressions】\n{section}\n\n");
     let text = format!("{prefix}{rule}");
     let request = rig.request("legacy-owner", &text);
-    let user = bridge_user_message(
+    let mut user = bridge_user_message(
         request.user_message(),
         &PromptSource::Rendered {
             snapshot: false,
@@ -1985,8 +2433,9 @@ async fn w2_material_legacy_owner_receipt_cannot_replay_an_unauthorized_section(
             "sections":{"impressions":digest}
         }});
         store
-            .admit_with_briefing(&request, &user, Some(record))
+            .admit_with_briefing(&request, &mut user, Some(record), None)
             .unwrap();
+        store.start_test_attempt(&request).unwrap();
         store
             .finish_confirming_briefing(
                 &request.id,
@@ -2153,6 +2602,100 @@ async fn verify_submission_change(change: SubmissionChange) {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn capacity_refits_material_changed_after_reservation_without_counting_a_send() {
+    let mut rig = rig("after-reservation", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    let writer = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+    let reader = writer.for_reader(OWNER);
+    let id = reader
+        .write(&crate::memory::NewMemory {
+            owner_type: "session",
+            scope: Some("private"),
+            kind: "fact",
+            subject: None,
+            content: "withdrawn orchard",
+            tags: None,
+            source: "fixture",
+            importance: 0.8,
+        })
+        .unwrap()
+        .id;
+    let rows = reader
+        .visible_hits_by_ids(&[id], crate::prompt::now_ms())
+        .unwrap();
+    let items = crate::prompt::format_recall_items(&rows, &rig.cfg);
+    let (block, ids) =
+        crate::prompt::render_recall_block(&rows, &items, 1, 1_000, (1, &[]), false, &rig.cfg);
+    let incarnation = writer.incarnation().unwrap();
+    assert_eq!(ids, [id]);
+    assert!(block.contains("withdrawn orchard"));
+    AFTER_ATTEMPT_RESERVED.set(Some(Box::new(move || {
+        assert_eq!(
+            writer
+                .conn()
+                .execute("UPDATE memory SET archived=1 WHERE id=?1", [id])
+                .unwrap(),
+            1
+        );
+    })));
+    let prefix = "current instruction\n";
+    let projection = RenderedProjection::tracked(
+        format!("{prefix}{block}latest owner correction"),
+        vec![(0, prefix.len())],
+        Some((prefix.len(), prefix.len() + block.len())),
+    );
+    let sent = rig
+        .deliver_projection("after-reservation", projection, None, &ids, &incarnation)
+        .await;
+    assert_eq!(sent, format!("{prefix}latest owner correction"));
+    assert!(rig.model.accept().now_or_never().is_none());
+
+    let (events, _) = store::inspect_events(
+        &rig.context,
+        "after-reservation",
+        OWNER,
+        0,
+        &crate::pricing::resolve(None),
+    )
+    .unwrap();
+    let of_kind = |kind: &str| {
+        events
+            .iter()
+            .filter(|event| event["kind"] == kind)
+            .collect::<Vec<_>>()
+    };
+    let starts = of_kind("model_attempt_started");
+    assert_eq!(
+        starts.len(),
+        2,
+        "the changed wire needs one new reservation"
+    );
+    let withdrawn = of_kind("model_not_submitted");
+    assert_eq!(withdrawn.len(), 1);
+    assert_eq!(withdrawn[0]["attemptId"], starts[0]["attemptId"]);
+    assert_ne!(starts[0]["attemptId"], starts[1]["attemptId"]);
+    assert!(
+        starts[0]["payload"]["requestBytes"].as_u64().unwrap()
+            > starts[1]["payload"]["requestBytes"].as_u64().unwrap()
+    );
+    let receipts = of_kind("model_receipt");
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(of_kind("assistant")[0]["attemptId"], starts[1]["attemptId"]);
+    assert_eq!(receipts[0]["attemptId"], starts[1]["attemptId"]);
+    assert_eq!(receipts[0]["payload"]["usage"]["state"], "reported");
+    assert_eq!(receipts[0]["payload"]["usage"]["input"], 40);
+    for kind in ["wake_briefing_submitted", "wake_briefing_confirmed"] {
+        let facts = of_kind(kind);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["payload"]["recalled"], json!([]));
+    }
+    let terminal = &of_kind("turn_ended")[0]["payload"];
+    assert_eq!(terminal["requests"], 1);
+    assert_eq!(terminal["unknownUsage"], 0);
+    assert_eq!(terminal["lastAttemptId"], starts[1]["attemptId"]);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn w2_delivery_rechecks_policy_after_the_last_material_read() {
     verify_submission_change(SubmissionChange::Policy).await;
 }
@@ -2252,22 +2795,28 @@ async fn w2_delivery_failed_renewal_preserves_the_confirmed_tool_receipt_after_r
             "generation":generation, "persona":persona,
             "pending":{"generation":generation,"rpcId":persona,"full":true,"recalled":[memory]}
         });
-        let history = store
-            .admit_with_briefing(&request, &request.user_message(), Some(record))
-            .unwrap();
         store
-            .record_wake_briefing_submitted(persona, &history.attempt, &[memory], Some("store"))
+            .admit_with_briefing(&request, &mut request.user_message(), Some(record), None)
+            .unwrap();
+        let attempt = store.start_test_attempt(&request).unwrap();
+        store
+            .record_wake_briefing_submitted(persona, &attempt, &[memory], Some("store"))
             .unwrap();
         if generation == 0 {
-            store.finish_confirming_briefing(
-                persona, &Status::Completed("ok".into()),
-                Some(&Event::Assistant {
-                    text: "ok".into(),
-                    raw: Value::Null,
-                    message: ChatMessage::assistant("ok"),
-                }),
-                None, Some(&[memory]), Some("store"),
-            ).unwrap();
+            store
+                .finish_confirming_briefing(
+                    persona,
+                    &Status::Completed("ok".into()),
+                    Some(&Event::Assistant {
+                        text: "ok".into(),
+                        raw: Value::Null,
+                        message: ChatMessage::assistant("ok"),
+                    }),
+                    None,
+                    Some(&[memory]),
+                    Some("store"),
+                )
+                .unwrap();
         } else {
             let call = ToolCall {
                 call_id: "fixture-lookup".into(),
@@ -2275,12 +2824,22 @@ async fn w2_delivery_failed_renewal_preserves_the_confirmed_tool_receipt_after_r
                 fn_arguments: json!({"query":"pear"}),
                 thought_signatures: None,
             };
-            let run = store.tool_start_confirming_briefing(
-                persona, &history.attempt, &call, Some(&[memory]), Some("store"),
-            ).unwrap();
+            let run = store
+                .tool_start_confirming_briefing(
+                    persona,
+                    &attempt,
+                    &call,
+                    Some(&[memory]),
+                    Some("store"),
+                )
+                .unwrap();
             let result = json!({"content":[]});
-            store.tool_result(persona, &run, &tool_message(&call, &result), &result).unwrap();
-            store.finish(persona, &Status::Failed("provider".into()), None).unwrap();
+            store
+                .tool_result(persona, &run, &tool_message(&call, &result), &result)
+                .unwrap();
+            store
+                .finish(persona, &Status::Failed("provider".into()), None)
+                .unwrap();
         }
     }
     let store = store::Store::open(&rig.context).unwrap();
@@ -2347,8 +2906,14 @@ async fn w2_material_quoted_copy_cannot_confirm_a_filtered_owned_block() {
     assert!(turn.wait().await.is_ok());
     let sent = texts(&server.await.unwrap()[0]);
     assert!(sent.last().unwrap().contains(&initial.recall_block));
-    assert_eq!(rig.events("wake_briefing_submitted")[0]["recalled"], json!([]));
-    assert_eq!(rig.events("wake_briefing_confirmed")[0]["recalled"], json!([]));
+    assert_eq!(
+        rig.events("wake_briefing_submitted")[0]["recalled"],
+        json!([])
+    );
+    assert_eq!(
+        rig.events("wake_briefing_confirmed")[0]["recalled"],
+        json!([])
+    );
 }
 
 #[tokio::test]
@@ -2376,12 +2941,17 @@ async fn w2_delivery_cancelled_while_waiting_for_headers_keeps_only_the_submissi
         .admit_with_delivery(request, delivery)
         .unwrap();
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(8), rig.model.accept())
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     let body = read_body(&mut socket).await;
     assert!(contains(&texts(&body), "【简报"));
     let before_cancel = rig.events("wake_briefing_submitted").len();
     turn.cancel();
-    assert!(tokio::time::timeout(Duration::from_secs(5), turn.wait()).await.unwrap().is_err());
+    assert!(tokio::time::timeout(Duration::from_secs(5), turn.wait())
+        .await
+        .unwrap()
+        .is_err());
     drop(socket);
     assert_eq!(before_cancel, 1, "the model already received its request");
     assert_eq!(rig.events("wake_briefing_submitted").len(), 1);
@@ -2396,58 +2966,118 @@ async fn w2_material_first_mimic_after_upgrade_rebuilds_its_base_once_and_keeps_
         rig.mimic();
         let (memory, inc) = {
             let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
-            store.correct_card_line("8808", OWNER, None, "permitted cedar card", Some("owner:console")).unwrap();
-            let memory = store.for_reader(OWNER).write(&crate::memory::NewMemory {
-                owner_type: "session", scope: Some("private"), kind: "fact",
-                subject: Some("pear"), content: "pear already delivered", tags: None,
-                source: "fixture", importance: 0.9,
-            }).unwrap().id;
+            store
+                .correct_card_line(
+                    "8808",
+                    OWNER,
+                    None,
+                    "permitted cedar card",
+                    Some("owner:console"),
+                )
+                .unwrap();
+            let memory = store
+                .for_reader(OWNER)
+                .write(&crate::memory::NewMemory {
+                    owner_type: "session",
+                    scope: Some("private"),
+                    kind: "fact",
+                    subject: Some("pear"),
+                    content: "pear already delivered",
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.9,
+                })
+                .unwrap()
+                .id;
             (memory, store.incarnation().unwrap())
         };
         if replace_delta {
             rig.model_wake(OWNER).await;
-            crate::memory::open_store(&rig.context, &rig.cfg).unwrap()
-                .correct_card_line("8808", OWNER, Some("permitted cedar card"), "updated cedar card", Some("owner:console")).unwrap();
+            crate::memory::open_store(&rig.context, &rig.cfg)
+                .unwrap()
+                .correct_card_line(
+                    "8808",
+                    OWNER,
+                    Some("permitted cedar card"),
+                    "updated cedar card",
+                    Some("owner:console"),
+                )
+                .unwrap();
         }
         let wake = rig.wake(OWNER, "prior");
         assert_eq!(wake.full, !replace_delta);
-        let expected_card = if replace_delta { "updated cedar card" } else { "permitted cedar card" };
+        let expected_card = if replace_delta {
+            "updated cedar card"
+        } else {
+            "permitted cedar card"
+        };
         let text = format!("{}\n旧版索引 maple_subject", wake.text);
         let request = rig.request("prior", &text);
-        let user = bridge_user_message(
+        let mut user = bridge_user_message(
             request.user_message(),
             &PromptSource::Rendered {
-                snapshot: wake.has_snapshot, briefing: true, history_slot: Some(wake.history_slot),
-                material_span: None, material_tracked: false, instruction_spans: wake.instruction_spans,
+                snapshot: wake.has_snapshot,
+                briefing: true,
+                history_slot: Some(wake.history_slot),
+                material_span: None,
+                material_tracked: false,
+                instruction_spans: wake.instruction_spans,
             },
         );
         let before = {
             let store = store::Store::open(&rig.context).unwrap();
-            store.admit_with_briefing(&request, &user, Some(wake.record)).unwrap();
-            store.finish_confirming_briefing(
-                &request.id, &Status::Completed("ok".into()), Some(&Event::Assistant {
-                    text:"ok".into(), raw: Value::Null, message: ChatMessage::assistant("ok"),
-                }), None, Some(&[memory]), Some(&inc),
-            ).unwrap();
-            assert!(!store.has_compaction_checkpoint(OWNER, &rig.generation).unwrap());
+            store
+                .admit_with_briefing(&request, &mut user, Some(wake.record), None)
+                .unwrap();
+            store.start_test_attempt(&request).unwrap();
+            store
+                .finish_confirming_briefing(
+                    &request.id,
+                    &Status::Completed("ok".into()),
+                    Some(&Event::Assistant {
+                        text: "ok".into(),
+                        raw: Value::Null,
+                        message: ChatMessage::assistant("ok"),
+                    }),
+                    None,
+                    Some(&[memory]),
+                    Some(&inc),
+                )
+                .unwrap();
+            assert!(!store
+                .has_compaction_checkpoint(OWNER, &rig.generation)
+                .unwrap());
             store.wake_briefing(OWNER, &rig.generation).unwrap()
         };
         let first = rig.model_wake(OWNER).await;
-        assert!(contains(&first, expected_card), "an authorized section vanished with the old body");
+        assert!(
+            contains(&first, expected_card),
+            "an authorized section vanished with the old body"
+        );
         let current = first.last().unwrap();
         assert!(current.contains("【简报 revision=") && current.contains("【你的身份】"));
         assert!(!contains(&first, "maple_subject"));
-        let after = Harness::open(&rig.context).unwrap().wake_briefing(OWNER, &rig.generation).unwrap();
+        let after = Harness::open(&rig.context)
+            .unwrap()
+            .wake_briefing(OWNER, &rig.generation)
+            .unwrap();
         assert_eq!(after["generation"], before["generation"]);
         assert!(after["fullSeq"].as_i64().unwrap() > before["fullSeq"].as_i64().unwrap());
-        assert!(crate::briefing_delivery::plan(&after).held.contains(&memory));
+        assert!(crate::briefing_delivery::plan(&after)
+            .held
+            .contains(&memory));
         let second = rig.model_wake(OWNER).await;
         assert!(second.last().unwrap().contains("【唤醒增量】"));
         assert!(contains(&second, expected_card) && !contains(&second, "maple_subject"));
-        let final_state = Harness::open(&rig.context).unwrap().wake_briefing(OWNER, &rig.generation).unwrap();
+        let final_state = Harness::open(&rig.context)
+            .unwrap()
+            .wake_briefing(OWNER, &rig.generation)
+            .unwrap();
         assert_eq!(final_state["fullSeq"], after["fullSeq"]);
         assert_eq!(final_state["generation"], before["generation"]);
-        assert!(crate::briefing_delivery::plan(&final_state).held.contains(&memory));
+        assert!(crate::briefing_delivery::plan(&final_state)
+            .held
+            .contains(&memory));
     }
 }
 
@@ -2459,7 +3089,7 @@ async fn w2_material_legacy_index_only_briefing_drops_subjects_without_a_recall_
     let text = format!("【简报节 memory】\n还有 1 条记忆：maple_subject\n\n{rule}");
     assert!(!text.contains(crate::prompt::RECALL_HEADER));
     let request = rig.request("old-index", &text);
-    let user = bridge_user_message(
+    let mut user = bridge_user_message(
         request.user_message(),
         &PromptSource::Rendered {
             snapshot: false,
@@ -2472,14 +3102,32 @@ async fn w2_material_legacy_index_only_briefing_drops_subjects_without_a_recall_
     );
     {
         let store = store::Store::open(&rig.context).unwrap();
-        store.admit_with_briefing(&request, &user, Some(json!({
-            "generation":0,"pending":{"rpcId":request.id,"generation":0,"full":true,
-                "recalled":[],"sections":{}}
-        }))).unwrap();
-        store.finish_confirming_briefing(&request.id, &Status::Completed("ok".into()),
-            Some(&Event::Assistant {
-                text:"ok".into(), raw: Value::Null, message: ChatMessage::assistant("ok"),
-            }), None, Some(&[]), None).unwrap();
+        store
+            .admit_with_briefing(
+                &request,
+                &mut user,
+                Some(json!({
+                    "generation":0,"pending":{"rpcId":request.id,"generation":0,"full":true,
+                        "recalled":[],"sections":{}}
+                })),
+                None,
+            )
+            .unwrap();
+        store.start_test_attempt(&request).unwrap();
+        store
+            .finish_confirming_briefing(
+                &request.id,
+                &Status::Completed("ok".into()),
+                Some(&Event::Assistant {
+                    text: "ok".into(),
+                    raw: Value::Null,
+                    message: ChatMessage::assistant("ok"),
+                }),
+                None,
+                Some(&[]),
+                None,
+            )
+            .unwrap();
     }
     rig.cfg["memory"]["enabled"] = json!(false);
     std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
@@ -2503,7 +3151,10 @@ async fn verify_failed_dispatch(local: bool) {
     let server = if local {
         request.route.routes[0].target.endpoint =
             genai::resolver::Endpoint::from_static("https://fixture.invalid/v1/");
-        assert!(routes::ensure_endpoint_allowed(request.route.routes[0].target.endpoint.base_url()).is_err());
+        assert!(routes::ensure_endpoint_allowed(
+            request.route.routes[0].target.endpoint.base_url()
+        )
+        .is_err());
         None
     } else {
         Some(serve(rig.model.clone(), vec![status(400)]))
@@ -2531,7 +3182,10 @@ async fn verify_failed_dispatch(local: bool) {
     if let Some(server) = server {
         assert_eq!(server.await.unwrap().len(), 1);
     }
-    assert_eq!(rig.events("wake_briefing_submitted").len(), usize::from(!local));
+    assert_eq!(
+        rig.events("wake_briefing_submitted").len(),
+        usize::from(!local)
+    );
     assert!(rig.events("wake_briefing_confirmed").is_empty());
 }
 
@@ -3014,8 +3668,9 @@ async fn w2_material_empty_submission_keeps_verified_prior_installation_separate
             "pending": {"generation": 3, "rpcId": turn, "full": false, "recalled": [], "memoryIncarnation": seen},
         });
         store
-            .admit_with_briefing(&request, &request.user_message(), Some(record))
+            .admit_with_briefing(&request, &mut request.user_message(), Some(record), None)
             .unwrap();
+        store.start_test_attempt(&request).unwrap();
         store
             .finish_confirming_briefing(
                 turn,
@@ -3243,14 +3898,7 @@ async fn w2_material_masked_budget_preserves_instructions_and_order_on_reopened_
     use crate::briefing::estimate_tokens;
     use crate::prompt::{BRIEFING_RETRIEVAL_TEXT as rule, RECALL_HEADER};
     for reconstruct in [false, true] {
-        let mut rig = rig(
-            "material-budget",
-            json!({
-                "model": "fake-chat", "contextTokens": {"fake-chat": 8_000}, "summaries": false,
-            }),
-            |_| unreachable!(),
-        )
-        .await;
+        let mut rig = rig("material-budget", projection_window(), |_| unreachable!()).await;
         rig.mimic();
         let (ids, inc, block) = {
             let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
@@ -3297,7 +3945,7 @@ async fn w2_material_masked_budget_preserves_instructions_and_order_on_reopened_
         );
         std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
         if reconstruct {
-            rig.seed(1..=1, |_| "山".repeat(9_000), json!({}));
+            rig.seed(1..=1, |_| "山".repeat(PROJECTION_HISTORY_TOKENS), json!({}));
         }
         let project = |prefix: &str| {
             let start = prefix.len();
@@ -3317,6 +3965,10 @@ async fn w2_material_masked_budget_preserves_instructions_and_order_on_reopened_
                 &inc,
             )
             .await;
+        assert_eq!(
+            rig.events("model_attempt_started").last().unwrap()["omittedRounds"],
+            usize::from(reconstruct)
+        );
         assert!(sent.starts_with(if reconstruct {
             "完整🌳"
         } else {
@@ -3515,6 +4167,8 @@ async fn history_index_is_current_on_the_first_request_after_idle_rotation_and_r
     })
     .await;
     rig.mimic();
+    // Install the initial prompt and memory store before preparing the first job.
+    let _ = rig.wake(OWNER, "prime");
     let mut sent = Vec::new();
     for number in [1, 2, 3, 4, 5, 7] {
         rig.seed_index_record(number);
@@ -3622,61 +4276,284 @@ async fn history_index_replay_never_widens_its_budget_or_keeps_hidden_or_cleared
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn seam2_compaction_and_idle_rotation_record_dated_events() {
+async fn extraction_a_summary_cannot_create_an_unattributed_dated_event() {
     let rig = rig("compaction-events", rotating(json!({})), |_| {
-        Ok(concat!(
-            "摘要：管理员和小鲸鱼去海边放了烟花。\n",
-            "EVENTS_JSON:[{\"occurredAt\":\"2025-09-15\",\"participants\":[\"8808\",\"小鲸鱼\"],\"summary\":\"去海边放烟花\",\"quote\":\"海边烟花真好看\"}]"
-        ).to_string())
-    })
-    .await;
-    rig.seed(1..=5, long_prompt, json!({"captured_usage":{"prompt_tokens":30_000}}));
+        Ok("摘要：去了海边。\nEVENTS_JSON:[{\"occurredAt\":\"2025-09-15\",\"summary\":\"去海边\"}]".into())
+    }).await;
+    rig.seed(
+        1..=5,
+        long_prompt,
+        json!({"captured_usage":{"prompt_tokens":30_000}}),
+    );
     rig.sleep(10);
-    let _body = rig.turn("compaction-ev-6", "现在回复", answer("好的", 30_000)).await;
-    let checkpoints = rig.events("checkpoint");
-    assert_eq!(checkpoints.len(), 1, "rotation checkpoint expected: {checkpoints:?}");
-    assert_eq!(checkpoints[0]["purpose"], "rotation");
     assert_eq!(
-        checkpoints[0]["summary"],
-        "摘要：管理员和小鲸鱼去海边放了烟花。",
-        "EVENTS_JSON metadata must not leak into prose summary"
+        rig.prepare(),
+        Err(crate::digest::DigestError::Output("malformed-summary"))
     );
-
+    rig.turn("compaction-ev-6", "现在回复", answer("好的", 30_000))
+        .await;
+    assert!(rig.events("checkpoint").is_empty());
     let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
-    let events = store.for_reader(OWNER).dated_events(Some(OWNER), 10).unwrap();
-    assert_eq!(events.len(), 1, "rotation compaction must record dated event: {events:?}");
-    assert_eq!(events[0].occurred_at, "2025-09-15");
-    assert!(events[0].saved_at > 0);
-    assert_eq!(events[0].source_kind, "compaction");
-    assert_eq!(events[0].provenance, "inference");
-    assert_eq!(events[0].participants, vec!["8808".to_string(), "小鲸鱼".to_string()]);
-    assert!(events[0].summary.contains("去海边放烟花"));
-    assert!(
-        events[0].sources.iter().any(|s| s.conversation == OWNER && s.message_seq.is_none()),
-        "compaction event must carry bridge source link: {:?}",
-        events[0].sources
-    );
+    assert!(store
+        .for_reader(OWNER)
+        .dated_events(Some(OWNER), 10)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .for_reader(OWNER)
+        .digest_cursor("inbound")
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_large_context_window_still_checkpoints_before_max_tokens_per_step() {
+async fn harness_history_pressure_ignores_retired_turn_limits() {
     let rig = rig(
         "cap-by-max-tokens",
         json!({
             "model": "fake-chat",
             "contextTokens": {"fake-chat": 1_000_000},
-            "maxTokens": 160_000,
+            "maxTokens": 20_000,
             "maxSteps": 8,
         }),
-        |_| Ok("摘要：已按单步预算触发检查点。".to_string()),
+        |_| Ok("unexpected summary".to_string()),
     )
     .await;
-    // turn_window = min(1_000_000, 160_000 / 8) = 20_000; turn_limit = 16_400; turn_recent = 3_000.
-    // 11 rounds (~1,764 tokens each) exceed 16_400, forcing a budget checkpoint despite 1M contextTokens.
+    // Even the full retired allowance would have triggered a checkpoint at 16,400.
     rig.seed(1..=11, long_prompt, json!({}));
     let body = rig.turn("cap-12", "现在回复", answer("好的", 12)).await;
+    assert!(
+        rig.summaries().is_empty(),
+        "a retired setting triggered a paid summary"
+    );
+    assert!(rig.events("checkpoint").is_empty());
+    assert!(contains(&texts(&body), "第1轮"));
+    assert!((16_401..=820_000).contains(&request_tokens(&body)));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn harness_history_pressure_still_checkpoints_on_a_smaller_route() {
+    let rig = rig(
+        "checkpoint-by-route",
+        json!({"model":"fake-chat","contextTokens":{"fake-chat":20_000}}),
+        |_| Ok("摘要：较早的记录。".to_string()),
+    )
+    .await;
+    rig.seed(1..=11, long_prompt, json!({}));
+    assert_eq!(rig.prepare(), Ok(true));
+    let body = rig.turn("cap-12", "现在回复", answer("好的", 12)).await;
     let checkpoints = rig.events("checkpoint");
-    assert_eq!(checkpoints.len(), 1, "expected budget checkpoint: {checkpoints:?}");
+    assert_eq!(
+        checkpoints.len(),
+        1,
+        "expected budget checkpoint: {checkpoints:?}"
+    );
     assert_eq!(checkpoints[0]["purpose"], "budget");
     assert!(request_tokens(&body) <= 16_400, "{}", request_tokens(&body));
+}
+
+/// The simulation projection and admitted Harness packet share real receipts.
+/// Equal wording alone is never sufficient to connect them.
+#[tokio::test(flavor = "current_thread")]
+async fn extraction_one_reading_persists_the_candidate_and_digest_without_covering_the_missing_row()
+{
+    let mut rig=rig("extraction",rotating(json!({})),|n| {
+        Ok(match n {
+            1=>json!({"summary":"接着处理更正 #1 #3。","memory":{
+                "complete":true,"sources":[1,3],
+                "memories":[
+                    {"seq":1,"quote":"以后请用中文","content":"以后请用中文"},
+                    {"seq":1,"quote":"喜欢骑车","content":"喜欢骑车"}
+                ],
+                "cards":[{"personId":"8808","summary":"喜欢骑车","evidence":[{"seq":1,"quote":"喜欢骑车"}]}],
+                "events":[{"occurredAt":"2025-09-15","participants":["8808"],
+                "summary":"去了海边","sourceSeqs":[3],"quote":"2025-09-15 去了海边"}]
+            }}),
+            2=>json!({"memory":{"complete":true,"sources":[2],"memories":[],"cards":[],"events":[]}}),
+            _ => panic!("a receipted reading was repeated")
+        }.to_string())
+    }).await;
+    rig.mimic();
+    rig.cfg["memory"]["learning"]["mode"] = json!("shared");
+    rig.cfg["memory"]["autoFlush"]["minIntervalMinutes"] = json!(0);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+    let one = rig.history_row(OWNER, 1, "这次先用英文。以后请用中文。我喜欢骑车");
+    rig.history_row(OWNER, 2, "not seen by the Harness");
+    let three = rig.history_row(OWNER, 3, "改用中文。2025-09-15 去了海边");
+    let covered = rig.history_seed(
+        "seen",
+        json!({"padding":"木".repeat(5_000),"messages":[one,three]}),
+    );
+    rig.sleep(10);
+    assert_eq!(
+        rig.prepare(),
+        Ok(true),
+        "the continuation survives an independent memory commit"
+    );
+    let seen = rig.summaries();
+    assert_eq!(seen.len(), 1);
+    assert!(!seen[0].1.contains("not seen by the Harness"));
+    let cursor = || {
+        let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+        let reader = store.for_reader(OWNER);
+        assert_eq!(
+            reader.active_memories_for_hygiene().unwrap().len(),
+            2,
+            "two distinct claims from one source"
+        );
+        assert_eq!(reader.visible_cards().unwrap().len(), 1);
+        let events = reader.dated_events(Some(OWNER), 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sources[0].message_seq, Some(3));
+        reader.digest_cursor("msg").unwrap().unwrap().through
+    };
+    assert_eq!(cursor(), 1, "a later anchor cannot cover a missing row");
+    let response = rig.wake_turn("adopt").await;
+    assert!(contains(&texts(&response), "接着处理更正"));
+    assert_eq!(rig.events("checkpoint")[0]["through"], covered);
+    assert_eq!(rig.summaries().len(), 1);
+    assert_eq!(cursor(), 1, "adoption earns no Digest coverage");
+    rig.digest();
+    assert_eq!(cursor(), 3);
+    let seen = rig.summaries();
+    assert!(seen[1].1.contains("not seen by the Harness"));
+    assert!(!seen[1].1.contains("骑车") && !seen[1].1.contains("海边"));
+    rig.digest();
+    assert_eq!(rig.summaries().len(), 2);
+}
+
+impl Rig {
+    fn digest(&self) {
+        let tasks = crate::task_runs::TaskStore::open(
+            self.context.data_dir().join("tasks"),
+            crate::task_runs::StoreLimits::default(),
+            crate::task_runs::credential_redactor(Vec::new()),
+        )
+        .unwrap();
+        let crate::task_runs::Claim::Started(mut log) = tasks.claim(
+            "memory-digest",
+            crate::task_runs::RunSource::Manual,
+            None,
+            None,
+            "test",
+            crate::parity_clock::now_ms(),
+        ) else {
+            panic!("claim")
+        };
+        let status = crate::digest::run(
+            &self.context,
+            crate::tasks::task_def(crate::tasks::TaskId::MemoryDigest),
+            &mut log,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(status, crate::task_runs::Finish::Succeeded);
+        log.finish(status, crate::parity_clock::now_ms()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn capacity_revalidates_stale_material_before_refusing_the_required_prompt() {
+    fit_after_withdrawal(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn capacity_live_shrink_rechecks_withdrawn_material_before_refusal() {
+    fit_after_withdrawal(true).await;
+}
+
+async fn fit_after_withdrawal(shrink_after_fit: bool) {
+    use crate::prompt::BRIEFING_RETRIEVAL_TEXT as rule;
+
+    let mut rig = rig(
+        "stale-material-capacity",
+        projection_window(),
+        |_| unreachable!(),
+    )
+    .await;
+    rig.mimic();
+    rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["不能"]);
+    std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+
+    let prefix = "【简报 revision=fixture generation=0】\n";
+    let tail = "普通正文不能删去。";
+    let project = |material: &str| {
+        let start = prefix.len();
+        let end = start + material.len();
+        RenderedProjection::tracked(
+            format!("{prefix}{material}{rule}{tail}"),
+            vec![(end, end + rule.len())],
+            (start != end).then_some((start, end)),
+        )
+    };
+
+    let expected = rig
+        .deliver_projection("required-only", project(""), None, &[], "fixture")
+        .await;
+    assert_eq!(expected, format!("{prefix}{rule}普通正文【已隐藏】删去。"));
+    let required_input = rig.events("model_attempt_started")[0]["estimatedInputTokens"]
+        .as_u64()
+        .unwrap();
+    rig.reset(false);
+    // Set the shared limit to exactly what the unchanged required body needs.
+    // The same request with the recalled block intact cannot fit this route.
+    let mut narrow = rig.cfg.clone();
+    narrow["harness"]["contextTokens"]["fake-chat"] =
+        json!(required_input + u64::from(routes::DEFAULT_MAX_OUTPUT_TOKENS));
+    let file = rig.root.join("config/config.json");
+    if shrink_after_fit {
+        BEFORE_MODEL_SUBMISSION.set(Some(Box::new(move || {
+            std::fs::write(file, narrow.to_string()).unwrap();
+        })));
+    } else {
+        rig.cfg = narrow;
+        std::fs::write(file, rig.cfg.to_string()).unwrap();
+    }
+
+    let (material, ids, incarnation) = {
+        let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+        let reader = store.for_reader(OWNER);
+        let id = reader
+            .write(&crate::memory::NewMemory {
+                owner_type: "session",
+                scope: Some("private"),
+                kind: "fact",
+                subject: None,
+                content: "withdrawn ridge",
+                tags: None,
+                source: "fixture",
+                importance: 0.8,
+            })
+            .unwrap()
+            .id;
+        let rows = reader
+            .visible_hits_by_ids(&[id], crate::prompt::now_ms())
+            .unwrap();
+        let items = crate::prompt::format_recall_items(&rows, &rig.cfg);
+        let (block, ids) =
+            crate::prompt::render_recall_block(&rows, &items, 1, 1_000, (1, &[]), false, &rig.cfg);
+        assert_eq!(ids, [id]);
+        assert!(block.contains("withdrawn ridge"));
+        assert_eq!(
+            store
+                .conn()
+                .execute("UPDATE memory SET archived=1 WHERE id=?1", [id])
+                .unwrap(),
+            1
+        );
+        (block, ids, store.incarnation().unwrap())
+    };
+
+    let sent = rig
+        .deliver_projection("withdrawn", project(&material), None, &ids, &incarnation)
+        .await;
+    assert_eq!(sent, expected);
+    assert_eq!(
+        rig.events("model_attempt_started").last().unwrap()["estimatedInputTokens"],
+        required_input
+    );
+    for kind in ["wake_briefing_submitted", "wake_briefing_confirmed"] {
+        let receipts = rig.events(kind);
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts.last().unwrap()["recalled"], json!([]), "{kind}");
+    }
 }

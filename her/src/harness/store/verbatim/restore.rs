@@ -144,6 +144,7 @@ impl Boundary {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| STORAGE_ERROR)?;
+        super::super::extraction::invalidate(&tx, None).map_err(|_| STORAGE_ERROR)?;
         for (key, floor) in self.floors {
             tx.execute(
                 "INSERT INTO verbatim_state(conversation,high_water,uncaptured_through,reply_epoch)
@@ -154,6 +155,22 @@ impl Boundary {
             )
             .map_err(|_| STORAGE_ERROR)?;
             if self.receipts.is_some() {
+                // Forward restore can intentionally restore text. A live Clear
+                // still bars learning from the discarded originals.
+                let cleared:i64=tx.query_row("SELECT coalesce((SELECT cleared_through FROM prior_history.verbatim_state WHERE conversation=?1),0)",
+                    [&key],|row|row.get(0)).map_err(|_| STORAGE_ERROR)?;
+                let excluded:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM prior_history.sqlite_schema WHERE type='table' AND name='digest_excluded')",
+                    [],|row|row.get(0)).map_err(|_| STORAGE_ERROR)?;
+                if cleared > 0 || excluded {
+                    tx.execute_batch("CREATE TABLE IF NOT EXISTS digest_excluded(
+                        conversation TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(conversation,seq)) WITHOUT ROWID").map_err(|_| STORAGE_ERROR)?;
+                    tx.execute("INSERT OR IGNORE INTO digest_excluded SELECT conversation,seq FROM verbatim_messages WHERE conversation=?1 AND seq<=?2",
+                        params![key,cleared]).map_err(|_|STORAGE_ERROR)?;
+                    if excluded {
+                        tx.execute("INSERT OR IGNORE INTO digest_excluded SELECT conversation,seq FROM prior_history.digest_excluded WHERE conversation=?1",
+                            [&key]).map_err(|_|STORAGE_ERROR)?;
+                    }
+                }
                 tx.execute(
                     "INSERT INTO verbatim_receipts(conversation,identity,transport,seq,source)
                      SELECT conversation,identity,transport,0,'' FROM prior_history.verbatim_receipts

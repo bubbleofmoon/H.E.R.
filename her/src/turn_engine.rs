@@ -1574,17 +1574,19 @@ impl TurnEngine {
         }
     }
 
-    async fn observation_wait_turn_blocking(&self, key: &str) -> Option<String> {
+    async fn observed_at_cap_blocking(&self, active: &ActiveTurn, turn: &str) -> bool {
         let context = self.context.clone();
-        let key = key.to_string();
+        let key = active.key.clone();
+        let budget = active.reserved2_budget;
+        let turn = turn.to_owned();
         tokio::task::spawn_blocking(move || {
-            crate::social_state::observation_wait_turn(&context, &key)
-                .ok()
-                .flatten()
+            crate::social_state::observation_at_cap(&context, &key, &turn, budget)
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_else(|error| {
+            crate::safe_eprintln!("[wait] observation deadline check failed: {error}");
+            false
+        })
     }
 
     async fn check_turn_cap_blocking(
@@ -2256,14 +2258,16 @@ impl TurnEngine {
             Ok(false) => {}
         }
 
-        let (route, harness) = {
+        let (route, harness, mut capacity_wait) = {
             let context = self.context.clone();
             let config = cfg.clone();
             let conv_key = key.clone();
+            let queued = std::time::Instant::now();
             match tokio::task::spawn_blocking(move || {
+                let waited = queued.elapsed();
                 let route = ModelRoute::for_conversation(&context, &config, &conv_key)?;
                 let harness = Harness::open(&context)?;
-                Ok::<_, String>((route, harness))
+                Ok::<_, String>((route, harness, waited))
             })
             .await
             {
@@ -2304,6 +2308,7 @@ impl TurnEngine {
         let memory_store = crate::harness::TurnMemoryStore::new();
         let mut delivery = crate::harness::TurnDelivery {
             recorder: Some(recorder.clone()),
+            inbound_learning_revision: active.admission.as_ref().and_then(|a| a.learning_revision),
             reserved2_budget: active.reserved2_budget,
             memory_store: Some(memory_store.clone()),
             wake_reason: (active.mode == Mode::Mimic).then(|| active.reason.clone()),
@@ -2349,7 +2354,7 @@ impl TurnEngine {
                     .lines()
                     .find(|line| line.starts_with("【你的身份】"))
                     .map(str::to_string);
-                let (wake, record) = crate::briefing::assemble_runtime_wake(
+                let (wake, record, waited) = crate::briefing::assemble_runtime_wake(
                     crate::briefing::MimicWake {
                         context,
                         cfg: config,
@@ -2365,6 +2370,7 @@ impl TurnEngine {
                     wake_started,
                 )
                 .await?;
+                capacity_wait += waited;
                 active.carried_messages.clear();
                 crate::model_failure::merge_refs(
                     &mut active.carried_messages,
@@ -2731,11 +2737,7 @@ impl TurnEngine {
                         match self.check_turn_cap_blocking(active).await {
                             Ok(false) => continue,
                             Ok(true) => {
-                                if self
-                                    .observation_wait_turn_blocking(&key)
-                                    .await
-                                    .as_deref()
-                                    == Some(recorder.id.as_str())
+                                if self.observed_at_cap_blocking(active, &recorder.id).await
                                 {
                                     turn.mark_observation_sleep();
                                 }
@@ -2782,7 +2784,7 @@ impl TurnEngine {
         };
 
         let model = turn.model();
-        let facts = Facts::of_harness(
+        let mut facts = Facts::of_harness(
             &status,
             invalidated,
             attempt,
@@ -2791,6 +2793,7 @@ impl TurnEngine {
             turn_ms,
             begun.elapsed().as_millis() as i64,
         );
+        facts.segments = turn.timing(begun, capacity_wait);
         self.record_facts(&key, Some(&recorder.id), &facts);
 
         let result = if let Some(reason) = settled_cap {
@@ -3197,11 +3200,7 @@ impl TurnEngine {
         if capped || invalidated || cancelled_externally {
             let observation = capped
                 && (matches!(turn.result, ScriptResult::ObservationSleep)
-                    || self
-                        .observation_wait_turn_blocking(&active.key)
-                        .await
-                        .as_deref()
-                        == Some(recorder.id.as_str()));
+                    || self.observed_at_cap_blocking(active, &recorder.id).await);
             if observation {
                 let facts = Facts {
                     ok: true,

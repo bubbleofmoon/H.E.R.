@@ -1507,6 +1507,8 @@ impl RuntimeContext {
         Ok(config)
     }
 
+    /// Apply the effective policy to an already overlaid document. Admission
+    /// passes the mode whose exact stamp it rechecks under the social gate.
     pub(crate) fn normalized_in_mode(
         &self,
         raw: &Value,

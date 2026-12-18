@@ -1,17 +1,15 @@
 //! Four-criterion write-path hygiene verification for `Checking digest`.
 //!
-//! 1. Verbatim history grounding (`batch_messages` or `evidence::lookup_message_text`).
+//! 1. Only evidence actually shown in this request grounds a new observation.
 //! 2. `Fact` / `owner_fact` provenance fidelity (digest outputs are strictly `Inference`).
 //! 3. Explicit conversation and `[iff ...]` scope boundaries.
 //! 4. Clean supersession of stale, contradicted, or unsupported `Inference` assertions.
 
-use super::evidence::{self, EvidenceMessage, MessageLookup};
+use super::evidence::EvidenceMessage;
 use crate::memory::{
     ActiveMemoryRecord, CardEvidenceInput, DigestMemorySupersession, EventSourceLink,
     ImpressionCardEvidence,
 };
-use crate::runtime::RuntimeContext;
-use serde_json::Value;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone)]
@@ -126,81 +124,38 @@ pub(super) fn conv_scope_kind(key: &str) -> &'static str {
     }
 }
 
-/// Criterion 1: verify `(seq, quote)` against `batch_messages`, optional existing card evidence
-/// in the same conversation, or `evidence::lookup_message_text` (`Found` only).
-pub(super) fn verify_quote_in_history(
-    context: &RuntimeContext,
-    cfg: &Value,
-    key: &str,
+/// Existing card text and undelivered originals are never fresh evidence.
+fn verify_quote_in_history(
     batch_messages: &[EvidenceMessage],
-    existing_verified_inference: &[ImpressionCardEvidence],
     seq: i64,
     quote: &str,
 ) -> Option<GroundedQuote> {
-    let q_trimmed = quote.trim();
-    if seq <= 0 || q_trimmed.is_empty() {
+    let quote = quote.trim();
+    let msg = batch_messages.iter().find(|m| m.seq == seq)?;
+    if super::evidence::quoted_context(&msg.raw_text) {
         return None;
     }
-    if let Some(msg) = batch_messages.iter().find(|m| m.seq == seq) {
-        if msg.raw_text.contains(q_trimmed) {
-            return Some(GroundedQuote {
-                seq,
-                quote: q_trimmed.to_string(),
-                time_ms: msg.time_ms,
-                message_id: msg.message_id.clone(),
-                person_id: Some(msg.person_id.clone()),
-            });
-        }
-        return None;
-    }
-    if let Some(ev) = existing_verified_inference
-        .iter()
-        .find(|e| e.conversation == key && e.message_seq == Some(seq))
+    if seq <= 0 || !crate::harness::history::anchor::visible(quote) || !msg.raw_text.contains(quote)
     {
-        if ev.quote.contains(q_trimmed) {
-            return Some(GroundedQuote {
-                seq,
-                quote: q_trimmed.to_string(),
-                time_ms: None,
-                message_id: None,
-                person_id: None,
-            });
-        }
+        return None;
     }
-    if let Ok(MessageLookup::Found(text)) = evidence::lookup_message_text(context, cfg, key, seq) {
-        if text.contains(q_trimmed) {
-            return Some(GroundedQuote {
-                seq,
-                quote: q_trimmed.to_string(),
-                time_ms: None,
-                message_id: None,
-                person_id: None,
-            });
-        }
-    }
-    None
+    Some(GroundedQuote {
+        seq,
+        quote: quote.to_owned(),
+        time_ms: msg.time_ms,
+        message_id: msg.message_id.clone(),
+        person_id: Some(msg.person_id.clone()),
+    })
 }
 
 fn verify_any_seq_quote(
-    context: &RuntimeContext,
-    cfg: &Value,
-    key: &str,
     batch_messages: &[EvidenceMessage],
     seqs: &[i64],
     quote: Option<&str>,
 ) -> Option<GroundedQuote> {
-    let q = quote?.trim();
-    if q.is_empty() || seqs.is_empty() {
-        return None;
-    }
-    for &seq in seqs {
-        if let Some(grounded) =
-            verify_quote_in_history(context, cfg, key, batch_messages, &[], seq, q)
-        {
-            return Some(grounded);
-        }
-    }
-    None
+    let quote = quote?;
+    seqs.iter()
+        .find_map(|&seq| verify_quote_in_history(batch_messages, seq, quote))
 }
 
 /// Criterion 3: validate explicit scope / conversation / `[iff ...]` boundaries against `conv_key`
@@ -456,8 +411,6 @@ pub(super) fn lines_contradict_or_supersede(old: &str, new: &str) -> bool {
 /// Verify and filter parsed general memories through all 4 hygiene criteria, returning the
 /// surviving `Inference` memories and non-`Fact` memory IDs to supersede atomically.
 pub(super) fn verify_memories(
-    context: &RuntimeContext,
-    cfg: &Value,
     key: &str,
     batch_messages: &[EvidenceMessage],
     existing_memories: &[ActiveMemoryRecord],
@@ -469,9 +422,6 @@ pub(super) fn verify_memories(
     for mem in parsed_memories {
         // Criterion 1: require verified source seq + verbatim quote.
         if verify_any_seq_quote(
-            context,
-            cfg,
-            key,
             batch_messages,
             &mem.source_seqs,
             mem.quote.as_deref(),
@@ -547,13 +497,10 @@ pub(super) fn verify_memories(
 /// preserving Criterion 2 (`owner_fact == true` unconditionally kept, new digest evidence strictly
 /// `owner_fact = false`).
 pub(super) fn verify_card_evidence(
-    context: &RuntimeContext,
-    cfg: &Value,
     key: &str,
     conv_scope: &str,
     batch_messages: &[EvidenceMessage],
     existing_owner_facts: &[ImpressionCardEvidence],
-    existing_verified_inference: &[ImpressionCardEvidence],
     parsed_evidence: &[ParsedCardEvidence],
 ) -> VerifiedCardEvidenceBatch {
     let mut evidence_out = Vec::new();
@@ -583,11 +530,7 @@ pub(super) fn verify_card_evidence(
             continue;
         }
         let Some(grounded) = verify_quote_in_history(
-            context,
-            cfg,
-            key,
             batch_messages,
-            existing_verified_inference,
             ev.seq,
             &ev.quote,
         ) else {
@@ -693,8 +636,6 @@ pub(super) fn collect_superseded_card_evidence_ids(
 /// grounding, `Fact`/`owner_fact` non-contradiction, scope boundaries, and returning
 /// `supersedes` targets for stale `Inference` cleanup).
 pub(super) fn verify_card_note(
-    context: &RuntimeContext,
-    cfg: &Value,
     key: &str,
     conv_scope: &str,
     batch_messages: &[EvidenceMessage],
@@ -704,9 +645,6 @@ pub(super) fn verify_card_note(
 ) -> Option<(VerifiedMemory, Vec<String>)> {
     // Criterion 1: ALWAYS require verified source seq + verbatim quote for card.notes.
     verify_any_seq_quote(
-        context,
-        cfg,
-        key,
         batch_messages,
         &note.source_seqs,
         note.quote.as_deref(),
@@ -751,8 +689,6 @@ pub(super) fn conflicts_with_fact_or_owner_fact(
 /// Criterion 1 & 3 for dated events: require verified `source_seqs` + verbatim `quote` and valid
 /// scope; never emit unquoted `EventSourceLink { quote: None }`.
 pub(super) fn verify_event_sources(
-    context: &RuntimeContext,
-    cfg: &Value,
     key: &str,
     batch_messages: &[EvidenceMessage],
     ev: &ParsedEvent,
@@ -775,11 +711,7 @@ pub(super) fn verify_event_sources(
             continue;
         }
         let Some(grounded) = verify_quote_in_history(
-            context,
-            cfg,
-            key,
             batch_messages,
-            &[],
             seq,
             quote_trimmed,
         ) else {

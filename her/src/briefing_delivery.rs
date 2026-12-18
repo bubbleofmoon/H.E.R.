@@ -325,7 +325,8 @@ mod tests {
     }
 
     #[test]
-    fn a_compaction_or_persona_switch_starts_the_next_generation_with_a_full_briefing_and_no_held_recall() {
+    fn identity_loss_or_persona_switch_starts_the_next_generation_with_a_full_briefing_and_no_held_recall(
+    ) {
         let mut record = fresh("sid", "epoch");
         prepare(&mut record, "rpc-1", &[("identity", "h1")], &[7]);
         assert!(delivered(&mut record, "rpc-1", 1));

@@ -174,6 +174,24 @@ function validateRouteList(item: SettingItemView, draftValue: unknown): string |
     if (typeof record.model !== 'string' || !isValidModelId(record.model)) {
       return `第 ${index} 条路由的 model 必须为 1–${MODEL_ID_MAX_CHARS} 个非控制字符`;
     }
+    if (record.protocol != null && record.protocol !== 'chat_completions' && record.protocol !== 'responses') {
+      return '第 ' + index + ' 条路由的 protocol 必须是 chat_completions 或 responses';
+    }
+    if (record.search != null && record.search !== 'native' && record.search !== 'managed' && record.search !== 'off') {
+      return '第 ' + index + ' 条路由的 search 必须是 native、managed 或 off';
+    }
+    if (record.search === 'native' && record.protocol !== 'responses') {
+      return '第 ' + index + ' 条路由的 Native 检索需要 Responses 协议';
+    }
+    if (
+      record.maxInputTokens != null &&
+      (typeof record.maxInputTokens !== 'number' ||
+        !Number.isInteger(record.maxInputTokens) ||
+        record.maxInputTokens < 1 ||
+        record.maxInputTokens > 10_000_000)
+    ) {
+      return '第 ' + index + ' 条路由的 maxInputTokens 必须是 1 到 10,000,000 的整数';
+    }
     if (record.reasoningEffort !== undefined && record.reasoningEffort !== null) {
       if (
         typeof record.reasoningEffort !== 'string' ||

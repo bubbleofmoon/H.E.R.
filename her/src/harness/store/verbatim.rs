@@ -65,13 +65,14 @@ pub(crate) fn projection_floor(conv: &Conversation) -> i64 {
 /// Load potentially blocking credential stores before entering the social gate. Missing
 /// optional files are valid, but an unreadable or malformed source cannot be treated as empty.
 pub(crate) struct Credentials {
+    no_learning: bool,
     known: Vec<String>,
     retired: Vec<(usize, String)>,
 }
 
 impl Credentials {
     pub(crate) fn load(context: &RuntimeContext) -> Result<Self, String> {
-        Self::load_with_material(context, None, None)
+        Self::load_with_material(context, None, None, None, false)
     }
 
     /// Deadline-bounded variant of [`Credentials::load`] using `route_redaction_material_within`.
@@ -80,22 +81,65 @@ impl Credentials {
         deadline: std::time::Instant,
         social: Option<&crate::conversation_state::SocialDocument>,
     ) -> Result<Self, String> {
-        Self::load_with_material(&context.without_read_retries(), Some(deadline), social)
+        Self::load_with_material(
+            &context.without_read_retries(),
+            Some(deadline),
+            social,
+            None,
+            false,
+        )
+    }
+
+    pub(crate) fn admission(
+        context: &RuntimeContext,
+        key: &str,
+        mode: crate::config::Mode,
+        raw: &Value,
+        deadline: std::time::Instant,
+        captured: Option<i64>,
+    ) -> Result<(Self, Option<i64>), String> {
+        let cfg = context.normalized_in_mode(raw, Some(mode))?;
+        let grant = match captured {
+            Some(revision) => match crate::social_state::learning_revision_within(context, &cfg, key, deadline) {
+                Ok(current) => current.filter(|current| *current == revision),
+                Err(error) => {
+                    crate::safe_println!("[her] {key} inbound learning grant unavailable: {error}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let credentials = Self::load_with_material(
+            &context.without_read_retries(),
+            Some(deadline),
+            None,
+            Some(raw),
+            grant.is_none(),
+        )?;
+        Ok((credentials, grant))
     }
 
     fn load_with_material(
         context: &RuntimeContext,
         deadline: Option<std::time::Instant>,
         social: Option<&crate::conversation_state::SocialDocument>,
+        raw: Option<&Value>,
+        no_learning: bool,
     ) -> Result<Self, String> {
         if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
             return Err("wake briefing read budget expired".to_string());
         }
-        let cfg = match deadline {
-            Some(dl) => context.load_config_document_within(dl),
-            None => context.load_config_document(),
-        }
-        .map_err(|_| STORAGE_ERROR)?;
+        let loaded_cfg;
+        let cfg = if let Some(raw) = raw {
+            raw
+        } else {
+            loaded_cfg = match deadline {
+                Some(dl) => context.load_config_document_within(dl),
+                None => context.load_config_document(),
+            }
+            .map_err(|_| STORAGE_ERROR)?;
+            &loaded_cfg
+        };
         if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
             return Err("wake briefing read budget expired".to_string());
         }
@@ -129,7 +173,8 @@ impl Credentials {
             secrets.push(configured.trim().to_owned());
         }
         Ok(Self {
-            known: crate::model_view::runtime_secrets(&cfg, secrets),
+            no_learning,
+            known: crate::model_view::runtime_secrets(cfg, secrets),
             retired,
         })
     }
@@ -319,7 +364,10 @@ pub(crate) fn reply(
     ).optional().map_err(|_|(503,STORAGE_ERROR.into()))
 }
 
-fn epochs(context: &RuntimeContext, key: &str) -> Result<Option<(String, String)>, String> {
+pub(super) fn epochs(
+    context: &RuntimeContext,
+    key: &str,
+) -> Result<Option<(String, String)>, String> {
     let Some(conn) = Receipts::open(context)?.0 else {
         return Ok(None);
     };
@@ -330,6 +378,12 @@ fn epochs(context: &RuntimeContext, key: &str) -> Result<Option<(String, String)
     )
     .optional()
     .map_err(|_| STORAGE_ERROR.to_string())
+}
+
+/// Presence of a scope is sticky across prune and Clear. Never fall back to
+/// a legacy projection merely because its last original is gone.
+pub(crate) fn has_scope(context: &RuntimeContext, key: &str) -> Result<bool, String> {
+    Ok(epochs(context, key)?.is_some())
 }
 
 pub(crate) fn has_transcript(context: &RuntimeContext, key: &str) -> Result<bool, String> {
@@ -414,6 +468,7 @@ pub(crate) fn reset_in_tx(
     floor: i64,
     clear: Option<(&str, &[String])>,
 ) -> rusqlite::Result<()> {
+    super::extraction::invalidate(tx, Some(key))?;
     tx.execute(
         "INSERT INTO verbatim_state(conversation,high_water,uncaptured_through,reset_through)
          VALUES(?1,?2,?2,?2) ON CONFLICT(conversation) DO UPDATE SET
@@ -446,6 +501,7 @@ pub(crate) fn global_reset_in_tx(
     tx: &Transaction<'_>,
     floors: &std::collections::BTreeMap<String, i64>,
 ) -> rusqlite::Result<()> {
+    super::extraction::invalidate(tx, None)?;
     for (key, &floor) in floors {
         tx.execute(
             "INSERT INTO verbatim_state(conversation,high_water,uncaptured_through,reset_through)
@@ -481,8 +537,25 @@ pub(crate) fn record(
     };
     let terms = her_memory::segment(safe.text).join(" ");
     write(context, |tx| {
-        insert(tx, key, floor, &safe, transport.map(fingerprint), &terms)
+        let seq = insert(tx, key, floor, &safe, transport.map(fingerprint), &terms)?;
+        if credentials.no_learning {
+            if let Some(position) = seq {
+                exclude(tx, key, position)?;
+            }
+        }
+        Ok(seq)
     })
+}
+
+/// A later permission change cannot turn a previously temporary message into evidence.
+pub(super) fn exclude(tx: &Transaction<'_>, key: &str, seq: i64) -> rusqlite::Result<()> {
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS digest_excluded(
+        conversation TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(conversation,seq)) WITHOUT ROWID")?;
+    tx.execute(
+        "INSERT INTO digest_excluded VALUES(?1,?2) ON CONFLICT DO NOTHING",
+        params![key, seq],
+    )?;
+    Ok(())
 }
 
 fn insert(

@@ -149,9 +149,37 @@ fn access_change(
     crate::config_tx::commit_access_setting_change(context, authority, change, commit)
 }
 
+/// A revision is an opaque identifier from the checked settings view.
+fn expected_revision(fields: &Map<String, Value>) -> Result<Option<&str>, (u16, String)> {
+    match fields.get("expectedRevision") {
+        None => Ok(None),
+        Some(Value::String(value))
+            if value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
+        {
+            Ok(Some(value.as_str()))
+        }
+        Some(_) => Err((
+            400,
+            "expectedRevision must be a settings edit revision".to_string(),
+        )),
+    }
+}
+
 fn set(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let context = caller.context();
-    let fields = body_fields(body, &["setting", "value", "confirm", "expectedEndpoint"])?;
+    let fields = body_fields(
+        body,
+        &[
+            "setting",
+            "value",
+            "confirm",
+            "expectedEndpoint",
+            "expectedRevision",
+        ],
+    )?;
     let setting = setting_field(&fields)?;
     let value = fields.get("value").ok_or((400, "value is required".to_string()))?;
     let expected_endpoint = match fields.get("expectedEndpoint") {
@@ -166,17 +194,21 @@ fn set(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
             return Err((400, "expectedEndpoint must be a string".to_string()));
         }
     };
+    let revision = expected_revision(&fields)?;
     let found = crate::settings::find(setting);
     confirmed(&fields, found)?;
     let removed_decision_route = std::cell::RefCell::new(None);
     let commit = || -> Result<Value, (u16, String)> {
-        let mut applied = crate::settings::apply_checked_endpoint(
+        let mut applied = crate::settings::apply_checked(
             context,
             setting,
             value,
             "administrator",
             "console",
-            expected_endpoint,
+            crate::settings::WriteChecks {
+                endpoint: expected_endpoint,
+                revision,
+            },
         )?;
         *removed_decision_route.borrow_mut() = applied.removed_decision_route.take();
         Ok(applied_reply(setting, applied))
@@ -231,13 +263,18 @@ fn schedule(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)>
 /// `{"setting": <registry key>}`, plus `"confirm": true` for a security setting: stores the setting's default.
 fn reset(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let context = caller.context();
-    let fields = body_fields(body, &["setting", "confirm"])?;
+    let fields = body_fields(body, &["setting", "confirm", "expectedRevision"])?;
     let setting = setting_field(&fields)?;
+    let revision = expected_revision(&fields)?;
     let found = crate::settings::find(setting);
     confirmed(&fields, found)?;
     let removed_decision_route = std::cell::RefCell::new(None);
     let commit = || -> Result<Value, (u16, String)> {
-        let mut applied = crate::settings::reset(context, setting, "administrator")?;
+        let mut applied = if revision.is_some() {
+            crate::settings::reset_checked(context, setting, "administrator", revision)
+        } else {
+            crate::settings::reset(context, setting, "administrator")
+        }?;
         *removed_decision_route.borrow_mut() = applied.removed_decision_route.take();
         Ok(applied_reply(setting, applied))
     };
@@ -326,7 +363,11 @@ fn history(context: &RuntimeContext, query: &HashMap<String, String>) -> Result<
 }
 
 fn failure(status: u16, message: &str) -> (u16, &'static str, String) {
-    (status, JSON_TYPE, json!({"ok": false, "error": message}).to_string())
+    let mut body = json!({"ok": false, "error": message});
+    if status == 409 && message == crate::settings::REVISION_CONFLICT {
+        body["code"] = json!("settingsRevisionConflict");
+    }
+    (status, JSON_TYPE, body.to_string())
 }
 
 #[cfg(test)]

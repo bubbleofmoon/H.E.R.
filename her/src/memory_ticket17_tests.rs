@@ -179,6 +179,9 @@ fn ticket17_frozen_js_history_retrieval_and_acl_oracle_through_http() {
     context.write_atomic(RuntimeArea::Data, "social-v2.json", br#"{"conversations":{"group:101":{"agentToken":"group-token"},"private:202":{"agentToken":"private-token"},"private:7001":{"agentToken":"owner-token"}}}"#).unwrap();
     let conn = initialize_fixture_memory_database(&context);
     conn.execute_batch(oracle["sql"].as_str().unwrap()).unwrap();
+    // This oracle checks normal, counted search. Initialize the tagged store
+    // before serving requests. The migration fixture covers legacy reads.
+    let conn = her_memory::prepare_connection(conn).unwrap();
     drop(conn);
     for segment in oracle["segments"].as_array().unwrap() {
         assert_eq!(
@@ -1289,4 +1292,47 @@ fn hybrid_preview_prefers_a_match_ranked_by_both_channels() {
         2,
         "Wave 1 two-tier RRF suppresses disjoint dense-only items on sparse-overlap queries: {matches:?}"
     );
+}
+
+#[test]
+fn extraction_model_memory_write_cannot_borrow_the_explicit_console_maintenance_grant() {
+    let (root, context) = fixture_runtime("temporary scoped writes", "fixture-console-token-17");
+    let path = root.0.join("config/config.json");
+    let mut cfg: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cfg["memory"]["temporary"] = json!(true);
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    context
+        .write_atomic(
+            RuntimeArea::Data,
+            "social-v2.json",
+            br#"{"conversations":{"private:7001":{"agentToken":"owner-token"}}}"#,
+        )
+        .unwrap();
+    let context = RuntimeContext::from_root(&root.0).unwrap();
+    let args =
+        json!({"key":"private:7001","token":"owner-token","kind":"event","content":"private note"});
+    let blocked = crate::memory_actions::tool_action_with_status(&context, "write", &args);
+    assert_eq!(
+        blocked.unwrap_err().0,
+        403,
+        "unbound tool dispatch must recheck the actual scope"
+    );
+    assert!(crate::memory_actions::prepare_tool_action(&context, "write", &args, |_, _, _| Ok(())).is_err());
+    let (port, server) = start_http_fixture(context.clone(), 1);
+    let (status, body) = http_json_with_agent(
+        port,
+        "POST",
+        "/api/memory/write",
+        "fixture-console-token-17",
+        Some("owner-token"),
+        Some(&json!({"key":"private:7001","content":"explicit maintenance"}).to_string()),
+    );
+    server.join().unwrap();
+    assert_eq!(status, 200, "{body}");
+    let store = crate::memory::open_store(&context, &context.load_config().unwrap()).unwrap();
+    let reader = store.for_reader("private:7001");
+    let memories = reader.active_memories_for_hygiene().unwrap();
+    assert_eq!(memories.len(), 1);
+    assert_eq!(memories[0].content, "explicit maintenance");
+    assert!(reader.dated_events(None, 10).unwrap().is_empty());
 }

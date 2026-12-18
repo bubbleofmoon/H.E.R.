@@ -1,10 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
+import type { SettingItemView } from '../api/client';
 import { useConsole } from '../stores/consoleStore';
-import { formatAppliesLabel, formatErrorMessage } from '../utils/format';
+import { formatAppliesLabel } from '../utils/format';
 import {
   MODEL_CREDENTIAL_KEYS,
   MODEL_ENDPOINT_KEY,
+  formatSettingWriteError,
+  requireCurrentSetting,
   isSettingDraftDirty,
   localizeSettingItem,
   parseSettingDraftForSave,
@@ -36,6 +39,8 @@ export const InspectorDrawer: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const prevSettingKeyRef = useRef<string | null>(null);
   const draftRevRef = useRef(0);
+  const draftBaselineRef = useRef<SettingItemView | null>(null);
+  const draftEndpointRef = useRef<string | undefined>(undefined);
 
   const rawSettingItem =
     inspector?.kind === 'setting'
@@ -58,12 +63,25 @@ export const InspectorDrawer: React.FC = () => {
     }
     if (prevSettingKeyRef.current !== inspector.key) {
       prevSettingKeyRef.current = inspector.key;
+      draftBaselineRef.current = null;
+      draftEndpointRef.current = undefined;
       draftRevRef.current += 1;
       setDraftValue(undefined);
     }
   }, [inspector]);
 
   const handleDraftChange = (next: unknown) => {
+    if (settingItem && isSettingDraftDirty(settingItem, next)) {
+      if (!draftBaselineRef.current) {
+        draftBaselineRef.current = settingItem;
+        if (MODEL_CREDENTIAL_KEYS.has(settingItem.key)) {
+          draftEndpointRef.current = resolveActiveModelEndpoint(settings);
+        }
+      }
+    } else {
+      draftBaselineRef.current = null;
+      draftEndpointRef.current = undefined;
+    }
     draftRevRef.current += 1;
     setDraftValue(next);
   };
@@ -78,11 +96,12 @@ export const InspectorDrawer: React.FC = () => {
       return;
     }
     const saveRev = draftRevRef.current;
+    const baseline = draftBaselineRef.current ?? settingItem;
     let expectedEndpoint: string | undefined;
     if (MODEL_CREDENTIAL_KEYS.has(settingItem.key)) {
-      const resolvedEndpoint = resolveActiveModelEndpoint(settings) ?? null;
-      if (!resolvedEndpoint) {
-        pushToast('当前模型接口地址不可用，请刷新后再保存密钥', 'warn');
+      const resolvedEndpoint = draftEndpointRef.current;
+      if (!resolvedEndpoint || resolvedEndpoint !== resolveActiveModelEndpoint(settings)) {
+        pushToast('模型接口地址已更改或不可用。密钥草稿已保留，请核对接口地址。', 'warn');
         return;
       }
       expectedEndpoint = resolvedEndpoint;
@@ -93,19 +112,23 @@ export const InspectorDrawer: React.FC = () => {
     const executeSave = async (confirm: boolean) => {
       setBusy(true);
       try {
+        await requireCurrentSetting(baseline);
+        if (draftRevRef.current !== saveRev) return;
         if (isClearedEndpoint) {
-          await resetSetting(settingItem.key, confirm);
+          await resetSetting(settingItem.key, confirm, baseline.editRevision);
         } else {
-          await saveSetting(settingItem.key, parsedValue, confirm, expectedEndpoint);
+          await saveSetting(settingItem.key, parsedValue, confirm, expectedEndpoint, baseline.editRevision);
         }
         if (draftRevRef.current === saveRev) {
+          draftBaselineRef.current = null;
+          draftEndpointRef.current = undefined;
           setDraftValue(undefined);
         }
       } catch (err) {
         if (confirm) {
-          throw new Error(formatErrorMessage(err, '保存设置失败'));
+          throw new Error(formatSettingWriteError(settingItem, err, '保存设置失败'));
         }
-        pushToast(err instanceof Error ? err.message : '保存设置失败', 'danger');
+        pushToast(formatSettingWriteError(settingItem, err, '保存设置失败'), 'danger');
       } finally {
         setBusy(false);
       }
@@ -151,18 +174,23 @@ export const InspectorDrawer: React.FC = () => {
   const handleResetSetting = async () => {
     if (!settingItem) return;
     const resetRev = draftRevRef.current;
+    const baseline = draftBaselineRef.current ?? settingItem;
     const executeReset = async (confirm: boolean) => {
       setBusy(true);
       try {
-        await resetSetting(settingItem.key, confirm);
+        await requireCurrentSetting(baseline);
+        if (draftRevRef.current !== resetRev) return;
+        await resetSetting(settingItem.key, confirm, baseline.editRevision);
         if (draftRevRef.current === resetRev) {
+          draftBaselineRef.current = null;
+          draftEndpointRef.current = undefined;
           setDraftValue(undefined);
         }
       } catch (err) {
         if (confirm) {
-          throw new Error(formatErrorMessage(err, '恢复默认值失败'));
+          throw new Error(formatSettingWriteError(settingItem, err, '恢复默认值失败'));
         }
-        pushToast(err instanceof Error ? err.message : '恢复默认值失败', 'danger');
+        pushToast(formatSettingWriteError(settingItem, err, '恢复默认值失败'), 'danger');
       } finally {
         setBusy(false);
       }

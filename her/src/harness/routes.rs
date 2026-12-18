@@ -10,7 +10,7 @@ use crate::run_record::{Component, Outcome, Trigger};
 use crate::runtime::RuntimeContext;
 use genai::{
     adapter::AdapterKind,
-    chat::{ChatMessage, ChatOptions, ChatRequest, ReasoningEffort, StopReason, Usage},
+    chat::{ChatOptions, ChatRequest, StopReason, Usage},
     resolver::{AuthData, Endpoint},
     Client, ModelIden, ModelSpec, ServiceTarget,
 };
@@ -23,7 +23,7 @@ use std::sync::{
     Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 /// The most routes one chain holds.
 pub(crate) const MAX_ROUTES: usize = 8;
@@ -45,13 +45,36 @@ pub(crate) const STICKY_FOR: Duration = Duration::from_secs(30 * 60);
 /// The refusal of a chain when the runtime configures no harness model at all (route health then reports nothing).
 pub(crate) const MODEL_NOT_CONFIGURED: &str = "harness model is not configured";
 
+/// Only the admitted route selects the protocol. A model name never changes it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Protocol {
+    #[default]
+    ChatCompletions,
+    Responses,
+}
+
+/// From narrowest to broadest. A local restriction can only lower a route's choice.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Search {
+    #[default]
+    Off,
+    Managed,
+    Native,
+}
+
 /// One route of the chain as configured; it holds no credential.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RouteSpec {
     pub id: String,
     pub model: String,
+    pub protocol: Protocol,
+    pub search: Option<Search>,
     /// The `reasoningEffort` keyword (`genai::chat::ReasoningEffort::from_keyword`); `None` sends no effort.
     pub effort: Option<String>,
+    /// An independent provider input limit. Otherwise input and output share the window.
+    pub max_input_tokens: Option<u64>,
     /// The output-token cap of one request on this route.
     pub max_output_tokens: u32,
     /// `retry429`: a first 429 on a request is retried on this route.
@@ -67,7 +90,10 @@ impl RouteSpec {
         Self {
             id: model.clone(),
             model,
+            protocol: Protocol::ChatCompletions,
+            search: None,
             effort: None,
+            max_input_tokens: None,
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             retry_429: true,
             pool: None,
@@ -83,6 +109,15 @@ impl RouteSpec {
             "maxOutputTokens": self.max_output_tokens,
             "retry429": self.retry_429,
         });
+        if let Some(input) = self.max_input_tokens {
+            out["maxInputTokens"] = Value::from(input);
+        }
+        if self.protocol != Protocol::ChatCompletions {
+            out["protocol"] = serde_json::json!(self.protocol);
+        }
+        if let Some(search) = self.search {
+            out["search"] = serde_json::json!(search);
+        }
         if let Some(pool) = &self.pool {
             out["pool"] = Value::String(pool.clone());
         }
@@ -90,26 +125,30 @@ impl RouteSpec {
     }
 
     fn signature(&self) -> String {
+        // Preserve the persisted fingerprint for unchanged Chat routes, including their quota pool.
+        let mut signature = format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            self.id,
+            self.model,
+            self.effort.as_deref().unwrap_or(""),
+            self.max_output_tokens,
+            self.retry_429
+        );
         if let Some(pool) = &self.pool {
-            format!(
-                "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
-                self.id,
-                self.model,
-                self.effort.as_deref().unwrap_or(""),
-                self.max_output_tokens,
-                self.retry_429,
-                pool
-            )
-        } else {
-            format!(
-                "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
-                self.id,
-                self.model,
-                self.effort.as_deref().unwrap_or(""),
-                self.max_output_tokens,
-                self.retry_429
-            )
+            signature.push('\u{1f}');
+            signature.push_str(pool);
         }
+        if self.protocol == Protocol::Responses {
+            signature.push_str("\u{1d}responses");
+        }
+        if let Some(search) = self.search {
+            signature.push('\u{1c}');
+            signature.push_str(&serde_json::json!(search).to_string());
+        }
+        if let Some(input) = self.max_input_tokens {
+            signature.push_str(&format!("\u{1d}{input}"));
+        }
+        signature
     }
 }
 
@@ -160,6 +199,19 @@ fn route_spec(entry: &Value) -> Result<RouteSpec, &'static str> {
         .and_then(|model| crate::settings::HARNESS_MODEL.normalize(model))
         .and_then(|model| model.as_str().map(str::to_string))
         .ok_or("model")?;
+    let protocol = match entry.get("protocol") {
+        None | Some(Value::Null) => Protocol::ChatCompletions,
+        Some(value @ Value::String(_)) => serde_json::from_value(value.clone()).map_err(|_| "protocol")?,
+        Some(_) => return Err("protocol"),
+    };
+    let search = match entry.get("search") {
+        None | Some(Value::Null) => None,
+        Some(value @ Value::String(_)) => Some(serde_json::from_value(value.clone()).map_err(|_| "search")?),
+        Some(_) => return Err("search"),
+    };
+    if search == Some(Search::Native) && protocol != Protocol::Responses {
+        return Err("native search requires responses");
+    }
     let effort = match entry.get("reasoningEffort") {
         None | Some(Value::Null) => None,
         Some(value) => Some(
@@ -169,6 +221,12 @@ fn route_spec(entry: &Value) -> Result<RouteSpec, &'static str> {
                 .ok_or("reasoningEffort")?
                 .to_string(),
         ),
+    };
+    let max_input_tokens = match entry.get("maxInputTokens") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_u64()
+            .filter(|n| (1..=super::budget::CONTEXT_TOKENS_MAX).contains(n))
+            .ok_or("maxInputTokens")?),
     };
     let max_output_tokens = match entry.get("maxOutputTokens") {
         None | Some(Value::Null) => DEFAULT_MAX_OUTPUT_TOKENS,
@@ -195,7 +253,10 @@ fn route_spec(entry: &Value) -> Result<RouteSpec, &'static str> {
     Ok(RouteSpec {
         id: id.to_string(),
         model,
+        protocol,
+        search,
         effort,
+        max_input_tokens,
         max_output_tokens,
         retry_429,
         pool,
@@ -255,6 +316,8 @@ pub(crate) enum Miss {
     Empty,
     /// The stream ended before its end event.
     Dropped,
+    /// Only a structured provider rejection before generation can shrink a request.
+    InputLength(super::budget::Size),
     /// Any other failure, by its class (`model_failure::Failure::class`).
     Failed { class: &'static str },
 }
@@ -267,6 +330,7 @@ impl Miss {
             Miss::RateLimited { .. } => "quota",
             Miss::Empty => "empty-response",
             Miss::Dropped => "network",
+            Miss::InputLength(_) => "input-length",
             Miss::Failed { class } => class,
         }
     }
@@ -285,14 +349,15 @@ pub(crate) struct Situation {
     pub empty_answers: u32,
     /// The turn's one dropped-stream retry is spent.
     pub stream_retried: bool,
+    pub length_recovered: bool,
     /// A validated tool handler was dispatched in this turn.
     pub dispatched: bool,
     /// A QQ send of this turn succeeded.
     pub sent: bool,
     /// A next route exists and the conversation's failover budget allows it.
     pub next_route: bool,
-    /// Another request fits the turn's step allowance and token budget.
-    pub steps_left: bool,
+    /// Whether this job permits retries and failover.
+    pub allow_retries: bool,
     /// The base wait (one second; tests shorten it).
     pub unit: Duration,
     /// The time left before the turn's deadline.
@@ -310,7 +375,7 @@ pub(crate) enum Next {
     Fail,
 }
 
-/// The next step after a miss. No request is made without a step left. A first 429 on an unchanged request is retried
+/// The next step after a miss. A first 429 on an unchanged request is retried
 /// on the same route after its hint, or two base waits without one, when the route's `retry429` is on and the wait is
 /// at most `MAX_RATE_LIMIT_WAIT` and ends before the deadline; a repeat 429 moves to the next route. An empty answer is
 /// retried on the same route up to `EMPTY_RETRIES` times, after 1, 2 and 4 base waits, while nothing was sent. The
@@ -318,7 +383,7 @@ pub(crate) enum Next {
 /// timeout or a network failure after a validated dispatch ends the turn (a request after a possible tool effect is
 /// never resent), and nothing moves to another route once a send succeeded.
 pub(crate) fn decide(miss: &Miss, situation: &Situation) -> Next {
-    if !situation.steps_left {
+    if !situation.allow_retries || situation.remaining.is_zero() {
         return Next::Fail;
     }
     let fail_over = if situation.next_route && !situation.sent {
@@ -347,6 +412,10 @@ pub(crate) fn decide(miss: &Miss, situation: &Situation) -> Next {
             fail_over
         }
         Miss::Dropped if situation.dispatched => Next::Fail,
+        Miss::InputLength(_) if situation.length_recovered => Next::Fail,
+        Miss::InputLength(_) => Next::Retry { wait: Duration::ZERO },
+        // A tool-free job has no reusable rounds that could be omitted.
+        Miss::Failed { class: "input-length" } => Next::Fail,
         Miss::Dropped if !situation.stream_retried => Next::Retry { wait: Duration::ZERO },
         Miss::Dropped => fail_over,
         Miss::Failed { class } if situation.dispatched && matches!(*class, "timeout" | "network") => Next::Fail,
@@ -719,8 +788,13 @@ pub(crate) fn redact_with_hashes(
 
 /// One route of a turn's or walk's chain with its relay target. Credentials are opaque: never derive Debug or serialize
 /// this value.
+#[derive(Clone)]
 pub(crate) struct Route {
     pub(crate) spec: RouteSpec,
+    pub(super) window: u64,
+    pub(super) pressure: u64,
+    from_chain: bool,
+    digest_route: bool,
     /// The route id and model id as records keep them, with credentials redacted.
     pub(crate) id: String,
     pub(crate) model: String,
@@ -742,18 +816,85 @@ pub struct ModelRoute {
     pub(crate) start: usize,
 }
 
-impl Clone for Route {
-    fn clone(&self) -> Self {
-        Self {
-            spec: self.spec.clone(),
-            id: self.id.clone(),
-            model: self.model.clone(),
-            target: self.target.clone(),
+impl Route {
+    /// A pending request may use only the binding captured at admission.
+    pub(super) fn validate_binding(&self, context: &RuntimeContext) -> Result<(), String> {
+        self.validate_binding_with_deadline(context, None)
+    }
+
+    pub(super) fn validate_binding_with_deadline(
+        &self,
+        context: &RuntimeContext,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), String> {
+        let base = self.target.endpoint.base_url();
+        ensure_endpoint_allowed(base)?;
+        if context.scenario.is_some() && !local_model_allowed(context, base) {
+            return Err("offline model endpoint is unavailable".into());
+        }
+        let live = match deadline {
+            Some(deadline) => crate::settings::resolve_model_endpoint_and_key_now(context, deadline),
+            None => crate::settings::resolve_model_endpoint_and_key(context),
+        }
+        .map_err(|_| "stored model credentials are unavailable")?;
+        if !live.effective_endpoint.as_deref().is_some_and(|url| crate::runtime::model_openai_endpoint(url) == base)
+            || !matches!(&self.target.auth, AuthData::Key(key) if live.harness_api_key() == Some(key.as_str()))
+        {
+            return Err("harness model endpoint or credential changed before submission".into());
+        }
+        Ok(())
+    }
+
+    /// Identify the delivered prefix using local, credential-keyed marks.
+    pub(super) fn prefix(&self, body: &Value) -> String {
+        match &self.target.auth {
+            AuthData::Key(key) => usage::request_prefix(self.target.endpoint.base_url(), key, body),
+            _ => String::new(),
+        }
+    }
+
+    pub(super) fn input_capacity(&self, cfg: &Value, current: &RouteSpec, output: u32) -> u64 {
+        let window = self.window.min(super::budget::window(cfg, &self.spec.id));
+        super::budget::input_capacity(window, &self.spec, output)
+            .min(super::budget::input_capacity(window, current, output))
+    }
+
+    fn matches_current(&self, route: &RouteSpec) -> bool {
+        route.id == self.spec.id && route.model == self.spec.model
+            && route.effort == self.spec.effort && route.pool == self.spec.pool
+            && route.protocol == self.spec.protocol
+    }
+
+    pub(super) fn current(&self, cfg: &Value) -> Result<RouteSpec, String> {
+        chain(cfg)?.into_iter().find(|route| self.matches_current(route))
+            .ok_or_else(|| "harness model route changed".into())
+    }
+
+    fn current_one_shot(&self, cfg: &Value, first_only: bool) -> Result<RouteSpec, String> {
+        if self.digest_route {
+            let walk = super::one_shot::digest_walk_of(cfg)
+                .filter(|walk| walk.chain == self.from_chain)
+                .ok_or("digest model route changed")?;
+            let allowed = if first_only { 1 } else { walk.routes.len() };
+            return walk.routes.into_iter().take(allowed)
+                .find(|route| self.matches_current(route))
+                .ok_or_else(|| "digest model route changed".into());
+        }
+        if self.from_chain {
+            self.current(cfg)
+        } else {
+            Ok(self.spec.clone())
         }
     }
 }
 
 impl ModelRoute {
+    pub(super) fn bind_digest_routes(&mut self) {
+        for route in &mut self.routes {
+            route.digest_route = true;
+        }
+    }
+
     /// The first route's model id (tests).
     #[cfg(test)]
     pub fn model_name(&self) -> &str {
@@ -784,6 +925,18 @@ impl ModelRoute {
         Self::for_specs(context, chain.clone(), chain)
     }
 
+    pub(super) fn for_walk(
+        context: &RuntimeContext,
+        specs: Vec<RouteSpec>,
+        from_chain: bool,
+    ) -> Result<Self, String> {
+        let mut result = Self::for_specs(context, specs.clone(), specs)?;
+        for route in &mut result.routes {
+            route.from_chain = from_chain;
+        }
+        Ok(result)
+    }
+
     /// Builds a resolved route chain for `order` (walk order) and `configured` (configured order for route health).
     pub(crate) fn for_specs(
         context: &RuntimeContext,
@@ -809,13 +962,25 @@ impl ModelRoute {
         if order.iter().any(|spec| shown(&spec.model) != spec.model) {
             return Err("harness route model contains a credential".into());
         }
+        let cfg = context.load_config()?;
+        let active = chain(&cfg).ok();
         let routes = order
             .into_iter()
             .map(|spec| Route {
+                window: super::budget::window(&cfg, &spec.id),
+                pressure: super::budget::limit(&cfg, &spec.id),
+                from_chain: active.as_ref().is_some_and(|routes| routes.contains(&spec)),
+                digest_route: false,
                 id: shown(&spec.id),
                 model: spec.model.clone(),
                 target: ServiceTarget {
-                    model: ModelIden::new(AdapterKind::OpenAI, spec.model.clone()),
+                    model: ModelIden::new(
+                        match spec.protocol {
+                            Protocol::ChatCompletions => AdapterKind::OpenAI,
+                            Protocol::Responses => AdapterKind::OpenAIResp,
+                        },
+                        spec.model.clone(),
+                    ),
                     endpoint: Endpoint::from_owned(endpoint.clone()),
                     auth: AuthData::Key(key.to_string()),
                 },
@@ -842,7 +1007,7 @@ impl ModelRoute {
         let mut capture = serde_json::json!({
             "model": model,
             "maxTokens": max_tokens,
-            "request": serde_json::to_value(request).unwrap_or(Value::Null),
+            "request": super::search::diagnostic_request(request),
         });
         redact(&mut capture, &self.credentials);
         capture
@@ -950,6 +1115,15 @@ pub(crate) fn quota_headers(error: &genai::Error) -> (Option<Duration>, bool) {
     )
 }
 
+/// A quota hint or a provider-authored error code is not proof of HTTP rejection.
+pub(super) fn http_status(error: &genai::Error) -> Option<u16> {
+    match error {
+        genai::Error::WebStream { error: inner, .. } => inner.downcast_ref::<genai::Error>().and_then(http_status),
+        genai::Error::StreamResponseNotSse { status, .. } => Some(status.as_u16()),
+        _ => error.status().map(|status| status.as_u16()),
+    }
+}
+
 /// Fixed-vocabulary failure of a provider error; never carries the provider's text.
 pub(crate) fn model_failure(error: &genai::Error) -> crate::model_failure::Failure {
     use crate::model_failure::Failure;
@@ -959,15 +1133,7 @@ pub(crate) fn model_failure(error: &genai::Error) -> crate::model_failure::Failu
             return model_failure(error);
         }
     }
-    let not_sse_status = match &error {
-        genai::Error::StreamResponseNotSse { status, .. } => Some(*status),
-        _ => None,
-    };
-    if error
-        .status()
-        .or(not_sse_status)
-        .is_some_and(|s| s.as_u16() == 429)
-    {
+    if http_status(error) == Some(429) {
         return Failure::new("quota", "429");
     }
     let body = match &error {
@@ -985,6 +1151,15 @@ pub(crate) fn model_failure(error: &genai::Error) -> crate::model_failure::Failu
         _ => None,
     };
     if let Some(body) = &body {
+        // Never treat free-form model output, a transport error or a truncated
+        // generation as proof that the provider rejected the input.
+        if matches!(http_status(error), Some(400 | 413 | 422))
+            && matches!(body["error"]["code"].as_str(), Some("context_length_exceeded" | "input_too_long"))
+            && (body["error"]["param"].is_null()
+                || matches!(body["error"]["param"].as_str(), Some("input" | "messages")))
+        {
+            return Failure::new("input-length", "CONTEXT_LENGTH_EXCEEDED");
+        }
         if let Some(failure) = crate::model_failure::json_output_failure(body) {
             return failure;
         }
@@ -1056,12 +1231,15 @@ pub struct RouteFailure {
     pub message_refs: Vec<Value>,
 }
 
+type SubmissionAuthority = dyn Fn(oneshot::Sender<bool>) -> bool + Send + Sync;
+
 /// Async cancellation signal for `ChainExecutor`: supports event-driven `watch::Receiver<bool>` (used by turns and
 /// handover summaries) and shared `Arc<AtomicBool>` abandonment flags (used by one-shot sync callers).
 #[derive(Clone, Default)]
 pub(crate) struct Cancellation {
     watch: Option<watch::Receiver<bool>>,
     abandoned: Option<Arc<AtomicBool>>,
+    authority: Option<Arc<SubmissionAuthority>>,
 }
 
 impl Cancellation {
@@ -1070,12 +1248,31 @@ impl Cancellation {
     }
 
     pub(crate) fn from_watch(rx: watch::Receiver<bool>) -> Self {
-        Self { watch: Some(rx), abandoned: None }
+        Self { watch: Some(rx), ..Self::default() }
+    }
+
+    pub(super) fn with_authority(
+        mut self,
+        ask: impl Fn(oneshot::Sender<bool>) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.authority = Some(Arc::new(ask));
+        self
+    }
+
+    async fn authorized(&self) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
+        let Some(ask) = self.authority.as_ref() else {
+            return true;
+        };
+        let (reply, answer) = oneshot::channel();
+        ask(reply) && answer.await.unwrap_or(false) && !self.is_cancelled()
     }
 
     #[cfg(test)]
     pub(crate) fn from_flag(flag: Arc<AtomicBool>) -> Self {
-        Self { watch: None, abandoned: Some(flag) }
+        Self { abandoned: Some(flag), ..Self::default() }
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -1126,8 +1323,60 @@ impl Cancellation {
     }
 }
 
+pub(crate) struct Submission {
+    id: String,
+    prefix: String,
+    no_replay: bool,
+    provisional_at: Option<i64>,
+}
+
+/// Owns the receipt until the adapter settles or a caller drops the request
+/// (including an outer deadline). Pre-submission exits have nothing to record.
+struct PendingUsage<'a> {
+    cfg: &'a ChainConfig,
+    route: &'a Route,
+    place: usage::Place,
+    submission: Option<Submission>,
+    extraction: Option<&'a usage::ExtractionMeter>,
+}
+
+impl PendingUsage<'_> {
+    fn settle(&mut self, reported: Option<&Option<Usage>>) {
+        let submitted = self.submission.take();
+        if let Some((request, at)) = submitted.as_ref().and_then(|request| {
+            request.provisional_at.map(|at| (request, at))
+        }) {
+            usage::withdraw_submission(&self.cfg.context, &request.id, at);
+            return;
+        }
+        if let Some(meter) = self.extraction.filter(|_| submitted.is_some()) {
+            meter.observed(reported.and_then(Option::as_ref));
+        }
+        if !self.cfg.record_usage || (submitted.is_none() && reported.is_none()) {
+            return;
+        }
+        usage::record_attempt(
+            &self.cfg.context,
+            &self.place,
+            &self.route.id,
+            &self.route.model,
+            self.cfg.usage_job,
+            reported.and_then(Option::as_ref),
+            submitted.as_ref().map(|request| request.id.as_str()),
+            submitted.as_ref().map(|request| (self.route.spec.protocol, request.prefix.as_str())),
+        );
+    }
+}
+
+impl Drop for PendingUsage<'_> {
+    fn drop(&mut self) {
+        self.settle(None);
+    }
+}
+
 /// Parameters passed to a `RouteStep` adapter for one attempt.
 pub(crate) struct StepContext<'a> {
+    pub submission: &'a mut Option<Submission>,
     pub route_idx: usize,
     pub route: &'a Route,
     pub credentials: &'a [String],
@@ -1135,15 +1384,30 @@ pub(crate) struct StepContext<'a> {
     pub repeats: i64,
     pub remaining: Duration,
     pub max_tokens: u32,
+    /// An earlier request in this logical exchange was rejected for excessive input.
+    pub rejected: Option<super::budget::Size>,
+    pub extraction: Option<&'a usage::ExtractionMeter>,
+    pub usage_job: Option<&'static str>,
+    pub cancellation: Cancellation,
 }
 
 impl StepContext<'_> {
+    pub(super) fn submit(&mut self, id: String, prefix: String) {
+        *self.submission = Some(Submission { id, prefix, no_replay: false, provisional_at: None });
+    }
+
+    pub(super) fn prevent_replay(&mut self) {
+        if let Some(submitted) = self.submission.as_mut() {
+            submitted.no_replay = true;
+        }
+    }
+
     /// Captures a redacted JSON copy of `request` for `upstream_capture::offer`.
     pub(crate) fn capture_request(&self, request: &ChatRequest, max_tokens: u32) -> Value {
         let mut capture = serde_json::json!({
             "model": self.route.model,
             "maxTokens": max_tokens,
-            "request": serde_json::to_value(request).unwrap_or(Value::Null),
+            "request": super::search::diagnostic_request(request),
         });
         redact(&mut capture, self.credentials);
         capture
@@ -1163,7 +1427,6 @@ pub(crate) enum StepResult<T> {
     Answered {
         value: T,
         response_usage: Option<Option<Usage>>,
-        tokens_charged: u32,
         quota_signal: Option<crate::quota_backoff::QuotaSignal>,
     },
     /// A miss (`RateLimited`, `Empty`, `Dropped`, or `Failed`); `response_usage` is `Some(...)` when a response end
@@ -1172,7 +1435,6 @@ pub(crate) enum StepResult<T> {
         miss: Miss,
         summary: String,
         response_usage: Option<Option<Usage>>,
-        tokens_charged: u32,
         request_bytes: usize,
         message_refs: Vec<Value>,
         observe_health: bool,
@@ -1182,7 +1444,6 @@ pub(crate) enum StepResult<T> {
     Abort {
         abort: StepAbort,
         response_usage: Option<Option<Usage>>,
-        tokens_charged: u32,
     },
 }
 
@@ -1195,12 +1456,6 @@ pub(crate) trait RouteStep: Send {
         &'a mut self,
         ctx: StepContext<'a>,
     ) -> Pin<Box<dyn Future<Output = StepResult<Self::Output>> + Send + 'a>>;
-
-    /// The active `conversations.db` `model_attempts.id` for this step, when backed by durable
-    /// turn storage.
-    fn attempt_id(&self) -> Option<&str> {
-        None
-    }
 
     /// Invoked after `decide` selects `Next::Retry` or `Next::FailOver` (before any backoff sleep) so stateful turn
     /// adapters can check bounds and close the failed attempt in storage.
@@ -1241,19 +1496,37 @@ impl RouteStep for OneShotStep {
 
     fn step<'a>(
         &'a mut self,
-        ctx: StepContext<'a>,
+        mut ctx: StepContext<'a>,
     ) -> Pin<Box<dyn Future<Output = StepResult<String>> + Send + 'a>> {
         Box::pin(async move {
-            let mut messages = Vec::with_capacity(2);
-            if !self.system.is_empty() {
-                messages.push(ChatMessage::system(redact_credentials(&self.system, ctx.credentials)));
+            let deadline = tokio::time::Instant::now() + ctx.remaining;
+            let abort = |reason| StepResult::Abort {
+                abort: StepAbort::Failed(reason),
+                response_usage: None,
+            };
+            let request = super::wire::tool_free_request(
+                redact_credentials(&self.system, ctx.credentials),
+                redact_credentials(&self.input, ctx.credentials),
+            );
+            let cfg = match self.context.load_config() {
+                Ok(cfg) => cfg,
+                Err(reason) => return abort(reason.into()),
+            };
+            let first_only = ctx.extraction.is_some();
+            let live = match ctx.route.current_one_shot(&cfg, first_only) {
+                Ok(spec) => spec,
+                Err(reason) => return abort(reason),
+            };
+            let output = ctx.max_tokens.min(live.max_output_tokens);
+            let payload = match super::wire::payload(&ctx.route.spec, &request, output, false) {
+                Ok(payload) => payload,
+                Err(reason) => return abort(reason),
+            };
+            let size = super::budget::measure(&payload);
+            if size.input > ctx.route.input_capacity(&cfg, &live, output) {
+                return abort(super::budget::overflow());
             }
-            messages.push(ChatMessage::user(redact_credentials(&self.input, ctx.credentials)));
-            let request = ChatRequest::new(messages);
-            let request_bytes = self.system.len() + self.input.len();
-            crate::upstream_capture::offer(&self.context, crate::upstream_capture::Route::Harness, || {
-                ctx.capture_request(&request, ctx.max_tokens)
-            });
+            let request_bytes = size.bytes;
             let loopback_only = self.loopback_only || self.context.scenario.is_some();
             if loopback_only
                 && !local_model_allowed(&self.context, ctx.route.target.endpoint.base_url())
@@ -1266,7 +1539,6 @@ impl RouteStep for OneShotStep {
                     )
                     .summary(),
                     response_usage: None,
-                    tokens_charged: 0,
                     request_bytes,
                     message_refs: Vec::new(),
                     observe_health: false,
@@ -1285,7 +1557,6 @@ impl RouteStep for OneShotStep {
                         miss: Miss::Failed { class: "network" },
                         summary: "network".into(),
                         response_usage: None,
-                        tokens_charged: 0,
                         request_bytes,
                         message_refs: Vec::new(),
                         observe_health: true,
@@ -1301,30 +1572,92 @@ impl RouteStep for OneShotStep {
                     summary: crate::model_failure::Failure::new("network", "MODEL_CONNECTION_ERROR")
                         .summary(),
                     response_usage: None,
-                    tokens_charged: 0,
                     request_bytes,
                     message_refs: Vec::new(),
                     observe_health: true,
                     quota_signal: None,
                 };
             }
-            let mut options = ChatOptions::default().with_max_tokens(ctx.max_tokens);
-            if let Some(effort) = ctx.route.spec.effort.as_deref().and_then(ReasoningEffort::from_keyword) {
-                options = options.with_reasoning_effort(effort);
+            let prefix = ctx.route.prefix(&payload);
+            if let Err(reason) = ctx.route.validate_binding(&self.context) {
+                return abort(reason);
             }
-            let call = client.exec_chat(ModelSpec::Target(ctx.route.target.clone()), request, Some(&options));
+            crate::upstream_capture::offer(&self.context, crate::upstream_capture::Route::Harness, || {
+                ctx.capture_request(&request, output)
+            });
+            if tokio::time::Instant::now() >= deadline {
+                return abort("timeout".into());
+            }
+            if let Some(meter) = ctx.extraction {
+                if let Err(reason) = meter.submit(&self.context) {
+                    return abort(reason);
+                }
+            }
+            let id = ctx.extraction.map_or_else(
+                || crate::turn_ledger::mint_id("model-job-"),
+                |meter| meter.id.clone(),
+            );
+            if let Some(job) = ctx.usage_job.filter(|job| usage::durable_one_shot(job)) {
+                let at = crate::parity_clock::now_ms();
+                *ctx.submission = Some(Submission {
+                    id: id.clone(), prefix: prefix.clone(), no_replay: false, provisional_at: Some(at),
+                });
+                if let Err(reason) =
+                    usage::record_submission(&self.context, ctx.route, job, &id, &prefix, at)
+                {
+                    return abort(reason);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return abort("timeout".into());
+            }
+            match tokio::time::timeout_at(deadline, ctx.cancellation.authorized()).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return StepResult::Abort { abort: StepAbort::Cancelled, response_usage: None };
+                }
+                Err(_) => return abort("timeout".into()),
+            }
+            // A policy owner and a durable write can both wait. Keep the fitted
+            // payload only if its exact route and allowances still authorize it.
+            let current = self.context.without_read_retries();
+            let cfg = match current.load_config() {
+                Ok(cfg) => cfg,
+                Err(reason) => return abort(reason.into()),
+            };
+            let route = match ctx.route.current_one_shot(&cfg, first_only) {
+                Ok(route) => route,
+                Err(reason) => return abort(reason),
+            };
+            if output > route.max_output_tokens || size.input > ctx.route.input_capacity(&cfg, &route, output) {
+                return abort(super::budget::overflow());
+            }
+            if let Err(reason) = ctx.route.validate_binding(&current) {
+                return abort(reason);
+            }
+            if ctx.cancellation.is_cancelled() {
+                return StepResult::Abort { abort: StepAbort::Cancelled, response_usage: None };
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return abort("timeout".into());
+            }
+            let options = ChatOptions::default().with_extra_body(payload).with_capture_raw_body(true);
+            ctx.submit(id, prefix);
+            if let Some(meter) = ctx.extraction {
+                meter.mark_sent();
+            }
+            let call = client.exec_chat(ModelSpec::Target(ctx.route.target.clone()), ChatRequest::default(), Some(&options));
             #[cfg(test)]
             let _ = ONE_SHOT_TIMEOUTS.try_with(|timeouts| {
                 timeouts.borrow_mut().push((ctx.route_idx, ctx.remaining));
             });
-            let response = match tokio::time::timeout(ctx.remaining, call).await {
+            let response = match tokio::time::timeout_at(deadline, call).await {
                 Err(_elapsed) => {
                     let cut = self.shortened_by_bound || ctx.repeats > 0;
                     return StepResult::Missed {
                         miss: Miss::Failed { class: "timeout" },
                         summary: "timeout".into(),
                         response_usage: None,
-                        tokens_charged: 0,
                         request_bytes,
                         message_refs: Vec::new(),
                         observe_health: !cut,
@@ -1338,7 +1671,6 @@ impl RouteStep for OneShotStep {
                         miss,
                         summary,
                         response_usage: None,
-                        tokens_charged: 0,
                         request_bytes,
                         message_refs: Vec::new(),
                         observe_health: true,
@@ -1353,44 +1685,25 @@ impl RouteStep for OneShotStep {
                 .take()
                 .as_ref()
                 .and_then(quota_signal_from_headers);
-            let usage = std::mem::take(&mut response.usage);
-            let charged = usage
-                .prompt_tokens
-                .unwrap_or(0)
-                .max(0)
-                .saturating_add(usage.completion_tokens.unwrap_or(0).max(0)) as u32;
-            if matches!(response.stop_reason, Some(StopReason::ContentFilter(_))) {
-                return StepResult::Missed {
-                    miss: Miss::Failed { class: "refusal" },
-                    summary: crate::model_failure::Failure::new("refusal", "MODEL_REFUSAL").summary(),
-                    response_usage: Some(Some(usage)),
-                    tokens_charged: charged,
-                    request_bytes,
-                    message_refs: Vec::new(),
-                    observe_health: true,
-                    quota_signal,
-                };
-            }
-            if !matches!(
-                response.stop_reason,
-                Some(StopReason::Completed(_) | StopReason::ToolCall(_))
-            ) {
-                return StepResult::Missed {
-                    miss: Miss::Failed { class: "backend" },
-                    summary: crate::model_failure::Failure::new("backend", "UNSAFE_FINISH_REASON").summary(),
-                    response_usage: Some(Some(usage)),
-                    tokens_charged: charged,
-                    request_bytes,
-                    message_refs: Vec::new(),
-                    observe_health: true,
-                    quota_signal,
-                };
-            }
-            let text = redact_credentials(
-                &response.into_first_text().unwrap_or_default(),
-                ctx.credentials,
-            );
-            let text = match super::one_shot::normalize_response_text(&text) {
+            let raw = response.captured_raw_body.as_ref();
+            let usage = raw.and_then(|body| body.get("usage")).and_then(usage::parse);
+            let truncated = matches!(response.stop_reason, Some(StopReason::MaxTokens(_)))
+                || (ctx.route.spec.protocol == Protocol::Responses
+                    && raw.is_some_and(|body| {
+                        body["status"] == "incomplete"
+                            && body["incomplete_details"]["reason"] == "max_output_tokens"
+                    }));
+            let answer = super::frames::tool_free_text(ctx.route.spec.protocol, &response)
+                .map_err(|failure| {
+                    if truncated && failure.code == "UNSAFE_FINISH_REASON" {
+                        crate::model_failure::Failure::new("output-truncated", "MAX_OUTPUT_TOKENS")
+                    } else {
+                        failure
+                    }
+                })
+                .map(|text| redact_credentials(&text, ctx.credentials))
+                .and_then(|text| super::one_shot::normalize_response_text(&text));
+            let text = match answer {
                 Ok(text) => text,
                 Err(failure) => {
                     let miss = if failure.class == "empty-response" {
@@ -1402,9 +1715,8 @@ impl RouteStep for OneShotStep {
                     };
                     return StepResult::Missed {
                         miss,
-                        summary: failure.summary(),
-                        response_usage: Some(Some(usage)),
-                        tokens_charged: charged,
+                        summary: redact_credentials(&failure.summary(), ctx.credentials),
+                        response_usage: Some(usage),
                         request_bytes,
                         message_refs: Vec::new(),
                         observe_health: true,
@@ -1415,8 +1727,7 @@ impl RouteStep for OneShotStep {
             self.answered_route = Some((ctx.route.id.clone(), ctx.route.model.clone()));
             StepResult::Answered {
                 value: text,
-                response_usage: Some(Some(usage)),
-                tokens_charged: charged,
+                response_usage: Some(usage),
                 quota_signal,
             }
         })
@@ -1446,9 +1757,8 @@ pub(crate) struct ChainConfig {
     pub fail_action: &'static str,
     pub deadline_error: &'static str,
     pub retry_unit: Duration,
-    pub max_steps: usize,
-    pub max_tokens: Option<u32>,
-    pub job_max_tokens: u32,
+    /// Optional per-request output cap for a one-shot job or decision.
+    pub job_max_tokens: Option<u32>,
     pub deadline: tokio::time::Instant,
 }
 
@@ -1456,7 +1766,7 @@ pub(crate) struct ChainConfig {
 #[derive(Debug)]
 pub(crate) struct StepSuccess<T> {
     pub value: T,
-    pub spent_tokens: u32,
+    pub spent_tokens: u64,
 }
 
 /// Terminal error returned by `ChainExecutor::next_answer`.
@@ -1487,13 +1797,15 @@ pub(crate) struct ChainExecutor {
     rate_limited: bool,
     empty_answers: u32,
     stream_retried: bool,
+    length_recovered: bool,
     dispatched: bool,
     sent: bool,
     route_chain_exhausted: bool,
     quota_recorded_for_route: bool,
     deferred_quota_signal: Option<crate::quota_backoff::QuotaSignal>,
-    spent_tokens: u32,
+    spent_tokens: u64,
     usage_turn: i64,
+    pub(super) extraction_meter: Option<Arc<usage::ExtractionMeter>>,
 }
 
 impl ChainExecutor {
@@ -1514,6 +1826,7 @@ impl ChainExecutor {
             rate_limited: false,
             empty_answers: 0,
             stream_retried,
+            length_recovered: false,
             dispatched: false,
             sent: false,
             route_chain_exhausted: false,
@@ -1521,9 +1834,11 @@ impl ChainExecutor {
             deferred_quota_signal: None,
             spent_tokens: 0,
             usage_turn: usage::next_number(),
+            extraction_meter: None,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn steps_used(&self) -> usize {
         self.step
     }
@@ -1546,27 +1861,6 @@ impl ChainExecutor {
                 memory.on_completed(&self.memory_key)
             });
         }
-    }
-
-    fn record_usage(&self, route: &Route, usage: Option<&Usage>, attempt_id: Option<&str>) {
-        if !self.cfg.record_usage {
-            return;
-        }
-        let place = usage::Place {
-            key: self.cfg.key.clone(),
-            turn: self.usage_turn,
-            step: if self.cfg.track_steps { self.step as i64 } else { 0 },
-            retry: self.repeats,
-        };
-        usage::record_attempt(
-            &self.cfg.context,
-            &place,
-            &route.id,
-            &route.model,
-            self.cfg.usage_job,
-            usage,
-            attempt_id,
-        );
     }
 
     fn record_event(&self, route: &Route, summary: &str, bytes: usize, event: &str, outcome: Outcome, action: &str) {
@@ -1674,6 +1968,7 @@ impl ChainExecutor {
         self.rate_limited = false;
         self.empty_answers = 0;
         self.deferred_quota_signal = None;
+        let mut rejected = None;
 
         loop {
             if cancel.is_cancelled() {
@@ -1687,13 +1982,25 @@ impl ChainExecutor {
                 return Err(ChainError::Aborted(self.cfg.deadline_error.to_string()));
             }
             let route = &self.cfg.route.routes[self.route_idx];
-            let max_tokens = match self.cfg.max_tokens {
-                Some(budget) => budget
-                    .saturating_sub(self.spent_tokens)
-                    .min(route.spec.max_output_tokens),
-                None => self.cfg.job_max_tokens.min(route.spec.max_output_tokens),
+            let output_limit = route.spec.max_output_tokens;
+            let max_tokens = self
+                .cfg
+                .job_max_tokens
+                .map_or(output_limit, |cap| cap.min(output_limit));
+            let mut receipt = PendingUsage {
+                cfg: &self.cfg,
+                route,
+                place: usage::Place {
+                    key: self.cfg.key.clone(),
+                    turn: self.usage_turn,
+                    step: if self.cfg.track_steps { self.step as i64 } else { 0 },
+                    retry: self.repeats,
+                },
+                submission: None,
+                extraction: self.extraction_meter.as_deref(),
             };
             let ctx = StepContext {
+                submission: &mut receipt.submission,
                 route_idx: self.route_idx,
                 route,
                 credentials: &self.cfg.route.credentials,
@@ -1701,35 +2008,37 @@ impl ChainExecutor {
                 repeats: self.repeats,
                 remaining,
                 max_tokens,
+                rejected,
+                extraction: self.extraction_meter.as_deref(),
+                usage_job: self.cfg.record_usage.then_some(self.cfg.usage_job),
+                cancellation: cancel.clone(),
             };
             let step_result = tokio::select! { biased;
-                result = adapter.step(ctx) => result,
-                _ = cancel.cancelled() => return Err(ChainError::Cancelled),
+                result = adapter.step(ctx) => Some(result),
+                _ = cancel.cancelled() => None,
             };
-            let attempt_id = adapter.attempt_id().map(str::to_string);
+            let Some(step_result) = step_result else {
+                return Err(ChainError::Cancelled);
+            };
+            let reported = match &step_result {
+                StepResult::Abort { response_usage, .. }
+                | StepResult::Answered { response_usage, .. }
+                | StepResult::Missed { response_usage, .. } => response_usage.as_ref(),
+            };
+            let no_replay = receipt.submission.as_ref().is_some_and(|s| s.no_replay);
+            receipt.settle(reported);
+            drop(receipt);
+            if let Some(usage) = reported.and_then(Option::as_ref).filter(|u| usage::buckets(u).is_some()) {
+                for count in [usage.prompt_tokens, usage.completion_tokens]
+                    .into_iter().flatten().filter_map(|n| u64::try_from(n).ok())
+                {
+                    self.spent_tokens = self.spent_tokens.saturating_add(count);
+                }
+            }
             let route = self.cfg.route.routes[self.route_idx].clone();
             match step_result {
-                StepResult::Abort {
-                    abort,
-                    response_usage,
-                    tokens_charged,
-                } => {
-                    if let Some(usage) = response_usage {
-                        self.record_usage(&route, usage.as_ref(), attempt_id.as_deref());
-                        self.spent_tokens = self.spent_tokens.saturating_add(tokens_charged);
-                    }
-                        return Err(abort.into());
-                }
-                StepResult::Answered {
-                    value,
-                    response_usage,
-                    tokens_charged,
-                    quota_signal,
-                } => {
-                    if let Some(usage) = response_usage {
-                        self.record_usage(&route, usage.as_ref(), attempt_id.as_deref());
-                        self.spent_tokens = self.spent_tokens.saturating_add(tokens_charged);
-                    }
+                StepResult::Abort { abort, .. } => return Err(abort.into()),
+                StepResult::Answered { value, quota_signal, .. } => {
                     if cancel.is_cancelled() {
                         return Err(ChainError::Cancelled);
                     }
@@ -1753,17 +2062,12 @@ impl ChainExecutor {
                 StepResult::Missed {
                     miss,
                     summary,
-                    response_usage,
-                    tokens_charged,
                     request_bytes,
                     message_refs,
                     observe_health,
                     quota_signal,
+                    ..
                 } => {
-                    if let Some(usage) = response_usage {
-                        self.record_usage(&route, usage.as_ref(), attempt_id.as_deref());
-                        self.spent_tokens = self.spent_tokens.saturating_add(tokens_charged);
-                    }
                     let now = Instant::now();
                     let remaining = self
                         .cfg
@@ -1775,24 +2079,17 @@ impl ChainExecutor {
                             || with_memory(&self.cfg.context, |memory| {
                                 memory.can_fail_over(&self.memory_key, now)
                             }));
-                    let steps_left = if !self.cfg.allow_retries || remaining.is_zero() {
-                        false
-                    } else if self.cfg.track_steps {
-                        self.step + 1 < self.cfg.max_steps
-                            && self.cfg.max_tokens.is_none_or(|max| self.spent_tokens < max)
-                    } else {
-                        true
-                    };
                     let situation = Situation {
                         retry_429: route.spec.retry_429,
                         retry_empty: self.cfg.retry_empty,
                         rate_limited_before: self.rate_limited,
                         empty_answers: self.empty_answers,
                         stream_retried: self.stream_retried,
+                        length_recovered: self.length_recovered,
                         dispatched: self.dispatched,
                         sent: self.sent,
                         next_route,
-                        steps_left,
+                        allow_retries: self.cfg.allow_retries && !no_replay,
                         unit: self.cfg.retry_unit,
                         remaining,
                     };
@@ -1821,12 +2118,12 @@ impl ChainExecutor {
                                 return Err(ChainError::Cancelled);
                             }
                             self.record_unpersisted_quota(effective_quota_signal).await;
-                            let unsafe_miss = self.dispatched
+                            let unsafe_miss = no_replay || self.dispatched
                                 && (matches!(miss, Miss::Dropped) || matches!(class, "timeout" | "network"));
                             if !next_route
                                 && !self.sent
                                 && !unsafe_miss
-                                && class != "refusal"
+                                && !matches!(class, "refusal" | "input-length")
                                 && tokio::time::Instant::now() < self.cfg.deadline
                             {
                                 self.route_chain_exhausted = true;
@@ -1925,6 +2222,10 @@ impl ChainExecutor {
                                 Miss::RateLimited { .. } => self.rate_limited = true,
                                 Miss::Empty => self.empty_answers += 1,
                                 Miss::Dropped => self.stream_retried = true,
+                                Miss::InputLength(size) => {
+                                    self.length_recovered = true;
+                                    rejected = Some(size);
+                                }
                                 Miss::Failed { .. } => {}
                             }
                             self.repeats += 1;
@@ -1946,6 +2247,7 @@ impl ChainExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use genai::chat::ChatMessage;
     use serde_json::json;
 
     fn route(id: &str) -> Value {
@@ -1959,9 +2261,12 @@ mod tests {
     #[test]
     fn harness_routes_chain_without_routes_is_the_one_route_of_harness_model() {
         let implicit = RouteSpec {
+            protocol: Default::default(),
+            search: None,
             id: "m1".into(),
             model: "m1".into(),
             effort: None,
+            max_input_tokens: None,
             max_output_tokens: 4096,
             retry_429: true,
             pool: None,
@@ -1970,6 +2275,44 @@ mod tests {
         assert_eq!(chain(&json!({"harness": {"model": "m1", "routes": null}})), Ok(vec![implicit]));
         assert_eq!(chain(&json!({})), Err("harness model is not configured".to_string()));
         assert_eq!(chain(&json!({"harness": {"model": "  "}})), Err("harness model is not configured".to_string()));
+    }
+
+    #[test]
+    fn protocol_selection_survives_settings_round_trip_and_invalidates_old_chain() {
+        let old = chain(&routes(vec![route("a")])).unwrap();
+        let configured = |protocol: Value| {
+            let mut entry = route("a");
+            entry["protocol"] = protocol;
+            chain(&routes(vec![entry]))
+        };
+        let responses = configured(json!("responses")).unwrap();
+        assert_eq!(responses[0].setting_value()["protocol"], "responses");
+        assert_ne!(chain_signature(&old), chain_signature(&responses));
+        assert_eq!(old, configured(json!("chat_completions")).unwrap());
+        assert_eq!(old, configured(Value::Null).unwrap());
+        for invalid in [json!("auto"), json!(""), json!(false)] {
+            assert_eq!(configured(invalid).unwrap_err(), "harness route 1 is invalid (protocol)");
+        }
+    }
+
+    #[test]
+    fn search_choices_round_trip_and_invalid_native_fails_before_dispatch() {
+        let configured = |protocol: &str, mode: Value| {
+            chain(&routes(vec![json!({"id":"1214","model":"deepseek-v4.1-flash-1214",
+                "protocol":protocol,"search":mode})]))
+        };
+        let default = configured("responses", Value::Null).unwrap();
+        for choice in ["off", "managed", "native"] {
+            let selected = configured("responses", json!(choice)).unwrap();
+            assert_eq!(selected[0].setting_value()["search"], choice);
+            assert_ne!(chain_signature(&default), chain_signature(&selected));
+        }
+        for invalid in [json!("auto"), json!(false), json!(["managed"])] {
+            assert_eq!(configured("responses", invalid).unwrap_err(), "harness route 1 is invalid (search)");
+        }
+        assert!(configured("chat_completions", json!("native")).unwrap_err().contains("search"));
+        assert!(configured("chat_completions", json!("managed")).is_ok());
+        assert!(configured("chat_completions", json!("off")).is_ok());
     }
 
     #[test]
@@ -1982,17 +2325,23 @@ mod tests {
             chain(&cfg),
             Ok(vec![
                 RouteSpec {
+                    protocol: Default::default(),
+                    search: None,
                     id: "flash".into(),
                     model: "model-flash".into(),
                     effort: Some("high".into()),
+                    max_input_tokens: None,
                     max_output_tokens: 1000,
                     retry_429: false,
                     pool: None,
                 },
                 RouteSpec {
+                    protocol: Default::default(),
+                    search: None,
                     id: "sonnet".into(),
                     model: "model-sonnet".into(),
                     effort: None,
+                    max_input_tokens: None,
                     max_output_tokens: 4096,
                     retry_429: true,
                     pool: None,
@@ -2021,7 +2370,7 @@ mod tests {
             (routes(vec![json!({"id": "default", "model": "m"})]), "harness route 1 is invalid (id)"),
             (routes(vec![json!({"id": "a b", "model": "m"})]), "harness route 1 is invalid (id)"),
             (routes(vec![json!({"id": "a/b", "model": "m"})]), "harness route 1 is invalid (id)"),
-            (routes(vec![json!({"id": "é", "model": "m"})]), "harness route 1 is invalid (id)"),
+            (routes(vec![json!({"id": "茅", "model": "m"})]), "harness route 1 is invalid (id)"),
             (routes(vec![json!({"id": "", "model": "m"})]), "harness route 1 is invalid (id)"),
             (routes(vec![json!({"id": "x".repeat(65), "model": "m"})]), "harness route 1 is invalid (id)"),
             (routes(vec![route("a"), route("a")]), "harness route 2 is invalid (id)"),
@@ -2098,10 +2447,11 @@ mod tests {
             rate_limited_before: false,
             empty_answers: 0,
             stream_retried: false,
+            length_recovered: false,
             dispatched: false,
             sent: false,
             next_route: true,
-            steps_left: true,
+            allow_retries: true,
             unit: Duration::from_secs(1),
             remaining: Duration::from_secs(60),
         }
@@ -2186,8 +2536,11 @@ mod tests {
     }
 
     #[test]
-    fn harness_routes_no_request_is_made_without_a_step_left() {
-        let s = Situation { steps_left: false, ..situation() };
+    fn harness_routes_disabled_retries_prevent_any_new_request() {
+        let s = Situation {
+            allow_retries: false,
+            ..situation()
+        };
         for miss in [
             Miss::RateLimited { wait: None },
             Miss::Empty,
@@ -2534,13 +2887,11 @@ mod tests {
         Answer {
             text: String,
             response_usage: Option<Option<Usage>>,
-            tokens_charged: u32,
         },
         Missed {
             miss: Miss,
             summary: String,
             response_usage: Option<Option<Usage>>,
-            tokens_charged: u32,
             observe_health: bool,
         },
     }
@@ -2573,6 +2924,12 @@ mod tests {
             ctx: StepContext<'a>,
         ) -> Pin<Box<dyn Future<Output = StepResult<String>> + Send + 'a>> {
             Box::pin(async move {
+                *ctx.submission = Some(Submission {
+                    id: crate::turn_ledger::mint_id("scripted-"),
+                    prefix: "fixture".into(),
+                    no_replay: false,
+                    provisional_at: None,
+                });
                 self.calls.push(RecordedCall {
                     route_id: ctx.route.id.clone(),
                     model: ctx.route.model.clone(),
@@ -2585,17 +2942,23 @@ mod tests {
                     let _ = tx.send(self.calls.len());
                 }
                 match self.actions.pop_front().unwrap() {
-                    ScriptAction::Answer { text, response_usage, tokens_charged } => StepResult::Answered {
+                    ScriptAction::Answer {
+                        text,
+                        response_usage,
+                    } => StepResult::Answered {
                         value: text,
                         response_usage,
-                        tokens_charged,
                         quota_signal: None,
                     },
-                    ScriptAction::Missed { miss, summary, response_usage, tokens_charged, observe_health } => StepResult::Missed {
+                    ScriptAction::Missed {
                         miss,
                         summary,
                         response_usage,
-                        tokens_charged,
+                        observe_health,
+                    } => StepResult::Missed {
+                        miss,
+                        summary,
+                        response_usage,
                         request_bytes: 128,
                         message_refs: Vec::new(),
                         observe_health,
@@ -2634,9 +2997,7 @@ mod tests {
             fail_action: "the turn ends",
             deadline_error: "deadline exceeded",
             retry_unit: Duration::from_millis(1),
-            max_steps: 16,
-            max_tokens: Some(10_000),
-            job_max_tokens: 0,
+            job_max_tokens: None,
             deadline: tokio::time::Instant::now() + Duration::from_secs(10),
         }
     }
@@ -2661,13 +3022,11 @@ mod tests {
                 miss: Miss::Failed { class: "backend" },
                 summary: "model/backend backend (500)".into(),
                 response_usage: None,
-                tokens_charged: 0,
                 observe_health: true,
             },
             ScriptAction::Answer {
                 text: "ok-b".into(),
                 response_usage: Some(Some(sample_usage())),
-                tokens_charged: 15,
             },
         ]);
         let mut cancel = Cancellation::none();
@@ -2695,21 +3054,18 @@ mod tests {
                 miss: Miss::Failed { class: "backend" },
                 summary: "model/backend backend (502)".into(),
                 response_usage: None,
-                tokens_charged: 0,
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Failed { class: "backend" },
                 summary: "model/backend backend (503)".into(),
                 response_usage: None,
-                tokens_charged: 0,
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Failed { class: "backend" },
                 summary: "model/backend backend (504)".into(),
                 response_usage: None,
-                tokens_charged: 0,
                 observe_health: true,
             },
         ]);
@@ -2731,7 +3087,6 @@ mod tests {
             miss: Miss::Failed { class: "backend" },
             summary: "model/backend backend (505)".into(),
             response_usage: None,
-            tokens_charged: 0,
             observe_health: true,
         }]);
         let err3 = exec3.next_answer(&mut step3, &mut cancel).await.err().unwrap();
@@ -2753,41 +3108,35 @@ mod tests {
                 miss: Miss::RateLimited { wait: Some(Duration::from_millis(1)) },
                 summary: "model/backend quota (429)".into(),
                 response_usage: None,
-                tokens_charged: 0,
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Empty,
                 summary: "model/backend empty-response (EMPTY_ANSWER)".into(),
                 response_usage: Some(Some(sample_usage())),
-                tokens_charged: 15,
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Empty,
                 summary: "model/backend empty-response (EMPTY_ANSWER)".into(),
                 response_usage: Some(Some(sample_usage())),
-                tokens_charged: 15,
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Empty,
                 summary: "model/backend empty-response (EMPTY_ANSWER)".into(),
                 response_usage: Some(Some(sample_usage())),
-                tokens_charged: 15,
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Empty,
                 summary: "model/backend empty-response (EMPTY_ANSWER)".into(),
                 response_usage: Some(Some(sample_usage())),
-                tokens_charged: 15,
                 observe_health: true,
             },
             ScriptAction::Answer {
                 text: "from-b".into(),
                 response_usage: Some(Some(sample_usage())),
-                tokens_charged: 15,
             },
         ]);
         let mut cancel = Cancellation::none();
@@ -2819,12 +3168,13 @@ mod tests {
         assert_eq!(retry_records.iter().map(|r| r.repeat.unwrap_or(1)).sum::<u32>(), 4);
         assert_eq!(fixture.health(), (vec!["a=failed".into(), "b=ok".into()], false));
         let usage_rows = fixture.usage_rows();
-        assert_eq!(usage_rows.len(), 5, "429 has no response end; 4 empties + 1 answer record 5 rows");
+        assert_eq!(usage_rows.len(), 6, "the 429, four empties and the answer are separate submissions");
+        assert!(usage_rows[0]["b"].is_null());
         let places: Vec<(i64, i64, &str)> = usage_rows
             .iter()
             .map(|r| (r["step"].as_i64().unwrap(), r["retry"].as_i64().unwrap(), r["route"].as_str().unwrap()))
             .collect();
-        assert_eq!(places, [(1, 1, "a"), (2, 2, "a"), (3, 3, "a"), (4, 4, "a"), (5, 5, "b")]);
+        assert_eq!(places, [(0, 0, "a"), (1, 1, "a"), (2, 2, "a"), (3, 3, "a"), (4, 4, "a"), (5, 5, "b")]);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2843,13 +3193,11 @@ mod tests {
                 miss: Miss::Failed { class: "refusal" },
                 summary: "model/backend refusal (MODEL_REFUSAL)".into(),
                 response_usage: Some(None),
-                tokens_charged: 10,
                 observe_health: true,
             },
             ScriptAction::Answer {
                 text: "ok-b".into(),
                 response_usage: Some(Some(sample_usage())),
-                tokens_charged: 15,
             },
         ]);
         let mut cancel = Cancellation::none();
@@ -2866,13 +3214,11 @@ mod tests {
                 miss: Miss::Failed { class: "timeout" },
                 summary: "model/backend timeout (TIMEOUT)".into(),
                 response_usage: None,
-                tokens_charged: 0,
                 observe_health: false,
             },
             ScriptAction::Answer {
                 text: "ok-b".into(),
                 response_usage: None,
-                tokens_charged: 0,
             },
         ]);
         assert_eq!(exec_cut.next_answer(&mut step_cut, &mut cancel).await.unwrap().value, "ok-b");
@@ -2885,7 +3231,6 @@ mod tests {
             miss: Miss::Failed { class: "timeout" },
             summary: "model/backend timeout (TIMEOUT)".into(),
             response_usage: None,
-            tokens_charged: 0,
             observe_health: true,
         }]);
         let err = exec_disp.next_answer(&mut step_disp, &mut cancel).await.err().unwrap();
@@ -2908,7 +3253,6 @@ mod tests {
             miss: Miss::RateLimited { wait: Some(Duration::from_secs(10)) },
             summary: "model/backend quota (429)".into(),
             response_usage: None,
-            tokens_charged: 0,
             observe_health: true,
         }]);
         step.on_call = Some(tx);
@@ -2935,7 +3279,6 @@ mod tests {
             miss: Miss::Empty,
             summary: "model/backend empty-response (EMPTY_ANSWER)".into(),
             response_usage: None,
-            tokens_charged: 0,
             observe_health: true,
         }]);
         step2.on_call = Some(tx2);
@@ -2972,7 +3315,6 @@ mod tests {
                         miss: Miss::Failed { class: "backend" },
                         summary: "model/backend backend (500)".into(),
                         response_usage: None,
-                        tokens_charged: 0,
                         request_bytes: 64,
                         message_refs: Vec::new(),
                         observe_health: true,
@@ -3030,7 +3372,6 @@ mod tests {
                         miss: Miss::Failed { class: "backend" },
                         summary: "model/backend backend (500)".into(),
                         response_usage: None,
-                        tokens_charged: 0,
                         request_bytes: 64,
                         message_refs: Vec::new(),
                         observe_health: true,
@@ -3080,20 +3421,17 @@ mod tests {
                 miss: Miss::Dropped,
                 summary: "model/backend network (INCOMPLETE_STREAM)".into(),
                 response_usage: None,
-                tokens_charged: 0,
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Dropped,
                 summary: "model/backend network (INCOMPLETE_STREAM)".into(),
                 response_usage: None,
-                tokens_charged: 0,
                 observe_health: true,
             },
             ScriptAction::Answer {
                 text: "round-1".into(),
                 response_usage: Some(Some(sample_usage())),
-                tokens_charged: 15,
             },
         ]);
         let mut cancel = Cancellation::none();
@@ -3107,7 +3445,6 @@ mod tests {
         let mut step2 = ScriptedStep::new(vec![ScriptAction::Answer {
             text: "round-2".into(),
             response_usage: Some(Some(sample_usage())),
-            tokens_charged: 15,
         }]);
         assert_eq!(exec.next_answer(&mut step2, &mut cancel).await.unwrap().value, "round-2");
         assert_eq!(exec.steps_used(), 4);
@@ -3118,7 +3455,6 @@ mod tests {
             miss: Miss::Failed { class: "backend" },
             summary: "model/backend backend (500)".into(),
             response_usage: None,
-            tokens_charged: 0,
             observe_health: true,
         }]);
         let err = exec.next_answer(&mut step3, &mut cancel).await.err().unwrap();
@@ -3136,13 +3472,11 @@ mod tests {
                 miss: Miss::Empty,
                 summary: "empty-response".into(),
                 response_usage: Some(Some(sample_usage())),
-                tokens_charged: 0,
                 observe_health: true,
             },
             ScriptAction::Answer {
                 text: "[]".into(),
                 response_usage: Some(Some(sample_usage())),
-                tokens_charged: 0,
             },
         ]);
         assert_eq!(walk_exec.next_answer(&mut walk_step, &mut cancel).await.unwrap().value, "[]");
@@ -3154,7 +3488,11 @@ mod tests {
             .collect();
         assert_eq!(
             summary_rows,
-            [("turn", 2, 2, "b"), ("turn", 3, 0, "b"), ("digest", 0, 0, "a"), ("digest", 0, 1, "a")]
+            [
+                ("turn", 0, 0, "a"), ("turn", 1, 1, "a"), ("turn", 2, 2, "b"),
+                ("turn", 3, 0, "b"), ("turn", 4, 0, "b"),
+                ("digest", 0, 0, "a"), ("digest", 0, 1, "a")
+            ]
         );
     }
 
@@ -3186,7 +3524,6 @@ mod tests {
                     StepResult::Answered {
                         value: "late-answer".into(),
                         response_usage: Some(Some(sample_usage())),
-                        tokens_charged: 15,
                         quota_signal: None,
                     }
                 })
@@ -3266,6 +3603,10 @@ mod tests {
         };
         let ip_route = Route {
             spec: RouteSpec::implicit("a".to_string()),
+            window: super::super::budget::DEFAULT_CONTEXT_TOKENS,
+            pressure: 52_480,
+            from_chain: false,
+            digest_route: false,
             id: "a".to_string(),
             model: "gpt-test".to_string(),
             target: ServiceTarget {
@@ -3276,6 +3617,7 @@ mod tests {
         };
         let result = step
             .step(StepContext {
+                submission: &mut None,
                 route_idx: 0,
                 route: &ip_route,
                 credentials: &[],
@@ -3283,6 +3625,10 @@ mod tests {
                 repeats: 0,
                 remaining: Duration::from_secs(5),
                 max_tokens: 64,
+                rejected: None,
+                extraction: None,
+                usage_job: None,
+                cancellation: Cancellation::none(),
             })
             .await;
         assert!(
@@ -3427,6 +3773,280 @@ mod tests {
             last_model: None,
             answered_route: None,
         }
+    }
+
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn oneshot_digest_keeps_unknown_receipt_while_provider_is_waiting() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fixture = fixture_with_model_port(
+            "digest-submission-receipt",
+            json!({"routes":[route("a")]}),
+            "fixture-digest-key",
+            port,
+            json!({}),
+        );
+        let model_routes = ModelRoute::from_runtime(&fixture.context, &fixture.cfg).unwrap();
+        let mut cfg = turn_chain_cfg(&fixture.context, model_routes, usage::DIGEST_KEY);
+        cfg.usage_job = usage::DIGEST;
+        let mut step = make_oneshot_step(&fixture.context, "private test prompt");
+        let running = tokio::spawn(async move {
+            ChainExecutor::new(cfg)
+                .next_answer(&mut step, &mut Cancellation::none())
+                .await
+        });
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await.expect("provider did not receive the submitted Digest").unwrap();
+        let body = read_loopback_http_request(&mut socket).await;
+        assert_eq!(body["model"], "model-a");
+        let reopened = RuntimeContext::from_root(&fixture.root).unwrap();
+        let prices = crate::pricing::resolve(None);
+        let before = crate::ledger::Ledger::load_all_for_runtime(&reopened).unwrap();
+        let receipt = before.request_summary(&reopened, &prices)
+            .expect("a request at the provider must already have a durable receipt");
+        assert_eq!(receipt["count"], 1);
+        assert_eq!(receipt["unknownUsage"], 1);
+        assert!(receipt["estimatedCost"].is_null());
+        let marker = &fixture.usage_rows()[0];
+        assert_eq!(marker["k"], "request");
+        assert!(marker["attemptId"].is_string() && marker["b"].is_null());
+        assert!(!marker.to_string().contains("private test prompt"));
+        assert!(before.samples.is_empty());
+
+        let body = loopback_completion_body("[]", "stop");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+        assert_eq!(running.await.unwrap().unwrap().value, "[]");
+        let after = crate::ledger::Ledger::load_all_for_runtime(&reopened).unwrap();
+        let receipt = after.request_summary(&reopened, &prices).unwrap();
+        assert_eq!(receipt["count"], 1, "settlement uses the physical submission identity");
+        assert_eq!(receipt["unknownUsage"], 0);
+        assert_eq!(receipt["input"], 4);
+        assert_eq!(receipt["output"], 2);
+        assert_eq!(after.samples.len(), 1);
+    }
+
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn oneshot_digest_refuses_provider_if_submission_receipt_is_unavailable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixture = fixture_with_model_port(
+            "digest-submission-blocked",
+            json!({"routes":[route("a")]}),
+            "fixture-digest-key",
+            listener.local_addr().unwrap().port(),
+            json!({}),
+        );
+        std::fs::create_dir(fixture.root.join("data/token-usage-rust.jsonl")).unwrap();
+        let model_routes = ModelRoute::from_runtime(&fixture.context, &fixture.cfg).unwrap();
+        let mut cfg = turn_chain_cfg(&fixture.context, model_routes, usage::DIGEST_KEY);
+        cfg.usage_job = usage::DIGEST;
+        let mut step = make_oneshot_step(&fixture.context, "test prompt");
+        let mut executor = ChainExecutor::new(cfg);
+        let mut cancel = Cancellation::none();
+        tokio::select! {
+            result = executor.next_answer(&mut step, &mut cancel) => {
+                assert!(matches!(result, Err(ChainError::Aborted(reason))
+                    if reason == "one-shot submission receipt unavailable"));
+            }
+            _ = listener.accept() => panic!("Digest reached provider without durable accounting"),
+        }
+    }
+
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn oneshot_digest_rechecks_route_after_durable_marker_and_withdraws_known_unsent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixture = fixture_with_model_port(
+            "digest-submission-rechecked",
+            json!({"routes":[route("a")]}),
+            "fixture-digest-key",
+            listener.local_addr().unwrap().port(),
+            json!({}),
+        );
+        let model_routes = ModelRoute::from_runtime(&fixture.context, &fixture.cfg).unwrap();
+        let mut cfg = turn_chain_cfg(&fixture.context, model_routes, usage::DIGEST_KEY);
+        cfg.usage_job = usage::DIGEST;
+        let mut executor = ChainExecutor::new(cfg);
+        let mut step = make_oneshot_step(&fixture.context, "test prompt");
+        let mut cancel = Cancellation::none();
+        let changed_path = fixture.root.join("config/config.json");
+        let mut edited = fixture.cfg.clone();
+        edited["harness"]["routes"][0]["maxOutputTokens"] = json!(1);
+        let mut edit = Some((changed_path, edited));
+        crate::runtime::APPEND_IO_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |stage| {
+                if stage == "open" {
+                    if let Some((path, value)) = edit.take() {
+                        std::fs::write(path, value.to_string())?;
+                    }
+                }
+                Ok(())
+            }));
+        });
+        let result = tokio::select! {
+            result = executor.next_answer(&mut step, &mut cancel) => Some(result),
+            _ = listener.accept() => None,
+        };
+        crate::runtime::APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(matches!(result, Some(Err(ChainError::Aborted(_)))),
+            "provider must never poll a request above the new output ceiling");
+        let rows = fixture.usage_rows();
+        assert_eq!(rows[0]["k"], "request");
+        assert_eq!(rows[0]["attemptId"], rows[1]["attemptId"]);
+        let ledger = crate::ledger::Ledger::load_all_for_runtime(&fixture.context).unwrap();
+        assert!(ledger.request_summary(&fixture.context, &crate::pricing::resolve(None)).is_none());
+        assert!(ledger.samples.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shared_checkpoint_has_one_unknown_charge_before_provider_settlement() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixture = fixture_with_model_port(
+            "shared-submission-receipt",
+            json!({"routes":[route("a")]}),
+            "fixture-digest-key",
+            listener.local_addr().unwrap().port(),
+            json!({}),
+        );
+        let db = super::super::store::open_write_connection(&fixture.context).unwrap();
+        db.execute_batch(
+            "CREATE TABLE checkpoint_attempts(id TEXT PRIMARY KEY,conversation TEXT,outcome TEXT,
+                 submitted_ms INTEGER,candidate_expires_ms INTEGER);
+             CREATE TABLE history_extraction(conversation TEXT PRIMARY KEY,lease TEXT,until_ms INTEGER,
+                 candidate TEXT,owner_pid INTEGER,owner_start INTEGER);
+             INSERT INTO checkpoint_attempts VALUES('shared-attempt','group:1','unknown',NULL,NULL);",
+        ).unwrap();
+        let owner = crate::process_identity::current_identity().unwrap();
+        db.execute(
+            "INSERT INTO history_extraction VALUES('group:1','shared-attempt',?1,NULL,?2,?3)",
+            rusqlite::params![crate::parity_clock::now_ms() + 60_000, owner.pid, owner.start as i64],
+        ).unwrap();
+        let model_routes = ModelRoute::from_runtime(&fixture.context, &fixture.cfg).unwrap();
+        let mut cfg = turn_chain_cfg(&fixture.context, model_routes, "group:1");
+        cfg.usage_job = usage::EXTRACTION;
+        let mut step = make_oneshot_step(&fixture.context, "private shared input");
+        let running = tokio::spawn(async move {
+            let mut executor = ChainExecutor::new(cfg);
+            executor.extraction_meter = Some(Arc::new(usage::ExtractionMeter::new("shared-attempt", true)));
+            executor.next_answer(&mut step, &mut Cancellation::none()).await
+        });
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await.expect("provider did not receive shared extraction").unwrap();
+        assert_eq!(read_loopback_http_request(&mut socket).await["model"], "model-a");
+        let summary = || {
+            let reopened = RuntimeContext::from_root(&fixture.root).unwrap();
+            let ledger = crate::ledger::Ledger::load_all_for_runtime(&reopened).unwrap();
+            ledger.request_summary(&reopened, &crate::pricing::resolve(None)).unwrap()
+        };
+        assert_eq!(summary()["unadoptedPreparation"], json!({"count":0,"estimatedCost":0.0}));
+        // A restarted reader can distinguish a vanished lease owner from a
+        // running worker, even while the previous deadline is in the future.
+        db.execute("UPDATE history_extraction SET owner_start=owner_start-1", []).unwrap();
+        let evidence = summary();
+        assert_eq!(evidence["count"], 1);
+        assert_eq!(evidence["unknownUsage"], 1);
+        assert_eq!(evidence["unadoptedPreparation"], json!({"count":1,"estimatedCost":null}));
+        assert_eq!(fixture.usage_rows()[0]["attemptId"], "shared-attempt");
+        running.abort();
+        assert!(running.await.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn same_session_prefix_evidence_distinguishes_append_from_edit_and_shrink() {
+        let fixture = TestFixture::new(
+            "request-prefix-changes",
+            json!({"routes":[route("a")]}),
+            "fixture-prefix-key",
+        );
+        let model_routes = ModelRoute::from_runtime(&fixture.context, &fixture.cfg).unwrap();
+        let route = &model_routes.routes[0];
+        let db = rusqlite::Connection::open(fixture.root.join("data/conversations.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE turns(id TEXT,session_id TEXT);
+             CREATE TABLE model_attempts(id TEXT,turn_id TEXT);
+             CREATE TABLE events(seq INTEGER,session_id TEXT,turn_id TEXT,attempt_id TEXT,kind TEXT,payload TEXT);
+             INSERT INTO turns VALUES('turn-a','session-a');
+             INSERT INTO model_attempts VALUES('first','turn-a'),('local-drop','turn-a'),('second','turn-a');
+             INSERT INTO events VALUES(1,'session-a','turn-a','first','model_attempt_started',NULL),
+                                      (2,'session-a','turn-a','local-drop','model_attempt_started',NULL),
+                                      (3,'session-a','turn-a','local-drop','model_not_submitted',NULL),
+                                      (4,'session-a','turn-a','second','model_attempt_started',NULL);",
+        ).unwrap();
+        let system = json!({"role":"system","content":"private fixture instruction"});
+        let message = |content| json!({"role":"user","content":content});
+        let answer = json!({"role":"assistant","content":"private fixture answer"});
+        let base = [system.clone(), message("first"), answer.clone(), message("second")];
+        let mut appended = base.to_vec();
+        appended.extend([answer, message("third")]);
+        let mut edited = appended.clone();
+        edited[1]["content"] = json!("edited earlier message");
+        let shortened = [system, message("fourth")];
+        let withdrawn = [json!({"role":"system","content":"withheld instruction"}), message("local")];
+
+        let summarize = |before: &[Value], after: &[Value]| {
+            let mut ledger = crate::ledger::Ledger::empty("unused.jsonl", None);
+            for (id, messages) in [("first", before), ("local-drop", &withdrawn), ("second", after)] {
+                let prefix = route.prefix(&json!({"model":"model-a","messages":messages}));
+                assert!(!prefix.contains("private fixture"));
+                ledger.apply(&json!({
+                    "k":"request","engine":usage::ENGINE,"job":usage::TURN,"attemptId":id,
+                    "protocol":"chat_completions","prefix":prefix,"usage":{"state":"unavailable"},
+                }));
+            }
+            ledger.request_summary(&fixture.context, &crate::pricing::resolve(None)).unwrap()
+        };
+        assert_eq!(summarize(&base, &appended)["modifiedPrefixes"], 0);
+        assert_eq!(summarize(&base, &edited)["modifiedPrefixes"], 1);
+        assert_eq!(summarize(&appended, &shortened)["modifiedPrefixes"], 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn oneshot_digest_preserves_large_reported_usage_across_retries() {
+        use crate::harness::one_shot::{digest_walk_of, Job, OneShot, RouteWalk};
+
+        let response = |content| {
+            let mut body: Value =
+                serde_json::from_str(&loopback_completion_body(content, "stop")).unwrap();
+            body["usage"] = json!({"prompt_tokens": i32::MAX, "completion_tokens": 1});
+            LoopbackReply::Json {
+                status: 200,
+                headers: "",
+                body: body.to_string(),
+            }
+        };
+        let (port, server) = start_loopback_model_server(vec![response(""), response("[]")]).await;
+        let fixture = fixture_with_model_port(
+            "digest-usage",
+            json!({"routes":[route("a")]}),
+            "fixture-digest-key",
+            port,
+            json!({}),
+        );
+        let walk = RouteWalk::new(
+            &fixture.context,
+            Job::Digest,
+            usage::DIGEST_KEY,
+            digest_walk_of(&fixture.cfg).unwrap(),
+            Duration::from_secs(10),
+            128,
+        )
+        .unwrap()
+        .with_unit(Duration::from_millis(1));
+        let result =
+            tokio::task::spawn_blocking(move || walk.complete_with_usage("system", "input"))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(server.await.unwrap(), ["model-a", "model-a"]);
+        assert_eq!(result, ("[]".into(), u64::from(u32::MAX) + 1));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3884,20 +4504,17 @@ mod tests {
                 miss: Miss::RateLimited { wait: None },
                 summary: "model/backend quota (429)".into(),
                 response_usage: None,
-                tokens_charged: 0,
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Failed { class: "network" },
                 summary: "model/backend network (MODEL_CONNECTION_ERROR)".into(),
                 response_usage: None,
-                tokens_charged: 0,
                 observe_health: true,
             },
             ScriptAction::Answer {
                 text: "from-b-after-429-net".into(),
                 response_usage: None,
-                tokens_charged: 0,
             },
         ]);
         let mut cancel4 = Cancellation::none();
@@ -4016,7 +4633,6 @@ mod tests {
                         miss: Miss::RateLimited { wait: None },
                         summary: "model/backend quota (429)".into(),
                         response_usage: None,
-                        tokens_charged: 0,
                         request_bytes: 0,
                         message_refs: Vec::new(),
                         observe_health: true,

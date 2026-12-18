@@ -1,4 +1,5 @@
 import { apiRequest } from './client';
+import type { DetailedModelRoute } from './config';
 import { canonicalMode } from '../utils/participationMode';
 
 export interface SnowlumaHealth {
@@ -297,6 +298,7 @@ export interface ConversationSettingsListResponse {
   ok: boolean;
   note: string;
   storeError?: string;
+  editRevisions?: Record<string, Record<string, string>>;
   settings: {
     key: string;
     scope: string;
@@ -319,13 +321,11 @@ export interface ModelRoutesResponse {
   setting: string;
   firstRoute: string | null;
   error?: string;
-  routes: {
-    id: string;
-    model: string;
+  routes: (DetailedModelRoute & {
     reasoningEffort: string | null;
     retry429: boolean;
     health: { state: 'ok' | 'failed' | 'unknown'; since?: number; class?: string };
-  }[];
+  })[];
   allFailed: boolean;
   healthError?: string;
   storeError?: string;
@@ -582,6 +582,8 @@ export async function fetchModelRoutes(): Promise<ModelRoutesResponse> {
 
 export type ConversationSettingKey =
   | 'conversation.route'
+  | 'conversation.search'
+  | 'conversation.temporary'
   | 'conversation.voiceTranscription'
   | 'conversation.voiceTts'
   | 'conversation.forwardLongReplies';
@@ -590,19 +592,21 @@ export async function setConversationSetting(
   conversation: string,
   setting: ConversationSettingKey,
   value: unknown,
+  expectedRevision?: string,
 ): Promise<{ ok: boolean }> {
   return apiRequest('/api/settings/conversation/set', {
     method: 'POST',
-    body: { conversation, setting, value },
+    body: { conversation, setting, value, expectedRevision },
   });
 }
 
 export async function resetConversationSetting(
   conversation: string,
   setting: ConversationSettingKey,
+  expectedRevision?: string,
 ): Promise<{ ok: boolean }> {
   return apiRequest('/api/settings/conversation/reset', {
     method: 'POST',
-    body: { conversation, setting },
+    body: { conversation, setting, expectedRevision },
   });
 }

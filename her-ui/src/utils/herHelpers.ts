@@ -1,5 +1,5 @@
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
+import { ApiRequestError, fetchSettingsList, isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
 import { useConsole } from '../stores/consoleStore';
 import { formatErrorMessage } from './format';
 import {
@@ -13,6 +13,66 @@ import {
 export { unicodeScalarLength, utf8ByteLength };
 
 const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
+  'memory.enabled': {
+    label: '自动回忆',
+    hint: '控制自动附带的记忆。长期记忆提取和历史摘要有各自的设置。',
+  },
+  'memory.autoFlush.enabled': {
+    label: '计划 Digest 开关',
+    hint: '控制每日 Digest 和定期积压检查。暂停的计划还需在调度页恢复。',
+  },
+  'memory.learning.mode': {
+    label: '长期记忆提取',
+    hint: '默认仅由计划 Digest 提取。允许共用时，摘要与 Digest 只有在可见范围、用途、模型和预算相容时才会合并。',
+  },
+  'memory.temporary': {
+    label: '默认临时会话',
+    hint: '保留本会话上下文，排除新消息的长期学习。',
+  },
+  'memory.digest.time': {
+    label: '每日 Digest 时间',
+    hint: '当地时间，需与备份至少相隔 30 分钟。',
+  },
+  'memory.digest.checkMinute': {
+    label: 'Digest 检查分钟',
+    hint: '每半小时内的分钟数。不得与每日重型任务同时启动。',
+  },
+  'memory.digest.dailyTokenCap': {
+    label: 'Digest 每日用量上限',
+    hint: '对 Digest 和可共用的提取应用此上限。由账本记录实际用量。',
+  },
+  'harness.summaries': {
+    label: '历史摘要',
+    hint: '为已完成的历史轮次准备摘要。关闭后保留已采用的检查点。',
+  },
+  'harness.preparation.enabled': {
+    label: '后台检查点准备',
+    hint: '空闲或窗口压力满足条件时准备检查点。会话请求不等待后台结果。',
+  },
+  'harness.preparation.exclusive': {
+    label: '独占后台准备资源',
+    hint: '仅在后台准备与对话不会争用服务器资源时开启。',
+  },
+  'harness.preparation.dailyTokenCap': {
+    label: '后台准备每日用量上限',
+    hint: '同时预留估算输入和允许输出。设为 0 暂停准备；未知用量当天保留预留额度。',
+  },
+  'wake.turnHardCapMs': {
+    label: 'Mimic 回合硬时限（毫秒）',
+    hint: '恢复默认后根据观察和收尾时间计算。',
+  },
+  'wake.turnCeilingMs': {
+    label: 'Mimic 绝对回合时限（毫秒）',
+    hint: '从派发时计时。等待和重试都计入。',
+  },
+  'webSearch.mode': {
+    label: '互动检索权限',
+    hint: '继承路由选择、仅允许 Managed，或关闭。会话限制可进一步收紧。',
+  },
+  'webSearch.automation': {
+    label: '自动唤醒检索权限',
+    hint: '适用于定时和提醒。默认关闭。',
+  },
   'harness.apiBaseUrl': {
     label: '模型接口地址（harness.apiBaseUrl）',
     hint: 'OpenAI 兼容接口地址，支持回环 HTTP 或 HTTPS（保留显式路径前缀如 /compatible-mode/v1，仅裸域名自动补全 /v1）；留空或恢复默认将回退至 dependencies.json。修改此地址后，原端点绑定的密钥将失效，需重新输入。',
@@ -37,13 +97,13 @@ const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
     label: '决策路由单次超时（毫秒）',
     hint: '每次 Decision call 单次尝试的端到端超时上限（1000–15000 毫秒，默认 5000）。',
   },
-  'harness.maxSteps': {
-    label: '单回合最大模型请求步数',
-    hint: '单个 harness 回合内最多允许调用模型的次数（每次工具调用额外计 1 步）；每回合开始时读取。',
+  'harness.contextTokens': {
+    label: '路由上下文窗口',
+    hint: '用 JSON 对象按路由 ID 设置窗口，每条 1,000 至 10,000,000 Token。未列出的路由默认使用 64,000。',
   },
-  'harness.maxTokens': {
-    label: '单回合 Token 预算上限',
-    hint: '单个 harness 回合内所有模型请求累计允许使用的 Token 总预算；每回合开始时读取。',
+  'harness.historyShare': {
+    label: '历史预算比例',
+    hint: '取值 0.1 至 0.95。比例四舍五入到千分位后乘以路由窗口，再向下取整，得到上下文软阈值。',
   },
   'memory.digest.model': {
     label: '记忆摘要模型',
@@ -56,6 +116,10 @@ const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
   'webSearch.model': {
     label: '网页检索辅助模型',
     hint: '用于执行网页联网搜索或摘要的指定模型 ID（留空时沿用默认配置）。',
+  },
+  'webSearch.provider': {
+    label: '检索服务商',
+    hint: '自动选择时按通道优先级尝试。指定服务商后只发送检查过的检索词。使用 Responses 需要指定网页检索辅助模型。',
   },
   'webSearch.providerOrder': {
     label: '网页检索通道优先级（webSearch.providerOrder）',
@@ -369,6 +433,31 @@ export function settingValuesEqual(a: unknown, b: unknown): boolean {
   );
 }
 
+export async function haveCurrentSettings(items: SettingItemView[]): Promise<boolean> {
+  const current = await fetchSettingsList();
+  if (!current.ok || current.storeError || !Array.isArray(current.settings)) return false;
+  return items.every((prior) => {
+    const live = current.settings.find(({ key }) => key === prior.key);
+    return live && prior.editRevision === live.editRevision && prior.source === live.source && Boolean(prior.redacted) === Boolean(live.redacted) &&
+      settingValuesEqual(prior.stored, live.stored) && settingValuesEqual(prior.value, live.value);
+  });
+}
+
+export async function requireCurrentSetting(baseline: SettingItemView | undefined): Promise<void> {
+  if (!baseline || !await haveCurrentSettings([baseline])) {
+    throw new Error('设置已在别处更改或暂不可读取。草稿已保留，请核对当前值。');
+  }
+}
+
+export function formatSettingWriteError(item: SettingItemView | undefined, error: unknown, fallback: string) {
+  if (error instanceof ApiRequestError && error.status === 409) {
+    return '设置或模型接口已在别处更改。草稿已保留，请核对当前值。';
+  }
+  return item?.kind.type === 'password' || item?.kind.type === 'password list'
+    ? fallback
+    : formatErrorMessage(error, fallback);
+}
+
 export function useSettingsDrafts(
   items: SettingItemView[],
   labelPrefix: string,
@@ -377,6 +466,7 @@ export function useSettingsDrafts(
     extraDirty?: ExtraDirtySource | null;
     onSettled?: (keys: string[]) => void | Promise<void>;
     activeEndpoint?: string | null;
+    checkLiveBaseline?: boolean;
   } = {},
 ) {
   const { resetSetting, openConfirm, pushToast, refreshLiveData, setDirtyEntry } = useConsole();
@@ -387,6 +477,9 @@ export function useSettingsDrafts(
   const itemsRef = useRef(items);
   const activeEndpointRef = useRef(options.activeEndpoint);
   const draftRevRef = useRef<Record<string, number>>({});
+  const draftBaseRef = useRef<Record<string, SettingItemView>>({});
+  const credentialEndpointRef = useRef<string | null>(null);
+  const checkLiveBaseline = options.checkLiveBaseline === true;
   const manageDirtyBar = options.manageDirtyBar !== false;
   const extraDirty = options.extraDirty ?? null;
   const onSettledRef = useRef(options.onSettled);
@@ -434,11 +527,26 @@ export function useSettingsDrafts(
   const hasValidationErrors = Object.keys(validationErrors).length > 0;
 
   const setDraft = useCallback((key: string, value: unknown) => {
+    const item = itemsRef.current.find((setting) => setting.key === key);
+    if (checkLiveBaseline && item) {
+      if (!isSettingDraftDirty(item, value)) delete draftBaseRef.current[key];
+      else if (!draftBaseRef.current[key]) {
+        draftBaseRef.current[key] = item;
+        if (MODEL_CREDENTIAL_KEYS.has(key)) {
+          credentialEndpointRef.current = activeEndpointRef.current !== undefined
+            ? activeEndpointRef.current
+            : resolveActiveModelEndpoint(itemsRef.current) ?? null;
+        }
+      }
+    }
     draftRevRef.current[key] = (draftRevRef.current[key] ?? 0) + 1;
     setDrafts((prev) => ({ ...prev, [key]: value }));
-  }, []);
+  }, [checkLiveBaseline]);
+
+  const getDraftBaseline = useCallback((key: string) => draftBaseRef.current[key], []);
 
   const clearDraft = useCallback((key: string) => {
+    delete draftBaseRef.current[key];
     draftRevRef.current[key] = (draftRevRef.current[key] ?? 0) + 1;
     setDrafts((prev) => {
       if (!(key in prev)) return prev;
@@ -452,6 +560,7 @@ export function useSettingsDrafts(
     for (const key of Object.keys(draftRevRef.current)) {
       draftRevRef.current[key] = (draftRevRef.current[key] ?? 0) + 1;
     }
+    draftBaseRef.current = {};
     setDrafts({});
   }, []);
 
@@ -463,6 +572,8 @@ export function useSettingsDrafts(
         rev: number;
         confirm: boolean;
         item?: SettingItemView;
+        expectedRevision?: string;
+        credentialEndpoint?: string | null;
       }[],
       captured?: {
         initialEndpoint: string | null;
@@ -474,9 +585,29 @@ export function useSettingsDrafts(
         return { saved: 0, failed: [] };
       }
 
-      const active = snapshots.filter(({ key, rev }) => (draftRevRef.current[key] ?? 0) === rev);
-      if (active.length === 0) {
-        return { saved: 0, failed: [] };
+      const stillCurrentDraft = ({ key, rev }: { key: string; rev: number }) =>
+        (draftRevRef.current[key] ?? 0) === rev;
+      let active = snapshots.filter(stillCurrentDraft);
+      if (active.length === 0) return { saved: 0, failed: [] };
+
+      if (checkLiveBaseline) {
+        const baselines = active.flatMap(({ key }) =>
+          draftBaseRef.current[key] ? [draftBaseRef.current[key]] : [],
+        );
+        let reason: string | null = null;
+        try {
+          if (baselines.length !== active.length || !await haveCurrentSettings(baselines)) {
+            reason = '设置已在别处更改或暂不可读取。草稿已保留，请核对当前值后重新编辑。';
+          }
+        } catch {
+          reason = '无法验证当前设置。草稿已保留。';
+        }
+        if (reason) {
+          if (!captured?.suppressErrorToast) pushToast(reason, 'warn');
+          return { saved: 0, failed: [reason] };
+        }
+        active = active.filter(stillCurrentDraft);
+        if (active.length === 0) return { saved: 0, failed: [] };
       }
 
       const saveOne = async ({
@@ -486,6 +617,7 @@ export function useSettingsDrafts(
         confirm,
         item,
         expectedEndpoint,
+        expectedRevision,
       }: {
         key: string;
         value: unknown;
@@ -493,6 +625,7 @@ export function useSettingsDrafts(
         confirm: boolean;
         item?: SettingItemView;
         expectedEndpoint?: string;
+        expectedRevision?: string;
       }) => {
         try {
           if (item) {
@@ -511,8 +644,8 @@ export function useSettingsDrafts(
             (item?.kind.type === 'model endpoint' || key === MODEL_ENDPOINT_KEY) &&
             parsedValue === null;
           const res = isClearedEndpoint
-            ? await resetSettingValue(key, confirm)
-            : await saveSettingValue(key, parsedValue, confirm, expectedEndpoint);
+            ? await resetSettingValue(key, confirm, expectedRevision)
+            : await saveSettingValue(key, parsedValue, confirm, expectedEndpoint, expectedRevision);
           const warn = typeof res.wakeRefreshError === 'string' ? res.wakeRefreshError : null;
           return { key, rev, ok: true as const, warn, value: res.value };
         } catch (err) {
@@ -520,7 +653,7 @@ export function useSettingsDrafts(
             key,
             rev,
             ok: false as const,
-            error: `${key}: ${formatErrorMessage(err, '保存失败')}`,
+            error: `${key}: ${formatSettingWriteError(item, err, '保存失败')}`,
           };
         }
       };
@@ -554,33 +687,23 @@ export function useSettingsDrafts(
               : fallbackEndpoint;
       }
 
-      const modelCredentialBlocked = !endpointEntry && !resolvedEndpoint;
-      const submittableOtherEntries = modelCredentialBlocked
-        ? otherEntries.filter((entry) => !MODEL_CREDENTIAL_KEYS.has(entry.key))
-        : otherEntries;
-      const blockedOutcomes = modelCredentialBlocked
-        ? otherEntries
-            .filter((entry) => MODEL_CREDENTIAL_KEYS.has(entry.key))
-            .map((entry) => ({
-              key: entry.key,
-              rev: entry.rev,
-              ok: false as const,
-              error: `${entry.key}: 当前模型接口地址不可用，请刷新后再保存密钥`,
-            }))
-        : [];
-
       // Reserve every remaining key's per-key write lock in api/client.ts synchronously on tick 0.
-      const restOutcomes = await Promise.all(
-        submittableOtherEntries.map((entry) =>
-          saveOne({
-            ...entry,
-            expectedEndpoint: MODEL_CREDENTIAL_KEYS.has(entry.key)
-              ? (resolvedEndpoint ?? '')
-              : undefined,
-          }),
-        ),
-      );
-      outcomes.push(...blockedOutcomes, ...restOutcomes);
+      const restOutcomes = await Promise.all(otherEntries.filter(stillCurrentDraft).map((entry) => {
+        if (!MODEL_CREDENTIAL_KEYS.has(entry.key)) return saveOne(entry);
+        const endpoint = endpointEntry || entry.credentialEndpoint === undefined
+          ? resolvedEndpoint : entry.credentialEndpoint;
+        if (!endpoint || endpoint !== resolvedEndpoint) {
+          return {
+            key: entry.key,
+            rev: entry.rev,
+            ok: false as const,
+            error: `${entry.key}: 模型接口地址已更改或不可用。密钥草稿已保留。`,
+          };
+        }
+        if (endpointEntry) credentialEndpointRef.current = endpoint;
+        return saveOne({ ...entry, expectedEndpoint: endpoint });
+      }));
+      outcomes.push(...restOutcomes);
 
       const failed: string[] = [];
       const warnings: string[] = [];
@@ -596,6 +719,9 @@ export function useSettingsDrafts(
       }
 
       if (savedEntries.length > 0) {
+        for (const { key, rev } of savedEntries) {
+          if ((draftRevRef.current[key] ?? 0) === rev) delete draftBaseRef.current[key];
+        }
         await refreshLiveData();
         await onSettledRef.current?.(savedEntries.map((e) => e.key));
         if (mountedRef.current) {
@@ -628,7 +754,7 @@ export function useSettingsDrafts(
 
       return { saved: savedEntries.length, failed, resolvedEndpoint };
     },
-    [refreshLiveData, pushToast, labelPrefix],
+    [checkLiveBaseline, refreshLiveData, pushToast, labelPrefix],
   );
 
   const saveAll = useCallback(
@@ -668,6 +794,8 @@ export function useSettingsDrafts(
           value: drafts[key],
           rev: draftRevRef.current[key] ?? 0,
           confirm: Boolean(item?.confirm),
+          expectedRevision: draftBaseRef.current[key]?.editRevision,
+          credentialEndpoint: checkLiveBaseline ? credentialEndpointRef.current : undefined,
           item,
         };
       });
@@ -747,7 +875,7 @@ export function useSettingsDrafts(
         defaultEndpoint: capturedDefaultEndpoint,
       });
     },
-    [dirtyKeys, drafts, executeSaveBatch, openConfirm, pushToast],
+    [checkLiveBaseline, dirtyKeys, drafts, executeSaveBatch, openConfirm, pushToast],
   );
 
   useEffect(() => {
@@ -816,6 +944,7 @@ export function useSettingsDrafts(
   const handleReset = useCallback(
     (key: string) => {
       const item = itemsRef.current.find((s) => s.key === key);
+      const baseline = checkLiveBaseline ? draftBaseRef.current[key] ?? item : undefined;
       const needsConfirm = Boolean(item?.confirm);
       const decisionRouteVal = itemsRef.current.find(
         (s) => s.key === 'harness.decision.route',
@@ -845,9 +974,11 @@ export function useSettingsDrafts(
           const rev = draftRevRef.current[key] ?? 0;
           if (mountedRef.current) setSaving(true);
           try {
-            await resetSetting(key, needsConfirm);
+            if (checkLiveBaseline) await requireCurrentSetting(baseline);
+            await resetSetting(key, needsConfirm, baseline?.editRevision);
             await onSettledRef.current?.([key]);
             if (!mountedRef.current) return;
+            if ((draftRevRef.current[key] ?? 0) === rev) delete draftBaseRef.current[key];
             setDrafts((prev) => {
               if (!(key in prev) || (draftRevRef.current[key] ?? 0) !== rev) {
                 return prev;
@@ -857,14 +988,14 @@ export function useSettingsDrafts(
               return next;
             });
           } catch (err) {
-            throw new Error(formatErrorMessage(err, `恢复 ${key} 默认值失败`));
+            throw new Error(formatSettingWriteError(item, err, `恢复 ${key} 默认值失败`));
           } finally {
             if (mountedRef.current) setSaving(false);
           }
         },
       });
     },
-    [openConfirm, resetSetting, pushToast],
+    [checkLiveBaseline, openConfirm, resetSetting, pushToast],
   );
 
   return {
@@ -875,6 +1006,7 @@ export function useSettingsDrafts(
     saving,
     setDraft,
     clearDraft,
+    getDraftBaseline,
     discardAll,
     saveAll,
     handleReset,

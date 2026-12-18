@@ -178,6 +178,7 @@ impl Fixture {
             .unwrap_or_default()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["k"] == "turn")
             .map(|row| {
                 let route = row["route"].as_str().unwrap_or("").to_string();
                 (route, row["retry"].as_i64().unwrap_or(-1), row["turn"].as_i64().unwrap_or(-1))
@@ -226,7 +227,7 @@ fn digest_walk_moves_to_the_next_route_after_an_explicit_error() {
     let model = digest_model(&fixture.context, &fixture.cfg).unwrap();
     assert_eq!(model.complete("system", "input"), Ok("[]".to_string()), "the digest's model port walks the chain");
     assert_eq!(relay.asked(), ["model-a", "model-b"], "the next route after a 500, and nothing after the answer");
-    assert_eq!(places(&fixture.usage()), [("b", 1)], "a 500 has no response end; the answer is the walk's second request");
+    assert_eq!(places(&fixture.usage()), [("a", 0), ("b", 1)], "the 500 and the answer are separate submissions");
     assert_eq!(fixture.health(), ["a=failed", "b=ok"]);
     let failovers = fixture.records("failover-step");
     assert!(
@@ -353,29 +354,44 @@ fn digest_walk_a_request_cut_by_the_walk_bound_is_no_route_health() {
 }
 
 #[test]
-fn digest_walk_a_summary_cancelled_in_a_rate_limit_wait_sends_no_further_request() {
-    // The first 429 asks a 400 ms wait; the turn is cancelled 100 ms in, during that wait.
-    let relay = Relay::start(vec![("model-a", at_once(Kind::Status(429, "retry-after-ms: 400\r\n")))]);
-    let fixture = Fixture::new("summary-cancel", &relay, chain_of(&["a"]));
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
-    let deadline = tokio::time::Instant::now() + crate::harness::handover::SUMMARY_RESERVE + Duration::from_secs(10);
-    let canceller = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
-        let _ = cancel.send(true);
-    });
-    let outcome = runtime.block_on(crate::harness::handover::summarise_text(
+fn digest_walk_applies_live_input_limit_when_its_plan_predates_binding() {
+    let relay = Relay::start(vec![("model-a", at_once(Kind::Answer("[]")))]);
+    let fixture = Fixture::new("live-cap", &relay, chain_of(&["a"]));
+    let mut live = fixture.cfg.clone();
+    live["harness"]["routes"][0]["maxInputTokens"] = json!(1);
+    std::fs::write(
+        fixture.root.join("config/config.json"),
+        live.to_string(),
+    )
+    .unwrap();
+
+    let walk = fixture.walk(Duration::from_secs(5));
+    assert_eq!(walk.complete("system", "input"), Err(ModelError("capacity")));
+    assert!(relay.asked().is_empty());
+    assert!(fixture.usage().is_empty());
+}
+
+#[test]
+fn extraction_never_enters_the_turn_retry_or_failover_path_after_rate_limiting() {
+    let relay = Relay::start(vec![(
+        "model-a",
+        at_once(Kind::Status(429, "retry-after-ms: 400\r\n")),
+    )]);
+    let fixture = Fixture::new("summary-rate", &relay, chain_of(&["a", "b"]));
+    let port = extraction_model(
         &fixture.context,
         &fixture.cfg,
-        "transcript",
-        &mut cancelled,
-        deadline,
-    ));
-    canceller.join().unwrap();
-    assert!(matches!(outcome, Err(crate::harness::Failure::Cancelled)), "the turn ends at once on its cancellation");
-    // The walk's wait ends after 400 ms: the request it would send then is never sent.
-    std::thread::sleep(Duration::from_millis(600));
-    assert_eq!(relay.asked(), ["model-a"], "a cancelled summary sends no request after its wait");
+        "group:1",
+        usage::SUMMARY,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        port.complete("system", "transcript"),
+        Err(ModelError("quota"))
+    );
+    assert_eq!(relay.asked(), ["model-a"]);
+    assert!(fixture.records("failover-step").is_empty());
 }
 
 #[test]
@@ -484,9 +500,17 @@ fn digest_walk_records_name_routes_without_the_credential() {
     );
     let ans_ledger =
         std::fs::read_to_string(fixture_ans.root.join("data/token-usage-rust.jsonl")).unwrap();
-    let row: Value = serde_json::from_str(ans_ledger.lines().next().unwrap()).unwrap();
-    assert_eq!(row["route"], "id-[REDACTED]");
-    assert_eq!(row["model"], "model-c");
+    let rows: Vec<Value> = ans_ledger.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["k"], "request");
+    assert_eq!(rows[1]["k"], "turn");
+    assert_eq!(rows[0]["attemptId"], rows[1]["attemptId"]);
+    for row in rows {
+        assert_eq!(row["route"], "id-[REDACTED]");
+        assert_eq!(row["model"], "model-c");
+    }
 }
 
 #[test]

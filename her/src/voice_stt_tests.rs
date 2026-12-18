@@ -2433,6 +2433,9 @@ async fn voice_stt_fresh_result_digest_durability_and_missing_event_preservation
             "timeoutMs": 3000
         }),
     );
+    let mut cfg = context.load_config_document().unwrap();
+    cfg["allow"]["groups"] = json!([777054]);
+    std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
     let event_key = "group:777054|message:digest-1";
     let raw_event = json!({
         "post_type": "message",
@@ -2444,12 +2447,14 @@ async fn voice_stt_fresh_result_digest_durability_and_missing_event_preservation
         "message": [{"type": "record", "data": {"url": "https://voice.fixture.test/digest-1"}}],
         "sender": {"card": "乙"}
     });
+    let admission = crate::social_state::capture_admission(&context, "group:777054").unwrap();
     journal
-        .record_received(
+        .record_received_with_admission(
             event_key.to_string(),
             "group:777054".to_string(),
             raw_event.to_string(),
             100,
+            Some(admission),
         )
         .await
         .unwrap();
@@ -2539,7 +2544,7 @@ async fn voice_stt_fresh_result_digest_durability_and_missing_event_preservation
         .await
         .unwrap();
     let stored_voice = stored_rows[0]
-        .4
+        .voice
         .as_ref()
         .expect("inbound_events must retain durable voice metadata");
     let mut cfg_off = cfg_on.clone();

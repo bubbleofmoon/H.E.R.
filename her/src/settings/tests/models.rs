@@ -3,8 +3,8 @@ use super::*;
 
 const MODEL_KEYS: [&str; 6] = [
     "harness.model",
-    "harness.maxSteps",
-    "harness.maxTokens",
+    "harness.contextTokens",
+    "harness.historyShare",
     "memory.digest.model",
     "memory.digest.timeoutSecs",
     "webSearch.model",
@@ -22,15 +22,184 @@ fn model_fixture(label: &str) -> (FixtureRoot, RuntimeContext) {
     (root, context)
 }
 
+#[test]
+fn search_policy_settings_expose_presence_and_validity_without_raw_values() {
+    let (root, context) = model_fixture("search policy settings");
+    let preview = || {
+        let (status, reply) = admin_request(&context, "GET", "/api/settings", None);
+        assert_eq!(status, 200, "{reply}");
+        reply["searchPolicy"].clone()
+    };
+    assert_eq!(
+        preview(),
+        json!({
+            "mode": "route", "automation": "off", "provider": "auto",
+            "providerOrder": "default", "explicitModel": false,
+            "endpointRestricted": false, "maxUsesConfigured": false
+        })
+    );
+    write_config(&root, |cfg| {
+        cfg["webSearch"] = json!({
+            "providerOrder": ["deepseek", "bing"], "provider": "responses",
+            "maxUses": 2, "baseURL": "https://example.invalid/private", "model": "configured-model"
+        });
+    });
+    assert_eq!(
+        preview(),
+        json!({
+            "mode": "route", "automation": "off", "provider": "responses",
+            "providerOrder": "explicit", "explicitModel": true,
+            "endpointRestricted": true, "maxUsesConfigured": true
+        })
+    );
+    write_config(&root, |cfg| {
+        cfg["webSearch"] = json!({
+            "mode": null, "automation": "invalid", "provider": "invalid",
+            "providerOrder": ["deepseek", "deepseek"], "model": " ",
+            "tavilyBaseURL": "", "maxUses": null
+        });
+    });
+    assert_eq!(
+        preview(),
+        json!({
+            "mode": null, "automation": null, "provider": null,
+            "providerOrder": "invalid", "explicitModel": false,
+            "endpointRestricted": true, "maxUsesConfigured": false
+        })
+    );
+}
+
+fn work_coverage(context: &RuntimeContext) -> Value {
+    let (status, reply) = admin_request(context, "GET", "/api/settings/models", None);
+    assert_eq!(status, 200, "{reply}");
+    reply["workCoverage"].clone()
+}
+
+#[test]
+fn work_coverage_never_initializes_or_repairs_missing_or_legacy_evidence() {
+    let (root, context) = model_fixture("work coverage legacy");
+    write_config(&root, |cfg| {
+        cfg["memory"]["learning"]["mode"] = json!("shared")
+    });
+    let data = root.0.join("data");
+    let legacy = data.join("playbooks.json");
+    std::fs::write(
+        &legacy,
+        r#"{"format":1,"nextId":1,"nextAuditId":1,"proposals":[],"refusalAudit":[]}"#,
+    )
+    .unwrap();
+    let unavailable = json!({
+        "sharing":"unavailable", "lastPreparation":null, "pendingPackets":null,
+        "digest":null, "joint":null
+    });
+    assert_eq!(work_coverage(&context), unavailable);
+    assert!(legacy.exists());
+    for name in ["evolution.db", "memory.db", "conversations.db"] {
+        assert!(!data.join(name).exists(), "read created {name}");
+    }
+
+    drop(crate::memory::open_ready_for_runtime(&context).unwrap());
+    let db = crate::harness::store::open_write_connection(&context).unwrap();
+    db.execute_batch(
+        "CREATE TABLE checkpoint_attempts(id TEXT PRIMARY KEY, outcome TEXT, submitted_ms INTEGER);
+         INSERT INTO checkpoint_attempts VALUES('private-attempt','ready',4);",
+    )
+    .unwrap();
+    drop(db);
+    let before =
+        ["conversations.db", "memory.db"].map(|name| std::fs::read(data.join(name)).unwrap());
+    assert_eq!(work_coverage(&context), unavailable);
+    for (name, saved) in ["conversations.db", "memory.db"].into_iter().zip(before) {
+        assert_eq!(
+            std::fs::read(data.join(name)).unwrap(),
+            saved,
+            "{name} changed on read"
+        );
+    }
+    std::fs::write(&legacy, "unreadable fixture").unwrap();
+    std::fs::write(data.join("memory.db"), "invalid fixture").unwrap();
+    assert_eq!(work_coverage(&context), unavailable);
+    assert_eq!(
+        std::fs::read_to_string(data.join("memory.db")).unwrap(),
+        "invalid fixture"
+    );
+}
+
+#[test]
+fn work_coverage_counts_only_confirmed_digest_receipts_after_reopen() {
+    use her_memory::{DigestCoverage, DigestReceipt};
+
+    let (root, context) = model_fixture("work coverage");
+    let store = crate::memory::open_store(&context, &context.load_config().unwrap()).unwrap();
+    let extraction = "private-attempt";
+    assert!(store.reserve_digest("day", extraction, 5, 10).unwrap());
+    let sources = [
+        DigestReceipt {
+            identity: "private-source".into(),
+            original: Some(42),
+            position: 1,
+            reply_ms: None,
+            gap: None,
+        },
+        DigestReceipt {
+            identity: "private-reply".into(),
+            original: None,
+            position: 42,
+            reply_ms: Some(10),
+            gap: None,
+        },
+        DigestReceipt {
+            identity: "private-gap".into(),
+            original: None,
+            position: 25,
+            reply_ms: None,
+            gap: Some("projection-unavailable".into()),
+        },
+    ];
+    // An explicitly empty result still covers the original. Neither the
+    // cursor nor a reply with the same sequence indicates further coverage.
+    let coverage = DigestCoverage {
+        extraction,
+        sources: &sources,
+        expected_replies: (0, 0),
+    };
+    assert!(store
+        .for_reader("group:912")
+        .write_covered_digest(
+            "inbound",
+            0,
+            25,
+            (10, 42),
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(&coverage),
+        )
+        .unwrap()
+        .is_some());
+    drop(store);
+
+    let reopened = RuntimeContext::from_root(&root.0).unwrap();
+    let work = work_coverage(&reopened);
+    assert_eq!(
+        work["digest"],
+        json!({"originals": 1, "replies": 1, "gaps": 1})
+    );
+    assert!(!work.to_string().contains("private-"));
+    assert!(!work.to_string().contains("group:912"));
+}
+
 /// The model id the next harness turn uses (`ModelRoute::from_runtime` on the loader's configuration), or its error.
 fn next_turn_model(context: &RuntimeContext) -> Result<String, String> {
     crate::harness::ModelRoute::from_runtime(context, &context.load_config().unwrap())
         .map(|route| route.model_name().to_string())
 }
 
-/// The step and token budgets the next harness turn captures.
-fn next_turn_budgets(context: &RuntimeContext) -> (usize, u32) {
-    crate::harness::Limits::from_config(&context.load_config().unwrap()).budgets()
+/// The context window and share the next request on the primary route reads.
+fn next_history_limits(context: &RuntimeContext) -> (u64, f64) {
+    let cfg = context.load_config().unwrap();
+    (crate::harness::budget::window(&cfg, "primary"), crate::harness::budget::share(&cfg))
 }
 
 /// The model id and the request timeout, in seconds, of the next digest run.
@@ -48,37 +217,210 @@ fn next_search_model(context: &RuntimeContext) -> String {
 }
 
 #[test]
+fn retired_harness_turn_limits_are_not_migrated_or_offered_for_editing() {
+    let (root, context) = settings_fixture("retired turn limits");
+    write_config(&root, |cfg| {
+        cfg["harness"] = json!({
+            "maxSteps": 1, "maxTokens": 64_000, "imageInput": false,
+            "contextTokens": {"primary": 32_000}, "historyShare": 0.5,
+            "routes": [{"id": "primary", "model": "fixture-model", "maxOutputTokens": 2048}]
+        });
+    });
+    assert!(context.migrate_settings_from_config_json().unwrap());
+    let store = StoreProbe::at(&root.0);
+    let (status, body) = admin_request(&context, "GET", "/api/settings", None);
+    assert_eq!(status, 200, "{body}");
+    for key in ["harness.maxTokens", "harness.maxSteps"] {
+        assert_eq!(store.value(key), None, "{key} must not be seeded");
+        assert!(store.audit_rows().iter().all(|row| row["key"] != key));
+        assert!(body["settings"].as_array().unwrap().iter().all(|entry| entry["key"] != key));
+        assert_eq!(set_setting(&context, key, json!(10)).0, 400);
+        assert_eq!(post(&context, "/api/settings/reset", json!({"setting": key})).0, 400);
+        assert_eq!(store.value(key), None);
+    }
+    let cfg = context.load_config().unwrap();
+    assert_eq!(crate::harness::budget::window(&cfg, "primary"), 32_000);
+    assert_eq!(crate::harness::budget::share(&cfg), 0.5);
+    assert_eq!(crate::harness::routes::chain(&cfg).unwrap()[0].max_output_tokens, 2048);
+    assert_eq!(cfg["harness"]["imageInput"], false);
+}
+
+#[test]
+fn retired_harness_turn_limits_in_an_existing_store_are_inert_and_keep_their_audit() {
+    let (root, context) = settings_fixture("retired turn history");
+    assert_eq!(set_setting(&context, "memory.digest.timeoutSecs", json!(45)).0, 200);
+    let store = StoreProbe::at(&root.0);
+    for key in ["harness.maxTokens", "harness.maxSteps"] {
+        store.insert_value(key, "1");
+        store.insert_audit(&[AuditRow::test(key, Some("8".into()), Some("1".into()), key)]);
+    }
+    let before = store.audit_rows();
+
+    let reopened = RuntimeContext::from_root(&root.0).unwrap();
+    let cfg = reopened.load_config().unwrap();
+    assert!(cfg.pointer("/harness/maxTokens").is_none(), "a retired token limit must not overlay the configuration");
+    assert!(cfg.pointer("/harness/maxSteps").is_none(), "a retired step limit must not overlay the configuration");
+    assert_eq!(next_digest(&reopened).1, 45);
+    assert_eq!(set_setting(&reopened, "memory.digest.timeoutSecs", json!(60)).0, 200);
+    assert_eq!(next_digest(&reopened).1, 60);
+    let (entries, _) = history_page(&reopened, "");
+    // The token-suffix redaction rule still applies to retired keys.
+    for (key, before_value, after_value) in [
+        ("harness.maxTokens", json!("(hidden)"), json!("(hidden)")),
+        ("harness.maxSteps", json!(8), json!(1)),
+    ] {
+        let old = entries.iter().find(|row| row["setting"] == key).unwrap();
+        assert_eq!(old["old"], before_value);
+        assert_eq!(old["new"], after_value);
+        assert_eq!(post(&reopened, "/api/settings/undo", json!({"entry": old["entry"]})).0, 409);
+        assert_eq!(store.value(key).as_deref(), Some("1"));
+    }
+    assert!(store.audit_rows().starts_with(&before), "all original audit rows must survive unchanged");
+}
+
+#[test]
+fn model_settings_revision_guards_save_and_reset_atomically() {
+    let (root, context) = model_fixture("model settings revision");
+    write_config(&root, |config| {
+        config["harness"] = json!({"model": "bootstrap-model"});
+    });
+    let read = || setting_view(&context, "harness.model");
+    let save = |model: &str, revision: &str| {
+        admin_request(
+            &context,
+            "POST",
+            "/api/settings/set",
+            Some(&json!({"setting":"harness.model","value":model,"expectedRevision":revision})),
+        )
+    };
+    let reset = |revision: &str| {
+        admin_request(
+            &context,
+            "POST",
+            "/api/settings/reset",
+            Some(&json!({"setting":"harness.model","expectedRevision":revision})),
+        )
+    };
+    let first = read()["editRevision"].as_str().unwrap().to_owned();
+    let gate = std::sync::Barrier::new(2);
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            gate.wait();
+            save("tab-one", &first)
+        });
+        gate.wait();
+        let b = save("tab-two", &first);
+        (a.join().unwrap(), b)
+    });
+    let (winner, loser, winning_model) = if a.0 == 200 {
+        (a, b, "tab-one")
+    } else {
+        (b, a, "tab-two")
+    };
+    assert_eq!(winner.0, 200, "{winner:?}");
+    assert_eq!(loser.0, 409, "{loser:?}");
+    assert_eq!(loser.1["code"], "settingsRevisionConflict");
+    assert_eq!(read()["value"], winning_model);
+    assert_eq!(
+        reset(&first).0,
+        409,
+        "a stale reset must keep the other draft"
+    );
+    assert_eq!(read()["value"], winning_model);
+    assert_eq!(
+        audit_rows(&root)
+            .iter()
+            .filter(|row| row["key"] == "harness.model")
+            .count(),
+        2
+    );
+
+    let current = read()["editRevision"].as_str().unwrap().to_owned();
+    assert_ne!(current, first);
+    assert_eq!(
+        set_setting(&context, "webSearch.model", json!("fixture-search")).0,
+        200
+    );
+    let (status, unchanged) = save(winning_model, &current);
+    assert_eq!(status, 200, "{unchanged}");
+    assert_eq!(unchanged["changed"], false);
+    assert_eq!(read()["editRevision"], current);
+    let (status, reset) = reset(&current);
+    assert_eq!(status, 200, "{reset}");
+    assert_eq!(read()["value"], Value::Null);
+    assert_eq!(save(winning_model, &current).0, 409);
+}
+
+#[test]
+fn model_settings_revision_tracks_undo_without_a_stored_row() {
+    let (_root, context) = model_fixture("model settings revision undo");
+    let key = "harness.model";
+    let read = || setting_view(&context, key);
+    let before = read()["editRevision"].as_str().unwrap().to_owned();
+    assert_eq!(set_setting(&context, key, json!("first-model")).0, 200);
+    let (_status, history) = admin_request(&context, "GET", "/api/settings/history", None);
+    let id = history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["setting"] == key)
+        .unwrap()["entry"]
+        .clone();
+    assert_eq!(
+        admin_request(
+            &context,
+            "POST",
+            "/api/settings/undo",
+            Some(&json!({"entry":id}))
+        )
+        .0,
+        200
+    );
+    let after = read();
+    assert!(after["stored"].is_null());
+    assert_ne!(after["editRevision"], before);
+    let (status, _) = admin_request(
+        &context,
+        "POST",
+        "/api/settings/set",
+        Some(&json!({"setting":key,"value":"stale-model","expectedRevision":before})),
+    );
+    assert_eq!(status, 409);
+    assert!(read()["value"].is_null());
+}
+
+#[test]
 fn model_and_cost_settings_are_live_on_the_next_use() {
     let (root, context) = model_fixture("settings model live");
     // Nothing in the file or the store: the registry's defaults.
     assert_eq!(next_turn_model(&context), Err("harness model is not configured".to_string()));
-    assert_eq!(next_turn_budgets(&context), (8, 512_000));
+    assert_eq!(next_history_limits(&context), (64_000, 0.82));
     assert_eq!(next_digest(&context), (None, 120));
     assert_eq!(next_search_model(&context), "deepseek-v4-flash");
     // The file's values while the store holds none.
     write_config(&root, |config| {
-        config["harness"] = json!({"model": "file-model", "maxSteps": 3, "maxTokens": 5000});
+        config["harness"] = json!({"model": "file-model", "contextTokens": {"primary": 32_000}, "historyShare": 0.5});
         config["memory"] = json!({"digest": {"timeoutSecs": 30}});
         config["webSearch"] = json!({"model": "file-search"});
     });
     let config_path = root.0.join("config/config.json");
     let stored_file = std::fs::read(&config_path).unwrap();
     assert_eq!(next_turn_model(&context), Ok("file-model".to_string()));
-    assert_eq!(next_turn_budgets(&context), (3, 5000));
+    assert_eq!(next_history_limits(&context), (32_000, 0.5));
     assert_eq!(next_digest(&context), (Some("file-model".to_string()), 30), "the digest falls back to the conversation model");
     assert_eq!(next_search_model(&context), "file-search");
 
     let changes = [
         ("harness.model", json!("store-model")),
-        ("harness.maxSteps", json!(12)),
-        ("harness.maxTokens", json!(64_000)),
+        ("harness.contextTokens", json!({"primary": 80_000})),
+        ("harness.historyShare", json!(0.75)),
         ("memory.digest.model", json!("store-digest")),
         ("memory.digest.timeoutSecs", json!(45)),
         ("webSearch.model", json!("store-search")),
     ];
     // The first write seeds every value the file holds, in registry order, as revision 1; the digest model is not in
     // the file, so its change is its first.
-    let seeded = ["harness.model", "harness.maxSteps", "harness.maxTokens", "memory.digest.timeoutSecs", "webSearch.model"];
+    let seeded = ["harness.model", "harness.contextTokens", "harness.historyShare", "memory.digest.timeoutSecs", "webSearch.model"];
     for (key, value) in &changes {
         let (status, body) = set_setting(&context, key, value.clone());
         assert_eq!(status, 200, "{key}: {body}");
@@ -86,7 +428,7 @@ fn model_and_cost_settings_are_live_on_the_next_use() {
         assert_eq!(body, json!({"ok": true, "setting": key, "value": value, "revision": revision, "changed": true}), "{key}");
     }
     assert_eq!(next_turn_model(&context), Ok("store-model".to_string()));
-    assert_eq!(next_turn_budgets(&context), (12, 64_000));
+    assert_eq!(next_history_limits(&context), (80_000, 0.75));
     assert_eq!(next_digest(&context), (Some("store-digest".to_string()), 45));
     assert_eq!(next_search_model(&context), "store-search");
     assert_eq!(std::fs::read(&config_path).unwrap(), stored_file);
@@ -111,12 +453,12 @@ fn model_and_cost_settings_are_live_on_the_next_use() {
     assert_eq!(setting_view(&context, "harness.model")["kind"], json!({"type": "model id", "maxChars": 200}));
     assert_eq!(setting_view(&context, "harness.model")["default"], Value::Null);
     assert_eq!(setting_view(&context, "webSearch.model")["default"], "deepseek-v4-flash");
-    assert_eq!(setting_view(&context, "harness.maxSteps")["kind"], json!({"type": "integer", "min": 1, "max": 64}));
-    assert_eq!(setting_view(&context, "harness.maxTokens")["default"], 512_000);
-    let request = json!({"setting": "harness.maxTokens", "value": 10_000_000});
+    assert_eq!(setting_view(&context, "memory.digest.timeoutSecs")["kind"], json!({"type": "integer", "min": 1, "max": 600}));
+    assert_eq!(setting_view(&context, "harness.historyShare")["default"], 0.82);
+    let request = json!({"setting": "harness.contextTokens", "value": {"primary": 10_000_000}});
     let (status, body) = agent_request(&context, "POST", "/api/settings/set", Some(&request), "fixture-agent-token");
     assert_eq!(status, 403, "{body}");
-    assert_eq!(next_turn_budgets(&context), (12, 64_000), "an agent never changes its own budget");
+    assert_eq!(next_history_limits(&context), (80_000, 0.75), "an agent never changes its own budget");
 }
 
 #[test]
@@ -126,10 +468,10 @@ fn model_and_cost_settings_refuse_invalid_values_and_keep_the_old_value() {
         ("harness.model", json!("x".repeat(200)), json!("x".repeat(200))),
         ("harness.model", json!("  padded-model  "), json!("padded-model")),
         ("harness.model", json!("模型".repeat(100)), json!("模型".repeat(100))),
-        ("harness.maxSteps", json!(1), json!(1)),
-        ("harness.maxSteps", json!(64), json!(64)),
-        ("harness.maxTokens", json!(1), json!(1)),
-        ("harness.maxTokens", json!(10_000_000), json!(10_000_000)),
+        ("harness.decision.timeoutMs", json!(1000), json!(1000)),
+        ("harness.decision.timeoutMs", json!(15_000), json!(15_000)),
+        ("harness.contextTokens", json!({"primary": 1000}), json!({"primary": 1000})),
+        ("harness.contextTokens", json!({"primary": 10_000_000}), json!({"primary": 10_000_000})),
         ("memory.digest.timeoutSecs", json!(1), json!(1)),
         ("memory.digest.timeoutSecs", json!(600), json!(600)),
     ];
@@ -139,7 +481,8 @@ fn model_and_cost_settings_refuse_invalid_values_and_keep_the_old_value() {
         assert_eq!(&body["value"], stored, "{key} {value}: stored trimmed");
     }
     let model = "harness.model must be a model id of 1 to 200 characters without control characters";
-    let tokens = format!("harness.maxTokens must be an integer from 1 to {}", 10_000_000);
+    let tokens = format!("harness.contextTokens must be a JSON object mapping route ids to integers from 1000 to {}", 10_000_000);
+    let decision_timeout = "harness.decision.timeoutMs must be an integer from 1000 to 15000";
     let refused = [
         ("harness.model", json!(""), model),
         ("harness.model", json!("   "), model),
@@ -158,12 +501,12 @@ fn model_and_cost_settings_refuse_invalid_values_and_keep_the_old_value() {
             json!("tab\tinside"),
             "memory.digest.model must be a model id of 1 to 200 characters without control characters",
         ),
-        ("harness.maxSteps", json!(0), "harness.maxSteps must be an integer from 1 to 64"),
-        ("harness.maxSteps", json!(65), "harness.maxSteps must be an integer from 1 to 64"),
-        ("harness.maxSteps", json!(8.5), "harness.maxSteps must be an integer from 1 to 64"),
-        ("harness.maxSteps", json!("8"), "harness.maxSteps must be an integer from 1 to 64"),
-        ("harness.maxTokens", json!(0), tokens.as_str()),
-        ("harness.maxTokens", json!(10_000_001), tokens.as_str()),
+        ("harness.decision.timeoutMs", json!(999), decision_timeout),
+        ("harness.decision.timeoutMs", json!(15_001), decision_timeout),
+        ("harness.decision.timeoutMs", json!(2500.5), decision_timeout),
+        ("harness.decision.timeoutMs", json!("2500"), decision_timeout),
+        ("harness.contextTokens", json!({"primary": 999}), tokens.as_str()),
+        ("harness.contextTokens", json!({"primary": 10_000_001}), tokens.as_str()),
         ("memory.digest.timeoutSecs", json!(0), "memory.digest.timeoutSecs must be an integer from 1 to 600"),
         ("memory.digest.timeoutSecs", json!(601), "memory.digest.timeoutSecs must be an integer from 1 to 600"),
     ];
@@ -173,7 +516,8 @@ fn model_and_cost_settings_refuse_invalid_values_and_keep_the_old_value() {
         assert_eq!(body["error"], *error, "{key} {value}");
     }
     assert_eq!(next_turn_model(&context), Ok("模型".repeat(100)), "every refusal keeps the old value");
-    assert_eq!(next_turn_budgets(&context), (64, 10_000_000));
+    assert_eq!(next_history_limits(&context), (10_000_000, 0.82));
+    assert_eq!(crate::harness::decision::timeout_from_config(&context.load_config().unwrap()).as_millis(), 15_000);
     assert_eq!(next_digest(&context), (Some("模型".repeat(100)), 600));
     assert_eq!(next_search_model(&context), "deepseek-v4-flash");
     assert_eq!(audit_rows(&root).len(), accepted.len(), "a refusal writes no audit row");
@@ -192,16 +536,16 @@ fn settings_followups_digest_timeout_hint_describes_the_route_walk() {
 
 #[test]
 fn settings_followups_undo_restores_the_clamped_file_value() {
-    for (file_value, clamped) in [(0, 1), (100, 64)] {
+    for (file_value, clamped) in [(0, 1), (601, 600)] {
         let (root, context) = settings_fixture(&format!("clamped undo {file_value}"));
-        write_config(&root, |config| config["harness"] = json!({"maxSteps": file_value}));
-        assert_eq!(next_turn_budgets(&context).0, clamped);
+        write_config(&root, |config| config["memory"] = json!({"digest": {"timeoutSecs": file_value}}));
+        assert_eq!(next_digest(&context).1, clamped);
 
-        let key = "harness.maxSteps";
+        let key = "memory.digest.timeoutSecs";
         let (status, body) = set_setting(&context, key, json!(12));
         assert_eq!(status, 200, "{body}");
-        assert_eq!(next_turn_budgets(&context).0, 12);
-        let (entries, _) = history_page(&context, "?setting=harness.maxSteps");
+        assert_eq!(next_digest(&context).1, 12);
+        let (entries, _) = history_page(&context, "?setting=memory.digest.timeoutSecs");
         let (status, body) = admin_request(
             &context,
             "POST",
@@ -210,19 +554,18 @@ fn settings_followups_undo_restores_the_clamped_file_value() {
         );
         assert_eq!(status, 200, "{body}");
         assert_eq!(
-            next_turn_budgets(&context).0,
+            next_digest(&context).1,
             clamped,
             "undo must restore the clamped file value for {file_value}"
         );
-        assert_eq!(stored_config(&root)["harness"]["maxSteps"], json!(file_value));
+        assert_eq!(stored_config(&root)["memory"]["digest"]["timeoutSecs"], json!(file_value));
     }
 }
 
 #[test]
 fn model_and_cost_readers_take_defaults_and_bounds_from_the_registry() {
     let registered = |key: &str| crate::settings::find(key).unwrap_or_else(|| panic!("{key} is registered"));
-    let steps = registered("harness.maxSteps");
-    let tokens = registered("harness.maxTokens");
+    let decision = registered("harness.decision.timeoutMs");
     let timeout = registered("memory.digest.timeoutSecs");
     let harness_model = registered("harness.model");
     registered("memory.digest.model");
@@ -230,33 +573,20 @@ fn model_and_cost_readers_take_defaults_and_bounds_from_the_registry() {
     // A `config.json` integer outside the bounds is clamped and any other value reads as the default: each reader's
     // rule before the registry owned it.
     for (value, expected) in [
-        (json!(0), 1),
-        (json!(1), 1),
-        (json!(8), 8),
-        (json!(64), 64),
-        (json!(65), 64),
-        (json!(u64::MAX), 64),
-        (json!(-1), 8),
-        (json!(5.5), 8),
-        (json!("8"), 8),
-        (Value::Null, 8),
+        (json!(0), 1000),
+        (json!(1000), 1000),
+        (json!(5000), 5000),
+        (json!(15_000), 15_000),
+        (json!(15_001), 15_000),
+        (json!(u64::MAX), 15_000),
+        (json!(-1), 5000),
+        (json!(2500.5), 5000),
+        (json!("2500"), 5000),
+        (Value::Null, 5000),
     ] {
-        let cfg = json!({"harness": {"maxSteps": value}});
-        assert_eq!(crate::harness::Limits::from_config(&cfg).budgets().0, expected, "maxSteps {value}");
-        assert_eq!(steps.integer(&cfg), expected as i64, "maxSteps {value}");
-    }
-    for (value, expected) in [
-        (json!(0), 1),
-        (json!(1), 1),
-        (json!(512_000), 512_000),
-        (json!(10_000_000), 10_000_000),
-        (json!(10_000_001), 10_000_000),
-        (json!(-5), 512_000),
-        (json!("x"), 512_000),
-    ] {
-        let cfg = json!({"harness": {"maxTokens": value}});
-        assert_eq!(crate::harness::Limits::from_config(&cfg).budgets().1, expected, "maxTokens {value}");
-        assert_eq!(tokens.integer(&cfg), i64::from(expected), "maxTokens {value}");
+        let cfg = json!({"harness": {"decision": {"timeoutMs": value}}});
+        assert_eq!(crate::harness::decision::timeout_from_config(&cfg).as_millis(), expected, "timeoutMs {value}");
+        assert_eq!(decision.integer(&cfg), expected as i64, "timeoutMs {value}");
     }
     for (value, expected) in
         [(json!(0), 1), (json!(1), 1), (json!(600), 600), (json!(601), 600), (json!(-1), 120), (json!(2.5), 120)]
@@ -269,8 +599,8 @@ fn model_and_cost_readers_take_defaults_and_bounds_from_the_registry() {
         );
         assert_eq!(timeout.integer(&cfg), expected as i64, "timeoutSecs {value}");
     }
-    assert_eq!(crate::harness::Limits::from_config(&json!({})).budgets(), (8, 512_000));
-    assert_eq!(crate::harness::Limits::from_config(&json!({"harness": "x"})).budgets(), (8, 512_000));
+    assert_eq!(crate::harness::decision::timeout_from_config(&json!({})).as_millis(), 5000);
+    assert_eq!(crate::harness::decision::timeout_from_config(&json!({"harness": "x"})).as_millis(), 5000);
     assert_eq!(crate::harness::one_shot::digest_timeout(&json!({})).as_secs(), 120);
     // A model id is trimmed; empty, not text, too long or with a control character reads as not configured.
     for (value, expected) in [
@@ -322,14 +652,17 @@ fn model_and_cost_settings_have_no_reader_default() {
     let readers = [
         ("harness.rs", include_str!("../../harness.rs")),
         ("harness/routes.rs", include_str!("../../harness/routes.rs")),
+        ("harness/budget.rs", include_str!("../../harness/budget.rs")),
+        ("harness/decision.rs", include_str!("../../harness/decision.rs")),
         ("harness/one_shot.rs", include_str!("../../harness/one_shot.rs")),
         ("aux_search.rs", include_str!("../../aux_search.rs")),
     ];
     let owned = [
         "/harness/model",
         "/harness/routes",
-        "/harness/maxSteps",
-        "/harness/maxTokens",
+        "/harness/contextTokens",
+        "/harness/historyShare",
+        "/harness/decision/timeoutMs",
         "/memory/digest/model",
         "/memory/digest/timeoutSecs",
         "/webSearch/model",
@@ -352,11 +685,11 @@ fn harness_route_list_uses_store_on_next_read_and_keeps_ordered_history() {
     assert_eq!(set_quiet(&context, json!(4500)).0, 200, "start with an existing settings store");
     let file_routes = json!([
         {"id": "first", "model": " file-first ", "note": "ignored"},
-        {"id": "second", "model": "file-second", "reasoningEffort": "high", "maxOutputTokens": 1, "retry429": false}
+        {"id": "second", "model": "file-second", "protocol": "responses", "search": "off", "reasoningEffort": "high", "maxInputTokens": 32000, "maxOutputTokens": 1, "retry429": false}
     ]);
     let seeded = json!([
         {"id": "first", "model": "file-first", "reasoningEffort": null, "maxOutputTokens": 4096, "retry429": true},
-        {"id": "second", "model": "file-second", "reasoningEffort": "high", "maxOutputTokens": 1, "retry429": false}
+        {"id": "second", "model": "file-second", "protocol": "responses", "search": "off", "reasoningEffort": "high", "maxInputTokens": 32000, "maxOutputTokens": 1, "retry429": false}
     ]);
     write_config(&root, |config| config["harness"] = json!({"model": "fallback", "routes": file_routes.clone()}));
     assert_eq!(next_turn_model(&context).as_deref(), Ok("file-first"));
@@ -376,6 +709,14 @@ fn harness_route_list_uses_store_on_next_read_and_keeps_ordered_history() {
     assert_eq!((&view["stored"], &view["value"], &view["default"]), (&reversed, &reversed, &Value::Null));
     assert_eq!(next_turn_model(&context).as_deref(), Ok("file-second"));
     assert_eq!(next_digest(&context).0.as_deref(), Some("file-second"));
+    let (status, models) = admin_request(&context, "GET", "/api/settings/models", None);
+    assert_eq!(status, 200, "{models}");
+    assert_eq!(models["routes"][0]["protocol"], "responses");
+    assert_eq!(models["routes"][0]["search"], "off");
+    assert_eq!(models["routes"][0]["maxInputTokens"], 32_000);
+    assert!(models["routes"][1]["maxInputTokens"].is_null());
+    assert!(models["turnLimits"].is_object());
+    assert!(models["workCoverage"].is_object());
 
     let (status, reply) = post(&context, "/api/settings/reset", json!({"setting": ROUTES_KEY}));
     assert_eq!((status, &reply["value"]), (200, &Value::Null), "{reply}");
@@ -416,6 +757,8 @@ fn harness_route_list_refuses_invalid_inputs_without_echoing_them() {
     for (value, expected) in [
         (invalid, error),
         (json!([{"id": "a", "model": "first"}, {"id": "a", "model": "second"}]), "harness route 2 is invalid (id)"),
+        (json!([{"id": "a", "model": "first", "maxInputTokens": 0}]), "harness route 1 is invalid (maxInputTokens)"),
+        (json!([{"id": "a", "model": "first", "search": "native"}]), "harness route 1 is invalid (native search requires responses)"),
         (json!([]), bounds),
         (Value::Null, bounds),
         (json!({"id": "a", "model": "first"}), bounds),
@@ -468,7 +811,7 @@ fn stored_model_and_cost_rows_the_registry_refuses_are_not_applied() {
     let (root, context) = model_fixture("settings model old rows");
     let config_path = root.0.join("config/config.json");
     let file_before = std::fs::read(&config_path).unwrap();
-    for (key, value) in [("harness.model", json!("store-model")), ("harness.maxSteps", json!(12)), ("memory.digest.timeoutSecs", json!(45))] {
+    for (key, value) in [("harness.model", json!("store-model")), ("harness.decision.timeoutMs", json!(2500)), ("memory.digest.timeoutSecs", json!(45))] {
         let (status, body) = set_setting(&context, key, value);
         assert_eq!(status, 200, "{key}: {body}");
     }
@@ -477,17 +820,19 @@ fn stored_model_and_cost_rows_the_registry_refuses_are_not_applied() {
     std::fs::write(&config_path, &file_before).unwrap();
     let store = StoreProbe::at(&root.0);
     store.set_value("harness.model", &json!("bad\nid").to_string());
-    store.set_value("harness.maxSteps", "65");
+    store.set_value("harness.decision.timeoutMs", "15001");
     store.set_value("memory.digest.timeoutSecs", "not json");
-    store.insert_value("harness.maxTokens", "\"4096\"");
+    store.insert_value("harness.historyShare", "\"0.5\"");
     assert_eq!(
         next_turn_model(&context),
         Err("harness model is not configured".to_string()),
         "a stored model id with a control character is not applied"
     );
-    assert_eq!(next_turn_budgets(&context), (8, 512_000), "an out-of-range or mistyped stored value is not applied, not clamped");
+    assert_eq!(crate::harness::decision::timeout_from_config(&context.load_config().unwrap()).as_millis(), 5000,
+        "an invalid stored timeout must fall back to the default");
+    assert_eq!(next_history_limits(&context), (64_000, 0.82), "a mistyped history share is ignored");
     assert_eq!(next_digest(&context), (None, 120));
-    for key in ["harness.model", "harness.maxSteps", "harness.maxTokens", "memory.digest.timeoutSecs"] {
+    for key in ["harness.model", "harness.decision.timeoutMs", "harness.historyShare", "memory.digest.timeoutSecs"] {
         assert_eq!(setting_view(&context, key)["stored"], Value::Null, "{key}");
     }
     assert_eq!(setting_view(&context, "harness.model")["value"], Value::Null, "not configured");
@@ -524,13 +869,14 @@ fn model_and_cost_settings_written_at_once_all_commit() {
     let applied = std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
             for _ in 0..20 {
-                let (steps, tokens) = next_turn_budgets(&context);
-                assert!(steps == 8 && matches!(tokens, 512_000 | 4096), "{steps} {tokens}");
+                let (window, share) = next_history_limits(&context);
+                assert!(matches!(window, 64_000 | 4096), "{window}");
+                assert_eq!(share, 0.82);
             }
         });
         let writers = [
             scope.spawn(|| apply("harness.model", json!("m-a"))),
-            scope.spawn(|| apply("harness.maxTokens", json!(4096))),
+            scope.spawn(|| apply("harness.contextTokens", json!({"primary": 4096}))),
             scope.spawn(|| apply("webSearch.model", json!("s-a"))),
         ];
         reader.join().unwrap();
@@ -540,11 +886,11 @@ fn model_and_cost_settings_written_at_once_all_commit() {
         assert!(applied.changed && applied.revision == 1, "writer {index}");
     }
     assert_eq!(next_turn_model(&context), Ok("m-a".to_string()));
-    assert_eq!(next_turn_budgets(&context), (8, 4096));
+    assert_eq!(next_history_limits(&context), (4096, 0.82));
     assert_eq!(next_search_model(&context), "s-a");
     let mut keys: Vec<String> = audit_rows(&root).iter().map(|row| row["key"].as_str().unwrap().to_string()).collect();
     keys.sort();
-    assert_eq!(keys, ["harness.maxTokens", "harness.model", "webSearch.model"]);
+    assert_eq!(keys, ["harness.contextTokens", "harness.model", "webSearch.model"]);
 }
 
 #[test]
@@ -574,13 +920,13 @@ fn a_store_from_before_the_model_settings_is_read_and_extended() {
     let older = std::fs::read(settings_db(&root)).unwrap();
     // This release reads it: the older key applies, the new keys read the file or their defaults.
     assert_eq!(next_use_quiet(&context), Some(4500));
-    assert_eq!(next_turn_budgets(&context), (8, 512_000));
+    assert_eq!(next_history_limits(&context), (64_000, 0.82));
     assert_eq!(next_turn_model(&context), Err("harness model is not configured".to_string()));
     // And extends it: the same schema version, the older row untouched.
-    let (status, body) = set_setting(&context, "harness.maxSteps", json!(12));
+    let (status, body) = set_setting(&context, "harness.contextTokens", json!({"primary": 32_000}));
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["revision"], 1);
-    assert_eq!(next_turn_budgets(&context), (12, 512_000));
+    assert_eq!(next_history_limits(&context), (32_000, 0.82));
     assert_eq!(next_use_quiet(&context), Some(4500));
     let version = StoreProbe::at(&root.0).user_version();
     assert_eq!(version, 1, "these settings need no new schema");
@@ -590,8 +936,8 @@ fn a_store_from_before_the_model_settings_is_read_and_extended() {
     }
     std::fs::write(settings_db(&root), &older).unwrap();
     assert_eq!(next_use_quiet(&context), Some(4500));
-    assert_eq!(setting_view(&context, "harness.maxSteps")["stored"], Value::Null, "the restored store has no model settings");
-    assert_eq!(next_turn_budgets(&context), (8, 512_000), "the absent setting returns to its default");
+    assert_eq!(setting_view(&context, "harness.contextTokens")["stored"], Value::Null, "the restored store has no model settings");
+    assert_eq!(next_history_limits(&context), (64_000, 0.82), "the absent setting returns to its default");
     let (status, body) = set_setting(&context, "harness.model", json!("after-restore"));
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["revision"], 1);
@@ -599,7 +945,7 @@ fn a_store_from_before_the_model_settings_is_read_and_extended() {
     let rows = audit_rows(&root);
     assert_eq!(rows.len(), 2, "the restored row and the new model: {rows:?}");
     assert_eq!(rows[1]["key"], "harness.model");
-    assert_eq!(next_turn_budgets(&context), (8, 512_000));
+    assert_eq!(next_history_limits(&context), (64_000, 0.82));
 }
 
 #[test]

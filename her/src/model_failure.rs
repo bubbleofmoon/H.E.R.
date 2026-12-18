@@ -40,6 +40,9 @@ impl Failure {
                     "timeout" => Some("timeout"),
                     "network" => Some("network"),
                     "empty-response" => Some("empty-response"),
+                    "capacity" => Some("capacity"),
+                    "input-length" => Some("input-length"),
+                    "output-truncated" => Some("output-truncated"),
                     "backend" => Some("backend"),
                     _ => None,
                 };
@@ -48,6 +51,12 @@ impl Failure {
                 }
             }
         }
+        Self::provider(code, message)
+    }
+
+    /// Provider text can resemble an internal failure summary. Only the
+    /// trusted local parser above may decode that format into a retry class.
+    fn provider(code: &str, message: &str) -> Self {
         let lower_code = code.to_ascii_lowercase();
         let explicit = if matches!(
             lower_code.as_str(),
@@ -276,7 +285,7 @@ fn classify_json_error(code: &str, message: &str) -> Failure {
     match code.parse::<u16>() {
         Ok(408) => Failure::new("timeout", code),
         Ok(500..=599) => Failure::new("backend", code),
-        _ => Failure::classify(code, message),
+        _ => Failure::provider(code, message),
     }
 }
 
@@ -295,7 +304,7 @@ pub(crate) fn plain_output_failure(answer: &str) -> Option<Failure> {
     diagnostic
         .as_ref()
         .is_some_and(|re| re.is_match(answer))
-        .then(|| Failure::classify("", answer))
+        .then(|| Failure::provider("", answer))
 }
 
 pub fn notify(

@@ -102,8 +102,8 @@ describe('validateSettingDraft', () => {
 
   describe('integer / number / probability', () => {
     const intItem = makeSetting({
-      key: 'harness.maxSteps',
-      kind: { type: 'integer', min: 1, max: 64 },
+      key: 'socialV2.sticker.promptMaxStickers',
+      kind: { type: 'integer', min: 1, max: 30 },
       default: 8,
     });
     const voiceDurItem = makeSetting({
@@ -119,7 +119,7 @@ describe('validateSettingDraft', () => {
 
     it('accepts valid integer values and numeric strings within bounds', () => {
       expect(validateSettingDraft(intItem, 1)).toBeNull();
-      expect(validateSettingDraft(intItem, 64)).toBeNull();
+      expect(validateSettingDraft(intItem, 30)).toBeNull();
       expect(validateSettingDraft(intItem, '8')).toBeNull();
     });
 
@@ -131,7 +131,7 @@ describe('validateSettingDraft', () => {
       expect(validateSettingDraft(intItem, 1.5)).not.toBeNull();
       expect(validateSettingDraft(intItem, '1.5')).not.toBeNull();
       expect(validateSettingDraft(intItem, 0)).not.toBeNull();
-      expect(validateSettingDraft(intItem, '65')).not.toBeNull();
+      expect(validateSettingDraft(intItem, '31')).not.toBeNull();
     });
 
     it('enforces VoiceNumber strict positive bound and finite numbers', () => {
@@ -515,7 +515,7 @@ describe('formatSettingDefaultPreview', () => {
     ).toBe('关闭');
     expect(
       formatSettingDefaultPreview(
-        makeSetting({ key: 'harness.maxSteps', kind: { type: 'integer' }, default: 8 }),
+        makeSetting({ key: 'socialV2.sticker.promptMaxStickers', kind: { type: 'integer' }, default: 8 }),
       ),
     ).toBe('8');
     expect(

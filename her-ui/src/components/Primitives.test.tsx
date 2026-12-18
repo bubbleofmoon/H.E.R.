@@ -584,15 +584,15 @@ describe('SettingField label association, inline validation, and default preview
 
   it('shows inline validation alert with aria-invalid="true" immediately on invalid edits across kinds and preserves raw numeric input', () => {
     const intSetting = makeSettingItem({
-      key: 'harness.maxSteps',
-      label: '最大步数',
-      kind: { type: 'integer', min: 1, max: 64 },
+      key: 'socialV2.sticker.promptMaxStickers',
+      label: '提示词表情包上限',
+      kind: { type: 'integer', min: 1, max: 30 },
       value: 8,
       default: 8,
     });
     const { rerender } = render(<StatefulSettingField setting={intSetting} />);
 
-    const numInput = screen.getByLabelText('最大步数') as HTMLInputElement;
+    const numInput = screen.getByLabelText('提示词表情包上限') as HTMLInputElement;
     expect(numInput).not.toHaveAttribute('aria-invalid');
     expect(screen.queryByRole('alert')).toBeNull();
 
@@ -696,9 +696,9 @@ describe('SettingField label association, inline validation, and default preview
     const { rerender } = render(
       <SettingField
         setting={makeSettingItem({
-          key: 'harness.maxSteps',
-          label: '最大步数',
-          kind: { type: 'integer', min: 1, max: 64 },
+          key: 'socialV2.sticker.promptMaxStickers',
+          label: '提示词表情包上限',
+          kind: { type: 'integer', min: 1, max: 30 },
           value: 16,
           default: 8,
         })}

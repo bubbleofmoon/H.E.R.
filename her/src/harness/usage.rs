@@ -1,7 +1,7 @@
 //! Usage facts (#173): one token-ledger sample (`ledger.rs`, the selected runtime's `data/token-usage-rust.jsonl`) for
-//! each model request through the route module that returned a response end. Harness turns record each attempt with
-//! its route and its place in the turn (`harness.rs`, `ChainState::record_usage`); one-shot jobs record each request
-//! (`harness/one_shot.rs`: the digest and slang learning). The console's token views read these samples with every other sample and price
+//! each submission through the route module. Harness turns record each attempt with
+//! its route and its place in the turn. One-shot jobs use the same submission guard.
+//! The console's token views read these samples with every other sample and price
 //! them by model at read time; `/api/usage/attribution` leaves them out of its comparison with DSH's own total, which
 //! never saw these requests (`Ledger::dsh_comparable_samples`).
 use crate::run_record::{Component, Outcome, Trigger};
@@ -23,6 +23,57 @@ pub(crate) const TURN: &str = "turn";
 pub(crate) const DIGEST: &str = "digest";
 /// The `job` of a harness handover summary's samples.
 pub(crate) const SUMMARY: &str = "summary";
+/// One physical request with two independently authorized uses.
+pub(crate) const EXTRACTION: &str = "extraction";
+
+/// A single-attempt job may fail validation after the provider has already
+/// reported usage. Expose its durable attempt identity and nullable charge
+/// separately from the decoded answer.
+pub(crate) struct ExtractionMeter {
+    pub id: String,
+    pub measured: std::sync::OnceLock<Option<i64>>,
+    prepares: bool,
+    pub submitted: OnceLock<()>,
+    sent: OnceLock<()>,
+}
+
+impl ExtractionMeter {
+    pub fn new(id: &str, prepares: bool) -> Self {
+        Self {
+            id: id.to_owned(),
+            measured: OnceLock::new(),
+            prepares,
+            submitted: OnceLock::new(),
+            sent: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn submit(&self, context: &RuntimeContext) -> Result<(), String> {
+        if self.prepares {
+            super::store::preparation::submit(context, &self.id)?;
+        }
+        self.submitted.set(()).map_err(|_| "duplicate extraction submission".to_string())
+    }
+
+    pub(crate) fn mark_sent(&self) {
+        self.sent.get_or_init(|| ());
+    }
+
+    pub(crate) fn was_sent(&self) -> bool {
+        self.sent.get().is_some()
+    }
+
+    pub(super) fn observed(&self, usage: Option<&Usage>) {
+        let measured = usage.map(Counts::from).and_then(|c| {
+            if c.state() == "reported" {
+                Some(c.input? + c.output?)
+            } else {
+                None
+            }
+        });
+        self.measured.get_or_init(|| measured);
+    }
+}
 /// The `job` of the slang learner's samples.
 pub(crate) const SLANG: &str = "slang";
 /// The `job` of the persona suggestion checker's samples.
@@ -75,43 +126,225 @@ pub(crate) fn next_number() -> i64 {
     }
 }
 
-/// A response's reported usage as ledger buckets (`pricing::normalize_usage` reads them back): cache hits are the
-/// prompt's cached tokens, cache writes its cache-creation tokens, misses the rest of the prompt (never below zero),
-/// output the completion tokens (reasoning included) and reasoning the completion's reasoning tokens (shown, never
-/// priced). A count that is absent, zero or negative counts as zero. `None` when the response reported neither prompt
-/// nor completion tokens.
-pub(crate) fn buckets(usage: &Usage) -> Option<Value> {
-    let positive = |count: Option<i32>| count.filter(|count| *count > 0).map(i64::from);
-    let prompt = positive(usage.prompt_tokens);
-    let output = positive(usage.completion_tokens);
-    if prompt.is_none() && output.is_none() {
+/// The SDK drops explicit zero details when deserializing. Read the provider's
+/// counters at the wire boundary and again when reopening a saved response.
+pub(crate) fn parse(value: &Value) -> Option<Usage> {
+    let raw = value.get("captured_usage").unwrap_or(value);
+    let mut fields = raw.as_object()?.clone();
+    for (source, target) in [
+        ("input_tokens", "prompt_tokens"),
+        ("output_tokens", "completion_tokens"),
+        ("input_tokens_details", "prompt_tokens_details"),
+        ("output_tokens_details", "completion_tokens_details"),
+    ] {
+        if let Some(value) = fields.remove(source) {
+            if fields.get(target).is_some_and(|other| *other != value) {
+                return None;
+            }
+            fields.insert(target.into(), value);
+        }
+    }
+    let raw = Value::Object(fields);
+    let mut usage: Usage = serde_json::from_value(raw.clone()).ok()?;
+    if let Some(details) = &mut usage.prompt_tokens_details {
+        let input = &raw["prompt_tokens_details"];
+        if input["cached_tokens"] == 0 {
+            details.cached_tokens = Some(0);
+        }
+        if input["cache_creation_tokens"] == 0 || input["cache_write_tokens"] == 0 {
+            details.cache_creation_tokens = Some(0);
+        }
+    }
+    if let Some(details) = &mut usage.completion_tokens_details {
+        if raw["completion_tokens_details"]["reasoning_tokens"] == 0 {
+            details.reasoning_tokens = Some(0);
+        }
+    }
+    Some(usage)
+}
+
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Counts {
+    input: Option<i64>,
+    output: Option<i64>,
+    total: Option<i64>,
+    cached_input: Option<i64>,
+    cache_write: Option<i64>,
+    reasoning: Option<i64>,
+}
+
+impl From<&Usage> for Counts {
+    fn from(usage: &Usage) -> Self {
+        let details = usage.prompt_tokens_details.as_ref();
+        Self {
+            input: usage.prompt_tokens.map(i64::from),
+            output: usage.completion_tokens.map(i64::from),
+            total: usage.total_tokens.map(i64::from),
+            cached_input: details.and_then(|d| d.cached_tokens).map(i64::from),
+            cache_write: details.and_then(|d| d.cache_creation_tokens).map(i64::from),
+            reasoning: usage.completion_tokens_details.as_ref().and_then(|d| d.reasoning_tokens).map(i64::from),
+        }
+    }
+}
+
+impl Counts {
+    fn state(&self) -> &'static str {
+        let values = [self.input, self.output, self.total, self.cached_input, self.cache_write, self.reasoning];
+        if values.iter().flatten().any(|n| *n < 0)
+            || self.input.is_some_and(|n| self.cached_input.unwrap_or(0) + self.cache_write.unwrap_or(0) > n)
+            || self.output.is_some_and(|n| self.reasoning.unwrap_or(0) > n)
+            || self.total.is_some_and(|n| {
+                let known = self.input.unwrap_or(0) + self.output.unwrap_or(0);
+                known > n || (self.input.is_some() && self.output.is_some() && known != n)
+            })
+        {
+            "contradictory"
+        } else if self.input.is_some() && self.output.is_some() {
+            "reported"
+        } else if values.iter().any(Option::is_some) {
+            "partial"
+        } else {
+            "unavailable"
+        }
+    }
+}
+
+const PREFIX_PRIOR_MARKS: usize = 8;
+
+fn prefix_digest(digest: &hmac::Hmac<sha2::Sha256>) -> String {
+    use base64::Engine as _;
+    use hmac::Mac as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(digest.clone().finalize().into_bytes())
+}
+
+/// Keep a fixed number of recent user boundaries for comparing a request
+/// against its predecessor. Each mark covers the endpoint, model, options,
+/// tool menu and all preceding wire items. The newest user input is excluded.
+pub(super) fn request_prefix(endpoint: &str, key: &str, body: &Value) -> String {
+    use hmac::Mac as _;
+    use std::fmt::Write as _;
+
+    let items = body
+        .get("input")
+        .unwrap_or(&body["messages"])
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let through = items
+        .iter()
+        .rposition(|item| item["role"] == "user")
+        .unwrap_or(items.len());
+    let Ok(mut digest) = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()) else {
+        crate::safe_eprintln!("[harness] request prefix unavailable");
+        return String::new();
+    };
+    digest.update(b"her/request-prefix/v1\0");
+    digest.update(endpoint.as_bytes());
+    digest.update(&[0]);
+    for key in ["model", "reasoning", "reasoning_effort", "tools", "store"] {
+        digest.update(body[key].to_string().as_bytes());
+        digest.update(&[0]);
+    }
+    let mut encoded = format!("v1,0:{}", prefix_digest(&digest));
+    let mut marks = VecDeque::with_capacity(PREFIX_PRIOR_MARKS + 1);
+    for (index, item) in items[..through].iter().enumerate() {
+        if index != 0 && item["role"] == "user" {
+            if marks.len() == PREFIX_PRIOR_MARKS {
+                marks.pop_front();
+            }
+            marks.push_back((index, prefix_digest(&digest)));
+        }
+        digest.update(item.to_string().as_bytes());
+        digest.update(&[0]);
+    }
+    if through != 0 {
+        marks.push_back((through, prefix_digest(&digest)));
+    }
+    for (index, mark) in marks {
+        let _ = write!(encoded, ",{index}:{mark}");
+    }
+    encoded
+}
+
+fn is_prefix_digest(value: &str) -> bool {
+    value.len() == 43 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+fn prefix_marks(value: &str) -> Option<Vec<(usize, &str)>> {
+    let mut marks = Vec::new();
+    for point in value.strip_prefix("v1,")?.split(',') {
+        let (length, digest) = point.split_once(':')?;
+        let length: usize = length.parse().ok()?;
+        if !is_prefix_digest(digest)
+            || marks.len() >= PREFIX_PRIOR_MARKS + 2
+            || marks.last().map_or(length != 0, |(prior, _)| length <= *prior)
+        {
+            return None;
+        }
+        marks.push((length, digest));
+    }
+    Some(marks)
+}
+
+pub(crate) fn is_request_prefix(value: &str) -> bool {
+    value.is_empty() || is_prefix_digest(value) || prefix_marks(value).is_some()
+}
+
+pub(crate) fn request_prefix_modified(prior: &str, later: &str) -> Option<bool> {
+    if prior.is_empty() || later.is_empty() {
         return None;
     }
-    let details = usage.prompt_tokens_details.as_ref();
-    let hit = positive(details.and_then(|details| details.cached_tokens)).unwrap_or(0);
-    let write = positive(details.and_then(|details| details.cache_creation_tokens)).unwrap_or(0);
-    let miss = (prompt.unwrap_or(0) - hit - write).max(0);
-    let reasoning = positive(
-        usage
-            .completion_tokens_details
-            .as_ref()
-            .and_then(|details| details.reasoning_tokens),
-    )
-    .unwrap_or(0);
+    if prior == later {
+        return Some(false);
+    }
+    let prior = prefix_marks(prior)?;
+    let later = prefix_marks(later)?;
+    let &(previous_length, previous_digest) = prior.last()?;
+    let &(next_length, _) = later.last()?;
+    if prior[0] != later[0] || next_length < previous_length {
+        return Some(true);
+    }
+    later
+        .iter()
+        .find(|(length, _)| *length == previous_length)
+        .map(|(_, digest)| *digest != previous_digest)
+}
+
+/// Nullable measurements preserve distinctions that the numeric ledger buckets
+/// alone cannot represent, including absent cache details and a cold request.
+pub(crate) fn evidence(usage: Option<&Usage>) -> Value {
+    let counts = usage.map(Counts::from).unwrap_or_default();
+    let mut fields = json!(counts);
+    fields["state"] = json!(counts.state());
+    fields
+}
+
+/// Additive ledger buckets. Only consistent measurements contribute to totals.
+/// Reasoning is already included in output. The unclassified remainder of a
+/// prompt still consumes context, even when the cache detail is missing.
+pub(crate) fn buckets(usage: &Usage) -> Option<Value> {
+    let counts = Counts::from(usage);
+    if counts.state() == "contradictory" || (counts.input.is_none() && counts.output.is_none()) {
+        return None;
+    }
+    let hit = counts.cached_input.unwrap_or(0);
+    let write = counts.cache_write.unwrap_or(0);
     Some(json!({
-        "cacheMiss": miss,
+        "cacheMiss": counts.input.map_or(0, |input| input - hit - write),
         "cacheHit": hit,
         "cacheWrite": write,
-        "output": output.unwrap_or(0),
-        "reasoning": reasoning,
+        "output": counts.output.unwrap_or(0),
+        "reasoning": counts.reasoning.unwrap_or(0),
     }))
 }
 
 /// The ledger record of one request on route `route` (model `model`) of job `job`, at `at` ms.
 /// Its `seq` is 0, so the ledger keeps the first record of a place and ignores a repeat
 /// (`Ledger::apply`). A response without reported prompt or completion tokens is recorded as
-/// evidence without billing (`b: null`). When `attempt_id` is `Some`, `"attemptId"` links the
-/// row to `conversations.db`'s `model_attempts.id` for startup crash reconciliation.
+/// evidence without billing (`b: null`). `attemptId` identifies the physical
+/// request across submission, settlement and startup reconciliation.
 pub(crate) fn row_for_attempt(
     place: &Place,
     route: &str,
@@ -135,12 +368,60 @@ pub(crate) fn row_for_attempt(
         "engine": ENGINE,
         "route": route,
         "job": job,
+        "usage": evidence(usage),
         "b": usage.and_then(buckets).unwrap_or(Value::Null),
     });
     if let (Some(id), Some(obj)) = (attempt_id, record.as_object_mut()) {
         obj.insert("attemptId".into(), json!(id));
     }
     record
+}
+
+pub(super) fn durable_one_shot(job: &str) -> bool {
+    matches!(job, DIGEST | SUMMARY | EXTRACTION)
+}
+
+/// Publish nullable evidence before a paid one-shot request can leave. Only a
+/// later usage fact can supply billing buckets for the same physical identity.
+pub(super) fn record_submission(
+    context: &RuntimeContext,
+    route: &super::routes::Route,
+    job: &str,
+    id: &str,
+    prefix: &str,
+    at: i64,
+) -> Result<(), String> {
+    let row = json!({
+        "k": "request",
+        "t": at,
+        "engine": ENGINE,
+        "model": redact_field(context, &route.model),
+        "route": redact_field(context, &route.id),
+        "job": job,
+        "attemptId": id,
+        "protocol": route.spec.protocol,
+        "prefix": prefix,
+        "usage": evidence(None),
+        "b": null,
+    });
+    crate::ledger::LedgerStorage::append_durable_for_runtime(context, &row)
+        .map_err(|_| "one-shot submission receipt unavailable".into())
+}
+
+/// A known local refusal cancels its provisional marker. Use the original
+/// timestamp so merged ledgers preserve write order even after a clock change.
+pub(super) fn withdraw_submission(context: &RuntimeContext, id: &str, at: i64) {
+    let row = json!({"k":"request-withheld","engine":ENGINE,"attemptId":id,"t":at});
+    if crate::ledger::LedgerStorage::append_durable_for_runtime(context, &row).is_err() {
+        crate::recovery_log::record(
+            context,
+            Trigger::Digest,
+            Component::ModelChain,
+            "usage-unrecorded",
+            Outcome::Failed,
+            "one-shot withdrawal receipt unavailable",
+        );
+    }
 }
 
 /// Redact any configured secrets in `route` or `model` before persisting a usage fact or failure.
@@ -165,10 +446,11 @@ pub(crate) fn record_attempt(
     job: &str,
     usage: Option<&Usage>,
     attempt_id: Option<&str>,
+    request: Option<(super::routes::Protocol, &str)>,
 ) {
     let safe_route = redact_field(context, route);
     let safe_model = redact_field(context, model);
-    let row = row_for_attempt(
+    let mut row = row_for_attempt(
         place,
         &safe_route,
         &safe_model,
@@ -177,7 +459,16 @@ pub(crate) fn record_attempt(
         crate::parity_clock::now_ms(),
         attempt_id,
     );
-    if let Err(error) = crate::ledger::append_record_for_runtime(context, &row) {
+    if let Some((protocol, prefix)) = request {
+        row["protocol"] = json!(protocol);
+        row["prefix"] = json!(prefix);
+    }
+    let write = if durable_one_shot(job) && attempt_id.is_some() {
+        crate::ledger::LedgerStorage::append_durable_for_runtime(context, &row)
+    } else {
+        crate::ledger::append_record_for_runtime(context, &row)
+    };
+    if let Err(error) = write {
         let trigger = if job == DIGEST { Trigger::Digest } else { Trigger::Turn };
         crate::recovery_log::record(
             context,
@@ -229,7 +520,7 @@ pub(crate) fn reconcile_startup(context: &RuntimeContext) -> Result<usize, Strin
             step: 0,
             retry: 0,
         };
-        let row = row_for_attempt(
+        let mut row = row_for_attempt(
             &place,
             &safe_route,
             &safe_model,
@@ -238,6 +529,10 @@ pub(crate) fn reconcile_startup(context: &RuntimeContext) -> Result<usize, Strin
             attempt.ended_ms,
             Some(&attempt.attempt_id),
         );
+        if let Some((protocol, prefix)) = &attempt.request {
+            row["protocol"] = json!(protocol);
+            row["prefix"] = json!(prefix);
+        }
         crate::ledger::append_record_for_runtime(context, &row)?;
     }
     if let Some(max_seq) = completed.iter().map(|c| c.seq).max() {
@@ -733,7 +1028,7 @@ pub(crate) fn record(
     job: &str,
     usage: Option<&Usage>,
 ) {
-    record_attempt(context, place, route, model, job, usage, None);
+    record_attempt(context, place, route, model, job, usage, None, None);
 }
 
 #[cfg(test)]
@@ -800,7 +1095,8 @@ mod tests {
             std::fs::read_to_string(self.root.join("data/token-usage-rust.jsonl"))
                 .unwrap_or_default()
                 .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|row| row["k"] == "turn")
                 .collect()
         }
     }
@@ -820,16 +1116,16 @@ mod tests {
             Some(json!({"cacheMiss": 12, "cacheHit": 0, "cacheWrite": 0, "output": 3, "reasoning": 0}))
         );
         let over = usage(json!({"prompt_tokens": 10, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 40}}));
-        assert_eq!(buckets(&over).unwrap()["cacheMiss"], 0, "more cached than prompt tokens never makes a negative miss");
+        assert!(buckets(&over).is_none(), "contradictory counters cannot become charges");
         let output_only = usage(json!({"completion_tokens": 7}));
         assert_eq!(
             buckets(&output_only),
             Some(json!({"cacheMiss": 0, "cacheHit": 0, "cacheWrite": 0, "output": 7, "reasoning": 0}))
         );
         let negative = usage(json!({"prompt_tokens": -5, "completion_tokens": 4}));
-        assert_eq!(buckets(&negative).unwrap()["cacheMiss"], 0, "a negative count counts as zero");
+        assert!(buckets(&negative).is_none(), "negative counts cannot become charges");
         assert_eq!(buckets(&usage(json!({"total_tokens": 15}))), None, "a total alone is no bucket");
-        assert_eq!(buckets(&usage(json!({"prompt_tokens": 0, "completion_tokens": 0}))), None);
+        assert_eq!(buckets(&usage(json!({"prompt_tokens": 0, "completion_tokens": 0}))).unwrap()["output"], 0);
         assert_eq!(buckets(&Usage::default()), None);
         let huge = usage(json!({"prompt_tokens": i32::MAX, "completion_tokens": i32::MAX}));
         assert_eq!(buckets(&huge).unwrap()["output"], i64::from(i32::MAX), "the largest count stays exact");
@@ -1062,6 +1358,7 @@ mod tests {
             DIGEST,
             Some(&usage(json!({"prompt_tokens": 5, "completion_tokens": 1}))),
             None,
+            None,
         );
         let page = crate::recovery_log::page(&fixture.context, &crate::run_record::Query::default())
             .unwrap();
@@ -1103,27 +1400,18 @@ mod tests {
         });
         let chain = json!({"routes": [{"id": "sum-route", "model": "sum-model"}]});
         let fixture = Fixture::new("handover-attr", chain, port);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (_tx, mut rx) = tokio::sync::watch::channel(false);
-        let deadline = tokio::time::Instant::now()
-            + crate::harness::handover::SUMMARY_RESERVE
-            + std::time::Duration::from_secs(10);
-        let res = rt
-            .block_on(crate::harness::handover::summarise_text_for(
-                &fixture.context,
-                &fixture.cfg,
-                "group:101",
-                SUMMARY,
-                "transcript",
-                &mut rx,
-                deadline,
-            ))
-            .ok()
-            .expect("summary call should not fail or cancel");
-        assert_eq!(res, Ok("简短摘要".to_string()));
+        let port = crate::harness::one_shot::extraction_model(
+            &fixture.context,
+            &fixture.cfg,
+            "group:101",
+            SUMMARY,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            port.complete(crate::harness::handover::SUMMARY_PROMPT, "transcript"),
+            Ok("简短摘要".to_string())
+        );
         server.join().unwrap();
         let rows = fixture.rows();
         assert_eq!(rows.len(), 1);
@@ -1206,6 +1494,7 @@ mod tests {
             TURN,
             Some(&usage(json!({"prompt_tokens": 10, "completion_tokens": 2}))),
             Some("att-recorded"),
+            None,
         );
         let legacy_row = row_for_attempt(
             &place("group:200", 2, 0, 0),

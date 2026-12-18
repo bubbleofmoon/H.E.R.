@@ -8,6 +8,14 @@ use std::sync::Arc;
 
 pub(crate) const PERSONA_SUGGEST_EDIT: &str = "persona_suggest_edit";
 
+/// Effects, including paid operations and sends, are protected by default.
+pub(super) fn repeatable_read(name: &str) -> bool {
+    name.starts_with("qq_get_") || name.starts_with("qq_list_") || matches!(name,
+        "memory_search" | "history_lookup" | "settings_get" | "snowluma_status" |
+        "qq_status" | "qq_social_state" | "qq_slang_query" | "qq_wait_for_messages" |
+        super::reminders::LIST)
+}
+
 pub(crate) fn persona_suggest_edit_definition() -> Value {
     json!({
         "name": PERSONA_SUGGEST_EDIT,
@@ -56,6 +64,7 @@ pub(crate) fn persona_suggest_edit_definition() -> Value {
 
 #[derive(Clone)]
 pub struct Tools {
+    pub(super) search: super::search::Policy,
     definitions: Vec<Value>,
     authority: Option<Authority>,
     pub(super) interactions: Option<Arc<super::interactions::Mailbox>>,
@@ -138,6 +147,7 @@ impl Tools {
             .map(|key| crate::prompt_text::model_text(context, cfg, key).trim().to_string())
             .unwrap_or_default();
         Ok(Self {
+            search: super::search::Policy::read(context, cfg, conversation)?,
             definitions: definitions_for_context(Some(context), cfg, profile, conversation),
             authority: Some(authority),
             interactions: None,
@@ -187,6 +197,7 @@ impl Tools {
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
         Self {
+            search: Default::default(),
             definitions: Vec::new(),
             authority: None,
             interactions: None,
@@ -441,8 +452,8 @@ impl Tools {
                     authority
                         .check_with(context, cfg, mode)
                         .map_err(|_| (403, "tool authority changed".into()))?;
-                    if !authority.profile.allows_tool_for_runtime(
-                        Some(context),
+                    if !authority.profile.allows_configured_tool(
+                        None,
                         cfg,
                         Some(&authority.conversation),
                         &call.fn_name,
@@ -503,11 +514,113 @@ impl Tools {
             };
         }
         match call.fn_name.as_str() {
-            "web_search" | "web_fetch" | "snowluma_status" => {
+            "web_search" => error("search requires the submitted route and wake grant"),
+            "web_fetch" | "snowluma_status" => {
                 crate::aux_mcp::call_tool(&call.fn_name, args, &authority.context)
             }
             _ => crate::mcp::call_prepared_recorded(&call.fn_name, args, &authority.context),
         }
+    }
+
+    /// The local provider may wait for credentials, DNS or a prior attempt. The
+    /// actual transfer still needs the original submitted route and query grant.
+    pub(super) fn dispatch_search(
+        &self,
+        args: &Value,
+        route: &super::routes::RouteSpec,
+        wake_reason: Option<&str>,
+        permitted: impl Fn() -> bool,
+    ) -> Value {
+        let Some(authority) = &self.authority else {
+            return error("search authority is unavailable");
+        };
+        if self.search.responses_model.is_some() {
+            return error("search permission changed");
+        }
+        let context = authority.context.without_read_retries();
+        let live_policy = || -> Result<Value, String> {
+            if !permitted() {
+                return Err("search permission changed".into());
+            }
+            let cfg = self.search_view(
+                &context,
+                std::time::Instant::now() + crate::settings::WAL_SWITCH_WAIT,
+            )?;
+            let current = super::search::Policy::read(&context, &cfg, &authority.conversation)?;
+            if current != self.search
+                || self.search.permission_for(
+                    &current,
+                    &cfg,
+                    (Some(authority.mode), wake_reason),
+                    route,
+                )? != super::routes::Search::Managed
+            {
+                return Err("search permission changed".into());
+            }
+            Ok(cfg)
+        };
+        let cfg = match live_policy() {
+            Ok(cfg) => cfg,
+            Err(_) => return error("search permission changed"),
+        };
+        let query = match sanitize_query_for_search(&context, &cfg, args) {
+            Ok(query) => query,
+            Err(reason) => return error(&reason),
+        };
+        let permit_transfer = || {
+            live_policy().is_ok_and(|live| {
+                sanitize_query_for_search(&context, &live, args)
+                    .is_ok_and(|current| current == query)
+            }) && permitted()
+        };
+        let mut result =
+            crate::aux_search::web_search_system(&query, &cfg, &context, permit_transfer);
+        if let Ok(Value::Object(data)) = &mut result {
+            data.remove("query");
+        }
+        let report = super::search::local_report(&result);
+        let mut outcome = crate::aux_mcp::format_search_outcome(
+            &context,
+            &cfg,
+            result.map_err(|err| err.message),
+        );
+        outcome["_meta"]["herSearch"] = report;
+        outcome
+    }
+
+    /// The query is an effect of the submitted tool grant, so recheck the
+    /// conversation and the live menu in the same checked configuration view.
+    pub(super) fn search_view(
+        &self,
+        context: &RuntimeContext,
+        deadline: std::time::Instant,
+    ) -> Result<Value, String> {
+        let denied = "search permission changed";
+        let authority = self.authority.as_ref().ok_or(denied)?;
+        let raw = context
+            .load_config_document_now(deadline, None)
+            .map_err(|_| denied)?;
+        let mode = crate::social_state::mode_stamp_now(context)
+            .map_err(|_| denied)?
+            .mode;
+        let cfg = context.normalized_in_mode(&raw, Some(mode))?;
+        authority
+            .check_with(context, &cfg, mode)
+            .map_err(String::from)?;
+        if !self
+            .definitions
+            .iter()
+            .any(|tool| tool["name"] == "web_search")
+            || !authority.profile.allows_configured_tool(
+                Some(context),
+                &cfg,
+                Some(&authority.conversation),
+                "web_search",
+            )
+        {
+            return Err(denied.into());
+        }
+        Ok(cfg)
     }
 }
 
@@ -646,6 +759,58 @@ fn definitions_for_context(
             }
         })
         .collect()
+}
+
+pub(super) fn sanitize_query_for_search(
+    context: &RuntimeContext,
+    cfg: &Value,
+    args: &Value,
+) -> Result<String, String> {
+    let denied = || "未提供有效搜索词，请求已拒绝。".to_string();
+    let raw = args["query"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(denied)?;
+    let context = context.without_read_retries();
+    let deadline = std::time::Instant::now() + crate::settings::WAL_SWITCH_WAIT;
+    let snapshot = crate::settings::resolve_model_endpoint_and_key_now(&context, deadline)
+        .map_err(|_| denied())?;
+    let tokens = crate::conversation_state::read_active_tokens(&context).map_err(|_| denied())?;
+    let mut secrets = crate::model_view::runtime_secrets(cfg, snapshot.all_secrets);
+    let search_config = crate::aux_search::load_search_config(cfg);
+    if let Ok(key) = std::env::var(&search_config.api_key_env) {
+        let key = crate::aux_text::js_trim(&key);
+        if !key.is_empty() {
+            secrets.push(key.to_owned());
+        }
+    }
+    let filtered =
+        crate::model_view::with_blacklist_checked(&context, cfg).map_err(|_| denied())?;
+    let forbidden = |text: &str| {
+        secrets.iter().any(|secret| text.contains(secret.as_str()))
+            || !crate::activity::session_token_ranges(text, &tokens).is_empty()
+            || crate::model_view::blacklist_literals(&filtered)
+                .any(|literal| text.contains(literal))
+            || !super::routes::retired_credential_ranges(
+                text,
+                &snapshot.known_secret_hashes,
+                Some(deadline),
+            )
+            .is_empty()
+            || std::time::Instant::now() >= deadline
+    };
+    if forbidden(raw) {
+        return Err(denied());
+    }
+    let normalized = crate::aux_text::normalize_query(raw);
+    if forbidden(&normalized) {
+        return Err(denied());
+    }
+    let query = crate::aux_text::slice_utf16(&normalized, 120);
+    if query.is_empty() || forbidden(&query) {
+        return Err(denied());
+    }
+    Ok(query)
 }
 
 pub(super) fn error(reason: &str) -> Value {
@@ -1539,6 +1704,62 @@ mod tests {
             final_check().is_err(),
             "unverifiable final override inherited the global voice grant"
         );
+    }
+
+    #[test]
+    fn extraction_tool_grant_narrows_on_withdrawal_and_stays_narrow_after_reopening() {
+        for policy in ["temporary", "disabled"] {
+            let fixture = Fixture::new(policy, "closed-agent");
+            let capture = || fixture.capture(crate::config::Mode::ClosedAgent, OWNER_KEY).unwrap();
+            let active = capture();
+            let write = call(
+                "memory_write",
+                json!({
+                    "key":OWNER_KEY, "token":"", "kind":"event", "content":"temporary event"
+                }),
+            );
+            let prepared = active.prepare(&write).unwrap();
+            fixture.edit_config(|cfg| {
+                cfg["memory"]["enabled"] = json!(false);
+                if policy == "temporary" {
+                    cfg["memory"]["temporary"] = json!(true);
+                } else {
+                    cfg["memory"]["learning"]["mode"] = json!("disabled");
+                }
+            });
+            assert!(
+                !offered(&active).iter().any(|name| name == "memory_write"),
+                "the next request still offered a lasting write"
+            );
+            assert_eq!(active.dispatch(&write, &prepared)["isError"], true);
+            let restricted = capture();
+            assert!(restricted.prepare(&write).is_err());
+            assert!(offered(&restricted)
+                .iter()
+                .any(|name| name == "memory_search"));
+            let fresh = RuntimeContext::from_root(&fixture.root).unwrap();
+            let cfg = fresh.load_config().unwrap();
+            let menu = crate::mcp::discovered_tools_for_runtime(
+                Some(&fresh),
+                &cfg,
+                Some(crate::config::Mode::ClosedAgent),
+                Some(OWNER_KEY),
+            );
+            assert!(!names(&menu).contains(&"memory_write"));
+            fixture.edit_config(|cfg| cfg["memory"] = json!({"enabled":false}));
+            assert!(
+                restricted.prepare(&write).is_err(),
+                "no retroactive widening"
+            );
+            assert!(
+                capture().prepare(&write).is_ok(),
+                "recall is a separate permission"
+            );
+            let memory = crate::memory::open_store(&fresh, &cfg).unwrap();
+            let owner = memory.for_reader(OWNER_KEY);
+            assert!(owner.active_memories_for_hygiene().unwrap().is_empty());
+            assert!(owner.dated_events(Some(OWNER_KEY), 10).unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -2452,15 +2673,36 @@ mod tests {
         let _ = bot_thread.join();
         let _ = tts_thread.join();
 
-        let after_unknown: Vec<_> = bot_calls.lock().unwrap().drain(before_unknown..).collect();
-        assert!(
-            !after_unknown.iter().any(|(_, b)| {
-                b["message"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|s| s["type"] == "text"))
-            }),
-            "unknown delivery must never double-send text: {after_unknown:?}"
+        let after_unknown = bot_calls.lock().unwrap();
+        let sends: Vec<_> = after_unknown[before_unknown..]
+            .iter()
+            .filter(|(path, body)| match path.as_str() {
+                "/send_group_msg" => true,
+                // Recording the mute queues an independent administrator alert.
+                "/send_private_msg" => {
+                    !(body["user_id"] == 8808
+                        && matches!(
+                            body["message"].as_array().map(Vec::as_slice),
+                            Some([segment]) if segment["type"] == "text"
+                                && segment["data"]["text"].as_str().is_some_and(|text|
+                                    text.starts_with("禁言提醒：我在群 420042 被禁言"))
+                        ))
+                }
+                _ => false,
+            })
+            .collect();
+        assert_eq!(
+            sends.len(),
+            1,
+            "unknown delivery must make exactly one group voice attempt"
         );
+        let (path, body) = sends[0];
+        assert_eq!(path, "/send_group_msg");
+        assert_eq!(body["group_id"], 420042);
+        assert!(matches!(
+            body["message"].as_array().map(Vec::as_slice),
+            Some([segment]) if segment["type"] == "record"
+        ));
     }
 
     #[test]

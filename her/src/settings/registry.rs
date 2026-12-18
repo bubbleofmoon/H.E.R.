@@ -58,6 +58,8 @@ pub(crate) use rules::{
 pub(super) use access::{ALLOW_GROUPS, ALLOW_PRIVATE, ROLLOUT_GROUPS};
 pub(crate) use memory::{material_item_limit,
     RELATED_TOP_K,
+    LEARNING_MODE,
+    TEMPORARY,
     AUTO_FLUSH_ENABLED,
     AUTO_FLUSH_CONTEXT_PCT,
     AUTO_FLUSH_MAX_SESSIONS,
@@ -73,10 +75,12 @@ pub(crate) use memory::{material_item_limit,
     MATERIAL_ITEMS,
 };
 pub(crate) use model::{
-    CONVERSATION_ROUTE, DIGEST_MODEL, DIGEST_TIMEOUT_SECS, HARNESS_API_BASE_URL,
+    CONVERSATION_ROUTE, CONVERSATION_SEARCH, DIGEST_MODEL, DIGEST_TIMEOUT_SECS, HARNESS_API_BASE_URL,
     HARNESS_CONTEXT_TOKENS, HARNESS_DECISION_ROUTE, HARNESS_DECISION_TIMEOUT_MS,
-    HARNESS_FIRST_ROUTE, HARNESS_HISTORY_SHARE, HARNESS_MAX_STEPS, HARNESS_MAX_TOKENS,
+    HARNESS_FIRST_ROUTE, HARNESS_HISTORY_SHARE,
+    PREPARATION_ENABLED, PREPARATION_EXCLUSIVE, PREPARATION_DAILY_TOKEN_CAP,
     HARNESS_MODEL, HARNESS_ROUTES, HARNESS_SUMMARIES, WEB_SEARCH_MODEL, WEB_SEARCH_PROVIDER_ORDER,
+    WEB_SEARCH_AUTOMATION, WEB_SEARCH_MODE, WEB_SEARCH_PROVIDER,
 };
 
 use super::{ConversationSetting, Setting};
@@ -113,6 +117,7 @@ pub(crate) fn conversation_registry() -> impl Iterator<Item = &'static Conversat
         .iter()
         .chain(voice::CONVERSATION.iter())
         .chain(send::CONVERSATION.iter())
+        .chain(memory::CONVERSATION.iter())
 }
 
 /// The conversation-scoped setting with key `key`.

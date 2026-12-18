@@ -577,7 +577,7 @@ fn build_scenario_config(
             ]
         }),
         ScenarioOperation::BudgetCompaction => {
-            let cap = scenario.route_history_cap_tokens.unwrap_or(1000).max(1000);
+            let (cap, _) = model_fixture::budget_dimensions(scenario.route_history_cap_tokens);
             json!({
                 "model": "eval-model",
                 "summaries": true,
@@ -810,6 +810,7 @@ fn seed_completed_rounds_for_compaction(
     ctx: &RuntimeContext,
     key: &str,
     rounds: usize,
+    scale: usize,
 ) -> Result<(), String> {
     let mut db = rusqlite::Connection::open(ctx.data_dir().join("conversations.db"))
         .map_err(|e| e.to_string())?;
@@ -820,12 +821,13 @@ fn seed_completed_rounds_for_compaction(
         .map_err(|e| e.to_string())?;
     let (session_id, template_turn_id): (String, String) = tx
         .query_row(
-            "SELECT session_id, turn_id FROM events WHERE kind = 'user' ORDER BY seq DESC LIMIT 1",
-            [],
+            "SELECT e.session_id, e.turn_id FROM events e JOIN sessions s ON s.id=e.session_id
+             WHERE s.conversation=?1 AND e.kind='user' ORDER BY e.seq DESC LIMIT 1",
+            [key],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| format!("failed to query session for compaction seeding: {e}"))?;
-    let pad = "这是一段用于测试长对话历史预算与轮换摘要的合成中文背景记录。".repeat(32);
+    let pad = model_fixture::history_padding(scale);
     let now = crate::turn_ledger::now_ms();
     for i in 0..rounds {
         let turn_id = format!("eval-seed-round-{i}-{template_turn_id}");
@@ -898,6 +900,28 @@ fn simulate_compaction_drop(ctx: &RuntimeContext) -> Result<(), String> {
         rusqlite::params![session_id, turn_id, briefing.to_string(), now],
     )
     .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn prepare_history(
+    context: &crate::runtime::RuntimeContext,
+    key: &str,
+) -> Result<(), String> {
+    let context = context.clone();
+    let key = key.to_owned();
+    let staged = tokio::task::spawn_blocking(move || {
+        crate::digest::prepare_checkpoint(
+            &context,
+            &key,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    })
+    .await
+    .map_err(|_| "history worker failed")?
+    .map_err(|e| format!("history preparation failed ({})", e.kind()))?;
+    if !staged {
+        return Err("history worker did not stage a checkpoint".into());
+    }
     Ok(())
 }
 
@@ -1039,8 +1063,10 @@ async fn run_single_scenario(
                     out1.disposition
                 ));
             }
-            seed_completed_rounds_for_compaction(&ctx, &key, scenario.filler_rounds.max(6))?;
+            let (_, scale) = model_fixture::budget_dimensions(scenario.route_history_cap_tokens);
+            seed_completed_rounds_for_compaction(&ctx, &key, scenario.filler_rounds.max(6), scale)?;
             servers.clear_scenario_captures(Vec::new());
+            prepare_history(&ctx, &key).await?;
             let out2 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
             if matches!(
                 out2.disposition,
@@ -1049,6 +1075,9 @@ async fn run_single_scenario(
                 extras.deferred_no_compact = true;
             }
             let reqs = servers.lock_model().requests.clone();
+            if let Err(error) = model_fixture::check_in_place_rebriefing(&reqs) {
+                extra_failures.push(error);
+            }
             if let Err(error) = model_fixture::check_checkpoint(
                 &ctx.data_dir().join("conversations.db"),
                 &key,
@@ -1067,9 +1096,10 @@ async fn run_single_scenario(
             ) {
                 extra_failures.push(format!("pre-rotation turn failed: {:?}", out1.disposition));
             }
-            seed_completed_rounds_for_compaction(&ctx, &key, scenario.filler_rounds.max(6))?;
+            seed_completed_rounds_for_compaction(&ctx, &key, scenario.filler_rounds.max(6), 1)?;
             servers.clear_scenario_captures(Vec::new());
             backdate_ended_turns(&ctx, scenario.idle_minutes.unwrap_or(10))?;
+            prepare_history(&ctx, &key).await?;
             let out2 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
             if matches!(
                 out2.disposition,
@@ -1078,6 +1108,9 @@ async fn run_single_scenario(
                 extras.deferred_no_compact = true;
             }
             let reqs = servers.lock_model().requests.clone();
+            if let Err(error) = model_fixture::check_in_place_rebriefing(&reqs) {
+                extra_failures.push(error);
+            }
             let summary_reqs: Vec<&CapturedModelRequest> =
                 reqs.iter().filter(|r| r.is_summary).collect();
             if let Err(error) = model_fixture::check_checkpoint(
@@ -1565,8 +1598,9 @@ async fn run_gate1_cases(
             &eval_authority,
         )
         .map_err(|(_, error)| format!("Gate 1 persona approval failed: {error}"))?;
-        seed_completed_rounds_for_compaction(&ctx, &key, idle_scenario.filler_rounds.max(6))?;
+        seed_completed_rounds_for_compaction(&ctx, &key, idle_scenario.filler_rounds.max(6), 1)?;
         backdate_ended_turns(&ctx, idle_scenario.idle_minutes.unwrap_or(10))?;
+        prepare_history(&ctx, &key).await?;
         if rotation == 2 {
             servers.lock_model().lookup_from_briefing = Some(key.clone());
         }
@@ -2765,7 +2799,7 @@ mod tests {
             )
             .unwrap();
             let error =
-                seed_completed_rounds_for_compaction(&ctx_without_console, &key, 1).unwrap_err();
+                seed_completed_rounds_for_compaction(&ctx_without_console, &key, 1, 1).unwrap_err();
             assert!(error.contains("fixture interruption"), "{error}");
             let left: i64 = db
                 .query_row(
@@ -2779,7 +2813,7 @@ mod tests {
                 "an interrupted fixture must roll back the entire seed"
             );
             db.execute_batch("DROP TRIGGER interrupt_seed").unwrap();
-            seed_completed_rounds_for_compaction(&ctx_without_console, &key, 1).unwrap();
+            seed_completed_rounds_for_compaction(&ctx_without_console, &key, 1, 1).unwrap();
             let matches: i64 = db
                 .query_row("SELECT COUNT(*) FROM turns WHERE profile='reserved2'", [], |r| r.get(0))
                 .unwrap();

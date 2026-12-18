@@ -1,5 +1,7 @@
 // Scriptable OpenAI-compatible SSE fixture. No provider SDK or external endpoint.
 enum ModelReply {
+    /// The test owns this socket while the listener accepts another request.
+    HandOff(std::sync::mpsc::Sender<TcpStream>),
     Refusal,
     StreamedRefusal,
     ErrorEvent,
@@ -185,6 +187,10 @@ impl FakeModel {
                     continue;
                 }
                 let reply = match reply {
+                    ModelReply::HandOff(sender) => {
+                        let _ = sender.send(socket);
+                        continue;
+                    }
                     ModelReply::ToolCalls(_)
                     | ModelReply::TruncatedTools(_)
                     | ModelReply::HeldTools { .. }

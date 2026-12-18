@@ -1054,16 +1054,16 @@ fn ticket443_r10_json_escape_bypass_and_undo_scrubs_config_when_unrelated_parent
     // still scrubs leaked /harness/apiBaseUrl from config.json via remove_from_config.
     assert_eq!(set_quiet(&context, json!(4500)).0, 200);
     assert_eq!(
-        post(&context, "/api/settings/set", json!({"setting": "harness.maxSteps", "value": 12})).0,
+        post(&context, "/api/settings/set", json!({"setting": "harness.decision.timeoutMs", "value": 2500})).0,
         200
     );
-    let (entries, _) = history_page(&context, "?setting=harness.maxSteps");
-    let max_steps_entry = entries[0]["entry"].clone();
+    let (entries, _) = history_page(&context, "?setting=harness.decision.timeoutMs");
+    let timeout_entry = entries[0]["entry"].clone();
     write_config(&root, |cfg| {
         cfg["socialV2"] = json!({"reply": "not-an-object"});
         cfg["harness"] = json!({"apiBaseUrl": format!("https://api.example.com/{esc_tok}")});
     });
-    let (st, reply) = post(&context, "/api/settings/undo", json!({"entry": max_steps_entry}));
+    let (st, reply) = post(&context, "/api/settings/undo", json!({"entry": timeout_entry}));
     assert_eq!(st, 200, "{reply}");
     assert!(reply.get("mirrorError").is_none());
     assert!(

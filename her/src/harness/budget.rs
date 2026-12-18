@@ -1,11 +1,11 @@
 //! The history budget of a harness request (#6): what a request is estimated to cost in tokens (`estimate`), the share
-//! of its route's context window it may fill (`turn_limit`) and the oldest whole rounds left out so it fits (`fit`). A round
+//! of its route's context window it may fill (`limit`) and the oldest whole rounds left out so it fits (`fit`). A round
 //! is one completed turn's replayed facts (or the replayed summary), so a tool call always leaves together with its
 //! result; the system instruction and the current turn (the owner's latest message and every call and result of the
 //! turn) are never left out. `fit` also previews oversized tool results (#175) and turns a replayed call to a tool the
 //! request does not offer, with its result, into plain text (#160).
-use super::{model_messages, preview_tool_results, Limits};
-use genai::chat::{ChatMessage, ChatRole, ContentPart, Tool, ToolCall};
+use super::{model_messages, preview_tool_results, routes::RouteSpec, wire, Limits};
+use genai::chat::{ChatMessage, ChatRequest, ChatRole, ContentPart, Tool, ToolCall};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -26,6 +26,177 @@ pub(crate) const RECENT_PERMILLE: u64 = 150;
 pub(crate) const IMAGE_TOKENS: u64 = 1_500;
 /// What each message adds besides its parts (its role and framing).
 pub(crate) const MESSAGE_TOKENS: u64 = 4;
+/// Under pressure, give an old result a short display before evicting its round.
+const REPLAY_PREVIEW_CHARS: usize = 512;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Size {
+    pub input: u64,
+    pub bytes: usize,
+    pub omitted_rounds: usize,
+}
+
+/// Measure the entire compact JSON, including escaped strings, schemas and the
+/// request envelope. Image data is transported as base64 but consumes image
+/// tokens. Apply a single 5% margin for tokenizer and framing variance.
+pub(super) fn measure(payload: &Value) -> Size {
+    let body = payload.to_string();
+    let mut ascii = body.bytes().filter(u8::is_ascii).count() as u64;
+    let mut other = body.chars().filter(|c| !c.is_ascii()).count() as u64;
+    let mut images = 0;
+    for (items, image_type, url_path) in [
+        ("messages", "image_url", "/image_url/url"),
+        ("input", "input_image", "/image_url"),
+    ] {
+        for message in payload[items].as_array().into_iter().flatten() {
+            for part in message["content"].as_array().into_iter().flatten() {
+                if part["type"] != image_type {
+                    continue;
+                }
+                if let Some(url) = part.pointer(url_path).filter(|url| url.is_string()) {
+                    images += IMAGE_TOKENS;
+                    // Subtract the serialized string contents, retaining its JSON quotes.
+                    let quoted = url.to_string();
+                    ascii -= quoted.bytes().filter(u8::is_ascii).count() as u64 - 2;
+                    other -= quoted.chars().filter(|c| !c.is_ascii()).count() as u64;
+                }
+            }
+        }
+    }
+    let tokens = ascii.div_ceil(4) + other + images;
+    Size { input: tokens + tokens.div_ceil(20), bytes: body.len(), omitted_rounds: 0 }
+}
+
+pub(super) fn overflow() -> String {
+    crate::model_failure::Failure::new("capacity", "INPUT_CAPACITY_EXCEEDED").summary()
+}
+
+pub(super) fn length_rejected() -> String {
+    crate::model_failure::Failure::new("input-length", "CONTEXT_LENGTH_EXCEEDED").summary()
+}
+
+pub(super) fn input_capacity(window: u64, route: &RouteSpec, output: u32) -> u64 {
+    match route.max_input_tokens {
+        Some(input) => input.min(window),
+        None => window.saturating_sub(u64::from(output)),
+    }
+}
+
+/// A fitted request keeps its original visible facts for refusal attribution.
+pub(super) struct Request {
+    pub kept: Vec<ChatMessage>,
+    /// The finalized text at the owned current-user position. Image adaptation
+    /// preserves this text but can insert other user messages later in the request.
+    pub current_user_text: Option<String>,
+    pub chat: ChatRequest,
+    pub payload: Value,
+    pub size: Size,
+}
+
+pub(super) struct Destination<'a> {
+    pub route: &'a RouteSpec,
+    pub tools: &'a [Tool],
+    pub limits: Limits,
+    pub output: u32,
+    pub capacity: u64,
+    pub pressure: u64,
+    pub rejected: Option<Size>,
+}
+
+impl Destination<'_> {
+    pub fn check(&self, size: Size, live_capacity: u64) -> Result<(), String> {
+        if size.input > self.capacity.min(live_capacity) {
+            return Err(overflow());
+        }
+        if self.rejected.is_some_and(|prior| {
+            size.input >= prior.input || size.bytes >= prior.bytes
+        }) {
+            return Err(length_rejected());
+        }
+        Ok(())
+    }
+
+    /// Apply pressure first, then measure the authorized, finalized delivery.
+    /// Whole historical rounds are the only disposable prefix. Search for the
+    /// longest suffix that fits without rebuilding the model view for each probe.
+    /// This draft can still contain a withdrawn Material block. Only the
+    /// projected request may pass the final admission check.
+    pub fn draft(
+        &self,
+        filtered: Vec<ChatMessage>,
+        rounds: &[Range<usize>],
+        finalize: impl Fn(Vec<ChatMessage>) -> Result<Vec<ChatMessage>, String>,
+    ) -> Result<Request, String> {
+        let original_len = filtered.len();
+        let (mut kept, delivered) = fit(filtered, rounds, self.tools, self.limits, self.pressure);
+        let mut delivered = finalize(delivered)?;
+        let offset = original_len - kept.len();
+        let current = rounds.last().map_or_else(
+            || {
+                usize::from(
+                    delivered
+                        .first()
+                        .is_some_and(|message| message.role == ChatRole::System),
+                )
+            },
+            |round| round.end - offset,
+        );
+        let current_user_text = delivered
+            .get(current)
+            .filter(|message| message.role == ChatRole::User)
+            .and_then(|message| message.content.first_text())
+            .map(str::to_owned);
+        let start = rounds.first().map_or(0, |r| r.start);
+        let already_dropped = rounds.partition_point(|r| r.end <= start + offset);
+        let probe = |delivered: &[ChatMessage], drop: usize| {
+            let end = if drop == 0 { start } else { rounds[drop - 1].end - offset };
+            let messages = delivered[..start].iter().chain(&delivered[end..]).cloned().collect();
+            let chat = ChatRequest::new(model_messages(messages, self.limits.image_input)).with_tools(self.tools.to_vec());
+            let payload = wire::payload(self.route, &chat, self.output, true)?;
+            let mut size = measure(&payload);
+            size.omitted_rounds = drop;
+            Ok::<_, String>((end, chat, payload, size))
+        };
+        let fits = |size: Size| size.input <= self.capacity && self.rejected.is_none_or(|previous| {
+            size.input < previous.input && size.bytes < previous.bytes
+        });
+        let mut low = already_dropped;
+        let mut high = rounds.len();
+        let mut candidate = probe(&delivered, low)?;
+        if low == 0 && !fits(candidate.3) {
+            // The pressure pass already tried the short display if it dropped
+            // any rounds. A tighter wire limit can also require that display.
+            if let Some((range, history)) = short_history(&kept, rounds, self.tools, self.limits) {
+                delivered.splice(range, finalize(history)?);
+                candidate = probe(&delivered, low)?;
+            }
+        }
+        if !fits(candidate.3) {
+            if low < high {
+                candidate = probe(&delivered, high)?;
+            }
+            while fits(candidate.3) && high - low > 1 {
+                let mid = low + (high - low) / 2;
+                let next = probe(&delivered, mid)?;
+                if fits(next.3) {
+                    high = mid;
+                    candidate = next;
+                } else {
+                    low = mid;
+                }
+            }
+        }
+        let (end, chat, payload, size) = candidate;
+        kept.drain(start..end);
+        Ok(Request {
+            kept,
+            current_user_text,
+            chat,
+            payload,
+            size,
+        })
+    }
+}
 
 /// The context window of the route `route` names: `harness.contextTokens.<route id>`, an integer from
 /// `CONTEXT_TOKENS_MIN` to `CONTEXT_TOKENS_MAX`, else `DEFAULT_CONTEXT_TOKENS`.
@@ -46,45 +217,14 @@ pub(crate) fn share(cfg: &Value) -> f64 {
         .unwrap_or(DEFAULT_HISTORY_SHARE)
 }
 
-fn limit_for_window(cfg: &Value, window: u64) -> u64 {
-    window * (share(cfg) * 1_000.0).round() as u64 / 1_000
-}
-
-fn recent_for_window(window: u64) -> u64 {
-    window * RECENT_PERMILLE / 1_000
-}
-
-/// The most estimated tokens one request on route `route` may deliver: its window times the share, the share rounded
-/// to thousandths, in whole tokens rounded down.
-#[cfg(test)]
+/// Soft history pressure threshold for one request on this route, rounded down to whole tokens.
 pub(crate) fn limit(cfg: &Value, route: &str) -> u64 {
-    limit_for_window(cfg, window(cfg, route))
+    window(cfg, route) * (share(cfg) * 1_000.0).round() as u64 / 1_000
 }
 
-/// The estimated tokens a budget checkpoint keeps verbatim on route `route`: `RECENT_PERMILLE` of its window.
-#[cfg(test)]
+/// The checkpoint keeps the most recent whole rounds up to this share of the route window.
 pub(crate) fn recent(cfg: &Value, route: &str) -> u64 {
-    recent_for_window(window(cfg, route))
-}
-
-/// Effective context window for one turn: the route's context window capped by the per-step
-/// share of the turn's `maxTokens` budget (`maxTokens / maxSteps`), so multi-step turns
-/// checkpoint before cumulative spend can exceed `harness.maxTokens`.
-pub(crate) fn turn_window(cfg: &Value, route: &str, limits: Limits) -> u64 {
-    let route_window = window(cfg, route);
-    let steps = limits.max_steps.max(1) as u64;
-    let per_step = (u64::from(limits.max_tokens) / steps).max(1);
-    route_window.min(per_step)
-}
-
-/// Effective history budget for one request in a turn (`turn_window * historyShare`).
-pub(crate) fn turn_limit(cfg: &Value, route: &str, limits: Limits) -> u64 {
-    limit_for_window(cfg, turn_window(cfg, route, limits))
-}
-
-/// Verbatim history kept by a budget checkpoint in a turn (`RECENT_PERMILLE` of `turn_window`).
-pub(crate) fn turn_recent(cfg: &Value, route: &str, limits: Limits) -> u64 {
-    recent_for_window(turn_window(cfg, route, limits))
+    window(cfg, route) * RECENT_PERMILLE / 1_000
 }
 
 /// The estimated tokens of `text`: four ASCII characters count one, rounded up, and every other character counts one.
@@ -139,13 +279,38 @@ pub(super) fn fit(
         delivered.extend(current);
     }
     let mut kept = filtered;
-    let dropped = dropped_rounds(&delivered, rounds, limits.image_input, limit);
+    let mut dropped = dropped_rounds(&delivered, rounds, limits.image_input, limit);
+    if dropped > 0 {
+        if let Some((range, history)) = short_history(&kept, rounds, offered, limits) {
+            delivered.splice(range, history);
+            dropped = dropped_rounds(&delivered, rounds, limits.image_input, limit);
+        }
+    }
     if dropped > 0 {
         let cut = rounds[0].start..rounds[dropped - 1].end;
         kept.drain(cut.clone());
         delivered.drain(cut);
     }
     (kept, delivered)
+}
+
+fn short_history(
+    filtered: &[ChatMessage],
+    rounds: &[Range<usize>],
+    offered: &[Tool],
+    limits: Limits,
+) -> Option<(Range<usize>, Vec<ChatMessage>)> {
+    let range = rounds.first()?.start..rounds.last()?.end;
+    let history = &filtered[range.clone()];
+    if limits.tool_result_chars <= REPLAY_PREVIEW_CHARS || !history.iter().any(|message| {
+        message.content.tool_responses().iter()
+            .any(|response| response.content.chars().nth(REPLAY_PREVIEW_CHARS).is_some())
+    }) {
+        return None;
+    }
+    let names = offered.iter().map(|tool| tool.name.as_str()).collect();
+    let preview = preview_tool_results(history.to_vec(), REPLAY_PREVIEW_CHARS);
+    Some((range, off_menu_as_text(preview, &names)))
 }
 
 /// How many of the oldest `rounds` of `messages` leave so the rest is estimated within `limit`. Only history rounds
@@ -168,6 +333,9 @@ pub(crate) fn dropped_rounds(messages: &[ChatMessage], rounds: &[Range<usize>], 
 
 /// The text a call leaves in the history when it cannot stay a call (model-visible: `model_text_guard_tests`).
 pub(crate) fn call_text(call: &ToolCall) -> String {
+    if call.fn_name == "web_search" {
+        return "〔我用了 web_search〕".into();
+    }
     format!("〔我用了 {}〕{}", call.fn_name, call.fn_arguments)
 }
 
@@ -365,6 +533,47 @@ mod tests {
     }
 
     #[test]
+    fn capacity_keeps_the_owned_user_position_when_a_later_tool_adds_an_image_message() {
+        let (mut messages, rounds) = sample();
+        messages.last_mut().unwrap().content.push(image());
+        let route = RouteSpec::implicit("fixture".into());
+        let limits = Limits::from_config(&json!({}));
+        let tools = [Tool::new("web_search")];
+        let output = 128;
+        let current_and_system = messages[..1]
+            .iter()
+            .chain(&messages[7..])
+            .cloned()
+            .collect();
+        let minimum =
+            ChatRequest::new(model_messages(current_and_system, true)).with_tools(tools.to_vec());
+        let capacity = measure(&wire::payload(&route, &minimum, output, true).unwrap()).input;
+        let fitted = Destination {
+            route: &route,
+            tools: &tools,
+            limits,
+            output,
+            capacity,
+            pressure: u64::MAX,
+            rejected: None,
+        }
+        .draft(messages, &rounds, Ok)
+        .unwrap();
+        assert_eq!(fitted.size.omitted_rounds, 2);
+        let adapted_image = fitted.chat.messages.last().unwrap();
+        assert_eq!(adapted_image.role, ChatRole::User);
+        assert_eq!(adapted_image.content.binaries().len(), 1);
+        assert_eq!(
+            fitted.current_user_text.as_deref(),
+            Some("latest owner message")
+        );
+        assert_eq!(
+            fitted.payload["messages"][1]["content"],
+            "latest owner message"
+        );
+    }
+
+    #[test]
     fn harness_history_budget_turns_calls_to_a_tool_off_the_menu_and_their_results_into_text() {
         let gone = call("gone-call", "qq_send_group_message");
         let also = call("also-call", "web_search");
@@ -405,17 +614,15 @@ mod tests {
     }
 
     #[test]
-    fn harness_turn_window_caps_large_context_window_by_per_step_token_budget() {
-        let equal = json!({"harness":{"contextTokens":{"r":1_000_000},"maxTokens":1_000_000,"maxSteps":8}});
-        let equal_limits = Limits::from_config(&equal);
-        assert_eq!(turn_window(&equal, "r", equal_limits), 125_000);
-        assert_eq!(turn_limit(&equal, "r", equal_limits), 102_500);
-        assert_eq!(turn_recent(&equal, "r", equal_limits), 18_750);
+    fn harness_history_pressure_follows_context_and_share_only() {
+        let equal = json!({"harness":{"contextTokens":{"r":1_000_000},"maxTokens":20_000,"maxSteps":8}});
+        assert_eq!(window(&equal, "r"), 1_000_000);
+        assert_eq!(limit(&equal, "r"), 820_000);
+        assert_eq!(recent(&equal, "r"), 150_000);
 
         let smaller_route = json!({"harness":{"contextTokens":{"r":40_000}}});
-        let default_limits = Limits::from_config(&smaller_route);
-        assert_eq!(turn_window(&smaller_route, "r", default_limits), 40_000);
-        assert_eq!(turn_limit(&smaller_route, "r", default_limits), 32_800);
-        assert_eq!(turn_recent(&smaller_route, "r", default_limits), 6_000);
+        assert_eq!(window(&smaller_route, "r"), 40_000);
+        assert_eq!(limit(&smaller_route, "r"), 32_800);
+        assert_eq!(recent(&smaller_route, "r"), 6_000);
     }
 }

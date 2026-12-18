@@ -185,6 +185,32 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
     expect(field).toHaveValue(8000);
   });
 
+  it.each([false, true])('uses the draft baseline for a %s reset in the registry inspector', async (reset) => {
+    const key = 'wake.batchWindowMs';
+    const revision = 'a'.repeat(64);
+    const writes: Record<string, unknown>[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/api/auth/status') return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
+      if (input === '/api/settings') return Response.json({ ok: true, settings: [{
+        key, label: '批处理窗口', hint: '', group: 'wake', applies: 'next wake',
+        editRevision: revision, value: 8000, kind: { type: 'integer', min: 1000, max: 120_000 },
+      }] });
+      if (init?.method === 'POST') {
+        writes.push(JSON.parse(String(init.body)));
+        return Response.json({ ok: false, code: 'settingsRevisionConflict', error: 'changed elsewhere' }, { status: 409 });
+      }
+      return Response.json({ ok: true });
+    });
+    render(<ConsoleProvider><InspectorProbe target={{ kind: 'setting', key }} /><ToastHost /></ConsoleProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'open' }));
+    const field = await screen.findByRole('spinbutton');
+    fireEvent.change(field, { target: { value: '9000' } });
+    fireEvent.click(screen.getByRole('button', { name: reset ? '恢复默认' : '保存' }));
+    await screen.findByText(/changed elsewhere|草稿已保留/);
+    expect(writes).toEqual([{ setting: key, expectedRevision: revision, ...(reset ? {} : { value: 9000 }) }]);
+    expect(field).toHaveValue(9000);
+  });
+
   it('saves a dirty setting inspector on Ctrl+S', async () => {
     const savedCalls: Array<{ setting: string; value: unknown }> = [];
     vi.stubGlobal(
@@ -407,6 +433,14 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
     });
 
     const textarea = await screen.findByPlaceholderText(/为该会话下一次新建立时注入/);
+    fireEvent.compositionStart(textarea);
+    fireEvent.change(textarea, { target: { value: '保持温和' } });
+    await act(async () => {
+      fireEvent.keyDown(textarea, { key: 's', ctrlKey: true, isComposing: true });
+    });
+    expect(promptSaves).toEqual([]);
+    fireEvent.compositionEnd(textarea, { data: '保持温和礼貌' });
+
     await act(async () => {
       fireEvent.change(textarea, { target: { value: '保持温和礼貌' } });
     });

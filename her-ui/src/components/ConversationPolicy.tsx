@@ -1,0 +1,118 @@
+import { useId } from 'react';
+import type { ConversationSettingsListResponse, ModelRoutesResponse } from '../api/run';
+import { useConsole } from '../stores/consoleStore';
+import { searchPermissions } from '../utils/searchPermissions';
+import { Select } from './Primitives';
+
+const fieldKeys = ['conversation.search', 'conversation.temporary'] as const;
+export const routePolicyKey = 'conversation.route';
+export const policyKeys = [routePolicyKey, ...fieldKeys] as const;
+type FieldKey = typeof fieldKeys[number];
+type PolicyKey = typeof policyKeys[number];
+type PolicyValue = { stored: string; storedNone: boolean; value: string; revision?: string };
+export type PolicyDrafts = Partial<Record<PolicyKey, { choice: string; baseline: PolicyValue }>>;
+export type PolicyValues = Partial<Record<PolicyKey, PolicyValue>>;
+
+export function matchesPolicy(saved: PolicyValue | undefined, baseline: PolicyValue) {
+  return saved?.stored === baseline.stored && saved.storedNone === baseline.storedNone && saved.value === baseline.value &&
+    saved.revision === baseline.revision;
+}
+
+export function policyChoiceSettled(key: PolicyKey, current: PolicyValue, choice: string) {
+  return current.stored === choice && (key !== routePolicyKey || choice !== '' || current.storedNone);
+}
+
+const fields: Record<FieldKey, { label: string; options: Record<string, string>; hint: string }> = {
+  'conversation.search': {
+    label: '单会话检索限制',
+    options: { route: '跟随路由', managed: '最多 Managed', off: 'Off（关闭检索）' },
+    hint: 'Native 由服务商决定查询内容，Managed 由 HER 逐条校验。全局设置、路由、任务和授权都可能进一步限制检索。',
+  },
+  'conversation.temporary': {
+    label: '单会话临时模式',
+    options: { true: '开启', false: '关闭' },
+    hint: '开启后保留当前会话的上下文，期间的新消息不会用于长期学习。关闭后也不会追溯学习这些消息，后续学习仍需授权。',
+  },
+};
+
+export function conversationRow(view: ConversationSettingsListResponse, conversation: string) {
+  if (!view.ok || view.storeError != null || !Array.isArray(view.conversations)) return;
+  return view.conversations.find((row) => row?.conversation === conversation);
+}
+
+export function readPolicyValues(
+  view: ConversationSettingsListResponse,
+  conversation: string,
+  rejected: PolicyValues,
+): PolicyValues {
+  const row = conversationRow(view, conversation);
+  if (row?.admitted !== true) return {};
+  const values: PolicyValues = {};
+  for (const key of policyKeys) {
+    const entry = row.settings?.[key];
+    if (!entry || typeof entry.storedNone !== 'boolean') continue;
+    const { stored, value, storedNone } = entry;
+    if (stored !== null && stored !== value) continue;
+    if (key === routePolicyKey) {
+      if ((value !== null && (typeof value !== 'string' || !value)) ||
+          (storedNone && (stored !== null || value !== null))) continue;
+    } else if (storedNone || (key === 'conversation.search'
+      ? typeof value !== 'string' || !Object.hasOwn(fields[key].options, value)
+      : typeof value !== 'boolean')) continue;
+    const revision = view.editRevisions?.[conversation]?.[key];
+    if (revision !== undefined && (typeof revision !== 'string' || !revision)) continue;
+    const current = { stored: String(stored ?? ''), storedNone, value: String(value ?? ''), revision };
+    const stale = rejected[key];
+    if (!stale || !matchesPolicy(current, stale)) values[key] = current;
+  }
+  return values;
+}
+
+export function ConversationPolicyFields({ current, drafts, firstRoute, onChange }: {
+  current: PolicyValues;
+  drafts: PolicyDrafts;
+  firstRoute?: ModelRoutesResponse['routes'][number];
+  onChange: (key: FieldKey, value: string) => void;
+}) {
+  const id = useId();
+  const { settingsAvailable, settingsSearchPolicy } = useConsole();
+  const search = current['conversation.search'];
+  const preview = firstRoute && settingsAvailable && search
+    ? searchPermissions(firstRoute, settingsSearchPolicy, search.value)
+    : null;
+  const searchDraft = drafts['conversation.search']?.choice;
+  const nextPreview = preview && firstRoute && searchDraft !== undefined
+    ? searchPermissions(firstRoute, settingsSearchPolicy, searchDraft || 'route')
+    : null;
+  return fieldKeys.map((key) => {
+    const inputId = id + key;
+    const { label, options, hint } = fields[key];
+    const saved = current[key];
+    const selected = drafts[key]?.choice ?? saved?.stored;
+    const source = saved?.stored === '' ? '继承全局' : '本会话指定';
+    const currentLabel = saved && options[saved.value];
+    return (
+      <div className="space-y-1" key={key}>
+        <label htmlFor={inputId} className="block font-medium text-fg">{label}</label>
+        <Select
+          id={inputId}
+          aria-describedby={inputId + '-hint'}
+          disabled={!saved}
+          value={selected ?? 'unavailable'}
+          onChange={(e) => onChange(key, e.target.value)}
+        >
+          {!saved && <option value="unavailable">暂不可用</option>}
+          <option value="">继承全局设置</option>
+          {Object.entries(options).map(([value, text]) => <option key={value} value={value}>{text}</option>)}
+        </Select>
+        <p id={inputId + '-hint'} className="text-micro text-fg-muted">
+          {saved ? key === 'conversation.search'
+            ? `当前限制：${currentLabel}（${source}）。首选路由互动检索上限：${preview?.interactive ?? '不可用'}。${preview?.warning ?? ''}${nextPreview ? `草稿上限：${nextPreview.interactive}。${nextPreview.warning}` : ''}`
+            : `当前${currentLabel}（${source}）。`
+            : '当前值暂不可用。'}
+          {hint}
+        </p>
+      </div>
+    );
+  });
+}

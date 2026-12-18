@@ -40,10 +40,16 @@ impl LedgerStorage {
         context: &RuntimeContext,
         record: &Value,
     ) -> Result<(), String> {
-        let mut line =
-            serde_json::to_vec(record).map_err(|e| format!("序列化账本记录失败：{e}"))?;
-        line.push(b'\n');
+        let line = serialize_line(record)?;
         context.append_bytes(RuntimeArea::Data, RUST_LEDGER_NAME, &line)
+    }
+
+    pub(crate) fn append_durable_for_runtime(
+        context: &RuntimeContext,
+        record: &Value,
+    ) -> Result<(), String> {
+        let line = serialize_line(record)?;
+        context.append_bytes_durable(RuntimeArea::Data, RUST_LEDGER_NAME, &line)
     }
 
     /// Append one usage record to an explicit ledger path.
@@ -317,6 +323,12 @@ fn open_locked_file_retry(
             Err(error) => return Err(error),
         }
     }
+}
+
+fn serialize_line(record: &Value) -> Result<Vec<u8>, String> {
+    let mut line = serde_json::to_vec(record).map_err(|e| format!("序列化账本记录失败：{e}"))?;
+    line.push(b'\n');
+    Ok(line)
 }
 
 #[cfg(test)]

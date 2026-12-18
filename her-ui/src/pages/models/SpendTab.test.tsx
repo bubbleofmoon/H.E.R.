@@ -13,6 +13,44 @@ describe('SpendTab and SpendChart interactions', () => {
     vi.restoreAllMocks();
   });
 
+  it('reports reuse over measured pairs only and keeps unknown amounts visible', async () => {
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url === '/api/auth/status') {
+        return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
+      }
+      if (url.startsWith('/api/tokens/summary')) {
+        return Response.json({
+          ok: true, symbol: '¥', totals: { cost: 123, cacheHitRate: 0.1 }, conversations: [],
+          requests: {
+            scope: 'retained', count: 5, input: 640, output: 56, includedReasoning: 8,
+            contradictoryUsage: 1,
+            knownCachedInput: 6, knownInput: 20, missingCache: 2,
+            coldStarts: 1, protocolChanges: 1, modifiedPrefixes: 1, unknownUsage: 1,
+            estimatedCost: null,
+            hostedSearch: { observed: 2, possibleCharge: 1 },
+            unadoptedPreparation: { count: 1, estimatedCost: null },
+          },
+        });
+      }
+      if (url.startsWith('/api/tokens/series')) return Response.json({ ok: true, totals: {}, buckets: [] });
+      if (url.startsWith('/api/tokens/by-provider')) return Response.json({ ok: true, providers: [] });
+      if (url.startsWith('/api/tokens/recent')) return Response.json({ ok: true, entries: [] });
+      return Response.json({ ok: true });
+    }));
+
+    render(<ConsoleProvider><SpendTab /></ConsoleProvider>);
+
+    expect(await screen.findByText('30.0%')).toBeInTheDocument();
+    expect(screen.getByText(/仅统计账本中保留的请求/)).toBeInTheDocument();
+    expect(screen.getByText(/用量未知 1.*其中数据冲突 1/)).toBeInTheDocument();
+    expect(screen.getByText(/已知缓存输入 6 \/ 对应输入 20/)).toBeInTheDocument();
+    expect(screen.getByText(/输出 56.*含推理 8/)).toBeInTheDocument();
+    expect(screen.getByText(/已观察 2.*可能收费 1/)).toBeInTheDocument();
+    expect(screen.getByText(/未采用准备 1.*费用未知/)).toBeInTheDocument();
+    expect(screen.getByText('估算费用未知')).toBeInTheDocument();
+  });
+
   it('supports keyboard Enter/Space row activation to load turn details and renders SpendChart and partial-error alert', async () => {
     const turnsCalls: string[] = [];
     let failAttribution = false;

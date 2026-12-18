@@ -10,7 +10,7 @@ use crate::conversation_state::{
     acquire as gate_acquire, acquire_config_gate as config_gate_acquire,
     ensure_or_rotate_agent_token, read_agent_token, read_console_document,
     revoke_agent_token_if_current, token_epoch, write_console_document, Conversation,
-    ConversationState, Gate, SocialDocument, FILE as SOCIAL_V2_FILE, PENDING_GLOBAL_RESET,
+    ConversationState, Gate, PolicyRead, SocialDocument, FILE as SOCIAL_V2_FILE, PENDING_GLOBAL_RESET,
     PENDING_HISTORY_CLEAR,
 };
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
@@ -763,6 +763,8 @@ pub(crate) struct Admission {
     pub(crate) mode: ModeStamp,
     pub(crate) reset_epoch: String,
     pub(crate) reset_count: u64,
+    /// Only a proven, uninterrupted learning grant can supply lasting evidence.
+    pub(crate) learning_revision: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -771,6 +773,38 @@ pub(crate) enum AdmissionVerdict {
     LegacyAllowed,
     Mismatch(&'static str),
     Defer(String),
+}
+
+/// The audit revision binds both denial switches, including revoke and re-enable.
+pub(crate) fn learning_revision_within(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    deadline: Instant,
+) -> Result<Option<i64>, String> {
+    if crate::settings::LEARNING_MODE.read(cfg) == "disabled" {
+        return Ok(None);
+    }
+    let (temporary, revision) = crate::settings::learning_scope_within(context, cfg, key, deadline)?;
+    Ok((!temporary).then_some(revision))
+}
+
+pub(crate) fn capture_learning_revision(
+    context: &RuntimeContext,
+    key: &str,
+    mode: Mode,
+) -> Result<Option<i64>, SocialError> {
+    let deadline = Instant::now() + crate::conversation_state::SOCIAL_STATE_GATE_WAIT;
+    let (policy, raw) = PolicyRead::begin(context, deadline, || {
+        context.load_config_document_within(deadline).map_err(|_| (503, "runtime config is unavailable".into()))
+    })
+    .map_err(SocialError::from_http)?;
+    let cfg = context.normalized_in_mode(&raw, Some(mode)).map_err(|e| SocialError::Unavailable(e.into()))?;
+    let grant = learning_revision_within(context, &cfg, key, deadline).map_err(SocialError::Unavailable)?;
+    if Instant::now() >= deadline || policy.try_finish(context).map_err(SocialError::from_http)?.is_none() {
+        return Ok(None);
+    }
+    Ok(grant)
 }
 
 pub(crate) fn capture_admission(
@@ -784,6 +818,15 @@ pub(crate) fn capture_admission(
     let reset_epoch = doc.reset_epoch().as_str().unwrap_or("").to_string();
     let reset_count =
         crate::turn_ledger::reset_count(context, key).map_err(SocialError::Unavailable)? as u64;
+    // A missing or unreadable learning policy cannot grant lasting evidence.
+    // The mode/reset admission still preserves ordinary conversation continuity.
+    let learning_revision = match capture_learning_revision(context, key, mode1.mode) {
+        Ok(grant) => grant,
+        Err(error) => {
+            crate::safe_println!("[her] {key} inbound learning grant unavailable: {error}");
+            None
+        }
+    };
     let mode2 = mode_stamp(context)?;
     if mode1 != mode2 {
         return Err(SocialError::Unavailable(
@@ -802,6 +845,7 @@ pub(crate) fn capture_admission(
         mode: mode1,
         reset_epoch,
         reset_count,
+        learning_revision,
     })
 }
 
@@ -1565,6 +1609,44 @@ pub(crate) fn observation_wait_turn(
     }
 }
 
+/// The cap poll may race the console committing and retiring a messages
+/// wait. Accept the live witness or its exact crossing of this turn's cap.
+pub(crate) fn observation_at_cap(
+    context: &RuntimeContext,
+    key: &str,
+    turn: &str,
+    budget: Option<crate::pipeline::Reserved2Budget>,
+) -> bool {
+    check_observation_at_cap(context, key, turn, budget).unwrap_or_else(|_| {
+        crate::safe_eprintln!("[wait] unable to verify observation at the turn deadline");
+        false
+    })
+}
+
+fn check_observation_at_cap(
+    context: &RuntimeContext,
+    key: &str,
+    turn: &str,
+    budget: Option<crate::pipeline::Reserved2Budget>,
+) -> Result<bool, SocialError> {
+    if let Some(live) = observation_wait_turn(context, key)? {
+        return Ok(live == turn);
+    }
+    let Some(budget) = budget else { return Ok(false) };
+    let Some(conv) = ConversationState::for_runtime(context)
+        .read(key)
+        .map_err(SocialError::from_http)?
+    else {
+        return Ok(false);
+    };
+    let (Some(token), Some(wait)) = (conv.token(), conv.field("waitBudget")) else {
+        return Ok(false);
+    };
+    Ok(conv.wake_lifecycle().turn_budget_ended() == Some(turn)
+        && wait["scope"] == format!("{}:{turn}", token_epoch(token))
+        && wait["observationDeadline"].as_i64() == Some(budget.deadline_for(&conv.to_value())))
+}
+
 pub(crate) fn turn_budget_ended(context: &RuntimeContext, key: &str, turn: &str) -> bool {
     ConversationState::for_runtime(context)
         .read(key)
@@ -1686,6 +1768,54 @@ pub(crate) fn record_reserved2_incoming(
         .ok_or_else(|| SocialError::Conflict("fixture mode changed".to_string()))
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_INBOUND_CREDENTIALS_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_inbound_credentials_read() {
+    let hook = AFTER_INBOUND_CREDENTIALS_READ.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Read redaction material and the learning revision outside the social gate.
+/// Keep a denial through every retry. The returned gate approves publication
+/// of the same policy and credentials read, including the original admission.
+fn inbound_credentials(
+    context: &RuntimeContext,
+    key: &str,
+    mode: Mode,
+    admission: Option<&Admission>,
+) -> Result<(crate::harness::store::verbatim::Credentials, Gate), SocialError> {
+    use crate::harness::store::verbatim::Credentials;
+    let deadline = Instant::now() + crate::conversation_state::SOCIAL_STATE_GATE_WAIT;
+    let mut captured = admission.and_then(|adm| adm.learning_revision);
+    loop {
+        if Instant::now() >= deadline {
+            return Err(SocialError::Unavailable("inbound policy approval timed out".into()));
+        }
+        let (policy, raw) = PolicyRead::begin(context, deadline, || {
+            context.load_config_document_within(deadline).map_err(|_| (503, "runtime config is unavailable".into()))
+        })
+        .map_err(SocialError::from_http)?;
+        let (credentials, grant) = Credentials::admission(context, key, mode, &raw, deadline, captured)
+            .map_err(SocialError::Unavailable)?;
+        captured = grant;
+        #[cfg(test)]
+        after_inbound_credentials_read();
+        if Instant::now() >= deadline {
+            return Err(SocialError::Unavailable("inbound policy approval timed out".into()));
+        }
+        if let Some(gate) = policy.try_finish(context).map_err(SocialError::from_http)? {
+            return Ok((credentials, gate));
+        }
+    }
+}
+
 /// Chat-only messages share the sequence with mimic but never enter its unread queue.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_chat_incoming_admitted(
@@ -1697,8 +1827,7 @@ pub(crate) fn record_chat_incoming_admitted(
     entry: crate::harness::store::verbatim::Entry<'_>,
 ) -> Result<bool, SocialError> {
     use crate::harness::store::verbatim;
-    let credentials = verbatim::Credentials::load(context).map_err(SocialError::Unavailable)?;
-    let gate = acquire_gate(context)?;
+    let (credentials, gate) = inbound_credentials(context, key, expected.mode, admission)?;
     if expected.mode != Mode::ChatOnly || &mode_stamp_now(context)? != expected {
         return Ok(false);
     }
@@ -1747,7 +1876,8 @@ pub(crate) fn record_mimic_incoming(
     message: Value,
     full: Option<(&str, i64)>,
 ) -> Result<Option<i64>, SocialError> {
-    record_mimic_incoming_admitted(context, cfg, expected, None, key, event_key, message, full)
+    let admission = capture_admission(context, key)?;
+    record_mimic_incoming_admitted(context, cfg, expected, Some(&admission), key, event_key, message, full)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1762,8 +1892,7 @@ pub(crate) fn record_mimic_incoming_admitted(
     full: Option<(&str, i64)>,
 ) -> Result<Option<i64>, SocialError> {
     use crate::harness::store::verbatim;
-    let credentials = verbatim::Credentials::load(context).map_err(SocialError::Unavailable)?;
-    let gate = acquire_gate(context)?;
+    let (credentials, gate) = inbound_credentials(context, key, expected.mode, admission)?;
     if expected.mode != Mode::Mimic || &mode_stamp_now(context)? != expected {
         return Ok(None);
     }
@@ -5556,6 +5685,199 @@ mod tests {
         )
         .unwrap();
         assert!(!second);
+    }
+
+    fn set_inbound_learning_denial(context: &RuntimeContext, scoped: bool, deny: bool) {
+        let (route, request) = if scoped {
+            (
+                "/api/settings/conversation/set",
+                json!({"conversation":"group:42","setting":"conversation.temporary","value":deny}),
+            )
+        } else {
+            (
+                "/api/settings/set",
+                json!({"setting":"memory.learning.mode","value":if deny { "disabled" } else { "scheduled" }}),
+            )
+        };
+        let (status, body) = crate::console::admin_request(context, "POST", route, Some(&request));
+        assert_eq!(status, 200, "{body}");
+    }
+
+    fn publish_inbound_for_learning_test(
+        context: &RuntimeContext,
+        admission: Option<&Admission>,
+        event: &str,
+    ) {
+        let key = "group:42";
+        let stamp = mode_stamp(context).unwrap();
+        let cfg = context.load_config().unwrap();
+        if stamp.mode == Mode::Mimic {
+            assert!(record_mimic_incoming_admitted(
+                context,
+                &cfg,
+                &stamp,
+                admission,
+                key,
+                event,
+                json!({"userId":"41","sender":"member","text":"original","time":42}),
+                None,
+            )
+            .unwrap()
+            .is_some());
+        } else {
+            assert!(record_chat_incoming_admitted(
+                context,
+                Some(&cfg),
+                &stamp,
+                admission,
+                key,
+                crate::harness::store::verbatim::Entry {
+                    identity: &format!("in:{event}"),
+                    message_id: None,
+                    sender_id: Some("41"),
+                    sender: "member",
+                    text: "original",
+                    at_ms: 42,
+                    direction: "inbound",
+                },
+            )
+            .unwrap());
+        }
+    }
+
+    fn assert_inbound_evidence(context: &RuntimeContext, retained: i64, excluded: i64) {
+        let db = rusqlite::Connection::open(context.data_dir().join("conversations.db")).unwrap();
+        let count = |sql: &str| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(
+            count("SELECT count(*) FROM verbatim_messages WHERE text='original'"),
+            retained
+        );
+        let exists = count("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='digest_excluded'");
+        let actual = if exists == 0 {
+            0
+        } else {
+            count(
+                "SELECT count(*) FROM digest_excluded e JOIN verbatim_messages m
+                 ON m.conversation=e.conversation AND m.seq=e.seq WHERE m.text='original'",
+            )
+        };
+        assert_eq!(
+            actual, excluded,
+            "an inbound original without an uninterrupted learning grant entered Digest evidence"
+        );
+    }
+
+    #[test]
+    fn inbound_policy_revocation_between_read_and_publish_preserves_continuity_without_learning() {
+        for (mode, scoped) in [("mimic", true), ("chatonly", false)] {
+            let root = TestDir::new(mode);
+            let context = test_context(&root, json!({"allow":{"groups":[42]}}));
+            std::fs::write(
+                root.0.join("data/mode.json"),
+                json!({"mode":mode}).to_string(),
+            )
+            .unwrap();
+            let admission = capture_admission(&context, "group:42").unwrap();
+            let owner_context = context.clone();
+            AFTER_INBOUND_CREDENTIALS_READ.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    set_inbound_learning_denial(&owner_context, scoped, true);
+                    set_inbound_learning_denial(&owner_context, scoped, false);
+                }));
+            });
+            publish_inbound_for_learning_test(&context, Some(&admission), "interleaved");
+            assert_inbound_evidence(&context, 1, 1);
+            let fresh = capture_admission(&context, "group:42").unwrap();
+            publish_inbound_for_learning_test(&context, Some(&fresh), "fresh");
+            assert_inbound_evidence(&context, 2, 1);
+
+            let scheduled = capture_admission(&context, "group:42").unwrap();
+            for enabled in [false, true] {
+                let (status, body) = crate::console::admin_request(
+                    &context,
+                    "POST",
+                    "/api/settings/set",
+                    Some(&json!({"setting":"memory.autoFlush.enabled","value":enabled})),
+                );
+                assert_eq!(status, 200, "{body}");
+            }
+            publish_inbound_for_learning_test(&context, Some(&scheduled), "schedule-pause");
+            assert_inbound_evidence(&context, 3, 1);
+        }
+    }
+
+    #[test]
+    fn inbound_unreadable_learning_grant_keeps_the_original_without_learning() {
+        let root = TestDir::new("unreadable-learning-grant");
+        let context = test_context(&root, json!({"allow":{"groups":[42]}}));
+        set_inbound_learning_denial(&context, true, false);
+        let admission = capture_admission(&context, "group:42").unwrap();
+        let change = |value: &str| {
+            let db = rusqlite::Connection::open(context.data_dir().join("settings.db")).unwrap();
+            assert_eq!(
+                db.execute(
+                    "UPDATE conversation_settings SET value=?1
+                     WHERE conversation='group:42' AND key='conversation.temporary'",
+                    [value],
+                )
+                .unwrap(),
+                1
+            );
+        };
+        // Only the scoped policy is unreadable. Global config and credential
+        // material are intact, so in-session continuity remains safe.
+        change("invalid");
+        publish_inbound_for_learning_test(&context, Some(&admission), "unreadable");
+        assert_inbound_evidence(&context, 1, 1);
+        change("false");
+        let fresh = capture_admission(&context, "group:42").unwrap();
+        publish_inbound_for_learning_test(&context, Some(&fresh), "fresh");
+        assert_inbound_evidence(&context, 2, 1);
+    }
+
+    #[tokio::test]
+    async fn inbound_journal_replay_never_regrants_denied_or_withdrawn_learning() {
+        for scoped in [true, false] {
+            let root = TestDir::new(if scoped { "queued-temporary" } else { "queued-disabled" });
+            let context = test_context(&root, json!({"allow":{"groups":[42]}}));
+            let key = "group:42";
+            let first = capture_admission(&context, key).unwrap();
+            set_inbound_learning_denial(&context, scoped, true);
+            let second = capture_admission(&context, key).unwrap();
+            let journal = crate::inbound::Journal::open(&context).unwrap();
+            for (event, admission) in [
+                ("withdrawn", Some(&first)),
+                ("denied", Some(&second)),
+                ("legacy", None),
+            ] {
+                journal
+                    .record_received_with_admission_sync(event, key, "{}", 42, admission)
+                    .unwrap();
+            }
+            drop(journal);
+            set_inbound_learning_denial(&context, scoped, false);
+            let fresh = capture_admission(&context, key).unwrap();
+            let journal = crate::inbound::SharedJournal::new(
+                crate::inbound::Journal::open(&context).unwrap(),
+            );
+            journal
+                .record_received_with_admission("fresh".into(), key.into(), "{}".into(), 43, Some(fresh.clone()))
+                .await
+                .unwrap();
+            let replay = journal.admitted_replayable_with_seq().await.unwrap();
+            assert_eq!(replay.len(), 4);
+            assert_eq!(replay[3].1.admission.as_ref(), Some(&fresh));
+            for (_, entry) in replay {
+                publish_inbound_for_learning_test(
+                    &context,
+                    entry.admission.as_ref(),
+                    &entry.item.event_key,
+                );
+            }
+            journal.drain().await;
+            drop(journal);
+            assert_inbound_evidence(&context, 4, 3);
+        }
     }
 
     #[test]

@@ -296,6 +296,78 @@ fn audit_undo_is_still_refused_after_a_later_non_registry_change() {
 }
 
 #[test]
+fn retired_harness_limits_survive_versioned_config_undo() {
+    undo_with_retired_harness_limits(true, false);
+}
+
+#[test]
+fn retired_harness_limits_survive_legacy_config_undo() {
+    undo_with_retired_harness_limits(false, false);
+}
+
+#[test]
+fn retired_harness_limits_stay_absent_after_migration_and_config_undo() {
+    undo_with_retired_harness_limits(true, true);
+}
+
+fn undo_with_retired_harness_limits(with_pointers: bool, migrated: bool) {
+    let (root, context) = settings_fixture("retired harness config undo");
+    write_config(&root, |cfg| {
+        cfg["harness"] = json!({"maxSteps": 8, "maxTokens": 512_000, "imageInput": false});
+        cfg["socialV2"] = json!({"initialPromptMaxChars": 3000});
+        cfg["security"] = json!({"outboundGuard": true});
+    });
+    let route = "/api/socialV2/config";
+    let (status, reply) = post(&context, route, json!({"initialPromptMaxChars": 4000}));
+    assert_eq!(status, 200, "{reply}");
+    let mut entry = crate::console::audit_recent(&context, 1).unwrap().pop().unwrap();
+    assert_eq!(entry["path"], route);
+    let file = entry["files"].as_array_mut().unwrap().iter_mut().find(|f| f["file"] == "config/config.json").unwrap();
+    let data = root.0.join("data");
+    let backup = data.join(file["backup"].as_str().unwrap());
+    let original: Value = serde_json::from_slice(&std::fs::read(&backup).unwrap()).unwrap();
+
+    // Recreate the previous release's digest independently of today's registry.
+    let mut pointers = crate::settings::ordinary_registry_pointers();
+    pointers.extend(["/harness/maxSteps", "/harness/maxTokens"]);
+    pointers.sort_unstable();
+    pointers.dedup();
+    let after = std::fs::read_to_string(root.0.join("config/config.json")).unwrap();
+    file["afterRegistryFreeSha"] = json!(crate::console::config_registry_free_sha_for(&after, pointers.iter().copied()).unwrap());
+    if with_pointers {
+        file["afterRegistryPointers"] = json!(pointers);
+    } else {
+        file.as_object_mut().unwrap().remove("afterRegistryPointers");
+    }
+    std::fs::write(data.join("audit/audit.jsonl"), format!("{entry}\n")).unwrap();
+
+    if migrated {
+        assert!(context.migrate_settings_from_config_json().unwrap());
+        assert!(stored_config(&root).pointer("/security/outboundGuard").is_none());
+    }
+    write_config(&root, |cfg| {
+        cfg["harness"] = json!({"imageInput": false});
+        if !migrated {
+            cfg["harness"]["maxSteps"] = json!(12);
+        }
+    });
+    let current = stored_config(&root);
+    let undo = || post(&context, "/api/audit/undo", json!({"id": entry["id"]}));
+    write_config(&root, |cfg| cfg["harness"]["imageInput"] = json!(true));
+    assert_eq!(undo().0, 409, "a later unrelated edit must still block undo");
+    write_config(&root, |cfg| cfg["harness"]["imageInput"] = json!(false));
+    let (status, reply) = undo();
+    assert_eq!(status, 200, "{reply}");
+    let restored = stored_config(&root);
+    assert_eq!(restored["socialV2"]["initialPromptMaxChars"], 3000);
+    assert_eq!(restored["harness"], current["harness"]);
+    assert_eq!(restored["settingsStoreRequired"], current["settingsStoreRequired"]);
+    for key in ["maxSteps", "maxTokens"] {
+        assert_eq!(original["harness"][key], "[redacted]");
+    }
+}
+
+#[test]
 fn audit_undo_tolerates_pre_upgrade_and_versioned_registry_free_digests_across_registry_additions() {
     // Part A: A pre-existing unversioned audit record written before `/harness/routes` joined `registry()`
     // holds an `afterRegistryFreeSha` that still contains `/harness/routes`. Even after a later ordinary
@@ -590,14 +662,6 @@ fn settings_no_console_writer_changes_an_ordinary_registry_setting_in_config_jso
         json!(["tavily", "bing"]),
         json!(false),
         json!(true),
-        // #218, #26, #193: choices.
-        json!("harness"),
-        json!("dsh"),
-        json!("onebot11"),
-        json!("manual"),
-        json!("auto"),
-        json!("zh"),
-        json!("en"),
         json!(["group:1"]),
         json!({"primary": 2_000}),
         json!({"happy": {"refAudioPath": "happy.wav", "promptText": "probe"}}),
@@ -610,6 +674,7 @@ fn settings_no_console_writer_changes_an_ordinary_registry_setting_in_config_jso
         let kind = setting.kind.view();
         let value = probes
             .iter()
+            .chain(kind["options"].as_array().into_iter().flatten())
             .chain([&kind["min"], &kind["max"]].into_iter().filter(|bound| !bound.is_null()))
             .find(|probe| setting.normalize(probe).is_some_and(|value| value != now))
             .unwrap_or_else(|| panic!("{}: no probe value", setting.key))
