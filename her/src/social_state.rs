@@ -1578,6 +1578,13 @@ pub(crate) fn observation_wait_turn(
         .read(key)
         .map_err(SocialError::from_http)?
         .unwrap_or_default();
+    probe_observation_wait(context, &conv)
+}
+
+fn probe_observation_wait(
+    context: &RuntimeContext,
+    conv: &Conversation,
+) -> Result<Option<String>, SocialError> {
     let Some(pending) = conv.field("activeWait") else {
         return Ok(None);
     };
@@ -1629,22 +1636,45 @@ fn check_observation_at_cap(
     turn: &str,
     budget: Option<crate::pipeline::Reserved2Budget>,
 ) -> Result<bool, SocialError> {
-    if let Some(live) = observation_wait_turn(context, key)? {
-        return Ok(live == turn);
+    let live = observation_wait_turn(context, key);
+    match &live {
+        Ok(Some(current)) => return Ok(current == turn),
+        Ok(None) if budget.is_none() => return Ok(false),
+        _ => {}
     }
-    let Some(budget) = budget else { return Ok(false) };
+    // The first probe can fail while the console retires the witness file or
+    // publishes its result. Read the current projection before classifying the
+    // cap, even when that probe returned an error.
     let Some(conv) = ConversationState::for_runtime(context)
         .read(key)
         .map_err(SocialError::from_http)?
     else {
-        return Ok(false);
+        return live.map(|_| false);
     };
-    let (Some(token), Some(wait)) = (conv.token(), conv.field("waitBudget")) else {
-        return Ok(false);
-    };
-    Ok(conv.wake_lifecycle().turn_budget_ended() == Some(turn)
-        && wait["scope"] == format!("{}:{turn}", token_epoch(token))
-        && wait["observationDeadline"].as_i64() == Some(budget.deadline_for(&conv.to_value())))
+    if let (Some(budget), Some(token), Some(wait)) =
+        (budget, conv.token(), conv.field("waitBudget"))
+    {
+        let epoch = token_epoch(token);
+        let same_wait = conv.field("activeWait").is_none_or(|pending| {
+            pending["purpose"] == "messages" && pending["epoch"] == epoch && pending["turn"] == turn
+        });
+        if same_wait
+            && conv.wake_lifecycle().turn_budget_ended() == Some(turn)
+            && wait["scope"] == format!("{epoch}:{turn}")
+            && wait["observationDeadline"].as_i64() == Some(budget.deadline_for(&conv.to_value()))
+        {
+            return Ok(true);
+        }
+    }
+    // A fresh live witness can resolve a transient read or lease-probe error.
+    // Preserve unresolved errors so the caller still warns and fails closed.
+    if let Err(error) = live {
+        return match probe_observation_wait(context, &conv)? {
+            Some(current) => Ok(current == turn),
+            None => Err(error),
+        };
+    }
+    Ok(false)
 }
 
 pub(crate) fn turn_budget_ended(context: &RuntimeContext, key: &str, turn: &str) -> bool {
@@ -4210,6 +4240,133 @@ mod tests {
         )
         .unwrap();
         RuntimeContext::from_root(&root.0).unwrap()
+    }
+
+    #[test]
+    fn observation_cap_receipt_survives_an_unavailable_lease_probe() {
+        let root = TestDir::new("observation-cap-lease-probe");
+        let context = test_context(&root, json!({}));
+        let key = "group:42";
+        let turn = "fixture-turn";
+        let agent = "fixture-agent";
+        let epoch = token_epoch(agent);
+        let console = "fixture-console";
+        let request = "fixture-wait";
+        let budget = crate::pipeline::Reserved2Budget {
+            deadline: 1000,
+            cap_ms: 100,
+            began: 900,
+            ceiling: 1000,
+        };
+        let state = ConversationState::for_runtime(&context);
+        state
+            .update(key, |conv| {
+                conv.set_token(agent);
+                conv.set_field(
+                    "activeWait",
+                    json!({"console":console,"id":request,"purpose":"messages","epoch":epoch,"turn":turn}),
+                );
+                Ok(())
+            })
+            .unwrap();
+        // A non-file witness deterministically exercises the same unavailable
+        // probe result as a selected witness path disappearing during retirement.
+        std::fs::create_dir_all(root.0.join("data").join(wait_live_path(console, request)))
+            .unwrap();
+        assert!(observation_wait_turn(&context, key).is_err());
+        assert!(check_observation_at_cap(&context, key, turn, Some(budget)).is_err());
+        assert!(!observation_at_cap(&context, key, turn, Some(budget)));
+
+        state
+            .update(key, |conv| {
+                conv.wake_lifecycle_mut().set_turn_budget_ended(turn);
+                conv.set_field(
+                    "waitBudget",
+                    json!({"scope":format!("{epoch}:{turn}"),"observationDeadline":budget.deadline}),
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(observation_wait_turn(&context, key).is_err());
+        assert_eq!(
+            check_observation_at_cap(&context, key, turn, Some(budget)),
+            Ok(true)
+        );
+        assert!(!observation_at_cap(
+            &context,
+            key,
+            "different-turn",
+            Some(budget)
+        ));
+        assert!(!observation_at_cap(
+            &context,
+            key,
+            turn,
+            Some(crate::pipeline::Reserved2Budget {
+                deadline: 1001,
+                ceiling: 1001,
+                ..budget
+            }),
+        ));
+
+        state
+            .update(key, |conv| {
+                let mut replacement = conv.field("activeWait").unwrap().clone();
+                replacement["purpose"] = json!("reply");
+                conv.set_field("activeWait", replacement);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!observation_at_cap(&context, key, turn, Some(budget)));
+        let replacement = hold_test_observation_wait(&context, key, agent, "different-turn");
+        assert_eq!(
+            observation_wait_turn(&context, key),
+            Ok(Some("different-turn".into()))
+        );
+        assert!(!observation_at_cap(&context, key, turn, Some(budget)));
+        drop(replacement);
+        assert_eq!(observation_wait_turn(&context, key), Ok(None));
+        assert!(!observation_at_cap(&context, key, turn, Some(budget)));
+        state
+            .update(key, |conv| {
+                conv.remove_field("activeWait");
+                Ok(())
+            })
+            .unwrap();
+        assert!(observation_at_cap(&context, key, turn, Some(budget)));
+        #[cfg(windows)]
+        {
+            // The console may atomically publish while the first social read
+            // resolves its path. A transient failure must allow a fresh proof.
+            let refused = std::rc::Rc::new(std::cell::Cell::new(false));
+            let hit = refused.clone();
+            crate::runtime::BEFORE_CANONICALIZE.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |path| {
+                    if path
+                        .file_name()
+                        .is_some_and(|name| name == "social-v2.json")
+                        && !hit.replace(true)
+                    {
+                        return Err(std::io::Error::from_raw_os_error(32));
+                    }
+                    Ok(())
+                }));
+            });
+            let observed = observation_at_cap(&context, key, turn, Some(budget));
+            crate::runtime::BEFORE_CANONICALIZE.with(|slot| *slot.borrow_mut() = None);
+            assert!(refused.get());
+            assert!(observed);
+        }
+        state
+            .update(key, |conv| {
+                conv.rotate_token();
+                Ok(())
+            })
+            .unwrap();
+        assert!(!observation_at_cap(&context, key, turn, Some(budget)));
+        std::fs::write(root.0.join("data/social-v2.json"), b"invalid json").unwrap();
+        assert!(check_observation_at_cap(&context, key, turn, Some(budget)).is_err());
+        assert!(!observation_at_cap(&context, key, turn, Some(budget)));
     }
 
     struct FakeStopper {
