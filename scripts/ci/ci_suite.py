@@ -166,3 +166,22 @@ def shard(items, index, count, key=lambda item: item):
         loads[slot] += weight(position)
         owner[position] = slot
     return [item for position, item in enumerate(items) if owner[position] == index - 1]
+
+
+def shard_commands(commands, index, count, *, filtered):
+    """Keep the build on every runner and give the Windows launchers room on shard one."""
+    build, *targets = commands
+    selected = [build]
+    if os.name == 'nt' and count == 5 and not filtered:
+        # Complementary libtest filters keep both runs serial and reported as unit.
+        # An explicit --filter would be ORed with the positive filter, so never combine them.
+        part = 'console::'
+        unit = next(cmd for name, cmd in targets if name == 'unit')
+        if index == 1:
+            return [build, ('unit', f'{unit} --skip {part}')]
+        if index == 2:
+            selected.append(('unit', f'{unit} {part}'))
+        targets = [c for c in targets if c[0] != 'unit']
+        index -= 1
+        count -= 1
+    return selected + shard(targets, index, count, key=lambda c: c[0])

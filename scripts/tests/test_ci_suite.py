@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -162,6 +163,39 @@ class Shard(unittest.TestCase):
         for part in windows:
             self.assertEqual(part, [cmd for cmd in targets if cmd in part])
         self.assertGreater(len(groups('posix')[0]), 1)
+
+    def test_windows_runner_splits_only_the_serial_unit_command(self):
+        def plan(*args):
+            with (tempfile.TemporaryDirectory() as tmp,
+                  patch('sys.argv', [str(RUN_TESTS), '--evidence', tmp, *args]),
+                  patch('sys.path', sys.path.copy()), patch('sys.stdout'), patch('sys.stderr'),
+                  patch.dict(os.environ, GITHUB_STEP_SUMMARY=''), patch('sys.platform', 'win32'),
+                  patch.object(ci_suite, 'os') as host,
+                  patch('subprocess.check_output', return_value='fixture'),
+                  patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as cargo,
+                  self.assertRaises(SystemExit) as done):
+                host.name = 'nt'
+                runpy.run_path(str(RUN_TESTS), run_name='__main__')
+            self.assertEqual(done.exception.code, 0)
+            return [call.args[0] for call in cargo.call_args_list]
+
+        build, unit, *other = plan()
+        self.assertEqual(unit, 'cargo test --locked --features parity-clock --bin her -- --test-threads=1'.split())
+        groups = [plan('--shard', f'{k}/5') for k in range(1, 6)]
+        self.assertEqual(groups[0], [build, [*unit, '--skip', 'console::']])
+        self.assertEqual(groups[1][1], [*unit, 'console::'])
+        self.assertTrue(all(group[0] == build for group in groups))
+        remaining = groups[1][2:] + [cmd for group in groups[2:] for cmd in group[1:]]
+        self.assertCountEqual(remaining, other)
+
+    def test_filtered_linux_and_other_shard_counts_keep_original_commands(self):
+        build = ('build', 'build --bins')
+        for host, count, filtered in [('nt', 5, True), ('nt', 1, False), ('nt', 3, False), ('posix', 5, False)]:
+            with self.subTest(host=host, count=count, filtered=filtered), patch('os.name', host):
+                targets = [('unit', 'test example --' if filtered else 'test --'), ('herupdate', 'test')]
+                for k in range(1, count + 1):
+                    group = ci_suite.shard_commands([build, *targets], k, count, filtered=filtered)
+                    self.assertEqual(group, [build, *ci_suite.shard(targets, k, count, key=lambda c: c[0])])
 
     def test_unit_weight_is_18_for_solo_windows_quick_batch(self):
         self.assertEqual(ci_suite.WEIGHTS['unit'], 18)
