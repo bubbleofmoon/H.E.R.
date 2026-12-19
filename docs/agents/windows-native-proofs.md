@@ -17,3 +17,10 @@ Disclosed reference for Windows-specific native proofs, scheduler elevation, dep
 ## Elevated tests (`HER-Elevated-Test`)
 
 - Task `HER-Elevated-Test` runs `C:/ProgramData/HER-Elevated/run.ps1` (source `C:/her-orch/elevated/run.ps1`): write `C:/her-orch/elevated/request.json` (`{"id","ticket","test"}` or `{"id","selftest":true}`), run `schtasks /run /tn HER-Elevated-Test`, read `C:/her-orch/elevated/results/<id>/` (`exit.txt`, `test.*`). Runs only `--bin her` `native_tests`/`elevated_tests` with `HER_INSTALL_ROOT` isolated inside result dir.
+## Track 17 architecture boundary
+
+The current Track 17 proof slice is offline and local. It uses disposable Win32 fixtures, explicit target identity, local speech or model workers, stale and focus invalidation, Stop and takeover, and receipt reconciliation.
+
+The Skydive Windows design supplied for comparison is a separate reference architecture. It uses a persistent WebRTC media and control session, Windows Graphics Capture, Media Foundation H.264, WASAPI and Opus, Win32 injection, session notifications and a named-pipe host bridge. HER does not implement those components in this slice. A local fixture pipe or Job Object is not the Skydive transport.
+
+Do not add cloud transport, persistent screen or audio streaming, remote command batches, real-account control or automatic Windows privacy changes under Track 17. Adoption requires a separate owner-approved ticket, threat model, permission and privacy review, and real-device evidence. See ADR 0017.
