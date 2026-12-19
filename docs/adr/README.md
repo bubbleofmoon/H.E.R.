@@ -20,3 +20,4 @@ Index of accepted and superseded Architecture Decision Records for H.E.R. See `d
 | [0014](0014-hybrid-release-pipeline-and-trust-boundary.md) | Hybrid release pipeline and trust boundary | Accepted |
 | [0015](0015-per-person-affinity-and-decision-route.md) | Per-person affinity and cheap decision route | Accepted |
 | [0016](0016-long-horizon-recall-and-selective-evidence.md) | Long-horizon recall and selective evidence | Accepted |
+| [0017](0017-skydive-windows-reference-boundary.md) | Keep the Skydive Windows design as a reference boundary | Accepted |
