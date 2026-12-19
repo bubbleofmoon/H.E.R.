@@ -63,6 +63,13 @@ class AffectedTargetsTests(unittest.TestCase):
         self.assertIn("mcp_core_e2e", mem)
         self.assertEqual(mod.affected_targets(["her-voice/src/silk.rs"], root=ROOT), ["voice_helper"])
 
+    def test_control_stop_example_and_modules_select_the_example(self):
+        mod = load_module()
+        for path in ("her/examples/control_stop.rs", "her/examples/control_stop/windows.rs"):
+            for windows_only in (False, True):
+                self.assertEqual(mod.affected_targets([path], windows_only=windows_only), ["control_stop"], path)
+        self.assertEqual(mod.affected_targets(["her/examples/control_stop/README.md"]), [])
+
     def test_docs_and_dotfiles_preserve_path_and_map_empty(self):
         mod = load_module()
         self.assertEqual(mod._normalize_rel("./.github/workflows/checks.yml"), ".github/workflows/checks.yml")

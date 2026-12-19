@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-ALWAYS_VALID_NON_INTEGRATION = ("unit", "herupdate", "memory_library", "voice_helper")
+ALWAYS_VALID_NON_INTEGRATION = ("unit", "herupdate", "memory_library", "voice_helper", "control_stop")
 
 # Ordered exact/directory rules mapping changed paths under the repo root to run-tests.py targets.
 _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -175,6 +175,9 @@ def _normalize_rel(raw: str) -> str:
 def _match_path(rel: str, root: Path) -> tuple[set[str], set[str]]:
     targets: set[str] = set()
     direct_tests: set[str] = set()
+    if rel == "her/examples/control_stop.rs" or (rel.startswith("her/examples/control_stop/") and rel.endswith(".rs")):
+        return {"control_stop"}, {"control_stop"}
+
     test_match = re.fullmatch(r"her/tests/([A-Za-z0-9_]+)(?:/.*)?\.rs", rel)
     if test_match and (root / "her" / "tests" / f"{test_match.group(1)}.rs").is_file():
         stem = test_match.group(1)

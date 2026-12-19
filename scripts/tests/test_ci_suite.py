@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -148,6 +149,54 @@ class Shard(unittest.TestCase):
             self.assertEqual(part, [item for item in items if item in part])
         self.assertEqual(parts, [ci_suite.shard(items, k, 5) for k in range(1, 6)])
 
+    def test_windows_shard_leaves_room_for_serial_unit_suite(self):
+        targets = [(name, 'test') for name in ci_suite.WEIGHTS]
+        targets += [(f'light{i}', 'test') for i in range(25)]
+
+        def groups(host):
+            with patch('os.name', host):
+                return [ci_suite.shard(targets, k, 5, key=lambda c: c[0]) for k in range(1, 6)]
+
+        windows = groups('nt')
+        self.assertEqual(windows[0], [('unit', 'test')])
+        self.assertEqual(sorted(sum(windows, [])), sorted(targets))
+        for part in windows:
+            self.assertEqual(part, [cmd for cmd in targets if cmd in part])
+        self.assertGreater(len(groups('posix')[0]), 1)
+
+    def test_windows_runner_splits_only_the_serial_unit_command(self):
+        def plan(*args):
+            with (tempfile.TemporaryDirectory() as tmp,
+                  patch('sys.argv', [str(RUN_TESTS), '--evidence', tmp, *args]),
+                  patch('sys.path', sys.path.copy()), patch('sys.stdout'), patch('sys.stderr'),
+                  patch.dict(os.environ, GITHUB_STEP_SUMMARY=''), patch('sys.platform', 'win32'),
+                  patch.object(ci_suite, 'os') as host,
+                  patch('subprocess.check_output', return_value='fixture'),
+                  patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as cargo,
+                  self.assertRaises(SystemExit) as done):
+                host.name = 'nt'
+                runpy.run_path(str(RUN_TESTS), run_name='__main__')
+            self.assertEqual(done.exception.code, 0)
+            return [call.args[0] for call in cargo.call_args_list]
+
+        build, unit, *other = plan()
+        self.assertEqual(unit, 'cargo test --locked --features parity-clock --bin her -- --test-threads=1'.split())
+        groups = [plan('--shard', f'{k}/5') for k in range(1, 6)]
+        self.assertEqual(groups[0], [build, [*unit, '--skip', 'console::']])
+        self.assertEqual(groups[1][1], [*unit, 'console::'])
+        self.assertTrue(all(group[0] == build for group in groups))
+        remaining = groups[1][2:] + [cmd for group in groups[2:] for cmd in group[1:]]
+        self.assertCountEqual(remaining, other)
+
+    def test_filtered_linux_and_other_shard_counts_keep_original_commands(self):
+        build = ('build', 'build --bins')
+        for host, count, filtered in [('nt', 5, True), ('nt', 1, False), ('nt', 3, False), ('posix', 5, False)]:
+            with self.subTest(host=host, count=count, filtered=filtered), patch('os.name', host):
+                targets = [('unit', 'test example --' if filtered else 'test --'), ('herupdate', 'test')]
+                for k in range(1, count + 1):
+                    group = ci_suite.shard_commands([build, *targets], k, count, filtered=filtered)
+                    self.assertEqual(group, [build, *ci_suite.shard(targets, k, count, key=lambda c: c[0])])
+
     def test_unit_weight_is_18_for_solo_windows_quick_batch(self):
         self.assertEqual(ci_suite.WEIGHTS['unit'], 18)
 
@@ -233,6 +282,16 @@ class RunTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, out)
         self.assertEqual(self.run_names(result.stdout), ['build', 'herupdate'], out)
         self.assertIn('--bin herupdate -- --test-threads=1', self.cargo_log.read_text())
+
+    def test_control_stop_runs_the_example_tests(self):
+        result = self.run_tests('--only', 'control_stop')
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertEqual(self.run_names(result.stdout), ['build', 'control_stop'], out)
+        self.assertEqual(self.cargo_log.read_text(encoding='utf-8').splitlines(), [
+            'build --locked --features parity-clock --bins',
+            'test --locked --features parity-clock --example control_stop -- --test-threads=1',
+        ])
 
     def test_only_unknown_name_exits_2_listing_valid_names(self):
         result = self.run_tests('--only', 'nope')

@@ -8,6 +8,7 @@ error, timeout or count mismatch is never known. ticket: the open issue that tra
 lines and lines starting with '#' are ignored; any other malformed line is an error.
 """
 import http.client
+import os
 from pathlib import PurePosixPath
 import re
 import tarfile
@@ -150,7 +151,14 @@ def parse_shard(spec):
 
 def shard(items, index, count, key=lambda item: item):
     """Items of part `index` (1-based) of `count`, split greedily heaviest first; input order kept."""
-    weight = lambda position: WEIGHTS.get(key(items[position]), DEFAULT_WEIGHT)
+    # The serial unit suite can occupy over forty minutes on a hosted
+    # Windows runner. Quick batches have their own budget and use WEIGHTS.
+    def weight(position):
+        target = key(items[position])
+        if target == 'unit' and os.name == 'nt':
+            return 42
+        return WEIGHTS.get(target, DEFAULT_WEIGHT)
+
     loads = [0.0] * count
     owner = {}
     for position in sorted(range(len(items)), key=lambda p: (-weight(p), key(items[p]))):
@@ -158,3 +166,22 @@ def shard(items, index, count, key=lambda item: item):
         loads[slot] += weight(position)
         owner[position] = slot
     return [item for position, item in enumerate(items) if owner[position] == index - 1]
+
+
+def shard_commands(commands, index, count, *, filtered):
+    """Keep the build on every runner and give the Windows launchers room on shard one."""
+    build, *targets = commands
+    selected = [build]
+    if os.name == 'nt' and count == 5 and not filtered:
+        # Complementary libtest filters keep both runs serial and reported as unit.
+        # An explicit --filter would be ORed with the positive filter, so never combine them.
+        part = 'console::'
+        unit = next(cmd for name, cmd in targets if name == 'unit')
+        if index == 1:
+            return [build, ('unit', f'{unit} --skip {part}')]
+        if index == 2:
+            selected.append(('unit', f'{unit} {part}'))
+        targets = [c for c in targets if c[0] != 'unit']
+        index -= 1
+        count -= 1
+    return selected + shard(targets, index, count, key=lambda c: c[0])
