@@ -24,22 +24,29 @@ pub(crate) struct Binding {
     pub restore: String,
 }
 
+#[cfg(unix)]
+fn memory_file(context: &RuntimeContext) -> Result<Option<String>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let path = crate::memory::db_path_for_runtime(context)?;
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(metadata) if metadata.is_file() => {
+            Ok(Some(format!("{}:{}", metadata.dev(), metadata.ino())))
+        }
+        _ => Err(STORAGE_ERROR.into()),
+    }
+}
+
+#[cfg(windows)]
 fn memory_file(context: &RuntimeContext) -> Result<Option<String>, String> {
     let path = crate::memory::db_path_for_runtime(context)?;
-    Ok(match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Ok(metadata) if metadata.is_file() => {
-            #[cfg(unix)]
-            let stamp = {
-                use std::os::unix::fs::MetadataExt;
-                format!("{}:{}", metadata.dev(), metadata.ino())
-            };
-            #[cfg(not(unix))]
-            let stamp = format!("{:?}", metadata.created().map_err(|_| STORAGE_ERROR)?);
-            Some(stamp)
-        }
-        _ => return Err(STORAGE_ERROR.into()),
-    })
+    let Some(file) = crate::guarded_fs::open_protected_file(&path).map_err(|_| STORAGE_ERROR)?
+    else {
+        return Ok(None);
+    };
+    // A replacement at the same path can inherit its predecessor's creation time.
+    let (volume, id) = crate::guarded_file::file_identity(&file).map_err(|_| STORAGE_ERROR)?;
+    Ok(Some(format!("win:{volume}:{id}")))
 }
 
 /// Use the social writer's one-use marker across the slow, unlocked policy

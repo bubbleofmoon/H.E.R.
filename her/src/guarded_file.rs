@@ -479,6 +479,32 @@ pub(crate) fn file_link_count(file: &File) -> io::Result<u64> {
     Ok(u64::from(information.nNumberOfLinks))
 }
 
+/// Volume and full file ID of the checked handle. ReFS uses all 128 bits.
+#[cfg(windows)]
+pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u128)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the borrowed handle stays open and FileIdInfo writes exactly a FILE_ID_INFO.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        info.VolumeSerialNumber,
+        u128::from_le_bytes(info.FileId.Identifier),
+    ))
+}
+
 /// Ensure every component of `path` exists as a plain directory (never a symlink or reparse point).
 pub(crate) fn ensure_plain_directory(path: &Path) -> Result<(), Failure> {
     for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
