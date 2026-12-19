@@ -184,6 +184,25 @@ impl Rig {
         let store = crate::memory::open_store(&self.context, &self.cfg).unwrap();
         store.for_reader(KEY).digest_cursor(space).unwrap()
     }
+
+    fn replace_memory_store(&self) {
+        let path = self.root.join("data/memory.db");
+        let retired = self.root.join("data/retired.db");
+        std::fs::rename(&path, &retired).unwrap();
+        assert!(self.memory_cursor("msg").is_none());
+        // Windows can preserve the creation time when a name is reused.
+        // Exercise that case even on volumes where it doesn't happen naturally.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTimesExt;
+            let created = retired.metadata().unwrap().created().unwrap();
+            let replacement = std::fs::File::options().write(true).open(path).unwrap();
+            replacement
+                .set_times(std::fs::FileTimes::new().set_created(created))
+                .unwrap();
+            assert_eq!(replacement.metadata().unwrap().created().unwrap(), created);
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -608,14 +627,7 @@ async fn extraction_withdrawal_reset_clear_and_memory_replacement_reject_infligh
             "mode" => {
                 std::fs::write(rig.root.join("data/mode.json"), r#"{"mode":"chatonly"}"#).unwrap()
             }
-            "replacement" => {
-                std::fs::rename(
-                    rig.root.join("data/memory.db"),
-                    rig.root.join("data/retired.db"),
-                )
-                .unwrap();
-                assert!(rig.memory_cursor("msg").is_none());
-            }
+            "replacement" => rig.replace_memory_store(),
             _ => cancel.store(true, Ordering::SeqCst),
         }
         rig.save_config();
@@ -1256,14 +1268,7 @@ async fn extraction_reopened_admission_rejects_a_changed_source_owner_store_or_v
             "visibility" => {
                 rig.cfg["socialV2"]["context"]["stripFromModelText"] = json!(["earlier statement"])
             }
-            "replacement" => {
-                std::fs::rename(
-                    rig.root.join("data/memory.db"),
-                    rig.root.join("data/old-memory.db"),
-                )
-                .unwrap();
-                assert!(rig.memory_cursor("msg").is_none());
-            }
+            "replacement" => rig.replace_memory_store(),
             _ => {
                 rig.db()
                     .execute(
@@ -1299,12 +1304,7 @@ async fn extraction_a_stale_pending_result_never_resurrects_in_a_replacement_mem
     db.execute_batch("CREATE TRIGGER fail_pending BEFORE INSERT ON digest_cursor BEGIN SELECT RAISE(ABORT,'failed write');END").unwrap();
     drop(db);
     assert_eq!(rig.prepare(), Err(crate::digest::DigestError::Storage));
-    std::fs::rename(
-        rig.root.join("data/memory.db"),
-        rig.root.join("data/retired.db"),
-    )
-    .unwrap();
-    assert!(rig.memory_cursor("msg").is_none());
+    rig.replace_memory_store();
     let body = rig
         .turn("admit-after-swap", "latest", answer("yes", 1))
         .await;
