@@ -2582,27 +2582,46 @@ impl<'a> RestartFixture<'a> {
 
     fn receipt(&self, id: &str) -> Value {
         let deadline = Instant::now() + Duration::from_secs(25);
+        // The supervisor clears the request after checking readiness and then
+        // publishes the outcome. Avoid reopening the task store on the retiring console.
+        let queued = self.queued();
+        while queued.try_exists().expect("check restart queue") {
+            assert!(Instant::now() < deadline, "restart request still queued");
+            thread::sleep(Duration::from_millis(25));
+        }
+        let mut waiting = "no response";
         loop {
-            if let Ok(response) = http_request(
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "restart did not settle: {waiting}");
+            waiting = match http_request_with_timeout(
                 self.fixture.port,
                 "GET",
                 "/api/schedule/runs",
                 Some(BROWSER_MACHINE),
                 None,
                 None,
+                remaining.min(Duration::from_secs(2)),
             ) {
-                if let Ok(value) = serde_json::from_str::<Value>(&response.body) {
-                    if let Some(run) = value["runs"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .find(|run| run["requestId"] == id && run["endedAt"].is_i64())
-                    {
-                        return run.clone();
+                Err(_) => "no response",
+                Ok(response) if matches!(response.status, 401 | 403) => {
+                    panic!("restart history unauthorized");
+                }
+                Ok(response) if response.status == 503 => "history unavailable",
+                Ok(response) => {
+                    assert_eq!(response.status, 200, "restart history HTTP status");
+                    let value: Value =
+                        serde_json::from_str(&response.body).expect("invalid restart history JSON");
+                    let runs = value["runs"].as_array().expect("missing restart history");
+                    match runs.iter().find(|run| run["requestId"] == id) {
+                        None => "run missing",
+                        Some(run) if run["endedAt"].is_i64() => {
+                            assert!(Instant::now() < deadline, "late restart receipt");
+                            return run.clone();
+                        }
+                        Some(_) => "run pending",
                     }
                 }
-            }
-            assert!(Instant::now() < deadline, "restart did not settle");
+            };
             thread::sleep(Duration::from_millis(25));
         }
     }

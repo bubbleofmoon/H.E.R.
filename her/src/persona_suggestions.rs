@@ -2699,7 +2699,14 @@ mod tests {
                 }
                 Ok(None)
             };
-            assert_eq!(approve(ctx, &item, &change).unwrap_err().0, 409);
+            let error = approve(ctx, &item, &change).unwrap_err();
+            assert_eq!(
+                error.0,
+                409,
+                "active record conflict (blocked={blocked}, authority calls={}) returned {}",
+                calls.get(),
+                error.1
+            );
             assert_eq!(find_persona_suggestion(ctx, "ps1").unwrap().unwrap(), item);
             let doc = crate::persona::load(ctx).unwrap();
             assert_eq!(doc["personas"]["p1"]["activeVersion"], 2);
