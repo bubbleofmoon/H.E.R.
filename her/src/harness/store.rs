@@ -1,4 +1,7 @@
 //! Selected-runtime conversation facts. Only route labels are persisted.
+mod usage_evidence;
+pub(crate) use usage_evidence::{request_evidence_links, unadopted_preparations, RequestEvidenceLink};
+
 use super::{Event, Status, TurnRequest};
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 use genai::chat::{ChatMessage, ContentPart, ToolCall};
@@ -10,6 +13,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 pub(crate) const DB: &str = "conversations.db";
+pub(crate) mod extraction;
+pub(crate) mod preparation;
+mod replay;
 pub(crate) mod verbatim;
 
 pub(crate) const LEDGER_VERSION: i64 = 3;
@@ -30,16 +36,27 @@ pub(crate) struct Round {
     pub confirmed_recalled: Vec<i64>,
     pub confirmed_incarnation: Option<String>,
     pub messages: Vec<ChatMessage>,
+    pub positions: Vec<i64>,
     /// Typed receipts parallel to the message facts. A reassembly replaces both.
     pub pieces: Vec<Vec<super::history::anchor::Piece>>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct AdmissionTiming {
+    pub history: Duration,
+    pub verify: Duration,
+    pub writer_wait: Duration,
 }
 
 /// What an admission replays (`Store::admit`): the newest checkpoint's summary and the completed turns after it.
 #[derive(Clone, Debug)]
 pub(crate) struct History {
     pub session: String,
-    /// The initial `model_attempts.id` opened for this turn admission.
-    pub attempt: String,
+    pub through: i64,
+    pub adopted: bool,
+    /// The foreground window can omit old rounds without committing a Checkpoint.
+    pub gap: bool,
+    pub(super) timing: AdmissionTiming,
     /// The summary the session's newest checkpoint carries (`None`: no checkpoint, or one without a summary).
     pub summary: Option<String>,
     pub anchors: Vec<verbatim::read::Anchor>,
@@ -47,8 +64,8 @@ pub(crate) struct History {
     pub rounds: Vec<Round>,
     /// Turns whose briefing was durably confirmed (`(turn_id, expected_incarnation, recalled_ids)`) without recorded `wake_briefing_hits_applied`.
     pub unapplied_hit_turns: Vec<(String, Option<String>, Vec<i64>)>,
-    /// When the session's last turn ended (ms): the idle start of the idle rotation check. `None`: none ended yet.
-    pub idle_from: Option<i64>,
+    /// Only the initial background snapshot needs the completed turn and its idle start.
+    pub activity: Option<(String, Option<i64>)>,
 }
 
 impl History {
@@ -256,6 +273,13 @@ pub(crate) fn ensure_schema_in_tx(tx: &Transaction<'_>) -> Result<(), String> {
     if version < 4 {
         verbatim::create_schema(tx).map_err(|_| STORAGE_ERROR)?;
     }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS checkpoint_by_session ON events(session_id,seq) WHERE kind='checkpoint';
+         CREATE INDEX IF NOT EXISTS by_turn ON events(turn_id,seq);
+         CREATE INDEX IF NOT EXISTS completed_by_conversation ON turns(conversation) WHERE state='completed';
+         CREATE INDEX IF NOT EXISTS unfinished_by_conversation ON turns(conversation) WHERE state IN ('running','paused');
+         CREATE INDEX IF NOT EXISTS completed_by_session ON turns(session_id) WHERE state='completed';",
+    ).map_err(|_| STORAGE_ERROR)?;
     Ok(())
 }
 
@@ -560,7 +584,10 @@ impl Store {
         wait: Duration,
         deadline: Option<std::time::Instant>,
     ) -> Result<Option<(Connection, i64)>, String> {
-        let path = database_path_with_wait(context, PathIntent::ReadOptionalFile, wait)?;
+        // A short SQLite busy timeout need not shorten Windows sidecar
+        // validation. A timed Wake must still use only its remaining budget.
+        let path_wait = if deadline.is_some() { wait } else { wait.max(TRY_READ_WAIT) };
+        let path = database_path_with_wait(context, PathIntent::ReadOptionalFile, path_wait)?;
         if !path.try_exists().map_err(|_| STORAGE_ERROR)? {
             return Ok(None);
         }
@@ -761,22 +788,35 @@ impl Store {
     pub fn has_unsettled_tools(&self, turn: &str) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tool_runs WHERE turn_id=?1 AND state IN ('running','uncertain'))",
+            "SELECT EXISTS(SELECT 1 FROM tool_runs WHERE turn_id=?1 AND state IN ('running','uncertain'))
+             OR EXISTS(SELECT 1 FROM events s WHERE s.turn_id=?1 AND
+                 (s.kind='search_uncertain' OR (s.kind='search_granted' AND NOT EXISTS
+                    (SELECT 1 FROM events r WHERE r.attempt_id=s.attempt_id AND r.kind IN ('search','model_not_submitted')))))",
             [turn],
             |r| r.get(0),
         )
         .map_err(|_| STORAGE_ERROR.into())
     }
 
-    /// Whether this turn recorded any tool call intent (completed, refused, running or uncertain).
+    /// A billed or potentially billed provider action also prevents unexecuted-wake recovery.
     pub fn has_tool_runs(&self, turn: &str) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tool_runs WHERE turn_id=?1)",
+            "SELECT EXISTS(SELECT 1 FROM tool_runs WHERE turn_id=?1)
+             OR EXISTS(SELECT 1 FROM events WHERE turn_id=?1 AND
+                 kind IN ('search_observed','search_uncertain','search_possible_charge'))",
             [turn],
             |r| r.get(0),
         )
         .map_err(|_| STORAGE_ERROR.into())
+    }
+
+    pub(super) fn hosted_search_observed(&self, turn: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE turn_id=?1 AND kind='search_observed')",
+            [turn], |row| row.get(0),
+        ).map_err(|_| STORAGE_ERROR.into())
     }
 
     pub fn status(&self, turn: &str) -> Result<Option<Status>, String> {
@@ -1172,69 +1212,85 @@ impl Store {
 
     #[cfg(test)]
     pub fn admit(&self, request: &TurnRequest) -> Result<History, String> {
-        self.admit_with_briefing(request, &request.user_message(), None)
+        let history = self.admit_with_briefing(request, &mut request.user_message(), None, None)?;
+        self.start_test_attempt(request)?;
+        Ok(history)
     }
 
-    /// Atomic admission and attempt intent, before the model request is allowed to start. Returns what the turn
-    /// replays: the session's newest checkpoint summary, the completed turns after it and its idle start.
-    pub(crate) fn admit_with_briefing(&self, request: &TurnRequest, user: &ChatMessage, briefing: Option<Value>) -> Result<History, String> {
-        let known = record_credentials(&self.context)?;
-        let initial = crate::turn_engine::handover_summary(
-            &self.context,
-            &request.conversation,
-            &request.generation,
-        )?.map(|summary| safe_text(&known, &summary));
-        let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| STORAGE_ERROR)?;
-        let active: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM turns WHERE conversation=?1 AND state IN ('running','paused'))",
-                [&request.conversation],
-                |r| r.get(0),
-            )
-            .map_err(|_| STORAGE_ERROR)?;
-        if active {
-            return Err("harness conversation has an unfinished turn".into());
-        }
-        tx.execute("INSERT INTO sessions(id,conversation,generation) VALUES(?1,?2,?3) ON CONFLICT(conversation,generation) DO NOTHING",
-            params![crate::turn_ledger::mint_id("harness-"), request.conversation, request.generation]).map_err(|_| STORAGE_ERROR)?;
-        let session: String = tx
-            .query_row(
-                "SELECT id FROM sessions WHERE conversation=?1 AND generation=?2",
-                params![request.conversation, request.generation],
-                |r| r.get(0),
-            )
-            .map_err(|_| STORAGE_ERROR)?;
-        let (through, summary, anchors) = latest_checkpoint(&tx, &session)?;
-        let summary = if through == 0 { summary.or(initial) } else { summary };
-        let idle_from: Option<i64> = tx
-            .query_row("SELECT MAX(ended_ms) FROM turns WHERE session_id=?1", [&session], |r| r.get(0))
-            .map_err(|_| STORAGE_ERROR)?;
-        let attempt = crate::turn_ledger::mint_id("model-attempt-");
+    #[cfg(test)]
+    pub(crate) fn start_test_attempt(&self, request: &TurnRequest) -> Result<String, String> {
+        self.next_attempt(request, request.route.start, Default::default(), "fixture", Default::default())
+    }
+
+    pub(crate) fn history_for_extraction(
+        context: &RuntimeContext,
+        key: &str,
+        generation: &str,
+    ) -> Result<Option<History>, String> {
+        let Some(conn) = Self::open_read_only(context, BUSY_WAIT)? else {
+            return Ok(None);
+        };
+        let initial = crate::turn_engine::handover_summary(context, key, generation)?;
+        let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
+        let session = tx.query_row("SELECT id FROM sessions WHERE conversation=?1 AND generation=?2
+            AND NOT EXISTS(SELECT 1 FROM turns WHERE conversation=?1 AND state IN ('running','paused'))",
+            params![key,generation], |row| row.get(0)).optional().map_err(|_| STORAGE_ERROR)?;
+        session
+            .map(|session| Self::load_history(&tx, session, initial, replay::Window::Extraction { after: 0 }, None))
+            .transpose()
+    }
+
+    pub(super) fn later_rounds(
+        context: &RuntimeContext,
+        session: &str,
+        after: i64,
+    ) -> Result<History, String> {
+        let conn = Self::open_read_only(context, Duration::ZERO)?.ok_or(STORAGE_ERROR)?;
+        let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
+        Self::load_history(
+            &tx,
+            session.to_owned(),
+            None,
+            replay::Window::Extraction { after },
+            None,
+        )
+    }
+
+    fn load_history(
+        tx: &Connection,
+        session: String,
+        initial: Option<String>,
+        window: replay::Window,
+        briefing: Option<&Value>,
+    ) -> Result<History, String> {
+        let (through, summary, anchors) = latest_checkpoint(tx, &session)?;
+        let summary = if through == 0 {
+            summary.or(initial)
+        } else {
+            summary
+        };
+        let activity = if matches!(window, replay::Window::Extraction { after: 0 }) {
+            preparation::latest(tx, &session)?
+        } else {
+            None
+        };
         let history = {
-            let mut stmt = tx.prepare("SELECT e.seq,e.turn_id,e.kind,e.payload FROM events e JOIN turns t ON e.turn_id=t.id
-                WHERE e.session_id=?1 AND e.seq>?2 AND t.state='completed' AND e.kind IN ('user','user_reassembled','assistant','tool_result') ORDER BY e.seq").map_err(|_| STORAGE_ERROR)?;
-            let facts = stmt
-                .query_map(params![session, through], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })
-                .map_err(|_| STORAGE_ERROR)?
-                .collect::<Result<Vec<_>, _>>()
+            let (facts, gap) = window
+                .facts(tx, &session, through)
                 .map_err(|_| STORAGE_ERROR)?;
+            // Only the retained turns can contribute metadata to this replay.
+            // Pending hit recovery has its own independent scan.
+            let retained = serde_json::to_string(
+                &facts.iter().map(|fact| &fact.1).collect::<std::collections::BTreeSet<_>>(),
+            ).map_err(|_| STORAGE_ERROR)?;
             let mut confirmed_stmt = tx
-                .prepare("SELECT turn_id, payload FROM events WHERE session_id=?1 AND kind='wake_briefing_confirmed'")
+                .prepare("SELECT turn_id, payload FROM json_each(?2) AS page CROSS JOIN events
+                    WHERE turn_id=page.value AND session_id=?1 AND kind='wake_briefing_confirmed' ORDER BY seq")
                 .map_err(|_| STORAGE_ERROR)?;
             let mut confirmed_turns: std::collections::HashMap<String, (Vec<i64>, Option<String>)> =
                 std::collections::HashMap::new();
             for row in confirmed_stmt
-                .query_map([&session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .query_map(params![session, retained], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                 .map_err(|_| STORAGE_ERROR)?
             {
                 let (t_id, p_str) = row.map_err(|_| STORAGE_ERROR)?;
@@ -1248,7 +1304,6 @@ impl Store {
             }
             drop(confirmed_stmt);
             let sections = briefing
-                .as_ref()
                 .and_then(|record| record.pointer("/pending/sections"));
             // Old rendered wakes lack Relationship offsets. Their admission
             // receipt still identifies which sections this full view or delta
@@ -1260,11 +1315,12 @@ impl Store {
                     json_extract(payload,'$.pending.sections.shared_history'),
                     json_extract(payload,'$.installed.sections.impressions'),
                     json_extract(payload,'$.installed.sections.shared_history')
-                    FROM events WHERE session_id=?1 AND seq>?2 AND kind='wake_briefing' ORDER BY seq")
+                    FROM json_each(?3) AS page CROSS JOIN events
+                    WHERE turn_id=page.value AND session_id=?1 AND seq>?2 AND kind='wake_briefing' ORDER BY seq")
                 .map_err(|_| STORAGE_ERROR)?;
             let mut wb_turns = std::collections::HashMap::new();
             let receipts = wb_stmt
-                .query_map(params![session, through], |r| {
+                .query_map(params![session, through, retained], |r| {
                     let revisions = |i| -> rusqlite::Result<[Option<String>; 2]> {
                         Ok([r.get(i)?, r.get(i + 1)?])
                     };
@@ -1295,42 +1351,15 @@ impl Store {
             }
             drop(wb_stmt);
             let mut legacy_stmt = tx
-                .prepare("SELECT DISTINCT turn_id FROM events WHERE session_id=?1 AND kind='assistant'")
+                .prepare("SELECT DISTINCT turn_id FROM json_each(?2) AS page CROSS JOIN events
+                    WHERE turn_id=page.value AND session_id=?1 AND kind='assistant'")
                 .map_err(|_| STORAGE_ERROR)?;
             let legacy_confirmed: std::collections::HashSet<String> = legacy_stmt
-                .query_map([&session], |r| r.get::<_, String>(0))
+                .query_map(params![session, retained], |r| r.get::<_, String>(0))
                 .map_err(|_| STORAGE_ERROR)?
                 .collect::<Result<_, _>>()
                 .map_err(|_| STORAGE_ERROR)?;
             drop(legacy_stmt);
-
-            let mut conv_confirmed_stmt = tx
-                .prepare(
-                    PENDING_HITS_SQL,
-                )
-                .map_err(|_| STORAGE_ERROR)?;
-            let mut unapplied_hit_turns: Vec<(String, Option<String>, Vec<i64>)> =
-                Vec::new();
-            for row in conv_confirmed_stmt
-                .query_map(params![&request.conversation, &request.id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .map_err(|_| STORAGE_ERROR)?
-            {
-                let (t_id, p_str) = row.map_err(|_| STORAGE_ERROR)?;
-                let p_val: Value = serde_json::from_str(&p_str).map_err(|_| STORAGE_ERROR)?;
-                let ids: Vec<i64> = p_val["recalled"]
-                    .as_array()
-                    .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
-                    .unwrap_or_default();
-                if ids.is_empty() {
-                    continue;
-                }
-                let inc = p_val["memoryIncarnation"].as_str().map(str::to_string);
-                unapplied_hit_turns.push((t_id, inc, ids));
-            }
-            drop(conv_confirmed_stmt);
-            unapplied_hit_turns.sort_by(|a, b| a.0.cmp(&b.0));
 
             // Facts are grouped by turn: one round each, in event order.
             let mut rounds: Vec<(String, Round)> = Vec::new();
@@ -1372,9 +1401,11 @@ impl Store {
                         round.through = seq;
                         if kind == "user_reassembled" && !round.messages.is_empty() {
                             round.messages[0] = message;
+                            round.positions[0] = seq;
                             round.pieces[0] = pieces;
                         } else {
                             round.messages.push(message);
+                            round.positions.push(seq);
                             round.pieces.push(pieces);
                         }
                     }
@@ -1387,6 +1418,7 @@ impl Store {
                             confirmed_recalled,
                             confirmed_incarnation,
                             messages: vec![message],
+                            positions: vec![seq],
                             pieces: vec![pieces],
                         },
                     )),
@@ -1394,21 +1426,122 @@ impl Store {
             }
             History {
                 session: session.clone(),
-                attempt: attempt.clone(),
+                through,
+                adopted: false,
+                gap,
+                timing: AdmissionTiming::default(),
                 summary,
                 anchors,
                 rounds: rounds.into_iter().map(|(_, round)| round).collect(),
-                unapplied_hit_turns,
-                idle_from,
+                unapplied_hit_turns: Vec::new(),
+                activity,
             }
         };
+        Ok(history)
+    }
+
+    fn unapplied_hits(
+        tx: &Connection,
+        request: &TurnRequest,
+    ) -> Result<Vec<(String, Option<String>, Vec<i64>)>, String> {
+        let mut conv_confirmed_stmt = tx
+            .prepare(
+                PENDING_HITS_SQL,
+            )
+            .map_err(|_| STORAGE_ERROR)?;
+        let mut unapplied_hit_turns: Vec<(String, Option<String>, Vec<i64>)> =
+            Vec::new();
+        for row in conv_confirmed_stmt
+            .query_map(params![&request.conversation, &request.id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|_| STORAGE_ERROR)?
+        {
+            let (t_id, p_str) = row.map_err(|_| STORAGE_ERROR)?;
+            let p_val: Value = serde_json::from_str(&p_str).map_err(|_| STORAGE_ERROR)?;
+            let ids: Vec<i64> = p_val["recalled"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default();
+            if ids.is_empty() {
+                continue;
+            }
+            let inc = p_val["memoryIncarnation"].as_str().map(str::to_string);
+            unapplied_hit_turns.push((t_id, inc, ids));
+        }
+        drop(conv_confirmed_stmt);
+        unapplied_hit_turns.sort_by(|a, b| a.0.cmp(&b.0));
+
+        Ok(unapplied_hit_turns)
+    }
+
+    /// Atomic admission before preparing a request. Returns what the turn
+    /// replays: the session's newest checkpoint summary and a bounded tail of completed turns.
+    pub(crate) fn admit_with_briefing(
+        &self,
+        request: &TurnRequest,
+        user: &mut ChatMessage,
+        mut briefing: Option<Value>,
+        delivery: Option<&super::TurnDelivery>,
+    ) -> Result<History, String> {
         let now = crate::parity_clock::now_ms();
+        let known = record_credentials(&self.context)?;
+        let admitted_mode = request.tools.admitted_mode();
+        let reply_revision = admitted_mode
+            .filter(|mode| *mode != crate::config::Mode::Mimic)
+            .and_then(|mode| reply_learning_revision(&self.context, &request.conversation, mode))
+            .filter(|revision| delivery.is_none_or(|d| {
+                d.recorder.is_none() || d.inbound_learning_revision == Some(*revision)
+            }));
+        let checking = std::time::Instant::now();
+        let candidate = self.candidate(request).unwrap_or_else(|_| {
+            crate::safe_eprintln!("[extraction] checkpoint inspection failed");
+            extraction::Admission::Skip("unavailable")
+        });
+        #[cfg(test)]
+        extraction::before_commit();
+        let verify = checking.elapsed();
+        let initial = crate::turn_engine::handover_summary(
+            &self.context,
+            &request.conversation,
+            &request.generation,
+        )?
+        .map(|summary| safe_text(&known, &summary));
+        let waiting = std::time::Instant::now();
+        let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| STORAGE_ERROR)?;
+        let writer_wait = waiting.elapsed();
+        let active: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE conversation=?1 AND state IN ('running','paused'))",
+                [&request.conversation],
+                |r| r.get(0),
+            )
+            .map_err(|_| STORAGE_ERROR)?;
+        if active {
+            return Err("harness conversation has an unfinished turn".into());
+        }
+        tx.execute("INSERT INTO sessions(id,conversation,generation) VALUES(?1,?2,?3) ON CONFLICT(conversation,generation) DO NOTHING",
+            params![crate::turn_ledger::mint_id("harness-"), request.conversation, request.generation]).map_err(|_| STORAGE_ERROR)?;
+        let session: String = tx
+            .query_row(
+                "SELECT id FROM sessions WHERE conversation=?1 AND generation=?2",
+                params![request.conversation, request.generation],
+                |r| r.get(0),
+            )
+            .map_err(|_| STORAGE_ERROR)?;
         tx.execute("INSERT INTO turns(id,session_id,conversation,profile,state,begun_ms) VALUES(?1,?2,?3,?4,'running',?5)",
             params![request.id, session, request.conversation, request.profile, now]).map_err(|_| STORAGE_ERROR)?;
-        // The first attempt goes to the turn's start route (`ModelRoute::start`).
-        let route = request.route.routes.get(request.route.start).ok_or(STORAGE_ERROR)?;
-        tx.execute("INSERT INTO model_attempts(id,turn_id,model,endpoint,state,begun_ms) VALUES(?1,?2,?3,?4,'running',?5)",
-            params![attempt, request.id, safe_text(&known, &route.model), safe_text(&known, &request.route.endpoint), now]).map_err(|_| STORAGE_ERROR)?;
+        let reply_revision = reply_revision.filter(|_| match reply_sources_permitted(&tx, request) {
+            Ok(allowed) => allowed,
+            Err(_) => {
+                crate::safe_eprintln!("[digest] reply source permission unavailable");
+                false
+            }
+        });
+        let deadline = now.saturating_add(i64::try_from(request.deadline.as_millis()).unwrap_or(i64::MAX));
         append(
             &known,
             &tx,
@@ -1416,8 +1549,64 @@ impl Store {
             &request.id,
             None,
             "turn_admitted",
-            json!({"generation":request.generation,"profile":request.profile,"tools":request.tools.definitions(),"limits":{"maxSteps":request.limits.max_steps,"maxTokens":request.limits.max_tokens,"imageInput":request.limits.image_input,"toolResultChars":request.limits.tool_result_chars}}),
+            json!({"generation":request.generation,"profile":request.profile,"tools":request.tools.definitions(),
+                "admittedMimic":admitted_mode.map(|mode| mode == crate::config::Mode::Mimic),
+                "replyLearningRevision":reply_revision,
+                "limits":{"imageInput":request.limits.image_input,"toolResultChars":request.limits.tool_result_chars,
+                    "deadlineMs":deadline}}),
         )?;
+        let (outcome, _approval) = extraction::adopt(
+            &self.context,
+            &tx,
+            &known,
+            &request.conversation,
+            &session,
+            &request.id,
+            candidate,
+        )?;
+        let adopted = outcome == "adopted";
+        let reading = std::time::Instant::now();
+        let mut history =
+            Self::load_history(
+                &tx,
+                session.clone(),
+                initial,
+                replay::Window::Admission,
+                briefing.as_ref(),
+            )?;
+        history.unapplied_hit_turns = Self::unapplied_hits(&tx, request)?;
+        history.adopted = adopted;
+        history.timing = AdmissionTiming {
+            history: reading.elapsed(),
+            verify,
+            writer_wait,
+        };
+        if history.through > 0 || history.gap || !history.rounds.is_empty() {
+            let facts: usize = history.rounds.iter().map(|r| r.positions.len()).sum();
+            append(
+                &known,
+                &tx,
+                &session,
+                &request.id,
+                None,
+                "history_window",
+                json!({
+                    "candidate": outcome, "verifyUs":verify.as_micros(), "writerWaitUs":writer_wait.as_micros(),
+                    "through": history.through, "gap": history.gap, "facts": facts,
+                    "historyUs": history.timing.history.as_micros()
+                }),
+            )?;
+        }
+        let mut prompt = request.prompt.as_str();
+        if adopted || history.gap {
+            if let Some((full, message)) = delivery.and_then(|d| d.admission_user(request)) {
+                prompt = full;
+                *user = message;
+                if let Some(record) = briefing.as_mut() {
+                    record["pending"]["full"] = json!(true);
+                }
+            }
+        }
         append(
             &known,
             &tx,
@@ -1425,7 +1614,7 @@ impl Store {
             &request.id,
             None,
             "user",
-            json!({"text":request.prompt,"message":user}),
+            json!({"text":prompt,"message":user}),
         )?;
         if let Some(mut record) = briefing {
             // The preceding insert is the canonical user fact. Store the pending briefing receipt
@@ -1438,15 +1627,6 @@ impl Store {
             record["pendingUserSeq"] = json!(seq);
             append(&known, &tx, &session, &request.id, None, "wake_briefing", record)?;
         }
-        append(
-            &known,
-            &tx,
-            &session,
-            &request.id,
-            Some(&attempt),
-            "model_attempt_started",
-            json!({"model":route.model,"endpoint":request.route.endpoint,"route":route.id}),
-        )?;
         tx.commit().map_err(|_| STORAGE_ERROR)?;
         Ok(history)
     }
@@ -1478,7 +1658,14 @@ impl Store {
     }
 
     /// A new attempt of the running turn on route `route` of its chain (a step, a retry or a failover).
-    pub fn next_attempt(&self, request: &TurnRequest, route: usize) -> Result<String, String> {
+    pub fn next_attempt(
+        &self,
+        request: &TurnRequest,
+        route: usize,
+        size: super::budget::Size,
+        prefix: &str,
+        search: super::routes::Search,
+    ) -> Result<String, String> {
         let route = request.route.routes.get(route).ok_or(STORAGE_ERROR)?;
         let known = record_credentials(&self.context)?;
         let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
@@ -1496,8 +1683,23 @@ impl Store {
             &request.id,
             Some(&attempt),
             "model_attempt_started",
-            json!({"model":route.model,"endpoint":request.route.endpoint,"route":route.id}),
+            json!({"model":route.model,"endpoint":request.route.endpoint,"route":route.id,
+                "estimatedInputTokens":size.input, "requestBytes":size.bytes,
+                "omittedRounds":size.omitted_rounds, "submission":"unconfirmed",
+                "protocol":route.spec.protocol, "prefix":prefix, "search":search}),
         )?;
+        // State used for recovery belongs outside maskable diagnostic keys and labels.
+        if search == super::routes::Search::Native {
+            append(
+                &[],
+                &tx,
+                &session,
+                &request.id,
+                Some(&attempt),
+                "search_granted",
+                Value::Null,
+            )?;
+        }
         tx.commit().map_err(|_| STORAGE_ERROR)?;
         Ok(attempt)
     }
@@ -1565,6 +1767,81 @@ impl Store {
         Ok(())
     }
 
+    /// A content-free receipt at the model boundary. An interrupted submission
+    /// with no receipt remains unconfirmed after reopening the store.
+    pub(super) fn model_receipt(
+        &self,
+        turn: &str,
+        attempt: &str,
+        outcome: &str,
+        usage: Option<&genai::chat::Usage>,
+        late: bool,
+    ) -> Result<(), String> {
+        self.attempt_fact(
+            turn,
+            attempt,
+            "model_receipt",
+            json!({"outcome":outcome, "usage":super::usage::evidence(usage), "late":late}),
+        )
+    }
+
+    /// An intent with no handoff must remain distinct from a process exit
+    /// between recording the intent and observing the provider response.
+    pub(super) fn not_submitted(&self, turn: &str, attempt: &str) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| STORAGE_ERROR)?;
+        let session = running_session(&tx, turn)?;
+        if end_attempt(&[], &tx, &session, turn, "not-submitted", None)?.as_deref() != Some(attempt)
+        {
+            return Err(STORAGE_ERROR.into());
+        }
+        append(
+            &[],
+            &tx,
+            &session,
+            turn,
+            Some(attempt),
+            "model_not_submitted",
+            Value::Null,
+        )?;
+        tx.commit().map_err(|_| STORAGE_ERROR.into())
+    }
+
+    fn attempt_fact(
+        &self,
+        turn: &str,
+        attempt: &str,
+        kind: &str,
+        payload: Value,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| STORAGE_ERROR)?;
+        let session = running_session(&tx, turn)?;
+        append(&[], &tx, &session, turn, Some(attempt), kind, payload)?;
+        tx.commit().map_err(|_| STORAGE_ERROR.into())
+    }
+
+    /// Store only structured provider observations. No search query enters these records.
+    pub(super) fn record_search(&self, turn: &str, attempt: &str, kind: &str, report: Value, credentials: &[String]) -> Result<(), String> {
+        let mut known = record_credentials(&self.context)?;
+        known.extend_from_slice(credentials);
+        let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| STORAGE_ERROR)?;
+        let session = running_session(&tx, turn)?;
+        if kind == "search" && report["status"] == "unknown" {
+            append(&[], &tx, &session, turn, Some(attempt), "search_uncertain", Value::Null)?;
+        } else if report["possibleCharge"] == true {
+            // A failed progress write must not turn a confirmed effect into an unexecuted wake.
+            append(&[], &tx, &session, turn, Some(attempt), "search_possible_charge", Value::Null)?;
+        }
+        append(&known, &tx, &session, turn, Some(attempt), kind, report)?;
+        tx.commit().map_err(|_| STORAGE_ERROR.into())
+    }
+
     /// Intent commits before the blocking handler may be scheduled, including refused calls.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn tool_start(&self, turn: &str, attempt: &str, call: &ToolCall) -> Result<String, String> {
@@ -1580,6 +1857,14 @@ impl Store {
         confirm_recalled: Option<&[i64]>,
         memory_incarnation: Option<&str>,
     ) -> Result<String, String> {
+        let mut diagnostic;
+        let call = if call.fn_name == "web_search" {
+            diagnostic = call.clone();
+            diagnostic.fn_arguments = json!({});
+            &diagnostic
+        } else {
+            call
+        };
         let known = record_credentials(&self.context)?;
         let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
         let tx = conn
@@ -1613,12 +1898,24 @@ impl Store {
         Ok(id)
     }
 
+    #[cfg(test)]
     pub fn tool_result(
         &self,
         turn: &str,
         run: &str,
         message: &ChatMessage,
         outcome: &Value,
+    ) -> Result<(), String> {
+        self.settle_tool(turn, run, message, outcome, outcome["_meta"]["herDelivery"] == "unknown")
+    }
+
+    pub(super) fn settle_tool(
+        &self,
+        turn: &str,
+        run: &str,
+        message: &ChatMessage,
+        outcome: &Value,
+        uncertain: bool,
     ) -> Result<(), String> {
         let known = record_credentials(&self.context)?;
         let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
@@ -1633,12 +1930,20 @@ impl Store {
                 |r| r.get(0),
             )
             .map_err(|_| STORAGE_ERROR)?;
-        let state = if outcome["_meta"]["herDelivery"] == "unknown" {
+        let state = if uncertain {
             "uncertain"
         } else if outcome["isError"] == true {
             "refused"
         } else {
             "completed"
+        };
+        // The canonical message owns the real result. Search diagnostics omit query echoes.
+        let diagnostic;
+        let outcome = if outcome["_meta"]["herSearch"].is_object() {
+            diagnostic = json!({"isError":outcome["isError"] == true, "_meta":{"herSearch":outcome["_meta"]["herSearch"]}});
+            &diagnostic
+        } else {
+            outcome
         };
         tx.execute(
             "UPDATE tool_runs SET state=?2,ended_ms=?3,result=?4 WHERE id=?1",
@@ -1663,10 +1968,11 @@ impl Store {
         Ok(())
     }
 
-    /// Records the running turn's history step (`harness/handover.rs`) in one transaction: a summary that failed
+    /// Fixture-only history injection for inspector and masking checks. A failed summary
     /// (`checkpoint_failed`: purpose and failure class), then the session's new checkpoint (`checkpoint`: purpose, the
     /// sequence of the last fact it covers and the summary it carries); either may be absent. Later admissions replay
     /// from the newest checkpoint (`admit`); no fact is rewritten.
+    #[cfg(test)]
     pub fn checkpoint(&self, turn: &str, failed: Option<Value>, checkpoint: Option<Value>) -> Result<(), String> {
         let known = record_credentials(&self.context)?;
         let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
@@ -1733,14 +2039,21 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| STORAGE_ERROR)?;
-        let session: String = tx
+        let (session, began): (String, i64) = tx
             .query_row(
-                "SELECT session_id FROM turns WHERE id=?1 AND state IN ('running','paused')",
+                "SELECT session_id,begun_ms FROM turns WHERE id=?1 AND state IN ('running','paused')",
                 [turn],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|_| STORAGE_ERROR)?;
-        end_attempt(&known, &tx, &session, turn, state, assistant)?;
+        if self.context.shadow.is_some() {
+            // Offline shadow turns keep replay history without a provider submission.
+            if let Some(Event::Assistant { text, message, .. }) = assistant {
+                append(&known, &tx, &session, turn, None, "assistant", json!({"text":text,"message":message}))?;
+            }
+        } else {
+            end_attempt(&known, &tx, &session, turn, state, assistant)?;
+        }
         if assistant.is_some() && !matches!(status, Status::ObservationSleep) {
             confirm_wake_briefing_in_tx(
                 &known,
@@ -1758,9 +2071,29 @@ impl Store {
             params![turn, state, now, &result],
         )
         .map_err(|_| STORAGE_ERROR)?;
-        let mut terminal = json!({"state":state,"result":result});
+        let mut terminal = terminal_facts(&tx, &session, turn)?;
+        terminal["state"] = json!(state);
+        terminal["result"] = json!(result);
+        terminal["elapsedMs"] = json!(now.saturating_sub(began).max(0));
+        terminal["cause"] = json!(match status {
+            Status::ObservationSleep => "observationSleep",
+            Status::Paused { .. } => "delivery-pause",
+            Status::Failed(reason) if reason == super::DEADLINE_EXCEEDED => "deadline",
+            Status::Failed(reason) if reason.starts_with("model/backend ") =>
+                crate::model_failure::Failure::classify("", reason).class,
+            Status::Failed(_) => "execution",
+            _ => state,
+        });
+        if matches!(status, Status::Paused { .. }) {
+            terminal["lastFact"] = Value::Null;
+        }
         if let Some(reason) = reason {
-            terminal["reason"] = json!(reason);
+            if reason == "route-exhausted" {
+                terminal["providerCause"] = terminal["cause"].take();
+                terminal["cause"] = json!(reason);
+            } else {
+                terminal["reason"] = json!(reason);
+            }
         }
         append(
             &known,
@@ -1917,6 +2250,39 @@ fn confirm_wake_briefing_in_tx(
     Ok(())
 }
 
+/// Derive the terminal counters from evidence in this transaction, including
+/// when startup reconciliation closes a turn that outlived the process.
+fn terminal_facts(tx: &Transaction<'_>, session: &str, turn: &str) -> Result<Value, String> {
+    tx.query_row(
+        "WITH sent AS (
+            SELECT e.seq, e.attempt_id FROM events e
+            WHERE e.session_id=?1 AND e.turn_id=?2 AND e.kind='model_attempt_started'
+                AND NOT EXISTS (SELECT 1 FROM events x WHERE x.turn_id=?2
+                    AND x.attempt_id=e.attempt_id AND x.kind='model_not_submitted')
+         )
+         SELECT (SELECT count(*) FROM sent),
+                count(*) FILTER (WHERE kind='tool_started'),
+                max(seq) FILTER (WHERE kind IN ('user','user_reassembled','assistant','tool_result')),
+                max(CASE WHEN kind='turn_admitted' THEN json_extract(payload,'$.limits.deadlineMs') END),
+                count(*) FILTER (WHERE kind='model_receipt' AND json_extract(payload,'$.usage.state')='reported'),
+                (SELECT attempt_id FROM sent ORDER BY seq DESC LIMIT 1),
+                (SELECT coalesce(sum(max(ended_ms-begun_ms,0)),0) FROM tool_runs
+                    WHERE turn_id=?2 AND name IN ('qq_wait_for_messages','ask_owner'))
+         FROM events WHERE session_id=?1 AND turn_id=?2",
+        params![session, turn],
+        |row| {
+            let requests: i64 = row.get(0)?;
+            let measured: i64 = row.get(4)?;
+            Ok(json!({
+                "requests":requests, "toolCalls":row.get::<_,i64>(1)?,
+                "lastFact":row.get::<_,Option<i64>>(2)?, "deadlineMs":row.get::<_,Option<i64>>(3)?,
+                "unknownUsage":requests.saturating_sub(measured),
+                "lastAttemptId":row.get::<_,Option<String>>(5)?, "waitMs":row.get::<_,i64>(6)?
+            }))
+        },
+    ).map_err(|_| STORAGE_ERROR.into())
+}
+
 /// The newest checkpoint of `session` (`Store::checkpoint`): the sequence of the last fact it covers and the summary it
 /// carries; `(0, None)` without one.
 fn latest_checkpoint(tx: &Connection, session: &str) -> Result<(i64, Option<String>,Vec<verbatim::read::Anchor>), String> {
@@ -1971,6 +2337,16 @@ fn end_attempt(
     };
     let raw = match assistant {
         Some(Event::Assistant { text, raw, message }) => {
+            let mut diagnostic;
+            let raw = if message.content.tool_calls().iter().any(|c| c.fn_name == "web_search") {
+                diagnostic = raw.clone();
+                if let Some(fields) = diagnostic.as_object_mut() {
+                    fields.remove("captured_content");
+                }
+                &diagnostic
+            } else {
+                raw
+            };
             append(
                 known,
                 tx,
@@ -2010,7 +2386,7 @@ fn protocol_label(known: &[String], label: &str, prefix: &str) -> String {
     opaque_label(label, prefix)
 }
 
-fn opaque_label(label: &str, prefix: &str) -> String {
+pub(super) fn opaque_label(label: &str, prefix: &str) -> String {
     use base64::Engine as _;
     use sha2::{Digest, Sha256};
     format!("{prefix}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(label.as_bytes())))
@@ -2140,15 +2516,122 @@ fn append(
 
 /// HER's completed harness replies in `conversation` after position `after` = (created ms, event
 /// sequence), in that order: (created_ms, seq, text). No database means none. Never creates or migrates storage.
-pub(crate) fn assistant_texts(context: &RuntimeContext, conversation: &str, after: (i64, i64)) -> Result<Vec<(i64, i64, String)>, String> {
-    let Some(conn) = Store::open_read_only(context, BUSY_WAIT)? else {
+pub(crate) fn assistant_texts(
+    context: &RuntimeContext,
+    conversation: &str,
+    after: (i64, i64),
+) -> Result<Vec<(i64, i64, String)>, String> {
+    reply_page(context, conversation, after, None, i64::MAX)
+}
+
+/// A temporary turn may still deliver and replay its answer. Lasting
+/// extraction also needs an uninterrupted learning grant for the reply.
+fn reply_learning_revision(
+    context: &RuntimeContext,
+    key: &str,
+    mode: crate::config::Mode,
+) -> Option<i64> {
+    // This optional evidence must never queue behind a settings writer or
+    // consume the social marker used by the enclosing Digest. A policy edit
+    // changes the revision and invalidates the stored reply on the next read.
+    let context = context.without_read_retries();
+    let deadline = std::time::Instant::now() + crate::conversation_state::SOCIAL_STATE_GATE_WAIT;
+    let checked = || {
+        let raw = context.load_config_document_now(deadline, None).map_err(|_| STORAGE_ERROR)?;
+        let cfg = context.normalized_in_mode(&raw, Some(mode))?;
+        crate::social_state::learning_revision_within(&context, &cfg, key, deadline)
+    };
+    match checked() {
+        Ok(grant) => grant,
+        Err(_) => {
+            crate::safe_eprintln!("[digest] reply learning permission unavailable");
+            None
+        }
+    }
+}
+
+/// A delayed turn can start after temporary mode has ended. Bind the reply
+/// to the eligibility of its original incoming messages in this transaction.
+fn reply_sources_permitted(tx: &Transaction<'_>, request: &TurnRequest) -> rusqlite::Result<bool> {
+    let condition = verbatim::excluded_original_sql(tx, "r.seq")?;
+    let mut inbound = tx.prepare_cached(
+        "SELECT i.value FROM turn_ledger_turns t, json_each(t.inbound) i WHERE t.id=?1 AND t.key=?2",
+    )?;
+    let keys = inbound.query_map(params![request.id, request.conversation], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut denied = tx.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM verbatim_receipts r
+         WHERE r.conversation=?1 AND r.identity=?2 AND (r.seq=0 OR {condition}))",
+    ))?;
+    for key in keys {
+        let identity = verbatim::inbound_receipt(&key?);
+        if denied.query_row(params![request.conversation, identity], |row| {
+            row.get::<_, bool>(0)
+        })? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The caller binds the conversation at ?1 and aliases its reply event as e.
+/// In a shared Checkpoint, Mimic still uses its original anchors for consent.
+pub(super) fn denied_reply_grant_sql(revision: &str, allow_mimic: bool) -> String {
+    let mimic = if allow_mimic {
+        // Legacy admissions prove their participation mode through the ledger.
+        "AND coalesce(json_extract(a.payload,'$.admittedMimic'), EXISTS(
+            SELECT 1 FROM turn_ledger_turns l WHERE l.id=e.turn_id AND l.key=?1
+              AND l.reserved2=1)) IS NOT 1"
+    } else {
+        ""
+    };
+    format!(
+        "EXISTS(SELECT 1 FROM events a WHERE a.turn_id=e.turn_id AND a.kind='turn_admitted'
+          AND json_extract(a.payload,'$.replyLearningRevision') IS NOT {revision} {mimic})"
+    )
+}
+
+/// Only this generation's completed, post-Clear replies can accompany
+/// original-backed evidence. A replay event is never an inbound identity.
+pub(crate) fn reply_page(
+    context: &RuntimeContext,
+    conversation: &str,
+    after: (i64, i64),
+    generation: Option<&str>,
+    limit: i64,
+) -> Result<Vec<(i64, i64, String)>, String> {
+    let Some((conn, version)) = Store::inspect_read_only(context, BUSY_WAIT)? else {
         return Ok(Vec::new());
     };
-    let mut stmt = conn.prepare("SELECT e.created_ms, e.seq, e.payload FROM events e JOIN turns t ON e.turn_id = t.id
-        WHERE t.conversation = ?1 AND t.state = 'completed' AND e.kind = 'assistant'
-        AND (e.created_ms > ?2 OR (e.created_ms = ?2 AND e.seq > ?3)) ORDER BY e.created_ms, e.seq")
+    let mode = crate::social_state::mode_stamp_now(context).map_err(|_| STORAGE_ERROR)?.mode;
+    let Some(revision) = reply_learning_revision(context, conversation, mode) else {
+        return Ok(Vec::new());
+    };
+    let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
+    let cleared = if version >= 4 {
+        verbatim::cleared_reply_sql(&tx).map_err(|_| STORAGE_ERROR)?
+    } else {
+        String::from("e.seq<=0")
+    };
+    let denied = denied_reply_grant_sql("?6", false);
+    let mut stmt = tx
+        .prepare(&format!(
+            "SELECT e.created_ms,e.seq,e.payload FROM events e
+        JOIN turns t ON e.turn_id=t.id JOIN sessions s ON s.id=e.session_id
+        WHERE t.conversation=?1 AND s.conversation=?1 AND t.state='completed' AND e.kind='assistant'
+          AND (e.created_ms>?2 OR (e.created_ms=?2 AND e.seq>?3)) AND NOT ({cleared})
+          AND (?4 IS NULL OR (s.generation=?4 AND NOT EXISTS(SELECT 1 FROM events w
+             WHERE w.session_id=e.session_id AND w.turn_id=e.turn_id AND w.kind='wake_briefing')))
+          AND NOT {denied}
+        ORDER BY e.created_ms,e.seq LIMIT ?5"
+        ))
         .map_err(|_| STORAGE_ERROR)?;
-    let rows = stmt.query_map(params![conversation, after.0, after.1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))
+    let rows = stmt
+        .query_map(
+            params![conversation, after.0, after.1, generation, limit, revision],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+        )
         .map_err(|_| STORAGE_ERROR)?;
     let mut out = Vec::new();
     for row in rows {
@@ -2270,18 +2753,26 @@ fn inspector_usage(
     prices: &crate::pricing::PriceTable,
 ) -> Option<Value> {
     let model = model?;
-    let usage =
-        serde_json::from_value::<genai::chat::Usage>(raw.get("captured_usage")?.clone()).ok()?;
-    let buckets = super::usage::buckets(&usage)?;
-    let normalized = crate::pricing::normalize_usage(Some(&buckets));
-    let (rates, cost) = crate::pricing::price_usage(&normalized, model, at, prices);
-    Some(json!({
-        "tokens": normalized.total(),
-        "buckets": buckets,
-        "cost": cost.total,
-        "currency": rates.currency,
-        "estimated": rates.estimated,
-    }))
+    let usage = raw.get("captured_usage").and_then(super::usage::parse);
+    let mut receipt = super::usage::evidence(usage.as_ref());
+    receipt["late"] = raw["usage_late"].clone();
+    receipt["cost"] = Value::Null;
+    if let Some(buckets) = usage.as_ref().and_then(super::usage::buckets) {
+        let normalized = crate::pricing::normalize_usage(Some(&buckets));
+        receipt["tokens"] = json!(normalized.total());
+        receipt["buckets"] = buckets;
+        if let Some((rates, cost)) = super::usage::Measurements::from_evidence(&receipt)
+            .and_then(|counts| counts.price(model, at, prices))
+        {
+            receipt["cost"] = json!(cost.total);
+            receipt["currency"] = json!(rates.currency);
+            receipt["costByBucket"] = json!({
+                "cacheHit":cost.cache_hit, "cacheMiss":cost.cache_miss,
+                "cacheWrite":cost.cache_write, "output":cost.output
+            });
+        }
+    }
+    Some(receipt)
 }
 
 /// The newest model attempt of `conversation`'s session in `generation` that returned a response, ordered by its
@@ -2306,9 +2797,12 @@ pub(crate) fn last_call(context: &RuntimeContext, conversation: &str, generation
         return Ok(None);
     };
     let response: Value = serde_json::from_str(&response).map_err(|_| STORAGE_ERROR)?;
-    let input = response
-        .pointer("/captured_usage/prompt_tokens")
-        .and_then(Value::as_u64)
+    let usage = response.get("captured_usage").and_then(super::usage::parse);
+    let input = usage
+        .as_ref()
+        .filter(|usage| super::usage::buckets(usage).is_some())
+        .and_then(|usage| usage.prompt_tokens)
+        .and_then(|tokens| u64::try_from(tokens).ok())
         .filter(|tokens| *tokens > 0);
     Ok(Some(super::rotation::LastCall { route: attempt_route(model, &started), input }))
 }
@@ -2323,39 +2817,49 @@ fn attempt_route(model: String, started: &str) -> String {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct CompletedAttemptRecord {
+pub(crate) struct AttemptUsageRecord {
     pub seq: i64,
     pub attempt_id: String,
     pub conversation: String,
     pub model: String,
     pub route: String,
     pub ended_ms: i64,
-    pub usage: Option<genai::chat::Usage>,
+    pub usage: Value,
+    pub request: Option<(super::routes::Protocol, String)>,
 }
 
-/// Completed model attempts committed after `after_seq` (`events.seq` of `model_attempt_ended`)
-/// that carry a saved response, for startup usage-ledger crash reconciliation. Never creates or
-/// migrates `conversations.db`.
-pub(crate) fn completed_attempts_after(
+/// Read the model receipt, legacy saved response, or unresolved Native grant
+/// for each attempt above the usage ledger's event cursor. Withdrawn attempts
+/// are excluded. This reader never creates or migrates `conversations.db`.
+pub(crate) fn attempt_usage_after(
     context: &RuntimeContext,
     after_seq: i64,
-) -> Result<Vec<CompletedAttemptRecord>, String> {
+) -> Result<Vec<AttemptUsageRecord>, String> {
     let Some(conn) = switch_reader(context)? else {
         return Ok(Vec::new());
     };
     let mut stmt = conn
         .prepare(
-            "SELECT e.seq, a.id, s.conversation, a.model, a.ended_ms, a.begun_ms, a.response,
+            "SELECT e.seq, a.id, s.conversation, a.model, e.kind,
+                CASE WHEN e.kind='model_attempt_ended' THEN coalesce(a.ended_ms, a.begun_ms)
+                     ELSE e.created_ms END,
+                CASE e.kind WHEN 'model_receipt' THEN e.payload
+                            WHEN 'model_attempt_ended' THEN a.response END,
                 (SELECT es.payload FROM events es
-                 WHERE es.attempt_id = a.id AND es.kind = 'model_attempt_started'
+                 WHERE es.turn_id=e.turn_id AND es.attempt_id=a.id AND es.kind='model_attempt_started'
                  ORDER BY es.seq DESC LIMIT 1) AS started_payload
              FROM events e
              JOIN model_attempts a ON a.id = e.attempt_id
              JOIN sessions s ON s.id = e.session_id
-             WHERE e.kind = 'model_attempt_ended'
-               AND a.state = 'completed'
-               AND a.response IS NOT NULL
-               AND e.seq > ?1
+             WHERE e.seq > ?1
+               AND NOT EXISTS (SELECT 1 FROM events w WHERE w.turn_id=e.turn_id
+                   AND w.attempt_id=a.id AND w.kind='model_not_submitted')
+               AND (e.kind='model_receipt' OR (
+                   ((e.kind='model_attempt_ended' AND a.state='completed' AND a.response IS NOT NULL)
+                    OR (e.kind='search_granted' AND (a.state!='completed' OR a.response IS NULL)))
+                   AND NOT EXISTS (SELECT 1 FROM events r WHERE r.turn_id=e.turn_id
+                       AND r.attempt_id=a.id AND r.kind='model_receipt')
+               ))
              ORDER BY e.seq ASC",
         )
         .map_err(|_| STORAGE_ERROR)?;
@@ -2366,9 +2870,9 @@ pub(crate) fn completed_attempts_after(
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
-                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, String>(4)?,
                 r.get::<_, i64>(5)?,
-                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<String>>(7)?,
             ))
         })
@@ -2376,30 +2880,47 @@ pub(crate) fn completed_attempts_after(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| STORAGE_ERROR)?;
     let mut out = Vec::with_capacity(rows.len());
-    for (seq, attempt_id, conversation, model, ended_ms, begun_ms, response_raw, started) in rows {
-        let Ok(response) = serde_json::from_str::<Value>(&response_raw) else {
-            continue;
+    for (seq, attempt_id, conversation, model, kind, ended_ms, payload, started) in rows {
+        let usage = match (kind.as_str(), payload.as_deref()) {
+            ("model_receipt", Some(receipt)) => {
+                let receipt: Value = serde_json::from_str(receipt).map_err(|_| STORAGE_ERROR)?;
+                receipt.get("usage").cloned().ok_or(STORAGE_ERROR)?
+            }
+            ("model_attempt_ended", Some(response)) => {
+                let Ok(response) = serde_json::from_str::<Value>(response) else {
+                    continue;
+                };
+                let reported = response.get("captured_usage").and_then(super::usage::parse);
+                super::usage::evidence(reported.as_ref())
+            }
+            _ => super::usage::evidence(None),
         };
-        let usage = response
-            .get("captured_usage")
-            .filter(|v| !v.is_null())
-            .and_then(|v| serde_json::from_value::<genai::chat::Usage>(v.clone()).ok());
+        let request = started.as_ref().and_then(|entry| {
+            let metadata: Value = serde_json::from_str(entry).ok()?;
+            let protocol = serde_json::from_value(metadata.get("protocol")?.clone()).ok()?;
+            let prefix = metadata.get("prefix")?.as_str()?;
+            if prefix.is_empty() || !super::usage::is_request_prefix(prefix) {
+                return None;
+            }
+            Some((protocol, prefix.to_owned()))
+        });
         let route = attempt_route(model.clone(), started.as_deref().unwrap_or(""));
-        out.push(CompletedAttemptRecord {
+        out.push(AttemptUsageRecord {
             seq,
             attempt_id,
             conversation,
             model,
             route,
-            ended_ms: ended_ms.unwrap_or(begun_ms),
+            ended_ms,
             usage,
+            request,
         });
     }
     Ok(out)
 }
 
-/// Highest `events.seq` among `model_attempt_ended` events (all events when `attempt_ids` is
-/// `None`, or those matching `attempt_ids` when `Some`). Returns `0` when no database exists.
+/// Highest `events.seq` that can serve as a usage-reconciliation cursor.
+/// Covers all attempts when `attempt_ids` is `None`. No database returns `0`.
 pub(crate) fn max_attempt_event_seq(
     context: &RuntimeContext,
     attempt_ids: Option<&[String]>,
@@ -2410,7 +2931,8 @@ pub(crate) fn max_attempt_event_seq(
     match attempt_ids {
         None => conn
             .query_row(
-                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE kind = 'model_attempt_ended'",
+                "SELECT COALESCE(MAX(seq), 0) FROM events
+                 WHERE kind IN ('model_receipt','model_attempt_ended','search_granted')",
                 [],
                 |r| r.get(0),
             )
@@ -2422,7 +2944,8 @@ pub(crate) fn max_attempt_event_seq(
                 let placeholders = vec!["?"; chunk.len()].join(",");
                 let sql = format!(
                     "SELECT COALESCE(MAX(seq), 0) FROM events
-                     WHERE kind = 'model_attempt_ended' AND attempt_id IN ({placeholders})"
+                     WHERE kind IN ('model_receipt','model_attempt_ended','search_granted')
+                       AND attempt_id IN ({placeholders})"
                 );
                 let seq: i64 = conn
                     .query_row(&sql, rusqlite::params_from_iter(chunk.iter()), |r| r.get(0))
@@ -2440,6 +2963,21 @@ mod tests {
     use crate::harness::{Limits, ModelRoute, Tools};
     use crate::runtime::tests::runtime_fixture;
     use genai::chat::{Binary, BinarySource, ContentPart};
+
+    #[test]
+    fn harness_usage_h06_inspector_withholds_cost_for_unknown_billing_buckets() {
+        let raw = json!({"captured_usage": {"input_tokens": 8, "output_tokens": 2,
+            "input_tokens_details": {"cached_tokens": 3}}});
+        let model = "deepseek-flash";
+        let prices = crate::pricing::resolve(Some(&json!({
+            "models": {"deepseek-flash": {"off": {"cacheMiss": 2, "cacheWrite": 4}}}
+        })));
+        let receipt = inspector_usage(&raw, Some(model), 1000, &prices).unwrap();
+        assert!(receipt["cost"].is_null(), "unknown cache writes can change the charge");
+        assert_eq!(receipt["tokens"].as_f64(), Some(10.0));
+        let equal = inspector_usage(&raw, Some(model), 1000, &crate::pricing::PriceTable::default()).unwrap();
+        assert!(equal["cost"].as_f64().is_some());
+    }
 
     #[test]
     fn ticket219_core_harness_records_mask_stored_credentials() {
@@ -2765,6 +3303,38 @@ mod tests {
     }
 
     #[test]
+    fn idle_probe_uses_a_short_busy_timeout_and_refuses_a_held_writer() {
+        let root = std::env::temp_dir().join(crate::turn_ledger::mint_id("her-foreground-"));
+        let fixture = runtime_fixture(
+            root,
+            &json!({"consoleToken": "fixture-console"}),
+            &json!({"model": "http://127.0.0.1:2", "onebot": "http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        seed_session(&context, "group:1", "s1", "tok-1");
+        assert_eq!(preparation::foreground(&context), Ok(false));
+
+        let writer = open_write_connection(&context).unwrap();
+        writer.execute_batch(
+            "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;
+             INSERT INTO turns(id,session_id,conversation,profile,state,begun_ms)
+             VALUES('t1','s1','group:1','chat','running',1);",
+        ).unwrap();
+        let wait = std::rc::Rc::new(std::cell::Cell::new(-1));
+        let observed = wait.clone();
+        INSPECT_BUSY_TIMEOUT_OBSERVER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |ms| observed.set(ms)));
+        });
+        let blocked = preparation::foreground(&context);
+        INSPECT_BUSY_TIMEOUT_OBSERVER.with(|slot| *slot.borrow_mut() = None);
+        assert!(blocked.is_err(), "a blocked reader cannot assume the foreground is idle");
+        writer.execute_batch("COMMIT").unwrap();
+        drop(writer);
+        assert_eq!(preparation::foreground(&context), Ok(true));
+        assert_eq!(wait.get(), 10, "the idle worker must use the bounded WAL wait");
+    }
+
+    #[test]
     fn live_sessions_waits_for_concurrent_writer_while_try_live_sessions_fails_closed() {
         struct ObserverReset;
         impl Drop for ObserverReset {
@@ -2958,7 +3528,7 @@ mod tests {
             tools: crate::harness::Tools::empty(),
             limits: crate::harness::Limits::from_config(&json!({})),
         };
-        let hist = store.admit_with_briefing(&req, &ChatMessage::user("hello"), None).unwrap();
+        let hist = store.admit_with_briefing(&req, &mut ChatMessage::user("hello"), None, None).unwrap();
         assert!(
             hist.unapplied_hit_turns.iter().any(|(tid, inc, ids)| tid == "t0" && inc.as_deref() == Some("inc-old") && ids == &[7]),
             "unapplied hits must recover across session rotations: {:?}",

@@ -5,17 +5,22 @@
 //! callers use; the contract is described there.
 
 mod conversation;
+mod edit_revision;
 mod migration;
 mod policy;
 
+pub(crate) use edit_revision::REVISION_CONFLICT;
 pub(crate) use migration::{migrate_settings_under_config_gate, migration_needed, original_settings_config, verify_archive_store, POLICY_BINDING};
 pub(crate) use policy::{apply_policy_changes, apply_policy_undo, policy_undo_changes, PolicyChange, PolicyReceipt};
 use migration::STORE_REQUIRED;
 
+#[cfg(test)]
+pub(crate) use conversation::{apply_conversation, reset_conversation};
 pub(crate) use conversation::{
-    apply_conversation, canonical_conversation, conversation_admitted, conversation_value,
-    conversation_view, reset_conversation, CONVERSATION_ERROR,
+    canonical_conversation, conversation_admitted, conversation_value, conversation_value_checked,
+    conversation_value_checked_now, conversation_view, edit_conversation, learning_allowed, learning_allowed_now, temporary, learning_scope_within, CONVERSATION_ERROR,
 };
+pub(crate) use conversation::LearningScope;
 
 use super::{
     find, find_conversation, registry, Setting, ADMINISTRATOR_PASSWORD,
@@ -182,7 +187,9 @@ pub(crate) fn overlay_checked(context: &RuntimeContext, document: &mut Value) ->
         None,
         true,
         None,
+        None,
     )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -202,7 +209,8 @@ pub(crate) fn overlay_checked_within(
     if std::time::Instant::now() >= deadline {
         return Err(WAKE_READ_EXPIRED.to_string());
     }
-    overlay_checked_inner(context, document, deadline, Some(deadline), true, None)
+    overlay_checked_inner(context, document, deadline, Some(deadline), true, None, None)
+        .map(|_| ())
 }
 
 /// Resolve the Wake's optional speech grant without starting a fresh retry
@@ -236,8 +244,11 @@ pub(crate) fn overlay_checked_now(
     document: &mut Value,
     deadline: std::time::Instant,
     voice_conversation: Option<&str>,
-) -> Result<(), String> {
-    overlay_checked_inner(context, document, deadline, Some(deadline), false, voice_conversation)
+    learning_conversation: Option<&str>,
+) -> Result<Option<LearningScope>, String> {
+    overlay_checked_inner(
+        context, document, deadline, Some(deadline), false, voice_conversation, learning_conversation,
+    )
 }
 
 fn overlay_checked_inner(
@@ -247,7 +258,8 @@ fn overlay_checked_inner(
     hard_deadline: Option<std::time::Instant>,
     retry: bool,
     voice_conversation: Option<&str>,
-) -> Result<(), String> {
+    learning_conversation: Option<&str>,
+) -> Result<Option<LearningScope>, String> {
     let retained: Vec<_> = registry().filter(|s| retained_text(s, document)).collect();
     let overlay = read_store_bounded(context, retry_deadline, hard_deadline, retry, |conn| {
         check_read_deadline(hard_deadline)?;
@@ -255,7 +267,7 @@ fn overlay_checked_inner(
             None => {
                 migration::require_live_store(context, document, None)
                     .map_err(InspectError::Fatal)?;
-                Ok((Vec::new(), Vec::new(), Vec::new()))
+                Ok((Vec::new(), Vec::new(), Vec::new(), learning_conversation.map(|_| LearningScope::default())))
             }
             Some(conn) => {
                 let guard = match hard_deadline {
@@ -296,7 +308,10 @@ fn overlay_checked_inner(
                         check_read_deadline(hard_deadline)?;
                     }
                     let snowluma = read_snowluma_overrides_checked_within(tx, hard_deadline)?;
-                    Ok((values, snowluma, hashes))
+                    let learning = learning_conversation
+                        .map(|key| conversation::learning_scope_snapshot(tx, key, false))
+                        .transpose()?;
+                    Ok((values, snowluma, hashes, learning))
                 });
                 if guard.is_some_and(her_memory::SqlDeadlineGuard::finish)
                     || hard_deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
@@ -307,7 +322,7 @@ fn overlay_checked_inner(
             }
         }
     })?;
-    let (values, snowluma, hashes) = overlay;
+    let (values, snowluma, hashes, learning) = overlay;
     if !retained.is_empty() {
         let credentials = bootstrap_credentials(document);
         for setting in retained {
@@ -321,7 +336,7 @@ fn overlay_checked_inner(
     }
     overlay_policy_checked(document, &values)?;
     apply_snowluma_overrides(document, &snowluma);
-    Ok(())
+    Ok(learning)
 }
 
 pub(crate) fn snowluma_overrides(context: &RuntimeContext) -> Result<Vec<(&'static str, Option<String>)>, String> {
@@ -1069,6 +1084,23 @@ pub(crate) fn read_store<T>(
     read_store_until(context, std::time::Instant::now() + WAL_SWITCH_WAIT, read)
 }
 
+/// Final dispatch reads do not wait for a writer or restart their read budget.
+fn read_store_now<T>(
+    context: &RuntimeContext,
+    deadline: std::time::Instant,
+    mut read: impl FnMut(Option<&Connection>) -> Result<T, InspectError>,
+) -> Result<T, String> {
+    read_store_bounded(context, deadline, Some(deadline), false, |conn| {
+        let value = match conn {
+            Some(conn) => her_memory::run_sql_within(conn, deadline, || read(Some(conn)))
+                .map_err(|message| InspectError::Fatal(message.to_string()))?,
+            None => read(None),
+        }?;
+        check_read_deadline(Some(deadline))?;
+        Ok(value)
+    })
+}
+
 /// The schema version in a SQLite file's header (bytes 60-63); a file without the SQLite magic is refused.
 fn header_version_checked(path: &std::path::Path) -> Result<i64, InspectError> {
     let mut header = [0u8; 100];
@@ -1618,7 +1650,7 @@ pub(crate) fn redact_route_array_with_hashes(
                                         }
                                         fields.insert(name, val);
                                     }
-                                    "reasoningEffort" | "maxOutputTokens" | "retry429" => {
+                                    "protocol" | "search" | "reasoningEffort" | "maxOutputTokens" | "retry429" => {
                                         fields.insert(name, val);
                                     }
                                     _ => {
@@ -1908,10 +1940,29 @@ fn resolve_model_endpoint_in_conn_with_pending(
 pub(crate) fn resolve_model_endpoint_and_key(
     context: &RuntimeContext,
 ) -> Result<ModelEndpointSnapshot, String> {
+    resolve_model_binding(context, None)
+}
+
+pub(crate) fn resolve_model_endpoint_and_key_now(
+    context: &RuntimeContext,
+    deadline: std::time::Instant,
+) -> Result<ModelEndpointSnapshot, String> {
+    resolve_model_binding(&context.without_read_retries(), Some(deadline))
+}
+
+fn resolve_model_binding(
+    context: &RuntimeContext,
+    deadline: Option<std::time::Instant>,
+) -> Result<ModelEndpointSnapshot, String> {
+    check_read_deadline(deadline).map_err(InspectError::into_message)?;
     let document = raw_config(context)?;
-    let harness_disk_key = harness_credential(context);
+    let harness_disk_key = if deadline.is_some() {
+        read_harness_key_within(context, deadline)?
+    } else {
+        harness_credential(context)
+    };
     let default_raw = context.dependency_url("model");
-    read_store(context, |conn| match conn {
+    let read = |conn: Option<&Connection>| match conn {
         None => resolve_model_endpoint_from_parts(
             None,
             Some(&document),
@@ -1928,7 +1979,11 @@ pub(crate) fn resolve_model_endpoint_and_key(
                 harness_disk_key.clone(),
             )
         }),
-    })
+    };
+    match deadline {
+        Some(deadline) => read_store_now(context, deadline, read),
+        None => read_store(context, read),
+    }
 }
 
 pub(crate) fn has_stored_setting(conn: &Connection, key: &str) -> Result<bool, (u16, String)> {
@@ -2802,7 +2857,7 @@ fn write_conversation<T>(
     context: &RuntimeContext,
     write: impl FnOnce(&Connection) -> Result<T, (u16, String)>,
 ) -> Result<T, (u16, String)> {
-    write_store(context, false, &[], true, None, |conn, _, _| {
+    write_store(context, false, &[], true, None, None, |conn, _, _| {
         write(conn).map(|result| (result, false))
     })?.finish()
 }
@@ -2845,6 +2900,7 @@ fn write_store<T>(
     written: &[&'static str],
     conversations: bool,
     authority: Option<&crate::runtime::AuthorityGuard<'_>>,
+    expected_revision: Option<(&str, &str)>,
     write: impl FnOnce(&Connection, &mut Value, Option<&str>) -> Result<(T, bool), (u16, String)>,
 ) -> Result<Committed<T>, (u16, String)> {
     let unavailable = |error: String| -> (u16, String) { (503, error) };
@@ -2876,6 +2932,9 @@ fn write_store<T>(
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| unavailable(STORAGE_ERROR.to_string()))?;
+        if let Some((key, expected)) = expected_revision {
+            edit_revision::check(&tx, key, expected)?;
+        }
         if conversations {
             migrate(&tx).map_err(unavailable)?;
         }
@@ -3403,21 +3462,28 @@ pub(crate) fn apply(
     actor: &str,
     source: &str,
 ) -> Result<Applied, (u16, String)> {
-    apply_checked_endpoint(context, key, value, actor, source, None)
+    apply_checked(context, key, value, actor, source, WriteChecks::default())
 }
 
-/// Like `apply`, additionally enforcing `expected_endpoint` inside the write transaction for model endpoint credentials.
-pub(crate) fn apply_checked_endpoint(
+/// Preconditions taken from the editor's checked snapshot.
+#[derive(Default)]
+pub(crate) struct WriteChecks<'a> {
+    pub(crate) endpoint: Option<&'a str>,
+    pub(crate) revision: Option<&'a str>,
+}
+
+/// Like apply, with optional revision and model endpoint checks in the write transaction.
+pub(crate) fn apply_checked(
     context: &RuntimeContext,
     key: &str,
     value: &Value,
     actor: &str,
     source: &str,
-    expected_endpoint: Option<&str>,
+    checks: WriteChecks<'_>,
 ) -> Result<Applied, (u16, String)> {
     let setting = generic_setting(key)?;
     let normalized = setting.normalize(value).ok_or_else(|| (400, setting.refusal(value)))?;
-    store(context, setting, Some(value), normalized, actor, source, expected_endpoint)
+    store(context, setting, Some(value), normalized, actor, source, checks)
 }
 
 /// Tests the effective schedule after applying all writes in this request. Callers hold the configuration gate.
@@ -3878,8 +3944,9 @@ fn store(
     value: Value,
     actor: &str,
     source: &str,
-    expected_endpoint: Option<&str>,
+    checks: WriteChecks<'_>,
 ) -> Result<Applied, (u16, String)> {
+    let expected_endpoint = checks.endpoint;
     if super::registry::checks_schedule(setting.key) {
         let unavailable = |error| (503, error);
         check_schedule_change(
@@ -3888,7 +3955,8 @@ fn store(
             [(setting, Some(value.clone()))],
         )?;
     }
-    let applied = write_store(context, false, &[setting.key], false, None, |conn, document, harness_key| {
+    let expected = checks.revision.map(|version| (setting.key, version));
+    let applied = write_store(context, false, &[setting.key], false, None, expected, |conn, document, harness_key| {
         let old = stored_row(conn, setting.key)?;
         let raw_secrets: Vec<String> = if setting.secret {
             match &value {
@@ -4070,8 +4138,29 @@ fn store(
 /// Returns a global setting to its registry default: the default is stored, so it wins over `config.json`, with one
 /// audit row (source `reset`). A model id without a default stores JSON null.
 pub(crate) fn reset(context: &RuntimeContext, key: &str, actor: &str) -> Result<Applied, (u16, String)> {
+    reset_checked(context, key, actor, None)
+}
+
+pub(crate) fn reset_checked(
+    context: &RuntimeContext,
+    key: &str,
+    actor: &str,
+    revision: Option<&str>,
+) -> Result<Applied, (u16, String)> {
     let setting = generic_setting(key)?;
-    store(context, setting, None, setting.default_value(), actor, "reset", None)
+    let checks = WriteChecks {
+        endpoint: None,
+        revision,
+    };
+    store(
+        context,
+        setting,
+        None,
+        setting.default_value(),
+        actor,
+        "reset",
+        checks,
+    )
 }
 
 const UNKNOWN_ENTRY_ERROR: &str = "unknown history entry";
@@ -4112,7 +4201,7 @@ pub(crate) fn undo(
     // Lock order: `locks/authority.lock` before `locks/settings-store.lock` (`store_gate`), matching
     // `restore.rs`, because `remove_from_config` writes `config.json` inside the transaction.
     let authority = context.authority_gate().map_err(|error| (503, error))?;
-    write_store(context, true, &[], false, Some(&authority), |conn, document, harness_key| {
+    write_store(context, true, &[], false, Some(&authority), None, |conn, document, harness_key| {
         let failed = |_: rusqlite::Error| (503, STORAGE_ERROR.to_string());
         let row: Option<(String, String, String, Option<String>, Option<String>)> = conn
             .query_row(
@@ -4359,6 +4448,11 @@ pub(crate) fn keep_registry_values(current: &Value, restored: &mut Value) -> Res
             }
         }
     }
+    for pointer in super::RETIRED_HARNESS_POINTERS {
+        if !keep_pointer(current, restored, pointer) {
+            return Err(pointer);
+        }
+    }
     if !keep_pointer(current, restored, "/settingsStoreRequired") {
         return Err(STORE_REQUIRED);
     }
@@ -4497,7 +4591,7 @@ fn store_batch(
         )?;
     }
     let written: Vec<&'static str> = changes.iter().map(|(setting, _)| setting.key).collect();
-    write_store(context, false, &written, false, None, |conn, document, harness_key| {
+    write_store(context, false, &written, false, None, None, |conn, document, harness_key| {
         validate_rollout_change(conn, document, changes.iter().map(|(setting, value)| (*setting, Some(value))))?;
         validate_voice_emotion_refs_change(context, document, changes.iter().map(|(setting, value)| (*setting, Some(value))))?;
         let mut scrubbed = false;
@@ -4604,10 +4698,12 @@ fn remove_at(document: &mut Value, pointer: &str) {
     }
 }
 
+/// Audit snapshots and digests must also protect fields masked by earlier releases.
 pub(crate) fn ordinary_registry_pointers() -> Vec<&'static str> {
     let mut pointers: Vec<&'static str> = registry()
         .filter(|setting| !setting.confirmed() && !setting.secret)
         .map(|setting| setting.pointer)
+        .chain(super::RETIRED_HARNESS_POINTERS)
         .collect();
     pointers.sort_unstable();
     pointers
@@ -4685,7 +4781,13 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
                 Vec::new(),
                 None,
             )?;
-            Ok((Vec::new(), Vec::new(), Some(snapshot), false))
+            Ok((
+                Vec::new(),
+                Vec::new(),
+                Some(snapshot),
+                false,
+                Default::default(),
+            ))
         }
         Some(conn) => read_snapshot_tx(conn, |tx| {
             migration::require_live_store(context, &raw_doc, Some(tx)).map_err(InspectError::Fatal)?;
@@ -4701,12 +4803,15 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
                 None,
             )?;
             let password_is_set = crate::console_auth::administrator_password_is_set_in(tx)?;
-            Ok((stored, secrets, Some(snapshot), password_is_set))
+            let versions = edit_revision::snapshot(tx)?;
+            Ok((stored, secrets, Some(snapshot), password_is_set, versions))
         }),
     });
-    let (stored, secrets, endpoint_snapshot, password_is_set, store_error) = match snapshot_read {
-        Ok((stored, secrets, snapshot, password_is_set)) => (stored, secrets, snapshot, password_is_set, None),
-        Err(error) => (Vec::new(), Vec::new(), None, false, Some(error)),
+    let (stored, secrets, endpoint_snapshot, password_is_set, versions, store_error) = match snapshot_read {
+        Ok((stored, secrets, snapshot, password_is_set, versions)) => {
+            (stored, secrets, snapshot, password_is_set, versions, None)
+        }
+        Err(error) => (Vec::new(), Vec::new(), None, false, Default::default(), Some(error)),
     };
     let known_secret_hashes = endpoint_snapshot.as_ref()
         .map(|snap| snap.known_secret_hashes.as_slice()).unwrap_or_default();
@@ -4744,6 +4849,9 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
                 entry["isSet"] = json!(password_is_set);
                 entry["managedBy"] = json!("consoleAuth");
                 return entry;
+            }
+            if store_error.is_none() {
+                entry["editRevision"] = json!(versions.revision(setting.key));
             }
             if setting.secret {
                 if setting.key == HARNESS_API_KEY.key {
@@ -4842,6 +4950,8 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     let mut reply = json!({"ok": true, "settings": settings});
     if let Some(error) = store_error {
         reply["storeError"] = json!(error);
+    } else {
+        reply["searchPolicy"] = crate::harness::search_policy_preview(&document);
     }
     Ok(reply)
 }
@@ -5112,6 +5222,75 @@ mod tests {
         assert_eq!(
             context.load_config_document().unwrap()["memory"]["inject"]["relatedTopK"],
             1
+        );
+    }
+
+    #[test]
+    fn final_binding_and_conversation_reads_refuse_repeated_busy_snapshots() {
+        use serde_json::json;
+        use std::{
+            cell::Cell,
+            rc::Rc,
+            time::{Duration, Instant},
+        };
+
+        fn publish_busy_schema(attempts: Rc<Cell<usize>>) {
+            super::AFTER_SCHEMA_VERSION.set(Some(Box::new(move |_| {
+                let count = attempts.get() + 1;
+                attempts.set(count);
+                if count < 3 {
+                    publish_busy_schema(attempts);
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        None,
+                    ));
+                }
+                Ok(())
+            })));
+        }
+
+        let root = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(format!("her-final-read-{}", crate::turn_ledger::mint_id(""))),
+            &json!({"consoleToken": "synthetic-settings-reader", "ownerQQ": 7001, "allow": {"private": ["7001"]}}),
+            &json!({"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        let context = super::RuntimeContext::from_root(&root.0).unwrap();
+        let key = "fixture-final-binding-key";
+        context
+            .write_atomic(crate::runtime::RuntimeArea::Config, "harness-api-key", key.as_bytes())
+            .unwrap();
+        super::apply_conversation(
+            &context, "private:7001", "conversation.search", &json!("off"), "fixture", "console",
+        )
+        .unwrap();
+
+        for binding in [true, false] {
+            let attempts = Rc::new(Cell::new(0));
+            publish_busy_schema(Rc::clone(&attempts));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let refused = if binding {
+                super::resolve_model_endpoint_and_key_now(&context, deadline).is_err()
+            } else {
+                super::conversation_value_checked_now(&context, "private:7001", "conversation.search", deadline)
+                    .is_err()
+            };
+            drop(super::AFTER_SCHEMA_VERSION.take());
+            assert!(refused, "the third snapshot must not be reached");
+            assert_eq!(attempts.get(), 2, "one immediate retry is permitted");
+        }
+
+        let binding = super::resolve_model_endpoint_and_key_now(
+            &context,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .unwrap();
+        assert_eq!(binding.effective_endpoint.as_deref(), Some("http://127.0.0.1:1"));
+        assert!(binding.harness_api_key() == Some(key));
+        assert_eq!(
+            super::conversation_value_checked_now(
+                &context, "private:7001", "conversation.search", Instant::now() + Duration::from_secs(3)
+            ).unwrap(),
+            Some(json!("off"))
         );
     }
 

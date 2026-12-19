@@ -26,6 +26,7 @@ import {
 } from '../../utils/format';
 import { handleInteractiveRowKeyDown } from '../../utils/herHelpers';
 import { SpendChart } from './SpendChart';
+import { ModelRequestUsage } from './ModelRequestUsage';
 
 type WindowOption = '24h' | '3d' | '7d' | '30d';
 
@@ -307,7 +308,7 @@ export const SpendTab: React.FC = () => {
         </Card>
 
         <Card className="p-3.5">
-          <div className="text-micro text-fg-muted">缓存命中与平均成本</div>
+          <div className="text-micro text-fg-muted">旧账本缓存比例与平均成本</div>
           <div className="mt-1 text-title font-semibold tabular-nums text-fg">
             {summary?.totals.cacheHitRate != null
               ? `${(summary.totals.cacheHitRate * 100).toFixed(1)}%`
@@ -334,6 +335,8 @@ export const SpendTab: React.FC = () => {
           </div>
         </Card>
       </div>
+
+      <ModelRequestUsage evidence={summary?.requests} symbol={symbol} />
 
       <Card className="p-4">
         <CardHeader

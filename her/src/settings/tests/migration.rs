@@ -457,7 +457,8 @@ fn settings_first_schema_commit_cannot_mix_a_fresh_version_with_new_tables() {
     StoreProbe::at(&root.0).build_wal("PRAGMA user_version=0;", false);
     let writer = context.clone();
     crate::settings::BEFORE_FRESH_SCHEMA_CHECK.set(Some(Box::new(move || {
-        assert_eq!(set_quiet(&writer, json!(5000)).0, 200);
+        let (status, reply) = set_quiet(&writer, json!(5000));
+        assert_eq!(status, 200, "{reply}");
     })));
     let reply = chat(&context, "settings-set", json!({"settingKey": CHAT_NAME, "value": 4000})).unwrap();
     assert_eq!(reply["changed"], true);
@@ -465,6 +466,79 @@ fn settings_first_schema_commit_cannot_mix_a_fresh_version_with_new_tables() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1]["old"], rows[0]["new"]);
     assert_eq!(next_use_quiet(&context), Some(4000));
+}
+
+#[test]
+fn settings_first_schema_policy_publication_revokes_unbound_memory_write() {
+    let (root, context) = chat_fixture("concurrent memory policy schema");
+    StoreProbe::at(&root.0).build_wal("PRAGMA user_version=0;", false);
+    let writer = context.clone();
+    crate::settings::BEFORE_FRESH_SCHEMA_CHECK.set(Some(Box::new(move || {
+        let (status, reply) = post(
+            &writer,
+            "/api/settings/set",
+            json!({"setting":"memory.learning.mode","value":"disabled"}),
+        );
+        assert_eq!(status, 200, "{reply}");
+    })));
+    let (status, reason) = crate::memory_actions::tool_action_with_status(
+        &context,
+        "write",
+        &owner_chat_args(json!({"kind":"event","content":"synthetic memory item"})),
+    )
+    .unwrap_err();
+    assert_eq!(status, 403, "{reason}");
+    assert_eq!(reason, "此会话已停用长期记忆写入");
+    assert!(!root.0.join("data/memory.db").exists());
+}
+
+#[test]
+fn scoped_memory_learning_preflight_rechecks_temporary_revocation_before_dispatch() {
+    let (root, context) = chat_fixture("scoped memory preflight revoke");
+    let route = "/api/settings/conversation/set";
+    let update = |value| json!({"conversation": OWNER_CHAT, "setting":"conversation.temporary", "value":value});
+    let (status, reply) = post(&context, route, update(false));
+    assert_eq!(status, 200, "{reply}");
+
+    let writer = context.clone();
+    crate::memory_actions::AFTER_SCOPED_LEARNING_READ.set(Some(Box::new(move || {
+        // The scoped settings reader has taken neither gate. Probe the
+        // existing locks without clearing the optimistic policy marker.
+        let restore = writer
+            .open_locked_file(RuntimeArea::Data, "locks/restore-writers.lock")
+            .expect("scoped lookup held restore protection");
+        let social = writer
+            .open_locked_file(RuntimeArea::Data, crate::conversation_state::SOCIAL_STATE_GATE)
+            .expect("scoped lookup held the social gate");
+        drop(social);
+        drop(restore);
+
+        let (status, reply) = post(&writer, route, update(true));
+        assert_eq!(status, 200, "{reply}");
+    })));
+
+    let cfg = context.load_config().unwrap();
+    let headers = std::collections::HashMap::from([
+        ("x-agent-token".into(), OWNER_CHAT_TOKEN.into()),
+        ("x-agent-call".into(), "fixture".into()),
+    ]);
+    let query = std::collections::HashMap::from([("key".into(), "group:101".into())]);
+    let body = json!({"key":format!(" {OWNER_CHAT} "), "kind":"event", "content":"synthetic memory item"});
+    let (status, reason) =
+        crate::memory_actions::handle("write", &headers, &query, &body.to_string(), &cfg, &context)
+            .unwrap_err();
+    assert_eq!(status, 403, "{reason}");
+    assert_eq!(reason, "此会话已停用长期记忆写入");
+    // Canonical settings lookup cannot authorize another token spelling.
+    let mut alias = body;
+    alias["key"] = json!("private:07001");
+    let (status, reason) = crate::memory_actions::handle(
+        "write", &headers, &query, &alias.to_string(), &cfg, &context,
+    ).unwrap_err();
+    assert_eq!(status, 403);
+    assert!(reason.contains("令牌校验失败"));
+    assert!(crate::memory_actions::AFTER_SCOPED_LEARNING_READ.take().is_none());
+    assert!(!root.0.join("data/memory.db").exists());
 }
 
 #[test]

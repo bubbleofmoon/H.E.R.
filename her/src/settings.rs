@@ -35,7 +35,7 @@
 //! Scopes (#218): a setting of `registry()` is global. A setting of `conversation_registry()` (`ConversationSetting`)
 //! keeps one value per conversation in the store only (schema version 2, `store/conversation.rs`): never overlaid,
 //! never seeded from or written back into `config.json`; a conversation without a value uses its global setting.
-//! `apply_conversation` and `reset_conversation` change it for one admitted conversation (`conversation_admitted`),
+//! `edit_conversation` changes it for one admitted conversation (`conversation_admitted`),
 //! `undo` and `history` take its audit rows (scope: the conversation's key), and a write that changes an access setting
 //! clears, in the same transaction, the values of every conversation it leaves unadmitted. Harness turn
 //! admission reads `conversation.route` and `harness.firstRoute` through `harness::routes::selected`.
@@ -67,10 +67,13 @@ pub(crate) use registry::{
     ADMINISTRATOR_PASSWORD, HARNESS_API_KEY, WEB_SEARCH_API_KEY, WEB_SEARCH_API_KEYS_DEEPSEEK,
     WEB_SEARCH_API_KEYS_TAVILY,
 };
+pub(crate) use store::LearningScope;
 pub(crate) use registry::{REMINDER_CONVERSATION_CAP, REMINDER_HORIZON, REMINDER_REPEAT_FLOOR, REMINDER_TOTAL_CAP};
 pub(crate) use registry::{
     daily, material_item_limit, BACKUP_CLOCK, BACKUP_TIME, DIGEST_CHECK_MINUTE, DIGEST_CHECK_PHASE, DIGEST_CLOCK, DIGEST_TIME, TIME_ZONE,
     RELATED_TOP_K,
+    LEARNING_MODE,
+    TEMPORARY,
     AUTO_FLUSH_ENABLED,
     AUTO_FLUSH_CONTEXT_PCT,
     AUTO_FLUSH_MAX_SESSIONS,
@@ -84,11 +87,13 @@ pub(crate) use registry::{
     LAYER_CONVERSATION,
     LAYER_MATERIAL,
     chat_registry, chat_setting, conversation_registry, find, find_conversation, registry,
-    CONVERSATION_ROUTE, DIGEST_MODEL, DIGEST_TIMEOUT_SECS, HARNESS_API_BASE_URL,
+    CONVERSATION_ROUTE, CONVERSATION_SEARCH, DIGEST_MODEL, DIGEST_TIMEOUT_SECS, HARNESS_API_BASE_URL,
     HARNESS_CONTEXT_TOKENS, HARNESS_DECISION_ROUTE, HARNESS_DECISION_TIMEOUT_MS,
-    HARNESS_FIRST_ROUTE, HARNESS_HISTORY_SHARE, HARNESS_MAX_STEPS, HARNESS_MAX_TOKENS,
+    HARNESS_FIRST_ROUTE, HARNESS_HISTORY_SHARE,
+    PREPARATION_ENABLED, PREPARATION_EXCLUSIVE, PREPARATION_DAILY_TOKEN_CAP,
     HARNESS_MODEL, INTERCEPT_NOTIFY, HARNESS_ROUTES, HARNESS_SUMMARIES,
     OUTBOUND_GUARD, OWNER, REQUIRE_PASSWORD_LOCALLY, WEB_SEARCH_MODEL, WEB_SEARCH_PROVIDER_ORDER,
+    WEB_SEARCH_AUTOMATION, WEB_SEARCH_MODE, WEB_SEARCH_PROVIDER,
     tool_enabled,
     RULE_ADMIT_AI, RULE_CRISIS, RULE_CRISIS_ALERT, RULE_ENCOURAGE_OTHER_RELATIONSHIPS,
     RULE_NO_ACT_AS_OWNER, RULE_NO_GROUP_ADMIN, RULE_NO_GROUP_REWRITE_OWNER_OR_PERSONA,
@@ -116,6 +121,9 @@ pub(crate) use store::{
     FAIL_MIGRATION, FAIL_SECOND_WAL_TRUNCATE, FAIL_UNDO_LOOK, NEWER_SCHEMA_ERROR,
     BEFORE_FRESH_SCHEMA_CHECK, PANIC_BEFORE_COMMIT, WAL_SWITCH_BUSY,
 };
+/// File audits still mask these retired fields and keep their current value or absence on undo.
+pub(crate) const RETIRED_HARNESS_POINTERS: [&str; 2] = ["/harness/maxSteps", "/harness/maxTokens"];
+
 /// Literal credentials in legacy configuration. Bootstrap endpoint URLs are not credentials.
 pub(crate) fn bootstrap_credential_pointers() -> impl Iterator<Item = &'static str> {
     registry()
@@ -130,13 +138,17 @@ pub(crate) fn bootstrap_credential_pointers() -> impl Iterator<Item = &'static s
         ])
 }
 
+#[cfg(test)]
+pub(crate) use store::{apply_conversation, reset_conversation};
+
 pub(crate) use store::{
-    apply, apply_changes, apply_checked_endpoint, apply_conversation, apply_schedule,
+    apply, apply_changes, apply_checked, apply_schedule, edit_conversation,
     archive_effective_model_endpoint, archive_known_secrets, archive_model_endpoint_override,
     backup_source, bootstrap_credentials,
     canonical_conversation, check_store_schema, classify_archive_model_endpoint_override,
     complete_timing, console_changes,
-    conversation_admitted, conversation_value, conversation_view, direct_change_error,
+    conversation_admitted, conversation_value, conversation_value_checked, conversation_value_checked_now, conversation_view,
+    direct_change_error, learning_allowed, learning_allowed_now, temporary, learning_scope_within,
     harness_credential, has_endpoint_credentials,
     has_stored_setting, history, holds_any,
     inspect_store, keep_file_members, keep_pointer, keep_registry_values, last_good_text, wake_text_fallback, migrate_store_v2,
@@ -144,7 +156,7 @@ pub(crate) use store::{
     overlay_checked, overlay_checked_now, overlay_checked_within, overlay_policy_checked, wake_voice_enabled, persist_snowluma_settings, place_changes, preview, read_archive_scrubbed_hashes,
     read_archive_secrets, read_archive_values, read_store, read_store_snapshot_until,
     record_setting_change,
-    redact_route_array_with_hashes, registry_free, registry_free_for, reset, reset_conversation, resolve_config, resolve_live_batch, resolve_model_endpoint_and_key,
+    redact_route_array_with_hashes, registry_free, registry_free_for, reset, reset_checked, resolve_config, resolve_live_batch, resolve_model_endpoint_and_key, resolve_model_endpoint_and_key_now,
     restore_gate, route_redaction_material, route_redaction_material_within,
     schema_version_checked, scrub_archived_config_endpoint,
     scrub_restored_settings_db,
@@ -153,8 +165,8 @@ pub(crate) use store::{
     stored_secrets, stored_setting_row, stored_setting_row_checked, undo, view,
     apply_policy_changes, apply_policy_undo, policy_undo_changes, PolicyChange, PolicyReceipt,
     original_settings_config, scrub_config_endpoint, verify_archive_store, POLICY_BINDING,
-    Applied, Change, InspectError, ModelEndpointSource, StoreInspection,
-    StoredEndpointOverride, CONVERSATION_ERROR, STORAGE_ERROR, STORE_SIDECARS, WAL_SWITCH_WAIT,
+    Applied, Change, InspectError, ModelEndpointSource, StoreInspection, WriteChecks,
+    StoredEndpointOverride, CONVERSATION_ERROR, STORAGE_ERROR, STORE_SIDECARS, WAL_SWITCH_WAIT, REVISION_CONFLICT,
 };
 
 /// #154: a request's `confirm` member: missing is false, a boolean is itself, anything else is 400.

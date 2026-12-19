@@ -258,6 +258,7 @@ fn commit(
         &written,
         false,
         Some(authority),
+        None,
         |conn, doc, key| {
             check_policy_parents(doc).map_err(|error| (503, error))?;
             let changes = if undo.is_empty() {

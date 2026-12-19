@@ -118,7 +118,7 @@ fn search_scrubbing_material(context: &RuntimeContext, cfg: &Value) -> (Vec<Stri
     (secrets, redacted_cfg)
 }
 
-fn format_search_outcome(
+pub(crate) fn format_search_outcome(
     context: &RuntimeContext,
     cfg: &Value,
     result: Result<Value, String>,
@@ -160,7 +160,7 @@ fn web_search_tool_with(query: &str, context: &RuntimeContext, net: &Network) ->
 
 fn web_search_tool(query: &str, context: &RuntimeContext) -> Value {
     run_web_search_tool(query, context, |clean, cfg| {
-        aux_search::web_search_system(clean, cfg, context)
+        aux_search::web_search_system(clean, cfg, context, || true).map_err(|error| error.message)
     })
 }
 

@@ -138,14 +138,15 @@ struct Rig {
     reservation: Option<crate::support::ports::Reserved>, // held until the first console spawn; restarts reuse the port
 }
 impl Rig {
-    fn new(model: &Model, auto: Value, social: Value) -> Self {
+    fn new(model: &Model, auto: Value, social: Value, allowed_groups: &[&str]) -> Self {
         let root = crate::support::RuntimeRoot::new("digest");
         let reservation = crate::support::ports::reserve();
         let port = reservation.port();
         std::fs::write(
             root.join("config/config.json"),
             json!({"consoleToken":"fixture-digest-token","consolePort":port,
-            "ownerQQ":9001,"memory":{"autoFlush":auto},"harness":{"model":"digest-fixture-model"},
+            "ownerQQ":9001,"allow":{"groups":allowed_groups},
+            "memory":{"autoFlush":auto},"harness":{"model":"digest-fixture-model"},
             "tasks":{"nodePath":root.join("nonexistent-node.exe"),"installRoot":root.path()}})
             .to_string(),
         )
@@ -351,7 +352,7 @@ fn nightly_digest_writes_new_messages_with_bridge_provenance_and_never_logs_chat
     let model = Model::start(vec![completion(
         r#"[{"subject":"爬山","content":"甲周六去爬山","seq":1,"quote":"周六去爬山","source":"model-claimed"}]"#,
     )]);
-    let mut rig = Rig::new(&model, json!({}), social(three()));
+    let mut rig = Rig::new(&model, json!({}), social(three()), &["42", "43"]);
     rig.start();
     let run = rig.run("memory-digest", "digest-provenance");
     assert_eq!(run["state"], "succeeded", "{run}");
@@ -390,6 +391,32 @@ fn nightly_digest_writes_new_messages_with_bridge_provenance_and_never_logs_chat
 }
 
 #[test]
+fn digest_skips_unadmitted_conversations_without_disclosing_or_advancing_them() {
+    let model = Model::start(vec![completion(
+        r#"[{"subject":"爬山","content":"甲周六去爬山","seq":1,"quote":"周六去爬山"}]"#,
+    )]);
+    let mut rig = Rig::new(&model, json!({}), two(), &["42"]);
+    rig.start();
+    for key in ["digest-scoped", "digest-scoped-repeat"] {
+        let run = rig.run("memory-digest", key);
+        assert_eq!(run["state"], "succeeded", "{run}");
+        assert_eq!(model.count(), 1);
+    }
+    let body = model.requests.lock().unwrap()[0].2.to_string();
+    assert!(body.contains("周六去爬山"));
+    assert!(!body.contains("下周开会"));
+    let rows = rig.digest_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "group:42");
+    assert_eq!(rig.cursor_rows(), 1);
+    let db = rusqlite::Connection::open(rig.root.join("data/memory.db")).unwrap();
+    let conversation: String = db
+        .query_row("SELECT conversation FROM digest_cursor", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(conversation, "group:42");
+}
+
+#[test]
 fn model_failures_write_nothing_fail_the_run_and_retry_the_same_messages() {
     let quota = (
         429,
@@ -406,7 +433,12 @@ fn model_failures_write_nothing_fail_the_run_and_retry_the_same_messages() {
         completion(""),
         completion("[]"),
     ]);
-    let mut rig = Rig::new(&model, json!({"minIntervalMinutes":0}), social(three()));
+    let mut rig = Rig::new(
+        &model,
+        json!({"minIntervalMinutes":0}),
+        social(three()),
+        &["42", "43"],
+    );
     rig.start();
     let first = rig.run("memory-digest", "digest-fail-1");
     assert_eq!(first["state"], "failed", "{first}");
@@ -461,7 +493,12 @@ fn model_failures_write_nothing_fail_the_run_and_retry_the_same_messages() {
 #[test]
 fn disabled_digest_contacts_no_model() {
     let model = Model::start(vec![]);
-    let mut rig = Rig::new(&model, json!({"enabled":false}), social(three()));
+    let mut rig = Rig::new(
+        &model,
+        json!({"enabled":false}),
+        social(three()),
+        &["42", "43"],
+    );
     rig.start();
     let run = rig.run("memory-digest", "digest-disabled");
     assert_eq!(run["state"], "succeeded", "{run}");
@@ -480,6 +517,7 @@ fn check_digest_waits_for_a_backlog() {
         &model,
         json!({}),
         social(json!([{"seq":1,"sender":"甲","userId":"5001","text":"周六去爬山","isSelf":false}])),
+        &["42", "43"],
     );
     rig.start();
     let check = rig.run("memory-digest-check", "digest-check-young");
@@ -494,7 +532,7 @@ fn check_digest_waits_for_a_backlog() {
 #[test]
 fn a_stopped_runtime_refuses_digest_admission_with_409() {
     let model = Model::start(vec![]);
-    let mut rig = Rig::new(&model, json!({}), social(three()));
+    let mut rig = Rig::new(&model, json!({}), social(three()), &["42", "43"]);
     rig.start();
     rig.stop_jobs();
     let (code, body) = rig
@@ -516,7 +554,7 @@ fn stop_during_a_model_call_ends_the_run_cancelled_without_a_write_or_a_second_r
             .1,
         1500,
     )]);
-    let mut rig = Rig::new(&model, json!({}), two());
+    let mut rig = Rig::new(&model, json!({}), two(), &["42", "43"]);
     rig.start();
     let id = rig.trigger("memory-digest", "digest-stop-mid-run");
     wait_for_request(&model, 1);
@@ -547,7 +585,7 @@ fn stop_during_a_model_call_ends_the_run_cancelled_without_a_write_or_a_second_r
 #[test]
 fn a_check_during_a_running_digest_skips_on_the_lock() {
     let model = Model::start_delayed(vec![(200, completion("[]").1, 3000)]);
-    let mut rig = Rig::new(&model, json!({}), social(three()));
+    let mut rig = Rig::new(&model, json!({}), social(three()), &["42", "43"]);
     rig.start();
     let daily = rig.trigger("memory-digest", "digest-gate-daily");
     wait_for_request(&model, 1);
@@ -572,7 +610,12 @@ fn each_job_reloads_the_selected_config_and_model_endpoint() {
     let current = Model::start(vec![completion(
         r#"[{"subject":"爬山","content":"甲周六去爬山","seq":1,"quote":"周六去爬山"}]"#,
     )]);
-    let mut rig = Rig::new(&old, json!({"enabled":false}), social(three()));
+    let mut rig = Rig::new(
+        &old,
+        json!({"enabled":false}),
+        social(three()),
+        &["42", "43"],
+    );
     rig.start();
     assert_eq!(
         rig.run("memory-digest", "digest-reload-disabled")["state"],
@@ -656,7 +699,7 @@ fn digest_hygiene_does_not_touch_legacy_social_fields_e2e() {
         }
     });
     let unresolved = social_state["conversations"]["group:42"]["memberImpressions"].clone();
-    let mut rig = Rig::new(&model, json!({}), social_state);
+    let mut rig = Rig::new(&model, json!({}), social_state, &["42"]);
 
     // Pre-migrate memory.db schema to v6 and seed an existing inference + owner_fact card for 5001.
     let store = her_memory::MemoryStore::open_prepared(

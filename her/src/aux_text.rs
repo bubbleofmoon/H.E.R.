@@ -39,16 +39,27 @@ pub(crate) fn slice_utf16(text: &str, units: usize) -> String {
 /// `[\u0000-\u001f\u007f]` replaced by a space, then `\s+` collapsed, trimmed and cut to 120 UTF-16 units; CQ codes
 /// (`[CQ:...]`) are replaced by a space first (the MCP layer's `sanitizeQuery`).
 pub(crate) fn sanitize_query(query: &str) -> String {
+    slice_utf16(&normalize_query(query), 120)
+}
+
+/// Full normalized query, before applying the transport's UTF-16 limit.
+pub(crate) fn normalize_query(query: &str) -> String {
     use std::sync::OnceLock;
     static CQ: OnceLock<regex::Regex> = OnceLock::new();
     let cq = CQ.get_or_init(|| regex::Regex::new(r"(?i)\[CQ:[^\]]*\]").expect("CQ pattern"));
     let without_cq = cq.replace_all(query, " ");
     let without_control: String = without_cq
         .chars()
-        .map(|c| if (c as u32) <= 0x1f || c == '\u{7f}' { ' ' } else { c })
+        .map(|c| {
+            if (c as u32) <= 0x1f || c == '\u{7f}' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let collapsed = collapse_js_space(&without_control);
-    slice_utf16(js_trim(&collapsed), 120)
+    js_trim(&collapsed).to_owned()
 }
 
 /// JS `String(value)` for the scalar JSON values the response mappers see.

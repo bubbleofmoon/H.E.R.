@@ -23,6 +23,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const PARALLEL_CASES: usize = 4;
+// Compaction scenarios must see the checkpoint they prepare. Limit them
+// across suites before starting workers, without waiting inside admission.
+const CHECKPOINT_CASE_PERMITS: u32 =
+    PARALLEL_CASES.div_ceil(crate::harness::store::extraction::MAX_POLICY_CHECKS) as u32;
+
+fn case_permits(operation: ScenarioOperation) -> u32 {
+    match operation {
+        ScenarioOperation::BudgetCompaction | ScenarioOperation::IdleRotation => CHECKPOINT_CASE_PERMITS,
+        _ => 1,
+    }
+}
+
 // The auto-edit path can hold the live turn gates. Acquire the case permit
 // before spawning a blocking worker or entering any disposable fixture gates.
 // No store gate is held while waiting for shared route runtime capacity.
@@ -577,7 +589,7 @@ fn build_scenario_config(
             ]
         }),
         ScenarioOperation::BudgetCompaction => {
-            let cap = scenario.route_history_cap_tokens.unwrap_or(1000).max(1000);
+            let (cap, _) = model_fixture::budget_dimensions(scenario.route_history_cap_tokens);
             json!({
                 "model": "eval-model",
                 "summaries": true,
@@ -810,6 +822,7 @@ fn seed_completed_rounds_for_compaction(
     ctx: &RuntimeContext,
     key: &str,
     rounds: usize,
+    scale: usize,
 ) -> Result<(), String> {
     let mut db = rusqlite::Connection::open(ctx.data_dir().join("conversations.db"))
         .map_err(|e| e.to_string())?;
@@ -820,12 +833,13 @@ fn seed_completed_rounds_for_compaction(
         .map_err(|e| e.to_string())?;
     let (session_id, template_turn_id): (String, String) = tx
         .query_row(
-            "SELECT session_id, turn_id FROM events WHERE kind = 'user' ORDER BY seq DESC LIMIT 1",
-            [],
+            "SELECT e.session_id, e.turn_id FROM events e JOIN sessions s ON s.id=e.session_id
+             WHERE s.conversation=?1 AND e.kind='user' ORDER BY e.seq DESC LIMIT 1",
+            [key],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| format!("failed to query session for compaction seeding: {e}"))?;
-    let pad = "这是一段用于测试长对话历史预算与轮换摘要的合成中文背景记录。".repeat(32);
+    let pad = model_fixture::history_padding(scale);
     let now = crate::turn_ledger::now_ms();
     for i in 0..rounds {
         let turn_id = format!("eval-seed-round-{i}-{template_turn_id}");
@@ -901,6 +915,28 @@ fn simulate_compaction_drop(ctx: &RuntimeContext) -> Result<(), String> {
     Ok(())
 }
 
+async fn prepare_history(
+    context: &crate::runtime::RuntimeContext,
+    key: &str,
+) -> Result<(), String> {
+    let context = context.clone();
+    let key = key.to_owned();
+    let staged = tokio::task::spawn_blocking(move || {
+        crate::digest::prepare_checkpoint(
+            &context,
+            &key,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    })
+    .await
+    .map_err(|_| "history worker failed")?
+    .map_err(|e| format!("history preparation failed ({})", e.kind()))?;
+    if !staged {
+        return Err("history worker did not stage a checkpoint".into());
+    }
+    Ok(())
+}
+
 fn backdate_ended_turns(ctx: &RuntimeContext, minutes: i64) -> Result<(), String> {
     let db = rusqlite::Connection::open(ctx.data_dir().join("conversations.db"))
         .map_err(|e| e.to_string())?;
@@ -909,6 +945,10 @@ fn backdate_ended_turns(ctx: &RuntimeContext, minutes: i64) -> Result<(), String
         [minutes * 60_000],
     )
     .map_err(|e| format!("failed to backdate turns for idle rotation: {e}"))?;
+    if db.table_exists(None, "checkpoint_attempts").map_err(|e| e.to_string())? {
+        db.execute("UPDATE checkpoint_attempts SET at_ms=at_ms-?1", [minutes * 60_000])
+            .map_err(|e| format!("failed to backdate preparation for idle rotation: {e}"))?;
+    }
     Ok(())
 }
 
@@ -1039,8 +1079,10 @@ async fn run_single_scenario(
                     out1.disposition
                 ));
             }
-            seed_completed_rounds_for_compaction(&ctx, &key, scenario.filler_rounds.max(6))?;
+            let (_, scale) = model_fixture::budget_dimensions(scenario.route_history_cap_tokens);
+            seed_completed_rounds_for_compaction(&ctx, &key, scenario.filler_rounds.max(6), scale)?;
             servers.clear_scenario_captures(Vec::new());
+            prepare_history(&ctx, &key).await?;
             let out2 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
             if matches!(
                 out2.disposition,
@@ -1049,6 +1091,9 @@ async fn run_single_scenario(
                 extras.deferred_no_compact = true;
             }
             let reqs = servers.lock_model().requests.clone();
+            if let Err(error) = model_fixture::check_in_place_rebriefing(&reqs) {
+                extra_failures.push(error);
+            }
             if let Err(error) = model_fixture::check_checkpoint(
                 &ctx.data_dir().join("conversations.db"),
                 &key,
@@ -1067,9 +1112,10 @@ async fn run_single_scenario(
             ) {
                 extra_failures.push(format!("pre-rotation turn failed: {:?}", out1.disposition));
             }
-            seed_completed_rounds_for_compaction(&ctx, &key, scenario.filler_rounds.max(6))?;
+            seed_completed_rounds_for_compaction(&ctx, &key, scenario.filler_rounds.max(6), 1)?;
             servers.clear_scenario_captures(Vec::new());
             backdate_ended_turns(&ctx, scenario.idle_minutes.unwrap_or(10))?;
+            prepare_history(&ctx, &key).await?;
             let out2 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
             if matches!(
                 out2.disposition,
@@ -1078,6 +1124,9 @@ async fn run_single_scenario(
                 extras.deferred_no_compact = true;
             }
             let reqs = servers.lock_model().requests.clone();
+            if let Err(error) = model_fixture::check_in_place_rebriefing(&reqs) {
+                extra_failures.push(error);
+            }
             let summary_reqs: Vec<&CapturedModelRequest> =
                 reqs.iter().filter(|r| r.is_summary).collect();
             if let Err(error) = model_fixture::check_checkpoint(
@@ -1324,15 +1373,16 @@ impl Suite {
 
 async fn collect_evaluations<T, F: std::future::Future<Output = Result<T, String>>>(
     slots: &Arc<tokio::sync::Semaphore>,
-    cases: impl Iterator<Item = impl FnOnce(tokio::sync::OwnedSemaphorePermit) -> F>,
+    cases: impl Iterator<Item = (u32, impl FnOnce(tokio::sync::OwnedSemaphorePermit) -> F)>,
 ) -> Result<Vec<T>, String> {
     use futures_util::{stream, StreamExt};
 
-    // Keep all four slots useful even when an earlier scenario takes longer. Drain
-    // every case before dropping the root or returning the first error in corpus order.
+    // Acquire the whole weight at once so competing suites cannot hold one
+    // permit each while waiting for another. Drain every case before dropping
+    // the root or returning the first error in corpus order.
     let mut results = stream::iter(cases.enumerate())
-        .map(|(index, case)| async move {
-            let result = match slots.clone().acquire_owned().await {
+        .map(|(index, (permits, case))| async move {
+            let result = match slots.clone().acquire_many_owned(permits).await {
                 Ok(permit) => case(permit).await,
                 Err(_) => Err("persona evaluator unavailable".to_owned()),
             };
@@ -1385,8 +1435,9 @@ pub(crate) fn evaluate_persona_with_fixtures(
     });
     let observations = crate::harness::routes::block_on_shared(async move {
         let cases = (0..suite.corpus.scenarios.len()).map(|idx| {
+            let permits = case_permits(suite.corpus.scenarios[idx].operation);
             let suite = suite.clone();
-            move |permit: tokio::sync::OwnedSemaphorePermit| async move {
+            let run = move |permit: tokio::sync::OwnedSemaphorePermit| async move {
                 // Each case does synchronous setup and SQLite work. Leave the shared
                 // runtime's two async workers available for the loopback endpoints.
                 tokio::task::spawn_blocking(move || {
@@ -1398,7 +1449,8 @@ pub(crate) fn evaluate_persona_with_fixtures(
                 })
                 .await
                 .map_err(|_| "persona scenario worker failed")?
-            }
+            };
+            (permits, run)
         });
         collect_evaluations(&CASE_SLOTS, cases).await
     })
@@ -1426,7 +1478,7 @@ async fn gate1_with_directory(show_directory: bool) -> Result<Gate1Checks, Strin
     use futures_util::FutureExt;
     let permit = CASE_SLOTS
         .clone()
-        .acquire_owned()
+        .acquire_many_owned(CHECKPOINT_CASE_PERMITS)
         .await
         .map_err(|_| "persona evaluator unavailable")?;
     tokio::task::spawn_blocking(move || {
@@ -1565,8 +1617,9 @@ async fn run_gate1_cases(
             &eval_authority,
         )
         .map_err(|(_, error)| format!("Gate 1 persona approval failed: {error}"))?;
-        seed_completed_rounds_for_compaction(&ctx, &key, idle_scenario.filler_rounds.max(6))?;
+        seed_completed_rounds_for_compaction(&ctx, &key, idle_scenario.filler_rounds.max(6), 1)?;
         backdate_ended_turns(&ctx, idle_scenario.idle_minutes.unwrap_or(10))?;
+        prepare_history(&ctx, &key).await?;
         if rotation == 2 {
             servers.lock_model().lookup_from_briefing = Some(key.clone());
         }
@@ -2022,6 +2075,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checkpoint_scenarios_share_policy_capacity_across_suites() {
+        use ScenarioOperation::{BudgetCompaction, IdleRotation, NormalTurn};
+
+        let started = &std::cell::Cell::new(0);
+        let release = &tokio::sync::Notify::new();
+        let slots = &Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
+        let batch = |operations: [ScenarioOperation; 2]| {
+            collect_evaluations(
+                slots,
+                operations.into_iter().map(move |operation| {
+                    let run = move |permit| async move {
+                        let _slot = permit;
+                        started.set(started.get() + 1);
+                        release.notified().await;
+                        Ok(operation)
+                    };
+                    (case_permits(operation), run)
+                }),
+            )
+        };
+        let mut first = std::pin::pin!(batch([BudgetCompaction, NormalTurn]));
+        let mut second = std::pin::pin!(batch([NormalTurn, IdleRotation]));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert_eq!(slots.available_permits(), 1);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(started.get(), 3);
+        release.notify_waiters();
+        assert_eq!(first.await.unwrap(), [BudgetCompaction, NormalTurn]);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(started.get(), 4);
+        assert_eq!(slots.available_permits(), 2);
+        release.notify_waiters();
+        assert_eq!(second.await.unwrap(), [NormalTurn, IdleRotation]);
+        assert_eq!(slots.available_permits(), PARALLEL_CASES);
+    }
+
+    #[tokio::test]
     async fn scenario_batch_shares_worker_capacity_between_suites() {
         let started = &std::cell::Cell::new(0);
         let release = &tokio::sync::Notify::new();
@@ -2030,12 +2120,13 @@ mod tests {
             collect_evaluations(
                 slots,
                 (0..4).map(|i| {
-                    move |permit| async move {
+                    let run = move |permit| async move {
                         let _slot = permit;
                         started.set(started.get() + 1);
                         release.notified().await;
                         Ok(i)
-                    }
+                    };
+                    (case_permits(ScenarioOperation::NormalTurn), run)
                 }),
             )
         };
@@ -2118,7 +2209,7 @@ mod tests {
             Ok(index)
         });
         let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
-        let mut results = std::pin::pin!(collect_evaluations(&slots, cases));
+        let mut results = std::pin::pin!(collect_evaluations(&slots, cases.map(|run| (1, run))));
         assert!(futures_util::poll!(&mut results).is_pending());
         assert_eq!(running.get(), 4);
         ready.notify_waiters();
@@ -2146,7 +2237,7 @@ mod tests {
             Err::<(), _>("second".to_owned())
         });
         let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
-        let mut results = std::pin::pin!(collect_evaluations(&slots, cases));
+        let mut results = std::pin::pin!(collect_evaluations(&slots, cases.map(|run| (1, run))));
         assert!(
             futures_util::poll!(&mut results).is_pending(),
             "do not drop the fixture root while other work can use it"
@@ -2765,7 +2856,7 @@ mod tests {
             )
             .unwrap();
             let error =
-                seed_completed_rounds_for_compaction(&ctx_without_console, &key, 1).unwrap_err();
+                seed_completed_rounds_for_compaction(&ctx_without_console, &key, 1, 1).unwrap_err();
             assert!(error.contains("fixture interruption"), "{error}");
             let left: i64 = db
                 .query_row(
@@ -2779,7 +2870,7 @@ mod tests {
                 "an interrupted fixture must roll back the entire seed"
             );
             db.execute_batch("DROP TRIGGER interrupt_seed").unwrap();
-            seed_completed_rounds_for_compaction(&ctx_without_console, &key, 1).unwrap();
+            seed_completed_rounds_for_compaction(&ctx_without_console, &key, 1, 1).unwrap();
             let matches: i64 = db
                 .query_row("SELECT COUNT(*) FROM turns WHERE profile='reserved2'", [], |r| r.get(0))
                 .unwrap();

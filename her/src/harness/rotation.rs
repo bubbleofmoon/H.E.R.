@@ -1,7 +1,7 @@
 //! The idle rotation rule for harness conversations (`docs/agents/prompts-modes.md` "Harness idle rotation"): when
 //! a sleeping harness session becomes due, read from its last model request and the route's own cache life and cap.
 //! DSH's settings (`dsh.cacheTtlMinutes`, `dsh.rotation.caps`) and DSH's provider defaults never apply here.
-//! `harness/handover.rs` calls it when a turn is admitted.
+//! Background checkpoint preparation checks it without blocking admission.
 
 use serde_json::Value;
 

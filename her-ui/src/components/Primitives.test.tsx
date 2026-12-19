@@ -236,7 +236,7 @@ describe('ConfirmModal', () => {
 });
 
 const ToastProbe: React.FC = () => {
-  const { pushToast, setDirtyEntry } = useConsole();
+  const { pushToast, setDirtyEntry, setInspector } = useConsole();
   return (
     <div>
       <button type="button" onClick={() => pushToast('普通消息', 'info')}>
@@ -267,6 +267,12 @@ const ToastProbe: React.FC = () => {
       </button>
       <button type="button" onClick={() => setDirtyEntry(null)}>
         clear-dirty
+      </button>
+      <button type="button" onClick={() => setInspector({ kind: 'conversation', id: 'fixture' })}>
+        open-inspector
+      </button>
+      <button type="button" onClick={() => setInspector(null)}>
+        close-inspector
       </button>
       <ToastHost />
     </div>
@@ -313,6 +319,28 @@ describe('ToastHost', () => {
     expect(host?.className).toContain('bottom-4');
   });
 
+  it('keeps a success notification clear of the inspector footer until the drawer closes', async () => {
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ToastProbe />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'open-inspector' }).click();
+      screen.getByRole('button', { name: 'push-success' }).click();
+    });
+    const host = screen.getByText('保存成功').closest('[aria-live="polite"]');
+    expect(host?.className).toContain('bottom-16');
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'close-inspector' }).click();
+    });
+    expect(host?.className).toContain('bottom-4');
+  });
+
   it('gives danger toasts role="alert" and non-danger toasts role="status" with semantic icon, message, and dismiss IconButton', async () => {
     await act(async () => {
       render(
@@ -348,6 +376,21 @@ describe('ToastHost', () => {
     const host = dangerToast.closest('[aria-live="polite"]');
     expect(host?.className).toContain('z-toast');
     expect(host?.className).not.toMatch(/\bz-\d+/);
+  });
+
+  it('keeps same-tick notifications independent when one is dismissed', async () => {
+    await act(async () => {
+      render(<ConsoleProvider><ToastProbe /></ConsoleProvider>);
+    });
+    vi.spyOn(Math, 'random').mockReturnValue(0.25);
+    act(() => {
+      screen.getByRole('button', { name: 'push-info' }).click();
+      screen.getByRole('button', { name: 'push-warn' }).click();
+    });
+    expect(screen.getAllByRole('button', { name: '关闭通知' })).toHaveLength(2);
+    fireEvent.click(screen.getAllByRole('button', { name: '关闭通知' })[0]);
+    expect(screen.queryByText('普通消息')).toBeNull();
+    expect(screen.getByText('注意警告')).toBeInTheDocument();
   });
 
   it('auto-dismisses info/success at 4500ms and warn/danger/undo at 8000ms', async () => {
@@ -584,15 +627,15 @@ describe('SettingField label association, inline validation, and default preview
 
   it('shows inline validation alert with aria-invalid="true" immediately on invalid edits across kinds and preserves raw numeric input', () => {
     const intSetting = makeSettingItem({
-      key: 'harness.maxSteps',
-      label: '最大步数',
-      kind: { type: 'integer', min: 1, max: 64 },
+      key: 'socialV2.sticker.promptMaxStickers',
+      label: '提示词表情包上限',
+      kind: { type: 'integer', min: 1, max: 30 },
       value: 8,
       default: 8,
     });
     const { rerender } = render(<StatefulSettingField setting={intSetting} />);
 
-    const numInput = screen.getByLabelText('最大步数') as HTMLInputElement;
+    const numInput = screen.getByLabelText('提示词表情包上限') as HTMLInputElement;
     expect(numInput).not.toHaveAttribute('aria-invalid');
     expect(screen.queryByRole('alert')).toBeNull();
 
@@ -696,9 +739,9 @@ describe('SettingField label association, inline validation, and default preview
     const { rerender } = render(
       <SettingField
         setting={makeSettingItem({
-          key: 'harness.maxSteps',
-          label: '最大步数',
-          kind: { type: 'integer', min: 1, max: 64 },
+          key: 'socialV2.sticker.promptMaxStickers',
+          label: '提示词表情包上限',
+          kind: { type: 'integer', min: 1, max: 30 },
           value: 16,
           default: 8,
         })}

@@ -67,20 +67,25 @@ pub(super) fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
 /// (400); then, under the configuration gate, a conversation that is not admitted (409) and a refused value (400).
 fn write(caller: AdminCaller<'_>, body: &str, reset: bool) -> Result<Value, (u16, String)> {
     let context = caller.context();
-    let allowed: &[&str] = if reset { &["conversation", "setting"] } else { &["conversation", "setting", "value"] };
+    let allowed: &[&str] = if reset {
+        &["conversation", "setting", "expectedRevision"]
+    } else {
+        &["conversation", "setting", "value", "expectedRevision"]
+    };
     let fields = body_fields(body, allowed)?;
     let conversation = conversation_field(&fields)?;
     let setting = setting_field(&fields)?;
     crate::settings::find_conversation(setting).ok_or((400, "unknown setting".to_string()))?;
     let value = if reset { None } else { Some(fields.get("value").ok_or((400, "value is required".to_string()))?) };
+    let expected = super::expected_revision(&fields)?;
     let _gate = caller.gate()?;
     if !crate::settings::conversation_admitted(&loaded_config(context)?, &conversation) {
         return Err((409, NOT_ADMITTED_ERROR.to_string()));
     }
-    let applied = match value {
-        Some(value) => crate::settings::apply_conversation(context, &conversation, setting, value, "administrator", "console")?,
-        None => crate::settings::reset_conversation(context, &conversation, setting, "administrator")?,
-    };
+    let applied = crate::settings::edit_conversation(
+        context, &conversation, setting, value, "administrator",
+        if reset { "reset" } else { "console" }, expected,
+    )?;
     Ok(conversation_reply(&conversation, setting, applied))
 }
 

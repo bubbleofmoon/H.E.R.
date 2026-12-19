@@ -658,17 +658,23 @@ mod tests {
         assert_ne!(bare_one, bare_other);
 
         let r1 = RouteSpec {
+            protocol: Default::default(),
+            search: None,
             id: "r1".into(),
             model: "fast-model".into(),
             effort: None,
+            max_input_tokens: None,
             max_output_tokens: 1024,
             retry_429: true,
             pool: Some("shared-upstream".into()),
         };
         let r2 = RouteSpec {
+            protocol: Default::default(),
+            search: None,
             id: "r2".into(),
             model: "reasoning-model".into(),
             effort: Some("high".into()),
+            max_input_tokens: None,
             max_output_tokens: 4096,
             retry_429: true,
             pool: Some("SHARED-UPSTREAM".into()),
@@ -804,17 +810,23 @@ mod tests {
         });
         let fixture = Fixture::new("qb-shared-and-cap", cfg.clone());
         let r1 = RouteSpec {
+            protocol: Default::default(),
+            search: None,
             id: "r1".into(),
             model: "openai/gpt-4o-mini".into(),
             effort: None,
+            max_input_tokens: None,
             max_output_tokens: 4096,
             retry_429: true,
             pool: None,
         };
         let r2 = RouteSpec {
+            protocol: Default::default(),
+            search: None,
             id: "r2".into(),
             model: "openai/o3-mini".into(),
             effort: None,
+            max_input_tokens: None,
             max_output_tokens: 4096,
             retry_429: true,
             pool: None,

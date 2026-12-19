@@ -45,9 +45,12 @@ _Avoid_: long-msg image, text-to-image, bubble burst
 **Session generation (会话代次)**:
 The span of a Session that shares a Briefing and confirmed recall IDs. A new token epoch or an active persona change starts a new generation with a full Briefing. In-place Checkpoints retain the generation and confirmed recall IDs, even when replay requires a fresh full Briefing.
 
+**Replay base (回放基础)**:
+The full Briefing and visible earlier context needed to interpret a Wake delta.
+
 **Session rotation (会话轮换)**:
-An in-place handover triggered by the route’s idle and input limits. A Checkpoint carries the summary and preserves the newest rounds. Budget pressure can trigger a separate Checkpoint.
-_Avoid_: reset, idle compaction, autocompact
+An in-place handover triggered by the route’s idle and input limits. A Checkpoint carries the summary and preserves the newest rounds. Budget pressure can trigger a separate Checkpoint. It preserves the session identity and the original conversation evidence.
+_Avoid_: reset, Clear, idle compaction, autocompact
 
 **Cache life (缓存寿命)**:
 How long a model provider keeps a session's prompt cached between calls; a call after a longer gap pays full price for the whole context.
@@ -140,8 +143,14 @@ What one participation mode, or one harness job such as the digest, may do: the 
 _Avoid_: preset, tool whitelist, tool guard
 
 **Model route (模型路由, `harness::routes`)**:
-One way the harness reaches a model: a route id, the relay model it asks, its reasoning effort, its output limit and whether it retries a rate-limited request. The global model route list defines the ordered routes available to each conversation's candidate chain; when one fails, the next takes over.
+Each route names a model and selects its protocol, search mode, reasoning effort, output limit and rate-limit retry policy. A conversation can fail over to the next route in its approved order.
 _Avoid_: provider, backend (a CLI route)
+
+**Native search (原生搜索)**:
+The model provider can choose and run a search within an authorized request. HER records the operations and sources the provider reports.
+
+**Managed search (受控搜索)**:
+The model proposes a query through a HER function. HER checks the query and grants before sending it to an approved search provider.
 
 **Usage fact (用量记录, `harness::usage`)**:
 One token-ledger sample for one model request the harness route module sent: the conversation, the route and model, the request's place in its turn and the tokens its response reported. Historic pre-retirement DSH attribution reads legacy `token-usage.jsonl` samples alongside it.
@@ -156,12 +165,14 @@ A bounded pause on opportunistic and proactive wakes—with stretched sleep inte
 _Avoid_: global pause, rate freeze
 
 **History budget (历史预算, `harness::budget`)**:
-The share of a model route's context window one harness request may fill. Past it the oldest whole rounds of the conversation's history (a round is one completed turn) are left out or summarised; the current turn never is.
+The estimated request threshold for retaining history. It uses the configured share of the current model route's context window. Older complete rounds may be omitted or summarized. The current turn stays intact.
 _Avoid_: context limit, compaction
 
 **Checkpoint (检查点, `harness::handover`)**:
-A durable mark in a harness session's history: a summary of the older rounds and where the rounds kept verbatim begin. Later turns replay the newest checkpoint and the rounds after it; the stored facts never change.
-_Avoid_: compaction, autocompact, snapshot
+A summary accepted for a continuous prefix of completed rounds. The Harness replays that summary and later rounds without rewriting the stored messages.
+
+**Checkpoint candidate (检查点候选)**:
+A prepared continuation awaiting validation at admission. Preparation alone leaves replay unchanged.
 
 **Verbatim log (原文记录)**:
 The local record of messages admitted from one QQ conversation and HER’s confirmed replies there. The bridge assigns a permanent sequence number within that conversation. A session reset or rotation keeps the log. Retention and an administrator’s explicit clear determine which messages can still be read.
@@ -271,7 +282,10 @@ A memory's provenance: a fact is something a person actually said or did, linked
 _Avoid_: truth, belief, derived memory
 
 **Digest (记忆整理)**:
-The run that reads a conversation's stored messages since its cursor, asks a model what is worth remembering and stores the answer as inferences whose provenance is the conversation and message range; the nightly job, the backlog check and idle rotation all use it.
+A review of eligible conversation evidence that can propose inferences, dated events and Impression card updates. Digest can share a request with a Checkpoint while committing its own results.
+
+**Digest coverage (整理覆盖范围)**:
+Original messages examined by Digest with a confirmed outcome. An explicit decision to keep nothing counts. A skipped or unavailable message has a separate reason.
 
 **Checking digest (核对整理)**:
 The digest pass that first re-checks card lines and inferences against the messages they cite and supersedes those no longer supported, then rebuilds cards within their size cap; it runs where conversations changed.

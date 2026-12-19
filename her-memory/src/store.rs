@@ -5,6 +5,9 @@ use serde_json::Value;
 
 use super::{Hit, MemoryInput, Provenance, UpsertOutcome};
 
+#[path = "coverage.rs"]
+pub(super) mod coverage;
+
 pub struct MemoryStore {
     conn: Connection,
     owner: Option<String>,
@@ -1131,6 +1134,26 @@ impl Reader<'_> {
         Ok(hits)
     }
 
+    /// Apply the explicit search ranking and scope without updating hit accounting.
+    pub fn search_read_only(
+        &self,
+        query: &str,
+        kinds: &[String],
+        limit: usize,
+    ) -> rusqlite::Result<Vec<Hit>> {
+        let mut hits = super::search_with(
+            self.conn,
+            &self.key,
+            self.is_owner,
+            query,
+            kinds,
+            limit,
+            false,
+        )?;
+        self.attach_provenance(&mut hits)?;
+        Ok(hits)
+    }
+
     /// Revalidate visibility and expiration for `ids` preserving order, without counting hits.
     pub fn visible_hits_by_ids(&self, ids: &[i64], now_ms: i64) -> rusqlite::Result<Vec<Hit>> {
         self.visible_hits_by_ids_within(ids, now_ms, None)
@@ -1496,6 +1519,33 @@ impl Reader<'_> {
         events: &[NewDatedEvent<'_>],
         superseded_memories: &[DigestMemorySupersession],
     ) -> rusqlite::Result<Option<Vec<UpsertOutcome>>> {
+        self.write_covered_digest(
+            space,
+            expected,
+            through,
+            replies,
+            memories,
+            cards,
+            events,
+            superseded_memories,
+            None,
+        )
+    }
+
+    /// All results and receipts are committed together or not at all.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_covered_digest(
+        &self,
+        space: &str,
+        expected: i64,
+        through: i64,
+        replies: (i64, i64),
+        memories: &[NewMemory<'_>],
+        cards: &[DigestCardWrite<'_>],
+        events: &[NewDatedEvent<'_>],
+        superseded_memories: &[DigestMemorySupersession],
+        coverage: Option<&crate::DigestCoverage<'_>>,
+    ) -> rusqlite::Result<Option<Vec<UpsertOutcome>>> {
         super::atomic(self.conn, |conn| {
             use rusqlite::OptionalExtension;
             let current: Option<i64> = conn
@@ -1507,6 +1557,11 @@ impl Reader<'_> {
                 .optional()?;
             if current.unwrap_or(0) != expected {
                 return Ok(None);
+            }
+            if let Some(receipts) = coverage {
+                if !self.record_coverage(space, receipts)? {
+                    return Ok(None);
+                }
             }
             let mut written = Vec::with_capacity(memories.len());
             for memory in memories {
@@ -1572,7 +1627,7 @@ impl Reader<'_> {
                 write_card_version_tx(conn, card)?;
             }
             for event in events {
-                write_dated_event_tx(conn, &self.key, event)?;
+                write_dated_event_tx(conn, &self.key, event, coverage.is_some())?;
             }
             conn.execute("INSERT INTO digest_cursor(conversation,space,through_seq,updated_at,replies_ms,replies_seq,failed_at) VALUES(?1,?2,?3,?4,?5,?6,0)
                 ON CONFLICT(conversation,space) DO UPDATE SET through_seq=excluded.through_seq, updated_at=excluded.updated_at,
@@ -1585,7 +1640,7 @@ impl Reader<'_> {
     /// Record one dated event in this conversation (`occurred_at` kept strictly separate from `saved_at`).
     pub fn write_dated_event(&self, event: &NewDatedEvent<'_>) -> rusqlite::Result<i64> {
         super::atomic(self.conn, |conn| {
-            write_dated_event_tx(conn, &self.key, event)
+            write_dated_event_tx(conn, &self.key, event, false)
         })
     }
 
@@ -2266,6 +2321,7 @@ fn write_dated_event_tx(
     conn: &Connection,
     conversation: &str,
     event: &NewDatedEvent<'_>,
+    covered: bool,
 ) -> rusqlite::Result<i64> {
     let scope = if conversation.starts_with("private:") {
         "private"
@@ -2277,9 +2333,9 @@ fn write_dated_event_tx(
     if let Some(existing_id) = conn
         .query_row(
             "SELECT id FROM dated_events
-             WHERE conversation=?1 AND occurred_at=?2 AND summary=?3 AND source_kind=?4 AND superseded_by IS NULL
+             WHERE NOT ?5 AND conversation=?1 AND occurred_at=?2 AND summary=?3 AND source_kind=?4 AND superseded_by IS NULL
              ORDER BY id ASC LIMIT 1",
-            params![conversation, occurred_at, summary, event.source_kind],
+            params![conversation, occurred_at, summary, event.source_kind, covered],
             |r| r.get::<_, i64>(0),
         )
         .optional()?
@@ -3617,6 +3673,23 @@ mod tests {
             .unwrap();
         assert_eq!(after_reject.card.active_version, Some(2));
         assert_eq!(after_reject.card.pending_version, None);
+    }
+
+    #[test]
+    fn digest_releases_only_proven_unsent_reservations() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), None).unwrap();
+        let day = "a";
+        assert!(store.reserve_digest(day, "sent", 40, 100).unwrap());
+        assert!(store.reserve_digest(day, "withheld", 60, 100).unwrap());
+        assert!(!store.reserve_digest(day, "blocked", 1, 100).unwrap());
+        store.release_digest(day, "withheld").unwrap();
+        assert!(store.reserve_digest(day, "replacement", 60, 100).unwrap());
+        store.settle_digest(day, "sent", 20).unwrap();
+        store.release_digest(day, "sent").unwrap();
+        assert_eq!(store.digest_token_usage(day).unwrap(), 20);
+        assert!(!store.reserve_digest(day, "over", 21, 100).unwrap());
+        assert!(store.reserve_digest(day, "remaining", 20, 100).unwrap());
     }
 
     #[test]

@@ -7,6 +7,9 @@ use std::pin::Pin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[path = "protocol_tests.rs"]
+mod protocol;
+
 const CHUNK: &str = "chat.completion.chunk";
 
 /// An HTTP 200 server-sent event stream of `chunks`.
@@ -113,36 +116,66 @@ impl Drop for Rig {
 }
 
 /// Expire the effective cap after the first request reaches the model, with no pipeline poll.
-async fn reserved2_response_after_cap(response: String, recall: bool) -> (Rig, Result<String, String>) {
-    let mut rig = rig("reserved2-response-after-cap", json!({"model":"fake","summaries":false}), None).await;
+async fn reserved2_response_after_cap(
+    response: String,
+    recall: bool,
+) -> (Rig, Result<String, String>) {
+    reserved2_cap_fixture(response, recall, false).await
+}
+
+async fn reserved2_cap_fixture(
+    response: String,
+    recall: bool,
+    expire_during_receipt: bool,
+) -> (Rig, Result<String, String>) {
+    let mut rig = rig(
+        "reserved2-response-after-cap",
+        json!({"model":"fake","summaries":false}),
+        None,
+    )
+    .await;
     let key = "private:8808";
     rig.cfg["allow"] = json!({"private":[8808]});
-    rig.context.write_atomic(RuntimeArea::Config, "config.json", rig.cfg.to_string().as_bytes()).unwrap();
-    rig.context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved2"}"#).unwrap();
+    rig.context
+        .write_atomic(
+            RuntimeArea::Config,
+            "config.json",
+            rig.cfg.to_string().as_bytes(),
+        )
+        .unwrap();
+    rig.context
+        .write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved2"}"#)
+        .unwrap();
     let began = crate::turn_ledger::now_ms();
     let budget = crate::pipeline::Reserved2Budget {
-        deadline: began - 1, cap_ms: 60_000, ceiling: began + 120_000, began,
+        deadline: began - 1,
+        cap_ms: 60_000,
+        ceiling: began + 120_000,
+        began,
     };
     crate::conversation_state::update_raw(&rig.context, |state| {
         state["conversations"][key]["engagedAt"] = json!(began);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let recalled = if recall {
         let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
-        vec![store
-            .for_reader(key)
-            .write(&crate::memory::NewMemory {
-                owner_type: "session",
-                scope: Some("private"),
-                kind: "fact",
-                subject: None,
-                content: "recalled fixture memory",
-                tags: None,
-                source: "fixture",
-                importance: 0.5,
-            })
-            .unwrap()
-            .id]
+        vec![
+            store
+                .for_reader(key)
+                .write(&crate::memory::NewMemory {
+                    owner_type: "session",
+                    scope: Some("private"),
+                    kind: "fact",
+                    subject: None,
+                    content: "recalled fixture memory",
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.5,
+                })
+                .unwrap()
+                .id,
+        ]
     } else {
         Vec::new()
     };
@@ -151,27 +184,263 @@ async fn reserved2_response_after_cap(response: String, recall: bool) -> (Rig, R
     let server = async move {
         let (mut socket, _) = model.accept().await.unwrap();
         assert_eq!(read_body(&mut socket).await["stream"], true);
-        // Returning to observation removes the extension. The dispatch deadline is already past.
-        crate::conversation_state::update_raw(&context, |state| {
-            state["conversations"][key]["engagedAt"] = json!(0);
-            Ok(())
-        }).unwrap();
+        if !expire_during_receipt {
+            // Returning to observation removes the extension before arrival.
+            crate::conversation_state::update_raw(&context, |state| {
+                state["conversations"][key]["engagedAt"] = json!(0);
+                Ok(())
+            })
+            .unwrap();
+        }
         socket.write_all(response.as_bytes()).await.unwrap();
         socket.shutdown().await.unwrap();
     };
     let harness = Harness::open(&rig.context).unwrap();
-    let mut turn = harness.admit_with_delivery(TurnRequest {
-        id: "reserved2-cap-boundary".into(), conversation: key.into(), generation: rig.generation.clone(),
-        prompt: if recall { "fixture wake with recalled fixture memory" } else { "fixture wake" }.into(),
-        media: Vec::new(), profile: "reserved2".into(),
-        route: ModelRoute::for_conversation(&rig.context, &rig.cfg, key).unwrap(),
-        deadline: Duration::from_secs(10),
-        tools: Tools::capture(&rig.context, &rig.cfg, crate::config::Mode::Mimic, key, &rig.generation).unwrap(),
-        limits: rig.limits(),
-    }, TurnDelivery { reserved2_budget: Some(budget), recalled, ..Default::default() }).unwrap();
-    let (_, result) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, turn.wait()) })
-        .await.unwrap();
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(began));
+    if expire_during_receipt {
+        let clock = clock.clone();
+        BEFORE_MODEL_RECEIPT.set(Some(Box::new(move || {
+            clock.store(began + 121_000, std::sync::atomic::Ordering::Release);
+        })));
+    }
+    let mut turn = harness
+        .admit_with_delivery(
+            TurnRequest {
+                id: "reserved2-cap-boundary".into(),
+                conversation: key.into(),
+                generation: rig.generation.clone(),
+                prompt: if recall {
+                    "fixture wake with recalled fixture memory"
+                } else {
+                    "fixture wake"
+                }
+                .into(),
+                media: Vec::new(),
+                profile: "reserved2".into(),
+                route: ModelRoute::for_conversation(&rig.context, &rig.cfg, key).unwrap(),
+                deadline: Duration::from_secs(10),
+                tools: Tools::capture(
+                    &rig.context,
+                    &rig.cfg,
+                    crate::config::Mode::Mimic,
+                    key,
+                    &rig.generation,
+                )
+                .unwrap(),
+                limits: rig.limits(),
+            },
+            TurnDelivery {
+                reserved2_budget: Some(budget),
+                cap_clock: Some(clock),
+                recalled,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server, turn.wait())
+    })
+    .await
+    .unwrap();
     (rig, result)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn deadline_mimic_preserves_a_terminal_answer_received_before_the_cap() {
+    let (fixture, result) = reserved2_cap_fixture(text("timely"), false, true).await;
+    assert!(BEFORE_MODEL_RECEIPT.take().is_none());
+    assert_eq!(result, Ok("timely".into()));
+    assert!(
+        matches!(Harness::open(&fixture.context).unwrap().status("reserved2-cap-boundary").unwrap(),
+        Some(Status::Completed(text)) if text == "timely")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn submission_view_elapsed_bounds_and_cancellation_are_distinct() {
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    #[derive(Clone, Copy)]
+    enum Boundary {
+        ViewOnly,
+        HardTurn,
+        CancelledHardTurn,
+        LiveCap,
+        CancelledCapacity,
+    }
+
+    let mut outcomes = Vec::new();
+    for boundary in [
+        Boundary::ViewOnly,
+        Boundary::HardTurn,
+        Boundary::CancelledHardTurn,
+        Boundary::LiveCap,
+        Boundary::CancelledCapacity,
+    ] {
+        let mut fixture = rig(
+            "submission-view-deadline",
+            json!({"model":"fake","summaries":false}),
+            None,
+        )
+        .await;
+        let key = "private:8808";
+        let id = "expired-submission-view";
+        fixture.cfg["allow"] = json!({"private":[8808]});
+        fixture
+            .context
+            .write_atomic(
+                RuntimeArea::Config,
+                "config.json",
+                fixture.cfg.to_string().as_bytes(),
+            )
+            .unwrap();
+        fixture
+            .context
+            .write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"mimic"}"#)
+            .unwrap();
+        let began = crate::turn_ledger::now_ms();
+        let limit = Duration::from_secs(6);
+        let cap_ms = if matches!(boundary, Boundary::LiveCap) {
+            1_000
+        } else {
+            6_000
+        };
+        let budget = crate::pipeline::Reserved2Budget {
+            began,
+            deadline: began + cap_ms,
+            cap_ms,
+            ceiling: began + 6_000,
+        };
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(began));
+        let harness = Harness::open(&fixture.context).unwrap();
+        let earliest_turn_end = Instant::now() + limit;
+        let mut turn = harness
+            .admit_with_delivery(
+                TurnRequest {
+                    id: id.into(),
+                    conversation: key.into(),
+                    generation: fixture.generation.clone(),
+                    prompt: "current wake".into(),
+                    media: Vec::new(),
+                    profile: MIMIC_PROFILE.into(),
+                    route: ModelRoute::for_conversation(&fixture.context, &fixture.cfg, key)
+                        .unwrap(),
+                    deadline: limit,
+                    tools: Tools::capture(
+                        &fixture.context,
+                        &fixture.cfg,
+                        crate::config::Mode::Mimic,
+                        key,
+                        &fixture.generation,
+                    )
+                    .unwrap(),
+                    limits: fixture.limits(),
+                },
+                TurnDelivery {
+                    reserved2_budget: Some(budget),
+                    // Keep the dynamic cap independent of the captured wall deadline.
+                    cap_clock: Some(clock.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Admission has already captured its clock. The upper bound guarantees
+        // the original turn deadline has passed even if local setup took time.
+        let turn_bound = Instant::now() + limit;
+        let cancel = turn.cancel.clone();
+        let (_release, hold) = mpsc::channel::<()>();
+        let (entered, observed) = mpsc::channel();
+        if matches!(boundary, Boundary::CancelledCapacity) {
+            // The successful submission view has already returned here. Let
+            // the same deadline expire before the endpoint binding is read.
+            BEFORE_FINAL_CAPACITY.set(Some(Box::new(move |view_deadline| {
+                entered.send(()).unwrap();
+                assert_eq!(
+                    hold.recv_timeout(view_deadline.saturating_duration_since(Instant::now())),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                assert!(Instant::now() < earliest_turn_end);
+                cancel.send_replace(true);
+            })));
+        } else {
+            AFTER_ATTEMPT_RESERVED.set(Some(Box::new(move || {
+                let mut hold = Some(hold);
+                crate::runtime::MODE_READ_TEST_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |wait| {
+                        if let Some(hold) = hold.take() {
+                            assert_eq!(wait, Duration::ZERO);
+                            entered.send(()).unwrap();
+                            let end = match boundary {
+                                Boundary::HardTurn | Boundary::CancelledHardTurn => turn_bound,
+                                _ => Instant::now() + crate::briefing::WAKE_RECALL_BUDGET,
+                            };
+                            assert_eq!(
+                                hold.recv_timeout(end.saturating_duration_since(Instant::now())),
+                                Err(mpsc::RecvTimeoutError::Timeout)
+                            );
+                            if matches!(boundary, Boundary::LiveCap) {
+                                assert!(Instant::now() < earliest_turn_end);
+                                clock.store(began + cap_ms, std::sync::atomic::Ordering::Release);
+                            }
+                            if matches!(boundary, Boundary::CancelledHardTurn) {
+                                cancel.send_replace(true);
+                            }
+                        }
+                    }));
+                });
+            })));
+        }
+
+        let result = tokio::select! {
+            result = ended(&mut turn) => result,
+            _ = fixture.model.accept() => panic!("expired authority snapshot reached the model"),
+        };
+        crate::runtime::MODE_READ_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert!(AFTER_ATTEMPT_RESERVED.take().is_none());
+        assert!(BEFORE_FINAL_CAPACITY.take().is_none());
+        observed.try_recv().unwrap();
+        fixture.no_more_requests().await;
+
+        let reopened = RuntimeContext::from_root(&fixture.root).unwrap();
+        let (events, more) =
+            store::inspect_events(&reopened, id, key, 0, &Default::default()).unwrap();
+        assert!(!more);
+        let of_kind = |kind: &str| {
+            events
+                .iter()
+                .filter(|event| event["kind"] == kind)
+                .collect::<Vec<_>>()
+        };
+        let started = of_kind("model_attempt_started");
+        let withdrawn = of_kind("model_not_submitted");
+        assert_eq!(started.len(), 1);
+        assert_eq!(withdrawn.len(), 1);
+        assert_eq!(withdrawn[0]["attemptId"], started[0]["attemptId"]);
+        assert!(of_kind("model_receipt").is_empty());
+        let ended = of_kind("turn_ended");
+        assert_eq!(ended.len(), 1);
+        let terminal = &ended[0]["payload"];
+        assert_eq!(terminal["requests"], 0);
+        assert_eq!(terminal["unknownUsage"], 0);
+        assert!(terminal["lastAttemptId"].is_null());
+        outcomes.push((result, terminal["cause"].clone()));
+    }
+
+    assert_eq!(
+        outcomes,
+        [
+            (
+                Err("model view unavailable at submission (deadline)".into()),
+                json!("execution"),
+            ),
+            (Err(DEADLINE_EXCEEDED.into()), json!("deadline")),
+            (Err("回合已取消（harness）".into()), json!("cancelled")),
+            (Err(DEADLINE_EXCEEDED.into()), json!("deadline")),
+            (Err("回合已取消（harness）".into()), json!("cancelled")),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -253,6 +522,10 @@ impl Rig {
     }
 
     fn admit(&self, id: &str) -> Turn {
+        self.admit_with_media(id, Vec::new())
+    }
+
+    fn admit_with_media(&self, id: &str, media: Vec<Value>) -> Turn {
         Harness::open(&self.context)
             .unwrap()
             .admit(TurnRequest {
@@ -260,7 +533,7 @@ impl Rig {
                 conversation: "private:8808".into(),
                 generation: self.generation.clone(),
                 prompt: "reply".into(),
-                media: Vec::new(),
+                media,
                 profile: "closed-agent".into(),
                 // As the pipeline builds it (#162): every route test walks the conversation's order.
                 route: ModelRoute::for_conversation(&self.context, &self.cfg, "private:8808").unwrap(),
@@ -338,6 +611,195 @@ fn class(summary: &str) -> &'static str {
 
 fn two_routes() -> Value {
     json!({"routes":[{"id":"a","model":"model-a"},{"id":"b","model":"model-b"}]})
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn capacity_rejects_an_oversized_required_request_before_submission() {
+    // The current input is only "reply". Its required instructions and menu need
+    // more than the 100 tokens left after the per-request output reserve.
+    let rig = rig("capacity-fixed", json!({"model":"fake","contextTokens":{"fake":4_196}}), None).await;
+    let mut turn = rig.admit("capacity-fixed");
+    let result = tokio::select! {
+        result = ended(&mut turn) => result,
+        _ = rig.model.accept() => panic!("submitted an oversized request"),
+    };
+    let reason = result.unwrap_err();
+    assert_eq!(class(&reason), "capacity");
+    assert!(matches!(
+        Harness::open(&rig.context).unwrap().status("capacity-fixed").unwrap(),
+        Some(Status::Failed(stored)) if stored == reason
+    ));
+    assert!(turn.route_failures().is_empty());
+    assert_eq!(health(&rig), (states(&["fake=unknown"]), false));
+    assert!(rig.attempts().is_empty(), "a local refusal is not a submitted attempt");
+    assert!(!rig.root.join("data/token-usage-rust.jsonl").exists());
+    rig.no_more_requests().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn capacity_rechecks_destination_limits_and_endpoint_before_retry() {
+    for (update, expected) in [("narrow", Some(128)), ("expand", Some(4096)), ("shrink", None), ("endpoint", None)] {
+        let mut rig = rig("capacity-change", two_routes(), None).await;
+        let mut turn = rig.admit(update);
+        let (mut socket, _) = rig.model.accept().await.unwrap();
+        let original = read_body(&mut socket).await;
+        assert_eq!(original["max_tokens"], 4096);
+        match update {
+            "narrow" => rig.cfg["harness"]["routes"][0]["maxOutputTokens"] = json!(128),
+            "expand" => rig.cfg["harness"]["routes"][0]["maxOutputTokens"] = json!(8192),
+            "shrink" => rig.cfg["harness"]["contextTokens"] = json!({"a":1000}),
+            _ => rig.cfg["harness"]["apiBaseUrl"] = json!(format!("http://{}/changed/", rig.model.local_addr().unwrap())),
+        }
+        rig.context.write_atomic(RuntimeArea::Config, "config.json", rig.cfg.to_string().as_bytes()).unwrap();
+        socket.write_all(status(429, "retry-after-ms: 1\r\n").as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+        if let Some(max) = expected {
+            let retried = serve(rig.model.clone(), vec![text("done")]);
+            assert_eq!(ended(&mut turn).await, Ok("done".into()));
+            assert_eq!(retried.await.unwrap()[0]["max_tokens"], max, "{update}");
+        } else {
+            let reason = tokio::select! {
+                result = ended(&mut turn) => result.unwrap_err(),
+                _ = rig.model.accept() => panic!("a retry outlived its destination or input limit"),
+            };
+            if update == "shrink" {
+                assert_eq!(class(&reason), "capacity");
+            }
+            assert_eq!(rig.attempts().len(), 1);
+            assert!(turn.route_failures().is_empty());
+        }
+        rig.no_more_requests().await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn capacity_receipts_count_a_retry_and_two_actions_but_no_unchanged_recovery() {
+    let console = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let rig = rig("capacity-counts", json!({"model":"fake"}), Some(console.local_addr().unwrap().port())).await;
+    let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+    let receiver = serve(console.clone(), vec![ok.into()]);
+    let tools = sse(&[
+        json!({"id":"two","object":CHUNK,"model":"fake","choices":[{"index":0,"delta":{
+            "role":"assistant","tool_calls":[
+                {"index":0,"id":"lookup","type":"function","function":{"name":"memory_search",
+                    "arguments":json!({"directory":true,"key":"private:8808","token":""}).to_string()}},
+                {"index":1,"id":"sent","type":"function","function":{"name":"qq_send_private_message",
+                    "arguments":json!({"userId":8808,"message":"one receipt"}).to_string()}}
+            ]},"finish_reason":null}]}),
+        stop("tool_calls"),
+    ]);
+    let rejected = status_with_code(400, "", Some("context_length_exceeded"));
+    let server = serve(rig.model.clone(), vec![status(429, "retry-after-ms: 1\r\n"), tools, rejected]);
+    let mut turn = rig.admit("measured");
+    assert_eq!(class(&ended(&mut turn).await.unwrap_err()), "input-length");
+    assert!(turn.sent_tool_reply());
+    assert_eq!(receiver.await.unwrap()[0]["message"], "one receipt");
+    let bodies = server.await.unwrap();
+    assert_eq!(rig.attempts().len(), 3, "reassembly alone must not create a fourth attempt");
+    let (events, _) = store::inspect_events(&rig.context, "measured", "private:8808", 0, &crate::pricing::resolve(None)).unwrap();
+    let starts: Vec<_> = events.iter().filter(|event| event["kind"] == "model_attempt_started").collect();
+    assert_eq!(starts.len(), bodies.len());
+    for (event, body) in starts.iter().zip(&bodies) {
+        assert_eq!(event["payload"]["requestBytes"], body.to_string().len());
+        assert!(event["payload"]["estimatedInputTokens"].as_u64().unwrap() > 0);
+    }
+    let results: Vec<_> = events.iter().filter(|event| event["kind"] == "tool_result").collect();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|event| event["payload"]["state"] == "completed"));
+    assert_eq!(events.last().unwrap()["kind"], "turn_ended");
+    let end = &events.last().unwrap()["payload"];
+    assert_eq!(end["cause"], "input-length");
+    assert_eq!(end["requests"], 3);
+    assert_eq!(end["toolCalls"], 2);
+    assert_eq!(end["lastAttemptId"], starts[2]["attemptId"]);
+    assert_eq!(end["lastFact"], results[1]["seq"]);
+    assert!(end["deadlineMs"].is_number());
+    assert!(end["elapsedMs"].is_number());
+    assert!(tokio::time::timeout(Duration::from_millis(50), console.accept()).await.is_err());
+    rig.no_more_requests().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn capacity_recovers_from_a_definitive_length_rejection_only_once_across_failover() {
+    let rig = rig("capacity-recovery", two_routes(), None).await;
+    let previous = serve(rig.model.clone(), vec![text(&"earlier ".repeat(500)), text("latest correction")]);
+    for id in ["old", "correction"] {
+        assert!(ended(&mut rig.admit(id)).await.is_ok());
+    }
+    previous.await.unwrap();
+    let rejected = status_with_code(400, "", Some("context_length_exceeded"));
+    let server = serve(rig.model.clone(), vec![rejected.clone(), status(500, ""), rejected]);
+    let error = ended(&mut rig.admit("length")).await.unwrap_err();
+    assert_eq!(class(&error), "input-length");
+    let bodies = server.await.unwrap();
+    assert_eq!(models(&bodies), ["model-a", "model-a", "model-b"]);
+    assert!(bodies[0].to_string().contains("earlier "));
+    for next in &bodies[1..] {
+        assert!(next.to_string().len() < bodies[0].to_string().len());
+        assert!(!next.to_string().contains("earlier "));
+        assert!(next.to_string().contains("latest correction"));
+        assert_eq!(next["tools"], bodies[0]["tools"]);
+        assert_eq!(next["max_tokens"], bodies[0]["max_tokens"]);
+    }
+    rig.no_more_requests().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn capacity_does_not_authorize_a_smaller_retry_from_error_prose() {
+    let rig = rig("capacity-prose", json!({"model":"fake"}), None).await;
+    let seed = serve(rig.model.clone(), vec![text("disposable history")]);
+    assert!(ended(&mut rig.admit("earlier")).await.is_ok());
+    seed.await.unwrap();
+    // A free-form message that looks exactly like a local diagnostic still
+    // supplies no machine-readable provider code.
+    let body = json!({"error":{"message":"model/backend input-length (CONTEXT_LENGTH_EXCEEDED)"}}).to_string();
+    let response = format!(
+        "HTTP/1.1 400 Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let server = serve(rig.model.clone(), vec![response]);
+    let mut turn = rig.admit("untrusted");
+    server.await.unwrap();
+    let reason = tokio::select! {
+        result = ended(&mut turn) => result.unwrap_err(),
+        _ = rig.model.accept() => panic!("untrusted provider prose authorized a retry"),
+    };
+    assert_eq!(class(&reason), "backend");
+    rig.no_more_requests().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn capacity_shortens_only_the_replayed_tool_display_without_repeating_the_send() {
+    let console = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let rig = rig("capacity-tool", json!({"model":"fake"}), Some(console.local_addr().unwrap().port())).await;
+    let body = json!({"ok":true,"result":format!("report {} original-tail", "sample ".repeat(700))}).to_string();
+    let receipt = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let receiver = serve(console.clone(), vec![receipt]);
+    let rejected = status_with_code(400, "", Some("context_length_exceeded"));
+    let provider = serve(rig.model.clone(), vec![send_call("once"), text("delivered"), rejected, text("done")]);
+    assert_eq!(ended(&mut rig.admit("confirmed")).await, Ok("delivered".into()));
+    assert_eq!(ended(&mut rig.admit("review")).await, Ok("done".into()));
+    let requests = provider.await.unwrap();
+    assert_eq!(receiver.await.unwrap()[0]["message"], "once");
+    for body in &requests[1..=2] {
+        assert!(body.to_string().contains("original-tail"), "the full tool result must arrive");
+    }
+    let smaller = &requests[3];
+    assert!(smaller.to_string().len() < requests[2].to_string().len());
+    let messages = smaller["messages"].as_array().unwrap();
+    let response = messages.iter().position(|message| message["tool_call_id"] == "once")
+        .expect("a reusable call and result were discarded instead of shortening the display");
+    assert_eq!(messages[response - 1]["tool_calls"][0]["id"], "once");
+    assert!(messages[response]["content"].as_str().unwrap().contains("report"));
+    assert!(!smaller.to_string().contains("original-tail"));
+    let (events, _) = store::inspect_events(&rig.context, "confirmed", "private:8808", 0, &crate::pricing::resolve(None)).unwrap();
+    let result = events.iter().find(|e| e["kind"] == "tool_result").unwrap();
+    assert!(result["payload"]["result"].to_string().contains("original-tail"));
+    assert!(tokio::time::timeout(Duration::from_millis(50), console.accept()).await.is_err());
+    rig.no_more_requests().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -481,6 +943,11 @@ async fn harness_routes_quota_on_every_route_ends_the_turn_after_two_requests_ea
     assert!(result.as_ref().is_err_and(|reason| class(reason) == "quota"), "{result:?}");
     assert_eq!(models(&server.await.unwrap()), ["model-a", "model-a", "model-b", "model-b"]);
     let routes: Vec<String> = turn.route_failures().into_iter().map(|failure| failure.route).collect();
+    let reopened = RuntimeContext::from_root(&rig.root).unwrap();
+    let (events, _) = store::inspect_events(&reopened, "all-quota-1", "private:8808", 0, &Default::default()).unwrap();
+    let terminal = &events.last().unwrap()["payload"];
+    assert_eq!(terminal["cause"], "route-exhausted");
+    assert_eq!(terminal["providerCause"], "quota");
     assert_eq!(routes, ["a", "b"]);
     rig.no_more_requests().await;
 }
@@ -549,31 +1016,94 @@ async fn harness_routes_a_successful_send_stops_failover() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_routes_every_request_counts_against_max_steps() {
-    let chain = json!({"maxSteps":2,"routes":[{"id":"a","model":"model-a"},{"id":"b","model":"model-b"},{"id":"c","model":"model-c"}]});
-    let rig = rig("max-steps", chain, None).await;
-    let server = serve(rig.model.clone(), vec![status(500, ""), status(500, "")]);
-    assert!(ended(&mut rig.admit("max-steps-1")).await.is_err());
-    assert_eq!(models(&server.await.unwrap()), ["model-a", "model-b"], "a failover is a step");
+async fn harness_routes_retired_limits_allow_retry_and_failover_at_each_routes_output_cap() {
+    let mut chain = two_routes();
+    chain["maxSteps"] = json!(2);
+    chain["maxTokens"] = json!(30);
+    chain["routes"][0]["maxOutputTokens"] = json!(512);
+    chain["routes"][1]["maxOutputTokens"] = json!(128);
+    let rig = rig("retired-step-limit", chain, None).await;
+    let server = serve(
+        rig.model.clone(),
+        vec![empty(), status(500, ""), text("done")],
+    );
+    assert_eq!(
+        ended(&mut rig.admit("retired-step-limit")).await,
+        Ok("done".into())
+    );
+    let requests = server.await.unwrap();
+    assert_eq!(models(&requests), ["model-a", "model-a", "model-b"]);
+    assert_eq!(requests[0]["max_tokens"], 512);
+    assert_eq!(requests[1]["max_tokens"], 512);
+    assert_eq!(requests[2]["max_tokens"], 128);
+    assert_eq!(
+        usage_places(&usage_rows(&rig)),
+        [
+            usage_place("a", "model-a", 0, 0),
+            ("a".into(), "model-a".into(), 1, 1, Value::Null),
+            usage_place("b", "model-b", 2, 2)
+        ]
+    );
     rig.no_more_requests().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_routes_a_spent_token_budget_stops_retries() {
-    let at = |tokens: u64| json!({"maxTokens":tokens,"routes":[{"id":"a","model":"model-a"},{"id":"b","model":"model-b"}]});
-    let spent = rig("budget-spent", at(15), None).await;
-    let server = serve(spent.model.clone(), vec![empty()]);
-    let result = ended(&mut spent.admit("budget-spent-1")).await;
-    assert!(result.as_ref().is_err_and(|reason| class(reason) == "empty-response"), "{result:?}");
-    assert_eq!(models(&server.await.unwrap()), ["model-a"], "the empty answer spent the whole budget");
-    spent.no_more_requests().await;
-    let left = rig("budget-left", at(16), None).await;
-    let server = serve(left.model.clone(), vec![empty(), text("over budget")]);
-    let result = ended(&mut left.admit("budget-left-1")).await;
-    assert_eq!(result, Err("harness token limit exceeded".to_string()));
+async fn harness_routes_retired_limits_allow_the_tool_and_its_final_reply() {
+    let console = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let chain = json!({"maxTokens":30, "routes":[
+        {"id":"a","model":"model-a","maxOutputTokens":256}
+    ]});
+    let rig = rig(
+        "retired-token-limit",
+        chain,
+        Some(console.local_addr().unwrap().port()),
+    )
+    .await;
+    let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+    let receiver = serve(console.clone(), vec![ok.into()]);
+    let server = serve(
+        rig.model.clone(),
+        vec![empty(), send_call("send-once"), text("done")],
+    );
+    let mut turn = rig.admit("retired-token-limit");
+    assert_eq!(ended(&mut turn).await, Ok("done".into()));
+    assert!(turn.sent_tool_reply());
+    assert_eq!(receiver.await.unwrap()[0]["message"], "send-once");
     let requests = server.await.unwrap();
-    assert_eq!(models(&requests), ["model-a", "model-a"], "one token left allows the retry");
-    assert_eq!(requests[1]["max_tokens"], 1, "the retry asks for the token left");
+    assert_eq!(models(&requests), ["model-a", "model-a", "model-a"]);
+    assert!(requests.iter().all(|r| r["max_tokens"] == 256));
+    assert!(requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["role"] == "tool" && message["tool_call_id"] == "send-once"));
+    assert_eq!(
+        usage_places(&usage_rows(&rig)),
+        [
+            usage_place("a", "model-a", 0, 0),
+            usage_place("a", "model-a", 1, 1),
+            usage_place("a", "model-a", 2, 0)
+        ]
+    );
+    rig.no_more_requests().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn harness_routes_retired_limits_keep_the_same_retry_allowance() {
+    for old_limit in [15, 16] {
+        let mut chain = two_routes();
+        chain["maxTokens"] = json!(old_limit);
+        let rig = rig("retired-retry", chain, None).await;
+        let server = serve(rig.model.clone(), vec![empty(), text("done")]);
+        assert_eq!(
+            ended(&mut rig.admit("retired-retry")).await,
+            Ok("done".into())
+        );
+        let requests = server.await.unwrap();
+        assert_eq!(models(&requests), ["model-a", "model-a"]);
+        assert_eq!(requests[1]["max_tokens"], 4096);
+        rig.no_more_requests().await;
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -607,27 +1137,37 @@ fn length() -> String {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_routes_an_unsafe_stop_is_charged_before_the_failover_asks_for_what_is_left() {
-    let chain = json!({"maxTokens":20,"routes":[{"id":"a","model":"model-a"},{"id":"b","model":"model-b"}]});
-    let rig = rig("unsafe-left", chain, None).await;
-    let server = serve(rig.model.clone(), vec![length(), length()]);
-    let mut turn = rig.admit("unsafe-left-1");
-    assert!(ended(&mut turn).await.is_err());
-    let requests = server.await.unwrap();
-    assert_eq!(models(&requests), ["model-a", "model-b"], "a stop on length fails over");
-    assert_eq!(requests[1]["max_tokens"], 5, "route a's 15 tokens are charged: route b asks for the 5 left");
-    rig.no_more_requests().await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn harness_routes_an_unsafe_stop_that_spends_the_budget_does_not_fail_over() {
-    let chain = json!({"maxTokens":15,"routes":[{"id":"a","model":"model-a"},{"id":"b","model":"model-b"}]});
-    let rig = rig("unsafe-spent", chain, None).await;
-    let server = serve(rig.model.clone(), vec![length()]);
-    let result = ended(&mut rig.admit("unsafe-spent-1")).await;
-    assert!(result.as_ref().is_err_and(|reason| class(reason) == "backend"), "{result:?}");
-    assert_eq!(models(&server.await.unwrap()), ["model-a"], "the stop spent the whole budget: no route b request");
-    rig.no_more_requests().await;
+async fn harness_routes_retired_limits_keep_unsafe_stops_and_refusals_visible_on_both_routes() {
+    for (response, expected) in [
+        (length(), "output-truncated"),
+        (content_filter(), "refusal"),
+        (refusal_delta(), "refusal"),
+    ] {
+        for old_limit in [20, 15] {
+            let mut chain = two_routes();
+            chain["maxTokens"] = json!(old_limit);
+            chain["routes"][1]["maxOutputTokens"] = json!(256);
+            let rig = rig("retired-stop", chain, None).await;
+            let server = serve(rig.model.clone(), vec![response.clone(), response.clone()]);
+            let mut turn = rig.admit("retired-stop");
+            let result = ended(&mut turn).await;
+            assert!(result
+                .as_ref()
+                .is_err_and(|reason| class(reason) == expected));
+            assert_eq!(turn.route_failures().len(), 2);
+            let requests = server.await.unwrap();
+            assert_eq!(models(&requests), ["model-a", "model-b"]);
+            assert_eq!(requests[1]["max_tokens"], 256);
+            assert_eq!(
+                usage_places(&usage_rows(&rig)),
+                [
+                    usage_place("a", "model-a", 0, 0),
+                    usage_place("b", "model-b", 1, 1)
+                ]
+            );
+            rig.no_more_requests().await;
+        }
+    }
 }
 
 /// A provider content-filter stop: the refused flag is set on its frame, and the stream reports 15 tokens of usage.
@@ -643,49 +1183,13 @@ fn refusal_delta() -> String {
     ])
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn harness_routes_an_unsafe_stop_refusal_is_charged_before_the_failover_asks_for_what_is_left() {
-    let chain = json!({"maxTokens":20,"routes":[{"id":"a","model":"model-a"},{"id":"b","model":"model-b"}]});
-    let rig = rig("unsafe-refusal-left", chain, None).await;
-    let server = serve(rig.model.clone(), vec![content_filter(), content_filter()]);
-    let result = ended(&mut rig.admit("unsafe-refusal-left-1")).await;
-    assert!(result.as_ref().is_err_and(|reason| class(reason) == "refusal"), "{result:?}");
-    let requests = server.await.unwrap();
-    assert_eq!(models(&requests), ["model-a", "model-b"], "a refusal fails over");
-    assert_eq!(requests[1]["max_tokens"], 5, "route a's 15 tokens are charged: route b asks for the 5 left");
-    rig.no_more_requests().await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn harness_routes_an_unsafe_stop_refusal_that_spends_the_budget_does_not_fail_over() {
-    let chain = json!({"maxTokens":15,"routes":[{"id":"a","model":"model-a"},{"id":"b","model":"model-b"}]});
-    let rig = rig("unsafe-refusal-spent", chain, None).await;
-    let server = serve(rig.model.clone(), vec![content_filter()]);
-    let result = ended(&mut rig.admit("unsafe-refusal-spent-1")).await;
-    assert!(result.as_ref().is_err_and(|reason| class(reason) == "refusal"), "{result:?}");
-    assert_eq!(models(&server.await.unwrap()), ["model-a"], "the refusal spent the whole budget: no route b request");
-    rig.no_more_requests().await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn harness_routes_an_unsafe_stop_refusal_delta_is_charged_before_the_failover_asks_for_what_is_left() {
-    let chain = json!({"maxTokens":20,"routes":[{"id":"a","model":"model-a"},{"id":"b","model":"model-b"}]});
-    let rig = rig("unsafe-delta-left", chain, None).await;
-    let server = serve(rig.model.clone(), vec![refusal_delta(), refusal_delta()]);
-    let result = ended(&mut rig.admit("unsafe-delta-left-1")).await;
-    assert!(result.as_ref().is_err_and(|reason| class(reason) == "refusal"), "{result:?}");
-    let requests = server.await.unwrap();
-    assert_eq!(models(&requests), ["model-a", "model-b"], "a refused delta fails over");
-    assert_eq!(requests[1]["max_tokens"], 5, "route a's 15 tokens are charged: route b asks for the 5 left");
-    rig.no_more_requests().await;
-}
-
 /// #173: the token-ledger rows the turns' usage facts wrote, in order.
 fn usage_rows(rig: &Rig) -> Vec<Value> {
     std::fs::read_to_string(rig.root.join("data/token-usage-rust.jsonl"))
         .unwrap_or_default()
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["k"] == "turn")
         .collect()
 }
 
@@ -716,7 +1220,7 @@ fn usage_place(route: &str, model: &str, step: i64, retry: i64) -> (String, Stri
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_usage_each_answered_attempt_is_one_sample_and_the_console_totals_include_it() {
+async fn harness_usage_each_submission_is_recorded_and_only_measured_totals_are_billed() {
     let rig = rig("usage-attempts", two_routes(), None).await;
     let server = serve(rig.model.clone(), vec![status(500, ""), empty(), text("from b")]);
     let mut turn = rig.admit("usage-attempts-1");
@@ -725,8 +1229,12 @@ async fn harness_usage_each_answered_attempt_is_one_sample_and_the_console_total
     let rows = usage_rows(&rig);
     assert_eq!(
         usage_places(&rows),
-        [usage_place("b", "model-b", 1, 1), usage_place("b", "model-b", 2, 2)],
-        "the 500 brought no response end and records nothing; the empty answer and its retry are one sample each"
+        [
+            ("a".into(), "model-a".into(), 0, 0, Value::Null),
+            usage_place("b", "model-b", 1, 1),
+            usage_place("b", "model-b", 2, 2)
+        ],
+        "the 500 remains unmetered, and the empty answer and retry each report their usage"
     );
     for row in &rows {
         assert_eq!(row["sid"], json!(usage::session("private:8808")), "{row}");
@@ -776,22 +1284,107 @@ async fn harness_usage_each_turn_has_its_own_later_number() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_usage_an_answer_past_the_token_budget_is_still_recorded() {
-    let chain = json!({"maxTokens": 10, "routes": [{"id": "a", "model": "model-a"}]});
-    let rig = rig("usage-budget", chain, None).await;
-    let server = serve(rig.model.clone(), vec![text("over budget")]);
-    assert_eq!(ended(&mut rig.admit("usage-budget-1")).await, Err("harness token limit exceeded".to_string()));
-    server.await.unwrap();
-    assert_eq!(usage_places(&usage_rows(&rig)), [usage_place("a", "model-a", 0, 0)], "the tokens were spent");
+async fn harness_usage_retired_limits_keep_final_replies_and_record_only_reported_tokens() {
+    let mut chain = two_routes();
+    chain["maxTokens"] = json!(10);
+    let rig = rig("retired-usage", chain, None).await;
+    let mut no_usage = stop("stop");
+    no_usage.as_object_mut().unwrap().remove("usage");
+    let reply = sse(&[
+        json!({"id":"fake-7","object":CHUNK,"model":"fake","choices":[{"index":0,"delta":{"role":"assistant","content":"unmetered"},"finish_reason":null}]}),
+        no_usage,
+    ]);
+    let server = serve(rig.model.clone(), vec![text("metered"), reply]);
+    assert_eq!(ended(&mut rig.admit("metered")).await, Ok("metered".into()));
+    assert_eq!(
+        ended(&mut rig.admit("unmetered")).await,
+        Ok("unmetered".into())
+    );
+    assert!(server
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| r["max_tokens"] == 4096));
+    let rows = usage_rows(&rig);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        usage_places(&rows[..1]),
+        [usage_place("a", "model-a", 0, 0)]
+    );
+    assert_eq!(rows[1].get("b"), Some(&Value::Null));
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn harness_usage_requests_without_a_response_end_record_nothing() {
+async fn harness_usage_rate_limits_each_record_an_unknown_measurement() {
     let rig = rig("usage-quota", two_routes(), None).await;
     let server = serve(rig.model.clone(), vec![status(429, ""), status(429, ""), status(429, ""), status(429, "")]);
     assert!(ended(&mut rig.admit("usage-quota-1")).await.is_err());
     assert_eq!(models(&server.await.unwrap()), ["model-a", "model-a", "model-b", "model-b"]);
-    assert!(!rig.root.join("data/token-usage-rust.jsonl").exists(), "a 429 has no usage to record");
+    let records = usage_rows(&rig);
+    assert_eq!(records.len(), 4);
+    assert!(records.iter().all(|row| row["b"].is_null()));
+    assert_eq!(records.iter().map(|row| row["step"].as_i64().unwrap()).collect::<Vec<_>>(), [0, 1, 2, 3]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn capacity_usage_preserves_cache_zero_missing_contradictory_and_late_counts_after_reopen() {
+    let rig = rig("measurement", json!({"model":"fake"}), None).await;
+    let prices = crate::pricing::resolve(Some(&json!({
+        "unit":1, "peakMultiplier":1,
+        "models":{"fake":{"off":{"cacheHit":1,"cacheMiss":3,"cacheWrite":7,"output":5}}}
+    })));
+    let mut full = json!({"prompt_tokens":100, "completion_tokens":2, "total_tokens":102,
+        "completion_tokens_details":{"reasoning_tokens":1}});
+    let missing_details = full.clone();
+    full["prompt_tokens_details"] = json!({"cached_tokens":99,"cache_creation_tokens":1});
+    let mut cold = full.clone();
+    cold["prompt_tokens_details"] = json!({"cached_tokens":0,"cache_creation_tokens":0});
+    let mut inconsistent = full.clone();
+    inconsistent["total_tokens"] = json!(200);
+    let zero = json!({"prompt_tokens":0, "completion_tokens":0, "total_tokens":0});
+    for (id, usage, state, cached, cost) in [
+        ("hit", full.clone(), "reported", Some(99), Some(116.0)),
+        ("cold", cold, "reported", Some(0), Some(310.0)),
+        ("no-detail", missing_details, "reported", None, None),
+        ("zero", zero, "reported", None, Some(0.0)),
+        ("missing", Value::Null, "unavailable", None, None),
+        ("conflict", inconsistent, "contradictory", Some(99), None),
+        ("tail", full, "reported", Some(99), Some(116.0)),
+    ] {
+        let mut stop = stop("stop");
+        stop.as_object_mut().unwrap().remove("usage");
+        let mut frames = vec![
+            json!({"id":"fake-7","object":CHUNK,"model":"fake","choices":[{"index":0,
+                "delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}),
+            stop,
+        ];
+        if id == "tail" {
+            frames.push(json!({"id":"fake-7","object":CHUNK,"model":"fake","choices":[], "usage":usage}));
+        } else if !usage.is_null() {
+            frames[1]["usage"] = usage;
+        }
+        let server = serve(rig.model.clone(), vec![sse(&frames)]);
+        assert_eq!(ended(&mut rig.admit(id)).await, Ok("ok".into()));
+        assert_eq!(server.await.unwrap().len(), 1);
+        let inspect = |prices: &crate::pricing::PriceTable| {
+            let (events, _) = store::inspect_events(&rig.context, id, "private:8808", 0, prices).unwrap();
+            events.into_iter().find(|event| event["kind"] == "assistant").unwrap()["payload"]["usage"].clone()
+        };
+        let measured = inspect(&prices);
+        assert_eq!(measured["state"], state, "{id}");
+        assert_eq!(measured["cachedInput"], json!(cached), "{id}");
+        assert_eq!(measured["cost"].as_f64(), cost, "{id}");
+        assert_eq!(measured["late"], id == "tail", "{id}");
+        assert!(inspect(&crate::pricing::resolve(None))["cost"].is_null(), "unknown model price");
+    }
+    let rows = usage_rows(&rig);
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows[0]["b"], json!({"cacheHit":99,"cacheMiss":0,"cacheWrite":1,"output":2,"reasoning":1}));
+    assert_eq!(rows[1]["usage"]["cachedInput"], 0);
+    assert!(rows[2]["usage"]["cachedInput"].is_null());
+    assert_eq!(rows[3]["b"]["output"], 0);
+    assert!(rows[4]["b"].is_null() && rows[5]["b"].is_null());
+    assert_eq!(usage::reconcile_startup(&rig.context).unwrap(), 0, "no duplicate charges");
 }
 
 /// #174: the health check's view of the rig's chain (`route_health::report`): each route as `id=state`, and whether
@@ -1164,6 +1757,34 @@ async fn ticket443_r5_for_specs_refuses_credential_in_route_model() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn capacity_one_shot_respects_shared_window_and_job_output_cap() {
+    let rig = rig("capacity-job", json!({"model":"fake","contextTokens":{"fake":1_000}}), None).await;
+    let call = |input: String| {
+        let context = rig.context.clone();
+        let cfg = rig.cfg.clone();
+        tokio::task::spawn_blocking(move || {
+            let model = one_shot::walk_for(
+                &context, one_shot::Job::Digest, usage::DIGEST_KEY,
+                one_shot::digest_walk_of(&cfg), Duration::from_secs(5), 128,
+            ).unwrap();
+            model.complete("instructions", &input)
+        })
+    };
+    let provider = serve(rig.model.clone(), vec![non_streaming_json("ok")]);
+    assert_eq!(call("s".repeat(2_000)).await.unwrap().unwrap(), "ok");
+    let submitted = provider.await.unwrap().remove(0);
+    assert_eq!(submitted["max_tokens"], 128);
+    assert!(submitted["tools"] == json!([]));
+    let error = tokio::select! {
+        result = call("s".repeat(4_000)) => result.unwrap().unwrap_err(),
+        _ = rig.model.accept() => panic!("submitted a one-shot body larger than its input allowance"),
+    };
+    assert_eq!(error.0, "capacity");
+    assert_eq!(usage_rows(&rig).len(), 1);
+    assert_eq!(health(&rig), (states(&["fake=ok"]), false));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn oneshot_step_preserves_structured_error_summary_and_rejects_stop_reason_length() {
     let rig = rig("oneshot-474", json!({"model": "model-a"}), None).await;
     let listener = rig.model.clone();
@@ -1207,6 +1828,7 @@ async fn oneshot_step_preserves_structured_error_summary_and_rejects_stop_reason
     };
 
     let ctx1 = StepContext {
+        submission: &mut None,
         route_idx: 0,
         route: &route.routes[0],
         credentials: &route.credentials,
@@ -1214,6 +1836,10 @@ async fn oneshot_step_preserves_structured_error_summary_and_rejects_stop_reason
         repeats: 0,
         remaining: Duration::from_secs(5),
         max_tokens: 128,
+        rejected: None,
+        extraction: None,
+        usage_job: None,
+        cancellation: super::routes::Cancellation::none(),
     };
     match step.step(ctx1).await {
         StepResult::Missed { summary, .. } => {
@@ -1229,6 +1855,7 @@ async fn oneshot_step_preserves_structured_error_summary_and_rejects_stop_reason
     }
 
     let ctx2 = StepContext {
+        submission: &mut None,
         route_idx: 0,
         route: &route.routes[0],
         credentials: &route.credentials,
@@ -1236,11 +1863,15 @@ async fn oneshot_step_preserves_structured_error_summary_and_rejects_stop_reason
         repeats: 0,
         remaining: Duration::from_secs(5),
         max_tokens: 128,
+        rejected: None,
+        extraction: None,
+        usage_job: None,
+        cancellation: super::routes::Cancellation::none(),
     };
     match step.step(ctx2).await {
         StepResult::Missed { miss, summary, .. } => {
-            assert!(matches!(miss, Miss::Failed { class: "backend" }));
-            assert!(summary.contains("UNSAFE_FINISH_REASON"), "StopReason::Length must fail closed: {summary}");
+            assert!(matches!(miss, Miss::Failed { class: "output-truncated" }));
+            assert!(summary.contains("MAX_OUTPUT_TOKENS"), "StopReason::Length must fail closed: {summary}");
         }
         _ => panic!("StopReason::Length must be rejected as Missed"),
     }
@@ -1265,7 +1896,6 @@ async fn chain_executor_offloads_route_health_observe_on_current_thread_runtime(
                 StepResult::Answered {
                     value: "ok".into(),
                     response_usage: None,
-                    tokens_charged: 0,
                     quota_signal: None,
                 }
             })
@@ -1290,9 +1920,7 @@ async fn chain_executor_offloads_route_health_observe_on_current_thread_runtime(
         fail_action: "the request ends",
         deadline_error: "timeout",
         retry_unit: Duration::from_millis(10),
-        max_steps: 1,
-        max_tokens: None,
-        job_max_tokens: 128,
+        job_max_tokens: Some(128),
         deadline: tokio::time::Instant::now() + Duration::from_secs(5),
     };
     let mut exec = ChainExecutor::new(cfg);

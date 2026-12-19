@@ -1730,6 +1730,8 @@ pub(crate) fn first_reported_in(
 /// Snapshot of authoritative live turn-ledger + `recovery_reported` state for `restore.rs`.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LiveSnapshot {
+    #[serde(default)]
+    pub preparation: Vec<crate::harness::store::preparation::Charge>,
     pub turns: Vec<Turn>,
     pub replacements: Vec<Replacement>,
     pub resets: Vec<(i64, i64, String, Option<String>, Option<String>, Option<String>)>,
@@ -1742,7 +1744,8 @@ pub(crate) struct LiveSnapshot {
 
 impl LiveSnapshot {
     pub fn has_data(&self) -> bool {
-        !self.turns.is_empty()
+        !self.preparation.is_empty()
+            || !self.turns.is_empty()
             || !self.replacements.is_empty()
             || !self.resets.is_empty()
             || !self.held.is_empty()
@@ -1820,6 +1823,7 @@ fn snapshot_live_from_conn(conn: &Connection) -> Result<LiveSnapshot, String> {
         .optional()
         .map_err(db_err)?;
     Ok(LiveSnapshot {
+        preparation: crate::harness::store::preparation::snapshot(conn).map_err(db_err)?,
         turns,
         replacements,
         resets,
@@ -2022,6 +2026,7 @@ pub(crate) fn restore_live_snapshot(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_err)?;
     crate::harness::store::ensure_schema_in_tx(&tx)?;
+    crate::harness::store::preparation::restore(&tx, &snapshot.preparation).map_err(db_err)?;
     tx.execute_batch(
         "DELETE FROM turn_ledger_notes;
          DELETE FROM turn_ledger_attempts;

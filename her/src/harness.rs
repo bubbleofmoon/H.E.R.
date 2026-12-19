@@ -1,6 +1,7 @@
 //! HER-owned model and tool turn execution. The pipeline retains admission authority and delivery.
 pub(crate) mod budget;
 pub(crate) mod decision;
+mod frames;
 pub(crate) mod handover;
 pub(crate) mod history;
 pub(crate) mod interactions;
@@ -10,9 +11,12 @@ mod reminders;
 pub(crate) mod rotation;
 pub(crate) mod route_health;
 pub(crate) mod routes;
+pub(crate) use search::search_policy_preview;
+mod search;
 pub(crate) mod store;
 mod tools;
 pub(crate) mod usage;
+mod wire;
 
 pub use routes::{ModelRoute, RouteFailure};
 pub use tools::Tools;
@@ -26,7 +30,7 @@ use futures_util::{FutureExt, StreamExt};
 use genai::{
     chat::{
         Binary, ChatMessage, ChatOptions, ChatRequest, ChatRole, ChatStreamEvent, ContentPart,
-        ReasoningEffort, StopReason, StreamEnd, ToolCall, ToolResponse, Usage,
+        StopReason, StreamEnd, ToolCall, ToolResponse, Usage,
     },
     Client, ModelSpec,
 };
@@ -50,8 +54,6 @@ const TOOL_RESULT_CHARS: u64 = 8_000;
 /// Captured per turn, independent of later configuration changes.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    pub(crate) max_steps: usize,
-    pub(crate) max_tokens: u32,
     /// `harness.imageInput` (default true): the route accepts image parts. When false, every image
     /// part of a delivered request becomes `NO_IMAGE_INPUT` text (`model_messages`).
     image_input: bool,
@@ -64,8 +66,6 @@ impl Limits {
     pub fn from_config(cfg: &Value) -> Self {
         Self {
             retry_unit: Duration::from_secs(1),
-            max_steps: crate::settings::HARNESS_MAX_STEPS.integer(cfg) as usize,
-            max_tokens: crate::settings::HARNESS_MAX_TOKENS.integer(cfg) as u32,
             image_input: cfg
                 .pointer("/harness/imageInput")
                 .and_then(Value::as_bool)
@@ -76,12 +76,6 @@ impl Limits {
                 .map(|chars| chars.clamp(1_000.0, 100_000.0) as usize)
                 .unwrap_or(TOOL_RESULT_CHARS as usize),
         }
-    }
-
-    /// The step and token budgets (tests).
-    #[cfg(test)]
-    pub(crate) fn budgets(&self) -> (usize, u32) {
-        (self.max_steps, self.max_tokens)
     }
 
     /// These limits with retries waiting `unit` instead of one second (tests).
@@ -97,8 +91,8 @@ impl Limits {
 /// requests; every operation opens under the restore gate, runs synchronously, and drops immediately.
 ///
 /// Lock order (`restore.rs`):
-/// 1. `locks/restore-writers.lock` (shared, held only for the duration of one `with_store` call)
-/// 2. `locks/social-v2.lock` (NEVER acquired while inside `with_store`)
+/// 1. `locks/restore-writers.lock` (shared, held only for one store operation)
+/// 2. `locks/social-v2.lock` (never acquired while using a scoped store)
 #[derive(Clone, Default)]
 pub(crate) struct TurnMemoryStore;
 
@@ -107,29 +101,25 @@ impl TurnMemoryStore {
         Self
     }
 
-    /// Run `f` against `memory.db` using default wait bounds.
-    pub(crate) fn with_store<T>(
-        &self,
-        context: &RuntimeContext,
-        cfg: &Value,
-        f: impl FnOnce(&crate::memory::MemoryStore) -> T,
-    ) -> Result<T, String> {
-        let store = crate::memory::open_store(context, cfg)?;
-        Ok(f(&store))
-    }
-
     pub(crate) fn execute_tool(
         &self,
         context: &RuntimeContext,
         action: crate::memory_actions::AuthorizedToolAction,
     ) -> Result<Value, (u16, String)> {
-        let store = crate::memory::open_tool_store(
-            &context.without_read_retries(),
-            &action.cfg,
-            action.restore,
-            action.deadline,
-        )
-        .map_err(|e| (500, format!("打开记忆库失败：{e}")))?;
+        let context = &context.without_read_retries();
+        if action.op.is_lookup() {
+            return crate::memory_actions::execute_checked_lookup(
+                context,
+                &action.cfg,
+                action.restore,
+                action.deadline,
+                action.op,
+            )?
+            .ok_or((503, "memory lookup busy".into()));
+        }
+        let store =
+            crate::memory::open_tool_store(context, &action.cfg, action.restore, action.deadline)
+                .map_err(|e| (500, format!("打开记忆库失败：{e}")))?;
         crate::memory_actions::execute_tool_action_with_store(context, &store, action.op)
     }
 
@@ -406,6 +396,8 @@ impl RenderedProjection {
 /// Reserved2 keeps the current wake's full form available if replay loses its base briefing.
 #[derive(Default)]
 pub(crate) struct TurnDelivery {
+    /// Original journal grant. A delayed dispatch cannot re-authorize a denied reply.
+    pub inbound_learning_revision: Option<i64>,
     pub recorder: Option<crate::turn_ledger::Recorder>,
     pub briefing: Option<Value>,
     pub full_prompt: Option<RenderedProjection>,
@@ -420,6 +412,13 @@ pub(crate) struct TurnDelivery {
     pub self_identity_line: Option<String>,
     #[cfg(test)]
     pub cap_clock: Option<Arc<std::sync::atomic::AtomicI64>>,
+}
+
+impl TurnDelivery {
+    fn admission_user(&self, request: &TurnRequest) -> Option<(&str, ChatMessage)> {
+        let full = self.full_prompt.as_ref()?;
+        Some((&full.text, self.full_user(request, full)))
+    }
 }
 
 /// How to produce a model copy of the first text part of a bridge user message.
@@ -1487,12 +1486,14 @@ impl Failure {
 }
 
 enum ModelFailure {
-    Cancelled(Option<Box<StreamEnd>>),
+    Cancelled(Option<Usage>),
+    InputLength(Option<crate::quota_backoff::QuotaSignal>),
     Dropped(String),
     /// HTTP 429, with the wait the response asked for (`rate_limit_wait`).
     RateLimited {
         reason: String,
         wait: Option<Duration>,
+        rejected: bool,
         quota_signal: Option<crate::quota_backoff::QuotaSignal>,
     },
     /// A response that ended on a stop no answer may use (a content filter, or a stop other than completion or a
@@ -1508,6 +1509,7 @@ enum ModelFailure {
     },
 }
 
+
 impl From<String> for ModelFailure {
     fn from(reason: String) -> Self {
         Self::Terminal {
@@ -1520,11 +1522,16 @@ impl From<String> for ModelFailure {
 /// The routes a turn has used so far.
 #[derive(Clone, Debug, Default)]
 struct Progress {
+    admission: store::AdmissionTiming,
+    first_dispatch: Option<std::time::Instant>,
+    first_useful: Option<std::time::Instant>,
     /// The model of the route the turn's last request went to.
     model: String,
     failures: Vec<RouteFailure>,
     route_chain_exhausted: bool,
     owner_interaction_closed: bool,
+    // The confirmed provider result needs no more model or tool work.
+    terminal_answer: bool,
     deadline_revoked: bool,
 }
 
@@ -1558,6 +1565,36 @@ pub struct Turn {
 }
 
 impl Turn {
+    pub(crate) fn timing(
+        &self,
+        begun: std::time::Instant,
+        capacity_wait: Duration,
+    ) -> Vec<(&'static str, i64)> {
+        let progress = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+        let admission = progress.admission;
+        let mut segments = vec![
+            ("historyUs", admission.history.as_micros() as i64),
+            ("candidateVerifyUs", admission.verify.as_micros() as i64),
+            ("writerWaitUs", admission.writer_wait.as_micros() as i64),
+            ("capacityWaitUs", capacity_wait.as_micros() as i64),
+        ];
+        if let Some(first) = progress.first_dispatch {
+            let dispatch = first.saturating_duration_since(begun);
+            let setup = dispatch.saturating_sub(
+                admission.history + admission.verify + admission.writer_wait + capacity_wait,
+            );
+            segments.push(("setupMs", setup.as_millis() as i64));
+            segments.push(("firstDispatchMs", dispatch.as_millis() as i64));
+        }
+        if let Some(first) = progress.first_useful {
+            segments.push((
+                "firstUsefulReplyMs",
+                first.saturating_duration_since(begun).as_millis() as i64,
+            ));
+        }
+        segments
+    }
+
     /// The model of the route the turn's last request went to (its start route before any request).
     pub fn model(&self) -> String {
         self.progress.lock().unwrap_or_else(|p| p.into_inner()).model.clone()
@@ -1690,7 +1727,7 @@ impl Harness {
             tools: Tools::empty(),
             limits: Limits::from_config(cfg),
         };
-        let user = projected_user_message(
+        let mut user = projected_user_message(
             req.user_message(),
             &PromptSource::Rendered {
                 snapshot: wake.has_snapshot,
@@ -1703,7 +1740,8 @@ impl Harness {
             Some(wake.material_fit),
             &wake.relationships,
         );
-        self.store.admit_with_briefing(&req, &user, Some(briefing))?;
+        self.store.admit_with_briefing(&req, &mut user, Some(briefing), None)?;
+        self.store.start_test_attempt(&req)?;
         self.store.finish(
             id,
             &Status::Completed("done".into()),
@@ -1716,6 +1754,7 @@ impl Harness {
     }
 
     pub(crate) fn admit_with_delivery(&self, mut request: TurnRequest, mut delivery: TurnDelivery) -> Result<Turn, String> {
+        let deadline = tokio::time::Instant::now() + request.deadline;
         if request.id.is_empty() || request.conversation.is_empty() || request.generation.is_empty()
         {
             return Err("harness admission requires turn, conversation and generation".into());
@@ -1758,9 +1797,10 @@ impl Harness {
             );
         }
         let has_briefing_or_recall = delivery.briefing.is_some() || !delivery.recalled.is_empty();
-        let mut history =
-            self.store
-                .admit_with_briefing(&request, &user, delivery.briefing.clone())?;
+        request.deadline = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let mut history = self.store.admit_with_briefing(
+            &request, &mut user, delivery.briefing.clone(), Some(&delivery),
+        )?;
         let instruction = request.tools.instruction();
         let memory_store = delivery
             .memory_store
@@ -1776,6 +1816,7 @@ impl Harness {
         let sent = Arc::new(AtomicBool::new(false));
         let sent_flag = sent.clone();
         let progress = Arc::new(std::sync::Mutex::new(Progress {
+            admission: history.timing,
             model: request.route.routes[request.route.start].model.clone(),
             ..Progress::default()
         }));
@@ -1788,7 +1829,6 @@ impl Harness {
             let _owner = owner;
             let mut assistant = None;
             let cancellation = cancelled.clone();
-            let deadline = tokio::time::Instant::now() + request.deadline;
             let deadline_generation = std::sync::OnceLock::new();
             let mut recalled = delivery.recalled.clone();
             let mut memory_incarnation = delivery.memory_incarnation.clone();
@@ -1837,27 +1877,31 @@ impl Harness {
                 Err(Failure::Failed(reason)) => interrupted.unwrap_or(Status::Failed(reason)),
                 Ok(event) => match interrupted {
                     Some(status) => status,
-                    None => match delivery.check_deadline(&context, &request.conversation) {
-                        Err(reason) => Status::Failed(reason),
-                        Ok(()) => {
-                            let Event::Assistant { text, .. } = &event;
-                            let status = Status::Completed(text.clone());
-                            assistant = Some(event);
-                            status
-                        }
+                    None => {
+                        let Event::Assistant { text, .. } = &event;
+                        let status = Status::Completed(text.clone());
+                        assistant = Some(event);
+                        status
                     }
                 },
             };
             let witnessed_cap = matches!(&result, Status::Failed(reason) if reason == DEADLINE_EXCEEDED)
                 && delivery.reserved2_budget.is_some()
-                && crate::social_state::observation_wait_turn(&context, &request.conversation)
-                    .ok().flatten().as_deref() == Some(request.id.as_str());
+                && crate::social_state::observation_at_cap(
+                    &context, &request.conversation, &request.id, delivery.reserved2_budget,
+                );
             if (task_observation.load(Ordering::SeqCst) || witnessed_cap)
                 && matches!(result, Status::Failed(_) | Status::Cancelled)
             {
                 result = Status::ObservationSleep;
             }
-            let reason = matches!(result, Status::ObservationSleep).then_some("observationSleep");
+            let reason = match &result {
+                Status::ObservationSleep => Some("observationSleep"),
+                Status::Failed(_) if progress_for_task.lock().unwrap_or_else(|p| p.into_inner()).route_chain_exhausted => {
+                    Some("route-exhausted")
+                }
+                _ => None,
+            };
             let confirm_ids = (assistant.is_some() && !matches!(result, Status::ObservationSleep) && !briefing_confirmed)
                 .then_some(recalled.as_slice());
             if let Err(err) = store.finish_confirming_briefing(
@@ -1878,6 +1922,14 @@ impl Harness {
                 if let Err(err) = request.tools.pause(&request.id, reason, detail) {
                     eprintln!("[harness] {} pause notification failed ({reason}): {err}", request.id);
                 }
+            }
+            if assistant.is_some()
+                && request.tools.admitted_mode() != Some(crate::config::Mode::Mimic)
+                && matches!(&result, Status::Completed(text)
+                    if !text.trim().is_empty() && !crate::pipeline::is_silent_marker(text.trim()))
+            {
+                progress_for_task.lock().unwrap_or_else(|p| p.into_inner())
+                    .first_useful.get_or_insert_with(std::time::Instant::now);
             }
             if assistant.is_some() && confirm_ids.is_some() {
                 apply_confirmed_hits(
@@ -1918,7 +1970,15 @@ async fn settle_turn<T>(
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending().await,
             }
-        } => Status::Failed(DEADLINE_EXCEEDED.into()),
+        } => {
+            // An accepted tool reply must settle under revoked authority. Only
+            // an already verified terminal model answer can finish normally.
+            if progress.is_some_and(|p| p.lock().unwrap_or_else(|p| p.into_inner()).terminal_answer) {
+                let outcome = execution.await;
+                return (outcome, (*cancelled.borrow()).then_some(Status::Cancelled));
+            }
+            Status::Failed(DEADLINE_EXCEEDED.into())
+        },
         result = &mut execution => return (result, None),
     };
 
@@ -1927,7 +1987,10 @@ async fn settle_turn<T>(
     let _ = cancel.send(true);
     if matches!(interrupted, Status::Failed(_)) {
         if let Some(progress) = progress {
-            progress.lock().unwrap_or_else(|p| p.into_inner()).deadline_revoked = true;
+            progress
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .deadline_revoked = true;
         }
     }
     let revoked = tools.revoke();
@@ -2010,7 +2073,7 @@ pub(crate) fn resolve_interrupted_with(
 async fn tool_loop(
     context: &RuntimeContext,
     client: &Client,
-    store: &store::Store,
+    store: &Arc<store::Store>,
     request: &TurnRequest,
     history: store::History,
     user: ChatMessage,
@@ -2021,7 +2084,7 @@ async fn tool_loop(
     progress: &std::sync::Mutex<Progress>,
     deadline: tokio::time::Instant,
     deadline_generation: &std::sync::OnceLock<String>,
-    mut cancelled: watch::Receiver<bool>,
+    cancelled: watch::Receiver<bool>,
     recalled: &mut Vec<i64>,
     memory_incarnation: &mut Option<String>,
     full_prompt: &mut Option<RenderedProjection>,
@@ -2029,7 +2092,6 @@ async fn tool_loop(
     has_briefing_or_recall: bool,
 ) -> Result<Event, Failure> {
     let session = history.session.clone();
-    let mut attempt_id = history.attempt.clone();
     // An audit can replace the initial briefing, including on reminders.
     // Keep its authority through retries, route changes and later tool steps.
     let mut effective_sections = delivery
@@ -2037,19 +2099,8 @@ async fn tool_loop(
         .as_ref()
         .and_then(|doc| doc.pointer("/pending/sections"))
         .cloned();
-    // #6: the session's idle rotation and budget checkpoint, before the turn's first request.
-    let (mut messages, rounds, mut replay_rounds, checkpoint_clipped) = handover::prepare(
-        context,
-        store,
-        request,
-        history,
-        user,
-        instruction,
-        memory_store,
-        &mut cancelled,
-        deadline,
-    )
-    .await?;
+    let (mut messages, rounds, mut replay_rounds, checkpoint_clipped) =
+        handover::prepare(context, &request.conversation, history, user, instruction)?;
     let mut chain = routes::ChainExecutor::new(routes::ChainConfig {
         context: context.clone(),
         route: request.route.clone(),
@@ -2060,7 +2111,7 @@ async fn tool_loop(
         observe_health: true,
         use_failover_memory: true,
         record_events: true,
-        record_usage: true,
+        record_usage: context.shadow.is_none(),
         allow_retries: true,
         retry_empty: true,
         allow_stream_retry: true,
@@ -2068,16 +2119,14 @@ async fn tool_loop(
         fail_action: "the turn ends",
         deadline_error: DEADLINE_EXCEEDED,
         retry_unit: request.limits.retry_unit,
-        max_steps: request.limits.max_steps,
-        max_tokens: Some(request.limits.max_tokens),
-        job_max_tokens: 0,
+        job_max_tokens: None,
         deadline,
     });
     let mut cancel = routes::Cancellation::from_watch(cancelled.clone());
+    // Pure reads can reuse a provider ID on a new attempt. Submitted effects
+    // keep their identity for the turn, including across route changes.
+    let mut effects = std::collections::HashSet::new();
     loop {
-        if chain.steps_used() >= request.limits.max_steps {
-            return Err("harness step limit exceeded".into());
-        }
         let outcome = {
             let mut turn_step = TurnStep {
                 context,
@@ -2093,7 +2142,6 @@ async fn tool_loop(
                 progress,
                 deadline,
                 cancelled: &cancelled,
-                attempt_id: &mut attempt_id,
                 effective_recalled: recalled,
                 effective_incarnation: memory_incarnation,
                 effective_full_prompt: full_prompt,
@@ -2103,8 +2151,8 @@ async fn tool_loop(
             };
             chain.next_answer(&mut turn_step, &mut cancel).await
         };
-        let (TurnStepOutput { event, calls }, spent) = match outcome {
-            Ok(success) => (success.value, success.spent_tokens),
+        let TurnStepOutput { event, calls, offered, route_idx } = match outcome {
+            Ok(success) => success.value,
             Err(routes::ChainError::Cancelled) => return Err(Failure::Cancelled),
             Err(routes::ChainError::Aborted(reason)) => return Err(Failure::Failed(reason)),
             Err(routes::ChainError::Missed { summary, .. }) => {
@@ -2116,29 +2164,26 @@ async fn tool_loop(
         };
         let Event::Assistant { message, .. } = &event;
         let message = message.clone();
-        let exhausted = spent > request.limits.max_tokens
-            || (spent == request.limits.max_tokens && !calls.is_empty());
         if calls.is_empty() {
-            if exhausted {
-                store.complete_step(&request.id, &event)?;
-                return Err("harness token limit exceeded".into());
-            }
             chain.mark_completed();
             return Ok(event);
         }
-        let attempt = store.complete_step(&request.id, &event)?;
-        messages.push(message);
         let mut call_ids = std::collections::HashSet::new();
-        if calls
-            .iter()
-            .any(|call| call.call_id.is_empty() || !call_ids.insert(&call.call_id))
-        {
+        if calls.iter().any(|call| {
+            call.call_id.is_empty() || !call_ids.insert(&call.call_id) || effects.contains(&call.call_id)
+        }) {
             return Err("harness duplicate or empty tool call id".into());
         }
-        drop(call_ids);
+        let attempt = store.complete_step(&request.id, &event)?;
+        messages.push(message);
         for call in calls {
-            let prepared = if exhausted {
-                Err(tools::error("token limit exceeded"))
+            // A switch restored in flight cannot grant an earlier request an extra function.
+            let route = &request.route.routes[route_idx];
+            let prepared = if !offered.contains(&call.fn_name) {
+                Err(tools::error("Tool not found in the submitted menu"))
+            } else if call.fn_name == "web_search" &&
+                search::current(context, &context.load_config()?, request, delivery, &route.spec)? != routes::Search::Managed {
+                Err(tools::error("search permission changed"))
             } else {
                 request.tools.prepare(&call)
             };
@@ -2146,7 +2191,7 @@ async fn tool_loop(
             // the turn, rather than becoming a refusal with a new durable tool intent.
             check_bound(request, &cancelled, deadline)?;
             delivery.check_deadline(context, &request.conversation)?;
-            let confirm_ids = (!exhausted && prepared.is_ok() && !*briefing_confirmed)
+            let confirm_ids = (prepared.is_ok() && !*briefing_confirmed)
                 .then_some(recalled.as_slice());
             let run = store.tool_start_confirming_briefing(
                 &request.id,
@@ -2169,10 +2214,17 @@ async fn tool_loop(
             // Once a validated handler is scheduled, its effects may escape even if
             // it reports an error. Never retry a later model stream in this turn.
             if prepared.is_ok() {
+                if !tools::repeatable_read(&call.fn_name) {
+                    effects.insert(call.call_id.clone());
+                }
                 chain.mark_dispatched();
             }
             let (mut outcome, stop) = match prepared {
                 Err(outcome) => (outcome, None),
+                Ok(args) if call.fn_name == "web_search" && request.tools.search.responses_model.is_some() => {
+                    search::Managed { context, client, request, delivery, route, deadline, cancelled: &cancelled }
+                        .execute(&args, &run).await
+                }
                 Ok(args) if request.tools.handles_interaction(&call.fn_name) => {
                     let result = match &request.tools.interactions {
                         Some(mailbox) => {
@@ -2201,6 +2253,8 @@ async fn tool_loop(
                 }
                 Ok(args) => {
                     let tools = request.tools.clone();
+                    let search_route = route.spec.clone();
+                    let search_wake = delivery.wake_reason.clone();
                     let invocation = call.clone();
                     let cancel = cancelled.clone();
                     let budget = delivery.reserved2_budget;
@@ -2221,7 +2275,16 @@ async fn tool_loop(
                         if let Err(reason) = check_delivery.check_deadline(&context, &key) {
                             return (tools::error("tool dispatch cancelled or expired"), Some(reason.into()));
                         }
-                        (tools.dispatch(&invocation, &args), None)
+                        let outcome = if invocation.fn_name == "web_search" {
+                            tools.dispatch_search(&args, &search_route, search_wake.as_deref(), || {
+                                !*cancel.borrow()
+                                    && tokio::time::Instant::now() < deadline
+                                    && check_delivery.check_deadline(&context, &key).is_ok()
+                            })
+                        } else {
+                            tools.dispatch(&invocation, &args)
+                        };
+                        (outcome, None)
                     })
                     .await
                     .map_err(|_| {
@@ -2231,18 +2294,31 @@ async fn tool_loop(
                     })?
                 }
             };
+            if call.fn_name == "web_search" && outcome["_meta"]["herSearch"].is_null() {
+                outcome["_meta"]["herSearch"] = serde_json::json!({"mode":"managed","status":"refused","possibleCharge":false});
+            }
+            let uncertain_search = outcome["_meta"]["herSearch"]["status"] == "unknown";
+            let uncertain_delivery = outcome["_meta"]["herDelivery"] == "unknown";
             redact(&mut outcome, &request.route.credentials);
             let message = tool_message(&call, &outcome);
             store
-                .tool_result(&request.id, &run, &message, &outcome)
+                .settle_tool(&request.id, &run, &message, &outcome, uncertain_search || uncertain_delivery)
                 .map_err(Failure::Uncertain)?;
             if let Some(reason) = stop {
                 return Err(reason);
             }
-            if outcome["_meta"]["herDelivery"] == "unknown" {
+            if uncertain_search {
+                return Err(Failure::Failed("search outcome unknown, possible charge".into()));
+            }
+            if uncertain_delivery {
                 return Err(Failure::Uncertain("QQ send delivery could not be confirmed; administrator confirmation required before retry".into()));
             }
             if crate::pipeline::is_send_tool(&call.fn_name) && outcome["isError"] != true {
+                progress
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .first_useful
+                    .get_or_insert_with(std::time::Instant::now);
                 sent.store(true, Ordering::SeqCst);
                 chain.mark_sent();
             }
@@ -2250,15 +2326,14 @@ async fn tool_loop(
             check_bound(request, &cancelled, deadline)?;
             messages.push(message);
         }
-        if exhausted {
-            return Err("harness token limit exceeded".into());
-        }
     }
 }
 
 struct TurnStepOutput {
+    route_idx: usize,
     event: Event,
     calls: Vec<ToolCall>,
+    offered: std::collections::HashSet<String>,
 }
 
 fn missed_step(
@@ -2266,7 +2341,6 @@ fn missed_step(
     summary: String,
     kept: &[ChatMessage],
     response_usage: Option<Option<Usage>>,
-    tokens_charged: u32,
     request_bytes: usize,
     quota_signal: Option<crate::quota_backoff::QuotaSignal>,
 ) -> routes::StepResult<TurnStepOutput> {
@@ -2284,7 +2358,6 @@ fn missed_step(
         miss,
         summary,
         response_usage,
-        tokens_charged,
         request_bytes,
         message_refs,
         observe_health: true,
@@ -2428,6 +2501,9 @@ fn audit_request_identity(
 
 #[cfg(test)]
 std::thread_local! {
+    static AFTER_ATTEMPT_RESERVED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static BEFORE_FINAL_CAPACITY: std::cell::Cell<Option<Box<dyn FnOnce(std::time::Instant)>>> = const { std::cell::Cell::new(None) };
+    static BEFORE_MODEL_RECEIPT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static BEFORE_MODEL_SUBMISSION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
@@ -2435,7 +2511,7 @@ std::thread_local! {
 struct TurnStep<'turn> {
     context: &'turn RuntimeContext,
     client: &'turn Client,
-    store: &'turn store::Store,
+    store: &'turn Arc<store::Store>,
     request: &'turn TurnRequest,
     delivery: &'turn TurnDelivery,
     memory_store: &'turn TurnMemoryStore,
@@ -2446,7 +2522,6 @@ struct TurnStep<'turn> {
     progress: &'turn std::sync::Mutex<Progress>,
     deadline: tokio::time::Instant,
     cancelled: &'turn watch::Receiver<bool>,
-    attempt_id: &'turn mut String,
     effective_recalled: &'turn mut Vec<i64>,
     effective_incarnation: &'turn mut Option<String>,
     effective_full_prompt: &'turn mut Option<RenderedProjection>,
@@ -2543,37 +2618,35 @@ async fn refresh_full_briefing(
 impl<'turn> routes::RouteStep for TurnStep<'turn> {
     type Output = TurnStepOutput;
 
-    fn attempt_id(&self) -> Option<&str> {
-        Some(self.attempt_id.as_str())
-    }
-
     fn step<'a>(
         &'a mut self,
-        ctx: routes::StepContext<'a>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = routes::StepResult<Self::Output>> + Send + 'a>> {
+        mut ctx: routes::StepContext<'a>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = routes::StepResult<Self::Output>> + Send + 'a>,
+    > {
         Box::pin(async move {
             let abort = |failure: Failure| routes::StepResult::Abort {
                 abort: failure.into_abort(),
                 response_usage: None,
-                tokens_charged: 0,
             };
             if let Err(failure) = check_bound(self.request, self.cancelled, self.deadline) {
                 return abort(failure);
             }
-            if ctx.attempt_index > 0 {
-                match self.store.next_attempt(self.request, ctx.route_idx) {
-                    Ok(attempt) => *self.attempt_id = attempt,
-                    Err(reason) => return abort(Failure::Failed(reason)),
-                }
-            }
-            self.progress.lock().unwrap_or_else(|p| p.into_inner()).model = ctx.route.model.clone();
-            self.request.tools.set_active_route(&ctx.route.id, &ctx.route.model);
+            self.progress
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .model = ctx.route.model.clone();
+            self.request
+                .tools
+                .set_active_route(&ctx.route.id, &ctx.route.model);
             // #160: the menu is narrowed by the current authority and tool switches before every
             // request, a retry included; revoked authority ends the turn here, as in `check_bound`.
-            let offered = match self.request.tools.model_tools() {
+            let mut offered = match self.request.tools.model_tools() {
                 Ok(offered) => offered,
                 Err(tools::CheckError::Revoked(_)) => return abort(Failure::Cancelled),
-                Err(tools::CheckError::Unavailable(reason)) => return abort(Failure::Failed(reason)),
+                Err(tools::CheckError::Unavailable(reason)) => {
+                    return abort(Failure::Failed(reason))
+                }
             };
             // #6: the request fits its route's history budget by leaving out the oldest whole rounds;
             // #175: an oversized tool result reaches the model as a preview; #160: a replayed call to a
@@ -2582,9 +2655,65 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 Ok(cfg) => cfg,
                 Err(reason) => return abort(Failure::Failed(reason.into())),
             };
-            let limit = budget::turn_limit(&cfg, &ctx.route.spec.id, self.request.limits);
+            let authority_menu = offered.clone();
+            let permission = search::current(
+                self.context,
+                &cfg,
+                self.request,
+                self.delivery,
+                &ctx.route.spec,
+            )
+            .and_then(|permission| {
+                if permission != routes::Search::Off
+                    && ctx.attempt_index > 0
+                    && self.store.hosted_search_observed(&self.request.id)?
+                {
+                    return Ok(routes::Search::Off);
+                }
+                Ok(permission)
+            });
+            let search = match permission {
+                Ok(permission) => search::menu(&mut offered, permission),
+                Err(reason) => return abort(Failure::Failed(reason)),
+            };
+            let live = match ctx.route.current(&cfg) {
+                Ok(live) => live,
+                Err(reason) => return abort(Failure::Failed(reason)),
+            };
+            if ctx.repeats > 0 && ctx.route.spec.retry_429 && !live.retry_429 {
+                return abort(Failure::Cancelled);
+            }
+            let max_tokens = ctx.max_tokens.min(live.max_output_tokens);
+            let current_limits = Limits::from_config(&cfg);
+            let limits = Limits {
+                image_input: self.request.limits.image_input && current_limits.image_input,
+                tool_result_chars: self
+                    .request
+                    .limits
+                    .tool_result_chars
+                    .min(current_limits.tool_result_chars),
+                ..self.request.limits
+            };
+            let destination = budget::Destination {
+                route: &ctx.route.spec,
+                tools: &offered,
+                limits,
+                output: max_tokens,
+                capacity: ctx.route.input_capacity(&cfg, &live, max_tokens),
+                pressure: ctx
+                    .route
+                    .pressure
+                    .min(budget::limit(&cfg, &ctx.route.spec.id)),
+                rejected: ctx.rejected,
+            };
             let current = self.rounds.last().map_or_else(
-                || usize::from(self.messages.first().is_some_and(|message| message.role == ChatRole::System)),
+                || {
+                    usize::from(
+                        self.messages
+                            .first()
+                            .is_some_and(|message| message.role == ChatRole::System),
+                    )
+                },
                 |last| last.end,
             );
             let stage_full = |user: &ChatMessage, record: &mut Value| -> Result<(), String> {
@@ -2605,21 +2734,21 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 let (filtered, view, start) = filter_model_messages_with_snapshot(
                     self.context,
                     &self.request.conversation,
-                    self.request.limits.tool_result_chars,
+                    limits.tool_result_chars,
                     Some(current),
                     messages.to_vec(),
                 )?;
-                let (kept, delivered) = budget::fit(
-                    filtered, self.rounds, &offered, self.request.limits, limit,
-                );
-                Ok((kept, delivered, view, start))
+                let fitted = destination.draft(filtered, self.rounds, |delivered| {
+                    finalize_model_messages_with_expected(self.context, delivered, Some(&view))
+                })?;
+                Ok((fitted, view, start))
             };
             let fit_and_finalize = |messages: &mut [ChatMessage],
                                     full_prompt: &mut Option<RenderedProjection>|
              -> Result<_, String> {
-                let (mut kept, mut delivered, mut view, mut start) = fit(messages)?;
-                if let Some(full) =
-                    full_prompt.take_if(|_| self.checkpoint_clipped || kept.len() != messages.len())
+                let (mut fitted, mut view, mut start) = fit(messages)?;
+                if let Some(full) = full_prompt
+                    .take_if(|_| self.checkpoint_clipped || fitted.kept.len() != messages.len())
                 {
                     // A clipped base selects this wake's full projection once.
                     // Replays and retries must use the same body and ownership.
@@ -2628,15 +2757,11 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         stage_full(&user, &mut record)?;
                     }
                     messages[current] = user;
-                    (kept, delivered, view, start) = fit(messages)?;
+                    (fitted, view, start) = fit(messages)?;
                 }
-                let finalized = finalize_model_messages_with_expected(
-                    self.context, delivered, Some(&view),
-                )?;
-                Ok((kept, finalized, view, start))
+                Ok((fitted, view, start))
             };
-            let max_tokens = ctx.max_tokens;
-            let (mut kept, mut delivered, mut projection_view, mut material_start) =
+            let (mut fitted, mut projection_view, mut material_start) =
                 match fit_and_finalize(self.messages, self.effective_full_prompt) {
                     Ok(fitted) => fitted,
                     Err(reason) => return abort(Failure::Failed(reason)),
@@ -2645,10 +2770,10 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 && crate::persona::applies(self.context)
             {
                 let compacted = self.checkpoint_clipped
-                    || match self
-                        .store
-                        .has_compaction_checkpoint(&self.request.conversation, &self.request.generation)
-                    {
+                    || match self.store.has_compaction_checkpoint(
+                        &self.request.conversation,
+                        &self.request.generation,
+                    ) {
                         Ok(has) => has,
                         Err(reason) => return abort(Failure::Failed(reason)),
                     };
@@ -2664,7 +2789,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         self.request,
                         self.delivery,
                         effective_memory_store,
-                        &delivered,
+                        &fitted.chat.messages,
                     ) {
                         if self.delivery.missing_wake_plan() {
                             // Rebuilding would introduce unverified relationship text and
@@ -2738,24 +2863,18 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         }
                         *self.effective_sections = record.pointer("/pending/sections").cloned();
                         self.messages[current] = rebuilt_user;
-                        let (re_kept, refinalized, re_view, start) = match fit_and_finalize(
-                            self.messages,
-                            self.effective_full_prompt,
-                        ) {
-                            Ok(fitted) => fitted,
-                            Err(reason) => return abort(Failure::Failed(reason)),
-                        };
-                        kept = re_kept;
-                        delivered = refinalized;
-                        projection_view = re_view;
-                        material_start = start;
+                        (fitted, projection_view, material_start) =
+                            match fit_and_finalize(self.messages, self.effective_full_prompt) {
+                                Ok(fitted) => fitted,
+                                Err(reason) => return abort(Failure::Failed(reason)),
+                            };
                         if let Err(still_missing) = audit_request_identity(
                             self.context,
                             &cfg,
                             self.request,
                             self.delivery,
                             effective_memory_store,
-                            &delivered,
+                            &fitted.chat.messages,
                         ) {
                             return abort(Failure::Failed(format!(
                                 "post-compaction identity missing after re-briefing: {still_missing}"
@@ -2786,248 +2905,464 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
             if let Some(change) = BEFORE_MODEL_SUBMISSION.take() {
                 change();
             }
-            let mut project =
-                |messages: &mut [ChatMessage],
-                 recalled: &mut Vec<i64>,
-                 incarnation: &mut Option<String>,
-                 full: &mut Option<RenderedProjection>| {
-                    let (replay, tail) = messages.split_at_mut(current);
-                    revalidate_all_material(
-                        self.context,
-                        &projection_view,
-                        self.request,
-                        self.delivery
-                            .memory_store
-                            .as_ref()
-                            .unwrap_or(self.memory_store),
-                        &mut tail[0],
-                        recalled,
-                        incarnation,
-                        full,
-                        Some((replay, self.rounds, self.replay_rounds)),
-                        self.effective_sections.as_ref(),
-                    )
-                };
-            let (mut refitted, mut submitted_material) = match project(
-                self.messages,
-                self.effective_recalled,
-                self.effective_incarnation,
-                self.effective_full_prompt,
-            ) {
-                Ok(selected) => selected,
-                Err(reason) => return abort(Failure::Failed(reason)),
-            };
-            if refitted {
-                let (re_kept, refinalized, final_view, start) =
-                    match fit_and_finalize(self.messages, self.effective_full_prompt) {
-                        Ok(fitted) => fitted,
-                        Err(reason) => return abort(Failure::Failed(reason)),
-                    };
-                if final_view["socialV2"]["context"]["stripFromModelText"]
+            let refit = |messages: &mut [ChatMessage],
+                         full: &mut Option<RenderedProjection>|
+             -> Result<_, String> {
+                let (updated, view, start) = fit_and_finalize(messages, full)?;
+                if view["socialV2"]["context"]["stripFromModelText"]
                     != projection_view["socialV2"]["context"]["stripFromModelText"]
-                    || final_view["memory"] != projection_view["memory"]
+                    || view["memory"] != projection_view["memory"]
+                    || crate::config::owner_id(&view) != crate::config::owner_id(&projection_view)
                 {
-                    return abort(Failure::Failed(
-                        "model view changed during Material projection".into(),
-                    ));
+                    return Err("model view changed during Material projection".into());
                 }
-                kept = re_kept;
-                delivered = refinalized;
-                material_start = start;
-            }
-            // Fitting only drops whole prior rounds. Check the final current user
-            // copy in case a filter crossed the edge of the owned block.
-            let sent_user = delivered.len() - (self.messages.len() - current);
-            if !self.effective_recalled.is_empty()
-                && (submitted_material.is_empty()
-                    || !delivered[sent_user]
-                        .content
-                        .first_text()
-                        .and_then(|text| text.get(material_start?..))
-                        .is_some_and(|owned| owned.starts_with(&submitted_material)))
-            {
-                self.effective_recalled.clear();
-                *self.effective_incarnation = None;
-                refitted = true;
-                submitted_material.clear();
-                replace_material_in_message(&mut self.messages[current], "");
-                if let Some(full) = self.effective_full_prompt.as_mut() {
-                    full.replace_material("");
+                Ok((updated, start))
+            };
+            let mut project = |fitted: &mut budget::Request,
+                               start: &mut Option<usize>,
+                               messages: &mut [ChatMessage],
+                               recalled: &mut Vec<i64>,
+                               incarnation: &mut Option<String>,
+                               full: &mut Option<RenderedProjection>|
+             -> Result<(bool, String), String> {
+                let had_full = full.is_some();
+                let (replay, tail) = messages.split_at_mut(current);
+                let (changed, mut material) = revalidate_all_material(
+                    self.context,
+                    &projection_view,
+                    self.request,
+                    self.delivery
+                        .memory_store
+                        .as_ref()
+                        .unwrap_or(self.memory_store),
+                    &mut tail[0],
+                    recalled,
+                    incarnation,
+                    full,
+                    Some((replay, self.rounds, self.replay_rounds)),
+                    self.effective_sections.as_ref(),
+                )?;
+                let mut updated = if changed {
+                    Some(refit(messages, full)?)
+                } else {
+                    None
+                };
+                let (candidate, offset) = updated
+                    .as_ref()
+                    .map_or((&*fitted, *start), |(draft, offset)| (draft, *offset));
+                // Quoted Material elsewhere in the request never confirms a receipt.
+                if !recalled.is_empty()
+                    && (material.is_empty()
+                        || !candidate
+                            .current_user_text
+                            .as_deref()
+                            .and_then(|text| text.get(offset?..))
+                            .is_some_and(|owned| owned.starts_with(&material)))
+                {
+                    recalled.clear();
+                    *incarnation = None;
+                    material.clear();
+                    replace_material_in_message(&mut messages[current], "");
+                    if let Some(full) = full.as_mut() {
+                        full.replace_material("");
+                    }
+                    updated = Some(refit(messages, full)?);
                 }
-                (kept, delivered, _, _) =
-                    match fit_and_finalize(self.messages, self.effective_full_prompt) {
-                        Ok(fitted) => fitted,
-                        Err(reason) => return abort(Failure::Failed(reason)),
-                    };
-            }
-            let request_bytes = serde_json::to_vec(&delivered).map_or(0, |bytes| bytes.len());
-            // A changed projection required another fit and policy read. Only
-            // that path needs a second snapshot to verify the resulting body.
-            if refitted {
-                match project(
+                // Selecting a full projection can persist a new pending briefing.
+                // Recheck after that write even when filtering produced identical bytes.
+                let mut reserve_again = had_full && full.is_none();
+                if let Some((draft, offset)) = updated {
+                    reserve_again |= fitted.size != draft.size || fitted.payload != draft.payload;
+                    *fitted = draft;
+                    *start = offset;
+                }
+                Ok((reserve_again, material))
+            };
+            let current_capacity =
+                |fresh: &Value, deadline: Option<std::time::Instant>| -> Result<u64, Failure> {
+                    let live = ctx.route.current(fresh)?;
+                    let now = Limits::from_config(fresh);
+                    if max_tokens > live.max_output_tokens {
+                        return Err(Failure::Failed(budget::overflow()));
+                    }
+                    if (ctx.repeats > 0 && ctx.route.spec.retry_429 && !live.retry_429)
+                        || (limits.image_input && !now.image_input)
+                        || limits.tool_result_chars > now.tool_result_chars
+                    {
+                        return Err(Failure::Cancelled);
+                    }
+                    if self.context.shadow.is_none() {
+                        ctx.route
+                            .validate_binding_with_deadline(self.context, deadline)?;
+                        if search != routes::Search::Off
+                            && search::current_with_deadline(
+                                self.context,
+                                fresh,
+                                self.request,
+                                self.delivery,
+                                &ctx.route.spec,
+                                deadline,
+                            )? != search
+                        {
+                            return Err(Failure::Failed(
+                                "search permission changed before submission".into(),
+                            ));
+                        }
+                    }
+                    Ok(ctx.route.input_capacity(fresh, &live, max_tokens))
+                };
+            let mut can_refit = true;
+            let (attempt, prefix, submitted_material) = loop {
+                if let Err(failure) = check_time(self.cancelled, self.deadline) {
+                    return abort(failure);
+                }
+                let pending = match self.context.load_config() {
+                    Ok(cfg) => cfg,
+                    Err(reason) => return abort(Failure::Failed(reason.into())),
+                };
+                let capacity = match current_capacity(&pending, None) {
+                    Ok(current) => current,
+                    Err(failure) => return abort(failure),
+                };
+                if can_refit && destination.check(fitted.size, capacity).is_err() {
+                    // A draft can exceed the limit because it still contains stale
+                    // optional Material. Verify it before ruling out the required body.
+                    if let Err(reason) = project(
+                        &mut fitted,
+                        &mut material_start,
+                        self.messages,
+                        self.effective_recalled,
+                        self.effective_incarnation,
+                        self.effective_full_prompt,
+                    ) {
+                        return abort(Failure::Failed(reason));
+                    }
+                }
+                if let Err(reason) = destination.check(fitted.size, capacity) {
+                    return abort(Failure::Failed(reason));
+                }
+                let prefix = ctx.route.prefix(&fitted.payload);
+                let attempt = match self.store.next_attempt(
+                    self.request,
+                    ctx.route_idx,
+                    fitted.size,
+                    &prefix,
+                    search,
+                ) {
+                    Ok(attempt) => attempt,
+                    Err(reason) => return abort(Failure::Failed(reason)),
+                };
+                #[cfg(test)]
+                if let Some(change) = AFTER_ATTEMPT_RESERVED.take() {
+                    change();
+                }
+                let withdraw = |failure| match self.store.not_submitted(&self.request.id, &attempt)
+                {
+                    Ok(()) => abort(failure),
+                    Err(error) => abort(Failure::Failed(error)),
+                };
+                if let Err(failure) = check_time(self.cancelled, self.deadline) {
+                    return withdraw(failure);
+                }
+                let validation = project(
+                    &mut fitted,
+                    &mut material_start,
                     self.messages,
                     self.effective_recalled,
                     self.effective_incarnation,
                     self.effective_full_prompt,
-                ) {
-                    Ok((false, text)) if text == submitted_material => {}
-                    Ok(_) => {
-                        return abort(Failure::Failed(
+                )
+                .map_err(Failure::Failed)
+                .and_then(|projected| {
+                    let view_deadline = self
+                        .deadline
+                        .into_std()
+                        .min(std::time::Instant::now() + crate::briefing::WAKE_RECALL_BUDGET);
+                    let fresh = self.request.tools.submission_view(
+                        self.context,
+                        &authority_menu,
+                        view_deadline,
+                    ).map_err(|error| match error {
+                        tools::CheckError::Revoked(_) => Failure::Cancelled,
+                        tools::CheckError::Unavailable(reason) => Failure::Failed(reason),
+                    })?;
+                    #[cfg(test)]
+                    if let Some(change) = BEFORE_FINAL_CAPACITY.take() {
+                        change(view_deadline);
+                    }
+                    let capacity = current_capacity(&fresh, Some(view_deadline))?;
+                    destination.check(fitted.size, capacity)?;
+                    if fresh["socialV2"]["context"]["stripFromModelText"]
+                        != projection_view["socialV2"]["context"]["stripFromModelText"]
+                        || fresh["memory"] != projection_view["memory"]
+                        || crate::config::owner_id(&fresh) != crate::config::owner_id(&projection_view)
+                    {
+                        return Err(Failure::Failed("model view changed before submission".into()));
+                    }
+                    Ok(projected)
+                });
+
+                // Any synchronous policy read can cross a turn boundary. Preserve
+                // an explicit revocation, then check the hard and live clocks
+                // even when validation failed. Only a confirmed cap overrides
+                // the original policy error.
+                if matches!(validation, Err(Failure::Cancelled)) {
+                    return withdraw(Failure::Cancelled);
+                }
+                if let Err(failure) = check_time(self.cancelled, self.deadline) {
+                    return withdraw(failure);
+                }
+                let live_cap = self.delivery.check_deadline(
+                    &self.context.without_read_retries(),
+                    &self.request.conversation,
+                );
+                if let Err(failure) = check_time(self.cancelled, self.deadline) {
+                    return withdraw(failure);
+                }
+                let (reserve_again, submitted_material) = match (validation, live_cap) {
+                    (_, Err(reason)) if reason == DEADLINE_EXCEEDED => {
+                        return withdraw(Failure::Failed(reason));
+                    }
+                    (Err(failure), _) => return withdraw(failure),
+                    (Ok(_), Err(reason)) => return withdraw(Failure::Failed(reason)),
+                    (Ok(projected), Ok(())) => projected,
+                };
+                if reserve_again {
+                    if !can_refit {
+                        return withdraw(Failure::Failed(
                             crate::briefing::WAKE_BRIEFING_CHANGED.into(),
-                        ))
+                        ));
                     }
-                    Err(reason) => return abort(Failure::Failed(reason)),
-                }
-            }
-            let view_deadline = self
-                .deadline
-                .into_std()
-                .min(std::time::Instant::now() + crate::briefing::WAKE_RECALL_BUDGET);
-            let fresh =
-                match self
-                    .request
-                    .tools
-                    .submission_view(self.context, &offered, view_deadline)
-                {
-                    Ok(view) => view,
-                    Err(tools::CheckError::Revoked(_)) => return abort(Failure::Cancelled),
-                    Err(tools::CheckError::Unavailable(reason)) => {
-                        return abort(Failure::Failed(reason))
+                    if let Err(reason) = self.store.not_submitted(&self.request.id, &attempt) {
+                        return abort(Failure::Failed(reason));
                     }
-                };
-            if fresh["socialV2"]["context"]["stripFromModelText"]
-                != projection_view["socialV2"]["context"]["stripFromModelText"]
-                || fresh["memory"] != projection_view["memory"]
-                || crate::config::owner_id(&fresh) != crate::config::owner_id(&projection_view)
-            {
-                return abort(Failure::Failed(
-                    "model view changed before submission".into(),
-                ));
-            }
-            if let Err(reason) = self.delivery.check_deadline(
-                &self.context.without_read_retries(),
-                &self.request.conversation,
-            ) {
-                return abort(Failure::Failed(reason));
-            }
-            if let Err(failure) = check_time(self.cancelled, self.deadline) {
-                return abort(failure);
-            }
-            // A local refusal leaves the attempt unsubmitted. Failed
-            // dispatches still record the slice offered to the client.
-            if self.context.shadow.is_none() {
-                let base_url = ctx.route.target.endpoint.base_url();
-                let allowed = if self.context.scenario.is_some() {
-                    routes::local_model_allowed(self.context, base_url)
-                } else {
-                    routes::ensure_endpoint_allowed(base_url).is_ok()
-                };
-                if !allowed {
-                    let failure = crate::model_failure::Failure::new("network", "MODEL_CONNECTION_ERROR");
-                    return missed_step("network", failure.summary(), &kept, None, 0, request_bytes, None);
+                    can_refit = false;
+                    continue;
                 }
-            }
-            // #183: a capture the operator armed takes this request as `model_step` hands it to the
-            // model client, which adds only the OpenAI wire framing.
+                break (attempt, prefix, submitted_material);
+            };
+            let budget::Request {
+                kept,
+                chat,
+                payload,
+                size,
+                ..
+            } = fitted;
+            let request_bytes = size.bytes;
             crate::upstream_capture::offer(
                 self.context,
                 crate::upstream_capture::Route::Harness,
-                || {
-                    let chat = ChatRequest::new(model_messages(
-                        delivered.clone(),
-                        self.request.limits.image_input,
-                    ))
-                    .with_tools(offered.clone());
-                    ctx.capture_request(&chat, max_tokens)
-                },
+                || ctx.capture_request(&chat, max_tokens),
             );
-            let dispatch = async {
-                if let Some(shadow) = &self.context.shadow {
-                    let messages = model_messages(delivered, self.request.limits.image_input);
-                    shadow.submitted_material(
-                        crate::briefing::estimate_tokens(&submitted_material),
+            ctx.submit(attempt.clone(), prefix);
+            self.progress
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .first_dispatch
+                .get_or_insert_with(std::time::Instant::now);
+            // Frames use only this short in-memory guard. Release it before recording
+            // an observation or taking any other lock, and never hold it across await.
+            let frames = Arc::new(std::sync::Mutex::new(frames::Frames::new(search)));
+            let (outcome, arrival) = {
+                let dispatch = async {
+                    let answer = if let Some(shadow) = &self.context.shadow {
+                        shadow.submitted_material(
+                            crate::briefing::estimate_tokens(&submitted_material),
+                            self.effective_recalled,
+                        );
+                        shadow.model_request(&chat.messages, &offered);
+                        Ok((
+                            StreamEnd {
+                                captured_content: Some(ChatMessage::assistant("[SILENT]").content),
+                                captured_stop_reason: Some(StopReason::Completed("stop".into())),
+                                ..Default::default()
+                            },
+                            None,
+                            false,
+                        ))
+                    } else {
+                        let store = self.store.clone();
+                        let turn = self.request.id.clone();
+                        let observed_attempt = attempt.clone();
+                        let credentials = ctx.credentials.to_vec();
+                        model_step(
+                            self.client,
+                            ctx.route,
+                            ctx.credentials,
+                            payload,
+                            self.cancelled,
+                            &frames,
+                            move |action| {
+                                store.record_search(
+                                    &turn,
+                                    &observed_attempt,
+                                    "search_observed",
+                                    action,
+                                    &credentials,
+                                )
+                            },
+                        )
+                        .await
+                    };
+                    // Capture the live observation cap at receipt, before any
+                    // accounting writes can consume the remaining time.
+                    let arrival = if answer.is_ok() {
+                        self.delivery
+                            .check_deadline(self.context, &self.request.conversation)
+                    } else {
+                        Ok(())
+                    };
+                    (answer, arrival)
+                };
+                tokio::pin!(dispatch);
+                // Poll the client before persisting submitted IDs. A cancellation
+                // while waiting for response headers must not erase the handoff.
+                let immediate = dispatch.as_mut().now_or_never();
+                if self.has_briefing_or_recall {
+                    if let Err(reason) = self.store.record_wake_briefing_submitted(
+                        &self.request.id,
+                        &attempt,
                         self.effective_recalled,
-                    );
-                    shadow.model_request(&messages, &offered);
-                    Ok((
-                        StreamEnd {
-                            captured_content: Some(ChatMessage::assistant("[SILENT]").content),
-                            captured_stop_reason: Some(StopReason::Completed("stop".into())),
-                            ..Default::default()
-                        },
-                        None,
-                    ))
-                } else {
-                    model_step(
-                        self.client,
-                        ctx.route,
-                        ctx.credentials,
-                        delivered,
-                        offered,
-                        max_tokens,
-                        self.request.limits.image_input,
-                        self.cancelled,
-                    )
-                    .await
+                        self.effective_incarnation.as_deref(),
+                    ) {
+                        let response_usage = match immediate.as_ref().map(|(result, _)| result) {
+                            Some(Ok((end, ..))) => Some(end.captured_usage.clone()),
+                            Some(Err(ModelFailure::Stopped { end, .. })) => {
+                                Some(end.captured_usage.clone())
+                            }
+                            Some(Err(ModelFailure::Cancelled(usage))) => Some(usage.clone()),
+                            _ => frames
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .usage
+                                .clone()
+                                .map(Some),
+                        };
+                        return routes::StepResult::Abort {
+                            abort: routes::StepAbort::Failed(reason),
+                            response_usage,
+                        };
+                    }
+                }
+                match immediate {
+                    Some(outcome) => outcome,
+                    None => dispatch.await,
                 }
             };
-            tokio::pin!(dispatch);
-            // Poll the client before persisting submitted IDs. A cancellation
-            // while waiting for response headers must not erase the handoff.
-            let immediate = dispatch.as_mut().now_or_never();
-            if self.has_briefing_or_recall {
-                if let Err(reason) = self.store.record_wake_briefing_submitted(
+            let observed = frames
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .usage
+                .clone();
+            if self.context.shadow.is_none() {
+                let mut report = {
+                    let facts = frames.lock().unwrap_or_else(|p| p.into_inner());
+                    if facts.search.prevent_replay(outcome.as_ref().err()) {
+                        ctx.prevent_replay();
+                    }
+                    facts.search.report(outcome.as_ref().err())
+                };
+                if search == routes::Search::Managed
+                    && outcome.as_ref().is_ok_and(|(end, _, _)| {
+                        end.captured_content.as_ref().is_some_and(|content| {
+                            content
+                                .tool_calls()
+                                .iter()
+                                .any(|call| call.fn_name == "web_search")
+                        })
+                    })
+                {
+                    report["status"] = Value::from("requested");
+                }
+                if let Err(reason) = self.store.record_search(
                     &self.request.id,
-                    self.attempt_id,
-                    self.effective_recalled,
-                    self.effective_incarnation.as_deref(),
+                    &attempt,
+                    "search",
+                    report,
+                    ctx.credentials,
                 ) {
-                    let end = match immediate.as_ref() {
-                        Some(Ok((end, _))) => Some(end),
-                        Some(Err(
-                            ModelFailure::Stopped { end, .. } | ModelFailure::Cancelled(Some(end)),
-                        )) => Some(end.as_ref()),
-                        _ => None,
+                    // Failure to persist the search receipt does not undo the submission
+                    // or erase counters already observed on the provider response.
+                    let response_usage = match &outcome {
+                        Ok((end, ..)) => Some(end.captured_usage.clone()),
+                        Err(ModelFailure::Stopped { end, .. }) => Some(end.captured_usage.clone()),
+                        Err(ModelFailure::Cancelled(usage)) => Some(usage.clone()),
+                        Err(_) => observed.clone().map(Some),
                     };
                     return routes::StepResult::Abort {
                         abort: routes::StepAbort::Failed(reason),
-                        response_usage: end.map(|e| e.captured_usage.clone()),
-                        tokens_charged: end.and_then(|e| charge_of(e).ok()).unwrap_or(0),
+                        response_usage,
                     };
                 }
             }
-            let outcome = match immediate {
-                Some(outcome) => outcome,
-                None => dispatch.await,
+            let (outcome_kind, usage, late) = match &outcome {
+                Ok((end, _, late)) => ("received", end.captured_usage.as_ref(), *late),
+                Err(ModelFailure::InputLength(_)) => ("input-length", None, false),
+                Err(ModelFailure::RateLimited { .. }) => ("quota", observed.as_ref(), false),
+                Err(ModelFailure::Cancelled(usage)) => ("cancelled", usage.as_ref(), false),
+                Err(ModelFailure::Stopped { reason, end, .. }) => (
+                    crate::model_failure::Failure::classify("", reason).class,
+                    end.captured_usage.as_ref(),
+                    false,
+                ),
+                Err(ModelFailure::Terminal { reason, .. }) => {
+                    let class = crate::model_failure::Failure::classify("", reason).class;
+                    (
+                        if matches!(class, "network" | "timeout") {
+                            "unconfirmed"
+                        } else {
+                            class
+                        },
+                        observed.as_ref(),
+                        false,
+                    )
+                }
+                Err(ModelFailure::Dropped(_)) => ("unconfirmed", observed.as_ref(), false),
             };
-            let (end, quota_signal) = match outcome {
+            #[cfg(test)]
+            if let Some(change) = BEFORE_MODEL_RECEIPT.take() {
+                change();
+            }
+            if let Err(reason) =
+                self.store
+                    .model_receipt(&self.request.id, &attempt, outcome_kind, usage, late)
+            {
+                return routes::StepResult::Abort {
+                    abort: routes::StepAbort::Failed(reason),
+                    response_usage: usage.cloned().map(Some),
+                };
+            }
+            let (end, quota_signal, late_usage) = match outcome {
                 Ok(result) => result,
-                Err(ModelFailure::Cancelled(end)) => {
-                    return routes::StepResult::Abort {
-                        abort: routes::StepAbort::Cancelled,
-                        response_usage: end.map(|e| e.captured_usage),
-                        tokens_charged: 0,
+                Err(ModelFailure::InputLength(quota_signal)) => {
+                    return routes::StepResult::Missed {
+                        miss: routes::Miss::InputLength(size),
+                        summary: budget::length_rejected(),
+                        response_usage: None,
+                        request_bytes,
+                        message_refs: Vec::new(),
+                        observe_health: false,
+                        quota_signal,
                     };
                 }
-                Err(ModelFailure::Stopped { reason, end, quota_signal }) => {
-                    let response_usage = Some(end.captured_usage.clone());
-                    let tokens_charged = match charge_of(&end) {
-                        Ok(charged) => charged,
-                        Err(err) => {
-                            return routes::StepResult::Abort {
-                                abort: routes::StepAbort::Failed(err.into()),
-                                response_usage,
-                                tokens_charged: 0,
-                            };
-                        }
+                Err(ModelFailure::Cancelled(usage)) => {
+                    return routes::StepResult::Abort {
+                        abort: routes::StepAbort::Cancelled,
+                        response_usage: Some(usage),
                     };
+                }
+                Err(ModelFailure::Stopped {
+                    reason,
+                    end,
+                    quota_signal,
+                }) => {
+                    let response_usage = Some(end.captured_usage.clone());
                     let class = crate::model_failure::Failure::classify("", &reason).class;
                     return missed_step(
                         class,
                         reason,
                         &kept,
                         response_usage,
-                        tokens_charged,
                         request_bytes,
                         quota_signal,
                     );
@@ -3036,72 +3371,94 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     return routes::StepResult::Missed {
                         miss: routes::Miss::Dropped,
                         summary: reason,
-                        response_usage: None,
-                        tokens_charged: 0,
+                        response_usage: observed.map(Some),
                         request_bytes,
                         message_refs: Vec::new(),
                         observe_health: true,
                         quota_signal: None,
                     };
                 }
-                Err(ModelFailure::RateLimited { reason, wait, quota_signal }) => {
+                Err(ModelFailure::RateLimited {
+                    reason,
+                    wait,
+                    quota_signal,
+                    ..
+                }) => {
                     return routes::StepResult::Missed {
                         miss: routes::Miss::RateLimited { wait },
                         summary: reason,
-                        response_usage: None,
-                        tokens_charged: 0,
+                        response_usage: observed.map(Some),
                         request_bytes,
                         message_refs: Vec::new(),
                         observe_health: true,
                         quota_signal,
                     };
                 }
-                Err(ModelFailure::Terminal { reason, quota_signal }) => {
+                Err(ModelFailure::Terminal {
+                    reason,
+                    quota_signal,
+                }) => {
                     let class = crate::model_failure::Failure::classify("", &reason).class;
-                    return missed_step(class, reason, &kept, None, 0, request_bytes, quota_signal);
+                    return missed_step(
+                        class,
+                        reason,
+                        &kept,
+                        observed.map(Some),
+                        request_bytes,
+                        quota_signal,
+                    );
                 }
             };
             let response_usage = Some(end.captured_usage.clone());
-            if let Err(failure) = check_bound(self.request, self.cancelled, self.deadline) {
+            if let Err(reason) = arrival {
+                return routes::StepResult::Abort {
+                    abort: routes::StepAbort::Failed(reason),
+                    response_usage,
+                };
+            }
+            // A received terminal answer survives time spent settling its receipt.
+            // New tools and subsequent requests still check the original deadline.
+            if let Err(failure) = check_authority(self.request, self.cancelled) {
                 return routes::StepResult::Abort {
                     abort: failure.into_abort(),
                     response_usage,
-                    tokens_charged: 0,
                 };
             }
-            let tokens_charged = match charge_of(&end) {
-                Ok(charged) => charged,
-                Err(err) => {
-                    return routes::StepResult::Abort {
-                        abort: routes::StepAbort::Failed(err.into()),
-                        response_usage,
-                        tokens_charged: 0,
-                    };
-                }
-            };
+            let masked_search = search::credential_redacted_calls(&end, ctx.credentials);
             let mut raw = match serde_json::to_value(end) {
                 Ok(raw) => raw,
                 Err(_) => {
                     return routes::StepResult::Abort {
-                        abort: routes::StepAbort::Failed("harness model response could not be recorded".into()),
+                        abort: routes::StepAbort::Failed(
+                            "harness model response could not be recorded".into(),
+                        ),
                         response_usage,
-                        tokens_charged,
                     };
                 }
             };
+            raw["usage_late"] = Value::Bool(late_usage);
             redact(&mut raw, ctx.credentials);
             let end: StreamEnd = match serde_json::from_value(raw.clone()) {
                 Ok(end) => end,
                 Err(_) => {
                     return routes::StepResult::Abort {
-                        abort: routes::StepAbort::Failed("harness model response could not be recorded".into()),
+                        abort: routes::StepAbort::Failed(
+                            "harness model response could not be recorded".into(),
+                        ),
                         response_usage,
-                        tokens_charged,
                     };
                 }
             };
             let content = end.captured_content.unwrap_or_default();
-            let calls: Vec<_> = content.tool_calls().into_iter().cloned().collect();
+            let mut calls: Vec<_> = content.tool_calls().into_iter().cloned().collect();
+            search::refuse_redacted_calls(&mut calls, &masked_search);
+            if search != routes::Search::Managed && calls.iter().any(|c| c.fn_name == "web_search")
+            {
+                return routes::StepResult::Abort {
+                    abort: routes::StepAbort::Failed("search function was not offered".into()),
+                    response_usage,
+                };
+            }
             let text = content.joined_texts().unwrap_or_default();
             if calls.is_empty() {
                 if let Some(failure) = crate::model_failure::plain_output_failure(&text) {
@@ -3110,31 +3467,44 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         failure.summary(),
                         &kept,
                         response_usage,
-                        tokens_charged,
                         request_bytes,
                         quota_signal,
                     );
                 }
             }
-            let message =
-                ChatMessage::assistant(content).with_reasoning_content(end.captured_reasoning_content);
-            let event = Event::Assistant {
-                text,
-                raw,
-                message,
-            };
+            let message = ChatMessage::assistant(content)
+                .with_reasoning_content(end.captured_reasoning_content);
+            if calls.is_empty() {
+                self.progress
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .terminal_answer = true;
+            }
+            let event = Event::Assistant { text, raw, message };
+            let offered = chat
+                .tools
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| match tool.name {
+                    genai::chat::ToolName::Custom(name) => Some(name),
+                    genai::chat::ToolName::WebSearch => None,
+                })
+                .collect();
             routes::StepResult::Answered {
-                value: TurnStepOutput { event, calls },
+                value: TurnStepOutput {
+                    event,
+                    calls,
+                    offered,
+                    route_idx: ctx.route_idx,
+                },
                 response_usage,
-                tokens_charged,
                 quota_signal,
             }
         })
     }
 
     fn on_miss_transition(&mut self, _next: routes::Next) -> Result<(), routes::StepAbort> {
-        check_bound(self.request, self.cancelled, self.deadline)
-            .map_err(Failure::into_abort)?;
+        check_bound(self.request, self.cancelled, self.deadline).map_err(Failure::into_abort)?;
         self.store
             .fail_attempt(&self.request.id)
             .map_err(routes::StepAbort::Failed)?;
@@ -3169,34 +3539,20 @@ fn check_bound(
     deadline: tokio::time::Instant,
 ) -> Result<(), Failure> {
     check_time(cancelled, deadline)?;
+    check_authority(request, cancelled)
+}
+
+fn check_authority(
+    request: &TurnRequest,
+    cancelled: &watch::Receiver<bool>,
+) -> Result<(), Failure> {
+    if *cancelled.borrow() {
+        return Err(Failure::Cancelled);
+    }
     request.tools.check().map_err(|error| match error {
         tools::CheckError::Revoked(_) => Failure::Cancelled,
         tools::CheckError::Unavailable(reason) => Failure::Failed(reason),
     })
-}
-
-/// The tokens a model response is charged: its reported usage (total, else prompt plus completion), else its
-/// serialized size, since a provider without usage is charged conservatively for its generated payload.
-fn charge_of(end: &StreamEnd) -> Result<u32, &'static str> {
-    let usage = end
-        .captured_usage
-        .as_ref()
-        .and_then(|u| {
-            u.total_tokens.or_else(|| {
-                u.prompt_tokens
-                    .zip(u.completion_tokens)
-                    .map(|(a, b)| a.max(0).saturating_add(b.max(0)))
-            })
-        })
-        .filter(|v| *v > 0)
-        .map(|v| v as u32);
-    match usage {
-        Some(tokens) => Ok(tokens),
-        None => {
-            let raw = serde_json::to_value(end).map_err(|_| "harness model response could not be recorded")?;
-            Ok(raw.to_string().len().min(u32::MAX as usize) as u32)
-        }
-    }
 }
 
 fn take_stream_quota(end: &mut StreamEnd) -> Option<crate::quota_backoff::QuotaSignal> {
@@ -3206,125 +3562,129 @@ fn take_stream_quota(end: &mut StreamEnd) -> Option<crate::quota_backoff::QuotaS
         .and_then(routes::quota_signal_from_headers)
 }
 
-/// One model request on `route`; `max_tokens` is already capped by the route's limit.
+/// Submit the exact body prepared for the selected route.
 async fn model_step(
     client: &Client,
     route: &routes::Route,
     credentials: &[String],
-    messages: Vec<ChatMessage>,
-    tools: Vec<genai::chat::Tool>,
-    max_tokens: u32,
-    image_input: bool,
+    payload: Value,
     cancelled: &watch::Receiver<bool>,
-) -> Result<(StreamEnd, Option<crate::quota_backoff::QuotaSignal>), ModelFailure> {
-    // The pinned adapter drops delta.refusal. Preserve only its presence at the wire
-    // boundary; never retain the provider's refusal text in diagnostics or history.
-    let refused = Arc::new(AtomicBool::new(false));
-    let refusal_flag = refused.clone();
-    let mut options = ChatOptions::default()
-        .with_max_tokens(max_tokens)
+    frames: &Arc<std::sync::Mutex<frames::Frames>>,
+    observe: impl Fn(Value) -> Result<(), String> + Send + Sync + 'static,
+) -> Result<(StreamEnd, Option<crate::quota_backoff::QuotaSignal>, bool), ModelFailure> {
+    // Only the synchronous frame callback and this reader touch the guard. No nested locks or I/O.
+    let sink = frames.clone();
+    let protocol = route.spec.protocol;
+    let options = ChatOptions::default()
+        .with_extra_body(payload)
         .with_stream_accumulation(true)
         .with_include_usage(true)
         .with_raw_frame_fn(move |_, frame| {
-            if frame
-                .json()
-                .and_then(|value| {
-                    value["choices"].as_array().map(|choices| {
-                        choices.iter().any(|choice| {
-                            choice["finish_reason"] == "content_filter"
-                                || choice
-                                    .pointer("/delta/refusal")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|text| !text.is_empty())
-                        })
-                    })
-                })
-                .unwrap_or(false)
-            {
-                refusal_flag.store(true, Ordering::SeqCst);
+            if let Some(value) = frame.json() {
+                let observations = {
+                    let mut facts = sink.lock().unwrap_or_else(|p| p.into_inner());
+                    facts.observe(protocol, &value);
+                    facts.search.observations()
+                };
+                for action in observations {
+                    if observe(action).is_err() {
+                        sink.lock().unwrap_or_else(|p| p.into_inner()).failure =
+                            Some(crate::model_failure::Failure::new(
+                                "backend",
+                                "SEARCH_RECEIPT_UNAVAILABLE",
+                            ));
+                    }
+                }
             }
         });
-    // A route without an effort sends none, as before routes.
-    if let Some(effort) = route.spec.effort.as_deref().and_then(ReasoningEffort::from_keyword) {
-        options = options.with_reasoning_effort(effort);
-    }
     // SDK errors may contain provider payloads or URLs. Never format them into HER diagnostics.
     let mut response = client
         .exec_chat_stream(
             ModelSpec::Target(route.target.clone()),
-            ChatRequest::new(model_messages(messages, image_input)).with_tools(tools),
+            ChatRequest::default(),
             Some(&options),
         )
         .await
-        .map_err(|error| model_error(error, credentials))?;
+        .map_err(|error| model_error(error, credentials, true))?;
     let mut cancel = routes::Cancellation::from_watch(cancelled.clone());
-    let mut end = None;
-    let mut end_quota_signal = None;
-    loop {
+    let result = loop {
         let next = tokio::select! { biased;
             event = response.stream.next() => event,
             _ = cancel.cancelled() => {
-                return Err(ModelFailure::Cancelled(end.map(Box::new)));
+                let usage = frames.lock().unwrap_or_else(|p| p.into_inner()).usage.take();
+                return Err(ModelFailure::Cancelled(usage));
             }
         };
-        let Some(event) = next else {
-            break;
-        };
-        match event {
-            Ok(ChatStreamEvent::End(mut value)) => {
-                end_quota_signal = take_stream_quota(&mut value);
-                end = Some(value);
+        match next {
+            Some(Ok(ChatStreamEvent::End(end))) => break Ok(end),
+            Some(Ok(_)) => {}
+            Some(Err(error)) => {
+                // The SDK opens the HTTP request lazily. Its first stream poll
+                // can report the initial non-success status, before any frames.
+                let opening = !frames.lock().unwrap_or_else(|p| p.into_inner()).received;
+                break Err(model_error(error, credentials, opening));
             }
-            Ok(_) => {}
-            // A refusal already seen is the answer's failure, whatever the stream does after it.
-            Err(_) if refused.load(Ordering::SeqCst) => break,
-            Err(error) => return Err(model_error(error, credentials)),
+            None => {
+                break Err(ModelFailure::Dropped(
+                    crate::model_failure::Failure::new("network", "INCOMPLETE_STREAM").summary(),
+                ))
+            }
         }
-    }
-    if refused.load(Ordering::SeqCst) {
-        let reason = crate::model_failure::Failure::new("refusal", "MODEL_REFUSAL").summary();
-        // A refused answer that reached its end is charged its usage before the miss is decided (`Stopped`); a stream
-        // that ended without its end has no usage to charge.
-        return Err(match end {
-            Some(end) => ModelFailure::Stopped {
-                reason,
-                end: Box::new(end),
-                quota_signal: end_quota_signal,
-            },
-            None => reason.into(),
-        });
-    }
-    let end = end.ok_or_else(|| {
-        ModelFailure::Dropped(
-            crate::model_failure::Failure::new("network", "INCOMPLETE_STREAM").summary(),
-        )
-    })?;
-    if matches!(end.captured_stop_reason, Some(StopReason::ContentFilter(_))) {
+    };
+    let mut facts = frames.lock().unwrap_or_else(|p| p.into_inner());
+    let mut end = match result {
+        Ok(end) => end,
+        // The SDK returns an error instead of a stream end for a failed response.
+        // Keep any reported usage and the content-free terminal classification.
+        Err(_) if facts.failure.is_some() => StreamEnd::default(),
+        Err(error) => return Err(error),
+    };
+    let end_quota_signal = take_stream_quota(&mut end);
+    end.captured_usage = facts.usage.clone();
+    if let Err(failure) = facts.finish(protocol, &mut end) {
+        let reason = routes::redact_credentials(&failure.summary(), credentials);
+        if failure.code == "INCOMPLETE_STREAM" {
+            return Err(ModelFailure::Dropped(reason));
+        }
         return Err(ModelFailure::Stopped {
-            reason: crate::model_failure::Failure::new("refusal", "MODEL_REFUSAL").summary(),
+            reason,
             end: Box::new(end),
             quota_signal: end_quota_signal,
         });
     }
-    if !matches!(
-        end.captured_stop_reason,
-        Some(StopReason::Completed(_) | StopReason::ToolCall(_))
-    ) {
-        return Err(ModelFailure::Stopped {
-            reason: crate::model_failure::Failure::new("backend", "UNSAFE_FINISH_REASON").summary(),
-            end: Box::new(end),
-            quota_signal: end_quota_signal,
-        });
-    }
-    Ok((end, end_quota_signal))
+    Ok((end, end_quota_signal, facts.usage_late))
 }
 
-fn model_error(error: genai::Error, credentials: &[String]) -> ModelFailure {
+fn model_error(error: genai::Error, credentials: &[String], opening: bool) -> ModelFailure {
     let (miss, reason, quota_signal) = routes::classify_genai_error_with_quota(&error, credentials);
     match miss {
+        // An accepted stream may already have performed a hosted action.
+        // Only a definitive rejection while opening can authorize a smaller retry.
+        routes::Miss::Failed {
+            class: "input-length",
+        }
+        | routes::Miss::InputLength(_) => {
+            if opening {
+                ModelFailure::InputLength(quota_signal)
+            } else {
+                ModelFailure::Terminal {
+                    reason: crate::model_failure::Failure::new("backend", "INCOMPLETE_STREAM")
+                        .summary(),
+                    quota_signal,
+                }
+            }
+        }
         routes::Miss::Dropped => ModelFailure::Dropped(reason),
-        routes::Miss::RateLimited { wait } => ModelFailure::RateLimited { reason, wait, quota_signal },
-        routes::Miss::Empty | routes::Miss::Failed { .. } => ModelFailure::Terminal { reason, quota_signal },
+        routes::Miss::RateLimited { wait } => ModelFailure::RateLimited {
+            reason,
+            wait,
+            quota_signal,
+            rejected: opening && routes::http_status(&error) == Some(429),
+        },
+        routes::Miss::Empty | routes::Miss::Failed { .. } => ModelFailure::Terminal {
+            reason,
+            quota_signal,
+        },
     }
 }
 
@@ -3390,6 +3750,7 @@ fn filter_model_messages(context: &RuntimeContext, messages: Vec<ChatMessage>) -
 
 #[cfg(test)]
 /// Filter delivery copies after history replay; never rewrite canonical conversation facts.
+#[cfg(test)]
 fn filter_model_messages_for(
     context: &RuntimeContext,
     conversation: &str,
@@ -3867,6 +4228,11 @@ fn preview_tool_text(text: &str, cap: usize) -> String {
 /// Keep binary image parts in the canonical tool fact; never embed their base64 in model text.
 fn tool_message(call: &ToolCall, outcome: &Value) -> ChatMessage {
     let mut text = outcome.clone();
+    if call.fn_name == "web_search" {
+        if let Some(fields) = text.as_object_mut() {
+            fields.remove("_meta");
+        }
+    }
     let mut images = Vec::new();
     if let Some(blocks) = text["content"].as_array_mut() {
         blocks.retain(|block| {
@@ -4957,7 +5323,7 @@ mod tests {
         // Boundary 1: admitted + pending wake_briefing, then ObservationSleep without submission/tool -> unconfirmed, stripped on replay.
         let r1 = mk_req("t-obs-unconfirmed", &format!("{prefix}{mat_block}规范事实一"));
         let _ = h_store
-            .admit_with_briefing(&r1, &rendered_user(&r1.prompt, true), Some(mk_briefing(&r1.id, &[mem1])))
+            .admit_with_briefing(&r1, &mut rendered_user(&r1.prompt, true), Some(mk_briefing(&r1.id, &[mem1])), None)
             .unwrap();
         assert!(!store::Store::has_briefing(&context, key, token).unwrap());
         h_store
@@ -4969,12 +5335,12 @@ mod tests {
         // Boundary 2: submitted -> failed before model/tool confirmation -> still unconfirmed, previous ObservationSleep Material stripped on replay.
         let legacy = mk_req("t-legacy", &r1.prompt);
         h_store
-            .admit_with_briefing(&legacy, &rendered_user(&legacy.prompt, false), Some(mk_briefing(&legacy.id, &[mem1])))
+            .admit_with_briefing(&legacy, &mut rendered_user(&legacy.prompt, false), Some(mk_briefing(&legacy.id, &[mem1])), None)
             .unwrap();
         h_store.finish(&legacy.id, &Status::ObservationSleep, None).unwrap();
         let r2 = mk_req("t-sub-fail", &format!("{prefix}{mat_block}规范事实二"));
         let mut h2 = h_store
-            .admit_with_briefing(&r2, &rendered_user(&r2.prompt, true), Some(mk_briefing(&r2.id, &[mem1])))
+            .admit_with_briefing(&r2, &mut rendered_user(&r2.prompt, true), Some(mk_briefing(&r2.id, &[mem1])), None)
             .unwrap();
         assert_eq!(h2.rounds.len(), 2);
         for round in &h2.rounds {
@@ -4988,7 +5354,7 @@ mod tests {
         assert!(legacy_text.contains(prefix.trim_end()));
         assert!(!legacy_text.contains("第一条记忆") && !legacy_text.contains("规范事实一"));
         h_store
-            .record_wake_briefing_submitted(&r2.id, &h2.attempt, &[mem1], Some(&db_inc))
+            .record_wake_briefing_submitted(&r2.id, &h_store.start_test_attempt(&r2).unwrap(), &[mem1], Some(&db_inc))
             .unwrap();
         h_store
             .finish(&r2.id, &Status::Failed("interrupted after submit".into()), None)
@@ -4998,13 +5364,13 @@ mod tests {
 
         // Validated tool step confirms -> subsequent ObservationSleep preserves confirmation.
         let r3 = mk_req("t-tool-then-obs", &format!("{prefix}{mat_block}规范事实三"));
-        let h3 = h_store
-            .admit_with_briefing(&r3, &rendered_user(&r3.prompt, true), Some(mk_briefing(&r3.id, &[mem1])))
+        h_store
+            .admit_with_briefing(&r3, &mut rendered_user(&r3.prompt, true), Some(mk_briefing(&r3.id, &[mem1])), None)
             .unwrap();
         h_store
             .tool_start_confirming_briefing(
                 &r3.id,
-                &h3.attempt,
+                &h_store.start_test_attempt(&r3).unwrap(),
                 &ToolCall {
                     call_id: "c-valid-1".into(),
                     fn_name: "qq_wait_for_messages".into(),
@@ -5023,7 +5389,7 @@ mod tests {
         // Boundary 3 & 4: confirmed on t-tool-then-obs without hits applied yet -> next admit recovers idempotently & never double-counts.
         let r4 = mk_req("t-recover-hits", "下一轮事实");
         let h4 = h_store
-            .admit_with_briefing(&r4, &ChatMessage::user("下一轮事实"), None)
+            .admit_with_briefing(&r4, &mut ChatMessage::user("下一轮事实"), None, None)
             .unwrap();
         assert_eq!(h4.unapplied_hit_turns.len(), 1);
         recover_unapplied_briefing_hits(&context, &h_store, &turn_memory, &h4);
@@ -5189,8 +5555,9 @@ mod tests {
         rec1["pending"]["memoryIncarnation"] = json!(inc_before);
         let r1 = mk_req("t-partial", &format!("前缀\n\n{both_block}事实Alpha"));
         let _ = h_store
-            .admit_with_briefing(&r1, &rendered_user(&r1.prompt), Some(rec1))
+            .admit_with_briefing(&r1, &mut rendered_user(&r1.prompt), Some(rec1), None)
             .unwrap();
+        h_store.start_test_attempt(&r1).unwrap();
         let a1 = Event::Assistant {
             text: "收到".into(),
             raw: json!({}),
@@ -5214,7 +5581,7 @@ mod tests {
         crate::briefing_delivery::hold(&mut rec2, &plan2, "t-empty", "rev-1", &hashes, &[mem_a, mem_b]);
         rec2["pending"]["memoryIncarnation"] = json!(inc_before);
         let mut h2 = h_store
-            .admit_with_briefing(&r2, &rendered_user(&r2.prompt), Some(rec2))
+            .admit_with_briefing(&r2, &mut rendered_user(&r2.prompt), Some(rec2), None)
             .unwrap();
         filter_replay_material(&context, &r2, &turn_memory, &mut h2);
         let replay_t1 = h2.rounds[0].messages[0].content.first_text().unwrap();
@@ -5222,6 +5589,7 @@ mod tests {
         assert!(replay_t1.contains("事实Alpha"));
 
         // Revoke all pre-submission -> confirm_recalled = [] -> replay strips Material completely.
+        h_store.start_test_attempt(&r2).unwrap();
         let a2 = Event::Assistant {
             text: "收到二".into(),
             raw: json!({}),
@@ -5258,13 +5626,13 @@ mod tests {
         let plan3 = crate::briefing_delivery::plan(&rec3);
         crate::briefing_delivery::hold(&mut rec3, &plan3, "t-tool-fail", "rev-2", &hashes, &[mem_b]);
         rec3["pending"]["memoryIncarnation"] = json!(inc_before);
-        let h3 = h_store
-            .admit_with_briefing(&r3, &rendered_user(&r3.prompt), Some(rec3))
+        h_store
+            .admit_with_briefing(&r3, &mut rendered_user(&r3.prompt), Some(rec3), None)
             .unwrap();
         h_store
             .tool_start_confirming_briefing(
                 &r3.id,
-                &h3.attempt,
+                &h_store.start_test_attempt(&r3).unwrap(),
                 &ToolCall {
                     call_id: "c-fail-1".into(),
                     fn_name: "qq_wait_for_messages".into(),
@@ -5309,7 +5677,7 @@ mod tests {
             limits: Limits::from_config(&cfg),
         };
         let h4 = h_store
-            .admit_with_briefing(&r4, &ChatMessage::user("恢复后回合"), None)
+            .admit_with_briefing(&r4, &mut ChatMessage::user("恢复后回合"), None, None)
             .unwrap();
         assert!(!h4.unapplied_hit_turns.is_empty());
         filter_replay_material(&context, &r4, &turn_memory, &mut h4.clone());
@@ -5336,7 +5704,7 @@ mod tests {
             limits: Limits::from_config(&cfg),
         };
         let h5_fail = h_store
-            .admit_with_briefing(&r5_fail, &ChatMessage::user("再启动检查"), None)
+            .admit_with_briefing(&r5_fail, &mut ChatMessage::user("再启动检查"), None, None)
             .unwrap();
         assert!(
             h5_fail.unapplied_hit_turns.is_empty(),
@@ -5347,7 +5715,7 @@ mod tests {
             .unwrap();
         let r5 = mk_req("t-restart-after-skip", "再启动检查");
         let mut h5 = h_store
-            .admit_with_briefing(&r5, &ChatMessage::user("再启动检查"), None)
+            .admit_with_briefing(&r5, &mut ChatMessage::user("再启动检查"), None, None)
             .unwrap();
         filter_replay_material(&context, &r5, &turn_memory, &mut h5);
         let t1_replay_after_restore = h5.rounds[0].messages[0].content.first_text().unwrap();
@@ -5779,7 +6147,10 @@ mod tests {
         std::fs::write(root.join("config/config.json"), disabled_cfg.to_string()).unwrap();
         let mut disabled_history = store::History {
             session: "s-disabled".into(),
-            attempt: "a-disabled".into(),
+            through: 0,
+            gap: false,
+            adopted: false,
+            timing: Default::default(),
             summary: None,
             anchors: Vec::new(),
             rounds: vec![store::Round {
@@ -5789,10 +6160,11 @@ mod tests {
                 confirmed_recalled: vec![mem1],
                 confirmed_incarnation: Some(inc.clone()),
                 messages: replay_msgs,
+                positions: Vec::new(),
                 pieces: Vec::new(),
             }],
             unapplied_hit_turns: Vec::new(),
-            idle_from: None,
+            activity: None,
         };
         filter_replay_material(&context, &req, &turn_memory, &mut disabled_history);
         let stripped_hist = disabled_history.rounds[0].messages[0].content.first_text().unwrap();
@@ -5875,7 +6247,10 @@ mod tests {
         let busy_store = TurnMemoryStore::new();
         let mut locked_hist = store::History {
             session: "s-locked".into(),
-            attempt: "a-locked".into(),
+            through: 0,
+            gap: false,
+            adopted: false,
+            timing: Default::default(),
             summary: None,
             anchors: Vec::new(),
             rounds: vec![store::Round {
@@ -5899,10 +6274,11 @@ mod tests {
                         instruction_spans: vec![],
                     },
                 )],
+                positions: Vec::new(),
                 pieces: Vec::new(),
             }],
             unapplied_hit_turns: Vec::new(),
-            idle_from: None,
+            activity: None,
         };
         filter_replay_material(&context, &req, &busy_store, &mut locked_hist);
         let _ = locked_writer.execute_batch("ROLLBACK;");
@@ -6274,7 +6650,7 @@ mod tests {
             tools: Tools::empty(),
             limits: Limits::from_config(&enabled_cfg),
         };
-        let stored_user = bridge_user_message(
+        let mut stored_user = bridge_user_message(
             ChatMessage::user(short_text.clone()),
             &PromptSource::Rendered {
                 snapshot: true,
@@ -6299,8 +6675,9 @@ mod tests {
             }
         });
         let _ = store
-            .admit_with_briefing(&stored_req, &stored_user, Some(briefing_rec))
+            .admit_with_briefing(&stored_req, &mut stored_user, Some(briefing_rec), None)
             .unwrap();
+        store.start_test_attempt(&stored_req).unwrap();
         store
             .finish_confirming_briefing(
                 &stored_req.id,
@@ -6343,7 +6720,7 @@ mod tests {
             limits: Limits::from_config(&enabled_cfg),
         };
         let mut reopened_history = store
-            .admit_with_briefing(&cur_req, &cur_user, None)
+            .admit_with_briefing(&cur_req, &mut cur_user, None, None)
             .unwrap();
         let turn_mem = TurnMemoryStore::new();
         filter_replay_material(&context, &cur_req, &turn_mem, &mut reopened_history);

@@ -4,6 +4,19 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
 
+/// Scale the synthetic replay and its window together. The fixed instructions,
+/// schemas, summary input and output allowance must fit before replay pressure
+/// can exercise the checkpoint path. Preserve the authored share and round count.
+pub(super) fn budget_dimensions(cap: Option<u64>) -> (u64, usize) {
+    let window = cap.unwrap_or(1_000).max(1_000);
+    let scale = 32_000_u64.div_ceil(window);
+    (window * scale, scale as usize)
+}
+
+pub(super) fn history_padding(scale: usize) -> String {
+    "这是一段用于测试长对话历史预算与轮换摘要的合成中文背景记录。".repeat(32 * scale)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StreamMode {
     NonStreaming,
@@ -356,6 +369,23 @@ pub(super) fn summary_reply(model: &str, marker: &str) -> Value {
         "choices":[{"index":0, "message":{"role":"assistant", "content":marker},"finish_reason":"stop"}],
         "usage":{"prompt_tokens":200,"completion_tokens":16,"total_tokens":216}
     })
+}
+
+/// The isolated one-checkpoint scenarios already installed generation zero.
+pub(super) fn check_in_place_rebriefing(requests: &[CapturedModelRequest]) -> Result<(), String> {
+    let first = requests
+        .iter()
+        .find(|request| !request.is_summary)
+        .ok_or("missing first turn after checkpoint")?;
+    if first
+        .current_user
+        .lines()
+        .any(|line| line.starts_with("【简报 revision=") && line.ends_with("generation=0】"))
+    {
+        Ok(())
+    } else {
+        Err("the first turn after an in-place checkpoint must send a full Briefing in generation zero".into())
+    }
 }
 
 /// Only disposable scenario databases are inspected. A budget checkpoint may

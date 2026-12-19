@@ -201,7 +201,9 @@ impl<'a> Reader<'a> {
 
     /// The Checkpoint must refer to this reader's conversation and requested generation.
     pub(crate) fn checkpoint_summary(
-        &self, generation: &str, deadline: Option<std::time::Instant>,
+        &self,
+        generation: &str,
+        deadline: Option<std::time::Instant>,
     ) -> Result<Option<(String, Vec<Anchor>)>, String> {
         super::super::Store::latest_checkpoint_summary_within(
             &self.history,
@@ -336,7 +338,9 @@ impl<'a> Reader<'a> {
             None => None,
         };
         let res = (|| {
-            let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR.to_string())?;
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|_| STORAGE_ERROR.to_string())?;
             let bounds = Bounds::load(&tx, self.key).map_err(|_| STORAGE_ERROR.to_string())?;
             self.pinned_window_within(&tx, &bounds, links, deadline)
         })();
@@ -396,7 +400,12 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let links: Vec<Anchor> =
-                serde_json::from_value(checkpoint["anchors"].take()).map_err(|_| STORAGE_ERROR)?;
+                serde_json::from_value(if checkpoint.get("freshAnchors").is_some() {
+                    checkpoint["freshAnchors"].take()
+                } else {
+                    checkpoint["anchors"].take()
+                })
+                .map_err(|_| STORAGE_ERROR)?;
             if !links.is_empty() {
                 let window = self.pinned_window_within(&tx, &bounds, &links, deadline)?;
                 if !visit(window, links.len()) {
@@ -456,6 +465,98 @@ impl<'a> Reader<'a> {
             });
         }
         Ok(window)
+    }
+
+    /// Resolve from the journal's immutable event key, never by text or sequence.
+    pub(crate) fn inbound(&self, event_key: &str) -> Result<Option<Message>, String> {
+        let Some(db) = self.history.verbatim() else {
+            return Ok(None);
+        };
+        let sql=format!("{SELECT} JOIN verbatim_receipts r ON r.conversation=m.conversation
+            AND r.seq=m.seq AND r.source=m.source WHERE {SCOPED_ROW} AND r.identity=?2 AND m.direction='inbound'");
+        db.query_row(
+            &sql,
+            params![self.key, super::inbound_receipt(event_key)],
+            |r| self.message(r),
+        )
+        .optional()
+        .map_err(|_| STORAGE_ERROR.into())
+    }
+
+    pub(crate) fn excluded(&self, seq: i64) -> Result<bool, String> {
+        let Some(db) = self.history.verbatim() else {
+            return Ok(true);
+        };
+        let tx = db.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
+        let condition = super::excluded_original_sql(&tx, "?2").map_err(|_| STORAGE_ERROR)?;
+        let mut denied = tx
+            .prepare_cached(&format!("SELECT {condition}"))
+            .map_err(|_| STORAGE_ERROR)?;
+        denied
+            .query_row(params![self.key, seq], |row| row.get(0))
+            .map_err(|_| STORAGE_ERROR.into())
+    }
+
+    pub(crate) fn has_denied_replies(
+        &self,
+        positions: &[i64],
+        revision: i64,
+    ) -> Result<bool, String> {
+        if positions.is_empty() {
+            return Ok(false);
+        }
+        let Some(db) = self.history.verbatim() else {
+            return Ok(false);
+        };
+        let tx = db.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
+        let cleared = super::cleared_reply_sql(&tx).map_err(|_| STORAGE_ERROR)?;
+        let stale = super::super::denied_reply_grant_sql("?3", true);
+        let mut denied = tx
+            .prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM events e JOIN sessions s ON s.id=e.session_id
+                 WHERE s.conversation=?1 AND e.seq=?2 AND e.kind='assistant'
+                   AND ({cleared} OR {stale}))"
+            ))
+            .map_err(|_| STORAGE_ERROR)?;
+        for position in positions {
+            if denied
+                .query_row(params![self.key, position, revision], |row| {
+                    row.get::<_, bool>(0)
+                })
+                .map_err(|_| STORAGE_ERROR)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Check the receipt on the exact latest Checkpoint read by preparation.
+    pub(crate) fn checkpoint_learning_current(
+        &self,
+        session: &str,
+        through: i64,
+        summary: &str,
+        reply_epoch: &str,
+        revision: i64,
+    ) -> Result<bool, String> {
+        let Some(db) = self.history.verbatim() else {
+            return Ok(false);
+        };
+        db.query_row(
+            "SELECT json_extract(e.payload,'$.through') IS ?3
+                AND json_extract(e.payload,'$.summary') IS ?4
+                AND json_extract(e.payload,'$.learningBasis.replyEpoch') IS ?5
+                AND json_extract(e.payload,'$.learningBasis.revision') IS ?6
+             FROM events e JOIN sessions s ON s.id=e.session_id
+             WHERE s.conversation=?1 AND s.id=?2 AND e.kind='checkpoint'
+             ORDER BY e.seq DESC LIMIT 1",
+            params![self.key, session, through, summary, reply_epoch, revision],
+            |row| row.get(0),
+        )
+        .optional()
+        .map(Option::unwrap_or_default)
+        .map_err(|_| STORAGE_ERROR.into())
     }
 
     pub(crate) fn sequence(&self, seq: i64) -> Result<Detail, String> {

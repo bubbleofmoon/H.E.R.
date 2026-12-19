@@ -3280,6 +3280,17 @@ impl Hub {
                     }
                 }
             }
+            // The wake presents the batch together. Every original must
+            // carry the same learning revision to grant lasting writes.
+            if let Some(admission) = turn_admission.as_mut() {
+                let revision = admission.learning_revision;
+                if keys2.iter().any(|key| {
+                    self.inbound_admissions.get(key)
+                        .and_then(|(_, original)| original.learning_revision) != revision
+                }) {
+                    admission.learning_revision = None;
+                }
+            }
             #[cfg(test)]
             let cap_clock = self.cap_clock.clone();
             let task = tokio::spawn(async move {
@@ -5002,18 +5013,25 @@ mod tests {
     #[tokio::test]
     async fn mimic_first_ingress_uses_the_admitted_wake_defaults_under_the_store_gate() {
         let (_root, hub, _console) = harness_cap_fixture("mode-new", None).await;
-        let cfg = hub.context.load_config().unwrap();
+        let key = "group:420044";
+        let mut cfg = hub.context.load_config().unwrap();
+        // Distinguish the admitted wake defaults from a fresh config read.
+        cfg["socialV2"]["wake"]["batchWindowMs"] = json!(12_345);
         let stamp = hub.mode_stamp.as_ref().unwrap();
+        // The journal admits the event before the publication call.
+        let admission = social_state::capture_admission(&hub.context, key).unwrap();
+        assert_eq!(&admission.mode, stamp);
         let waits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let seen = waits.clone();
         crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move |wait| seen.borrow_mut().push(wait)));
         });
-        let stored = social_state::record_mimic_incoming(
+        let stored = social_state::record_mimic_incoming_admitted(
             &hub.context,
             &cfg,
             stamp,
-            "group:420044",
+            Some(&admission),
+            key,
             "incoming",
             json!({}),
             None,
@@ -5021,7 +5039,10 @@ mod tests {
         crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
         assert_eq!(stored.unwrap(), Some(1));
         assert_eq!(*waits.borrow(), [std::time::Duration::ZERO]);
-        assert!(hub.state().unwrap()["conversations"]["group:420044"]["wakeConfig"].is_object());
+        let state = hub.state().unwrap();
+        let wake = &state["conversations"][key]["wakeConfig"];
+        assert!(wake.is_object());
+        assert_eq!(wake["batchWindowMs"], 12_345);
     }
 
     #[tokio::test]
@@ -5058,9 +5079,13 @@ mod tests {
         let cfg = hub.context.load_config().unwrap();
         let stamp = hub.mode_stamp.as_ref().unwrap();
         let key = "group:420044";
+        let admission = social_state::capture_admission(&hub.context, key).unwrap();
+        assert_eq!(&admission.mode, stamp);
         let before = hub.state().unwrap();
         std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"mimic","revision":"after"}"#).unwrap();
-        let stored = social_state::record_mimic_incoming(&hub.context, &cfg, stamp, key, "incoming", json!({}), None).unwrap();
+        let stored = social_state::record_mimic_incoming_admitted(
+            &hub.context, &cfg, stamp, Some(&admission), key, "incoming", json!({}), None,
+        ).unwrap();
         assert!(stored.is_none());
         assert_eq!(hub.state().unwrap(), before);
     }
@@ -11512,6 +11537,57 @@ mod tests {
         assert!(hub.stt_deferred.is_empty(), "both STT items must settle once mode becomes readable");
         drop(hub);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn extraction_mimic_batch_requires_learning_permission_from_every_original() {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let model = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let (_root, mut hub, console) =
+                harness_cap_fixture("mimic-learning", Some(model.local_addr().unwrap())).await;
+            let key = HARNESS_CAP_KEY;
+            let now = crate::turn_ledger::now_ms();
+            let set_temporary = |value| {
+                crate::settings::apply_conversation(
+                    &hub.context, key, "conversation.temporary", &json!(value), "fixture", "console",
+                )
+                .unwrap();
+            };
+            set_temporary(true);
+            let excluded = social_state::capture_admission(&hub.context, key).unwrap();
+            assert_eq!(excluded.learning_revision, None);
+            set_temporary(false);
+            let allowed = social_state::capture_admission(&hub.context, key).unwrap();
+            assert!(allowed.learning_revision.is_some());
+
+            let mut keys = Vec::new();
+            for (id, admission) in [(31, allowed), (32, excluded)] {
+                let event = format!("{key}|message:{id}");
+                hub.journal.record_received_with_admission(
+                    event.clone(), key.into(), "{}".into(), now, Some(admission),
+                ).await.unwrap();
+                keys.push(event);
+            }
+            hub.awaiting.insert(key.into(), keys.clone());
+            hub.ready.push((key.into(), "atMention".into()));
+            hub.tick("bot", 9001).await.unwrap();
+            assert_eq!(hub.active[key].inbound, keys);
+            let _cancel = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
+            let (snapshot, _) = harness_cap_request(&console, "/api/socialV2/wake-snapshot").await;
+            harness_cap_response(snapshot, "application/json", "null").await;
+            let (wire, request) = harness_cap_request(&model, "/v1/chat/completions").await;
+            let offers_write = request["tools"].as_array().unwrap().iter()
+                .any(|tool| tool["function"]["name"] == "memory_write");
+            let answer = json!({"id":"fixture-mimic-learning","object":"chat.completion.chunk","model":"fake-chat",
+                "choices":[{"index":0,"delta":{"role":"assistant","content":"[SILENT]"},"finish_reason":null}]});
+            let end = json!({"id":"fixture-mimic-learning","object":"chat.completion.chunk","model":"fake-chat",
+                "choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+            let body = format!("data: {answer}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+            harness_cap_response(wire, "text/event-stream", &body).await;
+            let outcome = hub.active.remove(key).unwrap().task.await.unwrap();
+            assert!(outcome.is_completed(), "{outcome:?}");
+            assert!(!offers_write, "an eligible original enabled writes for a mixed Mimic batch");
+        }).await.expect("the Mimic batch must settle");
     }
 
     #[tokio::test]

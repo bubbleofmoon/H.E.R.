@@ -2318,7 +2318,8 @@ mod tests {
                 },
             );
             assert!(competing.is_ok(), "competing reject blocked during evaluation: {competing:?}");
-            assert_eq!(result.unwrap_err().0, 409);
+            let error = result.unwrap_err();
+            assert_eq!(error.0, 409, "competing rejection (blocked={blocked}) returned {}", error.1);
             let winner = find_persona_suggestion(ctx, "ps1").unwrap().unwrap();
             assert_eq!(winner["status"], "rejected");
             assert_eq!(winner["rejectReason"], "other tab");
@@ -2698,7 +2699,14 @@ mod tests {
                 }
                 Ok(None)
             };
-            assert_eq!(approve(ctx, &item, &change).unwrap_err().0, 409);
+            let error = approve(ctx, &item, &change).unwrap_err();
+            assert_eq!(
+                error.0,
+                409,
+                "active record conflict (blocked={blocked}, authority calls={}) returned {}",
+                calls.get(),
+                error.1
+            );
             assert_eq!(find_persona_suggestion(ctx, "ps1").unwrap().unwrap(), item);
             let doc = crate::persona::load(ctx).unwrap();
             assert_eq!(doc["personas"]["p1"]["activeVersion"], 2);
@@ -2772,7 +2780,8 @@ mod tests {
         )
         .unwrap();
         let open = &crate::persona::open_authority;
-        assert_eq!(approve(ctx, &item, open).unwrap_err().0, 503);
+        let error = approve(ctx, &item, open).unwrap_err();
+        assert_eq!(error.0, 503, "approval before receipt recovery returned {}", error.1);
         conn.execute_batch("DROP TRIGGER no_final").unwrap();
         let path = fix.root.join("data/personas.json");
         let preserved = std::fs::read(&path).unwrap();

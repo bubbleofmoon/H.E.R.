@@ -5,6 +5,7 @@ import {
   SettingsHistoryEntry,
   undoGlobalSetting,
 } from '../../api/config';
+import { isRetiredModelSetting } from '../../api/client';
 import { EmptyState, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, Button, Callout, Card, CardHeader, Select, TextInput } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
@@ -123,6 +124,9 @@ export const SettingsHistoryTab: React.FC = () => {
   }, [loadHistory, debouncedSettingFilter, conversationFilter]);
 
   const canUndoEntry = (entry: SettingsHistoryEntry): { ok: boolean; reason?: string } => {
+    if (isRetiredModelSetting(entry.setting)) {
+      return { ok: false, reason: '已停用的限制仅保留历史记录' };
+    }
     const meta = settingMap.get(entry.setting);
     if (
       meta?.kind.type === 'password' ||

@@ -9,7 +9,10 @@ use std::{collections::VecDeque, path::PathBuf, sync::{atomic::AtomicBool, Arc, 
 struct Root(PathBuf);
 impl Drop for Root { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 
-fn fixture(mode: Option<&str>, cfg: Value, model_url: &str) -> (Root, RuntimeContext) {
+fn fixture(mode: Option<&str>, mut cfg: Value, model_url: &str) -> (Root, RuntimeContext) {
+    if cfg.get("allow").is_none() {
+        cfg["allow"] = json!({"groups":[1,2,42,77,5101],"private":[3,9001]});
+    }
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let root = std::env::temp_dir().join(format!("her-digest-unit-{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     for d in ["config", "data", "resources"] { std::fs::create_dir_all(root.join(d)).unwrap(); }
@@ -61,8 +64,23 @@ fn journal_message(context: &RuntimeContext, key: &str, n: i64, event: Value) {
 fn journal_message_at(context: &RuntimeContext, key: &str, n: i64, event: Value, at: i64) {
     let journal = crate::inbound::Journal::open(context).unwrap();
     let event_key = format!("{key}|message:{n}");
-    journal.record_received(&event_key, key, &event.to_string(), at).unwrap();
+    let admission = crate::social_state::capture_admission(context, key).unwrap();
+    journal
+        .record_received_with_admission_sync(&event_key, key, &event.to_string(), at, Some(&admission))
+        .unwrap();
     journal.mark_handled(&[event_key], at).unwrap();
+}
+
+/// A persisted pre-upgrade row has neither a mode admission nor a learning revision.
+fn legacy_journal_message(context: &RuntimeContext, key: &str, n: i64, event: Value) {
+    drop(crate::inbound::Journal::open(context).unwrap());
+    let db = rusqlite::Connection::open(context.data_dir().join("inbound.db")).unwrap();
+    db.execute(
+        "INSERT INTO inbound_events(event_key,conversation,origin,stage,received_ms,updated_ms,raw)
+         VALUES (?1,?2,'live','handled',?3,?3,?4)",
+        rusqlite::params![format!("{key}|message:{n}"), key, crate::parity_clock::now_ms(), event.to_string()],
+    )
+    .unwrap();
 }
 
 fn private_text(user: i64, text: &str) -> Value {
@@ -408,8 +426,11 @@ fn a_batch_of_only_commands_moves_the_cursor_without_the_model_and_reaches_later
     let journal = crate::inbound::Journal::open(&context).unwrap();
     let now = crate::parity_clock::now_ms();
     let keys: Vec<String> = (1..=2001).map(|n| format!("private:9001|message:{n}")).collect();
+    let admission = crate::social_state::capture_admission(&context, "private:9001").unwrap();
     for key in &keys {
-        journal.record_received(key, "private:9001", &private_text(9001, "/status").to_string(), now).unwrap();
+        journal.record_received_with_admission_sync(
+            key, "private:9001", &private_text(9001, "/status").to_string(), now, Some(&admission),
+        ).unwrap();
     }
     journal.mark_handled(&keys, now).unwrap();
     drop(journal);
@@ -426,7 +447,7 @@ fn a_batch_of_only_commands_moves_the_cursor_without_the_model_and_reaches_later
 }
 
 #[test]
-fn the_input_cap_counts_the_whole_input_and_cuts_one_oversized_message() {
+fn the_input_cap_counts_the_whole_input_and_refuses_a_partial_original() {
     let capped = json!({"consoleToken":"digest-unit","ownerQQ":9001,"memory":{"digest":{"maxInputChars":1000}}});
     let (root, context) = fixture(None, capped.clone(), "http://127.0.0.1:1");
     social(&root, "group:42", json!([
@@ -434,8 +455,13 @@ fn the_input_cap_counts_the_whole_input_and_cuts_one_oversized_message() {
         {"seq":2,"sender":"甲","userId":"5001","text":"第二句","isSelf":false}
     ]));
     let model = Fake::new(vec![]);
-    assert_eq!(run(&context, &model, "group:42", &ANY), Ok(Outcome::Written { through: 1, memories: 0 }));
-    assert_eq!(run(&context, &model, "group:42", &ANY), Ok(Outcome::Written { through: 2, memories: 0 }));
+    assert_eq!(
+        run(&context, &model, "group:42", &ANY),
+        Err(DigestError::Evidence),
+        "the clipped first message must stay unexamined"
+    );
+    assert!(model.inputs().is_empty());
+    assert!(cursor(&root, "group:42", "msg").is_none());
     let (journal_root, journal_context) = fixture(Some("chat"), capped, "http://127.0.0.1:1");
     let t0 = crate::parity_clock::now_ms() - 3_600_000;
     for (n, at, text) in [(1, t0, "第一句"), (2, t0 + 10, "第二句"), (3, t0 + 20, "第三句")] {
@@ -448,7 +474,7 @@ fn the_input_cap_counts_the_whole_input_and_cuts_one_oversized_message() {
     for input in &inputs {
         assert!(input.chars().count() <= 1000, "input of {} chars exceeds maxInputChars", input.chars().count());
     }
-    let journal_inputs = inputs[2..].join("\n");
+    let journal_inputs = inputs.join("\n");
     for message in ["#1 乙：第一句", "#2 乙：第二句", "#3 乙：第三句"] {
         assert!(journal_inputs.contains(message), "{message} was never digested");
     }
@@ -633,10 +659,13 @@ fn the_backlog_counts_past_one_journal_page() {
     let journal = crate::inbound::Journal::open(&context).unwrap();
     let now = crate::parity_clock::now_ms();
     let mut keys = Vec::new();
+    let admission = crate::social_state::capture_admission(&context, "private:9001").unwrap();
     for n in 1..=2069 {
         let text = if n == 1 || n > 2000 { format!("第{n}句") } else { "/status".to_string() };
         let key = format!("private:9001|message:{n}");
-        journal.record_received(&key, "private:9001", &private_text(9001, &text).to_string(), now).unwrap();
+        journal.record_received_with_admission_sync(
+            &key, "private:9001", &private_text(9001, &text).to_string(), now, Some(&admission),
+        ).unwrap();
         keys.push(key);
     }
     journal.mark_handled(&keys, now).unwrap();
@@ -663,7 +692,19 @@ fn digest_evidence_does_not_treat_chat_text_as_snapshot_packet() {
 }
 
 #[test]
-fn digest_run_shares_one_memory_store_across_multiple_conversations() {
+fn digest_run_releases_restore_gate_during_each_legacy_model_call() {
+    struct Probe {
+        context: RuntimeContext,
+        model: Arc<Fake>,
+    }
+    impl OneShot for Probe {
+        fn complete(&self, system: &str, input: &str) -> Result<String, ModelError> {
+            let _exclusive = self.context
+                .open_locked_file(crate::runtime::RuntimeArea::Data, "locks/restore-writers.lock")
+                .expect("legacy model call must run without a shared memory restore gate");
+            self.model.complete(system, input)
+        }
+    }
     let (root, context) = fixture(None, CFG(), "http://127.0.0.1:1");
     std::fs::write(
         root.0.join("data/social-v2.json"),
@@ -683,7 +724,7 @@ fn digest_run_shares_one_memory_store_across_multiple_conversations() {
     crate::harness::one_shot::install_test_model(
         &context,
         crate::harness::one_shot::Job::Digest,
-        model.clone(),
+        Arc::new(Probe { context: context.clone(), model: model.clone() }),
     );
     let task_store = crate::task_runs::TaskStore::open(
         context.data_dir().join("tasks"),
@@ -712,10 +753,10 @@ fn digest_run_shares_one_memory_store_across_multiple_conversations() {
     assert_eq!(rows(&root).len(), 2);
     assert_eq!(cursor(&root, "group:1", "msg"), Some(1));
     assert_eq!(cursor(&root, "group:2", "msg"), Some(1));
-    assert_eq!(
-        probe.opens(),
-        1,
-        "digest::run batch must open MemoryStore once across all conversations"
+    assert_eq!(model.inputs().len(), 2);
+    assert!(
+        probe.opens() <= 7,
+        "one ordering read and at most three short store scopes per conversation"
     );
 }
 
@@ -1907,4 +1948,398 @@ fn digest_renders_voice_emotion_cues_from_live_setting_across_msg_and_inbound() 
         "msg digest must restore cues when emotionEnabled=true: {}",
         msg_on.input
     );
+}
+
+#[test]
+fn digest_rejects_partial_envelopes_and_empty_objects_before_advancing_any_cursor() {
+    let (root, context) = fixture(None, CFG(), "http://127.0.0.1:1");
+    social(
+        &root,
+        "group:42",
+        json!([{"seq":1,"sender":"Elm","userId":"42","text":"eligible","isSelf":false}]),
+    );
+    for response in [
+        r#"{}"#,
+        r#"{"memories":false}"#,
+        r#"{"memories":[],"cards":"#,
+        r#"[] trailing"#,
+    ] {
+        let model = Fake::new(vec![Ok(response)]);
+        assert!(
+            matches!(
+                run(&context, &model, "group:42", &ANY),
+                Err(DigestError::Output(_))
+            ),
+            "an incomplete answer cannot confirm an empty result"
+        );
+        assert_eq!(cursor(&root, "group:42", "msg").unwrap_or_default(), 0);
+    }
+}
+
+#[test]
+fn digest_never_accepts_an_undelivered_quote_from_another_page() {
+    let (root, context) = fixture(None, CAPPED(), "http://127.0.0.1:1");
+    social(
+        &root,
+        "group:42",
+        json!([
+            {"seq":1,"sender":"Elm","userId":"42","text":"甲".repeat(750),"isSelf":false},
+            {"seq":2,"sender":"Elm","userId":"42","text":format!("later-source{}","乙".repeat(800)),"isSelf":false}
+        ]),
+    );
+    let model = Fake::new(vec![Ok(
+        r#"[{"subject":"later","content":"invented","seq":2,"quote":"later-source"}]"#,
+    )]);
+    let result = run(&context, &model, "group:42", &ANY);
+    assert!(!model.inputs()[0].contains("later-source"));
+    assert!(
+        rows(&root).is_empty(),
+        "a quote outside the actual page became fresh evidence"
+    );
+    assert!(matches!(result, Err(DigestError::Output(_))));
+    assert_eq!(cursor(&root, "group:42", "msg").unwrap_or_default(), 0);
+}
+
+#[test]
+fn legacy_digest_checks_the_joined_rows_before_reporting_coverage() {
+    for (mode, space) in [("mimic", "msg"), ("chat", "inbound")] {
+        let (root, context) = fixture(Some(mode), CFG(), "http://127.0.0.1:1");
+        let key = "group:77";
+        let joined = "first-tail\n#2 乙：only-second";
+        std::fs::write(
+            root.0.join("config/model-text-blacklist.json"),
+            json!({"strip":[joined]}).to_string(),
+        )
+        .unwrap();
+        if space == "msg" {
+            social(&root, key, json!([
+                {"seq":1,"sender":"乙","userId":"5002","text":"first-tail"},
+                {"seq":2,"sender":"乙","userId":"5002","text":"only-second"},
+            ]));
+        } else {
+            journal_message(&context, key, 1, group_text(5002, "first-tail"));
+            journal_message(&context, key, 2, group_text(5002, "only-second"));
+        }
+        let model = Fake::new(vec![Ok("[]"), Ok("[]")]);
+        let first = run(&context, &model, key, &ANY);
+        let inputs = model.inputs();
+        assert_eq!(inputs.len(), 1);
+        assert!(!inputs[0].contains(joined), "formatted rows bypassed the blacklist");
+        assert!(inputs[0].contains("first-tail"));
+        assert!(!inputs[0].contains("only-second"));
+        assert_eq!(first, Ok(Outcome::Written { through: 1, memories: 0 }));
+        assert_eq!(cursor(&root, key, space), Some(1));
+
+        assert_eq!(run(&context, &model, key, &ANY), Ok(Outcome::Written { through: 2, memories: 0 }));
+        let inputs = model.inputs();
+        assert!(inputs[1].contains("only-second"));
+        assert!(!inputs[1].contains("first-tail"));
+        assert_eq!(cursor(&root, key, space), Some(2));
+    }
+}
+
+#[test]
+fn legacy_digest_skips_new_unbound_and_backfilled_rows_but_keeps_old_and_authorized_sources() {
+    let (root, context) = fixture(Some("chat"), CFG(), "http://127.0.0.1:1");
+    let key = "group:77";
+    let journal = crate::inbound::Journal::open(&context).unwrap();
+    let at = crate::parity_clock::now_ms();
+    let backfill_raw = group_text(5002, "unproved historical backfill").to_string();
+    let live_raw = group_text(5002, "unproved live original").to_string();
+    journal
+        .record_backfilled("backfilled", key, &backfill_raw, at - 1, at)
+        .unwrap();
+    journal
+        .record_received_with_admission_sync("unbound", key, &live_raw, at, None)
+        .unwrap();
+    journal.mark_handled(&["unbound".into()], at).unwrap();
+    let stored = journal.conversation_events_with_voice(key, 0, 2).unwrap();
+    assert_eq!(stored[0].stage, "backfilled");
+    assert_eq!(stored[0].raw, backfill_raw);
+    assert_eq!(stored[1].stage, "handled");
+    assert_eq!(stored[1].raw, live_raw);
+    drop(journal);
+    assert!(!crate::harness::store::verbatim::has_scope(&context, key).unwrap());
+
+    let model = Fake::new(vec![Ok("[]")]);
+    let skipped = run(&context, &model, key, &ANY);
+    assert!(
+        model.inputs().is_empty(),
+        "new journal rows without an admission grant reached the legacy Digest model"
+    );
+    assert_eq!(skipped, Ok(Outcome::Quiet));
+    assert_eq!(cursor(&root, key, "inbound"), Some(2));
+    let cfg = context.load_config().unwrap();
+    for seq in [1, 2] {
+        assert!(matches!(
+            evidence::lookup_message_text(&context, &cfg, key, seq).unwrap(),
+            evidence::MessageLookup::Missing
+        ));
+    }
+
+    legacy_journal_message(&context, key, 3, group_text(5002, "genuine legacy original"));
+    journal_message(&context, key, 4, group_text(5002, "authorized live original"));
+    let model = Fake::new(vec![Ok("[]")]);
+    assert_eq!(
+        run(&context, &model, key, &ANY),
+        Ok(Outcome::Written { through: 4, memories: 0 })
+    );
+    let seen = model.inputs();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].contains("genuine legacy original"));
+    assert!(seen[0].contains("authorized live original"));
+    assert!(!seen[0].contains("unproved historical backfill"));
+    assert!(!seen[0].contains("unproved live original"));
+    assert_eq!(cursor(&root, key, "inbound"), Some(4));
+    assert!(!crate::harness::store::verbatim::has_scope(&context, key).unwrap());
+}
+
+#[test]
+fn closed_agent_digest_excludes_denied_and_withdrawn_journal_admissions() {
+    let (root, context) = fixture(Some("closed-agent"), CFG(), "http://127.0.0.1:1");
+    let key = "private:9001";
+    let record = |n, text: &str| {
+        let admission = crate::social_state::capture_admission(&context, key).unwrap();
+        let journal = crate::inbound::Journal::open(&context).unwrap();
+        let event_key = format!("{key}|message:{n}");
+        let at = crate::parity_clock::now_ms();
+        journal
+            .record_received_with_admission_sync(
+                &event_key,
+                key,
+                &private_text(9001, text).to_string(),
+                at,
+                Some(&admission),
+            )
+            .unwrap();
+        journal.mark_handled(&[event_key], at).unwrap();
+    };
+    let learning = |mode: &str| {
+        let (status, body) = crate::console::admin_request(
+            &context,
+            "POST",
+            "/api/settings/set",
+            Some(&json!({"setting":"memory.learning.mode","value":mode})),
+        );
+        assert_eq!(status, 200, "{body}");
+    };
+    record(1, "withdrawn original");
+    learning("disabled");
+    record(2, "temporary secret");
+    learning("scheduled");
+    assert!(!crate::harness::store::verbatim::has_scope(&context, key).unwrap());
+
+    let model = Fake::new(vec![Ok("[]")]);
+    let skipped = run(&context, &model, key, &ANY);
+    assert!(
+        model.inputs().is_empty(),
+        "denied or withdrawn ClosedAgent originals reached the legacy Digest model"
+    );
+    assert_eq!(skipped, Ok(Outcome::Quiet));
+    assert_eq!(cursor(&root, key, "inbound"), Some(2));
+    let cfg = context.load_config().unwrap();
+    for seq in [1, 2] {
+        assert!(matches!(
+            evidence::lookup_message_text(&context, &cfg, key, seq).unwrap(),
+            evidence::MessageLookup::Missing
+        ));
+    }
+
+    record(3, "fresh permitted original");
+    legacy_journal_message(&context, key, 4, private_text(9001, "legacy original"));
+    let model = Fake::new(vec![Ok(
+        r#"[{"subject":"fresh","content":"fresh permitted original","seq":3,"quote":"fresh permitted original"}]"#,
+    )]);
+    assert_eq!(
+        run(&context, &model, key, &ANY),
+        Ok(Outcome::Written { through: 4, memories: 1 })
+    );
+    let inputs = model.inputs();
+    assert_eq!(inputs.len(), 1);
+    assert!(inputs[0].contains("fresh permitted original"));
+    assert!(inputs[0].contains("legacy original"));
+    assert!(!inputs[0].contains("temporary secret"));
+    assert!(!inputs[0].contains("withdrawn original"));
+    assert_eq!(cursor(&root, key, "inbound"), Some(4));
+    assert_eq!(rows(&root).len(), 1);
+    assert!(!crate::harness::store::verbatim::has_scope(&context, key).unwrap());
+}
+
+#[test]
+fn legacy_digest_rechecks_authority_after_the_models_last_sample() {
+    struct Withdraw {
+        context: RuntimeContext,
+        path: PathBuf,
+    }
+    impl OneShot for Withdraw {
+        fn complete(&self, _: &str, _: &str) -> Result<String, ModelError> {
+            unreachable!("Digest uses guarded completion")
+        }
+        fn complete_guarded(
+            &self, _: &str, input: &str, _: std::time::Duration, held: &dyn Fn() -> bool,
+        ) -> Result<(String, u64), ModelError> {
+            assert!(input.contains("eligible original"));
+            assert!(!held(), "learning was already withheld before submission");
+            let _gate = crate::conversation_state::try_acquire(&self.context).unwrap();
+            let mut config = CFG();
+            config["memory"]["learning"]["mode"] = json!("disabled");
+            std::fs::write(&self.path, config.to_string()).unwrap();
+            Ok(("[]".into(), 17))
+        }
+    }
+
+    let (root, context) = fixture(Some("mimic"), CFG(), "http://127.0.0.1:1");
+    let key = "group:77";
+    social(&root, key, json!([{"seq":1,"sender":"乙","userId":"5002","text":"eligible original"}]));
+    let cfg = context.load_config().unwrap();
+    let store = open_store(&context, &cfg).unwrap();
+    let model = Withdraw { context: context.clone(), path: root.0.join("config/config.json") };
+    let result = Digest::new(&context, &cfg, &model, &store)
+        .run_conversation(key, &ANY, &AtomicBool::new(false));
+    assert_eq!(result, Err(DigestError::Cancelled));
+    assert_eq!(cursor(&root, key, "msg"), None);
+    assert_eq!(store.digest_token_usage(&super::conversation::civil_day(&cfg, crate::parity_clock::now_ms())).unwrap(), 17);
+}
+
+#[test]
+fn legacy_digest_omits_a_header_that_would_block_the_first_source() {
+    let (root, context) = fixture(Some("mimic"), CFG(), "http://127.0.0.1:1");
+    let key = "private:9001";
+    let title = "会话：私聊";
+    let line = "#1 乙：first original";
+    std::fs::write(
+        root.0.join("config/model-text-blacklist.json"),
+        json!({"strip":[format!("{title}\n{line}")]}).to_string(),
+    )
+    .unwrap();
+    social(&root, key, json!([{"seq":1,"sender":"乙","userId":"9001","text":"first original"}]));
+    let model = Fake::new(vec![Ok("[]")]);
+    let result = run(&context, &model, key, &ANY);
+    let inputs = model.inputs();
+    assert_eq!(inputs.len(), 1, "the fixed header prevented extraction of a visible original");
+    assert!(inputs[0].contains(line));
+    assert!(!inputs[0].contains(title));
+    assert_eq!(result, Ok(Outcome::Written { through: 1, memories: 0 }));
+    assert_eq!(cursor(&root, key, "msg"), Some(1));
+}
+
+#[test]
+fn legacy_digest_leaves_a_conflicting_optional_reply_pending() {
+    let (root, context) = fixture(Some("chat"), CFG(), "http://127.0.0.1:1");
+    let key = "group:77";
+    let now = crate::parity_clock::now_ms();
+    let joined = "optional-tail\n#2 乙：lead original";
+    std::fs::write(
+        root.0.join("config/model-text-blacklist.json"),
+        json!({"strip":[joined]}).to_string(),
+    )
+    .unwrap();
+    let replies = || {
+        let cfg = context.load_config().unwrap();
+        let store = open_store(&context, &cfg).unwrap();
+        let cursor = store.for_reader(key).digest_cursor("inbound").unwrap().unwrap();
+        (cursor.replies_ms, cursor.replies_seq)
+    };
+    let model = Fake::new(vec![Ok("[]"), Ok("[]"), Ok("[]")]);
+    journal_message_at(&context, key, 1, group_text(5002, "earlier original"), now - 300);
+    assert_eq!(run(&context, &model, key, &ANY), Ok(Outcome::Written { through: 1, memories: 0 }));
+    let original_replies = replies();
+    harness_replies(&root, &context, key, &[(now - 200, "optional-tail")]);
+    journal_message_at(&context, key, 2, group_text(5002, "lead original"), now - 100);
+
+    let result = run(&context, &model, key, &ANY);
+    let inputs = model.inputs();
+    assert_eq!(inputs.len(), 2, "an optional reply prevented extraction of the next original");
+    assert!(inputs[1].contains("lead original"));
+    assert!(!inputs[1].contains("optional-tail"));
+    assert_eq!(result, Ok(Outcome::Written { through: 2, memories: 0 }));
+    assert_eq!(replies(), original_replies);
+
+    journal_message_at(&context, key, 3, group_text(5002, "next original"), now);
+    assert_eq!(run(&context, &model, key, &ANY), Ok(Outcome::Written { through: 3, memories: 0 }));
+    assert!(model.inputs()[2].contains("optional-tail"));
+    assert!(replies() > original_replies);
+}
+
+#[test]
+fn legacy_digest_skips_rollout_revocation_and_continues_other_conversations() {
+    revoked_digest_continues(false);
+}
+
+#[test]
+fn legacy_digest_skips_temporary_revocation_and_continues_other_conversations() {
+    revoked_digest_continues(true);
+}
+
+fn revoked_digest_continues(temporary: bool) {
+    struct Revoke {
+        temporary: bool,
+        context: RuntimeContext,
+        cfg: Value,
+        seen: Mutex<Vec<String>>,
+    }
+    impl OneShot for Revoke {
+        fn complete(&self, _: &str, input: &str) -> Result<String, ModelError> {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(input.to_owned());
+            if seen.len() == 1 && self.temporary {
+                crate::settings::apply_conversation(
+                    &self.context, "group:1", "conversation.temporary", &json!(true), "test", "console",
+                ).unwrap();
+            } else if seen.len() == 1 {
+                let _gate = crate::conversation_state::try_acquire(&self.context).unwrap();
+                let mut cfg = self.cfg.clone();
+                cfg["rollout"]["rustGroups"] = json!(["group:3"]);
+                self.context.write_atomic(crate::runtime::RuntimeArea::Config, "config.json", cfg.to_string().as_bytes()).unwrap();
+            }
+            Ok("[]".into())
+        }
+    }
+    let mut cfg = CFG();
+    cfg["allow"]["groups"] = json!([1, 2, 3]);
+    cfg["rollout"]["rustGroups"] = json!(["group:1", "group:3"]);
+    let (root, context) = fixture(Some("mimic"), cfg.clone(), "http://127.0.0.1:1");
+    std::fs::write(root.0.join("data/social-v2.json"), json!({"conversations":{
+        "group:1":{"recentMessages":[{"seq":1,"sender":"甲","text":"revoked during request"}]},
+        "group:2":{"recentMessages":[{"seq":1,"sender":"甲","text":"excluded before request"}]},
+        "group:3":{"recentMessages":[{"seq":1,"sender":"甲","text":"still admitted"}]},
+    }}).to_string()).unwrap();
+    let model = Arc::new(Revoke {temporary, context: context.clone(), cfg, seen: Mutex::new(Vec::new())});
+    crate::harness::one_shot::install_test_model(&context, crate::harness::one_shot::Job::Digest, model.clone());
+    let tasks = crate::task_runs::TaskStore::open(context.data_dir().join("tasks"), crate::task_runs::StoreLimits::default(), crate::task_runs::credential_redactor(Vec::new())).unwrap();
+    let crate::task_runs::Claim::Started(mut handle) = tasks.claim("memory-digest", crate::task_runs::RunSource::Manual, None, None, "test", crate::parity_clock::now_ms()) else { panic!("claim Digest") };
+    let outcome = crate::digest::run(&context, crate::tasks::task_def(crate::tasks::TaskId::MemoryDigest), &mut handle, &AtomicBool::new(false));
+    let seen = model.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "an excluded or revoked key prevented reaching an eligible key");
+    assert!(seen[0].contains("revoked during request"));
+    assert!(seen[1].contains("still admitted"));
+    assert_eq!(outcome, Finish::Succeeded);
+    assert_eq!(cursor(&root, "group:1", "msg"), None);
+    assert_eq!(cursor(&root, "group:2", "msg"), None);
+    assert_eq!(cursor(&root, "group:3", "msg"), Some(1));
+}
+
+#[test]
+fn legacy_digest_reproves_the_original_after_inference() {
+    struct Edit(RuntimeContext);
+    impl OneShot for Edit {
+        fn complete(&self, _: &str, input: &str) -> Result<String, ModelError> {
+            assert!(input.contains("旧消息 [语音]"));
+            let cfg = self.0.load_config().unwrap();
+            assert!(crate::social_state::patch_reserved2_incoming_transcript(
+                &self.0, &cfg, "group:77", 1, "voice", None, None, "修订后的语音", false,
+            ).unwrap());
+            Ok(r#"[{"subject":"乙","content":"旧消息","seq":1,"quote":"旧消息"}]"#.into())
+        }
+    }
+    let (root, context) = fixture(Some("mimic"), CFG(), "http://127.0.0.1:1");
+    let key = "group:77";
+    social(&root, key, json!([{"seq":1,"sender":"乙","userId":"5002","inboundKey":"voice","text":"旧消息 [语音]"}]));
+    let cfg = context.load_config().unwrap();
+    let store = open_store(&context, &cfg).unwrap();
+    let outcome = Digest::new(&context, &cfg, &Edit(context.clone()), &store)
+        .run_conversation(key, &ANY, &AtomicBool::new(false));
+    assert_eq!(outcome, Err(DigestError::Output("source-unavailable")));
+    assert_eq!(cursor(&root, key, "msg"), None);
+    assert!(rows(&root).is_empty());
 }

@@ -50,6 +50,7 @@ export interface SettingItemView {
   value?: unknown;
   default?: unknown;
   stored?: unknown;
+  editRevision?: string;
   kind: {
     type: string;
     min?: number;
@@ -68,7 +69,21 @@ export interface SettingItemView {
   };
 }
 
+type SearchRestriction = 'route' | 'managed' | 'off';
+type SearchProvider = 'auto' | 'deepseek' | 'tavily' | 'bing' | 'responses';
+
+export interface SettingsSearchPolicy {
+  mode: SearchRestriction | null;
+  automation: SearchRestriction | null;
+  provider: SearchProvider | null;
+  providerOrder: 'default' | 'explicit' | 'invalid';
+  explicitModel: boolean;
+  endpointRestricted: boolean;
+  maxUsesConfigured: boolean;
+}
+
 export interface SettingsResponse {
+  searchPolicy?: SettingsSearchPolicy | null;
   ok: boolean;
   settings: SettingItemView[];
   storeError?: string;
@@ -287,8 +302,14 @@ export async function fetchReleaseStatus(): Promise<{ available?: { tag?: string
   return apiRequest<{ available?: { tag?: string } | null }>('/api/releases', { method: 'GET' });
 }
 
+export function isRetiredModelSetting(key: string): boolean {
+  return key === 'harness.maxSteps' || key === 'harness.maxTokens';
+}
+
 export async function fetchSettingsList(): Promise<SettingsResponse> {
-  return apiRequest<SettingsResponse>('/api/settings', { method: 'GET' });
+  const result = await apiRequest<SettingsResponse>('/api/settings', { method: 'GET' });
+  if (!Array.isArray(result.settings)) return result;
+  return { ...result, settings: result.settings.filter(({ key }) => !isRetiredModelSetting(key)) };
 }
 
 const settingWriteChains = new Map<string, Promise<unknown>>();
@@ -306,6 +327,11 @@ async function runWithSettingWriteLock<T>(key: string, fn: () => Promise<T>): Pr
   settingWriteChains.set(key, tracked);
   try {
     return await next;
+  } catch (error) {
+    if (error instanceof ApiRequestError && error.status === 409 && error.payload.code === 'settingsRevisionConflict') {
+      throw new ApiRequestError(error.status, '设置已在别处更改。草稿已保留，请核对当前值。', error.payload);
+    }
+    throw error;
   } finally {
     const remaining = (activeSettingWrites.get(key) ?? 1) - 1;
     if (remaining <= 0) {
@@ -324,6 +350,7 @@ export async function saveSettingValue(
   value: unknown,
   confirm = false,
   expectedEndpoint?: string,
+  expectedRevision?: string,
 ): Promise<Record<string, unknown>> {
   const body: Record<string, unknown> = confirm
     ? { setting, value, confirm: true }
@@ -331,6 +358,7 @@ export async function saveSettingValue(
   if (expectedEndpoint !== undefined) {
     body.expectedEndpoint = expectedEndpoint;
   }
+  if (expectedRevision !== undefined) body.expectedRevision = expectedRevision;
   return runWithSettingWriteLock(setting, () =>
     apiRequest('/api/settings/set', {
       method: 'POST',
@@ -342,11 +370,14 @@ export async function saveSettingValue(
 export async function resetSettingValue(
   setting: string,
   confirm = false,
+  expectedRevision?: string,
 ): Promise<Record<string, unknown>> {
+  const body: Record<string, unknown> = confirm ? { setting, confirm: true } : { setting };
+  if (expectedRevision !== undefined) body.expectedRevision = expectedRevision;
   return runWithSettingWriteLock(setting, () =>
     apiRequest('/api/settings/reset', {
       method: 'POST',
-      body: confirm ? { setting, confirm: true } : { setting },
+      body,
     }),
   );
 }

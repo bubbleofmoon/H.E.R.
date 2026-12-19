@@ -234,6 +234,32 @@ impl Profile {
         conversation: Option<&str>,
         name: &str,
     ) -> bool {
+        self.allows_tool_with_learning(context, cfg, conversation, name, || {
+            matches!(crate::settings::learning_allowed(context, cfg, conversation), Ok(true))
+        })
+    }
+
+    pub(super) fn allows_tool_with_learning(
+        self,
+        context: Option<&crate::runtime::RuntimeContext>,
+        cfg: &Value,
+        conversation: Option<&str>,
+        name: &str,
+        permit_write: impl FnOnce() -> bool,
+    ) -> bool {
+        self.allows_configured_tool(context, cfg, conversation, name)
+            && (name != "memory_write" || permit_write())
+    }
+
+    /// Tool, profile and rule gates for a prepared memory action whose learning
+    /// permission is enforced by the common write authorizer.
+    pub(super) fn allows_configured_tool(
+        self,
+        context: Option<&crate::runtime::RuntimeContext>,
+        cfg: &Value,
+        conversation: Option<&str>,
+        name: &str,
+    ) -> bool {
         if crate::rules::no_act_as_owner_enabled(cfg) && crate::rules::is_act_as_owner_tool(name) {
             return false;
         }

@@ -1,9 +1,301 @@
 import React from 'react';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { StickySaveBar } from '../../components/Primitives';
+import type { SettingItemView, SettingsSearchPolicy } from '../../api/client';
+import { ConfirmModal, StickySaveBar, ToastHost } from '../../components/Primitives';
 import { ConsoleProvider } from '../../stores/consoleStore';
 import { ModelRoutesTab } from './ModelRoutesTab';
+
+const searchPolicyDefaults: SettingsSearchPolicy = {
+  mode: 'route', automation: 'off', provider: 'auto', providerOrder: 'default',
+  explicitModel: false, endpointRestricted: false, maxUsesConfigured: false,
+};
+
+describe('ModelRoutesTab context thresholds', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  async function renderRoutes({ implicit = false, storeError = false, policy = false, noReceipts = false, searchPolicy = searchPolicyDefaults } = {}) {
+    window.history.replaceState(null, '', '/models');
+    const routes = implicit
+      ? [{ id: 'primary', model: 'primary' }]
+      : [{ id: 'primary', model: 'a' }, { id: 'backup', model: 'b' }];
+    const settings: SettingItemView[] = [
+      { key: 'harness.model', value: 'primary', kind: { type: 'model id', maxChars: 200 } },
+      { key: 'harness.historyShare', value: 0.82, default: 0.82, kind: { type: 'number', min: 0.1, max: 0.95 } },
+      { key: 'harness.contextTokens', value: { primary: 1_000_000 }, default: {}, kind: { type: 'route tokens', min: 1000, max: 10_000_000 } },
+      { key: 'harness.routes', value: implicit ? null : routes, editRevision: 'fixture-revision-one', kind: { type: 'route list' } },
+    ].map((item) => ({ ...item, group: 'model and cost', applies: 'live', label: item.key, hint: '' }));
+    settings.push(
+      { key: 'webSearch.mode', value: searchPolicy.mode, kind: { type: 'choice', options: ['route', 'managed', 'off'] }, group: 'model and cost', applies: 'live', label: '互动检索', hint: '' },
+      { key: 'webSearch.automation', value: searchPolicy.automation, kind: { type: 'choice', options: ['route', 'managed', 'off'] }, group: 'model and cost', applies: 'live', label: '自动检索', hint: '' },      { key: 'webSearch.provider', value: searchPolicy.provider, kind: { type: 'choice', options: ['auto', 'tavily', 'responses'] }, group: 'model and cost', applies: 'live', label: '检索服务商', hint: '' },
+      { key: 'webSearch.model', value: 'default-model', kind: { type: 'model id', maxChars: 200 }, group: 'model and cost', applies: 'live', label: '检索模型', hint: '' },
+      { key: 'webSearch.providerOrder', value: ['deepseek', 'bing'], kind: { type: 'ordered list', options: ['deepseek', 'tavily', 'bing'] }, group: 'model and cost', applies: 'live', label: '检索顺序', hint: '' },
+    );
+    if (policy) {
+      settings.push(...[
+        { key: 'memory.enabled', value: true, kind: { type: 'switch' } },
+        { key: 'memory.autoFlush.enabled', value: false, kind: { type: 'switch' } },
+        { key: 'memory.learning.mode', value: 'scheduled', kind: { type: 'choice' } },
+        { key: 'memory.digest.time', value: '03:00', kind: { type: 'daily time' } },
+        { key: 'harness.summaries', value: true, kind: { type: 'switch' } },
+        { key: 'harness.preparation.enabled', value: true, kind: { type: 'switch' } },
+        { key: 'harness.maxSteps', value: 8, label: '旧的步数', kind: { type: 'integer' } },
+        { key: 'harness.maxTokens', value: 65536, label: '旧的 Token 限额', kind: { type: 'integer' } },
+      ].map((item) => ({
+        group: item.key.startsWith('memory.') ? 'memory and digest' : 'model and cost',
+        applies: 'live', label: item.key, hint: '', ...item,
+        kind: { ...item.kind, ...(item.key === 'memory.learning.mode' ? { options: ['disabled', 'scheduled', 'shared'] } : {}) },
+      })));
+    }
+    const writes: string[] = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (init?.method === 'POST') writes.push(url);
+      if (url === '/api/auth/status') return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
+      if (url === '/api/settings') return Response.json({ ok: true, settings, searchPolicy, storeError: storeError ? 'unavailable' : null });
+      if (url === '/api/settings/models') return Response.json({
+        ok: true, routes: routes.map((route, idx) => ({
+          ...route,
+          idlePolicy: idx === 0
+            ? { cacheTtlMinutes: 2.5, inputTokenCap: 4200 }
+            : { cacheTtlMinutes: null, inputTokenCap: 5300 },
+        })), conversations: [],
+        turnLimits: { chatSeconds: 120, chatSource: 'file', mimicHardCapMs: 420_000, mimicCeilingMs: 1_800_000 },
+        workCoverage: noReceipts ? {
+          digest: null, pendingPackets: null, joint: null, sharing: 'eligible', lastPreparation: null,
+        } : {
+          digest: { originals: 14, replies: 4, gaps: 2 },
+          pendingPackets: 1,
+          sharing: 'scheduledOnly',
+          lastPreparation: 'digestBudget',
+          joint: { submitted: 3, withoutVerifiedDigest: 1 },
+        },
+      });
+      if (url === '/api/schedule/tasks') return Response.json({
+        ok: true, desired: { state: 'running', wants: { live: true, console: true, jobs: true } },
+        tasks: [{ id: 'memory-digest', enabled: false, running: false }, { id: 'memory-digest-check', enabled: true, running: false }],
+      });
+      return Response.json({ ok: true });
+    }));
+    await act(async () => {
+      render(<ConsoleProvider><ModelRoutesTab /><StickySaveBar /><ConfirmModal /><ToastHost /></ConsoleProvider>);
+    });
+
+    return writes;
+  }
+
+  it('displays each saved route’s idle policy separately from window pressure', async () => {
+    await renderRoutes();
+    const table = screen.getByRole('table', { name: '上下文软阈值' });
+    expect(within(table).getByRole('row', { name: /primary/ })).toHaveTextContent(
+      /缓存有效期 2.5 分钟.*上次输入至少 4,200/,
+    );
+    expect(within(table).getByRole('row', { name: /backup/ })).toHaveTextContent(
+      /未设置缓存有效期.*不按空闲时间触发/,
+    );
+  });
+
+  it('shows saved deadlines and separates verified work, gaps and pending receipts', async () => {
+    const writes = await renderRoutes({ policy: true });
+    expect(screen.getByText(/普通聊天和管理员模式.*120 秒.*配置文件/)).toBeInTheDocument();
+    expect(screen.getByText(/模拟模式.*420 秒.*1,800 秒/)).toBeInTheDocument();
+    expect(screen.getByText(/已核验原文 14.*回复 4.*缺口 2/)).toBeInTheDocument();
+    expect(screen.getByText(/待确认结果 1/)).toBeInTheDocument();
+    expect(screen.getByText(/最近一次准备.*Digest 预算不足/)).toBeInTheDocument();
+    expect(screen.getByText(/合并请求 3.*未核验.*1/)).toBeInTheDocument();
+    expect(screen.getByText(/仅由计划 Digest 发起/)).toBeInTheDocument();
+    expect(writes).toEqual([]);
+  });
+
+  it('keeps absent receipts distinct from a verified zero without displaying prior results', async () => {
+    await renderRoutes({ implicit: true, noReceipts: true });
+    expect(screen.getByText(/暂无可核验的 Digest 覆盖记录/)).toBeInTheDocument();
+    expect(screen.getByText(/待确认结果 未知/)).toBeInTheDocument();
+    expect(screen.getByText(/最近一次准备.*暂无已核验结果/)).toBeInTheDocument();
+    expect(screen.queryByText(/合并请求 0/)).toBeNull();
+    expect(screen.queryByText(/已核验原文 0/)).toBeNull();
+  });
+
+  it('previews per-route context and valid drafts without writing settings', async () => {
+    const writes = await renderRoutes();
+    const table = within(screen.getByRole('table', { name: '上下文软阈值' }));
+    const primary = table.getByRole('row', { name: /primary/ });
+    expect(primary).toHaveTextContent('820,000');
+    const fallback = table.getByRole('row', { name: /backup/ });
+    expect(fallback).toHaveTextContent(/64,000.*默认.*52,480/);
+    expect(screen.getByText(/每次输出.*上限.*回合时限/)).toBeInTheDocument();
+    expect(screen.queryByLabelText('单回合 Token 预算上限')).toBeNull();
+    expect(screen.queryByLabelText('单回合最大模型请求步数')).toBeNull();
+    fireEvent.change(screen.getByLabelText('历史预算比例'), { target: { value: '0.8125' } });
+    expect(primary).toHaveTextContent(/820,000.*813,000/);
+    expect(fallback).toHaveTextContent(/52,480.*52,032/);
+    const windows = screen.getByLabelText('路由上下文窗口');
+    fireEvent.change(windows, { target: { value: '{"primary":1001}' } });
+    expect(within(primary).getByText('813')).toBeInTheDocument();
+    fireEvent.change(windows, { target: { value: '{"primary":999}' } });
+    expect(screen.getByText(/草稿无效/)).toBeInTheDocument();
+    expect(primary).toHaveTextContent('820,000');
+    expect(within(primary).queryByText('813')).toBeNull();
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    expect(writes).toEqual([]);
+  });
+
+  it('previews a route protocol and search draft and blocks an incompatible save', async () => {
+    const writes = await renderRoutes();
+    const editor = screen.getByRole('textbox', { name: '模型路由链（harness.routes）' });
+    const draft = (protocol: string) => JSON.stringify([
+      { id: 'primary', model: 'a', protocol, search: 'native', maxOutputTokens: 2048 },
+      { id: 'backup', model: 'b', search: 'off' },
+    ]);
+    fireEvent.change(editor, { target: { value: draft('responses') } });
+    const table = within(screen.getByRole('table', { name: '上下文软阈值' }));
+    expect(table.getByRole('row', { name: /primary/ })).toHaveTextContent(/Responses.*Native/);
+    expect(table.getByRole('row', { name: /backup/ })).toHaveTextContent('Off');
+    expect(screen.getByText(/服务商可自行确定查询/)).toBeInTheDocument();
+    fireEvent.change(editor, { target: { value: draft('chat_completions') } });
+    expect(editor).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    expect(writes).toEqual([]);
+  });
+
+  it.each([
+    { providerOrder: 'explicit' }, { provider: 'tavily' },
+    { endpointRestricted: true }, { maxUsesConfigured: true },
+  ] as const)('caps a Native route draft at Managed for saved search restrictions %o', async (restrictions) => {
+    const writes = await renderRoutes({
+      searchPolicy: { ...searchPolicyDefaults, ...restrictions, automation: 'route' },
+    });
+    fireEvent.change(screen.getByRole('textbox', { name: '模型路由链（harness.routes）' }), {
+      target: { value: JSON.stringify([{ id: 'primary', model: 'a', protocol: 'responses', search: 'native' }]) },
+    });
+    const table = within(screen.getByRole('table', { name: '上下文软阈值' }));
+    const row = within(table.getByRole('row', { name: /primary/ }));
+    expect(row.getByText(/草稿/)).toHaveTextContent(/Native.*互动 Managed.*自动 Managed/);
+    expect(row.getByText(/本地检索设置要求 Managed/)).toBeInTheDocument();
+    expect(writes).toEqual([]);
+  });
+
+  it('previews provider order and unsupported provider drafts without writing', async () => {
+    const writes = await renderRoutes();
+    fireEvent.change(screen.getByRole('textbox', { name: '模型路由链（harness.routes）' }), {
+      target: { value: JSON.stringify([{ id: 'primary', model: 'a', protocol: 'responses', search: 'native' }]) },
+    });
+    const table = within(screen.getByRole('table', { name: '上下文软阈值' }));
+    const row = within(table.getByRole('row', { name: /primary/ }));
+    const draft = () => row.getByText(/草稿/);
+    expect(draft()).toHaveTextContent(/互动 Native.*自动 Off/);
+    fireEvent.click(screen.getByRole('button', { name: '上移 bing' }));
+    expect(draft()).toHaveTextContent(/互动 Managed.*自动 Off/);
+    const provider = screen.getByRole('combobox', { name: '检索服务商' });
+    fireEvent.change(provider, { target: { value: 'responses' } });
+    expect(draft()).toHaveTextContent(/互动 不可用.*自动 不可用.*显式设置检索模型/);
+    fireEvent.change(screen.getByRole('textbox', { name: '网页检索辅助模型' }), {
+      target: { value: 'checked-query-model' },
+    });
+    expect(draft()).toHaveTextContent(/互动 Managed.*自动 Off/);
+    fireEvent.change(screen.getByRole('combobox', { name: '互动检索权限' }), { target: { value: 'off' } });
+    expect(draft()).toHaveTextContent(/互动 Off.*自动 Off/);
+    expect(writes).toEqual([]);
+  });
+
+  it.each([
+    [{ provider: 'responses', maxUsesConfigured: true, explicitModel: true }, /无法执行检索次数上限/],
+    [{ providerOrder: 'invalid' }, /通道优先级无效/],
+    [{ provider: null }, /服务商不受支持/],
+    [{ automation: null }, /检索权限设置无效/],
+  ] as const)('reports unsupported search configuration %o as unavailable', async (restrictions, reason) => {
+    await renderRoutes({ searchPolicy: { ...searchPolicyDefaults, ...restrictions } });
+    const table = within(screen.getByRole('table', { name: '上下文软阈值' }));
+    const row = table.getByRole('row', { name: /primary/ });
+    expect(row).toHaveTextContent(/互动 不可用.*自动 不可用/);
+    expect(row).toHaveTextContent(reason);
+  });
+
+  it('shows separate work controls and withholds retired limits from the editor', async () => {
+    await renderRoutes({ policy: true });
+    expect(screen.getByLabelText('自动回忆')).toBeChecked();
+    expect(screen.getByLabelText('计划 Digest 开关')).not.toBeChecked();
+    expect(screen.getByLabelText('长期记忆提取')).toHaveValue('scheduled');
+    expect(screen.getByLabelText('历史摘要')).toBeChecked();
+    expect(screen.getByLabelText('后台检查点准备')).toBeChecked();
+    expect(screen.getByLabelText('每日 Digest 时间')).toHaveValue('03:00');
+    expect(await screen.findByText('每日 Digest 已暂停')).toBeInTheDocument();
+    expect(screen.queryByLabelText('旧的步数')).toBeNull();
+    expect(screen.queryByLabelText('旧的 Token 限额')).toBeNull();
+  });
+
+  it('keeps the route draft when another tab has changed the stored routes', async () => {
+    const writes = await renderRoutes();
+    const editor = screen.getByRole('textbox', { name: '模型路由链（harness.routes）' });
+    const draft = '[{"id":"primary","model":"mine","protocol":"responses"}]';
+    fireEvent.change(editor, { target: { value: draft } });
+
+    const backend = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const response = await backend!(input, init);
+      if (String(input) !== '/api/settings') return response;
+      const result = await response.json();
+      const routeItem = result.settings.find((item: SettingItemView) => item.key === 'harness.routes');
+      routeItem.value = [{ id: 'primary', model: 'other-tab' }];
+      return Response.json(result);
+    });
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
+    expect(await screen.findByText(/设置已在别处更改/)).toBeInTheDocument();
+    expect(editor).toHaveValue(draft);
+    expect(writes).toEqual([]);
+  });
+
+  it.each(['save', 'reset'])('keeps a draft when another tab wins after the read during %s', async (action) => {
+    await renderRoutes();
+    const draft = '[{"id":"primary","model":"mine","protocol":"responses"}]';
+    const editor = screen.getByRole('textbox', { name: '模型路由链（harness.routes）' });
+    fireEvent.change(editor, { target: { value: draft } });
+    const backend = vi.mocked(fetch).getMockImplementation();
+    const received: { expectedRevision?: string }[] = [];
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const endpoint = String(input);
+      if (!endpoint.startsWith('/api/settings/') || init?.method !== 'POST') return backend!(input, init);
+      const write = JSON.parse(String(init?.body ?? '{}'));
+      received.push(write);
+      // Another tab commits immediately after this tab's last successful read.
+      return write.expectedRevision === 'fixture-revision-one'
+        ? Response.json({ ok: false, code: 'settingsRevisionConflict', error: 'setting revision changed; refresh and review your draft' }, { status: 409 })
+        : Response.json({ ok: true, value: null });
+    });
+
+    if (action === 'reset') {
+      const field = screen.getByRole('group', { name: '路由链设置项' });
+      fireEvent.click(within(field).getByRole('button', { name: '恢复默认' }));
+      await act(async () => {
+        fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认恢复' }));
+      });
+      expect(await within(screen.getByRole('dialog')).findByRole('alert')).toHaveTextContent(/草稿已保留/);
+    } else {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
+      expect(await screen.findByText(/草稿已保留/)).toBeInTheDocument();
+    }
+    expect(received[0]?.expectedRevision).toBe('fixture-revision-one');
+    expect(editor).toHaveValue(draft);
+  });
+
+  it('uses the model ID for an implicit route, including an unsaved model change', async () => {
+    await renderRoutes({ implicit: true });
+    const table = screen.getByRole('table', { name: '上下文软阈值' });
+    fireEvent.change(screen.getByLabelText('默认会话模型（harness.model）'), { target: { value: 'other' } });
+    expect(table).toHaveTextContent(/primary.*other.*64,000.*默认.*820,000.*52,480/);
+  });
+
+  it('does not advertise defaults when the settings store is unavailable', async () => {
+    await renderRoutes({ storeError: true });
+    expect(screen.queryByText(/已核验原文 14/)).toBeNull();
+    expect(screen.queryByText(/普通聊天和管理员模式.*120 秒/)).toBeNull();
+    expect(screen.queryByRole('table', { name: '上下文软阈值' })).toBeNull();
+    expect(screen.getByText(/暂时无法预览/)).toBeInTheDocument();
+  });
+});
 
 describe('ModelRoutesTab secret setting labels and inline validation', () => {
   beforeEach(() => {
@@ -122,6 +414,101 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getByRole('button', { name: '保存密钥' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
+  });
+
+  it('clears a refreshed credential only against the revision that opened the draft', async () => {
+    let revision = 'a'.repeat(64);
+    const original = revision;
+    const writes: Record<string, unknown>[] = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      if (path === '/api/auth/status') return Response.json({ ok: true, authenticated: true, authKind: 'browser' });
+      if (path === '/api/settings') return Response.json({ ok: true, settings: [
+        { key: 'harness.apiKey', label: 'Key', hint: '', kind: { type: 'password' }, editRevision: revision,
+          isSet: revision === original, boundElsewhere: revision !== original, applies: 'live', group: 'endpoint credentials' },
+      ] });
+      if (path === '/api/settings/models') return Response.json({ ok: true, routes: [], conversations: [] });
+      if (path === '/api/settings/reset' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        writes.push(body);
+        if (body.expectedRevision !== revision) {
+          return Response.json({ ok: false, code: 'settingsRevisionConflict', error: 'changed' }, { status: 409 });
+        }
+      }
+      return Response.json({ ok: true });
+    }));
+    await act(async () => render(<ConsoleProvider><ModelRoutesTab /><ConfirmModal /><ToastHost /></ConsoleProvider>));
+    const key = await screen.findByLabelText('对话模型接口 API 密钥（harness.apiKey）');
+    fireEvent.change(key, { target: { value: 'test-draft-value' } });
+    revision = 'b'.repeat(64);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '刷新路由' })); });
+    expect(await screen.findByText('端点已变更，需重新输入')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '清空凭据' }));
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认清空' }));
+    });
+    expect(writes).toEqual([{ setting: 'harness.apiKey', expectedRevision: original }]);
+    expect(await screen.findByText(/草稿已保留/)).toBeInTheDocument();
+    expect(key).toHaveValue('test-draft-value');
+  });
+
+  it.each([
+    { reset: false, afterEndpoint: false },
+    { reset: true, afterEndpoint: false },
+    { reset: false, afterEndpoint: true },
+  ])('guards endpoint changes made while saving a model key %o', async ({ reset, afterEndpoint }) => {
+    const revision = 'a'.repeat(64);
+    const endpoint = 'https://api.example.com/v1';
+    const replacement = 'https://other.example.com/v1';
+    let currentEndpoint = endpoint;
+    const writes: Record<string, unknown>[] = [];
+    const expectedPath = reset ? '/api/settings/reset' : '/api/settings/set';
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      if (path === '/api/auth/status') return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
+      if (path === '/api/settings') return Response.json({ ok: true, settings: [
+        { key: 'harness.apiBaseUrl', value: currentEndpoint, editRevision: revision, group: 'model and cost',
+          fallback: { source: 'dependencies.json', value: 'https://default.example.com/v1' },
+          label: 'Endpoint', hint: '', applies: 'live', kind: { type: 'model endpoint' } },
+        { key: 'harness.apiKey', isSet: true, group: 'endpoint credentials',
+          label: 'Key', hint: '', applies: 'live', kind: { type: 'password' } },
+      ] });
+      if (path === '/api/settings/models') return Response.json({
+        ok: true, routes: [], conversations: [], effectiveModelEndpoint: currentEndpoint, effectiveModelEndpointSource: 'settings',
+      });
+      if (init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        writes.push({ path, ...body });
+        if (body.setting === 'harness.apiBaseUrl' && body.expectedRevision === revision) {
+          if (!afterEndpoint) {
+            return Response.json({ ok: false, code: 'settingsRevisionConflict', error: 'changed elsewhere' }, { status: 409 });
+          }
+          // The endpoint edit commits, then another writer installs a different endpoint.
+          currentEndpoint = 'https://concurrent.example.com/v1';
+          return Response.json({ ok: true, value: replacement });
+        }
+        if (body.setting === 'harness.apiKey' && body.expectedEndpoint !== currentEndpoint) {
+          return Response.json({ ok: false, error: `Rejected ${body.value}` }, { status: 409 });
+        }
+      }
+      return Response.json({ ok: true });
+    }));
+    await act(async () => render(<ConsoleProvider><ModelRoutesTab /><ToastHost /></ConsoleProvider>));
+    const url = await screen.findByRole('textbox', { name: /模型接口地址/ });
+    const key = await screen.findByLabelText('对话模型接口 API 密钥（harness.apiKey）');
+    fireEvent.change(url, { target: { value: reset ? '' : replacement } });
+    fireEvent.change(key, { target: { value: 'synthetic-test-secret' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存密钥' })); });
+    expect(writes).toEqual([{
+      path: expectedPath, setting: 'harness.apiBaseUrl', expectedRevision: revision,
+      ...(reset ? {} : { value: replacement }),
+    }, ...(afterEndpoint ? [{
+      path: '/api/settings/set', setting: 'harness.apiKey',
+      expectedEndpoint: replacement, value: 'synthetic-test-secret',
+    }] : [])]);
+    expect(url).toHaveValue(afterEndpoint ? currentEndpoint : reset ? '' : replacement);
+    expect(key).toHaveValue('synthetic-test-secret');
+    expect(screen.queryByText(/synthetic-test-secret/)).toBeNull();
   });
 
   it('uses IconButton tooltips for route reordering and role="note" for static route notices', async () => {

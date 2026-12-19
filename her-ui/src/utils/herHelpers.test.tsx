@@ -26,8 +26,16 @@ function makeSetting(
 }
 
 describe('parseSettingDraftForSave & settingValuesEqual & isSettingDraftDirty', () => {
+  it('explains when exclusive model capacity disables background preparation', () => {
+    const exclusive = localizeSettingItem(makeSetting({
+      key: 'harness.preparation.exclusive', kind: { type: 'switch' },
+    }));
+    expect(exclusive.hint).toContain('一次只能处理一个请求');
+    expect(exclusive.hint).toContain('跳过后台检查点准备');
+  });
+
   it('parses numeric strings, endpoint clears, id/conversation lists, owner ids, and route lists', () => {
-    const intItem = makeSetting({ key: 'harness.maxSteps', kind: { type: 'integer', min: 1, max: 64 } });
+    const intItem = makeSetting({ key: 'socialV2.sticker.promptMaxStickers', kind: { type: 'integer', min: 1, max: 30 } });
     expect(parseSettingDraftForSave(intItem, '24')).toBe(24);
     expect(parseSettingDraftForSave(intItem, 'abc')).toBe('abc');
     expect(parseSettingDraftForSave(intItem, '')).toBe('');
@@ -138,8 +146,8 @@ describe('parseSettingDraftForSave & settingValuesEqual & isSettingDraftDirty', 
     expect(isSettingDraftDirty(nullableInt, '5000')).toBe(true);
 
     const nonNullInt = makeSetting({
-      key: 'harness.maxSteps',
-      kind: { type: 'integer', min: 1, max: 64 },
+      key: 'socialV2.sticker.promptMaxStickers',
+      kind: { type: 'integer', min: 1, max: 30 },
       value: 8,
     });
     expect(isSettingDraftDirty(nonNullInt, '8')).toBe(false);
@@ -197,12 +205,12 @@ const DraftsProbe: React.FC<{ items: SettingItemView[] }> = ({ items }) => {
     <div>
       <div data-testid="dirty-count">{dirtyKeys.length}</div>
       <div data-testid="has-errors">{String(hasValidationErrors)}</div>
-      <div data-testid="err-msg">{validationErrors['harness.maxSteps'] ?? ''}</div>
-      <div data-testid="draft-val">{String(drafts['harness.maxSteps'] ?? '')}</div>
-      <button type="button" onClick={() => setDraft('harness.maxSteps', '999')}>
+      <div data-testid="err-msg">{validationErrors['socialV2.sticker.promptMaxStickers'] ?? ''}</div>
+      <div data-testid="draft-val">{String(drafts['socialV2.sticker.promptMaxStickers'] ?? '')}</div>
+      <button type="button" onClick={() => setDraft('socialV2.sticker.promptMaxStickers', '999')}>
         set-invalid
       </button>
-      <button type="button" onClick={() => setDraft('harness.maxSteps', '16')}>
+      <button type="button" onClick={() => setDraft('socialV2.sticker.promptMaxStickers', '16')}>
         set-valid
       </button>
       <button type="button" onClick={() => void saveAll()}>
@@ -222,6 +230,25 @@ describe('useSettingsDrafts validation & Ctrl+S guard', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('captures the displayed revision when editing as soon as settings appear', () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ok: true })));
+    const initial = makeSetting({ key: 'webSearch.mode', value: 'route', editRevision: 'seen',
+      kind: { type: 'choice', options: ['route', 'off'] } });
+    const observed: (string | undefined)[] = [];
+    function FirstEdit({ items }: { items: SettingItemView[] }) {
+      const { setDraft, getDraftBaseline } = useSettingsDrafts(items, '测试', { checkLiveBaseline: true });
+      React.useLayoutEffect(() => {
+        if (!items.length) return;
+        setDraft(initial.key, 'off');
+        observed.push(getDraftBaseline(initial.key)?.editRevision);
+      }, [getDraftBaseline, items, setDraft]);
+      return null;
+    }
+    const view = render(<ConsoleProvider><FirstEdit items={[]} /></ConsoleProvider>);
+    view.rerender(<ConsoleProvider><FirstEdit items={[initial]} /></ConsoleProvider>);
+    expect(observed).toEqual(['seen']);
   });
 
   it('disables StickySaveBar Save and blocks Ctrl+S and saveAll while any dirty setting draft is invalid', async () => {
@@ -253,8 +280,8 @@ describe('useSettingsDrafts validation & Ctrl+S guard', () => {
 
     const items = [
       makeSetting({
-        key: 'harness.maxSteps',
-        kind: { type: 'integer', min: 1, max: 64 },
+        key: 'socialV2.sticker.promptMaxStickers',
+        kind: { type: 'integer', min: 1, max: 30 },
         value: 8,
         default: 8,
       }),
@@ -303,7 +330,7 @@ describe('useSettingsDrafts validation & Ctrl+S guard', () => {
     });
 
     await waitFor(() => {
-      expect(savedCalls).toEqual([{ setting: 'harness.maxSteps', value: 16 }]);
+      expect(savedCalls).toEqual([{ setting: 'socialV2.sticker.promptMaxStickers', value: 16 }]);
     });
   });
 
@@ -333,8 +360,8 @@ describe('useSettingsDrafts validation & Ctrl+S guard', () => {
 
     const items = [
       makeSetting({
-        key: 'harness.maxSteps',
-        kind: { type: 'integer', min: 1, max: 64 },
+        key: 'socialV2.sticker.promptMaxStickers',
+        kind: { type: 'integer', min: 1, max: 30 },
         value: 16,
         default: 8,
       }),
@@ -344,7 +371,7 @@ describe('useSettingsDrafts validation & Ctrl+S guard', () => {
       const { handleReset } = useSettingsDrafts(items, '测试');
       return (
         <div>
-          <button type="button" onClick={() => handleReset('harness.maxSteps')}>
+          <button type="button" onClick={() => handleReset('socialV2.sticker.promptMaxStickers')}>
             trigger-reset
           </button>
           <ConfirmModal />
@@ -406,8 +433,8 @@ describe('useSettingsDrafts validation & Ctrl+S guard', () => {
 
     const items = [
       makeSetting({
-        key: 'harness.maxSteps',
-        kind: { type: 'integer', min: 1, max: 64 },
+        key: 'socialV2.sticker.promptMaxStickers',
+        kind: { type: 'integer', min: 1, max: 30 },
         value: 8,
         default: 8,
       }),
@@ -468,8 +495,8 @@ describe('useSettingsDrafts validation & Ctrl+S guard', () => {
 
     const items = [
       makeSetting({
-        key: 'harness.maxSteps',
-        kind: { type: 'integer', min: 1, max: 64 },
+        key: 'socialV2.sticker.promptMaxStickers',
+        kind: { type: 'integer', min: 1, max: 30 },
         value: 8,
         default: 8,
         confirm: true,

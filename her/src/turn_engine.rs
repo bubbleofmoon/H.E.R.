@@ -795,6 +795,7 @@ impl TurnEngine {
         } = request;
 
         let mut active = ActiveTurn::new(&key, &reason, &cfg, &payload, control.clone());
+        active.journal_bound = admission.is_some() || !inbound.is_empty();
         active.admission = admission;
 
         match payload {
@@ -1574,17 +1575,19 @@ impl TurnEngine {
         }
     }
 
-    async fn observation_wait_turn_blocking(&self, key: &str) -> Option<String> {
+    async fn observed_at_cap_blocking(&self, active: &ActiveTurn, turn: &str) -> bool {
         let context = self.context.clone();
-        let key = key.to_string();
+        let key = active.key.clone();
+        let budget = active.reserved2_budget;
+        let turn = turn.to_owned();
         tokio::task::spawn_blocking(move || {
-            crate::social_state::observation_wait_turn(&context, &key)
-                .ok()
-                .flatten()
+            crate::social_state::observation_at_cap(&context, &key, &turn, budget)
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_else(|error| {
+            crate::safe_eprintln!("[wait] observation deadline check failed: {error}");
+            false
+        })
     }
 
     async fn check_turn_cap_blocking(
@@ -2256,14 +2259,16 @@ impl TurnEngine {
             Ok(false) => {}
         }
 
-        let (route, harness) = {
+        let (route, harness, mut capacity_wait) = {
             let context = self.context.clone();
             let config = cfg.clone();
             let conv_key = key.clone();
+            let queued = std::time::Instant::now();
             match tokio::task::spawn_blocking(move || {
+                let waited = queued.elapsed();
                 let route = ModelRoute::for_conversation(&context, &config, &conv_key)?;
                 let harness = Harness::open(&context)?;
-                Ok::<_, String>((route, harness))
+                Ok::<_, String>((route, harness, waited))
             })
             .await
             {
@@ -2304,6 +2309,7 @@ impl TurnEngine {
         let memory_store = crate::harness::TurnMemoryStore::new();
         let mut delivery = crate::harness::TurnDelivery {
             recorder: Some(recorder.clone()),
+            inbound_learning_revision: active.admission.as_ref().and_then(|a| a.learning_revision),
             reserved2_budget: active.reserved2_budget,
             memory_store: Some(memory_store.clone()),
             wake_reason: (active.mode == Mode::Mimic).then(|| active.reason.clone()),
@@ -2349,7 +2355,7 @@ impl TurnEngine {
                     .lines()
                     .find(|line| line.starts_with("【你的身份】"))
                     .map(str::to_string);
-                let (wake, record) = crate::briefing::assemble_runtime_wake(
+                let (wake, record, waited) = crate::briefing::assemble_runtime_wake(
                     crate::briefing::MimicWake {
                         context,
                         cfg: config,
@@ -2365,6 +2371,7 @@ impl TurnEngine {
                     wake_started,
                 )
                 .await?;
+                capacity_wait += waited;
                 active.carried_messages.clear();
                 crate::model_failure::merge_refs(
                     &mut active.carried_messages,
@@ -2558,12 +2565,18 @@ impl TurnEngine {
             timeout
         };
 
-        let tools = match crate::harness::Tools::capture(
+        let write_learning = if active.journal_bound {
+            crate::memory_actions::WriteLearning::Original(delivery.inbound_learning_revision)
+        } else {
+            crate::memory_actions::WriteLearning::Current
+        };
+        let tools = match crate::harness::Tools::capture_with_learning(
             &self.context,
             cfg,
             active.mode,
             &key,
             &active.turn_epoch,
+            write_learning,
         ) {
             Ok(t) => t
                 .with_interactions(self.owner_interactions.clone())
@@ -2731,11 +2744,7 @@ impl TurnEngine {
                         match self.check_turn_cap_blocking(active).await {
                             Ok(false) => continue,
                             Ok(true) => {
-                                if self
-                                    .observation_wait_turn_blocking(&key)
-                                    .await
-                                    .as_deref()
-                                    == Some(recorder.id.as_str())
+                                if self.observed_at_cap_blocking(active, &recorder.id).await
                                 {
                                     turn.mark_observation_sleep();
                                 }
@@ -2782,7 +2791,7 @@ impl TurnEngine {
         };
 
         let model = turn.model();
-        let facts = Facts::of_harness(
+        let mut facts = Facts::of_harness(
             &status,
             invalidated,
             attempt,
@@ -2791,6 +2800,7 @@ impl TurnEngine {
             turn_ms,
             begun.elapsed().as_millis() as i64,
         );
+        facts.segments = turn.timing(begun, capacity_wait);
         self.record_facts(&key, Some(&recorder.id), &facts);
 
         let result = if let Some(reason) = settled_cap {
@@ -3197,11 +3207,7 @@ impl TurnEngine {
         if capped || invalidated || cancelled_externally {
             let observation = capped
                 && (matches!(turn.result, ScriptResult::ObservationSleep)
-                    || self
-                        .observation_wait_turn_blocking(&active.key)
-                        .await
-                        .as_deref()
-                        == Some(recorder.id.as_str()));
+                    || self.observed_at_cap_blocking(active, &recorder.id).await);
             if observation {
                 let facts = Facts {
                     ok: true,
@@ -3541,6 +3547,7 @@ struct ActiveTurn {
     media_parts: Vec<Value>,
     chat_prompt: Option<crate::chat::Prompt>,
     admission: Option<crate::social_state::Admission>,
+    journal_bound: bool,
     control: TurnControl,
 }
 
@@ -3582,6 +3589,7 @@ impl ActiveTurn {
             media_parts: Vec::new(),
             chat_prompt: None,
             admission: None,
+            journal_bound: false,
             control,
         }
     }
@@ -6379,6 +6387,151 @@ mod tests {
             "stale admission must not write turn_ledger_held"
         );
         blocking.end("completed", "done").unwrap();
+    }
+
+    #[tokio::test]
+    async fn extraction_delayed_journal_turn_uses_the_original_learning_grant() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        const KEY: &str = "private:8808";
+        for mode in [Mode::ChatOnly, Mode::ClosedAgent] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut fix = EngineFixture::new(
+                "journal-learning",
+                mode.as_str(),
+                json!({
+                    "consoleToken":"fixture-learning-token", "ownerQQ":8808,
+                    "allow":{"private":[8808]},
+                    "harness":{"model":"fake-m","summaries":false}
+                }),
+            );
+            std::fs::write(fix.root.join("config/harness-api-key"), "synthetic-key").unwrap();
+            std::fs::write(
+                fix.root.join("dependencies.json"),
+                json!({"model": format!("http://{}", listener.local_addr().unwrap()),
+                       "onebot": "http://127.0.0.1:1"}).to_string(),
+            )
+            .unwrap();
+            fix.context = RuntimeContext::from_root(&fix.root).unwrap();
+            let context = &fix.context;
+            let journal = crate::inbound::SharedJournal::new(crate::inbound::Journal::open(context).unwrap());
+            let set_learning = |value| {
+                crate::settings::apply(
+                    context, "memory.learning.mode", &json!(value), "fixture", "console",
+                )
+                .unwrap();
+            };
+            let set_temporary = |value| {
+                crate::settings::apply_conversation(
+                    context, KEY, "conversation.temporary", &json!(value), "fixture", "console",
+                )
+                .unwrap();
+            };
+            let engine = TurnEngine::new(context, &fix.cfg(), false).unwrap();
+            for case in ["temporary", "disabled", "withdrawn", "eligible"] {
+                if case == "temporary" {
+                    set_temporary(true);
+                }
+                if case == "disabled" {
+                    set_learning("disabled");
+                }
+                let admission = crate::social_state::capture_admission(context, KEY).unwrap();
+                assert_eq!(admission.learning_revision.is_some(), matches!(case, "withdrawn" | "eligible"));
+                let event = format!("{KEY}|message:{case}");
+                journal.record_received_with_admission(
+                    event.clone(), KEY.into(), "{}".into(),
+                    crate::turn_ledger::now_ms(), Some(admission),
+                ).await.unwrap();
+                let (_, original) = journal.admitted_replayable_with_seq().await.unwrap()
+                    .into_iter().find(|(_, row)| row.item.event_key == event).unwrap();
+                match case {
+                    "temporary" => set_temporary(false),
+                    "disabled" => set_learning("shared"),
+                    "withdrawn" => {
+                        set_temporary(true);
+                        set_temporary(false);
+                    }
+                    _ => {}
+                }
+                let serve = async {
+                    let mut offered_write = false;
+                    for first in [true, false] {
+                        let (socket, _) = tokio::time::timeout(Duration::from_secs(8), listener.accept())
+                            .await.unwrap_or_else(|_| panic!("{mode} {case}: model request timed out (first={first})")).unwrap();
+                        let mut socket = BufReader::new(socket);
+                        let mut len = 0;
+                        loop {
+                            let mut line = String::new();
+                            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                            if line == "\r\n" {
+                                break;
+                            }
+                            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                len = value.trim().parse().unwrap();
+                            }
+                        }
+                        let mut body = vec![0; len];
+                        socket.read_exact(&mut body).await.unwrap();
+                        let request: Value = serde_json::from_slice(&body).unwrap();
+                        if first {
+                            offered_write = request["tools"].as_array().unwrap().iter()
+                                .any(|tool| tool["function"]["name"] == "memory_write");
+                        }
+                        // Propose the call even when absent from the menu.
+                        let (delta, finish) = if first {
+                            let args = json!({"key":KEY,"token":"","kind":"event",
+                                              "content":format!("example observation {case}")});
+                            (json!({"role":"assistant","tool_calls":[{
+                                "index":0,"id":format!("call-{case}"),"type":"function",
+                                "function":{"name":"memory_write","arguments":args.to_string()}
+                            }]}), "tool_calls")
+                        } else {
+                            (json!({"role":"assistant","content":"[SILENT]"}), "stop")
+                        };
+                        let chunk = json!({"id":"fixture-learning","object":"chat.completion.chunk",
+                            "model":"fake-m","choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+                        let end = json!({"id":"fixture-learning","object":"chat.completion.chunk",
+                            "model":"fake-m","choices":[{"index":0,"delta":{},"finish_reason":finish}],
+                            "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}});
+                        let body = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+                        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+                        socket.get_mut().shutdown().await.unwrap();
+                    }
+                    offered_write
+                };
+                let (outcome, offered_write) = tokio::join!(
+                    engine.run_admitted(
+                        TurnRequest {
+                            key: KEY.into(),
+                            reason: "private".into(),
+                            inbound: vec![original.item.event_key],
+                            prompt_refs: vec![],
+                            cfg: fix.cfg(),
+                            control: TurnControl::default_harness(),
+                            payload: TurnPayload::Chat {
+                                prompt: crate::chat::Prompt::from("example conversation"),
+                                mode,
+                                media: vec![],
+                                ack: None,
+                                before_turn: None,
+                            },
+                        },
+                        original.admission,
+                    ),
+                    serve,
+                );
+                assert!(matches!(outcome.disposition, TurnDisposition::Completed { .. }), "{mode} {case}: {outcome:?}");
+                let store = crate::memory::open_store(context, &fix.cfg()).unwrap();
+                let count = store.for_reader(KEY).active_memories_for_hygiene().unwrap().len();
+                let eligible = case == "eligible";
+                assert_eq!(
+                    (offered_write, count),
+                    (eligible, usize::from(eligible)),
+                    "{mode} {case}: delayed turns must use the original learning grant"
+                );
+            }
+        }
     }
 
     #[tokio::test]

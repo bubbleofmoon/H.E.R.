@@ -155,6 +155,30 @@ pub(crate) fn capture(
     Ok(pieces)
 }
 
+/// Keep packet indices stable so subsequent visibility checks still refer to
+/// the exact saved item. An uncaptured or foreign projected row contributes
+/// neither text nor a new reference.
+pub(crate) fn scope_packet(
+    packet: &mut Value,
+    pieces: &[Piece],
+    retained: &std::collections::HashSet<&str>,
+) {
+    for field in ["messages", "recent", "newMessages"] {
+        if let Some(rows) = packet[field].as_array_mut() {
+            for (index, row) in rows.iter_mut().enumerate() {
+                let owned=pieces.iter().any(|piece| {
+                    matches!(&piece.location,Location::Projection{field:name,index:i} if name==field && *i==index)
+                        && row["seq"]==piece.anchor.seq
+                        && retained.contains(piece.anchor.source.as_str())
+                });
+                if !owned {
+                    *row = Value::Null;
+                }
+            }
+        }
+    }
+}
+
 fn tool_packet(block: &Value) -> Option<Value> {
     serde_json::from_str(block["content"][0]["text"].as_str()?).ok()
 }

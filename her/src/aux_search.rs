@@ -59,7 +59,7 @@ pub fn load_search_config(config: &Value) -> SearchConfig {
     let empty = json!({});
     let raw = config.get("webSearch").filter(|v| v.is_object()).unwrap_or(&empty);
     let provider = match raw.get("provider").and_then(Value::as_str) {
-        Some(p @ ("deepseek" | "tavily" | "bing")) => p.to_string(),
+        Some(p @ ("deepseek" | "tavily" | "bing" | "responses")) => p.to_string(),
         _ => "auto".to_string(),
     };
     let provider_order = crate::settings::WEB_SEARCH_PROVIDER_ORDER
@@ -731,28 +731,6 @@ fn execute_keyed_rotation(
     Err(last_error.unwrap_or_else(|| SearchError::new("NO_KEY", "没有可用的主搜索 API key")))
 }
 
-fn extract_error_detail(text: &str, keys: &[String]) -> String {
-    serde_json::from_str::<Value>(text)
-        .ok()
-        .and_then(|parsed| {
-            let message = match parsed.get("error") {
-                Some(Value::String(s)) => Some(s.clone()),
-                Some(e) => e.get("message").and_then(Value::as_str).map(str::to_string),
-                None => None,
-            }
-            .or_else(|| parsed.get("detail").and_then(Value::as_str).map(str::to_string))
-            .or_else(|| parsed.get("message").and_then(Value::as_str).map(str::to_string));
-            message.map(|m| {
-                let mut scrubbed = m;
-                for key in keys {
-                    scrubbed = crate::harness::redact_credential(&scrubbed, key);
-                }
-                slice_utf16(&scrubbed, 200)
-            })
-        })
-        .unwrap_or_default()
-}
-
 fn validate_search_endpoint(
     base_url: &str,
     field_name: &str,
@@ -879,10 +857,6 @@ fn deepseek_search_with_env(
                 }
             };
             if !(200..300).contains(&status) {
-                let detail = extract_error_detail(&text, &pool_for_redact);
-                if !detail.is_empty() {
-                    crate::safe_eprintln!("[web_search] 主检索服务状态码 {status}：{detail}");
-                }
                 let err = SearchError::new("HTTP_ERROR", format!("主检索服务状态码 {status}"));
                 return if matches!(status, 401 | 403 | 429) {
                     AttemptOutcome::Cooldown(status, err)
@@ -972,10 +946,6 @@ fn tavily_search(
                 }
             };
             if !(200..300).contains(&status) {
-                let detail = extract_error_detail(&text, &pool_for_redact);
-                if !detail.is_empty() {
-                    crate::safe_eprintln!("[web_search] 检索服务状态码 {status}：{detail}");
-                }
                 let err = SearchError::new("HTTP_ERROR", format!("主检索服务状态码 {status}"));
                 return if matches!(status, 401 | 403 | 429) {
                     AttemptOutcome::Cooldown(status, err)
@@ -999,16 +969,13 @@ fn tavily_search(
 }
 
 /// What the model reads about a failed primary search: the fixed text of a coded failure (at most an
-/// HTTP status), never the endpoint's or the transport's own wording, which goes to the log.
+/// HTTP status). Provider and transport details may echo queries or credentials.
 fn primary_failure_text(error: &SearchError) -> String {
     match error.code {
         "NO_KEY" | "STORE_ERROR" | "HTTP_ERROR" | "BAD_BODY" | "NO_RESULT_BLOCK" | "COOLDOWN" => {
             error.message.clone()
         }
-        _ => {
-            crate::safe_eprintln!("[web_search] 主搜索失败：{}", error.message);
-            "主搜索暂时不可用".to_string()
-        }
+        _ => "主搜索暂时不可用".to_string(),
     }
 }
 
@@ -1117,24 +1084,85 @@ pub fn web_search(query: &str, config_value: &Value, context: &RuntimeContext, n
         call_deadline,
         &aux_fetch::SystemClock,
         read_search_secrets_snapshot,
-    )
+    ).map_err(|e| e.message)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferRefusal {
+    Revoked,
+    Expired,
+}
+
+/// The authorization read is part of the attempt's elapsed budget. A refusal
+/// here means this transfer has not started.
+fn authorized_transfer<'a>(
+    request: &aux_fetch::Transfer<'a>,
+    clock: &dyn aux_fetch::Clock,
+    deadline: Instant,
+    permitted: impl FnOnce() -> bool,
+) -> Result<aux_fetch::Transfer<'a>, TransferRefusal> {
+    let started = clock.now();
+    if !permitted() {
+        return Err(TransferRefusal::Revoked);
+    }
+    let now = clock.now();
+    let budget = request
+        .budget
+        .saturating_sub(now.saturating_duration_since(started))
+        .min(deadline.saturating_duration_since(now));
+    if budget.is_zero() {
+        return Err(TransferRefusal::Expired);
+    }
+    Ok(aux_fetch::Transfer {
+        url: request.url,
+        pin: request.pin,
+        headers: request.headers.clone(),
+        body: request.body.clone(),
+        budget,
+        connect_timeout: request.connect_timeout.map(|duration| duration.min(budget)),
+        max_filesize: request.max_filesize,
+    })
 }
 
 /// Production `web_search` entrypoint using `SystemDnsResolver` bounded by the shared call deadline.
-pub fn web_search_system(query: &str, config_value: &Value, context: &RuntimeContext) -> Result<Value, String> {
+pub fn web_search_system(
+    query: &str,
+    config_value: &Value,
+    context: &RuntimeContext,
+    permitted: impl Fn() -> bool,
+) -> Result<Value, SearchError> {
     let started = Instant::now();
     let config = load_search_config(config_value);
     let call_deadline = started + Duration::from_millis(config.timeout_ms as u64);
-    web_search_with_deadline_inner(
+    let refusal = std::cell::Cell::new(None);
+    let clock = aux_fetch::SystemClock;
+    let result = web_search_with_deadline_inner(
         query,
         config,
         context,
         &aux_fetch::SystemDnsResolver,
-        &aux_fetch::curl_transfer,
+        &|request, head, body| match authorized_transfer(request, &clock, call_deadline, &permitted)
+        {
+            Ok(request) => aux_fetch::curl_transfer(&request, head, body),
+            Err(reason) => {
+                refusal.set(Some(reason));
+                Err(match reason {
+                    TransferRefusal::Revoked => {
+                        aux_fetch::TransferError::Other("search permission changed".into())
+                    }
+                    TransferRefusal::Expired => aux_fetch::TransferError::Timeout,
+                })
+            }
+        },
         call_deadline,
-        &aux_fetch::SystemClock,
+        &clock,
         read_search_secrets_snapshot,
-    )
+    );
+    match refusal.get() {
+        Some(TransferRefusal::Revoked) => Err(SearchError::new("REVOKED", "搜索权限已变更。")),
+        Some(TransferRefusal::Expired) => Err(SearchError::new("TIMEOUT", "搜索请求超时")),
+        None => result,
+    }
 }
 
 #[cfg(test)]
@@ -1175,7 +1203,7 @@ fn web_search_with_budget_and_clock(
         call_deadline,
         clock,
         read_search_secrets_snapshot,
-    )
+    ).map_err(|e| e.message)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1188,18 +1216,21 @@ fn web_search_with_deadline_inner(
     call_deadline: Instant,
     clock: &dyn aux_fetch::Clock,
     read_secrets: impl FnOnce(&RuntimeContext, Instant, &dyn aux_fetch::Clock) -> SearchSecretsSnapshot,
-) -> Result<Value, String> {
+) -> Result<Value, SearchError> {
     let q = js_trim(query);
     if q.is_empty() {
-        return Err("查询词为空".to_string());
+        return Err(SearchError::new("EMPTY_QUERY", "查询词为空"));
     }
     if call_deadline.saturating_duration_since(clock.now()).is_zero() {
-        return Err("搜索请求超时".to_string());
+        return Err(SearchError::new("TIMEOUT", "搜索请求超时"));
     }
     let wanted = config.provider.clone();
+    if wanted == "responses" {
+        return Err(SearchError::new("UNAUTHORIZED", "该搜索服务需要已授权的会话。"));
+    }
     let secrets = read_secrets(context, call_deadline, clock);
     if call_deadline.saturating_duration_since(clock.now()).is_zero() {
-        return Err("搜索请求超时".to_string());
+        return Err(SearchError::new("TIMEOUT", "搜索请求超时"));
     }
     let (rev_legacy, rev_deepseek, rev_tavily) = secrets.cache_revisions();
     let cache_key = json!([
@@ -1224,13 +1255,30 @@ fn web_search_with_deadline_inner(
         _ => config.provider_order.iter().map(String::as_str).collect(),
     };
     let single = sequence.len() == 1;
+    // The generic fetcher may try another address. A search request can already
+    // have been accepted before the body breaks. Do not let another transfer escape.
+    let uncertain = std::cell::Cell::new(false);
+    let transfer: &TransferFn<'_> = &|request, head, body| {
+        if uncertain.get() {
+            return Err(aux_fetch::TransferError::Interrupted);
+        }
+        let mut rejected = false;
+        let result = transfer(request, &mut |response| {
+            rejected = response.status >= 300;
+            head(response)
+        }, body);
+        if result.is_err() && !rejected {
+            uncertain.set(true);
+        }
+        result
+    };
     let mut prior_failures: Vec<(&'static str, String)> = Vec::new();
     let mut succeeded: Option<Value> = None;
     for (idx, provider_id) in sequence.iter().enumerate() {
         let remaining_budget = call_deadline.saturating_duration_since(clock.now());
         if remaining_budget.is_zero() || (idx > 0 && remaining_budget <= Duration::from_millis(500)) {
             if prior_failures.is_empty() {
-                return Err("搜索请求超时".to_string());
+                return Err(SearchError::new("TIMEOUT", "搜索请求超时"));
             }
             break;
         }
@@ -1244,17 +1292,18 @@ fn web_search_with_deadline_inner(
         let attempt = match *provider_id {
             "deepseek" => deepseek_search(q, &config, context, &secrets, resolver, transfer, call_deadline, clock),
             "tavily" => tavily_search(q, &config, context, &secrets, resolver, transfer, call_deadline, clock),
-            "bing" => bing_search(q, &config, resolver, transfer, call_deadline, clock).map_err(|bing_error| {
+            "bing" => bing_search(q, &config, resolver, transfer, call_deadline, clock).map_err(|_| {
                 if prior_failures.is_empty() {
-                    eprintln!("aux search: bing failed: {bing_error}");
                     SearchError::new("BING_ERROR", "Bing 搜索失败")
                 } else {
-                    eprintln!("aux search: bing fallback failed: {bing_error}");
                     SearchError::new("BING_ERROR", "Bing 兜底也失败")
                 }
             }),
             _ => continue,
         };
+        if uncertain.get() || attempt.as_ref().is_err_and(|error| matches!(error.code, "BAD_BODY" | "NO_RESULT_BLOCK")) {
+            return Err(SearchError::new("UNKNOWN", "搜索结果未知，可能已计费。"));
+        }
         match attempt {
             Ok(results) => {
                 let mut out = json!({"query": q, "provider": slot_label, "results": results});
@@ -1268,11 +1317,11 @@ fn web_search_with_deadline_inner(
             }
             Err(err) => {
                 if single {
-                    return Err(if *provider_id == "bing" {
+                    return Err(SearchError::new(err.code, if *provider_id == "bing" {
                         err.message
                     } else {
                         primary_failure_text(&err)
-                    });
+                    }));
                 }
                 let reason = if *provider_id == "bing" {
                     err.message
@@ -1287,7 +1336,7 @@ fn web_search_with_deadline_inner(
         Some(v) => v,
         None => {
             let reasons: Vec<&str> = prior_failures.iter().map(|(_, r)| r.as_str()).collect();
-            return Err(reasons.join("；"));
+            return Err(SearchError::new("FAILED", reasons.join("；")));
         }
     };
     if value["results"].as_array().is_some_and(Vec::is_empty) {
@@ -1426,6 +1475,32 @@ mod tests {
             "cn.bing.com" => Ok(vec!["93.184.216.50".parse().unwrap()]),
             _ => Err("ENOTFOUND".to_string()),
         }
+    }
+
+    #[test]
+    fn managed_search_does_not_replay_a_dropped_post_at_another_address_or_provider() {
+        let (_root, context) = m4_fixture("interrupted-post");
+        let cfg = json!({"webSearch":{
+            "providerOrder":["deepseek","tavily"],"baseURL":"https://search.example.test",
+            "apiKey":"fictional-search-value","apiKeyEnv":"HER_EMPTY_SEARCH_FIXTURE_KEY",
+            "tavilyBaseURL":"https://127.0.0.1"
+        }});
+        let resolver = |name: &str| {
+            assert_eq!(name, "search.example.test");
+            Ok(vec!["93.184.216.34".parse().unwrap(), "93.184.216.35".parse().unwrap()])
+        };
+        let transfers = std::cell::Cell::new(0);
+        let transfer = |_: &crate::aux_fetch::Transfer,
+                        head: &mut dyn FnMut(&crate::aux_fetch::Head) -> crate::aux_fetch::Flow,
+                        _: &mut dyn FnMut(&[u8]) -> crate::aux_fetch::Flow| {
+            transfers.set(transfers.get() + 1);
+            let _ = head(&crate::aux_fetch::Head { status:200,location:None });
+            Err(crate::aux_fetch::TransferError::Interrupted)
+        };
+        let net = Network { resolver:&resolver,transfer:&transfer };
+        let error = web_search("fixture-query", &cfg, &context, &net).unwrap_err();
+        assert_eq!(transfers.get(), 1, "repeated an accepted provider POST");
+        assert_eq!(error, "搜索结果未知，可能已计费。");
     }
 
     #[test]
@@ -2561,6 +2636,38 @@ mod tests {
     }
 
     #[test]
+    fn managed_search_transfer_rechecks_budget_after_policy_read() {
+        let clock = DeterministicClock::new();
+        let url = Url::parse("https://fixture.invalid/search").unwrap();
+        let request = aux_fetch::Transfer {
+            url: &url,
+            pin: "127.0.0.1".parse().unwrap(),
+            headers: vec![],
+            body: None,
+            budget: Duration::from_millis(800),
+            connect_timeout: Some(Duration::from_millis(700)),
+            max_filesize: None,
+        };
+        let deadline = clock.now() + Duration::from_millis(1000);
+        let allowed = authorized_transfer(&request, &clock, deadline, || {
+            clock.advance(Duration::from_millis(600));
+            true
+        })
+        .unwrap();
+        assert_eq!(allowed.budget, Duration::from_millis(200));
+        assert_eq!(allowed.connect_timeout, Some(Duration::from_millis(200)));
+        let expired = authorized_transfer(&request, &clock, deadline, || {
+            clock.advance(Duration::from_millis(400));
+            true
+        });
+        assert_eq!(expired.err(), Some(TransferRefusal::Expired));
+        assert_eq!(
+            authorized_transfer(&request, &clock, deadline, || false).err(),
+            Some(TransferRefusal::Revoked)
+        );
+    }
+
+    #[test]
     fn m4_deterministic_clock_propagates_single_deadline_through_setup_dns_rotation_and_bing() {
         let (_root, context) = m4_fixture("deterministic-deadline");
         crate::settings::apply(
@@ -2991,7 +3098,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert_eq!(rev_err, "搜索请求超时");
+        assert_eq!(rev_err.message, "搜索请求超时");
 
         // 3) Late resolver on DeepSeek (returns Ok(ip) after advancing clock past deadline) never starts transfer.
         let ds_only = load_search_config(&json!({"webSearch": {"provider": "deepseek"}}));
@@ -3012,7 +3119,7 @@ mod tests {
             read_search_secrets_snapshot,
         )
         .unwrap_err();
-        assert_eq!(ds_err, "主搜索暂时不可用");
+        assert_eq!(ds_err.message, "主搜索暂时不可用");
 
         // 4) Late resolver on Bing HTML redirect hop 1 never starts redirect transfer.
         let bing_only = load_search_config(&json!({"webSearch": {"provider": "bing"}}));
@@ -3071,7 +3178,7 @@ mod tests {
             read_search_secrets_snapshot,
         )
         .unwrap_err();
-        assert_eq!(bing_err, "Bing 搜索失败");
+        assert_eq!(bing_err.message, "Bing 搜索失败");
         assert_eq!(bing_seen.borrow().len(), 2, "expected RSS + HTML hop 0 only: {:?}", bing_seen.borrow());
     }
 

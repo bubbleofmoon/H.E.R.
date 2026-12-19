@@ -81,6 +81,7 @@ const SETTINGS_SOURCES: &[(&str, &str)] = &[
     ("settings/store/migration.rs", include_str!("../store/migration.rs")),
     ("settings/store/policy.rs", include_str!("../store/policy.rs")),
     ("settings/store/conversation.rs", include_str!("../store/conversation.rs")),
+    ("settings/store/edit_revision.rs", include_str!("../store/edit_revision.rs")),
     ("settings/kinds.rs", include_str!("../kinds.rs")),
     ("settings/kinds/bounded_number.rs", include_str!("../kinds/bounded_number.rs")),
     ("settings/kinds/choice.rs", include_str!("../kinds/choice.rs")),

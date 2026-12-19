@@ -96,8 +96,20 @@ pub(crate) fn tool_action(context: &RuntimeContext, action: &str, args: &Value) 
     tool_action_with_status(context, action, args).map_err(|(_, error)| error)
 }
 
-fn action_config(context: &RuntimeContext, action: &str) -> Result<Value, (u16, String)> {
-    context.load_config().map_err(|error| match (action, error) {
+fn action_config(
+    context: &RuntimeContext,
+    action: &str,
+    mode: crate::config::Mode,
+    deadline: std::time::Instant,
+) -> Result<Value, (u16, String)> {
+    let cfg = context
+        .load_config_document_within(deadline)
+        .map_err(|error| match error {
+            crate::runtime::ConfigReadError::Invalid => "runtime config is invalid",
+            crate::runtime::ConfigReadError::Unavailable(reason) => reason,
+        })
+        .and_then(|raw| context.normalized_in_mode(&raw, Some(mode)));
+    cfg.map_err(|error| match (action, error) {
         ("settings-get" | "settings-set", crate::settings::STORAGE_ERROR) =>
             (503, crate::config_tx::SETTINGS_STORE_UNAVAILABLE.to_string()),
         ("settings-set", "runtime config is invalid") => (400, "selected runtime config is invalid".to_string()),
@@ -139,6 +151,12 @@ struct VerifiedWrite {
 }
 
 pub(crate) struct PreparedMemoryOp(MemoryOpKind);
+
+impl PreparedMemoryOp {
+    pub(crate) fn is_lookup(&self) -> bool {
+        matches!(self.0, MemoryOpKind::Search { .. } | MemoryOpKind::Index { .. } | MemoryOpKind::History { .. })
+    }
+}
 
 struct MemoryWriteOp {
     key: String,
@@ -200,57 +218,149 @@ pub(crate) struct AuthorizedToolAction {
     pub deadline: std::time::Instant,
 }
 
-/// Release the social gate after authorization. Carry the same restore lease
-/// and owner configuration into the short-lived store used for execution.
-pub(crate) fn prepare_tool_action(
+struct ScopedLearning {
+    key: String,
+    allowed: Result<bool, String>,
+}
+
+/// A journal-bound interaction keeps the original learning decision.
+#[derive(Clone, Copy)]
+pub(crate) enum WriteLearning {
+    Current,
+    Original(Option<i64>),
+}
+
+impl WriteLearning {
+    pub(crate) fn permits_revision(self, revision: Option<i64>) -> bool {
+        revision.is_some()
+            && match self {
+                Self::Current => true,
+                Self::Original(original) => original == revision,
+            }
+    }
+
+    pub(crate) fn allowed_within(
+        self,
+        context: &RuntimeContext,
+        cfg: &Value,
+        key: &str,
+        deadline: std::time::Instant,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Current => crate::settings::learning_allowed_now(context, cfg, key, deadline),
+            Self::Original(None) => Ok(false),
+            Self::Original(Some(_)) => crate::social_state::learning_revision_within(
+                context, cfg, key, deadline,
+            )
+            .map(|revision| self.permits_revision(revision)),
+        }
+    }
+}
+
+struct ActionSnapshot {
+    restore: Option<std::fs::File>,
+    gate: crate::conversation_state::Gate,
+    cfg: Value,
+    mode: crate::config::Mode,
+    learning: Option<ScopedLearning>,
+}
+
+/// Read checked policy with neither gate held. Restore exclusion precedes
+/// social publication, and a writer between them forces a fresh snapshot.
+fn admit_action(
     context: &RuntimeContext,
-    action: &str,
-    args: &Value,
-    verify: impl FnOnce(&RuntimeContext, &Value, crate::config::Mode) -> Result<(), (u16, String)>,
-) -> Result<AuthorizedToolAction, (u16, String)> {
-    let context = &context.without_read_retries();
-    let deadline = std::time::Instant::now() + crate::conversation_state::SOCIAL_STATE_GATE_WAIT;
+    deadline: std::time::Instant,
+    learning_key: Option<&str>,
+    write_learning: WriteLearning,
+    read: impl Fn(crate::config::Mode) -> Result<Value, (u16, String)>,
+) -> Result<ActionSnapshot, (u16, String)> {
     let unavailable = |reason: &str| (503, reason.to_string());
-    let (restore, gate, cfg, mode) = loop {
+    loop {
         if std::time::Instant::now() >= deadline {
             return Err(unavailable("memory tool authorization timed out"));
         }
         if crate::restore::recovery_pending(context) {
             return Err(unavailable(crate::restore::RECOVERY_REASON));
         }
-        let mode = crate::social_state::mode_stamp_now(context).map_err(|e| (503, e.to_string()))?;
+        let mode = authority::mode_stamp_now(context).map_err(|e| (503, e.to_string()))?;
+        let mut learning = None;
         let (policy, cfg) = crate::conversation_state::PolicyRead::begin(context, deadline, || {
-            let raw = context.load_config_document_now(deadline, None).map_err(|error| {
-                unavailable(match error {
-                    crate::runtime::ConfigReadError::Unavailable(reason) => reason,
-                    crate::runtime::ConfigReadError::Invalid => "runtime config is invalid",
-                })
-            })?;
-            context.normalized_in_mode(&raw, Some(mode.mode)).map_err(unavailable)
+            let cfg = read(mode.mode)?;
+            learning = learning_key.map(|key| {
+                let allowed = write_learning.allowed_within(context, &cfg, key, deadline);
+                #[cfg(test)]
+                if let Some(publish) = AFTER_SCOPED_LEARNING_READ.take() {
+                    publish();
+                }
+                ScopedLearning { key: key.to_owned(), allowed }
+            });
+            Ok(cfg)
         })?;
-        let restore = crate::restore::writer_gate_shared_within(context, deadline).map_err(|e| (503, e))?;
+        let restore =
+            crate::restore::writer_gate_shared_within(context, deadline).map_err(|e| (503, e))?;
         if crate::restore::recovery_pending(context) {
             return Err(unavailable(crate::restore::RECOVERY_REASON));
         }
+        if std::time::Instant::now() >= deadline {
+            return Err(unavailable("memory tool authorization timed out"));
+        }
         if let Some(gate) = policy.try_finish(context)? {
-            if crate::social_state::mode_stamp_now(context).map_err(|e| (503, e.to_string()))? == mode {
-                break (restore, gate, cfg, mode.mode);
+            if authority::mode_stamp_now(context).map_err(|e| (503, e.to_string()))? == mode {
+                return Ok(ActionSnapshot {
+                    restore,
+                    gate,
+                    cfg,
+                    mode: mode.mode,
+                    learning,
+                });
             }
         }
-    };
-    verify(context, &cfg, mode)?;
+    }
+}
+
+/// Release the social gate after authorization. Carry the same restore lease
+/// and owner configuration into the short-lived store used for execution.
+pub(crate) fn prepare_tool_action(
+    context: &RuntimeContext,
+    action: &str,
+    args: &Value,
+    write_learning: WriteLearning,
+    verify: impl FnOnce(&RuntimeContext, &Value, crate::config::Mode) -> Result<(), (u16, String)>,
+) -> Result<AuthorizedToolAction, (u16, String)> {
+    let context = &context.without_read_retries();
+    let deadline = std::time::Instant::now() + crate::conversation_state::SOCIAL_STATE_GATE_WAIT;
+    let unavailable = |reason: &str| (503, reason.to_string());
     let (body, headers) = normalize_tool_call(action, args);
+    let parameters = action_parameters(&HashMap::new(), &body)?;
+    let capability = ConsoleCapability::Conversation;
+    let learning_key = scoped_learning_key(action, &parameters, &capability, &headers);
+    let ActionSnapshot {
+        restore,
+        gate,
+        cfg,
+        mode,
+        learning,
+    } = admit_action(context, deadline, learning_key.as_deref(), write_learning, |mode| {
+        let raw = context
+            .load_config_document_now(deadline, None)
+            .map_err(|error| match error {
+                crate::runtime::ConfigReadError::Unavailable(reason) => unavailable(reason),
+                crate::runtime::ConfigReadError::Invalid => unavailable("runtime config is invalid"),
+            })?;
+        context.normalized_in_mode(&raw, Some(mode)).map_err(unavailable)
+    })?;
+    verify(context, &cfg, mode)?;
     match parse_and_authorize(
         action,
         &headers,
-        &HashMap::new(),
-        &body,
+        &parameters,
         &cfg,
         context,
-        ConsoleCapability::Conversation,
+        &capability,
         None,
         &mut None,
         Some(&gate),
+        learning,
     )? {
         Ok(_) => Err((404, format!("未知动作: {action}"))),
         Err(op) => Ok(AuthorizedToolAction {
@@ -274,6 +384,76 @@ pub(crate) fn execute_tool_action_with_store(
         return Err((503, crate::restore::RECOVERY_REASON.into()));
     }
     execute_memory_op(store, op)
+}
+
+/// Do not initialize the database from any lookup. Only an explicit text
+/// search on a current, tagged database can contribute hit counters.
+/// None means the path or writer could not be acquired before any effect.
+pub(crate) fn execute_checked_lookup(
+    context: &RuntimeContext,
+    cfg: &Value,
+    restore: Option<std::fs::File>,
+    deadline: std::time::Instant,
+    op: PreparedMemoryOp,
+) -> Result<Option<Value>, (u16, String)> {
+    let requested_hits = match &op.0 {
+        MemoryOpKind::Search { .. } => true,
+        MemoryOpKind::Index { .. } | MemoryOpKind::History { .. } => false,
+        _ => return Err((500, "invalid memory lookup".into())),
+    };
+    use crate::memory::LookupStore;
+    let (store, count_hits) = match crate::memory::open_lookup_under_gate(
+        context,
+        cfg,
+        restore,
+        deadline,
+        requested_hits,
+    )
+    .map_err(|e| (500, format!("打开记忆库失败：{e}")))?
+    {
+        LookupStore::Ready(store, count_hits) => (store, count_hits),
+        LookupStore::Retry => return Ok(None),
+        LookupStore::Missing => {
+            return match op.0 {
+                MemoryOpKind::Index { .. } => Ok(Some(json!({"ok":true,"total":0,"terms":[]}))),
+                MemoryOpKind::History { .. } => Err((404, "没有找到已更正的记忆".into())),
+                _ => Ok(Some(json!({"ok":true,"count":0,"memories":[]}))),
+            }
+        }
+    };
+
+    // The response and all hit updates must succeed together. Disarm the
+    // deadline before commit so it cannot discard an acknowledged success.
+    let failure = |e: rusqlite::Error| {
+        (
+            500,
+            format!("检索失败：{}", crate::memory::search_error_message(&e)),
+        )
+    };
+    let behavior = if count_hits {
+        rusqlite::TransactionBehavior::Immediate
+    } else {
+        rusqlite::TransactionBehavior::Deferred
+    };
+    let tx = match rusqlite::Transaction::new_unchecked(store.conn(), behavior) {
+        Ok(tx) => tx,
+        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            return Ok(None)
+        }
+        Err(e) => return Err(failure(e)),
+    };
+    let result = her_memory::run_sql_within(store.conn(), deadline, || match op.0 {
+        MemoryOpKind::Search {
+            key,
+            query,
+            kinds,
+            limit,
+        } => explicit_search(&store, &key, &query, &kinds, limit, count_hits),
+        _ => execute_memory_op(&store, op),
+    })
+    .map_err(|e| (503, e.to_string()))??;
+    tx.commit().map_err(failure)?;
+    Ok(Some(result))
 }
 
 #[derive(Default)]
@@ -480,6 +660,11 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
     static AFTER_PREVIEW_RECALL_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
+    pub(crate) static AFTER_LOOKUP_BUSY: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    pub(crate) static AFTER_SCOPED_LEARNING_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+
     static BEFORE_PREVIEW_PUBLICATION: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
 }
@@ -496,6 +681,24 @@ fn action_parameters(query: &HashMap<String, String>, body: &str) -> Result<Valu
         }
     }
     Ok(Value::Object(merged))
+}
+
+fn action_key(parameters: &Value) -> &str {
+    parameters["key"].as_str().unwrap_or("").trim()
+}
+
+fn scoped_learning_key(
+    action: &str,
+    parameters: &Value,
+    capability: &ConsoleCapability,
+    headers: &HashMap<String, String>,
+) -> Option<String> {
+    if action != "write" || (!matches!(capability, ConsoleCapability::Conversation)
+        && !headers.contains_key("x-agent-call"))
+    {
+        return None;
+    }
+    crate::settings::canonical_conversation(action_key(parameters))
 }
 
 fn check_capability(
@@ -785,34 +988,63 @@ fn handle_inner(
     if action == "preview" {
         return handle_preview(context, headers, query, body, &capability);
     }
-    // Block/defer unstopped memory.db and chat-tool settings.db/config.json access during an
-    // active restore before acquiring the social/configuration gate.
-    let restore_gate = crate::restore::writer_gate_shared(context).map_err(|error| (503, error))?;
-    if crate::restore::recovery_pending(context) {
-        return Err((503, crate::restore::RECOVERY_REASON.into()));
-    }
-    let fresh_cfg = action_config(context, action)?;
-    // Serialize with session reset/token rotation, and re-read configuration after waiting.
-    // SQLite writers and ACL revocation below share this gate with MCP calls.
-    let _gate = crate::conversation_state::acquire(context)?;
-    let cfg = &fresh_cfg;
-    match parse_and_authorize(
-        action,
-        headers,
-        query,
-        body,
-        cfg,
-        context,
-        capability,
-        browser_acl,
-        config_diff,
-        Some(&_gate),
-    )? {
-        Ok(value) => Ok(value),
-        Err(op) => {
-            let store = open_store_under_gate(context, cfg, restore_gate)?;
-            execute_memory_op(&store, op)
+    let context = &context.without_read_retries();
+    let deadline = std::time::Instant::now() + crate::conversation_state::SOCIAL_STATE_GATE_WAIT;
+    let parameters = if browser_acl.is_some() {
+        Value::Null
+    } else {
+        action_parameters(query, body)?
+    };
+    let learning_key = scoped_learning_key(action, &parameters, &capability, headers);
+    let mut browser_acl = browser_acl;
+    let mut retries = 3;
+    loop {
+        {
+            let ActionSnapshot {
+                restore,
+                gate,
+                cfg,
+                learning,
+                ..
+            } = admit_action(
+                context, deadline, learning_key.as_deref(), WriteLearning::Current,
+                |mode| action_config(context, action, mode, deadline),
+            )?;
+            let op = match parse_and_authorize(
+                action,
+                headers,
+                &parameters,
+                &cfg,
+                context,
+                &capability,
+                browser_acl.take(),
+                config_diff,
+                Some(&gate),
+                learning,
+            )? {
+                Ok(value) => return Ok(value),
+                Err(op) => op,
+            };
+            if !op.is_lookup() {
+                let store = open_store_under_gate(context, &cfg, restore)?;
+                return execute_memory_op(&store, op);
+            }
+            if let Some(result) = execute_checked_lookup(context, &cfg, restore, deadline, op)? {
+                return Ok(result);
+            }
         }
+        // No statement took effect. Release both guards, and admit the
+        // original request again with the same deadline and live credentials.
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() || retries == 0 {
+            return Err((503, "memory lookup busy".into()));
+        }
+        retries -= 1;
+        #[cfg(test)]
+        if let Some(after_busy) = AFTER_LOOKUP_BUSY.take() {
+            after_busy();
+        }
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
     }
 }
 
@@ -820,14 +1052,14 @@ fn handle_inner(
 fn parse_and_authorize(
     action: &str,
     headers: &HashMap<String, String>,
-    query: &HashMap<String, String>,
-    body: &str,
+    b: &Value,
     cfg: &Value,
     context: &RuntimeContext,
-    capability: ConsoleCapability,
+    capability: &ConsoleCapability,
     browser_acl: Option<BrowserAcl>,
     config_diff: &mut Option<crate::config_tx::ConfigDiff>,
     gate: Option<&crate::conversation_state::Gate>,
+    learning: Option<ScopedLearning>,
 ) -> Result<Result<Value, PreparedMemoryOp>, (u16, String)> {
     if let Some(browser_acl) = browser_acl {
         let (action, fields) = match browser_acl {
@@ -836,8 +1068,7 @@ fn parse_and_authorize(
         };
         return Ok(Err(parse_acl_op(action, &fields)));
     }
-    let b = action_parameters(query, body)?;
-    let console_ok = check_capability(action, context, cfg, &capability)?;
+    let console_ok = check_capability(action, context, cfg, capability)?;
     let agent_token = headers.get("x-agent-token").cloned().unwrap_or_default();
     let unavailable = |error: String| (503_u16, error);
     // `acl` 在 key 校验**之前**处理：控制台调用可以不带 key（JS 同序）
@@ -853,7 +1084,7 @@ fn parse_and_authorize(
             Some("revoke") => Some(AclAction::Revoke),
             _ => None,
         };
-        return Ok(Err(parse_acl_op(sub, &b)));
+        return Ok(Err(parse_acl_op(sub, b)));
     }
     // `settings-*` 允许管理员私聊调用；控制台令牌拥有管理全权，不能从聊天上下文借用。
     if action == "settings-get" || action == "settings-set" {
@@ -876,7 +1107,7 @@ fn parse_and_authorize(
         }
         match crate::config_tx::commit_chat_settings(
             action,
-            &b,
+            b,
             cfg,
             context,
             gate,
@@ -902,7 +1133,7 @@ fn parse_and_authorize(
         let archived = b.get("archived").and_then(Value::as_bool).unwrap_or(true);
         return Ok(Err(PreparedMemoryOp(MemoryOpKind::Archive { id, archived })));
     }
-    let key = b.get("key").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let key = action_key(b).to_string();
     if key.is_empty() {
         return Err((400, "key 不能为空".to_string()));
     }
@@ -914,6 +1145,20 @@ fn parse_and_authorize(
     }
     match action {
         "write" => {
+            // Recheck at the common write boundary. A model-supplied source
+            // label or a valid session token cannot grant manual maintenance.
+            if !console_ok || headers.contains_key("x-agent-call") {
+                let canonical = crate::settings::canonical_conversation(&key);
+                let allowed = match learning {
+                    Some(grant) if canonical.as_deref() == Some(grant.key.as_str()) => {
+                        grant.allowed.map_err(unavailable)?
+                    }
+                    _ => false,
+                };
+                if !allowed {
+                    return Err((403, "此会话已停用长期记忆写入".into()));
+                }
+            }
             let content = b.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
             if content.is_empty() {
                 return Err((400, "content 不能为空".to_string()));
@@ -1233,9 +1478,7 @@ fn execute_memory_op(
                 .ok_or((404, "没有找到已更正的记忆".to_string()))
         }
         MemoryOpKind::Search { key, query, kinds, limit } => {
-            let hits = store.for_reader(&key).search(&query, &kinds, limit)
-                .map_err(|e| (500, format!("检索失败：{}", crate::memory::search_error_message(&e))))?;
-            Ok(json!({ "ok": true, "count": hits.len(), "memories": hits }))
+            explicit_search(store, &key, &query, &kinds, limit, true)
         }
         MemoryOpKind::Forget { key, id } => {
             // 先按可见范围确认这条确实看得见，看不见就当无权删（不是"不存在"）
@@ -1251,6 +1494,24 @@ fn execute_memory_op(
             Ok(json!({ "ok": true, "total": total, "terms": terms }))
         }
     }
+}
+
+fn explicit_search(
+    store: &MemoryStore,
+    key: &str,
+    query: &str,
+    kinds: &[String],
+    limit: usize,
+    count_hits: bool,
+) -> Result<Value, (u16, String)> {
+    let reader = store.for_reader(key);
+    let hits = if count_hits {
+        reader.search(query, kinds, limit)
+    } else {
+        reader.search_read_only(query, kinds, limit)
+    }
+    .map_err(|e| (500, format!("检索失败：{}", crate::memory::search_error_message(&e))))?;
+    Ok(json!({ "ok": true, "count": hits.len(), "memories": hits }))
 }
 
 fn open_store_under_gate(

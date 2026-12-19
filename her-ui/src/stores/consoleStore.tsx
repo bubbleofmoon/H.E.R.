@@ -4,6 +4,7 @@ import {
   AuthStatusResponse,
   ConversationStateSummary,
   SettingItemView,
+  SettingsSearchPolicy,
   captureDesktopTokenFromUrl,
   clearDesktopBearer,
   fetchAuthStatus,
@@ -96,6 +97,8 @@ interface ConsoleContextValue {
   qqLoginState: string;
   triggerQqLoginWindow: () => void;
   settings: SettingItemView[];
+  settingsAvailable: boolean;
+  settingsSearchPolicy: SettingsSearchPolicy | null;
   settingsMutationSeq: number;
   conversations: ConversationStateSummary[];
   saveSetting: (
@@ -103,8 +106,9 @@ interface ConsoleContextValue {
     value: unknown,
     confirm?: boolean,
     expectedEndpoint?: string,
+    expectedRevision?: string,
   ) => Promise<void>;
-  resetSetting: (setting: string, confirm?: boolean) => Promise<void>;
+  resetSetting: (setting: string, confirm?: boolean, expectedRevision?: string) => Promise<void>;
   toasts: ToastItem[];
   pushToast: (message: string, tone?: ToastTone, undo?: { label: string; run: () => void }) => void;
   dismissToast: (id: string) => void;
@@ -185,8 +189,11 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [qqLoginState, setQqLoginState] = useState('unknown');
   const [liveDisconnected, setLiveDisconnected] = useState(false);
   const [settings, setSettings] = useState<SettingItemView[]>([]);
+  const [settingsAvailable, setSettingsAvailable] = useState(false);
+  const [settingsSearchPolicy, setSettingsSearchPolicy] = useState<SettingsSearchPolicy | null>(null);
   const [settingsMutationSeq, setSettingsMutationSeq] = useState(0);
   const [conversations, setConversations] = useState<ConversationStateSummary[]>([]);
+  const nextToastId = useRef(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [confirmBusy, setConfirmBusyState] = useState(false);
@@ -254,7 +261,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const pushToast = useCallback(
     (message: string, tone: ToastTone = 'info', undo?: { label: string; run: () => void }) => {
-      const id = `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+      const id = String(nextToastId.current++);
       const durationMs = tone === 'warn' || tone === 'danger' || Boolean(undo) ? 8000 : 4500;
       setToasts((prev) => [
         ...prev.slice(-3),
@@ -417,6 +424,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setPendingCount(Array.isArray(items) ? items.length : 0);
     }
 
+    const checkedSettings = settingsRes.status === 'fulfilled' && settingsRes.value.ok && !settingsRes.value.storeError;
+    setSettingsAvailable(checkedSettings);
+    setSettingsSearchPolicy(checkedSettings ? settingsRes.value.searchPolicy ?? null : null);
     if (settingsRes.status === 'fulfilled') {
       setSettings(Array.isArray(settingsRes.value.settings) ? settingsRes.value.settings : []);
     }
@@ -749,6 +759,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
       const key = event.key.toLowerCase();
       if ((event.ctrlKey || event.metaKey) && key === 'k') {
         if (pageRef.current === 'login' || pageRef.current === 'setup') {
@@ -869,8 +880,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       value: unknown,
       confirm = false,
       expectedEndpoint?: string,
+      expectedRevision?: string,
     ) => {
-      const res = await saveSettingValue(setting, value, confirm, expectedEndpoint);
+      const res = await saveSettingValue(setting, value, confirm, expectedEndpoint, expectedRevision);
       await refreshLiveData();
       setSettingsMutationSeq((s) => s + 1);
       if (typeof res.wakeRefreshError === 'string' && res.wakeRefreshError) {
@@ -883,8 +895,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const resetSetting = useCallback(
-    async (setting: string, confirm = false) => {
-      const res = await resetSettingValue(setting, confirm);
+    async (setting: string, confirm = false, expectedRevision?: string) => {
+      const res = await resetSettingValue(setting, confirm, expectedRevision);
       await refreshLiveData();
       setSettingsMutationSeq((s) => s + 1);
       if (typeof res.wakeRefreshError === 'string' && res.wakeRefreshError) {
@@ -932,6 +944,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         qqLoginState,
         triggerQqLoginWindow,
         settings,
+        settingsAvailable,
+        settingsSearchPolicy,
         settingsMutationSeq,
         conversations,
         saveSetting,

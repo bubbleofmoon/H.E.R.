@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn recall_toggle_is_independent_of_scheduled_digest_and_summary_settings() {
+    let (root, context) = settings_fixture("automatic recall");
+    let view = || {
+        let (status, body) = admin_request(&context, "GET", "/api/settings", None);
+        assert_eq!(status, 200);
+        let items = body["settings"].as_array().unwrap();
+        let item = |key: &str| items.iter().find(|r| r["key"] == key).unwrap()["value"].clone();
+        (item("memory.enabled"), item("memory.autoFlush.enabled"), item("harness.summaries"))
+    };
+    assert_eq!(view(), (json!(true), json!(true), json!(true)));
+    assert!(!settings_db(&root).exists());
+    write_config(&root, |cfg| cfg["memory"] = json!({"enabled":false, "autoFlush":{"enabled":false}}));
+    let original = stored_config(&root);
+    assert_eq!(view(), (json!(false), json!(false), json!(true)));
+    let post = |action, body: Value| {
+        let (status, reply) = admin_request(&context, "POST", action, Some(&body));
+        assert_eq!(status, 200, "{reply}");
+    };
+    post("/api/settings/set", json!({"setting":"memory.enabled","value":true}));
+    let reopened = crate::runtime::RuntimeContext::from_root(&root.0).unwrap();
+    assert_eq!(reopened.load_config().unwrap()["memory"]["enabled"], true);
+    assert_eq!(view(), (json!(true), json!(false), json!(true)));
+    post("/api/settings/set", json!({"setting":"memory.autoFlush.enabled","value":true}));
+    post("/api/settings/set", json!({"setting":"memory.enabled","value":false}));
+    assert_eq!(view(), (json!(false), json!(true), json!(true)));
+    assert_eq!(stored_config(&root), original);
+}
+
+#[test]
 fn recall_setting_takes_effect_without_rewriting_legacy_values() {
     let (root, context) = chat_fixture("memory settings storage");
     write_config(&root, |cfg| cfg["memory"] = json!({"inject": {"relatedTopK": " 7 "}}));

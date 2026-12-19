@@ -32,6 +32,87 @@ fn conversation_entry(context: &RuntimeContext, conversation: &str) -> Option<Va
     conversations_view(context)["conversations"].as_array().unwrap().iter().find(|entry| entry["conversation"] == conversation).cloned()
 }
 
+#[test]
+fn conversation_revision_two_editors_have_one_winner_and_one_audit() {
+    let (root, context) = settings_fixture("two scoped editors");
+    let setting = "conversation.voiceTts";
+    let revision = conversations_view(&context)["editRevisions"][OWNER_CHAT][setting].clone();
+    let start = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let handles = [true, false].map(|value| {
+        let start = start.clone();
+        let context = context.clone();
+        let body = json!({
+            "setting":setting, "value":value, "expectedRevision":revision,
+            "conversation":OWNER_CHAT
+        });
+        std::thread::spawn(move || {
+            start.wait();
+            (post(&context, "/api/settings/conversation/set", body), value)
+        })
+    });
+    start.wait();
+    let mut results = handles.map(|handle| handle.join().unwrap());
+    results.sort_by_key(|((status, _), _)| *status);
+    let [((winner, _), value), ((loser, error), _)] = results;
+    assert_eq!((winner, loser), (200, 409));
+    assert_eq!(error["code"], "settingsRevisionConflict");
+    let reopened = RuntimeContext::from_root(&root.0).unwrap();
+    let entry = conversation_entry(&reopened, OWNER_CHAT).unwrap();
+    assert_eq!(entry["settings"][setting]["stored"], value);
+    let db = rusqlite::Connection::open(settings_db(&root)).unwrap();
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM settings_audit WHERE key=?1", [setting], |r| r.get(0)
+    ).unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn conversation_revision_rejects_stale_set_reset_and_aba_without_touching_other_keys() {
+    let (root, context) = settings_fixture("scoped revisions");
+    admit_groups(&root, json!([7001,7002]));
+    let setting = "conversation.voiceTts";
+    let revision = |key: &str| {
+        conversations_view(&context)["editRevisions"][key][setting].as_str()
+            .expect("checked edit revision").to_owned()
+    };
+    let change = |key, expected: &str, value: Option<bool>| {
+        let mut body = json!({"setting":setting,"conversation":key,"expectedRevision":expected});
+        let path = if let Some(value) = value {
+            body["value"] = json!(value);
+            "/api/settings/conversation/set"
+        } else {
+            "/api/settings/conversation/reset"
+        };
+        post(&context, path, body)
+    };
+    let first = revision(KEPT_GROUP);
+    let other = revision(LOST_GROUP);
+    assert_ne!(first, other);
+    assert!(!settings_db(&root).exists());
+    assert_eq!(change(KEPT_GROUP, &first, Some(true)).0, 200);
+    let second = revision(KEPT_GROUP);
+    assert_ne!(second, first);
+    assert_eq!(change(KEPT_GROUP, &first, Some(false)).0, 409);
+    assert_eq!(change(KEPT_GROUP, &first, None).0, 409);
+    assert_eq!(revision(KEPT_GROUP), second);
+    assert_eq!(change(LOST_GROUP, &second, Some(true)).0, 409);
+    assert_eq!(change(LOST_GROUP, &other, Some(true)).0, 200);
+    assert_eq!(revision(KEPT_GROUP), second);
+    assert_eq!(change(KEPT_GROUP, &second, Some(true)).0, 200);
+    assert_eq!(revision(KEPT_GROUP), second);
+    assert_eq!(change(KEPT_GROUP, &second, None).0, 200);
+    let third = revision(KEPT_GROUP);
+    assert_ne!(third, first);
+    assert_eq!(change(KEPT_GROUP, &first, Some(true)).0, 409);
+    assert_eq!(change(KEPT_GROUP, "wrong", Some(true)).0, 400);
+    assert_eq!(revision(KEPT_GROUP), third);
+    let db = rusqlite::Connection::open(settings_db(&root)).unwrap();
+    let edits: i64 = db.query_row(
+        "SELECT count(*) FROM settings_audit WHERE key=?1", [setting], |r| r.get(0)
+    ).unwrap();
+    assert_eq!(edits, 3);
+}
+
 /// The stored conversations of `conversation_settings`, in order.
 fn stored_conversations(root: &FixtureRoot) -> Vec<String> {
     StoreProbe::at(&root.0).conversation_rows().into_iter().map(|row| row.0).collect()
@@ -635,6 +716,11 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
                 "kind": {"type": "route id", "maxChars": 64}, "default": null, "global": "harness.firstRoute",
             },
             {
+                "key": "conversation.search", "scope": "conversation", "group": "model and cost", "label": "Search permission",
+                "hint": crate::settings::CONVERSATION_SEARCH.hint, "applies": "live",
+                "kind": {"type":"choice", "options":["route","managed","off"]}, "default":"route", "global":"webSearch.mode",
+            },
+            {
                 "key": crate::settings::CONVERSATION_VOICE_TRANSCRIPTION.key,
                 "scope": "conversation",
                 "group": "voice",
@@ -666,6 +752,12 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
                 "kind": {"type": "choice", "options": ["inherit", "on", "off"]},
                 "default": "inherit",
                 "global": "conversation.forwardLongReplies",
+            },
+            {
+                "key":"conversation.temporary","scope":"conversation","group":"memory and digest",
+                "label":"Temporary conversation","applies":"live","global":"memory.temporary",
+                "hint":"Exclude new messages from long-term learning, including after this is switched off.",
+                "kind":{"type":"switch"},"default":false
             }
         ]),
         "the list names the conversation scope"
@@ -674,9 +766,11 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
         body["conversations"],
         json!([{"conversation": OWNER_CHAT, "admitted": true, "settings": {
             ROUTE: {"stored": null, "storedNone": false, "value": null},
+            "conversation.search": {"stored": null, "storedNone": false, "value": "route"},
             "conversation.voiceTranscription": {"stored": null, "storedNone": false, "value": false},
             "conversation.voiceTts": {"stored": null, "storedNone": false, "value": false},
             "conversation.forwardLongReplies": {"stored": null, "storedNone": false, "value": "inherit"},
+            "conversation.temporary":{"stored":null,"storedNone":false,"value":false},
         }}])
     );
     assert!(body["note"].as_str().unwrap().contains("harness"), "the page explains the setting: {body}");
@@ -870,6 +964,31 @@ const ROUTE_REFUSED: &str = "conversation.route must be a route id of 1 to 64 AS
 /// #162: the `conversation` row of `GET /api/settings/models`.
 fn model_row(body: &Value, conversation: &str) -> Value {
     body["conversations"].as_array().unwrap().iter().find(|row| row["conversation"] == conversation).cloned().unwrap_or_else(|| panic!("{conversation} is listed: {body}"))
+}
+
+#[test]
+fn model_route_list_exposes_checked_turn_limits_without_writing_defaults() {
+    let (root, context) = settings_fixture("route turn limits");
+    let read_limits = || {
+        let (status, body) = admin_request(&context, "GET", "/api/settings/models", None);
+        assert_eq!(status, 200);
+        body["turnLimits"].clone()
+    };
+    let initial = read_limits();
+    assert_eq!(initial["chatSeconds"], 180);
+    assert_eq!(initial["chatSource"], "default");
+    write_config(&root, |cfg| {
+        cfg["socialV2"]["turnTimeoutSecs"] = json!(1);
+        cfg["socialV2"]["wake"]["turnHardCapMs"] = json!(510_000);
+        cfg["socialV2"]["wake"]["turnCeilingMs"] = json!(600_000);
+    });
+    let config = root.0.join("config/config.json");
+    let before = std::fs::read(&config).unwrap();
+    let saved = read_limits();
+    assert_eq!(saved, json!({
+        "chatSeconds":3, "chatSource":"file", "mimicHardCapMs":510_000, "mimicCeilingMs":600_000
+    }));
+    assert_eq!(std::fs::read(config).unwrap(), before);
 }
 
 #[test]
@@ -1275,3 +1394,24 @@ fn conversation_settings_undo_restoring_stored_none_refuses_unadmitted_conversat
     );
 }
 
+#[test]
+fn temporary_scope_is_independent_of_recall_and_exposes_a_revocation_revision() {
+    let (_root, context) = settings_fixture("temporary conversation");
+    let cfg = context.load_config().unwrap();
+    let (initial, revision) = crate::settings::temporary(&context, &cfg, OWNER_CHAT).unwrap();
+    assert!(!initial);
+    let scoped = |value| {
+        post(
+            &context,
+            "/api/settings/conversation/set",
+            json!({"conversation":OWNER_CHAT,"setting":"conversation.temporary","value":value}),
+        )
+    };
+    assert_eq!(scoped(true).0, 200);
+    let (temporary, revoked) = crate::settings::temporary(&context, &cfg, OWNER_CHAT).unwrap();
+    assert!(temporary && revoked > revision);
+    assert_eq!(scoped(false).0, 200);
+    let (temporary, restored) = crate::settings::temporary(&context, &cfg, OWNER_CHAT).unwrap();
+    assert!(!temporary && restored > revoked);
+    assert_eq!(crate::settings::LEARNING_MODE.read(&cfg), "scheduled");
+}

@@ -66,7 +66,8 @@ CREATE TABLE IF NOT EXISTS inbound_events (
     admission_preset TEXT,
     admission_revision TEXT,
     admission_reset_epoch TEXT,
-    admission_reset_count INTEGER
+    admission_reset_count INTEGER,
+    admission_learning_revision INTEGER
 );
 CREATE INDEX IF NOT EXISTS inbound_events_stage ON inbound_events(stage, seq);
 CREATE TABLE IF NOT EXISTS inbound_gaps (
@@ -105,6 +106,30 @@ pub struct StoredVoiceTranscript {
     pub transcript: String,
     pub emotion: Option<String>,
     pub events: Vec<String>,
+}
+
+/// A new unbound event has no proven learning grant. Keep its admission
+/// mode NULL for existing replay validation, but record an explicit deny
+/// outside the nonnegative settings audit revision domain. Both NULL fields
+/// are reserved for genuine pre-upgrade rows.
+const UNBOUND_LEARNING_DENIED: i64 = -1;
+
+/// Learning admission carried by a journal row. Older rows without an
+/// admission retain their legacy semantics; admitted rows need their grant.
+#[derive(Clone, Copy)]
+pub(crate) enum JournalLearning {
+    Legacy,
+    Denied,
+    Granted(i64),
+}
+
+pub(crate) struct ConversationEventWithVoice {
+    pub(crate) seq: i64,
+    pub(crate) stage: String,
+    pub(crate) received_ms: i64,
+    pub(crate) raw: String,
+    pub(crate) voice: Option<StoredVoiceTranscript>,
+    pub(crate) learning: JournalLearning,
 }
 
 pub(crate) const MAX_VOICE_EVENTS: usize = 6;
@@ -822,6 +847,7 @@ fn decode_admission(
     revision: Option<String>,
     reset_epoch: Option<String>,
     reset_count: Option<i64>,
+    learning_revision: Option<i64>,
 ) -> rusqlite::Result<Option<crate::social_state::Admission>> {
     let Some(mode_raw) = mode else {
         return Ok(None);
@@ -851,6 +877,7 @@ fn decode_admission(
         ),
         reset_epoch: reset_epoch.unwrap_or_default(),
         reset_count: count,
+        learning_revision,
     }))
 }
 
@@ -1022,6 +1049,7 @@ impl Journal {
             ("admission_revision", "TEXT"),
             ("admission_reset_epoch", "TEXT"),
             ("admission_reset_count", "INTEGER"),
+            ("admission_learning_revision", "INTEGER"),
         ];
         let event_columns = table_columns(&conn, "inbound_events")?;
         if event_migrations
@@ -1139,23 +1167,24 @@ impl Journal {
         admission: Option<&crate::social_state::Admission>,
     ) -> Result<Receipt, JournalError> {
         let tx = self.immediate_tx_inner()?;
-        let (mode, preset, revision, reset_epoch, reset_count) = match admission {
+        let (mode, preset, revision, reset_epoch, reset_count, learning_revision) = match admission {
             Some(adm) => (
                 Some(adm.mode.mode.as_str()),
                 Some(adm.mode.closed_agent_preset.as_str()),
                 Some(adm.mode.revision()),
                 Some(adm.reset_epoch.as_str()),
                 Some(adm.reset_count as i64),
+                adm.learning_revision,
             ),
-            None => (None, None, None, None, None),
+            None => (None, None, None, None, None, Some(UNBOUND_LEARNING_DENIED)),
         };
         let changed = tx
             .execute(
                 "INSERT OR IGNORE INTO inbound_events
                    (event_key, conversation, origin, stage, received_ms, updated_ms, raw,
                     admission_mode, admission_preset, admission_revision,
-                    admission_reset_epoch, admission_reset_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    admission_reset_epoch, admission_reset_count, admission_learning_revision)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     event_key,
                     conversation,
@@ -1169,6 +1198,7 @@ impl Journal {
                     revision,
                     reset_epoch,
                     reset_count,
+                    learning_revision,
                 ],
             )
             .map_err(JournalError::from_sqlite)?;
@@ -1309,7 +1339,7 @@ impl Journal {
             .prepare(
                 "SELECT seq, event_key, conversation, raw, received_ms,
                         admission_mode, admission_preset, admission_revision,
-                        admission_reset_epoch, admission_reset_count
+                        admission_reset_epoch, admission_reset_count, admission_learning_revision
                  FROM inbound_events
                  WHERE stage = 'received' AND origin = 'live' ORDER BY seq",
             )
@@ -1328,6 +1358,7 @@ impl Journal {
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<i64>>(10)?,
                 )?;
                 Ok((row.get(0)?, AdmittedReplayable { item, received_ms, admission }))
             })
@@ -1373,7 +1404,7 @@ impl Journal {
             .prepare(
                 "SELECT event_key, conversation, raw, received_ms,
                         admission_mode, admission_preset, admission_revision,
-                        admission_reset_epoch, admission_reset_count
+                        admission_reset_epoch, admission_reset_count, admission_learning_revision
                  FROM inbound_events
                  WHERE stage = 'interrupted' ORDER BY seq",
             )
@@ -1392,6 +1423,7 @@ impl Journal {
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
                 )?;
                 Ok(AdmittedReplayable { item, received_ms, admission })
             })
@@ -1559,7 +1591,7 @@ impl Journal {
             .conn
             .prepare(
                 "SELECT received_ms, admission_mode, admission_preset, admission_revision,
-                        admission_reset_epoch, admission_reset_count
+                        admission_reset_epoch, admission_reset_count, admission_learning_revision
                  FROM inbound_events WHERE event_key = ?1",
             )
             .map_err(JournalError::from_sqlite)?;
@@ -1573,6 +1605,7 @@ impl Journal {
                         row.get::<_, Option<String>>(3)?,
                         row.get::<_, Option<String>>(4)?,
                         row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
                     )?;
                     Ok((received_ms, admission))
                 })
@@ -1840,17 +1873,47 @@ impl Journal {
         Ok(())
     }
 
+    /// Digest uses journal positions only to advance this stream. Look up the
+    /// persisted key to verify the original, including ID-less admissions.
+    pub(crate) fn digest_positions(
+        &self,
+        key: &str,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String, i64, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT seq,event_key,stage,received_ms,raw FROM inbound_events
+            WHERE conversation=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![key, after, limit as i64], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .map_err(db_err)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+    }
+
     /// Rows of one conversation after `after_seq`, including stored voice transcript and cues.
-    pub fn conversation_events_with_voice(
+    pub(crate) fn conversation_events_with_voice(
         &self,
         conversation: &str,
         after_seq: i64,
         limit: usize,
-    ) -> Result<Vec<(i64, String, i64, String, Option<StoredVoiceTranscript>)>, String> {
+    ) -> Result<Vec<ConversationEventWithVoice>, String> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT seq, stage, received_ms, raw, transcript, emotion, events
+                "SELECT seq, stage, received_ms, raw, transcript, emotion, events,
+                        admission_mode IS NOT NULL, admission_learning_revision
                  FROM inbound_events
                  WHERE conversation = ?1 AND seq > ?2
                  ORDER BY seq
@@ -1867,7 +1930,19 @@ impl Journal {
                     emotion: sanitize_voice_emotion(emotion.as_deref()),
                     events: parse_voice_events(events),
                 });
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, voice))
+                let learning = match (r.get::<_, bool>(7)?, r.get::<_, Option<i64>>(8)?) {
+                    (false, None) => JournalLearning::Legacy,
+                    (true, Some(revision)) if revision >= 0 => JournalLearning::Granted(revision),
+                    _ => JournalLearning::Denied,
+                };
+                Ok(ConversationEventWithVoice {
+                    seq: r.get(0)?,
+                    stage: r.get(1)?,
+                    received_ms: r.get(2)?,
+                    raw: r.get(3)?,
+                    voice,
+                    learning,
+                })
             })
             .map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)

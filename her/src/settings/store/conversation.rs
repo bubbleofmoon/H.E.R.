@@ -14,7 +14,7 @@
 //! it (`write_conversation`), as every settings writer does.
 
 use super::{
-    now_ms, read_store, read_stored_values_checked, request_id, schema_version,
+    now_ms, read_store, read_store_bounded, read_store_now, read_stored_values_checked, request_id, schema_version,
     schema_version_checked, write_conversation, Applied, InspectError, Undone, CHANGED_SINCE_ERROR,
     CONFIG_ERROR, NOT_UNDOABLE_ERROR, OLD_VALUE_REFUSED_ERROR, SEED_ACTOR, STORAGE_ERROR,
 };
@@ -103,13 +103,36 @@ fn read_values(conn: &Connection) -> Result<Vec<Stored>, String> {
 /// does not keep, or a store that cannot be read. The caller then reads the global setting; a store problem never fails a
 /// turn. It never writes, migrates or creates the store, and takes no gate.
 pub(crate) fn conversation_value(context: &RuntimeContext, conversation: &str, key: &str) -> Option<Value> {
+    conversation_value_checked(context, conversation, key).ok().flatten()
+}
+
+/// Permission checks must distinguish an absent override from an unreadable one.
+pub(crate) fn conversation_value_checked(context: &RuntimeContext, conversation: &str, key: &str) -> Result<Option<Value>, String> {
+    conversation_value_inner(context, conversation, key, None)
+}
+
+pub(crate) fn conversation_value_checked_now(
+    context: &RuntimeContext,
+    conversation: &str,
+    key: &str,
+    deadline: std::time::Instant,
+) -> Result<Option<Value>, String> {
+    conversation_value_inner(&context.without_read_retries(), conversation, key, Some(deadline))
+}
+
+fn conversation_value_inner(
+    context: &RuntimeContext,
+    conversation: &str,
+    key: &str,
+    deadline: Option<std::time::Instant>,
+) -> Result<Option<Value>, String> {
     let setting = find_conversation(key);
     if setting.is_none() && key != "conversation.engine" {
-        return None;
+        return Err(STORAGE_ERROR.into());
     }
-    let conversation = canonical_conversation(conversation)?;
+    let conversation = canonical_conversation(conversation).ok_or(STORAGE_ERROR)?;
     let stored_key = setting.map_or(key, |s| s.key);
-    let text = read_store(context, |conn| {
+    let read = |conn: Option<&Connection>| {
         let Some(conn) = conn else { return Ok(None) };
         if schema_version_checked(conn)? < 2 {
             return Ok(None);
@@ -117,13 +140,146 @@ pub(crate) fn conversation_value(context: &RuntimeContext, conversation: &str, k
         Ok(stored_row_sqlite(conn, &conversation, stored_key)
             .map_err(InspectError::from_sqlite)?
             .map(|(text, _)| text))
-    })
-    .ok()??;
-    let parsed = serde_json::from_str::<Value>(&text).ok()?;
-    match setting {
+    };
+    let text = match deadline {
+        Some(deadline) => read_store_now(context, deadline, read),
+        None => read_store(context, read),
+    }?;
+    let Some(text) = text else { return Ok(None) };
+    let parsed = serde_json::from_str::<Value>(&text).map_err(|_| STORAGE_ERROR)?;
+    let value = match setting {
         Some(setting) => setting.global.storable(&parsed),
         None => parsed.as_str().map(|s| Value::String(s.to_string())),
+    };
+    value.map(Some).ok_or_else(|| STORAGE_ERROR.into())
+}
+
+/// Invalid state cannot grant a lasting write. Missing overrides inherit
+/// the global default in the same way as the conversation settings page.
+fn temporary_value(
+    db: Option<&Connection>,
+    cfg: &Value,
+    key: &str,
+) -> Result<bool, InspectError> {
+    Ok(scoped_switch_override(db, key, "conversation.temporary")?
+        .unwrap_or_else(|| crate::settings::TEMPORARY.switch(cfg)))
+}
+
+/// Bound discovery and execution both check the current permission. An
+/// unbound tool list can only apply the global defaults until a key arrives.
+pub(crate) fn learning_allowed(
+    context: Option<&RuntimeContext>,
+    cfg: &Value,
+    key: Option<&str>,
+) -> Result<bool, String> {
+    learning_allowed_with(context, cfg, key, None)
+}
+
+/// Complete the scoped decision inside social approval without a retry wait.
+pub(crate) fn learning_allowed_now(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    deadline: std::time::Instant,
+) -> Result<bool, String> {
+    learning_allowed_with(Some(context), cfg, Some(key), Some(deadline))
+}
+
+fn learning_allowed_with(
+    context: Option<&RuntimeContext>,
+    cfg: &Value,
+    key: Option<&str>,
+    deadline: Option<std::time::Instant>,
+) -> Result<bool, String> {
+    if crate::settings::LEARNING_MODE.read(cfg) == "disabled" {
+        return Ok(false);
     }
+    let Some((context, key)) = context.zip(key) else {
+        return Ok(!crate::settings::TEMPORARY.switch(cfg));
+    };
+    let Some(key) = canonical_conversation(key) else { return Ok(false) };
+    let read = |conn: Option<&Connection>| {
+        temporary_value(conn, cfg, &key).map(|temporary| !temporary)
+    };
+    match deadline {
+        Some(deadline) => read_store_bounded(context, deadline, Some(deadline), false, read),
+        None => read_store(context, read),
+    }
+}
+
+/// Background jobs bind the permission revision as well as its current
+/// value, so a revoke and re-enable cannot revive a pending extraction.
+pub(crate) fn temporary(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+) -> Result<(bool, i64), String> {
+    read_store(context, |conn| temporary_snapshot(conn, cfg, key, true))
+}
+
+/// Deadline-bounded learning permission snapshot for an original's admission.
+/// Pause/resume of scheduled Digest affects jobs, not the eligibility of originals.
+pub(crate) fn learning_scope_within(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    deadline: std::time::Instant,
+) -> Result<(bool, i64), String> {
+    read_store_now(&context.without_read_retries(), deadline, |conn| {
+        temporary_snapshot(conn, cfg, key, false)
+    })
+}
+
+fn temporary_snapshot(
+    db: Option<&Connection>,
+    cfg: &Value,
+    key: &str,
+    include_schedule: bool,
+) -> Result<(bool, i64), InspectError> {
+    let scope = match db {
+        Some(db) => super::read_snapshot_tx(db, |tx| learning_scope_snapshot(tx, key, include_schedule))?,
+        None => LearningScope::default(),
+    };
+    Ok((scope.temporary(cfg), scope.revision))
+}
+
+#[derive(Default)]
+pub(crate) struct LearningScope {
+    temporary_override: Option<bool>,
+    revision: i64,
+}
+
+impl LearningScope {
+    fn temporary(&self, cfg: &Value) -> bool {
+        self.temporary_override
+            .unwrap_or_else(|| crate::settings::TEMPORARY.switch(cfg))
+    }
+
+    pub(crate) fn revision_if_allowed(&self, cfg: &Value) -> Option<i64> {
+        (crate::settings::LEARNING_MODE.read(cfg) != "disabled" && !self.temporary(cfg))
+            .then_some(self.revision)
+    }
+}
+
+pub(super) fn learning_scope_snapshot(
+    tx: &Connection,
+    key: &str,
+    include_schedule: bool,
+) -> Result<LearningScope, InspectError> {
+    let key = canonical_conversation(key)
+        .ok_or_else(|| InspectError::Fatal(CONVERSATION_ERROR.into()))?;
+    let temporary_override = scoped_switch_override(Some(tx), &key, "conversation.temporary")?;
+    let revision = tx
+        .query_row(
+            "SELECT coalesce(max(id),0) FROM settings_audit
+             WHERE key IN ('memory.learning.mode','memory.temporary')
+                OR (scope=?1 AND key='conversation.temporary')
+                OR (?2 AND key='memory.autoFlush.enabled')",
+            params![key, include_schedule],
+            |r| r.get(0),
+        )
+        .map_err(InspectError::from_sqlite)?;
+    Ok(LearningScope { temporary_override, revision })
 }
 
 fn stored_row_sqlite(
@@ -145,12 +301,21 @@ pub(super) fn submitted_voice_override(
     conn: &Connection,
     key: &str,
 ) -> Result<Option<bool>, InspectError> {
+    scoped_switch_override(Some(conn), key, crate::settings::CONVERSATION_VOICE_TTS.key)
+}
+
+fn scoped_switch_override(
+    conn: Option<&Connection>,
+    key: &str,
+    setting: &str,
+) -> Result<Option<bool>, InspectError> {
+    let Some(conn) = conn else { return Ok(None) };
     if schema_version_checked(conn)? < 2 {
         return Ok(None);
     }
     let key = canonical_conversation(key)
         .ok_or_else(|| InspectError::Fatal(CONVERSATION_ERROR.to_string()))?;
-    let row = stored_row_sqlite(conn, &key, crate::settings::CONVERSATION_VOICE_TTS.key)
+    let row = stored_row_sqlite(conn, &key, setting)
         .map_err(InspectError::from_sqlite)?;
     row.map(|(text, _)| {
         serde_json::from_str::<bool>(&text)
@@ -243,11 +408,46 @@ fn conversation_setting(
     find_conversation(key).ok_or((400, "unknown setting".to_string()))
 }
 
-/// Sets `conversation`'s value of the conversation setting `key`: validated against its global setting's kind (400
-/// with the refusal), then written with one audit row (actor, source) through `write_conversation`, which migrates a
-/// version-1 store first. The same value again writes no value and no audit row (a migration still commits). Nothing
-/// is written into `config.json`. The caller holds the configuration gate and has checked that the conversation is
-/// admitted (`conversation_admitted`); the store does not check it again.
+/// Check the identity of the selected override inside its write transaction,
+/// including the latest audit change if an earlier reset removed the row.
+/// A null route default is explicitly stored. Other resets resume inheritance.
+pub(crate) fn edit_conversation(
+    context: &RuntimeContext,
+    conversation: &str,
+    key: &str,
+    value: Option<&Value>,
+    actor: &str,
+    source: &str,
+    expected: Option<&str>,
+) -> Result<Applied, (u16, String)> {
+    let setting = conversation_setting(context, conversation, key)?;
+    let value = match value {
+        Some(raw) => Some(setting.normalize(raw).ok_or_else(|| (400, setting.refusal(raw)))?),
+        None if setting.global.default_value().is_null() => Some(Value::Null),
+        None => None,
+    };
+    let text = value.as_ref().map(Value::to_string);
+    write_conversation(context, |conn| {
+        let old = stored_row(conn, conversation, key)?;
+        if let Some(expected) = expected {
+            super::edit_revision::check_edit(conn, conversation, key, old.as_ref().map(|row| row.1), expected)?;
+        }
+        let changed = old.as_ref().map(|row| &row.0) != text.as_ref();
+        let revision = if changed {
+            record_change(conn, setting, conversation, old, text.as_deref(), actor, source)?
+        } else {
+            old.map_or(0, |row| row.1)
+        };
+        Ok(Applied {
+            value: value.unwrap_or(Value::Null),
+            revision,
+            changed,
+            removed_decision_route: None,
+        })
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn apply_conversation(
     context: &RuntimeContext,
     conversation: &str,
@@ -256,76 +456,17 @@ pub(crate) fn apply_conversation(
     actor: &str,
     source: &str,
 ) -> Result<Applied, (u16, String)> {
-    let setting = conversation_setting(context, conversation, key)?;
-    let value = setting.normalize(value).ok_or_else(|| (400, setting.refusal(value)))?;
-    store(context, setting, conversation, value, actor, source)
+    edit_conversation(context, conversation, key, Some(value), actor, source, None)
 }
 
-/// Resets `conversation`'s value of `key` (source `reset`): when the global setting has a `null` default (such as
-/// `conversation.route`), stores `null` so the conversation has its own unset choice; when the global setting has a
-/// non-null default (such as `conversation.voiceTranscription`), removes the stored override row so the conversation
-/// inherits the global setting.
+#[cfg(test)]
 pub(crate) fn reset_conversation(
     context: &RuntimeContext,
     conversation: &str,
     key: &str,
     actor: &str,
 ) -> Result<Applied, (u16, String)> {
-    let setting = conversation_setting(context, conversation, key)?;
-    let default = setting.global.default_value();
-    if default.is_null() {
-        return store(context, setting, conversation, default, actor, "reset");
-    }
-    write_conversation(context, |conn| {
-        let old = stored_row(conn, conversation, setting.key)?;
-        if old.is_none() {
-            return Ok(Applied {
-                value: Value::Null,
-                revision: 0,
-                changed: false,
-                removed_decision_route: None,
-            });
-        }
-        let revision = record_change(conn, setting, conversation, old, None, actor, "reset")?;
-        Ok(Applied {
-            value: Value::Null,
-            revision,
-            changed: true,
-            removed_decision_route: None,
-        })
-    })
-}
-
-/// Writes one valid value for one conversation with its audit row (`apply_conversation`, `reset_conversation`).
-fn store(
-    context: &RuntimeContext,
-    setting: &'static ConversationSetting,
-    conversation: &str,
-    value: Value,
-    actor: &str,
-    source: &str,
-) -> Result<Applied, (u16, String)> {
-    let text = value.to_string();
-    write_conversation(context, |conn| {
-        let old = stored_row(conn, conversation, setting.key)?;
-        if let Some((old_text, revision)) = &old {
-            if *old_text == text {
-                return Ok(Applied {
-                    value,
-                    revision: *revision,
-                    changed: false,
-                    removed_decision_route: None,
-                });
-            }
-        }
-        let revision = record_change(conn, setting, conversation, old, Some(&text), actor, source)?;
-        Ok(Applied {
-            value,
-            revision,
-            changed: true,
-            removed_decision_route: None,
-        })
-    })
+    edit_conversation(context, conversation, key, None, actor, "reset", None)
 }
 
 /// Undoes a conversation's history entry for `store::undo`, in its transaction, with the global rules for that
@@ -500,15 +641,26 @@ pub(super) fn build_view(
 
 pub(crate) fn conversation_view(context: &RuntimeContext, admitted: &[String]) -> Result<Value, (u16, String)> {
     let document = context.load_config_document().map_err(|_| (503, CONFIG_ERROR.to_string()))?;
-    let read = || -> Result<Vec<Stored>, String> {
-        read_store(context, |conn| match conn {
-            None => Ok(Vec::new()),
-            Some(conn) => read_values_checked(conn),
-        })
+    let result = read_store(context, |conn| match conn {
+        None => Ok((Vec::new(), super::edit_revision::Snapshot::default())),
+        Some(conn) => super::read_snapshot_tx(conn, |tx| {
+            Ok((read_values_checked(tx)?, super::edit_revision::conversations(tx)?))
+        }),
+    });
+    let (values, edits) = match result {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(build_view(&document, &[], admitted, Some(error))),
     };
-    let (values, store_error) = match read() {
-        Ok(values) => (values, None),
-        Err(error) => (Vec::new(), Some(error)),
-    };
-    Ok(build_view(&document, &values, admitted, store_error))
+    let mut view = build_view(&document, &values, admitted, None);
+    let mut revisions = Map::new();
+    for conversation in admitted.iter().filter(|key| is_canonical(key)) {
+        let mut keys = Map::new();
+        for setting in conversation_registry() {
+            let identity = format!("{conversation}/{}", setting.key);
+            keys.insert(setting.key.into(), Value::String(edits.revision(&identity)));
+        }
+        revisions.insert(conversation.clone(), Value::Object(keys));
+    }
+    view["editRevisions"] = Value::Object(revisions);
+    Ok(view)
 }

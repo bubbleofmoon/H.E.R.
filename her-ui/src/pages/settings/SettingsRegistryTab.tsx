@@ -58,7 +58,7 @@ export const SettingsRegistryTab: React.FC = () => {
     [localizedSettings],
   );
 
-  const { drafts, setDraft, handleReset } = useSettingsDrafts(editableSettings, '全局设置');
+  const { drafts, setDraft, handleReset } = useSettingsDrafts(editableSettings, '全局设置', { checkLiveBaseline: true });
 
   const nonDefaultCount = useMemo(
     () => localizedSettings.filter(isSettingNonDefault).length,

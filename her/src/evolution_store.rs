@@ -396,7 +396,7 @@ fn ensure_schema_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
     Ok(())
 }
 
-fn meta_get(tx: &Transaction<'_>, key: &str) -> Result<Option<String>, Failure> {
+fn meta_get(tx: &Connection, key: &str) -> Result<Option<String>, Failure> {
     tx.query_row(
         "SELECT value FROM evolution_meta WHERE key=?1",
         [key],
@@ -1793,27 +1793,21 @@ pub(crate) fn load_playbook_snapshot(context: &RuntimeContext) -> Result<Playboo
 pub(crate) fn load_active_digest_prompt(
     context: &RuntimeContext,
 ) -> Result<Option<ActiveDigestOverride>, Failure> {
-    with_read_at_root(
-        context.runtime_root(),
-        || None,
-        |conn| {
-            let digest_raw: Option<String> = conn
-                .query_row(
-                    "SELECT value FROM evolution_meta WHERE key=?1",
-                    [META_ACTIVE_DIGEST_PROMPT],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-            match digest_raw {
-                Some(raw) => Ok(Some(
-                    serde_json::from_str::<ActiveDigestOverride>(&raw)
-                        .map_err(|_| fail(503, DAMAGED_ERROR))?,
-                )),
-                None => Ok(None),
-            }
-        },
-    )
+    with_read_at_root(context.runtime_root(), || None, load_active_digest_tx)
+}
+
+/// Settings inspection must never import or rename a legacy Playbook.
+pub(crate) fn inspect_digest_prompt(
+    context: &RuntimeContext,
+) -> Result<Option<ActiveDigestOverride>, Failure> {
+    let root = context.runtime_root();
+    if !find_present_legacy_paths(root)?.is_empty() {
+        return Err(fail(503, STORAGE_ERROR));
+    }
+    let Some(conn) = open_read_only_raw(root)? else {
+        return Ok(None);
+    };
+    load_active_digest_tx(&conn)
 }
 
 pub(crate) fn find_playbook_proposal(
@@ -1905,7 +1899,7 @@ pub(crate) fn save_playbook_proposal_tx(
 }
 
 pub(crate) fn load_active_digest_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
 ) -> Result<Option<ActiveDigestOverride>, Failure> {
     let raw = meta_get(tx, META_ACTIVE_DIGEST_PROMPT)?;
     match raw {

@@ -71,9 +71,13 @@ export interface RateInfo {
 export interface DetailedModelRoute {
   id: string;
   model: string;
+  protocol?: 'chat_completions' | 'responses' | null;
+  search?: 'native' | 'managed' | 'off' | null;
+  maxInputTokens?: number | null;
   reasoningEffort?: string | null;
   maxOutputTokens?: number | null;
   retry429?: boolean;
+  idlePolicy?: { cacheTtlMinutes: number | null; inputTokenCap: number } | null;
   health?: {
     state: 'ok' | 'failed' | 'unknown' | string;
     since?: number | null;
@@ -92,8 +96,27 @@ export interface ConversationRouteBinding {
   order?: string[];
 }
 
+export interface WorkCoverage {
+  digest: { originals: number; replies: number; gaps: number } | null;
+  pendingPackets: number | null;
+  joint: { submitted: number; withoutVerifiedDigest: number } | null;
+  lastPreparation: 'shared' | 'separate' | 'temporary' | 'learningDisabled' | 'digestDisabled'
+    | 'scheduledOnly' | 'digestPaused' | 'digestBudget' | 'customPrompt' | 'noOverlap'
+    | 'failed' | 'cancelled' | null;
+  sharing: 'eligible' | 'scheduledOnly' | 'learningDisabled' | 'digestDisabled' | 'digestPaused'
+    | 'digestBudget' | 'summariesDisabled' | 'preparationDisabled' | 'exclusive'
+    | 'preparationBudget' | 'customPrompt' | 'unavailable';
+}
+
 export interface DetailedModelsResponse {
   ok?: boolean;
+  turnLimits?: {
+    chatSeconds: number;
+    chatSource: 'file' | 'default';
+    mimicHardCapMs: number;
+    mimicCeilingMs: number;
+  } | null;
+  workCoverage?: WorkCoverage | null;
   setting?: string;
   firstRoute?: string | null;
   decisionRoute?: string | null;
@@ -173,7 +196,27 @@ export interface TokenConversationSummary {
   models?: Record<string, unknown>;
 }
 
+export interface ModelRequestEvidence {
+  scope?: 'retained';
+  contradictoryUsage?: number | null;
+  count: number;
+  input: number | null;
+  output: number | null;
+  includedReasoning: number | null;
+  knownInput: number | null;
+  knownCachedInput: number | null;
+  missingCache: number | null;
+  coldStarts: number | null;
+  protocolChanges: number | null;
+  modifiedPrefixes: number | null;
+  unknownUsage: number | null;
+  estimatedCost: number | null;
+  hostedSearch?: { observed: number | null; possibleCharge: number | null };
+  unadoptedPreparation?: { count: number | null; estimatedCost: number | null };
+}
+
 export interface TokenSummaryResponse {
+  requests?: ModelRequestEvidence;
   ok?: boolean;
   generatedAt?: number;
   priceVersion?: string;

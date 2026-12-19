@@ -1,7 +1,50 @@
 //! The memory and digest group.
 
 use crate::settings::kinds::{Choice, FileRule, Integer, Switch};
-use crate::settings::Setting;
+use crate::settings::{ConversationSetting, Setting};
+
+pub(crate) const LEARNING_MODE: Setting = Setting {
+    key: "memory.learning.mode",
+    pointer: "/memory/learning/mode",
+    kind: &Choice { options:&["disabled","scheduled","shared"], default:"scheduled" },
+    applies: "live",
+    group: "memory and digest",
+    label: "Learning from conversations",
+    hint: "Allow scheduled Digest only, also allow eligible background summaries to share it, or disable learning. This does not switch automatic recall.",
+    chat: false,
+    secret: false,
+};
+
+pub(crate) const TEMPORARY: Setting = Setting {
+    key: "memory.temporary",
+    pointer: "/memory/temporary",
+    kind: &Switch::new(false),
+    applies: "live",
+    group: "memory and digest",
+    label: "Temporary by default",
+    hint: "Keep working continuity without learning from new conversation evidence.",
+    chat: false,
+    secret: false,
+};
+
+pub(super) const CONVERSATION: &[ConversationSetting] = &[ConversationSetting {
+    key: "conversation.temporary",
+    global: &TEMPORARY,
+    label: "Temporary conversation",
+    hint: "Exclude new messages from long-term learning, including after this is switched off.",
+}];
+
+const RECALL_ENABLED: Setting = Setting {
+    key: "memory.enabled",
+    pointer: "/memory/enabled",
+    kind: &Switch::new(true),
+    applies: "next wake",
+    group: "memory and digest",
+    label: "Automatic recall",
+    hint: "Include eligible memories when preparing a companion request. Learning and summaries have separate controls.",
+    chat: false,
+    secret: false,
+};
 
 pub(crate) const RELATED_TOP_K: Setting = Setting {
     key: "memory.inject.relatedTopK",
@@ -179,6 +222,9 @@ pub(crate) fn material_item_limit(document: &serde_json::Value) -> usize {
 }
 
 pub(super) const SETTINGS: &[Setting] = &[
+    LEARNING_MODE,
+    TEMPORARY,
+    RECALL_ENABLED,
     RELATED_TOP_K,
     AUTO_FLUSH_ENABLED,
     AUTO_FLUSH_CONTEXT_PCT,

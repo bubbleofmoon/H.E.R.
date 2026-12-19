@@ -305,6 +305,14 @@ pub(crate) fn active_digest_prompt(context: &RuntimeContext) -> String {
     }
 }
 
+pub(crate) fn custom_digest_prompt(context: &RuntimeContext) -> Option<bool> {
+    let active = crate::evolution_store::inspect_digest_prompt(context).ok()?;
+    Some(active.is_some_and(|entry| {
+        entry.text != crate::digest::DIGEST_PROMPT
+            && valid_digest_override_text(context, &entry.text)
+    }))
+}
+
 fn baseline_text_for(context: &RuntimeContext, cfg: &Value, target: &str) -> String {
     if target == "digest.prompt" {
         active_digest_prompt(context)

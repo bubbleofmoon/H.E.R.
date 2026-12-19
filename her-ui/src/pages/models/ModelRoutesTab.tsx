@@ -30,12 +30,18 @@ import {
   MODEL_CREDENTIAL_KEYS,
   MODEL_ENDPOINT_KEY,
   canonicalModelEndpoint,
+  haveCurrentSettings,
+  formatSettingWriteError,
+  requireCurrentSetting,
   localizeSettingItem,
   normalizeEndpointDraftValue,
   resolveActiveModelEndpoint,
   useSettingsDrafts,
 } from '../../utils/herHelpers';
 import { validateSettingDraft } from '../../utils/settingValidation';
+import { TurnBudgetPreview } from './TurnBudgetPreview';
+import { ModelWorkStatus } from './ModelWorkStatus';
+import { DigestScheduleStatus } from './DigestScheduleStatus';
 
 const MODEL_SETTING_KEYS = new Set([
   'harness.apiBaseUrl',
@@ -43,15 +49,24 @@ const MODEL_SETTING_KEYS = new Set([
   'harness.decision.route',
   'harness.decision.timeoutMs',
   'harness.model',
-  'harness.maxSteps',
-  'harness.maxTokens',
   'webSearch.model',
+  'memory.enabled',
+  'memory.autoFlush.enabled',
+  'memory.learning.mode',
+  'memory.temporary',
+  'memory.digest.time',
+  'memory.digest.checkMinute',
+  'memory.digest.dailyTokenCap',
+  'wake.turnHardCapMs',
+  'wake.turnCeilingMs',
 ]);
 
 export const ModelRoutesTab: React.FC = () => {
   const secretIdPrefix = useId();
   const {
     settings,
+    settingsAvailable,
+    settingsSearchPolicy,
     settingsMutationSeq,
     conversations,
     saveSetting,
@@ -66,10 +81,14 @@ export const ModelRoutesTab: React.FC = () => {
 
   const [modelsData, setModelsData] = useState<DetailedModelsResponse | null>(null);
   const [modelsSyncedSeq, setModelsSyncedSeq] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const loading = loadState === 'loading';
   const [reordering, setReordering] = useState(false);
 
   const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
+  const secretEndpointRef = useRef<string | null>(null);
+  const secretDraftRevisions = useRef<Record<string, string | undefined>>({});
+
   const [secretBusyKey, setSecretBusyKey] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
@@ -87,14 +106,14 @@ export const ModelRoutesTab: React.FC = () => {
     async (opts?: { syncSettings?: boolean }): Promise<DetailedModelsResponse | null> => {
       const seq = ++loadSeqRef.current;
       const capturedMutationSeq = settingsMutationSeqRef.current;
-      setLoading(true);
+      setLoadState('loading');
+      let fetchedModels: DetailedModelsResponse | null = null;
       try {
         const [modelsRes] = await Promise.allSettled([
           fetchDetailedModelRoutes(),
           ...(opts?.syncSettings ? [refreshLiveData()] : []),
         ]);
         if (!mountedRef.current || seq !== loadSeqRef.current) return null;
-        let fetchedModels: DetailedModelsResponse | null = null;
         if (modelsRes.status === 'fulfilled') {
           setModelsData(modelsRes.value);
           setModelsSyncedSeq(capturedMutationSeq);
@@ -105,7 +124,7 @@ export const ModelRoutesTab: React.FC = () => {
         return fetchedModels;
       } finally {
         if (mountedRef.current && seq === loadSeqRef.current) {
-          setLoading(false);
+          setLoadState(fetchedModels ? 'ready' : 'error');
         }
       }
     },
@@ -149,7 +168,6 @@ export const ModelRoutesTab: React.FC = () => {
           (s) =>
             s.kind.type !== 'password' &&
             s.kind.type !== 'password list' &&
-            s.key !== 'harness.routes' &&
             (s.group === 'model and cost' || MODEL_SETTING_KEYS.has(s.key)),
         )
         .map(localizeSettingItem),
@@ -208,6 +226,15 @@ export const ModelRoutesTab: React.FC = () => {
     };
   }, [settings, apiBaseUrlItem, modelsData, modelsSyncedSeq, settingsMutationSeq]);
 
+  const setSecretDraft = (item: SettingItemView, value: string) => {
+    if (!value) delete secretDraftRevisions.current[item.key];
+    else if (!Object.hasOwn(secretDraftRevisions.current, item.key)) {
+      secretDraftRevisions.current[item.key] = item.editRevision;
+      if (MODEL_CREDENTIAL_KEYS.has(item.key)) secretEndpointRef.current = activeEndpointInfo.endpoint;
+    }
+    setSecretDrafts((prev) => ({ ...prev, [item.key]: value }));
+  };
+
   const dirtySecretKeys = useMemo(
     () => Object.entries(secretDrafts).filter(([, v]) => v.length > 0).map(([k]) => k),
     [secretDrafts],
@@ -216,8 +243,9 @@ export const ModelRoutesTab: React.FC = () => {
   const persistValidatedSecret = useCallback(
     async (item: SettingItemView, raw: string, expectedEndpoint?: string): Promise<boolean> => {
       try {
-        await saveSetting(item.key, raw, Boolean(item.confirm), expectedEndpoint);
+        await saveSetting(item.key, raw, Boolean(item.confirm), expectedEndpoint, item.editRevision);
         if (!mountedRef.current) return true;
+        if (secretDraftsRef.current[item.key] === raw) delete secretDraftRevisions.current[item.key];
         setSecretDrafts((prev) => {
           if (prev[item.key] !== raw) return prev;
           const next = { ...prev };
@@ -228,7 +256,7 @@ export const ModelRoutesTab: React.FC = () => {
         return true;
       } catch (err) {
         if (mountedRef.current) {
-          pushToast(formatErrorMessage(err, `保存 ${item.key} 失败`), 'danger');
+          pushToast(formatSettingWriteError(item, err, `保存 ${item.key} 失败`), 'danger');
         }
         return false;
       }
@@ -238,6 +266,7 @@ export const ModelRoutesTab: React.FC = () => {
 
   const savingRef = useRef(false);
   const modelSaveTargetEndpointRef = useRef<string | null>(null);
+  const endpointDraftPendingRef = useRef(false);
 
   const prepareSecretSave = useCallback((): ((resolvedEndpoint?: string | null) => Promise<void>) | null => {
     if (secretBusyKey !== null || savingRef.current) return null;
@@ -251,30 +280,32 @@ export const ModelRoutesTab: React.FC = () => {
         pushToast(`${key}: ${validationErr}`, 'warn');
         return null;
       }
-      frozenEntries.push({ item, raw });
+      frozenEntries.push({ item: { ...item, editRevision: secretDraftRevisions.current[key] }, raw });
     }
     const hasModelSecret = frozenEntries.some(({ item }) => MODEL_CREDENTIAL_KEYS.has(item.key));
-    if (hasModelSecret && modelSaveTargetEndpointRef.current === null) {
+    const endpointDraftPending = endpointDraftPendingRef.current;
+    const plannedEndpoint = endpointDraftPending ? modelSaveTargetEndpointRef.current : secretEndpointRef.current;
+    if (hasModelSecret && !plannedEndpoint) {
       pushToast('当前模型接口地址不可用，请刷新后再保存密钥', 'warn');
       return null;
     }
     return async (resolvedEndpoint?: string | null) => {
-      const targetEndpoint =
-        resolvedEndpoint !== undefined ? resolvedEndpoint : activeEndpointInfo.endpoint;
+      const currentEndpoint = resolvedEndpoint !== undefined ? resolvedEndpoint : activeEndpointInfo.endpoint;
       for (const { item, raw } of frozenEntries) {
-        if (!mountedRef.current) break;
+        if (!mountedRef.current || secretDraftsRef.current[item.key] !== raw) break;
         const isModelSecret = MODEL_CREDENTIAL_KEYS.has(item.key);
-        if (isModelSecret && !targetEndpoint) {
-          pushToast('当前模型接口地址不可用，请刷新后再保存密钥', 'warn');
+        if (isModelSecret && currentEndpoint !== plannedEndpoint) {
+          pushToast('模型接口地址已更改。密钥草稿已保留，请核对接口地址。', 'warn');
           break;
         }
+        if (isModelSecret) secretEndpointRef.current = plannedEndpoint;
         setSecretBusyKey(item.key);
         let ok = false;
         try {
           ok = await persistValidatedSecret(
             item,
             raw,
-            isModelSecret ? (targetEndpoint ?? '') : undefined,
+            isModelSecret ? plannedEndpoint ?? undefined : undefined,
           );
         } finally {
           if (mountedRef.current) {
@@ -304,6 +335,7 @@ export const ModelRoutesTab: React.FC = () => {
   );
 
   const discardAllSecrets = useCallback(() => {
+    secretDraftRevisions.current = {};
     setSecretDrafts({});
   }, []);
 
@@ -349,13 +381,14 @@ export const ModelRoutesTab: React.FC = () => {
     [loadModels],
   );
 
-  const { drafts, dirtyKeys, saving, setDraft, clearDraft, handleReset } = useSettingsDrafts(
+  const { drafts, dirtyKeys, saving, setDraft, clearDraft, getDraftBaseline, handleReset } = useSettingsDrafts(
     curatedModelSettings,
     '模型设置',
     {
       extraDirty: extraSecretDirty,
       onSettled: onModelSettingSettled,
       activeEndpoint: activeEndpointInfo.endpoint,
+      checkLiveBaseline: true,
     },
   );
   const draftsRef = useRef(drafts);
@@ -377,7 +410,8 @@ export const ModelRoutesTab: React.FC = () => {
     savingRef.current = saving;
     draftsRef.current = drafts;
     modelSaveTargetEndpointRef.current = modelSaveTargetEndpoint;
-  }, [saving, drafts, modelSaveTargetEndpoint]);
+    endpointDraftPendingRef.current = dirtyKeys.includes(MODEL_ENDPOINT_KEY);
+  }, [saving, drafts, modelSaveTargetEndpoint, dirtyKeys]);
 
   const handleSaveSecret = useCallback(
     async (item: SettingItemView) => {
@@ -390,8 +424,8 @@ export const ModelRoutesTab: React.FC = () => {
       }
       const isModelSecret = MODEL_CREDENTIAL_KEYS.has(item.key);
       const shouldSaveEndpoint = isModelSecret && dirtyKeys.includes(MODEL_ENDPOINT_KEY);
-      if (isModelSecret && !shouldSaveEndpoint && !activeEndpointInfo.endpoint) {
-        pushToast('当前模型接口地址不可用，请刷新后再保存密钥', 'warn');
+      if (isModelSecret && !shouldSaveEndpoint && (!secretEndpointRef.current || secretEndpointRef.current !== activeEndpointInfo.endpoint)) {
+        pushToast('模型接口地址已更改或不可用。密钥草稿已保留，请核对接口地址。', 'warn');
         return;
       }
       const rawEndpointDraft = shouldSaveEndpoint ? draftsRef.current[MODEL_ENDPOINT_KEY] : undefined;
@@ -402,22 +436,26 @@ export const ModelRoutesTab: React.FC = () => {
           )
         : undefined;
       const defaultEndpoint = resolveActiveModelEndpoint(settings, null);
-      let targetEndpoint = isModelSecret ? (activeEndpointInfo.endpoint ?? '') : undefined;
+      const originalSecretRevision = secretDraftRevisions.current[item.key];
+      let targetEndpoint = isModelSecret ? secretEndpointRef.current ?? undefined : undefined;
       setSecretBusyKey(item.key);
       try {
         let endpointSaved = false;
         if (shouldSaveEndpoint) {
           try {
+            const baseline = getDraftBaseline(MODEL_ENDPOINT_KEY);
+            await requireCurrentSetting(baseline);
+            if (!mountedRef.current || draftsRef.current[MODEL_ENDPOINT_KEY] !== rawEndpointDraft) return;
             if (urlToSave === null) {
-              await resetSetting(MODEL_ENDPOINT_KEY, false);
+              await resetSetting(MODEL_ENDPOINT_KEY, false, baseline?.editRevision);
             } else {
-              await saveSetting(MODEL_ENDPOINT_KEY, urlToSave, false);
+              await saveSetting(MODEL_ENDPOINT_KEY, urlToSave, false, undefined, baseline?.editRevision);
             }
             endpointSaved = true;
           } catch (err) {
             if (mountedRef.current) {
               pushToast(
-                formatErrorMessage(err, '保存模型接口地址失败，已中止保存密钥'),
+                formatSettingWriteError(apiBaseUrlItem ?? undefined, err, '保存模型接口地址失败，已中止保存密钥'),
                 'danger',
               );
             }
@@ -430,10 +468,12 @@ export const ModelRoutesTab: React.FC = () => {
           targetEndpoint =
             typeof urlToSave === 'string'
               ? canonicalModelEndpoint(urlToSave) ?? urlToSave
-              : (defaultEndpoint ?? '');
+              : defaultEndpoint;
+          secretEndpointRef.current = targetEndpoint ?? null;
         }
         try {
-          await persistValidatedSecret(item, raw, targetEndpoint);
+          if ((isModelSecret && !targetEndpoint) || secretDraftsRef.current[item.key] !== raw) return;
+          await persistValidatedSecret({ ...item, editRevision: originalSecretRevision }, raw, targetEndpoint);
         } finally {
           if (endpointSaved && mountedRef.current) {
             await loadModels({ syncSettings: true });
@@ -448,6 +488,7 @@ export const ModelRoutesTab: React.FC = () => {
     [
       secretBusyKey,
       saving,
+      getDraftBaseline,
       activeEndpointInfo.endpoint,
       dirtyKeys,
       apiBaseUrlItem,
@@ -486,18 +527,23 @@ export const ModelRoutesTab: React.FC = () => {
         String(storedItem.id ?? '') === route.id &&
         String(storedItem.model ?? '') === route.model &&
         storedEffort === liveEffort &&
-        storedMaxOut === liveMaxOut &&
-        Boolean(storedItem.retry429) === Boolean(route.retry429)
+        (storedMaxOut ?? 4096) === (liveMaxOut ?? 4096) &&
+        (storedItem.maxInputTokens ?? null) === (route.maxInputTokens ?? null) &&
+        (storedItem.protocol ?? 'chat_completions') === (route.protocol ?? 'chat_completions') &&
+        (storedItem.search ?? null) === (route.search ?? null) &&
+        (storedItem.retry429 ?? true) === (route.retry429 ?? true)
       );
     });
   }, [modelsData, harnessRoutesItem, rawRoutesStored]);
 
   const canReorderStoredRoutes = Boolean(
-    routesAlignedWithStored && modelsData && modelsData.routes.length > 1,
+    settingsAvailable && modelsSyncedSeq === settingsMutationSeq &&
+    routesAlignedWithStored && modelsData && modelsData.routes.length > 1 &&
+    !dirtyKeys.includes('harness.routes') && !saving,
   );
 
   const handleMoveRoute = async (index: number, delta: -1 | 1) => {
-    if (!canReorderStoredRoutes || !rawRoutesStored || !modelsData || reordering) return;
+    if (!canReorderStoredRoutes || !rawRoutesStored || !modelsData || !harnessRoutesItem || reordering) return;
     const nextIdx = index + delta;
     if (nextIdx < 0 || nextIdx >= rawRoutesStored.length) return;
     const nextArr = [...rawRoutesStored];
@@ -505,7 +551,10 @@ export const ModelRoutesTab: React.FC = () => {
     nextArr.splice(nextIdx, 0, moved);
     setReordering(true);
     try {
-      await saveSetting('harness.routes', nextArr, false);
+      if (!await haveCurrentSettings([harnessRoutesItem])) {
+        throw new Error('设置已在别处更改或暂不可读取。请刷新路由。');
+      }
+      await saveSetting('harness.routes', nextArr, false, undefined, harnessRoutesItem.editRevision);
       if (!mountedRef.current) return;
       await loadModels();
     } catch (err) {
@@ -520,10 +569,14 @@ export const ModelRoutesTab: React.FC = () => {
   };
 
   const handlePinFirstRoute = async (routeId: string) => {
-    if (reordering) return;
+    if (reordering || saving || !settingsAvailable || !firstRouteItem || !harnessRoutesItem ||
+      dirtyKeys.includes('harness.firstRoute') || dirtyKeys.includes('harness.routes')) return;
     setReordering(true);
     try {
-      await saveSetting('harness.firstRoute', routeId, false);
+      if (!await haveCurrentSettings([firstRouteItem, harnessRoutesItem])) {
+        throw new Error('设置已在别处更改或暂不可读取。请刷新路由。');
+      }
+      await saveSetting('harness.firstRoute', routeId, false, undefined, firstRouteItem.editRevision);
       if (!mountedRef.current) return;
       clearDraft('harness.firstRoute');
       await loadModels();
@@ -540,6 +593,9 @@ export const ModelRoutesTab: React.FC = () => {
 
   const handleClearSecret = (item: SettingItemView) => {
     if (secretBusyKey !== null) return;
+    const expectedRevision = Object.hasOwn(secretDraftRevisions.current, item.key)
+      ? secretDraftRevisions.current[item.key]
+      : item.editRevision;
     openConfirm({
       title: `确认清空凭据 ${item.key}？`,
       description: '清空后该外部端点凭据将恢复为未设置状态，对应工具可能暂停服务。',
@@ -548,8 +604,9 @@ export const ModelRoutesTab: React.FC = () => {
       onConfirm: async () => {
         setSecretBusyKey(item.key);
         try {
-          await resetSetting(item.key, Boolean(item.confirm));
+          await resetSetting(item.key, Boolean(item.confirm), expectedRevision);
           if (!mountedRef.current) return;
+          delete secretDraftRevisions.current[item.key];
           setSecretDrafts((prev) => {
             const next = { ...prev };
             delete next[item.key];
@@ -557,7 +614,7 @@ export const ModelRoutesTab: React.FC = () => {
           });
         } catch (err) {
           if (mountedRef.current) {
-            pushToast(formatErrorMessage(err, `清空 ${item.key} 失败`), 'danger');
+            pushToast(formatSettingWriteError(item, err, `清空 ${item.key} 失败`), 'danger');
           }
         } finally {
           if (mountedRef.current) {
@@ -606,6 +663,10 @@ export const ModelRoutesTab: React.FC = () => {
     const prefix = p.label ? `${p.label} · ` : '';
     return `${prefix}${parts.join(' / ')} (${unit}${p.estimated ? ', 估算' : ''})`;
   };
+
+  const checkedModels = settingsAvailable && loadState === 'ready' && modelsSyncedSeq === settingsMutationSeq &&
+    modelsData && modelsData.ok !== false && !modelsData.error && !modelsData.storeError
+    ? modelsData : null;
 
   const routeErrors = [
     modelsData?.error,
@@ -717,7 +778,8 @@ export const ModelRoutesTab: React.FC = () => {
                         <Button
                           size="sm"
                           variant="secondary"
-                          disabled={reordering}
+                          disabled={reordering || saving || !settingsAvailable ||
+                            dirtyKeys.includes('harness.firstRoute') || dirtyKeys.includes('harness.routes')}
                           onClick={() => void handlePinFirstRoute(route.id)}
                         >
                           <Star className="h-3 w-3" />
@@ -758,9 +820,25 @@ export const ModelRoutesTab: React.FC = () => {
       <Card className="p-4">
         <CardHeader
           title="模型与推理参数"
-          subtitle="harness.*、webSearch.model 与模型成本相关设置"
+          subtitle="路由、检索、时限和后台任务设置"
           actions={<Badge tone="neutral">{curatedModelSettings.length} 项</Badge>}
         />
+        <TurnBudgetPreview
+          routes={
+            checkedModels && (!rawRoutesStored || routesAlignedWithStored) && !harnessRoutesItem?.redacted
+              ? checkedModels.routes
+              : null
+          }
+          implicit={harnessRoutesItem?.value === null}
+          settings={curatedModelSettings}
+          searchPolicy={settingsSearchPolicy}
+          drafts={drafts}
+          dirtyKeys={dirtyKeys}
+        />
+        <ModelWorkStatus models={checkedModels} />
+        {settingsAvailable && curatedModelSettings.some(({ key }) => key === 'memory.digest.time') && (
+          <DigestScheduleStatus revision={settingsMutationSeq} />
+        )}
         {curatedModelSettings.length === 0 ? (
           <EmptyState title="暂无模型参数设置" />
         ) : (
@@ -768,6 +846,9 @@ export const ModelRoutesTab: React.FC = () => {
             {curatedModelSettings.map((item) => (
               <div
                 key={item.key}
+                data-setting-key={item.key}
+                role={item.key === 'harness.routes' ? 'group' : undefined}
+                aria-label={item.key === 'harness.routes' ? '路由链设置项' : undefined}
                 className="rounded-md border border-hairline bg-subtle/35 p-3"
               >
                 <div className="mb-2 flex items-center justify-between gap-2">
@@ -788,7 +869,7 @@ export const ModelRoutesTab: React.FC = () => {
                 <SettingField
                   setting={item}
                   draftValue={drafts[item.key]}
-                  disabled={secretBusyKey !== null || saving}
+                  disabled={secretBusyKey !== null || saving || !settingsAvailable}
                   onDraftChange={(next) => setDraft(item.key, next)}
                   onReset={() => handleReset(item.key)}
                 />
@@ -875,9 +956,7 @@ export const ModelRoutesTab: React.FC = () => {
                       disabled={anySecretBusy}
                       invalid={Boolean(secretErr)}
                       aria-describedby={secretErr ? errorId : undefined}
-                      onChange={(e) =>
-                        setSecretDrafts((prev) => ({ ...prev, [item.key]: e.target.value }))
-                      }
+                      onChange={(e) => setSecretDraft(item, e.target.value)}
                       placeholder={
                         item.isSet
                           ? '输入新密钥以覆盖旧值'

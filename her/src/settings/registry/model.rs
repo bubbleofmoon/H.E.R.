@@ -6,7 +6,7 @@ use crate::harness::budget::{
     HISTORY_SHARE_MIN,
 };
 use crate::settings::kinds::{
-    BoundedNumber, FileRule, Integer, ModelEndpoint, ModelId, OrderedList, RouteId, RouteList,
+    BoundedNumber, Choice, FileRule, Integer, ModelEndpoint, ModelId, OrderedList, RouteId, RouteList,
     RouteTokens, Switch,
 };
 use crate::settings::{ConversationSetting, Setting};
@@ -46,33 +46,7 @@ pub(crate) const HARNESS_ROUTES: Setting = Setting {
     applies: "live",
     group: "model and cost",
     label: "Model route list",
-    hint: "An ordered JSON array of route objects with id and model, and optional reasoningEffort, maxOutputTokens and retry429. Reset to use harness.model alone. See Model routes for the active chain and validation errors.",
-    chat: false,
-    secret: false,
-};
-
-/// Read by `harness::Limits::from_config`.
-pub(crate) const HARNESS_MAX_STEPS: Setting = Setting {
-    key: "harness.maxSteps",
-    pointer: "/harness/maxSteps",
-    kind: &Integer { min: 1, max: 64, default: Some(8), file: FileRule::Clamp },
-    applies: "live",
-    group: "model and cost",
-    label: "Model requests per turn",
-    hint: "The most model requests one harness turn makes (each tool round is one more); read when each turn starts.",
-    chat: false,
-    secret: false,
-};
-
-/// Read by `harness::Limits::from_config`.
-pub(crate) const HARNESS_MAX_TOKENS: Setting = Setting {
-    key: "harness.maxTokens",
-    pointer: "/harness/maxTokens",
-    kind: &Integer { min: 1, max: CONTEXT_TOKENS_MAX as i64, default: Some(512_000), file: FileRule::Clamp },
-    applies: "live",
-    group: "model and cost",
-    label: "Token budget per turn",
-    hint: "The total tokens one harness turn may spend across all its model requests (1 to 10 million; effective per-request history also caps at maxTokens / maxSteps so multi-step turns checkpoint before hitting this limit). Read when each turn starts.",
+    hint: "An ordered JSON array of route objects with id and model, and optional protocol (chat_completions or responses), search (native, managed or off), reasoningEffort, maxInputTokens, maxOutputTokens and retry429. Native requires Responses. Reset to use harness.model alone.",
     chat: false,
     secret: false,
 };
@@ -111,7 +85,19 @@ pub(crate) const WEB_SEARCH_MODEL: Setting = Setting {
     applies: "live",
     group: "model and cost",
     label: "Web search model",
-    hint: "The model id the primary web search asks, read at each search.",
+    hint: "The primary Managed search model. Selecting the Responses provider requires an explicit model at the bound model endpoint.",
+    chat: false,
+    secret: false,
+};
+
+pub(crate) const WEB_SEARCH_PROVIDER: Setting = Setting {
+    key: "webSearch.provider",
+    pointer: "/webSearch/provider",
+    kind: &Choice { options: &["auto", "deepseek", "tavily", "bing", "responses"], default: "auto" },
+    applies: "live",
+    group: "model and cost",
+    label: "Managed search provider",
+    hint: "Auto follows the provider order. An explicit provider receives only the checked query. Responses uses webSearch.model with the model endpoint binding.",
     chat: false,
     secret: false,
 };
@@ -128,6 +114,30 @@ pub(crate) const WEB_SEARCH_PROVIDER_ORDER: Setting = Setting {
     group: "model and cost",
     label: "Web search provider order",
     hint: "Ordered list of search providers tried in sequence (from deepseek, tavily, bing); read at each search.",
+    chat: false,
+    secret: false,
+};
+
+pub(crate) const WEB_SEARCH_MODE: Setting = Setting {
+    key: "webSearch.mode",
+    pointer: "/webSearch/mode",
+    kind: &Choice { options: &["route", "managed", "off"], default: "route" },
+    applies: "live",
+    group: "model and cost",
+    label: "Search permission",
+    hint: "Use the selected route's permission, require a locally checked query, or disable search. Conversation restrictions still apply.",
+    chat: false,
+    secret: false,
+};
+
+pub(crate) const WEB_SEARCH_AUTOMATION: Setting = Setting {
+    key: "webSearch.automation",
+    pointer: "/webSearch/automation",
+    kind: &Choice { options: &["route", "managed", "off"], default: "off" },
+    applies: "live",
+    group: "model and cost",
+    label: "Automated search",
+    hint: "Extra restriction on reminders, scheduled tasks and wakes without a clear user origin. The conversation and route must also permit search.",
     chat: false,
     secret: false,
 };
@@ -175,7 +185,7 @@ pub(crate) const HARNESS_HISTORY_SHARE: Setting = Setting {
     secret: false,
 };
 
-/// Read by `harness::handover::prepare`.
+/// Read by the background checkpoint worker.
 pub(crate) const HARNESS_SUMMARIES: Setting = Setting {
     key: "harness.summaries",
     pointer: "/harness/summaries",
@@ -183,7 +193,43 @@ pub(crate) const HARNESS_SUMMARIES: Setting = Setting {
     applies: "live",
     group: "model and cost",
     label: "History handover summaries",
-    hint: "Summarise older rounds when a session checkpoint folds history; false drops older rounds without asking a summary model.",
+    hint: "Prepare a summary of older completed rounds in the background. When off, keep the previous checkpoint and fit each request to its route.",
+    chat: false,
+    secret: false,
+};
+
+pub(crate) const PREPARATION_ENABLED: Setting = Setting {
+    key: "harness.preparation.enabled",
+    pointer: "/harness/preparation/enabled",
+    kind: &Switch::new(true),
+    applies: "live",
+    group: "model and cost",
+    label: "Background checkpoint preparation",
+    hint: "Allow a tool-free request before cache expiry or under history pressure. Turning this off leaves accepted checkpoints and scheduled Digest intact.",
+    chat: false,
+    secret: false,
+};
+
+pub(crate) const PREPARATION_EXCLUSIVE: Setting = Setting {
+    key: "harness.preparation.exclusive",
+    pointer: "/harness/preparation/exclusive",
+    kind: &Switch::new(false),
+    applies: "live",
+    group: "model and cost",
+    label: "Exclusive model capacity",
+    hint: "Turn on for a model that serializes background work and replies. HER skips speculative requests on that destination.",
+    chat: false,
+    secret: false,
+};
+
+pub(crate) const PREPARATION_DAILY_TOKEN_CAP: Setting = Setting {
+    key: "harness.preparation.dailyTokenCap",
+    pointer: "/harness/preparation/dailyTokenCap",
+    kind: &Integer { min: 0, max: 10_000_000, default: Some(100_000), file: FileRule::Clamp },
+    applies: "live",
+    group: "model and cost",
+    label: "Daily preparation token cap",
+    hint: "Reserve estimated input and permitted output for summaries, including shared Digest requests. Zero pauses preparation. Unknown usage keeps its reservation for the day.",
     chat: false,
     secret: false,
 };
@@ -224,15 +270,19 @@ pub(super) const SETTINGS: &[Setting] = &[
     HARNESS_API_BASE_URL,
     HARNESS_MODEL,
     HARNESS_ROUTES,
-    HARNESS_MAX_STEPS,
-    HARNESS_MAX_TOKENS,
     HARNESS_CONTEXT_TOKENS,
     HARNESS_HISTORY_SHARE,
     HARNESS_SUMMARIES,
+    PREPARATION_ENABLED,
+    PREPARATION_EXCLUSIVE,
+    PREPARATION_DAILY_TOKEN_CAP,
     DIGEST_MODEL,
     DIGEST_TIMEOUT_SECS,
     WEB_SEARCH_MODEL,
+    WEB_SEARCH_PROVIDER,
     WEB_SEARCH_PROVIDER_ORDER,
+    WEB_SEARCH_MODE,
+    WEB_SEARCH_AUTOMATION,
     HARNESS_FIRST_ROUTE,
     HARNESS_DECISION_ROUTE,
     HARNESS_DECISION_TIMEOUT_MS,
@@ -248,4 +298,11 @@ pub(crate) const CONVERSATION_ROUTE: ConversationSetting = ConversationSetting {
 };
 
 /// The conversation scope's settings of this group, in the order the per-conversation page lists them.
-pub(super) const CONVERSATION: &[ConversationSetting] = &[CONVERSATION_ROUTE];
+pub(super) const CONVERSATION: &[ConversationSetting] = &[CONVERSATION_ROUTE, CONVERSATION_SEARCH];
+
+pub(crate) const CONVERSATION_SEARCH: ConversationSetting = ConversationSetting {
+    key: "conversation.search",
+    global: &WEB_SEARCH_MODE,
+    label: "Search permission",
+    hint: "A conversation can require a locally checked query or disable search. It cannot expand global or route permissions.",
+};

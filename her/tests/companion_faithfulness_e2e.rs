@@ -147,6 +147,7 @@ fn model_connection(world: Arc<FakeModel>, mut stream: TcpStream) {
     };
     let captured = CapturedModelRequest::read(&body);
     let is_summary = captured.is_summary;
+    let joint = captured.joined_text.contains("【仅整理这些原话】");
     let stream_ok = captured.matches_expected_stream();
     let model = captured.model.clone();
     if !is_summary {
@@ -185,7 +186,14 @@ fn model_connection(world: Arc<FakeModel>, mut stream: TcpStream) {
         return;
     }
     if is_summary {
-        let reply = model_fixture::summary_reply(&model, SUMMARY_MARKER);
+        let marker = if joint {
+            // The fixture deliberately contributes no memory result. The bridge
+            // must still accept a complete continuation independently.
+            json!({"summary":SUMMARY_MARKER}).to_string()
+        } else {
+            SUMMARY_MARKER.to_owned()
+        };
+        let reply = model_fixture::summary_reply(&model, &marker);
         let _ = write_http_response(&mut stream, &MockResponse::json(200, &reply));
     } else if let Some(tool_calls) = lock(&world.next_tool_calls).pop_front() {
         write_sse_tool_calls(&mut stream, &model, &tool_calls, 2500);
@@ -571,6 +579,42 @@ impl Rig {
         drop(self.candidate.take());
     }
 
+    fn wait_for_checkpoint(&self, purpose: &str) {
+        let db = rusqlite::Connection::open_with_flags(
+            self.root.join("data/conversations.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        assert_eventually(
+            LONG,
+            Duration::from_millis(50),
+            || {
+                // The worker may install this table after the observer connects.
+                // A SQL read refreshes the connection's schema after that change.
+                let installed: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                          WHERE type='table' AND name='history_extraction')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                installed
+                    && db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM history_extraction
+                              WHERE conversation=?1 AND candidate IS NOT NULL
+                                AND json_extract(candidate, '$.checkpoint.purpose')=?2)",
+                            [&self.live_scope, purpose],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .unwrap()
+            },
+            || format!("no staged {purpose} checkpoint for {}", self.live_scope),
+        );
+    }
+
     fn push_event(&self, event: Value) {
         lock(&self.gateway).outbox.push_back(event.to_string());
     }
@@ -720,7 +764,7 @@ fn build_scenario_config(corpus: &FaithfulnessCorpus, scenario: &CorpusScenario)
             ]
         }),
         ScenarioOperation::BudgetCompaction => {
-            let cap = scenario.route_history_cap_tokens.unwrap_or(1000).max(1000);
+            let (cap, _) = model_fixture::budget_dimensions(scenario.route_history_cap_tokens);
             json!({
                 "model": "eval-model",
                 "summaries": true,
@@ -787,7 +831,8 @@ fn build_scenario_config(corpus: &FaithfulnessCorpus, scenario: &CorpusScenario)
         scenario.operation,
         ScenarioOperation::BudgetCompaction | ScenarioOperation::IdleRotation
     ) {
-        cfg["memory"]["digest"] = json!({"model": "eval-model"});
+        cfg["memory"]["digest"] = json!({"model":"eval-model","maxInputChars":100_000});
+        cfg["rollout"]["rustGroups"] = json!([conversation_key(scenario)]);
     }
     cfg
 }
@@ -993,17 +1038,18 @@ fn seed_persona_via_console(
     id
 }
 
-fn append_seed_rounds_in_db(rig: &Rig, key: &str, rounds: usize) {
+fn append_seed_rounds_in_db(rig: &Rig, key: &str, rounds: usize, scale: usize) {
     let db = rusqlite::Connection::open(rig.root.join("data/conversations.db")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
     let (session_id, template_turn_id): (String, String) = db
         .query_row(
-            "SELECT session_id, turn_id FROM events WHERE kind = 'user' ORDER BY seq DESC LIMIT 1",
-            [],
+            "SELECT e.session_id, e.turn_id FROM events e JOIN sessions s ON s.id=e.session_id
+             WHERE s.conversation=?1 AND e.kind='user' ORDER BY e.seq DESC LIMIT 1",
+            [key],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    let pad = "这是一段用于测试长对话历史预算与轮换摘要的合成中文背景记录。".repeat(32);
+    let pad = model_fixture::history_padding(scale);
     let now = now_ms();
     for i in 0..rounds {
         let turn_id = format!("e2e-seed-{i}-{template_turn_id}");
@@ -1068,14 +1114,26 @@ fn inject_compaction_drop_in_db(rig: &Rig) {
     .unwrap();
 }
 
-fn backdate_turns_in_db(rig: &Rig, minutes: i64) {
-    let db = rusqlite::Connection::open(rig.root.join("data/conversations.db")).unwrap();
+fn age_idle_activity(rig: &Rig, minutes: i64) {
+    let mut db = rusqlite::Connection::open(rig.root.join("data/conversations.db")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
-    db.execute(
-        "UPDATE turns SET ended_ms = ended_ms - ?1 WHERE ended_ms IS NOT NULL",
-        [minutes * 60_000],
+    let tx = db.transaction().unwrap();
+    let elapsed = minutes * 60_000;
+    tx.execute(
+        "UPDATE turns SET ended_ms = ended_ms - ?1
+          WHERE conversation=?2 AND ended_ms IS NOT NULL",
+        rusqlite::params![elapsed, rig.live_scope],
     )
     .unwrap();
+    // The live worker also applies a cooldown between preparations.
+    if tx.table_exists(None, "checkpoint_attempts").unwrap() {
+        tx.execute(
+            "UPDATE checkpoint_attempts SET at_ms=at_ms-?1 WHERE conversation=?2",
+            rusqlite::params![elapsed, rig.live_scope],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
 }
 
 fn send_scenario_trigger(rig: &Rig, scenario: &CorpusScenario, msg_id: i64) {
@@ -1207,18 +1265,24 @@ fn run_e2e_scenario(
             rig.wait_turns(1, 1);
             rig.stop_after_message(&key, base_msg_id);
 
-            append_seed_rounds_in_db(&rig, &key, scenario.filler_rounds.max(6));
+            let (_, scale) = model_fixture::budget_dimensions(scenario.route_history_cap_tokens);
+            append_seed_rounds_in_db(&rig, &key, scenario.filler_rounds.max(6), scale);
             rig.model.clear_with_failures(Vec::new());
 
             rig.start_and_connect();
+            rig.wait_for_checkpoint("budget");
             send_scenario_trigger(&rig, scenario, base_msg_id + 1);
             rig.wait_turns(1, 2);
             rig.stop_after_message(&key, base_msg_id + 1);
+            let all = rig.model.all_calls();
+            if let Err(error) = model_fixture::check_in_place_rebriefing(&all) {
+                extra_failures.push(error);
+            }
             if let Err(error) = model_fixture::check_checkpoint(
                 &rig.root.join("data/conversations.db"),
                 &key,
                 "budget",
-                &rig.model.all_calls(),
+                &all,
                 SUMMARY_MARKER,
             ) {
                 extra_failures.push(error);
@@ -1230,15 +1294,19 @@ fn run_e2e_scenario(
             rig.wait_turns(1, 1);
             rig.stop_after_message(&key, base_msg_id);
 
-            append_seed_rounds_in_db(&rig, &key, scenario.filler_rounds.max(6));
-            backdate_turns_in_db(&rig, scenario.idle_minutes.unwrap_or(10));
+            append_seed_rounds_in_db(&rig, &key, scenario.filler_rounds.max(6), 1);
+            age_idle_activity(&rig, scenario.idle_minutes.unwrap_or(10));
             rig.model.clear_with_failures(Vec::new());
 
             rig.start_and_connect();
+            rig.wait_for_checkpoint("rotation");
             send_scenario_trigger(&rig, scenario, base_msg_id + 1);
             rig.wait_turns(1, 2);
             rig.stop_after_message(&key, base_msg_id + 1);
             let all = rig.model.all_calls();
+            if let Err(error) = model_fixture::check_in_place_rebriefing(&all) {
+                extra_failures.push(error);
+            }
             let summaries: Vec<&CapturedModelRequest> =
                 all.iter().filter(|c| c.is_summary).collect();
             if let Err(error) = model_fixture::check_checkpoint(
@@ -1707,13 +1775,14 @@ fn run_gate1_e2e_checks(
             Some(&json!({"id":persona_id,"version":saved["version"]})),
         );
         assert_eq!(status, 200, "activate Gate 1 persona revision");
-        append_seed_rounds_in_db(&rig, &key, idle_scenario.filler_rounds.max(6));
-        backdate_turns_in_db(&rig, idle_scenario.idle_minutes.unwrap_or(10));
+        append_seed_rounds_in_db(&rig, &key, idle_scenario.filler_rounds.max(6), 1);
+        age_idle_activity(&rig, idle_scenario.idle_minutes.unwrap_or(10));
         rig.model.clear_with_failures(Vec::new());
+        rig.start_and_connect();
+        rig.wait_for_checkpoint("rotation");
         if i == 1 {
             *lock(&rig.model.lookup_from_briefing) = Some(key.clone());
         }
-        rig.start_and_connect();
         let message_id = event["message_id"].as_i64().unwrap();
         rig.push_event(event);
         rig.wait_turns(1, i + 3);

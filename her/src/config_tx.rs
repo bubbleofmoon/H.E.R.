@@ -1620,7 +1620,8 @@ fn matches_config_after(
     let bootstrap = |doc: &Value| {
         let pointers = settings::registry()
             .filter(|setting| !setting.secret)
-            .flat_map(|setting| std::iter::once(setting.pointer).chain(setting.kind.alias()));
+            .flat_map(|setting| std::iter::once(setting.pointer).chain(setting.kind.alias()))
+            .chain(settings::RETIRED_HARNESS_POINTERS);
         settings::registry_free_for(doc, pointers)
     };
     Ok(bootstrap(&raw) == bootstrap(&original) && policy_matches(&original))

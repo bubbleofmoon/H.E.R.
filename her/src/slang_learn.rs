@@ -3377,6 +3377,7 @@ mod tests {
         std::fs::write(root.join("config/harness-api-key"), "learner-fallback-key").unwrap();
         let context = RuntimeContext::from_root(&root).unwrap_or(context);
         let pinned = json!({"slang":{"learnerBackend":"missing-learner"},"harness":{"model":"route-model"}});
+        std::fs::write(root.join("config/config.json"), pinned.to_string()).unwrap();
         let error = ask_model(&context, &pinned, "group:fallback", "prompt", 1)
             .unwrap_err()
             .summary;
@@ -3387,12 +3388,14 @@ mod tests {
             "the corpus must not reach the model route"
         );
         let allowed = json!({"slang":{"learnerBackend":"missing-learner","learnerFallbackHarness":true},"harness":{"model":"route-model"}});
+        std::fs::write(root.join("config/config.json"), allowed.to_string()).unwrap();
         let error = ask_model(&context, &allowed, "group:fallback", "prompt", 1)
             .unwrap_err()
             .summary;
         assert!(error.contains("missing-learner") && error.contains("harness:"), "both routes are reported: {error}");
         assert!(listener.accept().is_ok(), "the allowed fallback asked the model route");
         let legacy = json!({"slang":{"learnerBackend":"missing-learner","learnerFallbackDsh":true},"harness":{"model":"route-model"}});
+        std::fs::write(root.join("config/config.json"), legacy.to_string()).unwrap();
         let legacy_error = ask_model(&context, &legacy, "group:fallback", "prompt", 1)
             .unwrap_err()
             .summary;

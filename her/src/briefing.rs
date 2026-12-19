@@ -1571,8 +1571,6 @@ fn assemble_core(
         history_view = crate::model_view::with_blacklist_checked(context, cfg)?;
         &history_view
     };
-    #[cfg(test)]
-    let history_started = clock.started.elapsed();
     let WakeCues {
         credentials,
         query: wake_query,
@@ -1605,8 +1603,6 @@ fn assemble_core(
         ),
     };
 
-    #[cfg(test)]
-    let history_ready = clock.started.elapsed();
     let operator_text = crate::initial_prompts::format_injection(context, cfg, key);
     let participation_text = format!(
         "参与参考基准：最后活动时间 {activity_at}\n{}",
@@ -1658,10 +1654,6 @@ fn assemble_core(
         WakeSource::Live if memory_enabled => WakeStore::Live(recall_store),
         _ => WakeStore::ReadOnly,
     };
-    #[cfg(test)]
-    let before_open = clock.started.elapsed();
-    #[cfg(test)]
-    let mut opened = None;
     let mut stage = "memory open";
     let (initial_data, effective_held) = match with_wake_store_within(
         context,
@@ -1669,10 +1661,6 @@ fn assemble_core(
         access,
         wake_deadline,
         |store| {
-            #[cfg(test)]
-            {
-                opened = Some(clock.started.elapsed());
-            }
             stage = "memory identity";
             let mut effective_held = delivery.held.clone();
             let cur_inc = Some(wake_incarnation(store, wake_deadline)?);
@@ -1754,13 +1742,6 @@ fn assemble_core(
             delivery.held.clone(),
         ),
     };
-    #[cfg(test)]
-    if context.shadow.is_some() && clock.started.elapsed() >= Duration::from_millis(100) {
-        eprintln!(
-            "shadow elapsed history_start={history_started:?} history_ready={history_ready:?} before_open={before_open:?} opened={opened:?} after_read={:?}",
-            clock.started.elapsed()
-        );
-    }
     if initial_data.recall_error.is_some() && !matches!(source, WakeSource::Audit(_)) {
         if let Some(shadow) = &context.shadow {
             shadow.failed_read(stage);
@@ -2438,7 +2419,7 @@ impl PreparedWake {
 pub(crate) async fn assemble_runtime_wake(
     input: MimicWake,
     started: Instant,
-) -> Result<(AssembledWake, Option<Value>), BriefingError> {
+) -> Result<(AssembledWake, Option<Value>, Duration), BriefingError> {
     receive_mimic(input, started, || {}, |_, _| {}).await
 }
 
@@ -2447,17 +2428,19 @@ async fn receive_mimic(
     started: Instant,
     before_receive: impl FnOnce(),
     on_ready: impl FnOnce(Option<&PreparedWake>, u64),
-) -> Result<(AssembledWake, Option<Value>), BriefingError> {
+) -> Result<(AssembledWake, Option<Value>, Duration), BriefingError> {
     let clock = WakeClock::new(started);
     let context = input.context.clone();
     let stopped = |_| BriefingError::Other("wake briefing worker stopped".to_owned());
     let (admit, admitted) = tokio::sync::oneshot::channel();
+    let queued = Instant::now();
     let mut worker = tokio::task::spawn_blocking(move || {
+        let waited = queued.elapsed();
         // A closed receiver means the caller has already omitted recall.
         // The worker still owes the mandatory parts of this same turn.
         let _ = admit.send(());
         let prepared = prepare_runtime_wake(&input.request(), clock)?;
-        Ok::<_, BriefingError>((input, prepared))
+        Ok::<_, BriefingError>((input, prepared, waited))
     });
 
     // A queued worker cannot start a verified plan after the history cutoff.
@@ -2467,14 +2450,14 @@ async fn receive_mimic(
         Ok(Err(_)) => return Err(BriefingError::Other("wake briefing worker stopped".into())),
         Err(timeout) => Err(timeout),
     };
-    let (input, prepared) = match ready {
+    let (input, prepared, waited) = match ready {
         Ok(joined) => {
-            let (input, mut prepared) = joined.map_err(stopped)??;
+            let (input, mut prepared, waited) = joined.map_err(stopped)??;
             before_receive();
             prepared.core.receive(&context, clock);
             prepared.hold(input.request().receipt_id)?;
             on_ready(Some(&prepared), prepared.core.recall.wake_elapsed_ns);
-            (input, prepared)
+            (input, prepared, waited)
         }
         Err(_) => {
             let mut timeout = WakeRecallOutcome::omitted(her_memory::RecallPath::SparseTimeout);
@@ -2482,18 +2465,19 @@ async fn receive_mimic(
             on_ready(None, timeout.wake_elapsed_ns);
             // Drain the original job once for its mandatory input. Never let
             // that late job report a second result or add IDs to the receipt.
-            let (input, mut prepared) = worker.await.map_err(stopped)??;
+            let (input, mut prepared, waited) = worker.await.map_err(stopped)??;
             prepared.core.discard_material();
             timeout.material_fit = prepared.core.recall.material_fit;
             timeout.memory_incarnation = prepared.core.recall.memory_incarnation;
             prepared.core.recall = timeout;
             prepared.hold(input.request().receipt_id)?;
-            (input, prepared)
+            (input, prepared, waited)
         }
     };
-    tokio::task::spawn_blocking(move || prepared.complete(&input.request()))
+    let (wake, record) = tokio::task::spawn_blocking(move || prepared.complete(&input.request()))
         .await
-        .map_err(stopped)?
+        .map_err(stopped)??;
+    Ok((wake, record, waited))
 }
 
 #[cfg(test)]
@@ -2532,6 +2516,7 @@ pub(crate) async fn observe_mimic_handoff(
         }
     })
     .await
+    .map(|(wake, record, _)| (wake, record))
 }
 
 #[cfg(test)]
@@ -3253,8 +3238,9 @@ mod tests {
             tools: crate::harness::Tools::empty(),
             limits: crate::harness::Limits::from_config(&cfg),
         };
-        let user_msg = genai::chat::ChatMessage::user("你好");
-        let _ = h_store.admit_with_briefing(&req, &user_msg, Some(rec)).unwrap();
+        let mut user_msg = genai::chat::ChatMessage::user("你好");
+        h_store.admit_with_briefing(&req, &mut user_msg, Some(rec), None).unwrap();
+        h_store.start_test_attempt(&req).unwrap();
         let ast = crate::harness::Event::Assistant {
             text: "在呢".into(),
             raw: json!({}),

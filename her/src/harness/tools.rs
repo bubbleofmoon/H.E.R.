@@ -1,12 +1,21 @@
 //! Admission-scoped capabilities over HER's existing handlers, without ambient MCP sessions.
 //! The turn's mode profile (`profile.rs`) decides which tools it may call.
 use super::profile::Profile;
+use crate::memory_actions::WriteLearning;
 use crate::runtime::RuntimeContext;
 use genai::chat::{Tool, ToolCall};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub(crate) const PERSONA_SUGGEST_EDIT: &str = "persona_suggest_edit";
+
+/// Effects, including paid operations and sends, are protected by default.
+pub(super) fn repeatable_read(name: &str) -> bool {
+    name.starts_with("qq_get_") || name.starts_with("qq_list_") || matches!(name,
+        "memory_search" | "history_lookup" | "settings_get" | "snowluma_status" |
+        "qq_status" | "qq_social_state" | "qq_slang_query" | "qq_wait_for_messages" |
+        super::reminders::LIST)
+}
 
 pub(crate) fn persona_suggest_edit_definition() -> Value {
     json!({
@@ -56,6 +65,7 @@ pub(crate) fn persona_suggest_edit_definition() -> Value {
 
 #[derive(Clone)]
 pub struct Tools {
+    pub(super) search: super::search::Policy,
     definitions: Vec<Value>,
     authority: Option<Authority>,
     pub(super) interactions: Option<Arc<super::interactions::Mailbox>>,
@@ -82,6 +92,7 @@ struct Authority {
     /// The participation mode the pipeline admitted the turn under.
     mode: crate::config::Mode,
     profile: Profile,
+    write_learning: WriteLearning,
 }
 
 // Only confirmed revocation cancels a turn; unreadable authority state stays a failure.
@@ -105,15 +116,27 @@ impl Tools {
         crate::social_state::mode_checked(context).map_err(|e| e.to_string())
     }
 
-    /// Capture the tools of a turn the pipeline admitted under `mode`. Refused: a mode the harness
-    /// does not run, a conversation no mode profile serves, and a current mode, owner or
-    /// conversation authority other than the admitted one.
-    pub fn capture(
+    #[cfg(test)]
+    pub(crate) fn capture(
         context: &RuntimeContext,
         cfg: &Value,
         mode: crate::config::Mode,
         conversation: &str,
         generation: &str,
+    ) -> Result<Self, String> {
+        Self::capture_with_learning(context, cfg, mode, conversation, generation, WriteLearning::Current)
+    }
+
+    /// Capture the tools of a turn the pipeline admitted under `mode`. Refused: a mode the harness
+    /// does not run, a conversation no mode profile serves, and a current mode, owner or
+    /// conversation authority other than the admitted one.
+    pub(crate) fn capture_with_learning(
+        context: &RuntimeContext,
+        cfg: &Value,
+        mode: crate::config::Mode,
+        conversation: &str,
+        generation: &str,
+        write_learning: WriteLearning,
     ) -> Result<Self, String> {
         if !crate::turn_engine::Adapter::Harness.supports(mode) {
             return Err(crate::turn_engine::UNSUPPORTED_MODE.into());
@@ -129,6 +152,7 @@ impl Tools {
             token,
             mode,
             profile,
+            write_learning,
         };
         authority.check().map_err(String::from)?;
         // #140: read from the settings store with this turn's configuration, so an edit is in
@@ -138,7 +162,8 @@ impl Tools {
             .map(|key| crate::prompt_text::model_text(context, cfg, key).trim().to_string())
             .unwrap_or_default();
         Ok(Self {
-            definitions: definitions_for_context(Some(context), cfg, profile, conversation),
+            search: super::search::Policy::read(context, cfg, conversation)?,
+            definitions: authority.definitions(cfg),
             authority: Some(authority),
             interactions: None,
             memory_store: super::TurnMemoryStore::new(),
@@ -187,6 +212,7 @@ impl Tools {
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
         Self {
+            search: Default::default(),
             definitions: Vec::new(),
             authority: None,
             interactions: None,
@@ -232,8 +258,11 @@ impl Tools {
                     .any(|tool| tool.name.as_str() == "qq_say_voice")
             })
             .map(|a| a.conversation.as_str());
-        let raw = context
-            .load_config_document_now(deadline, voice_conversation)
+        let learning_conversation = self.authority.as_ref()
+            .filter(|_| offered.iter().any(|tool| tool.name.as_str() == "memory_write"))
+            .map(|a| a.conversation.as_str());
+        let (raw, learning) = context
+            .load_config_document_now_with_menu(deadline, voice_conversation, learning_conversation)
             .map_err(|_| unavailable("settings"))?;
         let mode = crate::social_state::mode_stamp_now(&context)
             .map_err(|_| unavailable("mode"))?
@@ -243,10 +272,13 @@ impl Tools {
             .map_err(|_| unavailable("config"))?;
         if let Some(authority) = &self.authority {
             authority.check_with(&context, &cfg, mode)?;
-            // The effective voice switch is already resolved in this snapshot.
-            // Passing a runtime here would reopen settings with ordinary retries.
-            let current =
-                definitions_for_context(None, &cfg, authority.profile, &authority.conversation);
+            // Both scoped grants came from this snapshot. Keep the learning
+            // override separate from the configuration used by the model view.
+            let current = definitions_for_menu(None, &cfg, authority.profile, &authority.conversation, || {
+                authority.write_learning.permits_revision(
+                    learning.as_ref().and_then(|scope| scope.revision_if_allowed(&cfg)),
+                )
+            });
             // Never expand the fitted menu here. A withdrawn or changed
             // definition would require fitting a different request.
             if !offered.iter().all(|tool| {
@@ -260,7 +292,12 @@ impl Tools {
                 return Err(CheckError::Revoked("harness tool permissions changed"));
             }
         }
-        crate::model_view::with_blacklist_checked(&context, &cfg).map_err(|_| unavailable("filter"))
+        let view = crate::model_view::with_blacklist_checked(&context, &cfg)
+            .map_err(|_| unavailable("filter"))?;
+        if std::time::Instant::now() >= deadline {
+            return Err(unavailable("deadline"));
+        }
+        Ok(view)
     }
 
     pub(super) fn revoke(&self) -> Result<Option<String>, String> {
@@ -317,7 +354,7 @@ impl Tools {
                     .context
                     .load_config()
                     .map_err(|reason| CheckError::Unavailable(reason.into()))?;
-                Some(definitions_for_context(Some(&authority.context), &cfg, authority.profile, &authority.conversation))
+                Some(authority.definitions(&cfg))
             }
             None => None,
         };
@@ -355,7 +392,7 @@ impl Tools {
             }
             Err(CheckError::Revoked(_)) => return Err(error("tool authority changed")),
         };
-        if !definitions_for_context(Some(&authority.context), &current, authority.profile, &authority.conversation)
+        if !authority.definitions(&current)
             .iter()
             .any(|d| d["name"] == call.fn_name)
         {
@@ -437,12 +474,13 @@ impl Tools {
                 args,
                 &authority.context,
                 &self.memory_store,
+                authority.write_learning,
                 |context, cfg, mode| {
                     authority
                         .check_with(context, cfg, mode)
                         .map_err(|_| (403, "tool authority changed".into()))?;
-                    if !authority.profile.allows_tool_for_runtime(
-                        Some(context),
+                    if !authority.profile.allows_configured_tool(
+                        None,
                         cfg,
                         Some(&authority.conversation),
                         &call.fn_name,
@@ -474,7 +512,7 @@ impl Tools {
         let Ok(cfg) = authority.context.load_config() else {
             return error("tool authority changed");
         };
-        if !definitions_for_context(Some(&authority.context), &cfg, authority.profile, &authority.conversation)
+        if !authority.definitions(&cfg)
             .iter()
             .any(|d| d["name"] == call.fn_name)
         {
@@ -503,11 +541,113 @@ impl Tools {
             };
         }
         match call.fn_name.as_str() {
-            "web_search" | "web_fetch" | "snowluma_status" => {
+            "web_search" => error("search requires the submitted route and wake grant"),
+            "web_fetch" | "snowluma_status" => {
                 crate::aux_mcp::call_tool(&call.fn_name, args, &authority.context)
             }
             _ => crate::mcp::call_prepared_recorded(&call.fn_name, args, &authority.context),
         }
+    }
+
+    /// The local provider may wait for credentials, DNS or a prior attempt. The
+    /// actual transfer still needs the original submitted route and query grant.
+    pub(super) fn dispatch_search(
+        &self,
+        args: &Value,
+        route: &super::routes::RouteSpec,
+        wake_reason: Option<&str>,
+        permitted: impl Fn() -> bool,
+    ) -> Value {
+        let Some(authority) = &self.authority else {
+            return error("search authority is unavailable");
+        };
+        if self.search.responses_model.is_some() {
+            return error("search permission changed");
+        }
+        let context = authority.context.without_read_retries();
+        let live_policy = || -> Result<Value, String> {
+            if !permitted() {
+                return Err("search permission changed".into());
+            }
+            let cfg = self.search_view(
+                &context,
+                std::time::Instant::now() + crate::settings::WAL_SWITCH_WAIT,
+            )?;
+            let current = super::search::Policy::read(&context, &cfg, &authority.conversation)?;
+            if current != self.search
+                || self.search.permission_for(
+                    &current,
+                    &cfg,
+                    (Some(authority.mode), wake_reason),
+                    route,
+                )? != super::routes::Search::Managed
+            {
+                return Err("search permission changed".into());
+            }
+            Ok(cfg)
+        };
+        let cfg = match live_policy() {
+            Ok(cfg) => cfg,
+            Err(_) => return error("search permission changed"),
+        };
+        let query = match sanitize_query_for_search(&context, &cfg, args) {
+            Ok(query) => query,
+            Err(reason) => return error(&reason),
+        };
+        let permit_transfer = || {
+            live_policy().is_ok_and(|live| {
+                sanitize_query_for_search(&context, &live, args)
+                    .is_ok_and(|current| current == query)
+            }) && permitted()
+        };
+        let mut result =
+            crate::aux_search::web_search_system(&query, &cfg, &context, permit_transfer);
+        if let Ok(Value::Object(data)) = &mut result {
+            data.remove("query");
+        }
+        let report = super::search::local_report(&result);
+        let mut outcome = crate::aux_mcp::format_search_outcome(
+            &context,
+            &cfg,
+            result.map_err(|err| err.message),
+        );
+        outcome["_meta"]["herSearch"] = report;
+        outcome
+    }
+
+    /// The query is an effect of the submitted tool grant, so recheck the
+    /// conversation and the live menu in the same checked configuration view.
+    pub(super) fn search_view(
+        &self,
+        context: &RuntimeContext,
+        deadline: std::time::Instant,
+    ) -> Result<Value, String> {
+        let denied = "search permission changed";
+        let authority = self.authority.as_ref().ok_or(denied)?;
+        let raw = context
+            .load_config_document_now(deadline, None)
+            .map_err(|_| denied)?;
+        let mode = crate::social_state::mode_stamp_now(context)
+            .map_err(|_| denied)?
+            .mode;
+        let cfg = context.normalized_in_mode(&raw, Some(mode))?;
+        authority
+            .check_with(context, &cfg, mode)
+            .map_err(String::from)?;
+        if !self
+            .definitions
+            .iter()
+            .any(|tool| tool["name"] == "web_search")
+            || !authority.profile.allows_configured_tool(
+                Some(context),
+                &cfg,
+                Some(&authority.conversation),
+                "web_search",
+            )
+        {
+            return Err(denied.into());
+        }
+        Ok(cfg)
     }
 }
 
@@ -541,6 +681,7 @@ pub(super) fn read_authority(
         token: token.to_owned(),
         mode,
         profile,
+        write_learning: WriteLearning::Current,
     }
     .check_with(context, &cfg, mode)
     .map_err(String::from)?;
@@ -548,6 +689,24 @@ pub(super) fn read_authority(
 }
 
 impl Authority {
+    fn definitions(&self, cfg: &Value) -> Vec<Value> {
+        definitions_for_menu(Some(&self.context), cfg, self.profile, &self.conversation, || {
+            match self.write_learning {
+                WriteLearning::Current => matches!(
+                    crate::settings::learning_allowed(Some(&self.context), cfg, Some(&self.conversation)),
+                    Ok(true),
+                ),
+                original => matches!(
+                    original.allowed_within(
+                        &self.context, cfg, &self.conversation,
+                        std::time::Instant::now() + crate::conversation_state::SOCIAL_STATE_GATE_WAIT,
+                    ),
+                    Ok(true),
+                ),
+            }
+        })
+    }
+
     /// The current mode, allow-list, owner (through the profile) and token must all still be the
     /// admitted ones.
     fn check(&self) -> Result<(), CheckError> {
@@ -606,16 +765,19 @@ impl Authority {
 
 /// The definitions of `profile`'s menu that `cfg` registers, in registration order: a tool the
 /// configuration switches off (#153) drops out of every menu, the direct-send switches included.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn definitions(cfg: &Value, profile: Profile, conversation: &str) -> Vec<Value> {
-    definitions_for_context(None, cfg, profile, conversation)
+    definitions_for_menu(None, cfg, profile, conversation, || {
+        matches!(crate::settings::learning_allowed(None, cfg, Some(conversation)), Ok(true))
+    })
 }
 
-fn definitions_for_context(
+fn definitions_for_menu(
     context: Option<&RuntimeContext>,
     cfg: &Value,
     profile: Profile,
     conversation: &str,
+    permit_write: impl Fn() -> bool,
 ) -> Vec<Value> {
     let mut tools = crate::mcp::tool_list(cfg)["tools"]
         .as_array()
@@ -629,7 +791,7 @@ fn definitions_for_context(
         .into_iter()
         .filter(|d| {
             d["name"].as_str().is_some_and(|name| {
-                profile.allows_tool_for_runtime(context, cfg, Some(conversation), name)
+                profile.allows_tool_with_learning(context, cfg, Some(conversation), name, &permit_write)
             })
         })
         .map(|mut definition| {
@@ -646,6 +808,58 @@ fn definitions_for_context(
             }
         })
         .collect()
+}
+
+pub(super) fn sanitize_query_for_search(
+    context: &RuntimeContext,
+    cfg: &Value,
+    args: &Value,
+) -> Result<String, String> {
+    let denied = || "未提供有效搜索词，请求已拒绝。".to_string();
+    let raw = args["query"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(denied)?;
+    let context = context.without_read_retries();
+    let deadline = std::time::Instant::now() + crate::settings::WAL_SWITCH_WAIT;
+    let snapshot = crate::settings::resolve_model_endpoint_and_key_now(&context, deadline)
+        .map_err(|_| denied())?;
+    let tokens = crate::conversation_state::read_active_tokens(&context).map_err(|_| denied())?;
+    let mut secrets = crate::model_view::runtime_secrets(cfg, snapshot.all_secrets);
+    let search_config = crate::aux_search::load_search_config(cfg);
+    if let Ok(key) = std::env::var(&search_config.api_key_env) {
+        let key = crate::aux_text::js_trim(&key);
+        if !key.is_empty() {
+            secrets.push(key.to_owned());
+        }
+    }
+    let filtered =
+        crate::model_view::with_blacklist_checked(&context, cfg).map_err(|_| denied())?;
+    let forbidden = |text: &str| {
+        secrets.iter().any(|secret| text.contains(secret.as_str()))
+            || !crate::activity::session_token_ranges(text, &tokens).is_empty()
+            || crate::model_view::blacklist_literals(&filtered)
+                .any(|literal| text.contains(literal))
+            || !super::routes::retired_credential_ranges(
+                text,
+                &snapshot.known_secret_hashes,
+                Some(deadline),
+            )
+            .is_empty()
+            || std::time::Instant::now() >= deadline
+    };
+    if forbidden(raw) {
+        return Err(denied());
+    }
+    let normalized = crate::aux_text::normalize_query(raw);
+    if forbidden(&normalized) {
+        return Err(denied());
+    }
+    let query = crate::aux_text::slice_utf16(&normalized, 120);
+    if query.is_empty() || forbidden(&query) {
+        return Err(denied());
+    }
+    Ok(query)
 }
 
 pub(super) fn error(reason: &str) -> Value {
@@ -1301,6 +1515,10 @@ mod tests {
             );
         }
         assert!(
+            tools.prepare(&call("qq_status", json!("{"))).is_err(),
+            "unparseable Chat arguments must be refused even for a tool with no required fields"
+        );
+        assert!(
             tools.prepare(&call("qq_status", json!({}))).is_ok(),
             "the menu's own tools still pass"
         );
@@ -1429,6 +1647,34 @@ mod tests {
     }
 
     #[test]
+    fn menu_final_snapshot_cannot_outlive_its_deadline_after_settings() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let fixture = Fixture::new("expired-menu", "mimic");
+        let tools = fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
+        let menu = tools.model_tools().unwrap_or_else(|_| panic!("expected a live menu"));
+        let (_hold, held) = mpsc::channel::<()>();
+        let (entered, observed) = mpsc::channel();
+        let deadline = Instant::now() + crate::briefing::WAKE_RECALL_BUDGET;
+        crate::runtime::MODE_READ_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |wait| {
+                entered.send(wait).unwrap();
+                assert_eq!(
+                    held.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                );
+            }));
+        });
+        let result = tools.submission_view(&fixture.context, &menu, deadline);
+        crate::runtime::MODE_READ_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(observed.try_recv().unwrap(), std::time::Duration::ZERO);
+        assert!(Instant::now() >= deadline);
+        assert!(matches!(result, Err(CheckError::Unavailable(_))),
+            "an expired authority snapshot was accepted after the mode read");
+    }
+
+    #[test]
     fn menu_final_snapshot_reopens_a_transient_settings_read_once_and_still_checks_permissions() {
         use std::cell::Cell;
         use std::rc::Rc;
@@ -1446,10 +1692,16 @@ mod tests {
         let tools = fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
         let menu = tools.model_tools().unwrap_or_else(|_| panic!("expected a live menu"));
         assert!(menu.iter().any(|tool| tool.name.as_str() == "qq_say_voice"));
-        let submit = |failures: usize, code, revoke| {
+        let submit = |failures: usize, code, revoke: bool| {
             let reads = Rc::new(Cell::new(0));
             let observed = reads.clone();
-            let db = context.data_dir().join("settings.db");
+            // The writer is part of the stimulus. Open it before the read's
+            // deadline, but revoke only inside the first live read snapshot.
+            let writer = revoke.then(|| {
+                let writer = rusqlite::Connection::open(context.data_dir().join("settings.db")).unwrap();
+                writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+                writer
+            });
             crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move |tx| {
                     let current = observed.get() + 1;
@@ -1459,8 +1711,7 @@ mod tests {
                     if current > failures {
                         return Ok(());
                     }
-                    if revoke && current == 1 {
-                        let other = rusqlite::Connection::open(&db)?;
+                    if let Some(other) = writer.as_ref().filter(|_| current == 1) {
                         assert_eq!(other.execute(
                             "UPDATE conversation_settings SET value='false' WHERE conversation=?1 AND key='conversation.voiceTts'",
                             [GROUP_KEY],
@@ -1469,10 +1720,17 @@ mod tests {
                     Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None))
                 }));
             });
-            let bound = Instant::now() + crate::briefing::WAKE_RECALL_BUDGET;
+            let started = Instant::now();
+            let bound = started + crate::briefing::WAKE_RECALL_BUDGET;
             let result = tools.submission_view(context, &menu, bound);
+            let returned = Instant::now();
             crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
-            assert!(Instant::now() < bound);
+            assert!(
+                returned < bound,
+                "submission took {:?} for {failures} failures (code {code}, revoke {revoke}, reads {})",
+                returned.duration_since(started),
+                reads.get(),
+            );
             (result, reads.get())
         };
         let (recovered, reads) = submit(1, rusqlite::ffi::SQLITE_BUSY, false);
@@ -1539,6 +1797,170 @@ mod tests {
             final_check().is_err(),
             "unverifiable final override inherited the global voice grant"
         );
+    }
+
+    #[test]
+    fn menu_final_snapshot_resolves_scoped_learning_without_changing_global_settings() {
+        let fixture = Fixture::new("menu-learning-grant", "chat");
+        let set_temporary = |value: bool| {
+            crate::settings::apply_conversation(
+                &fixture.context,
+                GROUP_KEY,
+                "conversation.temporary",
+                &json!(value),
+                "fixture",
+                "console",
+            )
+            .unwrap();
+        };
+        fixture.edit_config(|cfg| cfg["memory"] = json!({"temporary": true}));
+        set_temporary(false);
+        let tools = fixture
+            .capture(crate::config::Mode::ChatOnly, GROUP_KEY)
+            .unwrap();
+        let menu = tools
+            .model_tools()
+            .unwrap_or_else(|_| panic!("expected a live menu"));
+        assert!(menu.iter().any(|tool| tool.name.as_str() == "memory_write"));
+        let submit = || {
+            tools.submission_view(
+                &fixture.context,
+                &menu,
+                std::time::Instant::now() + crate::briefing::WAKE_RECALL_BUDGET,
+            )
+        };
+        let view = submit().unwrap_or_else(|_| panic!("the final menu lost the scoped learning grant"));
+        assert!(crate::settings::TEMPORARY.switch(&view), "the scoped grant changed global policy");
+        fixture.edit_config(|cfg| cfg["memory"]["temporary"] = json!(false));
+        set_temporary(true);
+        assert!(
+            matches!(submit(), Err(CheckError::Revoked(_))),
+            "the final menu kept a withdrawn scoped learning grant"
+        );
+        let db =
+            rusqlite::Connection::open(fixture.context.data_dir().join("settings.db")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE conversation_settings SET value='42' WHERE conversation=?1 AND key='conversation.temporary'",
+                [GROUP_KEY],
+            )
+            .unwrap(),
+            1
+        );
+        assert!(
+            matches!(submit(), Err(CheckError::Unavailable(_))),
+            "the final menu inherited learning permission from an unreadable scope"
+        );
+        let without_write = tools
+            .model_tools()
+            .unwrap_or_else(|_| panic!("expected ordinary conversation tools"));
+        assert!(!without_write.iter().any(|tool| tool.name.as_str() == "memory_write"));
+        assert!(tools
+            .submission_view(
+                &fixture.context,
+                &without_write,
+                std::time::Instant::now() + crate::briefing::WAKE_RECALL_BUDGET,
+            )
+            .is_ok(), "an unreadable learning scope blocked an ordinary request");
+    }
+
+    #[test]
+    fn extraction_tool_grant_narrows_on_withdrawal_and_stays_narrow_after_reopening() {
+        for policy in ["temporary", "disabled"] {
+            let fixture = Fixture::new(policy, "closed-agent");
+            let capture = || fixture.capture(crate::config::Mode::ClosedAgent, OWNER_KEY).unwrap();
+            let active = capture();
+            let write = call(
+                "memory_write",
+                json!({
+                    "key":OWNER_KEY, "token":"", "kind":"event", "content":"temporary event"
+                }),
+            );
+            let prepared = active.prepare(&write).unwrap();
+            fixture.edit_config(|cfg| {
+                cfg["memory"]["enabled"] = json!(false);
+                if policy == "temporary" {
+                    cfg["memory"]["temporary"] = json!(true);
+                } else {
+                    cfg["memory"]["learning"]["mode"] = json!("disabled");
+                }
+            });
+            assert!(
+                !offered(&active).iter().any(|name| name == "memory_write"),
+                "the next request still offered a lasting write"
+            );
+            assert_eq!(active.dispatch(&write, &prepared)["isError"], true);
+            let restricted = capture();
+            assert!(restricted.prepare(&write).is_err());
+            assert!(offered(&restricted)
+                .iter()
+                .any(|name| name == "memory_search"));
+            let fresh = RuntimeContext::from_root(&fixture.root).unwrap();
+            let cfg = fresh.load_config().unwrap();
+            let menu = crate::mcp::discovered_tools_for_runtime(
+                Some(&fresh),
+                &cfg,
+                Some(crate::config::Mode::ClosedAgent),
+                Some(OWNER_KEY),
+            );
+            assert!(!names(&menu).contains(&"memory_write"));
+            fixture.edit_config(|cfg| cfg["memory"] = json!({"enabled":false}));
+            assert!(
+                restricted.prepare(&write).is_err(),
+                "no retroactive widening"
+            );
+            assert!(
+                capture().prepare(&write).is_ok(),
+                "recall is a separate permission"
+            );
+            let memory = crate::memory::open_store(&fresh, &cfg).unwrap();
+            let owner = memory.for_reader(OWNER_KEY);
+            assert!(owner.active_memories_for_hygiene().unwrap().is_empty());
+            assert!(owner.dated_events(Some(OWNER_KEY), 10).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn extraction_prepared_memory_write_rechecks_the_original_learning_revision() {
+        let fixture = Fixture::new("prepared-learning", "closed-agent");
+        let generation = fixture.generation(OWNER_KEY);
+        let context = &fixture.context;
+        let cfg = context.load_config().unwrap();
+        let admission = crate::social_state::capture_admission(context, OWNER_KEY).unwrap();
+        assert!(admission.learning_revision.is_some());
+        let tools = Tools::capture_with_learning(
+            context,
+            &cfg,
+            crate::config::Mode::ClosedAgent,
+            OWNER_KEY,
+            &generation,
+            WriteLearning::Original(admission.learning_revision),
+        )
+        .unwrap();
+        let menu = tools.model_tools().unwrap_or_else(|_| panic!("expected a live menu"));
+        let write = call(
+            "memory_write",
+            json!({"key":OWNER_KEY,"token":"","content":"a pending observation"}),
+        );
+        let arguments = tools.prepare(&write).unwrap();
+        for temporary in [true, false] {
+            crate::settings::apply_conversation(
+                context, OWNER_KEY, "conversation.temporary", &json!(temporary), "fixture", "console",
+            )
+            .unwrap();
+        }
+        assert!(crate::settings::learning_allowed(
+            Some(context), &context.load_config().unwrap(), Some(OWNER_KEY),
+        ).unwrap());
+        let outcome = tools.dispatch(&write, &arguments);
+        assert_eq!(outcome["structuredContent"]["class"], "refusal", "{outcome}");
+        assert!(!crate::memory::db_exists_for_runtime(context).unwrap());
+        assert!(matches!(
+            tools.submission_view(
+                context, &menu, std::time::Instant::now() + crate::briefing::WAKE_RECALL_BUDGET,
+            ),
+            Err(CheckError::Revoked(_)),
+        ));
     }
 
     #[test]
@@ -2452,15 +2874,36 @@ mod tests {
         let _ = bot_thread.join();
         let _ = tts_thread.join();
 
-        let after_unknown: Vec<_> = bot_calls.lock().unwrap().drain(before_unknown..).collect();
-        assert!(
-            !after_unknown.iter().any(|(_, b)| {
-                b["message"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|s| s["type"] == "text"))
-            }),
-            "unknown delivery must never double-send text: {after_unknown:?}"
+        let after_unknown = bot_calls.lock().unwrap();
+        let sends: Vec<_> = after_unknown[before_unknown..]
+            .iter()
+            .filter(|(path, body)| match path.as_str() {
+                "/send_group_msg" => true,
+                // Recording the mute queues an independent administrator alert.
+                "/send_private_msg" => {
+                    !(body["user_id"] == 8808
+                        && matches!(
+                            body["message"].as_array().map(Vec::as_slice),
+                            Some([segment]) if segment["type"] == "text"
+                                && segment["data"]["text"].as_str().is_some_and(|text|
+                                    text.starts_with("禁言提醒：我在群 420042 被禁言"))
+                        ))
+                }
+                _ => false,
+            })
+            .collect();
+        assert_eq!(
+            sends.len(),
+            1,
+            "unknown delivery must make exactly one group voice attempt"
         );
+        let (path, body) = sends[0];
+        assert_eq!(path, "/send_group_msg");
+        assert_eq!(body["group_id"], 420042);
+        assert!(matches!(
+            body["message"].as_array().map(Vec::as_slice),
+            Some([segment]) if segment["type"] == "record"
+        ));
     }
 
     #[test]
@@ -2817,6 +3260,7 @@ mod tests {
                 &fixture.context,
                 "write",
                 &json!({"key": GROUP_KEY, "token": token, "content": "blocked"}),
+                WriteLearning::Current,
                 |_, _, _| Ok(()),
             )
             .err()
@@ -2849,6 +3293,7 @@ mod tests {
             &fixture.context,
             "search",
             &json!({"key": GROUP_KEY, "token": token, "query": "x"}),
+            WriteLearning::Current,
             |_, _, _| Ok(()),
         )
         .unwrap();

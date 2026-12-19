@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConsoleProvider } from '../stores/consoleStore';
@@ -41,6 +41,26 @@ describe('CommandPalette combobox ARIA and active item scrolling', () => {
     HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     vi.restoreAllMocks();
     window.history.replaceState(null, '', '/');
+  });
+
+  it('leaves candidate selection and confirmation to the input method until composition ends', async () => {
+    stubConsoleFetch();
+    const user = userEvent.setup();
+    render(<ConsoleProvider><CommandPalette /></ConsoleProvider>);
+    await user.keyboard('{Control>}k{/Control}');
+    const input = await screen.findByRole('combobox');
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: '设置' } });
+    const active = input.getAttribute('aria-activedescendant');
+    expect(active).toBeTruthy();
+    for (const key of ['ArrowDown', 'ArrowUp', 'Enter', 'Escape']) {
+      expect(fireEvent.keyDown(input, { key, isComposing: true })).toBe(true);
+      expect(input).toHaveAttribute('aria-activedescendant', active);
+      expect(input).toBeInTheDocument();
+    }
+    fireEvent.compositionEnd(input, { data: '设置' });
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('combobox')).toBeNull();
   });
 
   it('exposes combobox/listbox/option ARIA semantics and scrolls active option into view on arrow navigation', async () => {

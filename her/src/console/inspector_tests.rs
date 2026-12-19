@@ -244,7 +244,7 @@ fn inspector_replays_events_in_sequence() {
     );
     assert_eq!(events[3]["payload"]["reasoning"], "fixture reasoning");
     assert_eq!(events[3]["payload"]["usage"]["tokens"].as_f64(), Some(15.0));
-    assert!(events[3]["payload"]["usage"]["cost"].as_f64().unwrap() > 0.0);
+    assert!(events[3]["payload"]["usage"]["cost"].is_null(), "fixture-chat has no tariff");
     assert_eq!(events[5]["payload"]["id"], events[6]["payload"]["id"]);
     assert_eq!(events[6]["payload"]["result"]["result"], "fixture result");
     assert_eq!(reply["turn"]["state"], "completed");

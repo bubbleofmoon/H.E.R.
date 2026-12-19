@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { AlertTriangle, Eye, History, RefreshCw, Zap } from 'lucide-react';
+import { ApiRequestError } from '../api/client';
 import {
   ConversationStateDetail,
   InboundGap,
@@ -42,11 +43,22 @@ import {
 } from './Primitives';
 import { useConsole } from '../stores/consoleStore';
 import { useLatestCallback } from '../utils/herHelpers';
+import {
+  ConversationPolicyFields,
+  conversationRow,
+  matchesPolicy,
+  type PolicyDrafts,
+  type PolicyValues,
+  policyKeys,
+  policyChoiceSettled,
+  routePolicyKey,
+  readPolicyValues,
+} from './ConversationPolicy';
 
 type TriStateOverride = '' | 'true' | 'false';
 type ForwardLongRepliesOverride = '' | 'on' | 'off';
 type VoiceToggleField = 'voiceTranscription' | 'voiceTts';
-type InspectorFieldKey = 'prompt' | 'persona' | 'route' | 'voiceTranscription' | 'voiceTts' | 'forwardLongReplies';
+type InspectorFieldKey = 'prompt' | 'persona' | 'voiceTranscription' | 'voiceTts' | 'forwardLongReplies';
 
 const VOICE_TOGGLE_FIELDS: readonly VoiceToggleField[] = ['voiceTranscription', 'voiceTts'];
 
@@ -177,10 +189,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const [draftPersona, setDraftPersona] = useState<string>('');
   const [routes, setRoutes] = useState<ModelRoutesResponse['routes']>([]);
   const [globalFirstRoute, setGlobalFirstRoute] = useState<string | null>(null);
-  const [routeStoredNone, setRouteStoredNone] = useState(false);
   const [routeRow, setRouteRow] = useState<ModelRoutesResponse['conversations'][number] | null>(null);
-  const [savedRoute, setSavedRoute] = useState<string>('');
-  const [draftRoute, setDraftRoute] = useState<string>('');
   const [savedVoiceOverrides, setSavedVoiceOverrides] = useState<
     Record<VoiceToggleField, TriStateOverride>
   >({
@@ -204,6 +213,9 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const [draftForwardLongReplies, setDraftForwardLongReplies] =
     useState<ForwardLongRepliesOverride>('');
   const [admitted, setAdmitted] = useState(false);
+  const [policyValues, setPolicyValues] = useState<PolicyValues>({});
+  const [policyDrafts, setPolicyDrafts] = useState<PolicyDrafts>({});
+  const rejectedPolicies = useRef<PolicyValues>({});
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyEntries, setHistoryEntries] = useState<SettingsHistoryEntry[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -213,7 +225,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const editGenRef = useRef({
     prompt: 0,
     persona: 0,
-    route: 0,
     voiceTranscription: 0,
     voiceTts: 0,
     forwardLongReplies: 0,
@@ -221,7 +232,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const hasLoadedRef = useRef({
     prompt: false,
     persona: false,
-    route: false,
     voiceTranscription: false,
     voiceTts: false,
     forwardLongReplies: false,
@@ -229,7 +239,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const savedRef = useRef({
     prompt: '',
     persona: '',
-    route: '',
     voiceTranscription: '' as TriStateOverride,
     voiceTts: '' as TriStateOverride,
     forwardLongReplies: '' as ForwardLongRepliesOverride,
@@ -237,7 +246,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const draftRef = useRef({
     prompt: '',
     persona: '',
-    route: '',
     voiceTranscription: '' as TriStateOverride,
     voiceTts: '' as TriStateOverride,
     forwardLongReplies: '' as ForwardLongRepliesOverride,
@@ -247,7 +255,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     savedRef.current = {
       prompt: initialPromptSaved,
       persona: savedPersona,
-      route: savedRoute,
       voiceTranscription: savedVoiceOverrides.voiceTranscription,
       voiceTts: savedVoiceOverrides.voiceTts,
       forwardLongReplies: savedForwardLongReplies,
@@ -255,7 +262,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     draftRef.current = {
       prompt: initialPromptDraft,
       persona: draftPersona,
-      route: draftRoute,
       voiceTranscription: draftVoiceOverrides.voiceTranscription,
       voiceTts: draftVoiceOverrides.voiceTts,
       forwardLongReplies: draftForwardLongReplies,
@@ -263,12 +269,10 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   }, [
     initialPromptSaved,
     savedPersona,
-    savedRoute,
     savedVoiceOverrides,
     savedForwardLongReplies,
     initialPromptDraft,
     draftPersona,
-    draftRoute,
     draftVoiceOverrides,
     draftForwardLongReplies,
   ]);
@@ -302,6 +306,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     async (opts?: {
       forceSync?: InspectorFieldKey[];
       expectedGen?: Partial<Record<InspectorFieldKey, number>>;
+      writtenPolicies?: PolicyDrafts;
     }) => {
       const seq = ++loadSeqRef.current;
       const startGen = { ...editGenRef.current };
@@ -432,32 +437,37 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
         warnings.push('人设列表');
       }
 
-      if (modelsRes.status === 'fulfilled') {
+      if (modelsRes.status === 'fulfilled' && modelsRes.value.ok &&
+          !modelsRes.value.error && !modelsRes.value.storeError &&
+          Array.isArray(modelsRes.value.conversations) && Array.isArray(modelsRes.value.routes)) {
         setRoutes(modelsRes.value.routes || []);
         setGlobalFirstRoute(modelsRes.value.firstRoute ?? null);
         const row = modelsRes.value.conversations.find((c) => c.conversation === conversationKey);
         setRouteRow(row ?? null);
-        setRouteStoredNone(Boolean(row?.storedNone));
-        const storedRoute = row?.stored || '';
-        const prevSaved = savedRef.current.route;
-        const wasLoaded = hasLoadedRef.current.route;
-        hasLoadedRef.current.route = true;
-        setSavedRoute(storedRoute);
-        if (
-          editGenRef.current.route === (expectedGen?.route ?? startGen.route) &&
-          (force.has('route') || (!wasLoaded ? editGenRef.current.route === 0 : draftRef.current.route === prevSaved))
-        ) {
-          setDraftRoute(storedRoute);
-        }
       } else {
+        setRouteRow(null);
         warnings.push('模型路由');
       }
 
       if (convSettingsRes.status === 'fulfilled') {
-        const row = convSettingsRes.value.conversations.find(
-          (c) => c.conversation === conversationKey,
-        );
-        setAdmitted(Boolean(row?.admitted));
+        const view = convSettingsRes.value;
+        const row = conversationRow(view, conversationKey);
+        setAdmitted(row?.admitted === true);
+        const values = readPolicyValues(view, conversationKey, rejectedPolicies.current);
+        setPolicyValues(values);
+        setPolicyDrafts((drafts) => {
+          const next = { ...drafts };
+          for (const key of policyKeys) {
+            const current = values[key];
+            const draft = next[key];
+            if (!current || !draft) continue;
+            if (policyChoiceSettled(key, current, draft.choice)) delete next[key];
+            else if (opts?.writtenPolicies?.[key] && policyChoiceSettled(key, current, opts.writtenPolicies[key].choice)) {
+              next[key] = { ...draft, baseline: current };
+            }
+          }
+          return next;
+        });
         for (const field of VOICE_TOGGLE_FIELDS) {
           const cfg = VOICE_TOGGLE_CONFIG[field];
           const entry = row?.settings?.[cfg.settingKey];
@@ -498,6 +508,8 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
           setDraftForwardLongReplies(storedFwd);
         }
       } else {
+        setPolicyValues({});
+        setAdmitted(false);
         warnings.push('单会话设置');
       }
 
@@ -521,14 +533,26 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
   const promptDirty = initialPromptDraft !== initialPromptSaved;
   const personaDirty = draftPersona !== savedPersona;
-  const routeDirty = draftRoute !== savedRoute;
+  const routePolicy = policyValues[routePolicyKey];
+  const savedRoute = routePolicy?.stored ?? '';
+  const routeStoredNone = routePolicy?.storedNone ?? false;
+  const routeDraft = policyDrafts[routePolicyKey];
+  const draftRoute = routeDraft?.choice ?? savedRoute;
   const voiceOverridesDirty = VOICE_TOGGLE_FIELDS.some(
     (field) => draftVoiceOverrides[field] !== savedVoiceOverrides[field],
   );
   const forwardDirty = draftForwardLongReplies !== savedForwardLongReplies;
-  const hasAnyDirty = promptDirty || personaDirty || routeDirty || voiceOverridesDirty || forwardDirty;
+  const policyDirty = Object.keys(policyDrafts).length > 0;
+  const policyUnavailable = policyKeys.some((key) => policyDrafts[key] &&
+    (!policyValues[key] || (key === routePolicyKey && !policyValues[key]?.revision)));
+  const policyConflict = policyKeys.some((key) => {
+    const draft = policyDrafts[key];
+    return draft && !matchesPolicy(policyValues[key], draft.baseline);
+  });
+  const saveBlocked = policyUnavailable || policyConflict || (loading && policyDirty);
+  const hasAnyDirty = promptDirty || personaDirty || voiceOverridesDirty || forwardDirty || policyDirty;
   const handleSaveAll = async () => {
-    if (busy || !hasAnyDirty) return;
+    if (busy || !hasAnyDirty || saveBlocked) return;
     const saveStartGen = { ...editGenRef.current };
     setBusy(true);
     let wroteAny = false;
@@ -566,23 +590,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
         }
       } catch (err) {
         errors.push(`人设：${err instanceof Error ? err.message : '保存失败'}`);
-      }
-    }
-
-    if (routeDirty) {
-      try {
-        if (draftRoute) {
-          await setConversationSetting(conversationKey, 'conversation.route', draftRoute);
-        } else {
-          await resetConversationSetting(conversationKey, 'conversation.route');
-        }
-        wroteAny = true;
-        if (editGenRef.current.route === saveStartGen.route) {
-          forceSync.push('route');
-          if (mountedRef.current) setSavedRoute(draftRoute);
-        }
-      } catch (err) {
-        errors.push(`模型路由：${err instanceof Error ? err.message : '保存失败'}`);
       }
     }
 
@@ -629,16 +636,48 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
       }
     }
 
+    const writtenPolicies: PolicyDrafts = {};
+    let refreshPolicies = false;
+    for (const key of policyKeys) {
+      const draft = policyDrafts[key];
+      if (!draft) continue;
+      try {
+        const latest = readPolicyValues(await fetchConversationSettings(), conversationKey, rejectedPolicies.current);
+        if (!mountedRef.current) return;
+        if (!matchesPolicy(latest[key], draft.baseline)) {
+          setPolicyValues(latest);
+          errors.push('会话设置已更改或暂不可用，请核对草稿');
+          break;
+        }
+        const { choice, baseline } = draft;
+        if (choice === '') {
+          await resetConversationSetting(conversationKey, key, baseline.revision);
+        } else {
+          const value = key === 'conversation.temporary' ? choice === 'true' : choice;
+          await setConversationSetting(conversationKey, key, value, baseline.revision);
+        }
+        writtenPolicies[key] = draft;
+        wroteAny = true;
+      } catch (err) {
+        refreshPolicies = true;
+        const stale = err instanceof ApiRequestError && err.status === 409 &&
+          err.payload.code === 'settingsRevisionConflict';
+        if (stale) rejectedPolicies.current[key] = draft.baseline;
+        errors.push(stale ? '会话设置已在别处更改，请核对草稿' : '会话设置保存失败，请核对当前值');
+        break;
+      }
+    }
+
     if (errors.length > 0) {
       pushToast(`部分或全部更改保存失败：${errors.join('；')}`, 'danger');
     } else if (wroteAny) {
       pushToast('已保存单会话更改', 'success');
     }
 
-    if (wroteAny) {
+    if (wroteAny || refreshPolicies) {
       const safeForceSync = forceSync.filter((f) => editGenRef.current[f] === saveStartGen[f]);
-      window.dispatchEvent(new CustomEvent('her-scope-updated', { detail: {} }));
-      await loadAll({ forceSync: safeForceSync, expectedGen: saveStartGen });
+      if (wroteAny) window.dispatchEvent(new CustomEvent('her-scope-updated', { detail: {} }));
+      await loadAll({ forceSync: safeForceSync, expectedGen: saveStartGen, writtenPolicies });
       if (historyOpen) {
         void loadHistory();
       }
@@ -651,17 +690,18 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
   useEffect(() => {
     setInspectorDirty(hasAnyDirty, {
-      onSave: hasAnyDirty ? stableSaveAll : undefined,
+      hasValidationErrors: saveBlocked,
+      onSave: hasAnyDirty && !saveBlocked ? stableSaveAll : undefined,
     });
     return () => setInspectorDirty(false);
-  }, [hasAnyDirty, setInspectorDirty, stableSaveAll]);
+  }, [hasAnyDirty, saveBlocked, setInspectorDirty, stableSaveAll]);
 
   const handleDiscardAll = () => {
     setInitialPromptDraft(initialPromptSaved);
     setDraftPersona(savedPersona);
-    setDraftRoute(savedRoute);
     setDraftVoiceOverrides(savedVoiceOverrides);
     setDraftForwardLongReplies(savedForwardLongReplies);
+    setPolicyDrafts({});
   };
 
   const handleWakeNow = async () => {
@@ -779,9 +819,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
           await undoSetting(entry.entry);
           pushToast('已撤销该配置变更', 'success');
           const candidateSync: InspectorFieldKey[] =
-            entry.setting === 'conversation.route'
-              ? ['route']
-              : entry.setting === 'conversation.voiceTranscription'
+            entry.setting === 'conversation.voiceTranscription'
                 ? ['voiceTranscription']
                 : entry.setting === 'conversation.voiceTts'
                   ? ['voiceTts']
@@ -1116,15 +1154,23 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                 <Select
                   id={routeSelectId}
                   mono
-                  value={draftRoute}
+                  value={routePolicy || routeDraft ? draftRoute : '(unavailable)'}
                   onChange={(e) => {
-                    editGenRef.current.route += 1;
-                    setDraftRoute(e.target.value);
+                    if (!routePolicy?.revision) return;
+                    const choice = e.target.value;
+                    const next = { ...policyDrafts };
+                    if (!busy && choice === savedRoute && (!routeDraft || matchesPolicy(routePolicy, routeDraft.baseline))) {
+                      delete next[routePolicyKey];
+                    } else {
+                      next[routePolicyKey] = { choice, baseline: routeDraft?.baseline ?? routePolicy };
+                    }
+                    setPolicyDrafts(next);
                   }}
-                  disabled={!admitted}
+                  disabled={!admitted || !routePolicy?.revision || !routeRow?.admitted || loading}
                 >
+                  {!routePolicy && <option value="(unavailable)">暂不可用</option>}
                   <option value="">
-                    {savedRoute
+                    {savedRoute || (routeDraft?.choice === '' && !routeStoredNone)
                       ? '（设为空：按路由链配置顺序，不跟随全局首选）'
                       : routeStoredNone
                         ? '（已设为空：按路由链配置顺序）'
@@ -1135,6 +1181,10 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                   {savedRoute && !routes.some((r) => r.id === savedRoute) && (
                     <option value={savedRoute}>{savedRoute}（不在当前路由链中）</option>
                   )}
+                  {routeDraft?.choice && routeDraft.choice !== savedRoute &&
+                    !routes.some((r) => r.id === routeDraft.choice) && (
+                    <option value={routeDraft.choice}>{routeDraft.choice}（不在当前路由链中）</option>
+                  )}
                   {routes.map((r) => (
                     <option key={r.id} value={r.id}>
                       {r.id} — {r.model} ({r.health.state})
@@ -1142,7 +1192,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                   ))}
                 </Select>
                 <p className="text-micro text-fg-muted">
-                  {savedRoute
+                  {!routePolicy ? '当前值暂不可用。' : savedRoute
                     ? routeRow && !routeRow.inChain
                       ? `当前生效来源：本会话指定（${savedRoute}，不在当前路由链中，已回落${routeRow.order[0] ? `至 ${routeRow.order[0]}` : ''}）。`
                       : `当前生效来源：本会话指定（${savedRoute}）。`
@@ -1151,8 +1201,48 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                       : globalFirstRoute
                         ? `当前生效来源：全局首选（harness.firstRoute = ${globalFirstRoute}）${routeRow && !routeRow.inChain ? `（不在当前路由链中，已回落${routeRow.order[0] ? `至 ${routeRow.order[0]}` : ''}）` : ''}。`
                         : `当前生效来源：全局配置顺序${routeRow?.order[0] ? `（首条：${routeRow.order[0]}）` : ''}。`}
+                  {routePolicy && !routePolicy.revision && ' 当前版本暂不可用，请刷新后编辑。'}
                 </p>
               </div>
+
+              <ConversationPolicyFields
+                current={loading ? {} : policyValues}
+                drafts={policyDrafts}
+                firstRoute={routeRow?.admitted
+                  ? routes.find((route) => route.id === routeRow.order?.[0])
+                  : undefined}
+                onChange={(key, value) => {
+                  const saved = policyValues[key];
+                  if (!saved) return;
+                  const next = { ...policyDrafts };
+                  if (!busy && value === saved.stored) delete next[key];
+                  else next[key] = { choice: value, baseline: saved };
+                  setPolicyDrafts(next);
+                }}
+              />
+              {policyUnavailable ? (
+                <Callout compact tone="warn" role="alert">
+                  会话设置暂不可用。草稿已保留。
+                  <Button size="sm" disabled={busy || loading} onClick={() => void loadAll()}>
+                    重新读取会话设置
+                  </Button>
+                </Callout>
+              ) : policyConflict && (
+                <Callout compact tone="warn" role="alert">
+                  设置已在别处更改。草稿已保留，请核对当前值。
+                  <Button size="sm" variant="secondary" disabled={busy} onClick={() => {
+                    const next = { ...policyDrafts };
+                    for (const key of policyKeys) {
+                      const draft = next[key];
+                      const current = policyValues[key];
+                      if (draft && current) next[key] = { ...draft, baseline: current };
+                    }
+                    setPolicyDrafts(next);
+                  }}>
+                    核对后保留草稿
+                  </Button>
+                </Callout>
+              )}
 
               {VOICE_TOGGLE_FIELDS.map((field) => {
                 const cfg = VOICE_TOGGLE_CONFIG[field];
@@ -1266,7 +1356,9 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                         <Button
                           size="sm"
                           variant="ghost"
-                          disabled={busy}
+                          disabled={busy || policyKeys.some((key) =>
+                            key === entry.setting && (loading || !policyValues[key] || policyConflict),
+                          )}
                           onClick={() => handleUndoSettingEntry(entry)}
                         >
                           撤销
@@ -1302,7 +1394,12 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
               <Button size="sm" variant="ghost" disabled={busy} onClick={handleDiscardAll}>
                 放弃
               </Button>
-              <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleSaveAll()}>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={busy || saveBlocked}
+                onClick={() => void handleSaveAll()}
+              >
                 保存
               </Button>
             </div>
