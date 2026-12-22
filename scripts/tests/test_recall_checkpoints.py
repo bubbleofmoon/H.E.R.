@@ -30,6 +30,12 @@ class CheckpointTests(unittest.TestCase):
                 self.assertEqual(a["summary_digest"], b["summary_digest"])
                 self.assertEqual(a["citation"], b["citation"])
 
+    def test_first_summary_is_seeded_from_history(self):
+        result = c.score(c.run("summary"))
+        retained = result["retention"]["idle"]
+        self.assertEqual((retained["available"], retained["supported"], retained["lost"]),
+                         (5, 4, 1))
+
     def test_eviction_is_different_from_an_unavailable_original(self):
         anchor, search = c.run("anchor"), c.run("search")
         self.assertIsNone(at(anchor, "evicted", "historical")["answer"])

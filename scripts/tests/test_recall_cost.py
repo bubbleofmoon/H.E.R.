@@ -16,6 +16,15 @@ class RecallCostTest(unittest.TestCase):
         cls.rows = c.run("baseline", clock=lambda: 0)
         cls.report = c.report(cls.rows)
 
+    def test_repeated_payload_includes_retry_questions_without_object_framing(self):
+        rows = [r for r in self.rows if r["turn"] == 80]
+        self.assertEqual(len(rows), 2)
+        retry = list(c._measure(rows, None))[1]
+        request = rows[0]["request"]
+        chunks = [piece for field in ("context", "briefing", "tools", "summaries", "digest")
+                  for piece in request[field]]
+        self.assertEqual(retry["repeated_bytes"], sum(map(c._size, [*chunks, request["question"]])))
+
     def test_price_hand_calculated_examples(self):
         self.assertEqual(c.price({"input": 100, "cached_input": 20, "output": 10}, PRICES), 290)
         self.assertEqual(c.price({"input": 100, "cached_input": 100, "output": 0}, PRICES), 500)

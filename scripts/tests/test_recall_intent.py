@@ -101,6 +101,15 @@ class RecallIntentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             intent.score(bad_source)
 
+    def test_ambiguous_context_does_not_prove_a_delivered_answer(self):
+        rows = intent.run("correct", HIDDEN)
+        for row in rows:
+            if row["id"].startswith("delivered."):
+                row["evidence"] = row["input"]["context"]
+        result = intent.score(rows)
+        self.assertEqual(result["correct_decisions"], 64)
+        self.assertEqual(result["supported_answers"], 32)
+
     def test_changed_quote_after_correct_action_is_unsupported(self):
         plan = intent.plan()
         quote_id = next(cid for cid, c in plan.items() if c["family"] == "quote")

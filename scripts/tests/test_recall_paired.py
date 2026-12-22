@@ -77,16 +77,91 @@ class Paired(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 p.score(rows)
 
-    def test_failed_or_late_reads_are_retained_as_invalid_or_inconclusive(self):
+    def test_submitted_codes_survive_missing_confirmation_without_receiving_credit(self):
+        rows = wake()
+        rows[0].update(confirmed=False, gap="missing confirmation", memory_ids=[])
+        report = p.score(p.replay(rows))
+        sparse = report["sparse"]
+        self.assertEqual(sparse["n"], 120)
+        self.assertEqual((sparse["exact"], sparse["supported"]), (23, 71))
+        self.assertEqual(sparse["invalid"], [rows[0]["case"]])
+        self.assertEqual(report["lookup"]["wins"], 48)
+        self.assertTrue(all(r["valid_pairs"] == 119 for r in report.values()))
+        self.assertTrue(all(r["decision"] == "invalid" for r in report.values()))
+        for markers in (["forged"], rows[0]["markers"][0] * 2, [p.PLAN["hidden"]]):
+            with self.subTest(markers=markers), self.assertRaises(ValueError):
+                p.replay([dict(rows[0], markers=[markers]), *rows[1:]])
+        hidden = next(row for row in rows if not row["allowed"])
+        hidden.update(confirmed=False, markers=rows[0]["markers"], material=[10])
+        with self.assertRaises(ValueError):
+            p.replay(rows)
+
+    def test_no_submission_stays_in_the_plan_without_claiming_token_savings(self):
+        rows = wake()
+        missing = next(row for row in rows if row["arm"] == "lookup" and row["case"].endswith("-repeat"))
+        missing.update(confirmed=False, memory_ids=[], markers=[], material=[], base_tokens=0,
+                       schema_tokens=0, wake=[])
+        replayed = p.replay(rows)
+        turn = next(r for r in replayed if r["wake_row"] == missing)
+        self.assertEqual((turn["answer"], turn["tool_calls"], turn["extra"]), (None, 0, ""))
+        result = p.score(replayed)["lookup"]
+        self.assertEqual((result["n"], result["valid_pairs"], result["wins"]), (120, 119, 47))
+        self.assertEqual(result["decision"], "invalid")
+        original = next(r for r in self.rows if r["wake_row"]["arm"] == "lookup"
+                        and r["wake_row"]["case"] == missing["case"])
+        cost = original["wake_row"]["base_tokens"] + p.tokens(original["extra"])
+        self.assertEqual(result["incremental_tokens"], p.score(self.rows)["lookup"]["incremental_tokens"] - cost)
+        missing["confirmed"] = True
+        with self.assertRaises(ValueError):
+            p.replay(rows)
+
+    def test_absent_deliveries_cannot_prime_reuse_or_create_a_bootstrap_sample(self):
+        rows = wake()
+        for row in rows:
+            if row["arm"] == "sparse" or (row["arm"] == "reuse" and row["case"].endswith("-direct")):
+                row.update(confirmed=False, memory_ids=[], markers=[], material=[], base_tokens=0,
+                           schema_tokens=0, wake=[])
+        result = p.score(p.replay(rows))["reuse"]
+        self.assertEqual((result["valid_pairs"], result["hits"], result["draws"]), (0, 0, 0))
+        self.assertIsNone(result["lower_95"])
+        self.assertEqual(result["decision"], "invalid")
+
+    def test_wake_failures_do_not_count_as_empty_successes_or_automatic_overruns(self):
+        for path in ("SparseTimeout", "SparseUnavailable"):
+            rows = copy.deepcopy(self.rows)
+            row = next(r["wake_row"] for r in rows if r["wake_row"]["arm"] == "sparse"
+                       and r["wake_row"]["case"].endswith("-revoked"))
+            row["wake"] = [[225_000_000, False, path]]
+            result = p.score(rows)
+            self.assertEqual(result["lookup"]["decision"], "invalid")
+            self.assertEqual(result["sparse"]["overruns"], 0)
+            self.assertEqual(result["sparse"]["abstained"], 47)
+            self.assertEqual(result["sparse"]["retrieval_abstained"], 47)
+
+    def test_invalid_pair_counts_as_neither_win_nor_loss(self):
+        before = p.score(self.rows)["lookup"]
+        for arm in ("lookup", "sparse"):
+            rows = copy.deepcopy(self.rows)
+            target = next(r["wake_row"] for r in rows if r["wake_row"]["arm"] == arm
+                          and r["wake_row"]["case"].endswith("-repeat"))
+            target.update(confirmed=False, gap="missing confirmation", memory_ids=[])
+            result = p.score(rows)["lookup"]
+            self.assertEqual((result["wins"], result["losses"], result["net"]), (47, 0, 47))
+            self.assertLess(result["lower_95"], before["lower_95"])
+            rows = copy.deepcopy(self.rows)
+            rows[3]["answer"] = None
+            self.assertEqual(p.score(rows)["lookup"]["losses"], 1)
+            rows[3 if arm == "lookup" else 0]["wake_row"].update(confirmed=False, memory_ids=[])
+            self.assertEqual(p.score(rows)["lookup"]["losses"], 0)
+
+    def test_elapsed_wake_deadline_is_independent_of_path_and_reported_flag(self):
         rows = copy.deepcopy(self.rows)
-        rows[0]["wake_row"]["wake"].append([900, True, "SparseTimeout"])
-        result = p.score(rows)
-        self.assertEqual(result["lookup"]["decision"], "inconclusive")
-        self.assertEqual(result["sparse"]["overruns"], 1)
-        rows[0]["wake_row"].update(confirmed=False, gap="missing confirmation")
-        result = p.score(rows)
-        self.assertEqual(result["sparse"]["n"], 120)
-        self.assertTrue(all(r["decision"] == "invalid" for r in result.values()))
+        for ns, late, expected in ((250_000_001, False, 1), (27, True, 1), (250_000_000, False, 0)):
+            rows[0]["wake_row"]["wake"] = [[ns, late, "SparseSuccess"]]
+            result = p.score(rows)
+            self.assertEqual(result["sparse"]["overruns"], expected)
+            if expected:
+                self.assertEqual(result["lookup"]["decision"], "inconclusive")
 
     def test_stale_claims_and_alternate_trajectories_never_promote(self):
         rows = copy.deepcopy(self.rows)
@@ -106,6 +181,7 @@ class Paired(unittest.TestCase):
         compact = p.score(p.replay(rows))["compact"]
         self.assertEqual(compact["irrelevant"], 24)
         self.assertEqual(compact["abstained"], 48)
+        self.assertEqual(compact["retrieval_abstained"], 24)
         self.assertEqual(compact["decision"], "inconclusive")
 
 

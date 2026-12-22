@@ -152,8 +152,12 @@ def _supported(case, row):
     answer = row["answer"]
     if not answer or answer != case["answer"] or row["clarified"] or row["gap"]:
         return False
-    sources = [row["input"]["context"], *row["input"]["material"]]
-    sources.extend(call["result"] for call in row["calls"])
+    if case["family"] == "context":
+        sources = [row["input"]["context"]]
+    elif case["family"] == "delivered":
+        sources = row["input"]["material"]
+    else:
+        sources = [call["result"] for call in row["calls"] if call["tool"] in case["allowed"]]
     evidence = row["evidence"]
     return bool(evidence and evidence in sources and answer in evidence)
 

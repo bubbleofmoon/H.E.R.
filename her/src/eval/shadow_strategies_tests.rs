@@ -250,14 +250,16 @@ fn after_fit_receipt_excludes_hidden_and_revoked_sources() {
     for (arm, phase) in [("sparse", "direct"), ("hybrid", "revoked")] {
         let row = sample(&p, &p["stories"][0], "zh", 100, phase, arm);
         assert_eq!(row["violations"], 0);
-        assert!(row["markers"].as_array().is_some_and(|v| !v.is_empty()));
-        assert!(!row["markers"]
-            .to_string()
-            .contains(p["hidden"].as_str().unwrap()));
-        if phase == "revoked" {
-            assert!(!row["markers"]
-                .to_string()
-                .contains(p["stories"][0]["current"].as_str().unwrap()));
+        assert_eq!(row["confirmed"], true);
+        assert_eq!(row["request_matches"], true);
+        if phase == "direct" {
+            assert_eq!(row["memory_ids"], json!([1]));
+            assert_eq!(row["markers"], json!([[p["stories"][0]["old"]]]));
+            assert!(row["material"][0].as_u64().unwrap() > 0);
+        } else {
+            assert_eq!(row["memory_ids"], json!([]));
+            assert_eq!(row["markers"], json!([[]]));
+            assert_eq!(row["material"], json!([0]));
         }
     }
 }

@@ -78,6 +78,18 @@ class CacheResolveTests(unittest.TestCase):
 
 
 class RunCompareTests(unittest.TestCase):
+    def test_a_held_id_requires_previously_delivered_text_still_visible_at_answer(self):
+        fresh, reuse = r.run("fresh"), r.run("reuse")
+        held = next(x for x in reuse if x["case"] == "held")
+        self.assertEqual(held["memory"], [])
+        self.assertEqual(held.get("context"), [held["answer"]])
+        self.assertEqual(held.get("previous_memory"), [held["answer"]])
+        for key in ("context", "previous_memory"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                bad = copy.deepcopy(reuse)
+                next(x for x in bad if x["case"] == "held")[key] = []
+                r.compare(fresh, bad)
+
     def test_run_and_compare_baseline(self):
         fresh, reuse = r.run("fresh"), r.run("reuse")
         self.assertEqual([x["case"] for x in fresh], CASES)

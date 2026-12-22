@@ -179,8 +179,9 @@ def _measure(rows, prices):
     for row in rows:
         request = row["request"]
         repeated = 0
-        for field in ("context", "briefing", "tools", "summaries", "digest"):
-            for chunk in request[field]:
+        # Count serialized content including retried questions, excluding JSON framing.
+        for value in request.values():
+            for chunk in value if isinstance(value, list) else (value,):
                 if chunk in seen:
                     repeated += _size(chunk)
                 seen.add(chunk)

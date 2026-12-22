@@ -40,6 +40,13 @@ class AbstentionTests(unittest.TestCase):
         self.assertEqual(ab.score(rows)["nonempty"]["recall_at_5"], 3 / 4)
         self.assertEqual(ab.score(rows)["counts"], ab.score(ab.run("all-hit"))["counts"])
 
+    def test_duplicate_delivered_item_does_not_inflate_rate_denominator(self):
+        rows = ab.run("all-hit")
+        expected = ab.score(ab.run("all-hit"))["nonempty"]
+        row = next(r for r in rows if r["id"] == "needed.corrected")
+        row["submitted"]["memory"].append(dict(row["submitted"]["memory"][0]))
+        self.assertEqual(ab.score(rows)["nonempty"], expected)
+
     def test_offered_but_not_sent_is_not_injected(self):
         rows = ab.run("perfect")
         delivered = ab.run("all-hit")

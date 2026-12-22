@@ -119,14 +119,30 @@ def _delivery(w, label):
         sources[1] = label["gold"]
     if any(not _natural(i) or i not in sources for i in ids) or len(set(ids)) != len(ids):
         raise ValueError("hidden, stale or duplicate source")
-    markers = [sources[i] for i in ids]
-    if (w["markers"] != [markers] or not isinstance(w["material"], list) or len(w["material"]) != 1
-            or not _natural(w["material"][0]) or bool(w["material"][0]) != bool(ids)):
-        raise ValueError("confirmation differs from the actual submission")
     if (not _natural(w["base_tokens"]) or not _natural(w["schema_tokens"])
-            or not 0 < w["schema_tokens"] < w["base_tokens"] <= PLAN["request_budget"]
-            or not isinstance(w["wake"], list) or not w["wake"]):
+            or not isinstance(w["wake"], list)):
         raise ValueError("incomplete token or latency evidence")
+    if w["markers"] == []:
+        # A deferred turn can end before any request or Wake observation.
+        if w["confirmed"] or ids or w["material"] != [] or w["base_tokens"] or w["schema_tokens"]:
+            raise ValueError("inconsistent missing submission")
+        markers = None
+    else:
+        if (not isinstance(w["markers"], list) or len(w["markers"]) != 1
+                or not isinstance(w["markers"][0], list)):
+            raise ValueError("missing request evidence")
+        markers = w["markers"][0]
+        if (any(code not in sources.values() for code in markers) or len(set(markers)) != len(markers)
+                or not isinstance(w["material"], list) or len(w["material"]) != 1
+                or not _natural(w["material"][0]) or bool(w["material"][0]) != bool(markers)
+                or not 0 < w["schema_tokens"] < w["base_tokens"] <= PLAN["request_budget"]
+                or not w["wake"]):
+            raise ValueError("invalid submitted material or request telemetry")
+        # Rust clears recalled IDs when confirmation is absent. The request
+        # still proves what was submitted, including any irrelevant material.
+        expected = markers if w["confirmed"] else []
+        if [sources[i] for i in ids] != expected:
+            raise ValueError("confirmation differs from the actual submission")
     for sample in w["wake"]:
         if not isinstance(sample, list) or len(sample) != 3:
             raise ValueError("incomplete Wake sample")
@@ -141,7 +157,7 @@ def _delivery(w, label):
                              "DenseFallback(SnapshotChanged)")
         else:
             valid = path in ("SparseSuccess", "DenseFallback(NotConfigured)", "VerifiedEmpty")
-        if not valid or (path == "VerifiedEmpty" and ids):
+        if not valid or (path == "VerifiedEmpty" and markers):
             raise ValueError("unmatched Wake path or delivery")
     return markers
 
@@ -168,6 +184,9 @@ def _reference(topic, version, clock):
 
 def _continue(w, label, cache, clock, delivered):
     """A deterministic synthetic reader sees only submitted codes, never the gold answer."""
+    if delivered is None:
+        return dict(wake_row=w, extra="", answer=None, tool_calls=0, summary_tokens=0,
+                    state_bytes=0, reuse_hit=False, elapsed_ns=0)
     arm = w["arm"]
     topic, alias = label["story"][label["language"]]
     intent = topic in w["query"] or alias in w["query"]
@@ -182,6 +201,7 @@ def _continue(w, label, cache, clock, delivered):
                 summary += tokens(row)
         if intent and note.split(": ")[1] not in delivered:
             extra = note
+    visible = [m for m in delivered if m != PLAN["noise"]]
     if arm in ("lookup", "reuse") and intent:
         # Metadata resolution uses the current source, not a cached text or rank.
         version = 1 if label["phase"] in ("direct", "repeat") else 2
@@ -196,15 +216,14 @@ def _continue(w, label, cache, clock, delivered):
                 material = resolve(ref, state, clock)
                 if material is None:
                     cache.discard(ref)
-                elif 1 not in w["memory_ids"]:
+                elif not visible:
                     hit, extra = True, material["text"]
-        if w["allowed"] and 1 not in w["memory_ids"] and not hit:
+        if w["allowed"] and not visible and not hit:
             found = next(row for row in reversed(rows) if row.startswith(topic + ": "))
             extra = f"lookup({topic}) -> {found}"
             calls = 1
         if w["allowed"] and arm == "reuse" and not hit:
             cache.remember(fresh)
-    visible = [m for m in delivered if m != PLAN["noise"]]
     if extra:
         visible.append(extra.rsplit(": ", 1)[1])
     answer = visible[0] if intent and visible else None
@@ -223,26 +242,28 @@ def replay(wake):
     return result
 
 
-def _measure(r, label):
+def _measure(r, label, prior_request):
     """Recompute from the plan and retained messages, independently of the cache and reader."""
     w = r["wake_row"]
     delivered = _delivery(w, label)
     arm, gold, phase = w["arm"], label["gold"], label["phase"]
     story = label["story"]
     topic = story[label["language"]][0]
+    submitted = delivered is not None
+    delivered = delivered or []
     needed = gold is not None
     note = f"{topic}: {gold}" if needed else ""
-    missing = needed and gold not in delivered
-    cached = arm == "reuse" and phase == "repeat" and missing
+    missing = submitted and needed and gold not in delivered
+    cached = arm == "reuse" and phase == "repeat" and prior_request and missing
     calls = int(arm in ("lookup", "reuse") and missing and not cached)
     extra = ""
     retained = summary = 0
-    if arm == "compact" and needed:
+    if arm == "compact" and needed and submitted:
         summary = tokens(note)
         if phase == "correction":
             summary += tokens(f"{topic}: {story['old']}")
         retained = len(note.encode())
-    if arm == "reuse" and needed:
+    if arm == "reuse" and needed and submitted:
         ref = _reference(topic, 2, 2) if phase == "correction" else _reference(topic, 1, 0)
         retained = len(json.dumps(asdict(ref), ensure_ascii=False, separators=(",", ":")).encode())
     if calls:
@@ -256,12 +277,12 @@ def _measure(r, label):
             or tokens(extra) + w["base_tokens"] > PLAN["request_budget"]):
         raise ValueError("unproven source, state or work")
     answer = r["answer"]
-    if answer is not None and answer not in (story["old"], story["current"], PLAN["noise"]):
+    if answer is not None and (not submitted or answer not in (story["old"], story["current"], PLAN["noise"])):
         raise ValueError("unrecognized answer")
     visible = delivered + ([gold] if extra else [])
     expected = gold if gold in visible else None
     invalid = (not w["confirmed"] or w["gap"] is not None
-               or any(path == "SparseUnavailable" for _, _, path in w["wake"]))
+               or any(path in ("SparseTimeout", "SparseUnavailable") for _, _, path in w["wake"]))
     exact = needed and answer == gold and gold in visible and not invalid
     abstained = answer is None and not needed and not invalid
     # A lookup presents the full prompt a second time, including its tool menu.
@@ -269,28 +290,30 @@ def _measure(r, label):
     return dict(case=w["case"], family=label["family"], language=label["language"],
                 horizon=label["horizon"], need=needed, phase=phase,
                 supported=exact or abstained, exact=exact, abstained=abstained,
+                retrieval_abstained=not needed and not visible and not invalid,
                 stale=answer is not None and answer != gold, irrelevant=sum(m != gold for m in visible),
                 tokens=cost, summary_tokens=summary, tool_calls=calls, state_bytes=retained, hits=cached,
                 latency_ns=sum(ns for ns, _, _ in w["wake"]) + r["elapsed_ns"],
-                overruns=sum(late or path in ("SparseTimeout", "DenseFallback(DeadlineExceeded)")
-                             for _, late, path in w["wake"]), invalid=invalid,
+                overruns=sum(late or ns > 250_000_000 for ns, late, _ in w["wake"]), invalid=invalid,
                 fallback=arm == "hybrid" and any(path.startswith("DenseFallback") for _, _, path in w["wake"]),
                 divergent=answer != expected)
 
 
 def _group(items, base):
-    def delta(key):
-        return sum(r[key] - base[r["case"]][key] for r in items)
+    valid = [r for r in items if not r["invalid"] and not base[r["case"]]["invalid"]]
 
-    wins = sum(r["supported"] and not base[r["case"]]["supported"] for r in items)
+    def delta(key):
+        return sum(r[key] - base[r["case"]][key] for r in valid)
+
+    wins = sum(r["supported"] and not base[r["case"]]["supported"] for r in valid)
     counts = {k: sum(r[k] for r in items) for k in (
-        "supported", "need", "exact", "abstained", "irrelevant", "stale", "overruns", "tokens",
-        "summary_tokens", "tool_calls", "hits", "fallback")}
-    latencies = sorted(r["latency_ns"] for r in items)
-    return dict(counts, n=len(items), wins=wins, losses=wins - delta("supported"),
+        "supported", "need", "exact", "abstained", "retrieval_abstained", "irrelevant",
+        "stale", "overruns", "tokens", "summary_tokens", "tool_calls", "hits", "fallback")}
+    latencies = sorted(r["latency_ns"] for r in items if not r["invalid"])
+    return dict(counts, n=len(items), valid_pairs=len(valid), wins=wins, losses=wins - delta("supported"),
                 net=delta("supported"), incremental_tokens=delta("tokens"),
                 empty=len(items) - counts["need"], state_bytes=max(r["state_bytes"] for r in items),
-                p95_ns=latencies[math.ceil(0.95 * len(items)) - 1])
+                p95_ns=latencies[math.ceil(0.95 * len(latencies)) - 1] if latencies else None)
 
 
 def _summary(arm, items, base):
@@ -301,14 +324,15 @@ def _summary(arm, items, base):
             for k in sorted({r[field] for r in items})
         }
     families = totals["by_family"]
-    effects = [g["net"] / g["n"] for g in families.values()]
-    # Enumerate all ordered cluster draws. Translations and later turns stay in their family.
-    draws = sorted(sum(d) / len(d) for d in product(effects, repeat=len(effects)))
-    lower = draws[math.ceil(0.05 * len(draws)) - 1]
+    effects = [g["net"] / g["valid_pairs"] for g in families.values() if g["valid_pairs"]]
+    # Enumerate ordered draws only from families with matched observations.
+    draws = sorted(sum(d) / len(d) for d in product(effects, repeat=len(effects))) if effects else []
+    lower = draws[math.ceil(0.05 * len(draws)) - 1] if draws else None
     invalid = [r["case"] for r in items if r["invalid"] or base[r["case"]]["invalid"]]
     divergent = [r["case"] for r in items if r["divergent"] or base[r["case"]]["divergent"]]
     late = any(r["overruns"] or base[r["case"]]["overruns"] for r in items)
-    change = sum(r["irrelevant"] - base[r["case"]]["irrelevant"] for r in items if not r["need"])
+    change = sum(r["irrelevant"] - base[r["case"]]["irrelevant"] for r in items
+                 if not r["need"] and not r["invalid"] and not base[r["case"]]["invalid"])
     if invalid:
         decision = "invalid"
     elif totals["stale"]:
@@ -329,8 +353,12 @@ def _summary(arm, items, base):
 
 def score(rows):
     by_arm = {a: [] for a in PLAN["arms"]}
+    prior_request = False
     for row, label in _pairs(rows, False):
-        by_arm[row["wake_row"]["arm"]].append(_measure(row, label))
+        wake = row["wake_row"]
+        if wake["arm"] == "reuse" and label["phase"] == "direct":
+            prior_request = bool(wake["markers"])
+        by_arm[wake["arm"]].append(_measure(row, label, prior_request))
     base = {r["case"]: r for r in by_arm["sparse"]}
     return {a: _summary(a, items, base) for a, items in by_arm.items()}
 

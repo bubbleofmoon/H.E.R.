@@ -140,8 +140,8 @@ def _select(state, now):
                state["generation"], state["permission_epoch"], now + LIFETIME)
 
 
-def _request(topic, evidence, held):
-    return {"topic": topic, "held": held,
+def _request(topic, evidence, held, previous_memory):
+    return {"topic": topic, "held": held, "context": previous_memory if held else [],
             "memory": [evidence["text"]] if evidence and evidence["id"] not in held else []}
 
 
@@ -179,12 +179,15 @@ def _run(case, mode):
         ref = _select(current, now)
     if evidence and mode == "reuse":
         cache.remember(ref)
-    held = [SOURCE] if case == "held" else []
-    request = _request(current["topic"], evidence, held)
+    previous = _request(seed["topic"], seed["sources"][SOURCE], [], [])["memory"] if case == "held" else []
+    held = [SOURCE] if previous and evidence == seed["sources"][SOURCE] else []
+    request = _request(current["topic"], evidence, held, previous)
+    visible = request["memory"] + request["context"]
     request_bytes = _bytes(request)
     return {
         "case": case, "arm": mode, "route": ROUTE, "topic": current["topic"],
-        "answer": evidence["text"] if evidence else None, "evidence": evidence,
+        "answer": visible[0] if visible else None, "evidence": evidence,
+        "previous_memory": previous, "context": request["context"],
         "reference": asdict(ref) if evidence else None,
         "memory": request["memory"], "held": held, "hits": int(cached and not rejected),
         "queries": queries, "rejected": rejected, "revalidations": checked,
@@ -211,8 +214,10 @@ def _metrics(rows, mode):
         absent = case in ("clear", "scope", "purpose", "revoked", "timeout", "unavailable")
         original = None if absent else state["sources"][SOURCE]
         held = [SOURCE] if case == "held" else []
-        request = _request(state["topic"], original, held)
-        if (row.get("evidence") != original or row.get("answer") != (original and original["text"])
+        previous = [_state()["sources"][SOURCE]["text"]] if held else []
+        request = _request(state["topic"], original, held, previous)
+        if (row.get("previous_memory") != previous or row.get("context") != request["context"]
+                or row.get("evidence") != original or row.get("answer") != (original and original["text"])
                 or row.get("held") != held or row.get("memory") != request["memory"]
                 or row.get("request_bytes") != _bytes(request)):
             raise ValueError("stale, missing or duplicated evidence")
@@ -241,7 +246,7 @@ def compare(left, right):
     fresh, reuse = _metrics(left, "fresh"), _metrics(right, "reuse")
     for first, second in zip(left, right, strict=True):
         if any(first[k] != second[k] for k in ("answer", "evidence", "route", "timed_out",
-                                                "held", "memory", "embedding_calls")):
+                                                "held", "previous_memory", "context", "memory", "embedding_calls")):
             raise ValueError("unmatched strategy results")
         if second["request_bytes"] > first["request_bytes"]:
             raise ValueError("increased prompt cost")
