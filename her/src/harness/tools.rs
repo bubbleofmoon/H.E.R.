@@ -529,12 +529,17 @@ impl Tools {
         }
         if call.fn_name == PERSONA_SUGGEST_EDIT {
             let active = self.active_route();
+            let request_key = crate::console::sha256_hex(
+                &json!([authority.generation, authority.conversation, call.call_id, args]).to_string(),
+            );
             return match crate::persona_suggestions::submit_from_tool_with_route(
                 &authority.context,
                 &cfg,
                 &authority.conversation,
                 args,
                 active.as_ref().map(|(r, m)| (r.as_str(), m.as_str())),
+                Some(&request_key),
+                &|| authority.persona_permission(),
             ) {
                 Ok(payload) => text(&payload.to_string(), false),
                 Err(msg) => error(&msg),
@@ -689,6 +694,21 @@ pub(super) fn read_authority(
 }
 
 impl Authority {
+    fn persona_permission(&self) -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
+        let gate = crate::conversation_state::acquire_config_gate(&self.context)?;
+        let mode = Tools::current_mode(&self.context).map_err(|e| (503, e))?;
+        let cfg = self.context.load_config_in_mode(Some(mode))
+            .map_err(|e| (503, e.to_owned()))?;
+        self.check_with(&self.context, &cfg, mode).map_err(|error| match error {
+            CheckError::Revoked(_) => (403, "tool authority changed".to_owned()),
+            CheckError::Unavailable(_) => (503, "tool authority unavailable".to_owned()),
+        })?;
+        if !self.definitions(&cfg).iter().any(|d| d["name"] == PERSONA_SUGGEST_EDIT) {
+            return Err((403, "tool is no longer enabled".to_owned()));
+        }
+        Ok(gate)
+    }
+
     fn definitions(&self, cfg: &Value) -> Vec<Value> {
         definitions_for_menu(Some(&self.context), cfg, self.profile, &self.conversation, || {
             match self.write_learning {
@@ -1522,6 +1542,20 @@ mod tests {
             tools.prepare(&call("qq_status", json!({}))).is_ok(),
             "the menu's own tools still pass"
         );
+    }
+
+    #[test]
+    fn persona_publication_rechecks_the_admitted_profile_and_token() {
+        use crate::config::Mode;
+        let fixture = Fixture::new("persona-authority", "chat");
+        let tools = fixture.capture(Mode::ChatOnly, OWNER_KEY).unwrap();
+        let admitted = tools.authority.as_ref().unwrap();
+        drop(admitted.persona_permission().unwrap());
+        fixture.set_mode("closed-agent");
+        assert!(matches!(admitted.persona_permission(), Err((403, _))));
+        fixture.set_mode("chat");
+        crate::social_state::ensure_or_rotate(&fixture.context, OWNER_KEY, true).unwrap();
+        assert!(matches!(admitted.persona_permission(), Err((403, _))));
     }
 
     #[test]

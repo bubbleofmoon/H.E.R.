@@ -131,6 +131,21 @@ fn recover_tx(tx: &Transaction<'_>, writer: &LibraryWriter<'_>) -> Result<Option
                 && decision
                     .get("applicationId")
                     .is_none_or(|id| id == &claim.token) => {}
+        LedgerStatus::Accepted
+            if row["status"] == "verifying"
+                && decision["status"] == "applied"
+                && decision["applicationId"] == claim.token
+                && decision["appliedVersion"].as_u64() == ledger.version_after
+                && ledger.version_before == row["baseVersion"].as_u64() =>
+        {
+            let evidence = ledger.gate_summary.as_ref().ok_or_else(retry)?;
+            if evidence["evaluatedProposal"] != crate::evolution_store::decision_digest(&row)?
+                || evidence["acceptedDecision"]
+                    != crate::evolution_store::decision_digest(decision)?
+            {
+                return Err(retry());
+            }
+        }
         LedgerStatus::Reverted => {
             super::undo::verify_claim(tx, &row, decision, ledger, &claim.token)?;
         }
@@ -149,6 +164,12 @@ fn recover_tx(tx: &Transaction<'_>, writer: &LibraryWriter<'_>) -> Result<Option
     } else if receipt == &claim.previous {
         // Only an unpublished claim retains the exact prior receipt. Ordinary
         // persona edits and deletions preserve it even as the base changes.
+        if row["status"] == "verifying" {
+            // The evaluated activation provably never ran. Do not replay a stale
+            // automatic choice under someone else's later authorization.
+            row["status"] = json!("pending");
+            row["queueReason"] = json!("activation-interrupted");
+        }
         save_suggestion_tx(tx, &row)?;
         Ok(Some(row))
     } else {
@@ -235,7 +256,7 @@ pub(super) fn response(item: Value) -> Value {
 
 /// A competing accepted round can change the cost budget even if the owner
 /// has since selected the same base version. Recheck inside the deciding write.
-fn require_current(
+pub(super) fn require_current(
     tx: &Transaction<'_>,
     original: &Value,
     gate: &crate::regression_gate::GateSummary,

@@ -2330,6 +2330,18 @@ pub(crate) fn mutate_persona_suggestions<T>(
     with_write_tx_at_root(context.runtime_root(), f)
 }
 
+pub(crate) fn require_new_application_tx(tx: &Transaction<'_>, key: &str) -> Result<(), Failure> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM persona_suggestions
+                       WHERE json_extract(payload_json, '$.applicationRequest')=?1)",
+        [key], |r| r.get(0),
+    ).map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    if exists {
+        return Err(fail(409, "this suggestion request already has a decision"));
+    }
+    Ok(())
+}
+
 pub(crate) fn insert_new_suggestion_tx(
     tx: &Transaction<'_>,
     mut suggestion: Value,

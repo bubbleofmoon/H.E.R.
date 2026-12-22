@@ -1304,59 +1304,27 @@ pub(crate) fn append_candidate(
     Ok((next_num, next))
 }
 
-/// Activates or reverts a candidate auto version after faithfulness verification.
-pub(crate) fn finalize_auto_candidate(
-    context: &RuntimeContext,
-    persona_id: &str,
-    candidate_version: u64,
-    expected_base_version: u64,
-    decision: Result<&str, &str>,
-    authority: Authority<'_>,
+/// Failed candidates remain inspectable and never take over a subsequent owner choice.
+pub(crate) fn reject_auto_candidate(
+    context: &RuntimeContext, persona_id: &str, candidate_version: u64,
+    expected_base_version: u64, reason: &str, authority: Authority<'_>,
 ) -> Result<u64, Failure> {
     mutate(context, authority, |doc| {
-        let found = persona(doc, persona_id)?;
-        let target = version(found, candidate_version).ok_or_else(|| fail(404, "version not found"))?;
-        if decision.is_ok() {
-            if !complete(target) {
-                return Err(fail(409, "version is damaged"));
-            }
-            if let Some(error) = over_budget(target) {
-                return Err(fail(409, &error));
-            }
-            if name_taken(doc, target["name"].as_str().unwrap_or(""), Some(persona_id)) {
-                return Err(fail(409, "persona name already exists"));
-            }
-            if found["activeVersion"].as_u64() != Some(expected_base_version) {
-                return Err(fail(409, "persona active version changed concurrently"));
-            }
-        }
         let entry = doc["personas"].get_mut(persona_id).ok_or_else(|| fail(404, "persona not found"))?;
-        let at = now();
-        let list = entry["versions"].as_array_mut().ok_or_else(|| fail(503, "persona library is damaged"))?;
-        let candidate = list
-            .iter_mut()
-            .find(|v| v["version"].as_u64() == Some(candidate_version))
-            .ok_or_else(|| fail(404, "version not found"))?;
-        match decision {
-            Ok(application) => {
-                candidate["approved"] = json!(true);
-                candidate["approvedAt"] = json!(at);
-                candidate["previousActiveVersion"] = json!(expected_base_version);
-                select_version(entry, candidate_version);
-                record_activation(entry, application, candidate_version, expected_base_version)?;
-                Ok(candidate_version)
-            }
-            Err(reason) => {
-                candidate["approved"] = json!(false);
-                candidate["approvedAt"] = Value::Null;
-                candidate["faithfulnessFailed"] = json!(true);
-                candidate["revertReason"] = json!(reason);
-                if entry["activeVersion"].as_u64() == Some(candidate_version) {
-                    select_version(entry, expected_base_version);
-                }
-                Ok(expected_base_version)
-            }
+        if entry["activeVersion"].as_u64() != Some(expected_base_version) {
+            return Err(fail(409, "persona active version changed concurrently"));
         }
+        let candidate = entry["versions"].as_array_mut()
+            .and_then(|list| list.iter_mut().find(|v| v["version"].as_u64() == Some(candidate_version)))
+            .ok_or_else(|| fail(404, "version not found"))?;
+        if candidate["approved"] == true {
+            return Err(fail(409, "candidate already approved"));
+        }
+        candidate["approved"] = json!(false);
+        candidate["approvedAt"] = Value::Null;
+        candidate["faithfulnessFailed"] = json!(true);
+        candidate["revertReason"] = json!(reason);
+        Ok(expected_base_version)
     })
 }
 
