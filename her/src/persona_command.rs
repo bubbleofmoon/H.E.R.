@@ -59,6 +59,24 @@ pub(crate) fn execute(context: &RuntimeContext, plain: &str, authority: crate::p
         return NOT_APPLICABLE.to_string();
     }
     let words: Vec<&str> = plain.split_whitespace().collect();
+    if let [_, cmd, id] = words.as_slice() {
+        if cmd.eq_ignore_ascii_case("undo") {
+            return match crate::persona_suggestions::undo(context, id, authority) {
+                Ok(res) => {
+                    let restored = &res["restoredVersion"];
+                    let current = match res["activeVersion"].as_u64() {
+                        Some(v) if *restored == v => String::new(),
+                        Some(v) => format!("当前启用 v{v}。"),
+                        None => "当前版本不可用。".to_owned(),
+                    };
+                    let name = res["personaName"].as_str().unwrap_or("");
+                    format!("已撤销人设自改建议 {id}，人设「{name}」撤销时恢复至 v{restored}。{current}")
+                }
+                Err((503, _)) => "暂时无法确认撤销结果，请刷新建议列表后重试。".to_owned(),
+                Err((_, error)) => format!("撤销人设自改建议失败：{error}"),
+            };
+        }
+    }
     let listing = match crate::persona::list(context) {
         Ok(listing) => listing,
         Err((_, error)) => return format!("人设库不可用：{error}"),
@@ -77,17 +95,6 @@ pub(crate) fn execute(context: &RuntimeContext, plain: &str, authority: crate::p
             Some(id) => json!({"default": id}),
             None => return format!("人设「{name}」不存在。"),
         },
-        [_, cmd, suggestion_id] if cmd.eq_ignore_ascii_case("undo") => {
-            return match crate::persona_suggestions::undo(context, suggestion_id, authority) {
-                Ok(res) => format!(
-                    "已撤销人设自改建议 {}，人设「{}」已回滚至 v{}。",
-                    suggestion_id,
-                    res["personaName"].as_str().unwrap_or(""),
-                    res["activeVersion"]
-                ),
-                Err((_, error)) => format!("撤销人设自改建议失败：{error}"),
-            };
-        }
         [_, "off", key] => json!({"conversation": key, "persona": null}),
         [_, name, key] => match id_of(name) {
             Some(id) => json!({"conversation": key, "persona": id}),
@@ -156,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn persona_undo_command_reverts_applied_suggestion() {
+    fn persona_undo_command_refuses_a_status_without_acceptance() {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../backups/ticket 19 persona fixtures")
             .join(format!("command-undo-{}-{}", std::process::id(), crate::parity_clock::now_ms()));
@@ -197,8 +204,8 @@ mod tests {
         .unwrap();
         assert!(super::is_persona_command("/persona undo ps1"));
         let reply = super::execute(&context, "/persona undo ps1", open);
-        assert!(reply.contains("已撤销") && reply.contains("v1"), "{reply}");
-        assert_eq!(crate::persona::load(&context).unwrap()["personas"][&pid]["activeVersion"], 1);
+        assert!(reply.contains("撤销人设自改建议失败"), "{reply}");
+        assert_eq!(crate::persona::load(&context).unwrap()["personas"][&pid]["activeVersion"], 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 

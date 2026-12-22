@@ -1081,7 +1081,13 @@ fn insert_raw_rejection_in_tx(
 fn prune_ledger_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
     tx.execute(
         "DELETE FROM ledger_entries WHERE seq NOT IN (
-            SELECT seq FROM ledger_entries ORDER BY seq DESC LIMIT ?1
+            SELECT e.seq FROM ledger_entries AS e
+            ORDER BY (e.target_kind='persona' AND e.status IN ('accepted','reverted')
+                      AND EXISTS(SELECT 1 FROM persona_suggestions AS s
+                                 WHERE s.id=e.suggestion_id AND s.persona_id=e.target_id
+                                   AND s.status IN ('approved','applied','reverted','publishing')
+                                   AND json_type(s.payload_json,'$.applicationId')='text')) DESC,
+                     e.seq DESC LIMIT ?1
         )",
         [LEDGER_MAX_ENTRIES as i64],
     )
@@ -1997,7 +2003,10 @@ fn prune_suggestions_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
         let seq: i64 = tx
             .query_row(
                 "SELECT seq FROM persona_suggestions WHERE status != 'publishing'
-                 ORDER BY (status = 'pending'), seq LIMIT 1",
+                   AND seq != (SELECT MAX(seq) FROM persona_suggestions)
+                 ORDER BY (json_type(payload_json,'$.applicationId')='text'
+                           AND status IN ('applied','approved','reverted')) IS TRUE,
+                          (status = 'pending'), seq LIMIT 1",
                 [],
                 |r| r.get(0),
             )
@@ -2205,40 +2214,50 @@ impl ManualDecisions {
     }
 }
 
-fn acceptance_digest(item: &Value) -> Result<String, Failure> {
+pub(crate) fn decision_digest(item: &Value) -> Result<String, Failure> {
     let serialized = serde_json::to_string(item)
         .map_err(|_| fail(503, DAMAGED_ERROR))?;
     Ok(crate::console::sha256_hex(&serialized))
 }
 
-pub(crate) fn bind_acceptance(
+pub(crate) fn bind_decision(
     item: &Value,
     ledger: &mut NewLedgerEntry,
 ) -> Result<(), Failure> {
-    let digest = acceptance_digest(item)?;
+    let digest = decision_digest(item)?;
     let Some(gate_object) = ledger.gate_summary.as_mut().and_then(Value::as_object_mut) else {
         return Err(fail(503, DAMAGED_ERROR));
     };
-    gate_object.insert("acceptedDecision".to_owned(), Value::String(digest));
+    let key = match ledger.status {
+        LedgerStatus::Accepted => "acceptedDecision",
+        LedgerStatus::Reverted => "revertedDecision",
+        _ => return Err(fail(503, DAMAGED_ERROR)),
+    };
+    gate_object.insert(key.to_owned(), Value::String(digest));
     Ok(())
 }
 
-pub(crate) fn has_acceptance(
+pub(crate) fn has_decision(
     tx: &Transaction<'_>,
     item: &Value,
 ) -> Result<bool, Failure> {
     let id = item["id"].as_str().ok_or_else(|| fail(503, DAMAGED_ERROR))?;
     let target = item["personaId"].as_str().ok_or_else(|| fail(503, DAMAGED_ERROR))?;
+    let (status, from, to, key) = match item["status"].as_str() {
+        Some("approved" | "applied") => ("accepted", "previousActiveVersion", "appliedVersion", "acceptedDecision"),
+        Some("reverted") => ("reverted", "appliedVersion", "restoredVersion", "revertedDecision"),
+        _ => return Ok(false),
+    };
     let mut stmt = tx
         .prepare(
             "SELECT version_before, version_after, gate_summary_json
              FROM ledger_entries
-             WHERE target_kind='persona' AND status='accepted'
+             WHERE target_kind='persona' AND status=?3
                AND target_id=?1 AND suggestion_id=?2 LIMIT 2",
         )
         .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
     let mut rows = stmt
-        .query_map(params![target, id], |row| {
+        .query_map(params![target, id, status], |row| {
             Ok((
                 row.get::<_, Option<i64>>(0)?,
                 row.get::<_, Option<i64>>(1)?,
@@ -2250,11 +2269,11 @@ pub(crate) fn has_acceptance(
         .transpose().map_err(|e| db_err(503, STORAGE_ERROR, e))? else {
         return Ok(false);
     };
-    if rows.next().is_some() || item["previousActiveVersion"] != before || item["appliedVersion"] != after {
+    if rows.next().is_some() || item[from] != before || item[to] != after {
         return Ok(false);
     }
     let evidence: Value = serde_json::from_str(&summary).map_err(|_| fail(503, DAMAGED_ERROR))?;
-    Ok(evidence["acceptedDecision"] == acceptance_digest(item)?)
+    Ok(evidence[key] == decision_digest(item)?)
 }
 
 /// The index columns used by competing writers and pruning must agree with
@@ -2410,7 +2429,11 @@ pub(crate) fn weekly_auto_applied_count_tx(
     let count: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM persona_suggestions
-             WHERE persona_id=?1 AND mode='auto' AND status='applied' AND created_at_ms >= ?2",
+             WHERE persona_id=?1 AND mode='auto' AND created_at_ms >= ?2
+               AND (status='applied'
+                    OR (status='reverted' AND json_extract(payload_json,'$.resolvedBy')='undo'
+                        AND json_extract(payload_json,'$.applicationOrigin') IN ('auto','narrowed'))
+                    OR (status='publishing' AND json_extract(payload_json,'$.publication.prior_status')='applied'))",
             params![persona_id, cutoff_ms],
             |r| r.get(0),
         )
