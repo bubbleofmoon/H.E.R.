@@ -327,7 +327,7 @@ fn uncertain_receipts_never_retire_or_replace_a_reservation() {
     assert_eq!(undo_ledger_counts(ctx), (1, 1));
 }
 
-fn add_archive_inputs(fix: &Fixture) {
+pub(super) fn add_archive_inputs(fix: &Fixture) {
     Connection::open(fix.root.join("data/memory.db"))
         .unwrap()
         .execute_batch("CREATE TABLE probe(value TEXT)")

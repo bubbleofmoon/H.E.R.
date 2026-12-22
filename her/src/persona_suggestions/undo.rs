@@ -64,6 +64,12 @@ impl<'a> Application<'a> {
     }
 }
 
+pub(super) fn eligible(tx: &Transaction<'_>, doc: &Value, item: &Value) -> Result<String, Failure> {
+    let app = Application::read(item)?;
+    app.require_decision(tx, item)?;
+    persona::undo_target(doc, app.persona, app.token, app.applied, app.previous)
+}
+
 fn reversal(item: &Value, token: &str, at: i64, name: &str) -> Value {
     let mut updated = item.clone();
     updated["status"] = json!("reverted");

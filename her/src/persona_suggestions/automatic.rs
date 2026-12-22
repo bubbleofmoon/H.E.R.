@@ -1,0 +1,239 @@
+//! A completed gate is input to a decision, never permission to activate by itself.
+
+use super::*;
+use crate::evolution_ledger::LedgerStatus;
+use crate::evolution_store::{self, ManualDecisions};
+use crate::persona::{self, Authority};
+use crate::regression_gate::GateOutcome;
+use rusqlite::Transaction;
+
+fn limit(
+    tx: &Transaction<'_>,
+    id: &str,
+    per_week: usize,
+    at: i64,
+) -> Result<Option<&'static str>, Failure> {
+    if is_persona_auto_paused_tx(tx, id)? {
+        Ok(Some("auto-paused"))
+    } else if weekly_auto_applied_count_tx(tx, id, at - WEEK_MS)? >= per_week {
+        Ok(Some("weeklyLimit"))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn settle(
+    context: &RuntimeContext,
+    original: &Value,
+    base: &Value,
+    gate: GateOutcome,
+    authority: Authority<'_>,
+) -> Result<Value, Failure> {
+    let id = original["personaId"].as_str().ok_or_else(manual::retry)?;
+    let conversation = original["conversation"]
+        .as_str()
+        .ok_or_else(manual::retry)?;
+    let previous = original["baseVersion"].as_u64().ok_or_else(manual::retry)?;
+    if original["status"] != "verifying" || original["mode"] != "auto" || !gate.passed {
+        return Err(fail(
+            409,
+            "automatic application requires a passed evaluation",
+        ));
+    }
+    let mut item = original.clone();
+    item["proposedText"] = json!(gate.final_proposed_text);
+    item["patch"] = gate.final_patch;
+    let mut summary = crate::regression_gate::gate_summary_json(&gate.summary);
+    item["gateSummary"] = summary.clone();
+    summary["stage"] = json!("auto");
+    summary["checker"] = original["checkerDecision"].clone();
+    summary["evaluatedProposal"] = json!(evolution_store::decision_digest(original)?);
+    let ledger = ledger_entry_from_suggestion(
+        context,
+        &item,
+        LedgerStatus::Accepted,
+        Some(previous),
+        None,
+        String::new(),
+        Some(summary),
+    );
+    let mut store = ManualDecisions::open(context)?;
+    persona::with_library_writer(context, authority, |writer| {
+        manual::recover(&mut store, writer, None)?;
+        if persona::effective_id_in_doc(&writer.doc, conversation).as_deref() != Some(id)
+            || persona::active_version_record(&writer.doc, id).as_ref() != Some(base)
+            || base["version"] != previous
+            || persona::normalized_edit_mode(base) != "auto"
+        {
+            return Err(fail(
+                409,
+                "active Persona or assignment changed during evaluation",
+            ));
+        }
+        let rules = persona::normalized_rules_or_default(base);
+        if !rules["parts"]
+            .as_array()
+            .is_some_and(|parts| parts.contains(&item["part"]))
+        {
+            return Err(fail(
+                409,
+                "automatic edit is no longer allowed for this part",
+            ));
+        }
+        let per_week = rules["perWeek"].as_u64().unwrap_or(3) as usize;
+        let at = now();
+        let group_blocked = conversation.starts_with("group:")
+            && crate::rules::no_group_rewrite_owner_or_persona_enabled(
+                &context
+                    .load_config()
+                    .map_err(|_| fail(503, "configuration unavailable"))?,
+            );
+        let drift = persona::baseline_version_for_drift(&writer.doc["personas"][id], at - MONTH_MS)
+            .map(|v| text_drift_ratio(&v, &gate.final_candidate))
+            .unwrap_or(0.0);
+        let drift_blocked = rules["monthlyDriftPause"] != false && drift >= MONTHLY_DRIFT_CAP;
+        let queued = store.commit(|tx| {
+            manual::require_current(tx, original, &gate.summary)?;
+            let reason = if group_blocked {
+                Some("group-rewrite-red-line")
+            } else if drift_blocked {
+                Some("monthlyDrift")
+            } else {
+                limit(tx, id, per_week, at)?
+            };
+            let Some(reason) = reason else {
+                return Ok(false);
+            };
+            if matches!(reason, "monthlyDrift" | "weeklyLimit") {
+                let detail = if reason == "monthlyDrift" {
+                    format!(
+                        "近 30 天人设文本漂移约 {}%，已达到 15% 暂停阈值",
+                        (drift * 100.0).round()
+                    )
+                } else {
+                    format!("本周自动修改已达上限（{per_week}）")
+                };
+                set_persona_auto_paused_tx(
+                    tx,
+                    id,
+                    &json!({
+                        "paused":true, "reason":reason, "detail":detail, "pausedAt":at,
+                    }),
+                )?;
+            }
+            item["status"] = json!("pending");
+            item["queueReason"] = json!(reason);
+            save_suggestion_tx(tx, &item)?;
+            Ok(true)
+        })?;
+        if queued {
+            return Ok(item);
+        }
+        manual::publish_decision(
+            writer,
+            &mut store,
+            original,
+            item,
+            ledger,
+            |tx| {
+                manual::require_current(tx, original, &gate.summary)?;
+                if let Some(reason) = limit(tx, id, per_week, at)? {
+                    return Err(fail(409, reason));
+                }
+                Ok(())
+            },
+            |doc, item, ledger| {
+                let token = crate::turn_ledger::mint_id("activation-");
+                let (version, _) =
+                    persona::append_candidate(doc, id, previous, &item["patch"], "auto", true)?;
+                persona::record_activation(&mut doc["personas"][id], &token, version, previous)?;
+                item["status"] = json!("applied");
+                item["resolvedBy"] = json!("regression_gate");
+                item["resolvedAt"] = json!(at);
+                item["appliedVersion"] = json!(version);
+                item["previousActiveVersion"] = json!(previous);
+                item["applicationId"] = json!(token);
+                item["applicationOrigin"] = json!(if gate.summary.narrowed {
+                    "narrowed"
+                } else {
+                    "auto"
+                });
+                ledger.created_at_ms = Some(at);
+                ledger.version_after = Some(version);
+                ledger.observed_outcome = if gate.summary.narrowed {
+                    format!("auto-accepted after [iff] narrowing and activated as v{version}")
+                } else {
+                    format!("auto-accepted by regression gate and activated as v{version}")
+                };
+                evolution_store::bind_decision(item, ledger)?;
+                Ok(token)
+            },
+        )
+    })
+}
+
+/// A retry is tied to the admitted call, not just the sequential suggestion ID.
+/// Settle a visible replacement without running any part of evaluation again.
+pub(super) fn resume(
+    context: &RuntimeContext,
+    key: Option<&str>,
+    authority: Authority<'_>,
+) -> Result<Option<Value>, Failure> {
+    let doc = load_persona_suggestions_doc(context)?;
+    let rows = doc["suggestions"].as_array().ok_or_else(manual::retry)?;
+    if rows.iter().any(|row| row["status"] == "publishing") {
+        manual::recover_previous(context, authority)?;
+    }
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let Some(row) = rows.iter().find(|row| row["applicationRequest"] == key) else {
+        return Ok(None);
+    };
+    let id = row["id"].as_str().ok_or_else(manual::retry)?;
+    let item = find_persona_suggestion(context, id)?.ok_or_else(manual::retry)?;
+    if item["applicationRequest"] != key
+        || item["status"] == "verifying"
+        || item["status"] == "publishing"
+    {
+        return Err(manual::retry());
+    }
+    response(context, &item, authority).map(Some)
+}
+
+/// No notice or response offers Undo on an unverified or superseded application.
+pub(super) fn response(
+    context: &RuntimeContext,
+    item: &Value,
+    authority: Authority<'_>,
+) -> Result<Value, Failure> {
+    let id = item["id"].as_str().ok_or_else(manual::retry)?;
+    if item["status"] != "applied" {
+        drop(authority()?);
+        let paused = matches!(
+            item["queueReason"].as_str(),
+            Some("monthlyDrift" | "weeklyLimit" | "auto-paused")
+        );
+        return Ok(json!({
+            "ok":true, "queued":item["status"]=="pending", "status":item["status"], "id":id,
+            "reason":item["queueReason"], "autoPaused":paused, "pauseReason":item["queueReason"],
+        }));
+    }
+    let mut store = ManualDecisions::open(context)?;
+    let eligible = persona::with_library_writer(context, authority, |writer| {
+        store.commit(|tx| match super::undo::eligible(tx, &writer.doc, item) {
+            Ok(_) => Ok(true),
+            Err((409 | 404, _)) => Ok(false),
+            Err(error) => Err(error),
+        })
+    })?;
+    let mut result = json!({
+        "ok": true, "approved": true, "status":"applied", "id":id,
+        "version":item["appliedVersion"], "narrowed":item["gateSummary"]["narrowed"],
+        "gateSummary":item["gateSummary"], "undoAvailable":eligible,
+    });
+    if eligible {
+        result["undoCommand"] = json!(format!("/persona undo {id}"));
+    }
+    Ok(result)
+}
