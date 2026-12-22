@@ -42,6 +42,7 @@ FAST_TEST_SUITES: tuple[str, ...] = (
     "test_lifecycle_layout.py",
     "test_lockfile_exceptions.py",
     "test_quick_workflow.py",
+    "test_recall_checkpoints.py",
     "test_recall_intent.py",
     "test_recall_abstention.py",
     "test_release_pipeline.py",
