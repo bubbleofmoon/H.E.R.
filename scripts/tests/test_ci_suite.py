@@ -182,8 +182,8 @@ class Shard(unittest.TestCase):
         build, unit, *other = plan()
         self.assertEqual(unit, 'cargo test --locked --features parity-clock --bin her -- --test-threads=1'.split())
         groups = [plan('--shard', f'{k}/5') for k in range(1, 6)]
-        self.assertEqual(groups[0], [build, [*unit, '--skip', 'console::']])
-        self.assertEqual(groups[1][1], [*unit, 'console::'])
+        self.assertEqual(groups[0], [build, [*unit, '--skip', 'console::', '--skip', 'harness::']])
+        self.assertEqual(groups[1][1], [*unit, 'console::', 'harness::'])
         self.assertTrue(all(group[0] == build for group in groups))
         remaining = groups[1][2:] + [cmd for group in groups[2:] for cmd in group[1:]]
         self.assertCountEqual(remaining, other)
