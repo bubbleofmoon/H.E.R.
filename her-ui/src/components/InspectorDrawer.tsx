@@ -14,6 +14,7 @@ import {
   useLatestCallback,
 } from '../utils/herHelpers';
 import { localizeSettingItem } from '../utils/settingSearch';
+import { focusSettingEditor } from '../utils/settingFocus';
 import { validateSettingDraft } from '../utils/settingValidation';
 import { AuditInspector } from './AuditInspector';
 import { Badge, Button, IconButton, SettingField } from './Primitives';
@@ -33,8 +34,10 @@ export const InspectorDrawer: React.FC = () => {
     openConfirm,
     pushToast,
     setInspectorDirty,
+    settingJump,
   } = useConsole();
 
+  const panel = useRef<HTMLElement>(null);
   const [draftValue, setDraftValue] = useState<unknown>(undefined);
   const [busy, setBusy] = useState(false);
   const prevSettingKeyRef = useRef<string | null>(null);
@@ -153,6 +156,7 @@ export const InspectorDrawer: React.FC = () => {
   useEffect(() => {
     if (inspector?.kind === 'setting') {
       setInspectorDirty(isSettingDirty, {
+        busy,
         hasValidationErrors: Boolean(settingValidationError),
         onSave: isSettingDirty && !settingValidationError ? stableSaveSetting : undefined,
       });
@@ -162,7 +166,15 @@ export const InspectorDrawer: React.FC = () => {
       setInspectorDirty(false);
     }
     return undefined;
-  }, [inspector, isSettingDirty, settingValidationError, setInspectorDirty, stableSaveSetting]);
+  }, [inspector, draftValue, busy, isSettingDirty, settingValidationError, setInspectorDirty, stableSaveSetting]);
+
+  const focused = useRef<typeof settingJump>(null);
+  useEffect(() => {
+    if (!settingJump?.openDrawer || focused.current === settingJump ||
+        rawSettingItem?.key !== settingJump.key || !panel.current) return;
+    focused.current = settingJump;
+    focusSettingEditor(panel.current, rawSettingItem);
+  }, [settingJump, rawSettingItem]);
 
   if (!inspector) return null;
 
@@ -211,6 +223,8 @@ export const InspectorDrawer: React.FC = () => {
 
   return (
     <aside
+      ref={panel}
+      tabIndex={-1}
       aria-label="右侧详情检视抽屉"
       className="fixed inset-y-0 right-0 z-drawer flex w-full max-w-[440px] flex-col border-l border-hairline bg-overlay shadow-overlay"
     >

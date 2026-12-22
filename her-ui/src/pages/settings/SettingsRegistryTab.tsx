@@ -5,6 +5,7 @@ import { EmptyState, SearchInput } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, Select, SettingField, Switch } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatAppliesLabel } from '../../utils/format';
+import { focusSettingEditor } from '../../utils/settingFocus';
 import { settingValuesEqual, useSettingsDrafts } from '../../utils/herHelpers';
 import { groupLabel, indexSettings, settingMatcher } from '../../utils/settingSearch';
 
@@ -16,7 +17,7 @@ function isSettingNonDefault(item: SettingItemView): boolean {
 }
 
 export const SettingsRegistryTab: React.FC = () => {
-  const { settings, settingsAvailable, authLoading, highlightedKey, setInspector } = useConsole();
+  const { settings, settingsAvailable, authLoading, settingJump, setInspector } = useConsole();
 
   const [search, setSearch] = useState('');
   const [selectedGroup, setSelectedGroup] = useState<string>('all');
@@ -47,26 +48,39 @@ export const SettingsRegistryTab: React.FC = () => {
     return Array.from(counts.entries());
   }, [localizedSettings]);
 
-  useEffect(() => {
-    if (!highlightedKey) return;
-    let cancelled = false;
-    void Promise.resolve().then(() => {
-      if (cancelled) return;
-      setSearch('');
-      setSelectedGroup('all');
-      setNonDefaultOnly(false);
-    });
-    const timer = window.setTimeout(() => {
-      const target = rowRefs.current[highlightedKey];
-      if (target) {
-        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  const [seenJump, setSeenJump] = useState<typeof settingJump>(null);
+  const [announcement, setAnnouncement] = useState('');
+  if (settingJump !== seenJump) {
+    setSeenJump(settingJump);
+    const entry = settingJump && index.find(({ item }) => item.key === settingJump.key);
+    if (entry) {
+      const cleared: string[] = [];
+      if (!settingMatcher(index, search)(entry)) {
+        setSearch('');
+        cleared.push('搜索');
       }
-    }, 60);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [highlightedKey]);
+      if (selectedGroup !== 'all' && selectedGroup !== entry.item.group) {
+        setSelectedGroup('all');
+        cleared.push('分组');
+      }
+      if (nonDefaultOnly && !isSettingNonDefault(entry.item)) {
+        setNonDefaultOnly(false);
+        cleared.push('仅看非默认值');
+      }
+      setAnnouncement(`已定位到「${entry.item.label}」${cleared.length ? `，已清除筛选：${cleared.join('、')}` : ''}`);
+    }
+  }
+
+  const revealed = useRef<typeof settingJump>(null);
+  useEffect(() => {
+    if (!settingJump || revealed.current === settingJump) return;
+    const row = rowRefs.current[settingJump.key];
+    const item = settings.find(item => item.key === settingJump.key);
+    if (!row || !item) return;
+    revealed.current = settingJump;
+    if (!settingJump.openDrawer) focusSettingEditor(row, item);
+    row.scrollIntoView?.({ block: 'center' });
+  }, [settingJump, settings]);
 
   const filteredSettings = useMemo(() => {
     const matches = settingMatcher(index, search);
@@ -108,6 +122,9 @@ export const SettingsRegistryTab: React.FC = () => {
 
   return (
     <div className="space-y-4">
+      <div role="status" className="sr-only" aria-atomic="true">
+        {settingJump && <span key={settingJump.id}>{announcement}</span>}
+      </div>
       <Card className="p-4">
         <div className="flex flex-wrap items-center gap-3">
           <div className="min-w-[240px] flex-1">
@@ -173,7 +190,7 @@ export const SettingsRegistryTab: React.FC = () => {
             <div className="grid gap-3 md:grid-cols-2">
               {items.map((item) => {
                 const isModified = isSettingNonDefault(item);
-                const isHighlighted = highlightedKey === item.key;
+                const isHighlighted = settingJump?.key === item.key;
                 const readOnly = item.managedBy === 'consoleAuth';
                 return (
                   <div
@@ -182,6 +199,8 @@ export const SettingsRegistryTab: React.FC = () => {
                       rowRefs.current[item.key] = el;
                     }}
                     data-setting-key={item.key}
+                    tabIndex={-1}
+                    aria-label={item.label}
                     className={`min-w-0 rounded-md border border-hairline bg-subtle/35 p-3 ${
                       isHighlighted ? 'row-flash ring-2 ring-accent-fg' : ''
                     }`}

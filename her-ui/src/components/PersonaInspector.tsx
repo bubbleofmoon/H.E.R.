@@ -304,8 +304,8 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
 
   useEffect(() => {
     dirtyRef.current = isDirty;
-    setInspectorDirty(isDirty, { onSave: isDirty ? stableSave : undefined });
-  }, [isDirty, setInspectorDirty, stableSave]);
+    setInspectorDirty(isDirty, { busy, onSave: isDirty ? stableSave : undefined });
+  }, [isDirty, draft, busy, setInspectorDirty, stableSave]);
 
   const handleApprove = (version: number, alreadyApproved: boolean) => {
     openConfirm({

@@ -1,5 +1,86 @@
 import assert from 'node:assert/strict';
 
+async function verifyDestinations(page) {
+  const mutations = [];
+  const track = request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith('/api/settings') && /^(POST|PUT|DELETE)$/.test(request.method())) {
+      mutations.push(`${request.method()} ${path}`);
+    }
+  };
+  page.on('request', track);
+  const keyA = 'socialV2.tools.sendVoice';
+  const keyB = 'socialV2.voice.enabled';
+  const readOnlyKey = 'console.administratorPassword';
+  const search = page.getByPlaceholder('搜索设置键名、标签、说明或分组…');
+  const palette = page.getByRole('combobox', { name: '全局命令搜索' });
+  const drawer = page.getByRole('complementary', { name: '右侧详情检视抽屉' });
+  const row = key => page.locator(`main [data-setting-key="${key}"]`);
+  const switchFor = key => row(key).getByRole('switch');
+  const drawerKey = key => drawer.getByText(key, { exact: true }).first();
+  const discard = page.getByRole('dialog')
+    .filter({ has: page.getByRole('button', { name: '放弃并定位' }) });
+  const drawerSwitchFocused = () => page.waitForFunction(() => {
+    const active = document.activeElement;
+    return active?.getAttribute('role') === 'switch' && !!active.closest('aside, [role="complementary"]');
+  });
+  const jump = async key => {
+    await page.keyboard.press('Control+k');
+    await palette.fill(key);
+    await page.waitForFunction(key => {
+      const input = document.activeElement;
+      const option = document.getElementById(input?.getAttribute('aria-activedescendant') ?? '');
+      return option?.dataset.settingKey === key;
+    }, key);
+    await palette.press('Enter');
+    await palette.waitFor({ state: 'hidden' });
+  };
+  try {
+    await page.locator('main [data-setting-key]').first().waitFor({ state: 'visible' });
+    const switchB = switchFor(keyB);
+    assert.deepEqual([await switchFor(keyA).count(), await switchB.count()], [1, 1], 'both switches required');
+    const initialB = await switchB.isChecked();
+    await switchB.click();
+    assert.equal(await switchB.isChecked(), !initialB, 'switch must toggle');
+    await search.fill(keyB);
+    await row(keyA).waitFor({ state: 'hidden' });
+    await jump(keyA);
+    await drawerKey(keyA).waitFor({ state: 'visible' });
+    assert.equal(await switchB.isChecked(), !initialB, 'registry draft must survive jump');
+    const drawerSwitch = drawer.getByRole('switch');
+    await drawerSwitchFocused();
+    await jump(keyA);
+    assert.equal(await discard.count(), 0, 'same-key jump must not prompt');
+    await drawerSwitchFocused();
+    const dirtyState = !(await drawerSwitch.isChecked());
+    await drawerSwitch.click();
+    assert.equal(await drawerSwitch.isChecked(), dirtyState, 'drawer switch must become dirty');
+    await jump(keyB);
+    await discard.first().waitFor({ state: 'visible' });
+    assert.equal(await discard.count(), 1, 'exactly one discard dialog expected');
+    assert.match(await discard.innerText(), /抽屉草稿/);
+    await page.keyboard.press('Escape');
+    await discard.first().waitFor({ state: 'hidden' });
+    assert.ok(await drawerKey(keyA).isVisible(), 'Esc must keep original drawer');
+    assert.equal(await drawerSwitch.isChecked(), dirtyState, 'Esc must leave draft untouched');
+    await jump(keyB);
+    await discard.first().waitFor({ state: 'visible' });
+    await discard.getByRole('button', { name: '放弃并定位' }).click();
+    await discard.first().waitFor({ state: 'hidden' });
+    await drawerKey(keyB).waitFor({ state: 'visible' });
+    await jump(readOnlyKey);
+    await drawerKey(readOnlyKey).waitFor({ state: 'visible' });
+    await page.waitForFunction(() => document.activeElement?.matches('aside[aria-label="右侧详情检视抽屉"]'));
+    await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+    assert.equal(await switchB.isChecked(), !initialB, 'registry draft must survive drawer discard');
+    await switchB.click();
+    assert.equal(await switchB.isChecked(), initialB);
+    assert.deepEqual(mutations, [], 'location must not mutate settings');
+  } finally {
+    page.off('request', track);
+  }
+}
+
 // Run in the built Chromium console and the hosted WebView2 fixture.
 export async function verifyPalette(page, fixture, allowHttpErrors) {
   const { settings } = await fixture.api('/api/settings');
@@ -49,6 +130,7 @@ export async function verifyPalette(page, fixture, allowHttpErrors) {
   const drawer = page.getByRole('complementary', { name: '右侧详情检视抽屉' });
   await drawer.getByText(target.key, { exact: true }).first().waitFor({ state: 'visible' });
   await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+  await verifyDestinations(page);
 
   await page.keyboard.press('Control+k');
   await input.fill(target.key);
