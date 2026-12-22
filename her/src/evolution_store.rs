@@ -2018,6 +2018,14 @@ fn prune_suggestions_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
 }
 
 pub(crate) fn load_persona_suggestions_doc(context: &RuntimeContext) -> Result<Value, Failure> {
+    read_persona_suggestions(context, |_, _| Ok(()))
+}
+
+/// Project console eligibility against the same read snapshot as the suggestion.
+pub(crate) fn read_persona_suggestions(
+    context: &RuntimeContext,
+    project: impl Fn(&Transaction<'_>, &mut Value) -> Result<(), Failure>,
+) -> Result<Value, Failure> {
     with_read_at_root(
         context.runtime_root(),
         || {
@@ -2029,6 +2037,7 @@ pub(crate) fn load_persona_suggestions_doc(context: &RuntimeContext) -> Result<V
             })
         },
         |conn| {
+            let conn = conn.unchecked_transaction().map_err(|e| db_err(503, STORAGE_ERROR, e))?;
             let next_id: u64 = conn
                 .query_row(
                     "SELECT value FROM evolution_meta WHERE key=?1",
@@ -2051,8 +2060,9 @@ pub(crate) fn load_persona_suggestions_doc(context: &RuntimeContext) -> Result<V
                 .map_err(|_| fail(503, DAMAGED_ERROR))?;
             let mut suggestions = Vec::with_capacity(raw_list.len());
             for raw in raw_list {
-                let parsed: Value =
+                let mut parsed: Value =
                     serde_json::from_str(&raw).map_err(|_| fail(503, DAMAGED_ERROR))?;
+                project(&conn, &mut parsed)?;
                 suggestions.push(parsed);
             }
 
