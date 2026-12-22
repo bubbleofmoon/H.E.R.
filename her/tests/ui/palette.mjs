@@ -1,5 +1,19 @@
 import assert from 'node:assert/strict';
 
+async function compose(input, keys, check) {
+  const composition = type => input.evaluate((el, event) =>
+    el.dispatchEvent(new CompositionEvent(event, { bubbles: true, data: '工具' })), type);
+  await composition('compositionstart');
+  for (const key of keys) {
+    const allowed = await input.evaluate((el, key) => el.dispatchEvent(new KeyboardEvent('keydown', {
+      key, bubbles: true, cancelable: true, ctrlKey: key === 's' || key === 'k',
+    })), key);
+    assert.equal(allowed, true, `candidate key intercepted by app: ${key}`);
+    await check();
+  }
+  await composition('compositionend');
+}
+
 async function verifyDestinations(page) {
   const mutations = [];
   const track = request => {
@@ -54,6 +68,13 @@ async function verifyDestinations(page) {
     await drawerSwitchFocused();
     const dirtyState = !(await drawerSwitch.isChecked());
     await drawerSwitch.click();
+    await search.focus();
+    await compose(search, ['Escape', 's', 'k'], async () => {
+      assert.equal(await discard.count(), 0);
+      assert.equal(await palette.count(), 0);
+      assert.equal(await drawerSwitch.isChecked(), dirtyState);
+      assert.deepEqual(mutations, []);
+    });
     assert.equal(await drawerSwitch.isChecked(), dirtyState, 'drawer switch must become dirty');
     await jump(keyB);
     await discard.first().waitFor({ state: 'visible' });
@@ -68,6 +89,7 @@ async function verifyDestinations(page) {
     await discard.getByRole('button', { name: '放弃并定位' }).click();
     await discard.first().waitFor({ state: 'hidden' });
     await drawerKey(keyB).waitFor({ state: 'visible' });
+    await drawerSwitchFocused();
     await jump(readOnlyKey);
     await drawerKey(readOnlyKey).waitFor({ state: 'visible' });
     await page.waitForFunction(() => document.activeElement?.matches('aside[aria-label="右侧详情检视抽屉"]'));
@@ -98,18 +120,11 @@ export async function verifyPalette(page, fixture, allowHttpErrors) {
   const active = () => input.getAttribute('aria-activedescendant');
   const first = await active();
   assert.equal(first, entries[0].id);
-  await input.evaluate(el => {
-    const compose = type => el.dispatchEvent(new CompositionEvent(type, { bubbles: true, data: '工具' }));
-    compose('compositionstart');
-    for (const key of ['ArrowDown', 'ArrowUp', 'Enter', 'Escape', 's', 'k']) {
-      el.dispatchEvent(new KeyboardEvent('keydown', {
-        key, bubbles: true, cancelable: true, ctrlKey: key === 's' || key === 'k',
-      }));
-    }
-    compose('compositionend');
+  await compose(input, ['ArrowDown', 'ArrowUp', 'Enter', 'Escape', 's', 'k'], async () => {
+    assert.equal(await input.isVisible(), true);
+    assert.equal(await active(), first);
+    assert.equal(page.url(), start);
   });
-  assert.equal(await active(), first);
-  assert.equal(page.url(), start);
 
   const last = entries.findLastIndex(item => item.key);
   for (let i = 1; i <= last; i++) {

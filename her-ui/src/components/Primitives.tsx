@@ -391,7 +391,7 @@ export const SettingField: React.FC<{
               className="space-y-2"
               aria-describedby={validationError ? errorId : undefined}
             >
-              <div className="space-y-1.5" role="list" aria-label={`${setting.label} 优先级列表`}>
+              <div className="space-y-1.5" role="list" tabIndex={-1} aria-label={`${setting.label} 优先级列表`}>
                 {currentItems.map((opt, idx) => (
                   <div
                     key={opt}

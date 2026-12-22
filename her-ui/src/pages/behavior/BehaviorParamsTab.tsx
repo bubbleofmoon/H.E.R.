@@ -22,7 +22,7 @@ import {
   Switch,
   TextInput,
 } from '../../components/Primitives';
-import { useConsole } from '../../stores/consoleStore';
+import { useConsole, usePageEditor } from '../../stores/consoleStore';
 import { formatAppliesLabel, formatErrorMessage } from '../../utils/format';
 import {
   ExtraDirtySource,
@@ -52,6 +52,7 @@ export const BehaviorParamsTab: React.FC = () => {
   const [savingMode, setSavingMode] = useState(false);
   const [togglingRoleMode, setTogglingRoleMode] = useState(false);
   const [togglingActivity, setTogglingActivity] = useState(false);
+  usePageEditor(savingMode || togglingRoleMode || togglingActivity);
 
   const [toolSearch, setToolSearch] = useState('');
   const [toolFilter, setToolFilter] = useState<'all' | 'on' | 'off' | 'modified'>('all');
@@ -196,6 +197,7 @@ export const BehaviorParamsTab: React.FC = () => {
 
   const { drafts, setDraft, handleReset } = useSettingsDrafts(behaviorSettings, '行为参数', {
     extraDirty: extraModeDirty,
+    checkLiveBaseline: true,
   });
 
   const wakeAndReplySettings = useMemo(

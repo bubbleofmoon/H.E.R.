@@ -28,6 +28,7 @@ export const InspectorDrawer: React.FC = () => {
     setInspector,
     navigate,
     settings,
+    settingsAvailable,
     conversations,
     saveSetting,
     resetSetting,
@@ -38,7 +39,8 @@ export const InspectorDrawer: React.FC = () => {
   } = useConsole();
 
   const panel = useRef<HTMLElement>(null);
-  const [draftValue, setDraftValue] = useState<unknown>(undefined);
+  const [draft, setDraft] = useState<{ key: string; value: unknown }>();
+  const draftValue = inspector?.kind === 'setting' && draft?.key === inspector.key ? draft.value : undefined;
   const [busy, setBusy] = useState(false);
   const prevSettingKeyRef = useRef<string | null>(null);
   const draftRevRef = useRef(0);
@@ -51,16 +53,17 @@ export const InspectorDrawer: React.FC = () => {
       : null;
   const settingItem = rawSettingItem ? localizeSettingItem(rawSettingItem) : null;
 
-  const isSettingDirty = settingItem !== null && isSettingDraftDirty(settingItem, draftValue);
-  const settingValidationError =
-    settingItem && isSettingDirty ? validateSettingDraft(settingItem, draftValue) : null;
+  const isSettingDirty = settingItem ? isSettingDraftDirty(settingItem, draftValue) : draftValue !== undefined;
+  const settingValidationError = isSettingDirty && (!settingsAvailable || !settingItem)
+    ? '设置暂不可用，已保留草稿。'
+    : settingItem && isSettingDirty ? validateSettingDraft(settingItem, draftValue) : null;
 
   useEffect(() => {
     if (inspector?.kind !== 'setting') {
       if (prevSettingKeyRef.current !== null) {
         prevSettingKeyRef.current = null;
         draftRevRef.current += 1;
-        setDraftValue(undefined);
+        setDraft(undefined);
       }
       return;
     }
@@ -69,12 +72,13 @@ export const InspectorDrawer: React.FC = () => {
       draftBaselineRef.current = null;
       draftEndpointRef.current = undefined;
       draftRevRef.current += 1;
-      setDraftValue(undefined);
+      setDraft(undefined);
     }
   }, [inspector]);
 
   const handleDraftChange = (next: unknown) => {
-    if (settingItem && isSettingDraftDirty(settingItem, next)) {
+    if (!settingItem) return;
+    if (isSettingDraftDirty(settingItem, next)) {
       if (!draftBaselineRef.current) {
         draftBaselineRef.current = settingItem;
         if (MODEL_CREDENTIAL_KEYS.has(settingItem.key)) {
@@ -86,7 +90,7 @@ export const InspectorDrawer: React.FC = () => {
       draftEndpointRef.current = undefined;
     }
     draftRevRef.current += 1;
-    setDraftValue(next);
+    setDraft({ key: settingItem.key, value: next });
   };
 
   const handleSaveSetting = async () => {
@@ -125,7 +129,7 @@ export const InspectorDrawer: React.FC = () => {
         if (draftRevRef.current === saveRev) {
           draftBaselineRef.current = null;
           draftEndpointRef.current = undefined;
-          setDraftValue(undefined);
+          setDraft(undefined);
         }
       } catch (err) {
         if (confirm) {
@@ -196,7 +200,7 @@ export const InspectorDrawer: React.FC = () => {
         if (draftRevRef.current === resetRev) {
           draftBaselineRef.current = null;
           draftEndpointRef.current = undefined;
-          setDraftValue(undefined);
+          setDraft(undefined);
         }
       } catch (err) {
         if (confirm) {
@@ -304,7 +308,7 @@ export const InspectorDrawer: React.FC = () => {
                   <SettingField
                     setting={settingItem}
                     draftValue={draftValue}
-                    disabled={busy}
+                    disabled={busy || !settingsAvailable}
                     onDraftChange={handleDraftChange}
                     onReset={() => void handleResetSetting()}
                   />
@@ -338,7 +342,9 @@ export const InspectorDrawer: React.FC = () => {
                       disabled={!isSettingDirty || busy}
                       onClick={() => {
                         draftRevRef.current += 1;
-                        setDraftValue(undefined);
+                        draftBaselineRef.current = null;
+                        draftEndpointRef.current = undefined;
+                        setDraft(undefined);
                       }}
                     >
                       放弃

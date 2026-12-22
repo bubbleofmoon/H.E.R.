@@ -5,7 +5,7 @@ export function focusSettingEditor(root: HTMLElement, item: SettingItemView) {
     item.kind.type === 'password' || item.kind.type === 'password list';
   const editor = !protectedValue && root.querySelector<HTMLElement>(
     'input:not(:disabled):not([type="password"]):not([type="hidden"]), ' +
-    'textarea:not(:disabled), select:not(:disabled), [role="switch"]:not(:disabled)',
+    'textarea:not(:disabled), select:not(:disabled), [role="switch"]:not(:disabled), [role="list"][tabindex]',
   );
   (editor || root).focus({ preventScroll: true });
 }

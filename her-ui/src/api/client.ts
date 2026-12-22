@@ -313,7 +313,7 @@ export async function fetchSettingsList(): Promise<SettingsResponse> {
   return {
     ...result,
     settings: result.settings.filter(({ key, scope }) =>
-      (scope === undefined || scope === 'global') && !isRetiredModelSetting(key),
+      scope === 'global' && !isRetiredModelSetting(key),
     ),
   };
 }

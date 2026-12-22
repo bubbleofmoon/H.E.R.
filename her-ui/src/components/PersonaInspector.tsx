@@ -304,8 +304,9 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
 
   useEffect(() => {
     dirtyRef.current = isDirty;
-    setInspectorDirty(isDirty, { busy, onSave: isDirty ? stableSave : undefined });
-  }, [isDirty, draft, busy, setInspectorDirty, stableSave]);
+    const pending = Boolean(aliasInput) || (dupName !== null && dupName !== `${savedDraft?.name.trim()} 副本`);
+    setInspectorDirty(isDirty || pending, { busy, onSave: isDirty ? stableSave : undefined });
+  }, [isDirty, draft, aliasInput, dupName, savedDraft?.name, busy, setInspectorDirty, stableSave]);
 
   const handleApprove = (version: number, alreadyApproved: boolean) => {
     openConfirm({

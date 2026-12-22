@@ -156,7 +156,7 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
         return Response.json({
           ok: true,
           settings: [{
-            key, label: '批处理窗口', hint: '', group: 'wake', applies: 'next wake',
+            key, label: '批处理窗口', hint: '', scope: 'global', group: 'wake', applies: 'next wake',
             value, default: 8000, kind: { type: 'integer', min: 1000, max: 120_000 },
           }],
         });
@@ -192,7 +192,7 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       if (input === '/api/auth/status') return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
       if (input === '/api/settings') return Response.json({ ok: true, settings: [{
-        key, label: '批处理窗口', hint: '', group: 'wake', applies: 'next wake',
+        key, label: '批处理窗口', hint: '', scope: 'global', group: 'wake', applies: 'next wake',
         editRevision: revision, value: 8000, kind: { type: 'integer', min: 1000, max: 120_000 },
       }] });
       if (init?.method === 'POST') {
@@ -228,7 +228,7 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
                 key: 'reply.cooldownSeconds',
                 label: '冷却秒数',
                 hint: '冷却时间',
-                group: 'reply',
+                scope: 'global', group: 'reply',
                 applies: 'immediate',
                 value: 10,
                 kind: { type: 'integer', min: 0, max: 60 },
@@ -301,7 +301,7 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
                 key: 'reply.cooldownSeconds',
                 label: '冷却秒数',
                 hint: '冷却时间',
-                group: 'reply',
+                scope: 'global', group: 'reply',
                 applies: 'immediate',
                 value: 10,
                 default: 10,
@@ -565,7 +565,7 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
                   key: 'ownerQQ',
                   label: '主人 QQ',
                   hint: '所有者 QQ 号',
-                  group: 'security',
+                  scope: 'global', group: 'security',
                   applies: 'immediate',
                   confirm: true,
                   value: 10001,

@@ -39,6 +39,8 @@ const CommandPaletteDialog: React.FC = () => {
     settings,
     settingsAvailable,
     authLoading,
+    authStatus,
+    refreshAuthAndShell,
     jumpToSetting,
     conversations,
     setInspector,
@@ -123,8 +125,9 @@ const CommandPaletteDialog: React.FC = () => {
         subtitle: '拉取最新心跳、待处理队列与设置列表',
         searchBlob: '刷新 状态 refresh sx',
         onSelect: () => {
-          void refreshLiveData();
-          pushToast('已刷新运行状态', 'info');
+          if (authStatus?.authenticated) void refreshLiveData();
+          else void refreshAuthAndShell();
+          pushToast('正在刷新运行状态', 'info');
         },
       },
     ];
@@ -135,6 +138,8 @@ const CommandPaletteDialog: React.FC = () => {
     jumpToSetting,
     navigate,
     pushToast,
+    authStatus,
+    refreshAuthAndShell,
     refreshLiveData,
     setInspector,
     index,

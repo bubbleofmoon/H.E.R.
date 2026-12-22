@@ -65,7 +65,13 @@ interface SettingJump {
   openDrawer: boolean;
 }
 
+interface PageEditor {
+  busy: boolean;
+  label?: string;
+}
+
 export interface DirtyEntry {
+  revision?: number | object;
   count: number;
   label: string;
   hasValidationErrors?: boolean;
@@ -131,6 +137,7 @@ interface ConsoleContextValue {
   openConfirm: (req: ConfirmRequest) => void;
   closeConfirm: () => void;
   dirtyEntry: DirtyEntry | null;
+  registerEditor: (editor: PageEditor) => () => void;
   savingPage: boolean;
   saveDirtyPage: () => Promise<void>;
   setDirtyEntry: (entry: DirtyEntry | null) => void;
@@ -233,6 +240,16 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
   const [dirtyEntry, setDirtyEntry] = useState<DirtyEntry | null>(null);
   const dirtyEntryRef = useRef<DirtyEntry | null>(null);
+  const editorsRef = useRef(new Set<PageEditor>());
+  const editorEpoch = useRef(0);
+  const registerEditor = useCallback((editor: PageEditor) => {
+    editorsRef.current.add(editor);
+    editorEpoch.current++;
+    return () => {
+      editorsRef.current.delete(editor);
+      editorEpoch.current++;
+    };
+  }, []);
   const savingPageRef = useRef(false);
   const [savingPage, setSavingPage] = useState(false);
   const saveDirtyPage = useCallback(async () => {
@@ -468,9 +485,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     settingsRef.current = checkedSettings ? { seq, items: settingsRes.value.settings } : null;
     setSettingsAvailable(checkedSettings);
     setSettingsSearchPolicy(checkedSettings ? settingsRes.value.searchPolicy ?? null : null);
-    if (settingsRes.status === 'fulfilled') {
-      setSettings(Array.isArray(settingsRes.value.settings) ? settingsRes.value.settings : []);
-    }
+    if (checkedSettings) setSettings(settingsRes.value.settings);
 
     if (statesRes.status === 'fulfilled') {
       const raw = statesRes.value;
@@ -928,7 +943,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const currentTarget = () => {
         const snapshot = settingsRef.current;
         if (!snapshot || snapshot.seq !== liveSeqRef.current || signingOutRef.current ||
-            savingPageRef.current || inspectorBusyRef.current || isSettingWriteLocked(key)) return;
+            savingPageRef.current || inspectorBusyRef.current || isSettingWriteLocked(key) ||
+            Array.from(editorsRef.current).some(editor => editor.busy)) return;
         // fetchSettingsList has already excluded retired and non-global entries.
         const matches = snapshot.items.filter(item => item.key === key);
         return matches.length === 1 ? matches[0] : undefined;
@@ -944,6 +960,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const page = pageRef.current;
       const tab = activeTabsRef.current[page];
       const dirty = dirtyEntryRef.current;
+      const epoch = editorEpoch.current;
+      const localDrafts = Array.from(editorsRef.current, editor => editor.label).filter(Boolean);
       const drawer = inspectorRef.current;
       const revision = inspectorRevisionRef.current;
       const keepDrawer = openDrawer && drawer?.kind === 'setting' && drawer.key === key;
@@ -963,9 +981,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setSettingJump({ key, openDrawer, id: intent });
         setPaletteOpen(false);
       };
-      if (!discardPage && !discardDrawer) return locate();
+      if (!discardPage && !discardDrawer && !localDrafts.length) return locate();
 
-      const editors = [discardPage && (dirty.label || '页面草稿'), discardDrawer && '抽屉草稿'];
+      const editors = [...localDrafts, discardPage && (dirty.label || '页面草稿'), discardDrawer && '抽屉草稿'];
       const request: ConfirmRequest = {
         title: '放弃未保存的更改？',
         description: `定位到 ${key} 将放弃${editors.filter(Boolean).join('和')}。`,
@@ -979,7 +997,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
               latest.kind.type !== target.kind.type || latest.managedBy !== target.managedBy ||
               authSeqRef.current !== auth || navigationSeqRef.current !== nav ||
               pageRef.current !== page || activeTabsRef.current[page] !== tab ||
-              dirtyEntryRef.current !== dirty || inspectorRef.current !== drawer ||
+              editorEpoch.current !== epoch || inspectorRef.current !== drawer ||
+              (dirtyEntryRef.current?.revision ?? dirtyEntryRef.current) !== (dirty?.revision ?? dirty) ||
+              dirtyEntryRef.current?.count !== dirty?.count ||
               inspectorRevisionRef.current !== revision) {
             unavailable();
             return;
@@ -1062,7 +1082,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         qqLoginState,
         triggerQqLoginWindow,
         settings,
-        settingsAvailable,
+        settingsAvailable: settingsAvailable && isAuthenticated,
         settingsSearchPolicy,
         settingsMutationSeq,
         conversations,
@@ -1080,6 +1100,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         savingPage,
         saveDirtyPage,
         setDirtyEntry,
+        registerEditor,
       }}
     >
       {children}
@@ -1093,4 +1114,12 @@ export function useConsole(): ConsoleContextValue {
     throw new Error('useConsole must be used inside ConsoleProvider');
   }
   return ctx;
+}
+
+// Page-local forms can have drafts or in-flight work even without a sticky save bar.
+export function usePageEditor(busy: boolean, draft: { label: string } | null = null) {
+  const { registerEditor } = useConsole();
+  useLayoutEffect(() => {
+    if (busy || draft) return registerEditor({ busy, label: draft?.label });
+  }, [busy, draft, registerEditor]);
 }

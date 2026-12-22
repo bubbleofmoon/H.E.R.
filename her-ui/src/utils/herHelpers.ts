@@ -1,6 +1,6 @@
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiRequestError, fetchSettingsList, isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
-import { useConsole } from '../stores/consoleStore';
+import { useConsole, usePageEditor } from '../stores/consoleStore';
 import { formatErrorMessage } from './format';
 import {
   containsRedactedMarker,
@@ -149,6 +149,7 @@ export function isSettingDraftDirty(item: SettingItemView, draftValue: unknown):
 export interface ExtraDirtySource {
   count: number;
   label: string;
+  editIdentity?: object;
   hasValidationErrors?: boolean;
   prepareSave?: () => ((resolvedEndpoint?: string | null) => Promise<void>) | null;
   onSave: (resolvedEndpoint?: string | null) => Promise<void>;
@@ -268,10 +269,11 @@ export function useSettingsDrafts(
     checkLiveBaseline?: boolean;
   } = {},
 ) {
-  const { resetSetting, openConfirm, pushToast, refreshLiveData, setDirtyEntry } = useConsole();
+  const { resetSetting, openConfirm, pushToast, refreshLiveData, setDirtyEntry, settingsAvailable } = useConsole();
   const [drafts, setDrafts] = useState<Record<string, unknown>>({});
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
+  usePageEditor(saving);
   const mountedRef = useRef(true);
   const itemsRef = useRef(items);
   const activeEndpointRef = useRef(options.activeEndpoint);
@@ -281,6 +283,11 @@ export function useSettingsDrafts(
   const checkLiveBaseline = options.checkLiveBaseline === true;
   const manageDirtyBar = options.manageDirtyBar !== false;
   const extraDirty = options.extraDirty ?? null;
+  const extraIdentity = extraDirty?.editIdentity ?? extraDirty;
+  const revision = useRef(0);
+  useLayoutEffect(() => {
+    revision.current++;
+  }, [drafts, extraIdentity]);
   const onSettledRef = useRef(options.onSettled);
 
   // An edit can arrive as soon as a newly loaded control is visible.
@@ -305,7 +312,7 @@ export function useSettingsDrafts(
       Object.entries(drafts)
         .filter(([key, val]) => {
           const item = items.find((s) => s.key === key);
-          return item ? isSettingDraftDirty(item, val) : false;
+          return !item || isSettingDraftDirty(item, val);
         })
         .map(([key]) => key),
     [drafts, items],
@@ -315,7 +322,10 @@ export function useSettingsDrafts(
     const errors: Record<string, string> = {};
     for (const key of dirtyKeys) {
       const item = items.find((s) => s.key === key);
-      if (!item) continue;
+      if (!item) {
+        errors[key] = '设置暂不可用，草稿已保留。';
+        continue;
+      }
       const err = validateSettingDraft(item, drafts[key]);
       if (err) {
         errors[key] = err;
@@ -324,7 +334,8 @@ export function useSettingsDrafts(
     return errors;
   }, [dirtyKeys, drafts, items]);
 
-  const hasValidationErrors = Object.keys(validationErrors).length > 0;
+  const hasValidationErrors = Object.keys(validationErrors).length > 0 ||
+    (checkLiveBaseline && dirtyKeys.length > 0 && !settingsAvailable);
 
   const setDraft = useCallback((key: string, value: unknown) => {
     const item = itemsRef.current.find((setting) => setting.key === key);
@@ -691,6 +702,7 @@ export function useSettingsDrafts(
             : extraDirty?.label || `有 ${totalCount} 项未保存更改`;
       setDirtyEntry({
         count: totalCount,
+        revision: revision.current,
         label,
         hasValidationErrors: hasValidationErrors || Boolean(extraDirty?.hasValidationErrors),
         onSave: async () => {

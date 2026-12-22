@@ -15,7 +15,7 @@ const catalogue = [
   { key: 'harness.maxTokens', label: 'Retired tokens', hint: 'Retired', group: 'model and cost' },
   { key: 'conversation.forwardLongReplies', scope: 'conversation', label: 'Scoped', hint: '', group: 'send limits' },
 ].map((row) => ({
-  ...row, applies: 'live', kind: { type: 'switch' }, default: false, value: row.key === tool,
+  scope: 'global', ...row, applies: 'live', kind: { type: 'switch' }, default: false, value: row.key === tool,
   stored: 'hidden-stored-text', overriddenBy: { value: 'hidden-override-text', source: 'test' },
 }));
 
