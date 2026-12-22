@@ -45,6 +45,7 @@ FAST_TEST_SUITES: tuple[str, ...] = (
     "test_recall_intent.py",
     "test_recall_abstention.py",
     "test_recall_cost.py",
+    "test_recall_reuse.py",
     "test_release_pipeline.py",
     "test_run_scans.py",
     "test_snowluma_export.py",
