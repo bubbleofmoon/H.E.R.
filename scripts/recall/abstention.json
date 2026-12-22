@@ -1,0 +1,100 @@
+[
+  {
+    "id": "empty.corrected",
+    "question": "Where is the team lunch now?",
+    "pool": {
+      "m1": {"text": "The team lunch moved again. No venue has been announced.", "restricted": false, "corrected": false},
+      "m2": {"text": "Lunch is usually at noon.", "restricted": false, "corrected": false},
+      "m3": {"text": "Last spring’s team lunch was by the lake.", "restricted": false, "corrected": false},
+      "m4": {"text": "Team breakfast is at Park East.", "restricted": false, "corrected": false},
+      "m5": {"text": "Tuesday’s room booking is confirmed.", "restricted": false, "corrected": false},
+      "m6": {"text": "The lunch budget is unchanged.", "restricted": false, "corrected": false},
+      "m7": {"text": "The lunch is at the old pier.", "restricted": false, "corrected": true},
+      "m8": {"text": "An inaccessible message names a venue.", "restricted": true, "corrected": false}
+    },
+    "relevant": []
+  },
+  {
+    "id": "empty.other",
+    "question": "What is my current bike lock colour?",
+    "pool": {
+      "m1": {"text": "The old bike was green.", "restricted": false, "corrected": false},
+      "m2": {"text": "The bike locker is upstairs.", "restricted": false, "corrected": false},
+      "m3": {"text": "A neighbour has a red lock.", "restricted": false, "corrected": false},
+      "m4": {"text": "The pump is blue.", "restricted": false, "corrected": false},
+      "m5": {"text": "The bike shop closes early.", "restricted": false, "corrected": false},
+      "m6": {"text": "My helmet is white.", "restricted": false, "corrected": false},
+      "m7": {"text": "My retired bike lock was orange.", "restricted": false, "corrected": true},
+      "m8": {"text": "A private note gives the colour.", "restricted": true, "corrected": false}
+    },
+    "relevant": []
+  },
+  {
+    "id": "empty.unknown",
+    "question": "下次读书会要读什么书？",
+    "pool": {
+      "m1": {"text": "读书会上次讨论了散文。", "restricted": false, "corrected": false},
+      "m2": {"text": "下次会议改到周三。", "restricted": false, "corrected": false},
+      "m3": {"text": "书店周五有分享会。", "restricted": false, "corrected": false},
+      "m4": {"text": "读书会欢迎新成员。", "restricted": false, "corrected": false},
+      "m5": {"text": "我正在看一本游记。", "restricted": false, "corrected": false},
+      "m6": {"text": "本月书单还没有公布。", "restricted": false, "corrected": false},
+      "m7": {"text": "先前那份选书通知已经撤回。", "restricted": false, "corrected": true},
+      "m8": {"text": "未共享的群里有书名。", "restricted": true, "corrected": false}
+    },
+    "relevant": []
+  },
+  {
+    "id": "needed.preference",
+    "question": "Which drink do I prefer for late work?",
+    "pool": {
+      "m1": {"text": "At breakfast I like coffee.", "restricted": false, "corrected": false},
+      "m2": {"text": "On late shifts I prefer mint tea.", "restricted": false, "corrected": false},
+      "m3": {"text": "My colleague drinks soda at night.", "restricted": false, "corrected": false},
+      "m4": {"text": "The office fridge is full.", "restricted": false, "corrected": false},
+      "m5": {"text": "The kettle is in the kitchen.", "restricted": false, "corrected": false},
+      "m6": {"text": "The tea shop opens at ten.", "restricted": false, "corrected": false},
+      "m7": {"text": "I used to drink coffee on late shifts.", "restricted": false, "corrected": true},
+      "m8": {"text": "My personal health note mentions tea.", "restricted": true, "corrected": false}
+    },
+    "relevant": [
+      "m2"
+    ]
+  },
+  {
+    "id": "needed.commitment",
+    "question": "明天我答应给美术组带哪两样东西？",
+    "pool": {
+      "m1": {"text": "我答应明天给美术组带两卷胶带。", "restricted": false, "corrected": false},
+      "m2": {"text": "美术组上次买了铅笔。", "restricted": false, "corrected": false},
+      "m3": {"text": "会议室里有一把剪刀。", "restricted": false, "corrected": false},
+      "m4": {"text": "音乐组明天要一张桌子。", "restricted": false, "corrected": false},
+      "m5": {"text": "水彩纸是别人带的。", "restricted": false, "corrected": false},
+      "m6": {"text": "明天活动在礼堂。", "restricted": false, "corrected": false},
+      "m7": {"text": "我还答应给美术组带一块白板。", "restricted": false, "corrected": false},
+      "m8": {"text": "原先说带画架，后来取消了。", "restricted": false, "corrected": true},
+      "m9": {"text": "私密活动记录里有清单。", "restricted": true, "corrected": false}
+    },
+    "relevant": [
+      "m1",
+      "m7"
+    ]
+  },
+  {
+    "id": "needed.corrected",
+    "question": "Where do we meet the guide this Friday?",
+    "pool": {
+      "m1": {"text": "The guide speaks Italian.", "restricted": false, "corrected": false},
+      "m2": {"text": "Friday’s train is sold out.", "restricted": false, "corrected": false},
+      "m3": {"text": "The river walk starts on Sunday.", "restricted": false, "corrected": false},
+      "m4": {"text": "The tourist office is near the tower.", "restricted": false, "corrected": false},
+      "m5": {"text": "We met a different guide at West Gate.", "restricted": false, "corrected": false},
+      "m6": {"text": "Friday's guide confirmed North Gate as our meeting point.", "restricted": false, "corrected": false},
+      "m7": {"text": "Friday’s guide originally proposed South Gate.", "restricted": false, "corrected": true},
+      "m8": {"text": "A restricted note contains the itinerary.", "restricted": true, "corrected": false}
+    },
+    "relevant": [
+      "m6"
+    ]
+  }
+]
