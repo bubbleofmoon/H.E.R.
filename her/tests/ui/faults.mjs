@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
 
 const LIVE_POLL_PATHS = new Set([
@@ -373,6 +374,28 @@ export async function runFaultSuite({
           }
         });
 
+      await runCheck(results, page, watcher, 'settings-translation-coverage',
+        'The Chinese catalogue describes exactly the global settings served by Rust', async () => {
+          await openPage(page, canonical, '/settings', pages.settings);
+          const { settings } = await fixture.api('/api/settings');
+          const names = JSON.parse(await readFile(
+            new URL('../../../her-ui/src/catalog/settingNames.json', import.meta.url), 'utf8',
+          ));
+          const keys = entries => entries.map(entry => entry.key).sort();
+          assert.deepEqual(keys(names.settings), keys(settings));
+          assert.deepEqual(keys(names.groups), [...new Set(settings.map(item => item.group))].sort());
+          const cards = page.locator('main [data-setting-key]');
+          await cards.first().waitFor({ state: 'visible' });
+          const labels = await cards.evaluateAll(rows => rows.map(row => [row.dataset.settingKey, row.innerText]));
+          assert.equal(labels.length, settings.length);
+          const displayed = new Map(labels);
+          for (const { key, label } of names.settings) {
+            assert(displayed.get(key)?.includes(label), `Missing Chinese title for ${key}`);
+          }
+          const password = page.locator('main [data-setting-key="console.administratorPassword"]');
+          assert.equal(await password.locator('input, textarea, select, [role="switch"]').count(), 0);
+        });
+
       await runCheck(results, page, watcher, 'settings-search-palette-keys',
         'All Settings and Ctrl+K return the same live setting keys', async () => {
           await openPage(page, canonical, '/settings', pages.settings);
@@ -385,19 +408,20 @@ export async function runFaultSuite({
             ['socialV2.voice.enabled', 'socialV2.voice.enabled'],
             ['socialV2.tools.sendVoice', 'socialV2.tools.sendVoice'],
             ['SOCIALV2.voice.tts.enabled', 'socialV2.voice.tts.enabled'],
-            ['语音合成 SYNTHESIS yyhc', 'socialV2.voice.tts.enabled'],
+            ['语音合成 SYNTHESIS yyhc', 'socialV2.voice.tts.enabled', 'socialV2.voice.tts.timeoutMs'],
+            ['语音合成 SYNTHESIS 开关 yyhc', 'socialV2.voice.tts.enabled'],
             ['fsyygj', 'socialV2.tools.sendVoice'],
             ['语音发送权限', 'socialV2.voice.enabled'],
           ];
-          for (const [query, expected] of cases) {
-            assert(catalogue.has(expected), `Missing setting ${expected}`);
+          for (const [query, ...expected] of cases) {
+            for (const key of expected) assert(catalogue.has(key), `Missing setting ${key}`);
             await search.fill(query);
-            await page.locator(`main [data-setting-key="${expected}"]`).waitFor({ state: 'visible' });
+            await page.locator(`main [data-setting-key="${expected[0]}"]`).waitFor({ state: 'visible' });
             const rows = await readKeys(page.locator('main [data-setting-key]'));
-            assert.deepEqual(rows, [expected], query);
+            assert.deepEqual(rows, expected, query);
             await page.keyboard.press('Control+k');
             await palette.fill(query);
-            await page.locator(`[role="option"][data-setting-key="${expected}"]`).waitFor({ state: 'visible' });
+            await page.locator(`[role="option"][data-setting-key="${expected[0]}"]`).waitFor({ state: 'visible' });
             assert.deepEqual(await readKeys(page.locator('[role="option"][data-setting-key]')), rows, query);
             await page.keyboard.press('Escape');
             await palette.waitFor({ state: 'hidden' });

@@ -33,11 +33,11 @@ import {
   haveCurrentSettings,
   formatSettingWriteError,
   requireCurrentSetting,
-  localizeSettingItem,
   normalizeEndpointDraftValue,
   resolveActiveModelEndpoint,
   useSettingsDrafts,
 } from '../../utils/herHelpers';
+import { localizeSettingItem } from '../../utils/settingSearch';
 import { validateSettingDraft } from '../../utils/settingValidation';
 import { TurnBudgetPreview } from './TurnBudgetPreview';
 import { ModelWorkStatus } from './ModelWorkStatus';

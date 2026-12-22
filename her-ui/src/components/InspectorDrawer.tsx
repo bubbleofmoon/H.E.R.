@@ -9,11 +9,11 @@ import {
   formatSettingWriteError,
   requireCurrentSetting,
   isSettingDraftDirty,
-  localizeSettingItem,
   parseSettingDraftForSave,
   resolveActiveModelEndpoint,
   useLatestCallback,
 } from '../utils/herHelpers';
+import { localizeSettingItem } from '../utils/settingSearch';
 import { validateSettingDraft } from '../utils/settingValidation';
 import { AuditInspector } from './AuditInspector';
 import { Badge, Button, IconButton, SettingField } from './Primitives';
@@ -219,14 +219,14 @@ export const InspectorDrawer: React.FC = () => {
           {inspector.kind === 'setting' && settingItem ? (
             <>
               <div className="flex items-center gap-2">
-                <h3 className="truncate text-heading font-semibold text-fg">
+                <h3 className="min-w-0 break-all text-heading font-semibold text-fg">
                   {settingItem.label}
                 </h3>
                 <Badge tone={settingItem.confirm ? 'warn' : 'accent'}>
                   {formatAppliesLabel(settingItem.applies)}
                 </Badge>
               </div>
-              <div className="mt-0.5 font-mono text-micro text-fg-muted">
+              <div className="mt-0.5 break-all font-mono text-micro text-fg-muted">
                 {settingItem.key}
               </div>
             </>
@@ -286,13 +286,22 @@ export const InspectorDrawer: React.FC = () => {
           <>
             <div className="flex-1 space-y-4 overflow-y-auto p-4 text-compact">
               {inspector.kind === 'setting' && settingItem ? (
-                <SettingField
-                  setting={settingItem}
-                  draftValue={draftValue}
-                  disabled={busy}
-                  onDraftChange={handleDraftChange}
-                  onReset={() => void handleResetSetting()}
-                />
+                <>
+                  <SettingField
+                    setting={settingItem}
+                    draftValue={draftValue}
+                    disabled={busy}
+                    onDraftChange={handleDraftChange}
+                    onReset={() => void handleResetSetting()}
+                  />
+                  {rawSettingItem && (rawSettingItem.label !== settingItem.label || rawSettingItem.hint !== settingItem.hint) && (
+                    <details className="text-compact text-fg-secondary">
+                      <summary className="cursor-pointer text-accent-fg">查看原始名称和说明</summary>
+                      <p className="mt-1 break-all">{rawSettingItem.label}</p>
+                      <p className="break-words">{rawSettingItem.hint}</p>
+                    </details>
+                  )}
+                </>
               ) : inspector.kind === 'audit' ? (
                 <AuditInspector key={inspector.id} auditId={inspector.id} />
               ) : (
