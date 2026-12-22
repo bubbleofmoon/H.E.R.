@@ -1079,15 +1079,17 @@ fn insert_raw_rejection_in_tx(
 }
 
 fn prune_ledger_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
+    // Retained applications need their own proof pair. Never let those pairs
+    // crowd the newest ordinary outcomes out of the rolling ledger window.
     tx.execute(
-        "DELETE FROM ledger_entries WHERE seq NOT IN (
-            SELECT e.seq FROM ledger_entries AS e
-            ORDER BY (e.target_kind='persona' AND e.status IN ('accepted','reverted')
-                      AND EXISTS(SELECT 1 FROM persona_suggestions AS s
-                                 WHERE s.id=e.suggestion_id AND s.persona_id=e.target_id
-                                   AND s.status IN ('approved','applied','reverted','publishing')
-                                   AND json_type(s.payload_json,'$.applicationId')='text')) DESC,
-                     e.seq DESC LIMIT ?1
+        "DELETE FROM ledger_entries AS e WHERE e.seq NOT IN (
+            SELECT seq FROM ledger_entries ORDER BY seq DESC LIMIT ?1
+        ) AND NOT (
+            e.target_kind='persona' AND e.status IN ('accepted','reverted')
+            AND EXISTS(SELECT 1 FROM persona_suggestions AS s
+                       WHERE s.id=e.suggestion_id AND s.persona_id=e.target_id
+                         AND s.status IN ('approved','applied','reverted','publishing')
+                         AND json_type(s.payload_json,'$.applicationId')='text')
         )",
         [LEDGER_MAX_ENTRIES as i64],
     )
@@ -1227,6 +1229,12 @@ pub(crate) fn insert_outcome_with_id(
 
     if matches!(entry.status, LedgerStatus::Rejected | LedgerStatus::Reverted)
         && !entry.edit_fingerprint.is_empty()
+        && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ledger_recent_rejections
+              WHERE target_id=?1 AND edit_fingerprint=?2 AND seq>?3)",
+            params![entry.target_id, entry.edit_fingerprint, last_rejection],
+            |row| row.get::<_, bool>(0),
+        ).map_err(|e| db_err(503, STORAGE_ERROR, e))?
     {
         insert_raw_rejection_in_tx(
             tx,
@@ -1998,19 +2006,29 @@ fn prune_suggestions_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
         if count <= SUGGESTIONS_MAX as i64 {
             break;
         }
-        // An activation may have reached personas.json before its final commit.
-        // Keep the reservation even when every other suggestion is pending.
-        let seq: i64 = tx
-            .query_row(
-                "SELECT seq FROM persona_suggestions WHERE status != 'publishing'
-                   AND seq != (SELECT MAX(seq) FROM persona_suggestions)
-                 ORDER BY (json_type(payload_json,'$.applicationId')='text'
-                           AND status IN ('applied','approved','reverted')) IS TRUE,
-                          (status = 'pending'), seq LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        // Preserve unresolved reservations, the most recent uninterrupted
+        // activation for each Persona and every charge in this week's window.
+        let cutoff = crate::parity_clock::now_ms() as i64 - crate::persona_suggestions::WEEK_MS;
+        let seq: i64 = tx.query_row(
+            "SELECT s.seq FROM persona_suggestions AS s
+             WHERE s.status != 'publishing' AND s.seq != (SELECT MAX(seq) FROM persona_suggestions)
+               AND (s.mode='auto' AND COALESCE(json_extract(s.payload_json,'$.resolvedAt'),s.created_at_ms)>=?1
+                        AND (s.status='applied' OR (s.status='reverted'
+                             AND json_extract(s.payload_json,'$.applicationOrigin') IN ('auto','narrowed')))) IS NOT TRUE
+               AND (s.status IN ('applied','approved') AND json_type(s.payload_json,'$.applicationId')='text'
+                        AND NOT EXISTS(SELECT 1 FROM persona_suggestions AS newer
+                            WHERE newer.persona_id=s.persona_id
+                              AND newer.status IN ('applied','approved','reverted')
+                              AND json_type(newer.payload_json,'$.applicationId')='text'
+                              AND json_extract(newer.payload_json,'$.appliedVersion') >
+                                  json_extract(s.payload_json,'$.appliedVersion'))) IS NOT TRUE
+             ORDER BY (json_type(s.payload_json,'$.applicationId')='text'
+                       AND s.status IN ('applied','approved','reverted')) IS TRUE,
+                      (s.status = 'pending'), s.seq LIMIT 1",
+            [cutoff],
+            |r| r.get(0),
+        ).optional().map_err(|e| db_err(503, STORAGE_ERROR, e))?
+            .ok_or_else(|| fail(409, "suggestion history is fully reserved"))?;
         tx.execute("DELETE FROM persona_suggestions WHERE seq=?1", [seq])
             .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
     }
@@ -2451,7 +2469,7 @@ pub(crate) fn weekly_auto_applied_count_tx(
     let count: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM persona_suggestions
-             WHERE persona_id=?1 AND mode='auto' AND created_at_ms >= ?2
+             WHERE persona_id=?1 AND mode='auto' AND COALESCE(json_extract(payload_json,'$.resolvedAt'),created_at_ms) >= ?2
                AND (status='applied'
                     OR (status='reverted' AND json_extract(payload_json,'$.resolvedBy')='undo'
                         AND json_extract(payload_json,'$.applicationOrigin') IN ('auto','narrowed'))

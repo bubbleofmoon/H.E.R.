@@ -11,7 +11,12 @@ fn never_switches_if_reservation_fails() {
     )
     .unwrap();
     let before = crate::persona::load(&fix.context).unwrap();
-    let err = undo(&fix.context, "ps1", &crate::persona::open_authority).unwrap_err();
+    let err = undo(
+        &fix.context,
+        &undo_target(&fix.context, "ps1"),
+        &crate::persona::open_authority,
+    )
+    .unwrap_err();
     assert_eq!(err.0, 503);
     let reopened = RuntimeContext::from_root(&fix.root).unwrap();
     assert_eq!(crate::persona::load(&reopened).unwrap(), before);
@@ -37,9 +42,9 @@ fn joins_overlapping_requests_and_keeps_one_reversal() {
                 Ok(None)
             };
             if via_body {
-                undo_from_body(&ctx, &json!({"id":"ps1"}), &permission)
+                undo_from_body(&ctx, &undo_request(&ctx, "ps1"), &permission)
             } else {
-                undo(&ctx, "ps1", &permission)
+                undo(&ctx, &undo_target(&ctx, "ps1"), &permission)
             }
         };
         let first = scope.spawn(move || act(true));
@@ -128,9 +133,9 @@ fn interrupted_undo(step: &'static str, via_body: bool) -> Fixture {
         Ok(None)
     };
     let result = if via_body {
-        undo_from_body(ctx, &json!({"id": "ps1"}), &interrupt)
+        undo_from_body(ctx, &undo_request(ctx, "ps1"), &interrupt)
     } else {
-        undo(ctx, "ps1", &interrupt)
+        undo(ctx, &undo_target(ctx, "ps1"), &interrupt)
     };
     crate::guarded_file::STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
     assert_eq!(result.unwrap_err().0, 503);
@@ -164,9 +169,9 @@ fn replays_interrupted_write_for_both_entries() {
         assert!(approved["suggestions"][0].get("publication").is_none());
 
         let recovered = if via_body {
-            undo(&ctx, "ps1", open).unwrap()
+            undo(&ctx, &undo_target(&ctx, "ps1"), open).unwrap()
         } else {
-            undo_from_body(&ctx, &json!({"id": "ps1"}), open).unwrap()
+            undo_from_body(&ctx, &undo_request(&ctx, "ps1"), open).unwrap()
         };
         assert_eq!(recovered["restoredVersion"], 1);
         assert_eq!(recovered["activeVersion"], 1);
@@ -181,9 +186,9 @@ fn replays_interrupted_write_for_both_entries() {
 
         let ctx = open_stores(&fix);
         let repeated = if via_body {
-            undo(&ctx, "ps1", open).unwrap()
+            undo(&ctx, &undo_target(&ctx, "ps1"), open).unwrap()
         } else {
-            undo_from_body(&ctx, &json!({"id": "ps1"}), open).unwrap()
+            undo_from_body(&ctx, &undo_request(&ctx, "ps1"), open).unwrap()
         };
         assert_eq!(repeated["restoredVersion"], 1);
         assert_eq!(repeated["activeVersion"], 1);
@@ -206,7 +211,10 @@ fn preserves_later_explicit_selection() {
     )
     .unwrap();
     let ctx = open_stores(&fix);
-    assert_eq!(undo(&ctx, "ps1", open).unwrap_err().0, 503);
+    assert_eq!(
+        undo(&ctx, &undo_target(&ctx, "ps1"), open).unwrap_err().0,
+        503
+    );
     assert_eq!(
         crate::persona::load(&ctx).unwrap()["personas"]["p1"]["activeVersion"],
         1
@@ -225,7 +233,7 @@ fn preserves_later_explicit_selection() {
     let before = crate::persona::load(&ctx).unwrap();
     let revoked = || Err((403, "revoked".into()));
     assert_eq!(
-        undo_from_body(&ctx, &json!({"id": "ps1"}), &revoked)
+        undo_from_body(&ctx, &undo_request(&ctx, "ps1"), &revoked)
             .unwrap_err()
             .0,
         403
@@ -237,7 +245,7 @@ fn preserves_later_explicit_selection() {
     );
     assert_eq!(undo_ledger_counts(&ctx), (1, 0));
 
-    let restored = undo_from_body(&ctx, &json!({"id": "ps1"}), open).unwrap();
+    let restored = undo_from_body(&ctx, &undo_request(&ctx, "ps1"), open).unwrap();
     assert_eq!(restored["restoredVersion"], 1);
     assert_eq!(restored["activeVersion"], 2);
     assert_eq!(
@@ -256,7 +264,8 @@ fn owner_command_reports_the_historical_restore_and_keeps_a_later_choice() {
     let fix = approved_manual("undo-command");
     let ctx = &fix.context;
     let open = &crate::persona::open_authority;
-    let send = || crate::persona_command::execute(ctx, "/persona undo ps1", open);
+    let command = format!("/persona undo {}", undo_target(ctx, "ps1"));
+    let send = || crate::persona_command::execute(ctx, &command, open);
     let first = send();
     assert!(
         first.contains("已撤销") && first.contains("恢复至 v1"),
@@ -287,7 +296,12 @@ fn revoked_or_superseded_before_publication_never_discloses_or_switches() {
         }
         Ok(None)
     };
-    assert_eq!(undo(ctx, "ps1", &competing).unwrap_err().0, 409);
+    assert_eq!(
+        undo(ctx, &undo_target(ctx, "ps1"), &competing)
+            .unwrap_err()
+            .0,
+        409
+    );
     assert_undo_refused(&fix, 3, true);
     let entered = std::cell::Cell::new(false);
     let revoked = || {
@@ -316,14 +330,22 @@ fn uncertain_receipts_never_retire_or_replace_a_reservation() {
         changed["lastManualApproval"] = unknown;
         std::fs::write(&path, changed.to_string()).unwrap();
         let open = &crate::persona::open_authority;
-        assert_eq!(undo(ctx, "ps1", open).unwrap_err().0, 503);
+        assert_eq!(
+            undo(ctx, &undo_target(ctx, "ps1"), open).unwrap_err().0,
+            503
+        );
         assert_eq!(manual::recover_previous(ctx, open).unwrap_err().0, 503);
         assert_eq!(find_persona_suggestion(ctx, "ps1").unwrap().unwrap(), row);
         assert_eq!(crate::persona::load(ctx).unwrap(), changed);
         assert_eq!(undo_ledger_counts(ctx), (1, 0));
     }
     std::fs::write(&path, valid.to_string()).unwrap();
-    undo(ctx, "ps1", &crate::persona::open_authority).unwrap();
+    undo(
+        ctx,
+        &undo_target(ctx, "ps1"),
+        &crate::persona::open_authority,
+    )
+    .unwrap();
     assert_eq!(undo_ledger_counts(ctx), (1, 1));
 }
 
@@ -348,7 +370,7 @@ fn archived_claim_restores_the_matching_pair_on_either_side_of_replace() {
         let before = crate::persona::load(ctx).unwrap();
         let claim = find_persona_suggestion(ctx, "ps1").unwrap().unwrap();
         let archive = crate::backup::create(ctx, &|| Ok(())).unwrap();
-        let once = undo(ctx, "ps1", open).unwrap();
+        let once = undo(ctx, &undo_target(ctx, "ps1"), open).unwrap();
         crate::persona::approve(ctx, &json!({"id":"p1","version":2}), open).unwrap();
         let chosen = crate::persona::load(ctx).unwrap();
         crate::restore::rollback_restore_fixture(ctx, &archive);
@@ -361,7 +383,7 @@ fn archived_claim_restores_the_matching_pair_on_either_side_of_replace() {
             find_persona_suggestion(&reopened, "ps1").unwrap().unwrap(),
             claim
         );
-        let again = undo_from_body(&reopened, &json!({"id":"ps1"}), open).unwrap();
+        let again = undo_from_body(&reopened, &undo_request(&reopened, "ps1"), open).unwrap();
         assert_eq!(again["activeVersion"], 1);
         assert_eq!(
             again["suggestion"]["undoId"] == once["suggestion"]["undoId"],
@@ -391,6 +413,12 @@ fn restoring_earlier_counters_does_not_reuse_application_identity() {
         stale["applicationId"]
     );
     assert_eq!(undo_from_body(ctx, &stale, open).unwrap_err().0, 409);
+    let old_command = format!(
+        "/persona undo ps1:{}",
+        stale["applicationId"].as_str().unwrap()
+    );
+    let reply = crate::persona_command::execute(ctx, &old_command, open);
+    assert!(reply.contains("失败"), "{reply}");
     assert_eq!(
         crate::persona::load(ctx).unwrap()["personas"]["p1"]["activeVersion"],
         2
@@ -423,7 +451,12 @@ fn ledger_and_suggestion_pressure_keep_decisions_through_recovery_and_replay() {
         })
         .unwrap();
         let reopened = open_stores(&fix);
-        let result = undo(&reopened, "ps1", &crate::persona::open_authority).unwrap();
+        let result = undo(
+            &reopened,
+            &undo_target(&reopened, "ps1"),
+            &crate::persona::open_authority,
+        )
+        .unwrap();
         assert_eq!(result["restoredVersion"], 1);
         let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
         let count: i64 = db
@@ -435,4 +468,129 @@ fn ledger_and_suggestion_pressure_keep_decisions_through_recovery_and_replay() {
             .unwrap();
         assert_eq!(count, 2);
     }
+}
+
+#[test]
+fn approval_targets_cannot_be_inferred_from_a_reusable_suggestion_id() {
+    let fix = approved_manual("undo-bare-id");
+    let ctx = &fix.context;
+    let open = &crate::persona::open_authority;
+    let msg = crate::persona_command::execute(ctx, "/persona undo ps1", open);
+    assert!(msg.contains("失败"), "{msg}");
+    assert_eq!(
+        undo_from_body(ctx, &json!({"id":"ps1"}), open)
+            .unwrap_err()
+            .0,
+        400
+    );
+    assert_eq!(undo_ledger_counts(ctx), (1, 0));
+}
+
+#[test]
+fn recovery_preserves_a_newer_rejection_of_the_same_edit() {
+    let fix = interrupted_undo("dir/sync", true);
+    let ctx = &fix.context;
+    let open = &crate::persona::open_authority;
+    let accepted = manual_outcomes(ctx).pop().unwrap();
+    let other = mutate_persona_suggestions(ctx, |tx| {
+        insert_new_suggestion_tx(
+            tx,
+            json!({
+                "personaId":"p1", "mode":"manual", "status":"pending", "createdAt":now(),
+                "editFingerprint":accepted.edit_fingerprint, "part":"notes", "baseVersion":1
+            }),
+        )
+    })
+    .unwrap();
+    reject(ctx, &json!({"id":other["id"]}), open).unwrap();
+    let latest = || {
+        let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+        db.query_row("SELECT entry_id FROM ledger_recent_rejections WHERE target_id='p1' AND edit_fingerprint=?1",
+                     [&accepted.edit_fingerprint], |row| row.get::<_, String>(0)).unwrap()
+    };
+    let fresh = latest();
+    manual::recover_previous(ctx, open).unwrap();
+    assert_eq!(latest(), fresh);
+    assert_eq!(undo_ledger_counts(ctx), (1, 1));
+}
+
+#[test]
+fn full_reversal_history_retains_the_next_unrelated_ledger_outcome() {
+    use crate::evolution_ledger::LedgerStatus;
+    let (fix, _) = pending_manual("saturated-ledger", false);
+    let ctx = &fix.context;
+    let newest = mutate_persona_suggestions(ctx, |tx| {
+        tx.execute("DELETE FROM persona_suggestions", []).unwrap();
+        let fixture = json!({
+            "personaId":"p2", "mode":"manual", "status":"reverted", "createdAt":1,
+            "resolvedBy":"undo", "modelRoute":"fixture", "modelId":"fixture"
+        });
+        for n in 0..200 {
+            let mut row = fixture.clone();
+            row["applicationId"] = json!(format!("activation-{n}"));
+            let row = insert_new_suggestion_tx(tx, row)?;
+            for status in [LedgerStatus::Accepted, LedgerStatus::Reverted] {
+                let entry = ledger_entry_from_suggestion(
+                    ctx,
+                    &row,
+                    status,
+                    None,
+                    None,
+                    String::new(),
+                    None,
+                );
+                insert_ledger_entry_in_tx(tx, entry)?;
+            }
+        }
+        let mut other = ledger_entry_from_suggestion(
+            ctx,
+            &fixture,
+            LedgerStatus::Pending,
+            None,
+            None,
+            String::new(),
+            None,
+        );
+        other.target_kind = "playbook".to_owned();
+        other.target_id = "example".to_owned();
+        Ok(insert_ledger_entry_in_tx(tx, other)?.id)
+    })
+    .unwrap();
+    let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+    assert!(manual_outcomes(&reopened).iter().any(|e| e.id == newest));
+}
+
+#[test]
+fn retention_preserves_latest_active_and_weekly_charges_among_retired_proofs() {
+    let fix = approved_manual("full-undo-window");
+    let ctx = &fix.context;
+    mutate_persona_suggestions(ctx, |tx| {
+        insert_new_suggestion_tx(
+            tx,
+            json!({
+                "personaId":"p2","mode":"auto","status":"reverted","resolvedBy":"undo",
+                "applicationId":"auto-key","applicationOrigin":"auto","createdAt":now()
+            }),
+        )?;
+        for i in 0..202 {
+            insert_new_suggestion_tx(
+                tx,
+                json!({
+                    "personaId":"p3","mode":"manual","status":"reverted","createdAt":1,
+                    "applicationId":format!("retired-{i}"),"resolvedBy":"undo"
+                }),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+    assert_eq!(
+        list(&reopened, Some("p1"), None).unwrap()["suggestions"][0]["undoState"],
+        "eligible"
+    );
+    assert_eq!(
+        weekly_auto_applied_count(&load(&reopened).unwrap(), "p2", now()),
+        1
+    );
 }

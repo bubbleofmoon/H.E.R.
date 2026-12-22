@@ -153,7 +153,7 @@ fn response(doc: &Value, item: Value) -> Value {
 pub(super) fn apply(
     context: &RuntimeContext,
     id: &str,
-    expected: Option<&str>,
+    expected: &str,
     authority: Authority<'_>,
 ) -> Result<Value, Failure> {
     drop(authority()?);
@@ -181,7 +181,7 @@ pub(super) fn apply(
     });
     let mut store = ManualDecisions::open(context)?;
     persona::with_library_writer(context, authority, |writer| {
-        if item["id"] != id || expected.is_some_and(|token| item["applicationId"] != token) {
+        if item["id"] != id || item["applicationId"] != expected {
             return Err(missing());
         }
         manual::recover(&mut store, writer, None)?;

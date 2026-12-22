@@ -2,7 +2,7 @@ import { apiRequest } from './client';
 
 export type PersonaEditMode = 'auto' | 'manual';
 
-export type PersonaSuggestionStatus = 'pending' | 'applied' | 'approved' | 'verifying' | 'rejected' | 'reverted';
+export type PersonaSuggestionStatus = 'pending' | 'applied' | 'approved' | 'verifying' | 'rejected' | 'reverted' | 'revert-failed';
 
 export interface PersonaAutoRules {
   parts: string[];

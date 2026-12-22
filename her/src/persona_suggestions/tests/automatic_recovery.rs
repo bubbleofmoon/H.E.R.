@@ -24,6 +24,7 @@ fn setup(label: &str) -> (Fixture, Value, Value) {
     item["status"] = json!("verifying");
     item["mode"] = json!("auto");
     item["baseVersion"] = json!(2);
+    item["evaluationSelection"] = doc["personas"]["p1"]["selectionId"].clone();
     item["conversation"] = json!("private:8808");
     item["createdAt"] = json!(now());
     item["modelRoute"] = json!("fixture");
@@ -65,15 +66,49 @@ fn original_and_narrowed_results_have_only_one_charge_and_one_verified_undo() {
             if narrowed { "narrowed" } else { "auto" }
         );
         assert_eq!(settled["appliedVersion"], 3);
-        assert_eq!(replay(&fix)["undoCommand"], "/persona undo ps1");
+        let target = undo_target(ctx, "ps1");
+        assert_eq!(
+            replay(&fix)["undoCommand"],
+            format!("/persona undo {target}")
+        );
         assert_eq!(replay(&fix)["version"], 3);
         assert_eq!(manual_outcomes(ctx).len(), 1);
-        undo(ctx, "ps1", &open_authority).unwrap();
+        undo(ctx, &target, &open_authority).unwrap();
         assert!(replay(&fix).get("undoCommand").is_none());
         assert_eq!(
             weekly_auto_applied_count(&load(ctx).unwrap(), "p1", now()),
             1
         );
+        assert_eq!(manual_outcomes(ctx).len(), 2);
+    }
+}
+
+#[test]
+fn delayed_notice_rechecks_original_and_narrowed_application_before_transport() {
+    for narrowed in [false, true] {
+        let (fix, item, base) = setup("delayed-notice");
+        let ctx = &fix.context;
+        let mut gate = passed_gate(&item);
+        gate.summary.narrowed = narrowed;
+        let settled = automatic::settle(ctx, &item, &base, gate, &open_authority).unwrap();
+        let token = settled["applicationId"].as_str().unwrap();
+        let deliver = |token: &str| {
+            let mut attempted = false;
+            let delivered =
+                crate::admin_alert::attempt_persona_notice(ctx, 8808, "ps1", token, |_| {
+                    attempted = true;
+                    Err("fixture transport unavailable".into())
+                });
+            assert!(!delivered);
+            attempted
+        };
+        assert!(deliver(token));
+        assert!(!deliver("prior-application"));
+        assert_eq!(replay(&fix)["version"], 3);
+        assert_eq!(manual_outcomes(ctx).len(), 1);
+        undo(ctx, &undo_target(ctx, "ps1"), &open_authority).unwrap();
+        assert!(!deliver(token));
+        assert!(replay(&fix).get("undoCommand").is_none());
         assert_eq!(manual_outcomes(ctx).len(), 2);
     }
 }
@@ -112,7 +147,7 @@ fn original_and_narrowed_restore_a_durable_publication_after_final_commit_failur
         assert!(replay(&fix).get("undoCommand").is_none());
         assert_eq!(manual_outcomes(ctx).len(), 1);
         assert_eq!(state(ctx)["status"], "applied");
-        assert!(undo(ctx, "ps1", &open_authority).is_err());
+        assert!(undo(ctx, &undo_target(ctx, "ps1"), &open_authority).is_err());
         let chosen = persona::load(ctx).unwrap();
         assert_eq!(chosen["personas"]["p1"]["activeVersion"], 2);
         crate::restore::rollback_restore_fixture(ctx, &archive);
@@ -239,4 +274,42 @@ fn changed_proposal_assignment_authority_or_limits_cannot_activate() {
         assert_eq!(persona::load(ctx).unwrap(), before);
         assert!(manual_outcomes(ctx).is_empty());
     }
+}
+
+#[test]
+fn interrupted_evaluation_reopens_as_manual_without_another_activation() {
+    let (fix, item, base) = setup("pre-reservation-failure");
+    let ctx = &fix.context;
+    let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stop BEFORE UPDATE ON persona_suggestions
+          WHEN NEW.status='publishing' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    let result = automatic::settle(ctx, &item, &base, passed_gate(&item), &open_authority);
+    assert_eq!(result.unwrap_err().0, 503);
+    db.execute_batch("DROP TRIGGER stop").unwrap();
+    assert_eq!(replay(&fix)["status"], "pending");
+    assert!(automatic::settle(ctx, &item, &base, passed_gate(&item), &open_authority).is_err());
+    assert_eq!(replay(&fix)["status"], "pending");
+    assert_eq!(state(ctx)["queueReason"], "interrupted-evaluation");
+    assert_eq!(
+        persona::load(ctx).unwrap()["personas"]["p1"]["activeVersion"],
+        2
+    );
+    assert!(manual_outcomes(ctx).is_empty());
+}
+
+#[test]
+fn explicit_reselection_ends_the_original_evaluation_even_at_the_same_version() {
+    let (fix, item, base) = setup("owner-selected-again");
+    let ctx = &fix.context;
+    persona::approve(ctx, &json!({"id":"p1","version":2}), &open_authority).unwrap();
+    let outcome = automatic::settle(ctx, &item, &base, passed_gate(&item), &open_authority);
+    assert_eq!(outcome.unwrap_err().0, 409);
+    assert_eq!(
+        persona::load(ctx).unwrap()["personas"]["p1"]["activeVersion"],
+        2
+    );
+    assert_eq!(replay(&fix)["status"], "pending");
 }

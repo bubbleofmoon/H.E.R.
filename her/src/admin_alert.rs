@@ -322,6 +322,7 @@ impl<T: Send + 'static> Outbox<T> {
 #[derive(Clone)]
 enum AlertTarget {
     Plain,
+    PersonaUndo { id: String, application: String },
     Gaps(Vec<i64>),
     RouteAlert { chain_hash: String, episode: u64 },
 }
@@ -356,7 +357,7 @@ fn deliver_private(job: PrivateJob) -> bool {
 
 fn release_stale_target(context: &RuntimeContext, key: &str, target: &AlertTarget, reason: &str) {
     match target {
-        AlertTarget::Plain => {}
+        AlertTarget::Plain | AlertTarget::PersonaUndo { .. } => {}
         AlertTarget::Gaps(gap_ids) if !gap_ids.is_empty() => {
             if let Err(error) = crate::inbound::Journal::open(context)
                 .and_then(|j| j.release_gap_notice(gap_ids, false))
@@ -449,6 +450,23 @@ fn deliver_private_with(
     // before touching the network, so a crash cannot automatically duplicate a send.
     match &target {
         AlertTarget::Plain => {}
+        AlertTarget::PersonaUndo { id, application } => {
+            match crate::persona_suggestions::list(&context, None, Some("applied")) {
+                Ok(page) if page["suggestions"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| item["id"] == id.as_str()
+                        && item["applicationId"] == application.as_str()
+                        && item["undoState"] == "eligible")
+                }) => {}
+                Ok(_) => {
+                    note(&context, &key, Outcome::Skipped, "persona application is no longer eligible");
+                    return false;
+                }
+                Err(_) => {
+                    note(&context, &key, Outcome::Failed, "persona undo eligibility unavailable");
+                    return false;
+                }
+            }
+        }
         AlertTarget::Gaps(gap_ids) if !gap_ids.is_empty() => {
             match crate::inbound::Journal::open(&context).and_then(|j| j.begin_gap_notice(gap_ids))
             {
@@ -488,7 +506,7 @@ fn deliver_private_with(
         .map_err(crate::onebot::SendError::NotCommitted)
         .and_then(|ob| ob.send_one_outcome(&crate::onebot::Target::Private(owner), &body, None, None).map(|_| ()));
     match &target {
-        AlertTarget::Plain => {}
+        AlertTarget::Plain | AlertTarget::PersonaUndo { .. } => {}
         AlertTarget::Gaps(gap_ids) if !gap_ids.is_empty() => {
             if let Err(error) = save_gap_notice_outcome(&context, gap_ids, &outcome) {
                 note(
@@ -708,6 +726,30 @@ pub fn notify_admin(context: &RuntimeContext, cfg: &Value, kind: &str, text: &st
 /// (one per key per minute, ten per hour) on its own budget.
 pub fn notify_notice(context: &RuntimeContext, cfg: &Value, text: &str, dedupe_key: &str) -> bool {
     notify_with(context, cfg, Budget::Notice, text, dedupe_key, false, AlertTarget::Plain)
+}
+
+pub(crate) fn notify_persona_undo(
+    context: &RuntimeContext, cfg: &Value, text: &str, id: &str, application: &str,
+) -> bool {
+    let key = format!("persona-auto-edit:{id}:{application}");
+    notify_with(
+        context, cfg, Budget::Notice, text, &key, false,
+        AlertTarget::PersonaUndo { id: id.into(), application: application.into() },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn attempt_persona_notice(
+    context: &RuntimeContext, owner: i64, id: &str, application: &str,
+    build: impl FnOnce(&Value) -> Result<crate::onebot::OneBot, String>,
+) -> bool {
+    deliver_private_with(PrivateJob {
+        context: context.clone(),
+        owner,
+        body: format!("/persona undo {id}:{application}"),
+        key: format!("persona-auto-edit:{id}:{application}"),
+        target: AlertTarget::PersonaUndo { id: id.into(), application: application.into() },
+    }, build)
 }
 
 /// A memory-layer alert (`briefing::alert_empty`): one per key per minute, ten per hour, on its own budget.

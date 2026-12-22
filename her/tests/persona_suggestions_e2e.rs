@@ -625,6 +625,20 @@ impl Rig {
             .unwrap_or_else(|| panic!("console call {method} {path} failed"))
     }
 
+    fn notified_undo(&self, applied: &Value) -> String {
+        let id = applied["id"].as_str().unwrap();
+        let receipt = applied["applicationId"].as_str().unwrap();
+        let expected = format!("/persona undo {id}:{receipt}");
+        let state = lock(&self.onebot);
+        let commands: Vec<_> = state.private_sends.iter()
+            .filter(|(uid, _)| *uid == OWNER_QQ)
+            .flat_map(|(_, body)| body.lines())
+            .filter_map(|line| line.find("/persona undo ").map(|start| &line[start..]))
+            .collect();
+        assert_eq!(commands, vec![expected.as_str()]);
+        commands[0].to_owned()
+    }
+
     fn push_private_message(&self, user_id: i64, text: &str, message_id: i64) {
         let ev = json!({
             "post_type": "message",
@@ -1086,8 +1100,6 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         .expect("applied suggestion");
     assert_eq!(applied["undoState"], "eligible");
     assert_eq!(applied["applicationOrigin"], "auto");
-    let suggestion_id = applied["id"].as_str().unwrap().to_string();
-
     let (_, item) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
     let active_ver = item["persona"]["activeVersion"].as_u64().unwrap();
     let v_obj = item["persona"]["versions"]
@@ -1106,9 +1118,10 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         .unwrap()
         .contains("最近在群里聊天时常提到海底珊瑚"));
 
-    // 2. Owner sends /persona undo <suggestion-id> in private chat -> reverts to base_ver!
+    // Replay the command the owner actually received.
+    let command = rig.notified_undo(applied);
     let prev_private_count = lock(&rig.onebot).private_sends.len();
-    rig.push_private_message(OWNER_QQ, &format!("/persona undo {suggestion_id}"), 81002);
+    rig.push_private_message(OWNER_QQ, &command, 81002);
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1750,19 +1763,18 @@ fn seam6_regression_gate_checklists_iff_narrowing_soft_hurt_and_ledger() {
             >= 1
     );
 
-    // 2. One-step owner undo via /persona undo <id>
+    // Narrowed applications also carry their own activation receipt.
     let (_, list) = rig.console("GET", "/api/personas/suggestions", None);
-    let suggestion_id = list["suggestions"]
+    let applied = list["suggestions"]
         .as_array()
         .unwrap()
         .iter()
         .find(|s| s["status"] == "applied")
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .expect("narrowed suggestion");
+    assert_eq!(applied["applicationOrigin"], "narrowed");
+    let command = rig.notified_undo(applied);
     let prev_private_count = lock(&rig.onebot).private_sends.len();
-    rig.push_private_message(OWNER_QQ, &format!("/persona undo {suggestion_id}"), 86002);
+    rig.push_private_message(OWNER_QQ, &command, 86002);
     assert_eventually(
         LONG,
         Duration::from_millis(20),

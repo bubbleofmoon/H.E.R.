@@ -695,15 +695,17 @@ pub(super) fn read_authority(
 
 impl Authority {
     fn persona_permission(&self) -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
-        let gate = crate::conversation_state::acquire_config_gate(&self.context)?;
-        let mode = Tools::current_mode(&self.context).map_err(|e| (503, e))?;
-        let cfg = self.context.load_config_in_mode(Some(mode))
-            .map_err(|e| (503, e.to_owned()))?;
-        self.check_with(&self.context, &cfg, mode).map_err(|error| match error {
+        let context = self.context.without_read_retries();
+        let gate = crate::conversation_state::acquire_config_gate(&context)?;
+        let (cfg, mode) = crate::persona::authority_config_now(&context)?;
+        self.check_with(&context, &cfg, mode).map_err(|error| match error {
             CheckError::Revoked(_) => (403, "tool authority changed".to_owned()),
             CheckError::Unavailable(_) => (503, "tool authority unavailable".to_owned()),
         })?;
-        if !self.definitions(&cfg).iter().any(|d| d["name"] == PERSONA_SUGGEST_EDIT) {
+        if !self.profile.allows_configured_tool(None, &cfg, Some(&self.conversation), PERSONA_SUGGEST_EDIT)
+            || (self.conversation.starts_with("group:")
+                && crate::rules::no_group_rewrite_owner_or_persona_enabled(&cfg))
+        {
             return Err((403, "tool is no longer enabled".to_owned()));
         }
         Ok(gate)
@@ -1556,6 +1558,32 @@ mod tests {
         fixture.set_mode("chat");
         crate::social_state::ensure_or_rotate(&fixture.context, OWNER_KEY, true).unwrap();
         assert!(matches!(admitted.persona_permission(), Err((403, _))));
+    }
+
+    #[test]
+    fn persona_publication_never_waits_for_a_busy_settings_snapshot() {
+        let fixture = Fixture::new("persona-no-wait", "chat");
+        let ctx = &fixture.context;
+        crate::settings::apply_conversation(
+            ctx, GROUP_KEY, "conversation.voiceTts", &json!(true), "fixture", "console",
+        ).unwrap();
+        let tools = fixture.capture(crate::config::Mode::ChatOnly, OWNER_KEY).unwrap();
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = reads.clone();
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |tx| {
+                count.set(count.get() + 1);
+                let wait: i64 = tx.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+                assert_eq!(wait, 0);
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None,
+                ))
+            }));
+        });
+        let result = tools.authority.as_ref().unwrap().persona_permission();
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert!(matches!(result, Err((503, _))));
+        assert!((1..=2).contains(&reads.get()));
     }
 
     #[test]

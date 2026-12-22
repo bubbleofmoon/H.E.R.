@@ -43,6 +43,7 @@ const STATUS_META: Record<string, { label: string; tone: BadgeTone }> = {
   approved: { label: '已应用', tone: 'success' },
   rejected: { label: '已拒绝', tone: 'neutral' },
   reverted: { label: '已撤销', tone: 'danger' },
+  'revert-failed': { label: '校验未通过，回滚失败', tone: 'danger' },
 };
 
 interface RulesDraft {
@@ -402,7 +403,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
                   ) : (
                     personas.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {p.name} (v{p.activeVersion ?? '-'})
+                        {p.name} ({loadError ? '版本未知' : `v${p.activeVersion ?? '-'}`})
                       </option>
                     ))
                   )}
@@ -427,7 +428,8 @@ export const PersonaSuggestionsTab: React.FC = () => {
                   <option value="applied">已应用（自动）</option>
                   <option value="approved">已应用（人工）</option>
                   <option value="rejected">已拒绝</option>
-                  <option value="reverted">已撤销</option>
+                  <option value="reverted">已撤销或回滚</option>
+                  <option value="revert-failed">校验未通过，回滚失败</option>
                 </Select>
               </div>
 
@@ -458,7 +460,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
                 <span className="font-semibold text-fg">
                   {activePersona.name}
                 </span>
-                <Badge tone="neutral">v{activePersona.activeVersion ?? '-'}</Badge>
+                <Badge tone="neutral">{loadError ? '版本未知' : `v${activePersona.activeVersion ?? '-'}`}</Badge>
                 <Badge tone={draft.editMode === 'auto' ? 'accent' : 'neutral'}>
                   {draft.editMode === 'auto' ? '自动模式 (auto)' : '人工审核 (manual)'}
                 </Badge>
@@ -631,7 +633,9 @@ export const PersonaSuggestionsTab: React.FC = () => {
         ) : (
           <ul className="divide-y divide-hairline">
             {filteredSuggestions.map((item) => {
-              const statusMeta = STATUS_META[item.status] ?? {
+              const statusMeta = item.status === 'reverted' && item.resolvedBy === 'faithfulness'
+                ? { label: '校验未通过，已回滚', tone: 'warn' as const }
+                : STATUS_META[item.status] ?? {
                 label: item.status,
                 tone: 'neutral' as BadgeTone,
               };

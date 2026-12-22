@@ -150,6 +150,17 @@ type Failure = (u16, String);
 /// write commits (the console: configuration gate + fresh credential; `/persona`: gate + fresh owner).
 pub type Authority<'a> = &'a dyn Fn() -> Result<Option<crate::conversation_state::Gate>, (u16, String)>;
 
+/// Called under the configuration gate. Neither a tool nor a private command
+/// may wait for another settings writer while holding it.
+pub(crate) fn authority_config_now(context: &RuntimeContext) -> Result<(Value, crate::config::Mode), Failure> {
+    let deadline = std::time::Instant::now() + crate::conversation_state::SOCIAL_STATE_GATE_WAIT;
+    let unavailable = || fail(503, "configuration unavailable");
+    let mode = crate::social_state::mode_stamp_now(context).map_err(|_| unavailable())?.mode;
+    let raw = context.load_config_document_now(deadline, None).map_err(|_| unavailable())?;
+    let cfg = context.normalized_in_mode(&raw, Some(mode)).map_err(|_| unavailable())?;
+    Ok((cfg, mode))
+}
+
 pub(crate) fn no_authority() -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
     Ok(None)
 }
@@ -524,6 +535,7 @@ pub fn item(context: &RuntimeContext, id: &str) -> Result<Value, Failure> {
     let mut found = persona(&doc, id)?.clone();
     if let Some(fields) = found.as_object_mut() {
         fields.remove("suggestionActivation");
+        fields.remove("selectionId");
     }
     if let Some(versions) = found["versions"].as_array_mut() {
         for v in versions.iter_mut().filter(|v| v.is_object()) {
@@ -1330,6 +1342,8 @@ pub(crate) fn reject_auto_candidate(
 
 /// A choice, including choosing the same version again, ends the previous activation.
 pub(crate) fn select_version(entry: &mut Value, number: u64) {
+    // A same-version reselection must invalidate an evaluator that captured the old choice.
+    entry["selectionId"] = json!(crate::turn_ledger::mint_id("selection-"));
     entry["activeVersion"] = json!(number);
     if let Some(fields) = entry.as_object_mut() {
         fields.remove("suggestionActivation");

@@ -9,7 +9,7 @@ pub const ROLE_RETIRED: &str = "角色卡已停用：请用 /persona 或控制�
 pub const NOT_APPLICABLE: &str = "closed-agent 模式不使用人设，人设未改变。";
 
 /// Whole-message forms: `/persona`, `/persona <name>`, `/persona <name|off> <conversation>`,
-/// and `/persona undo <suggestion-id>`.
+/// and `/persona undo <suggestion-id>:<application-id>`.
 pub fn is_persona_command(plain: &str) -> bool {
     let words: Vec<&str> = plain.split_whitespace().collect();
     words.first().is_some_and(|w| w.eq_ignore_ascii_case("/persona")) && words.len() <= 3
@@ -26,8 +26,9 @@ pub fn handle(context: &RuntimeContext, key: &str, sender: &str, plain: &str) ->
     // A change commits only while the sender is still the administrator, checked again under the
     // configuration gate (the reply guard below protects only the reply).
     let authority = || -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
-        let gate = crate::conversation_state::acquire(context)?;
-        let latest = context.load_config().map_err(|_| (503, "configuration unavailable".to_string()))?;
+        let scoped = context.without_read_retries();
+        let gate = crate::conversation_state::acquire(&scoped)?;
+        let (latest, _) = crate::persona::authority_config_now(&scoped)?;
         if !is_persona_command_authorized(&latest, key, sender) {
             return Err((403, "administrator changed".to_string()));
         }
@@ -70,7 +71,7 @@ pub(crate) fn execute(context: &RuntimeContext, plain: &str, authority: crate::p
                         None => "当前版本不可用。".to_owned(),
                     };
                     let name = res["personaName"].as_str().unwrap_or("");
-                    format!("已撤销人设自改建议 {id}，人设「{name}」撤销时恢复至 v{restored}。{current}")
+                    format!("已撤销人设自改建议 {}，人设「{name}」撤销时恢复至 v{restored}。{current}", res["id"].as_str().unwrap_or(""))
                 }
                 Err((503, _)) => "暂时无法确认撤销结果，请刷新建议列表后重试。".to_owned(),
                 Err((_, error)) => format!("撤销人设自改建议失败：{error}"),
@@ -100,7 +101,7 @@ pub(crate) fn execute(context: &RuntimeContext, plain: &str, authority: crate::p
             Some(id) => json!({"conversation": key, "persona": id}),
             None => return format!("人设「{name}」不存在。"),
         },
-        _ => return "用法：/persona、/persona <人设名>、/persona <人设名|off> <group:群号|private:QQ号>、/persona undo <建议编号>".to_string(),
+        _ => return "用法：/persona、/persona <人设名>、/persona <人设名|off> <group:群号|private:QQ号>、/persona undo <建议编号>:<应用编号>".to_string(),
     };
     let result = match crate::persona::assign(context, &body, authority) {
         Ok(result) => result,
@@ -202,8 +203,8 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(super::is_persona_command("/persona undo ps1"));
-        let reply = super::execute(&context, "/persona undo ps1", open);
+        assert!(super::is_persona_command("/persona undo ps1:activation-other"));
+        let reply = super::execute(&context, "/persona undo ps1:activation-other", open);
         assert!(reply.contains("撤销人设自改建议失败"), "{reply}");
         assert_eq!(crate::persona::load(&context).unwrap()["personas"][&pid]["activeVersion"], 2);
         std::fs::remove_dir_all(root).unwrap();

@@ -61,6 +61,7 @@ pub(super) fn settle(
     persona::with_library_writer(context, authority, |writer| {
         manual::recover(&mut store, writer, None)?;
         if persona::effective_id_in_doc(&writer.doc, conversation).as_deref() != Some(id)
+            || writer.doc["personas"][id]["selectionId"] != original["evaluationSelection"]
             || persona::active_version_record(&writer.doc, id).as_ref() != Some(base)
             || base["version"] != previous
             || persona::normalized_edit_mode(base) != "auto"
@@ -82,21 +83,13 @@ pub(super) fn settle(
         }
         let per_week = rules["perWeek"].as_u64().unwrap_or(3) as usize;
         let at = now();
-        let group_blocked = conversation.starts_with("group:")
-            && crate::rules::no_group_rewrite_owner_or_persona_enabled(
-                &context
-                    .load_config()
-                    .map_err(|_| fail(503, "configuration unavailable"))?,
-            );
         let drift = persona::baseline_version_for_drift(&writer.doc["personas"][id], at - MONTH_MS)
             .map(|v| text_drift_ratio(&v, &gate.final_candidate))
             .unwrap_or(0.0);
         let drift_blocked = rules["monthlyDriftPause"] != false && drift >= MONTHLY_DRIFT_CAP;
         let queued = store.commit(|tx| {
             manual::require_current(tx, original, &gate.summary)?;
-            let reason = if group_blocked {
-                Some("group-rewrite-red-line")
-            } else if drift_blocked {
+            let reason = if drift_blocked {
                 Some("monthlyDrift")
             } else {
                 limit(tx, id, per_week, at)?
@@ -172,8 +165,29 @@ pub(super) fn settle(
     })
 }
 
-/// A retry is tied to the admitted call, not just the sequential suggestion ID.
-/// Settle a visible replacement without running any part of evaluation again.
+/// Only an unchanged verifying row proves that no publication was reserved.
+/// A concurrent evaluator must still match that exact row before activation.
+pub(super) fn hand_to_review(
+    context: &RuntimeContext,
+    original: &Value,
+    authority: Authority<'_>,
+) -> Result<Value, Failure> {
+    let id = original["id"].as_str().ok_or_else(manual::retry)?;
+    let mut store = ManualDecisions::open(context)?;
+    let _permission = authority()?;
+    store.commit(|tx| {
+        let mut row = load_suggestion_tx(tx, id)?.ok_or_else(manual::retry)?;
+        if row == *original && row["status"] == "verifying" {
+            row["status"] = json!("pending");
+            row["queueReason"] = json!("interrupted-evaluation");
+            save_suggestion_tx(tx, &row)?;
+        }
+        Ok(row)
+    })
+}
+
+/// A retry belongs to the admitted call, independently of the sequential ID.
+/// Settle a visible replacement without repeating evaluation.
 pub(super) fn resume(
     context: &RuntimeContext,
     key: Option<&str>,
@@ -191,10 +205,13 @@ pub(super) fn resume(
         return Ok(None);
     };
     let id = row["id"].as_str().ok_or_else(manual::retry)?;
-    let item = find_persona_suggestion(context, id)?.ok_or_else(manual::retry)?;
+    let item = if row["status"] == "verifying" {
+        hand_to_review(context, row, authority)?
+    } else {
+        find_persona_suggestion(context, id)?.ok_or_else(manual::retry)?
+    };
     if item["applicationRequest"] != key
-        || item["status"] == "verifying"
-        || item["status"] == "publishing"
+        || matches!(item["status"].as_str(), Some("verifying" | "publishing"))
     {
         return Err(manual::retry());
     }
@@ -233,7 +250,8 @@ pub(super) fn response(
         "gateSummary":item["gateSummary"], "undoAvailable":eligible,
     });
     if eligible {
-        result["undoCommand"] = json!(format!("/persona undo {id}"));
+        let token = item["applicationId"].as_str().ok_or_else(manual::retry)?;
+        result["undoCommand"] = json!(format!("/persona undo {id}:{token}"));
     }
     Ok(result)
 }

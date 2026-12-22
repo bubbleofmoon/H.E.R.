@@ -184,3 +184,56 @@ it('offers Undo on a verified automatic application and clears an outdated refus
   await screen.findByText(/恢复至 v3/);
   expect(screen.queryByText(/被拒绝/)).not.toBeInTheDocument();
 });
+
+it('filters revert-failed exactly and does not treat a reverted check rollback as owner Undo', async () => {
+  const auto = {
+    ...suggestion, id: 's2', proposedText: '自动提案', status: 'applied',
+    applicationOrigin: 'auto', undoState: 'unavailable',
+    undoReason: 'previous persona name is already in use',
+  };
+  const checkRollback = {
+    ...auto, id: 's3', proposedText: '检查回退', status: 'reverted',
+    resolvedBy: 'faithfulness', undoState: undefined,
+  };
+  const revertFailed = {
+    ...auto, id: 's4', proposedText: '回退失败提案', status: 'revert-failed',
+    resolvedBy: 'faithfulness', undoState: undefined,
+  };
+  await mount([suggestion, auto, checkRollback, revertFailed]);
+  const filter = screen.getByLabelText('按状态筛选');
+
+  fireEvent.change(filter, { target: { value: 'revert-failed' } });
+  expect(screen.getByText('回退失败提案')).toBeVisible();
+  expect(screen.getAllByText('校验未通过，回滚失败').length).toBeGreaterThan(0);
+  expect(screen.queryByText('检查回退')).not.toBeInTheDocument();
+  expect(screen.queryByText('自动提案')).not.toBeInTheDocument();
+  expect(screen.queryByText(/撤销资格未知/)).not.toBeInTheDocument();
+
+  fireEvent.change(filter, { target: { value: 'reverted' } });
+  expect(screen.getByText('检查回退')).toBeVisible();
+  expect(screen.queryByText('回退失败提案')).not.toBeInTheDocument();
+  expect(screen.queryByText('自动提案')).not.toBeInTheDocument();
+  expect(screen.queryByText(/撤销资格未知/)).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: '撤销' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: '核实撤销' })).not.toBeInTheDocument();
+});
+
+it('shows unknown versions in selector and active badge and keeps failed check rollbacks out of unknown eligibility after a failed read', async () => {
+  const checkRollback = {
+    ...suggestion, id: 's3', proposedText: '检查回退', status: 'reverted',
+    applicationOrigin: 'auto', resolvedBy: 'faithfulness', undoState: undefined,
+  };
+  const { list } = await mount([suggestion, checkRollback]);
+
+  list.mockRejectedValueOnce(new Error('offline'));
+  confirm();
+  await screen.findByText(/撤销已确认.*刷新失败.*当前版本未知/);
+
+  expect(screen.getByRole('option', { name: '小汐 (版本未知)' })).toBeInTheDocument();
+  expect(screen.getByRole('option', { name: '同伴 (版本未知)' })).toBeInTheDocument();
+  expect(screen.getByText('版本未知')).toBeVisible();
+
+  fireEvent.change(screen.getByLabelText('按状态筛选'), { target: { value: 'reverted' } });
+  expect(screen.getByText('检查回退')).toBeVisible();
+  expect(screen.queryByText(/撤销资格未知/)).not.toBeInTheDocument();
+});
