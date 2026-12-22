@@ -265,12 +265,19 @@ fn publish(
     item["previousActiveVersion"] = json!(base);
     ledger.version_after = Some(version);
     ledger.observed_outcome = format!("manually approved by owner as v{version}");
+    let application = crate::turn_ledger::mint_id("approval-");
+    item["applicationId"] = json!(application);
+    item["applicationOrigin"] = json!("manual");
+    persona::record_activation(
+        &mut writer.doc["personas"][&ledger.target_id], &application, version, base,
+    )?;
+    crate::evolution_store::bind_acceptance(&item, &mut ledger)?;
     let mut reserved = original.clone();
     reserved["status"] = json!("publishing");
     let claim = store.commit(|tx| {
         require_current(tx, original, gate)?;
         let claim = Publication {
-            token: crate::turn_ledger::mint_id("approval-"),
+            token: application,
             previous,
             last_rejection: rejection_ceiling(tx)?,
             ledger_id: reserve_ledger_id_in_tx(tx)?,

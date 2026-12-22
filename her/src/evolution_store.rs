@@ -2205,6 +2205,58 @@ impl ManualDecisions {
     }
 }
 
+fn acceptance_digest(item: &Value) -> Result<String, Failure> {
+    let serialized = serde_json::to_string(item)
+        .map_err(|_| fail(503, DAMAGED_ERROR))?;
+    Ok(crate::console::sha256_hex(&serialized))
+}
+
+pub(crate) fn bind_acceptance(
+    item: &Value,
+    ledger: &mut NewLedgerEntry,
+) -> Result<(), Failure> {
+    let digest = acceptance_digest(item)?;
+    let Some(gate_object) = ledger.gate_summary.as_mut().and_then(Value::as_object_mut) else {
+        return Err(fail(503, DAMAGED_ERROR));
+    };
+    gate_object.insert("acceptedDecision".to_owned(), Value::String(digest));
+    Ok(())
+}
+
+pub(crate) fn has_acceptance(
+    tx: &Transaction<'_>,
+    item: &Value,
+) -> Result<bool, Failure> {
+    let id = item["id"].as_str().ok_or_else(|| fail(503, DAMAGED_ERROR))?;
+    let target = item["personaId"].as_str().ok_or_else(|| fail(503, DAMAGED_ERROR))?;
+    let mut stmt = tx
+        .prepare(
+            "SELECT version_before, version_after, gate_summary_json
+             FROM ledger_entries
+             WHERE target_kind='persona' AND status='accepted'
+               AND target_id=?1 AND suggestion_id=?2 LIMIT 2",
+        )
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    let mut rows = stmt
+        .query_map(params![target, id], |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    let Some((Some(before), Some(after), Some(summary))) = rows.next()
+        .transpose().map_err(|e| db_err(503, STORAGE_ERROR, e))? else {
+        return Ok(false);
+    };
+    if rows.next().is_some() || item["previousActiveVersion"] != before || item["appliedVersion"] != after {
+        return Ok(false);
+    }
+    let evidence: Value = serde_json::from_str(&summary).map_err(|_| fail(503, DAMAGED_ERROR))?;
+    Ok(evidence["acceptedDecision"] == acceptance_digest(item)?)
+}
+
 /// The index columns used by competing writers and pruning must agree with
 /// the proposal we evaluated, as well as the full stored payload.
 pub(crate) fn decision_row_tx(
