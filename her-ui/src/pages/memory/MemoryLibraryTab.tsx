@@ -31,7 +31,7 @@ import {
   TextInput,
   Textarea,
 } from '../../components/Primitives';
-import { useConsole } from '../../stores/consoleStore';
+import { useConsole, usePageEditor } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 import { useSettingsDrafts } from '../../utils/herHelpers';
 import { MemoryMigrationCard } from './MemoryMigrationCard';
@@ -59,6 +59,10 @@ export const MemoryLibraryTab: React.FC = () => {
   const [writeScope, setWriteScope] = useState('');
   const [writeSubject, setWriteSubject] = useState('');
   const [writeTags, setWriteTags] = useState('');
+  usePageEditor(longTermBusy, React.useMemo(() =>
+    writeContent || (writeOpen && (writeKind !== 'fact' || writeScope || writeSubject || writeTags))
+      ? { label: '记忆草稿' } : null,
+  [writeContent, writeOpen, writeKind, writeScope, writeSubject, writeTags]));
 
   // Archive by ID & danger-zone forget by ID
   const [archiveIdInput, setArchiveIdInput] = useState('');

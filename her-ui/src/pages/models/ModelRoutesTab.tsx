@@ -17,7 +17,7 @@ import {
   SettingField,
   TextInput,
 } from '../../components/Primitives';
-import { useConsole } from '../../stores/consoleStore';
+import { useConsole, usePageEditor } from '../../stores/consoleStore';
 import {
   buildConversationNameMap,
   formatAppliesLabel,
@@ -33,11 +33,11 @@ import {
   haveCurrentSettings,
   formatSettingWriteError,
   requireCurrentSetting,
-  localizeSettingItem,
   normalizeEndpointDraftValue,
   resolveActiveModelEndpoint,
   useSettingsDrafts,
 } from '../../utils/herHelpers';
+import { localizeSettingItem } from '../../utils/settingSearch';
 import { validateSettingDraft } from '../../utils/settingValidation';
 import { TurnBudgetPreview } from './TurnBudgetPreview';
 import { ModelWorkStatus } from './ModelWorkStatus';
@@ -90,6 +90,7 @@ export const ModelRoutesTab: React.FC = () => {
   const secretDraftRevisions = useRef<Record<string, string | undefined>>({});
 
   const [secretBusyKey, setSecretBusyKey] = useState<string | null>(null);
+  usePageEditor(secretBusyKey !== null || reordering);
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
@@ -343,8 +344,7 @@ export const ModelRoutesTab: React.FC = () => {
     () =>
       dirtySecretKeys.some((key) => {
         const item = secretSettings.find((s) => s.key === key);
-        if (!item) return false;
-        return validateSettingDraft(item, secretDrafts[key] ?? '') !== null;
+        return !item || validateSettingDraft(item, secretDrafts[key] ?? '') !== null;
       }),
     [dirtySecretKeys, secretDrafts, secretSettings],
   );
@@ -353,15 +353,18 @@ export const ModelRoutesTab: React.FC = () => {
     if (dirtySecretKeys.length === 0) return null;
     return {
       count: dirtySecretKeys.length,
+      editIdentity: secretDrafts,
       label: `${dirtySecretKeys.length} 项未保存 API 密钥草稿`,
-      hasValidationErrors: hasSecretValidationErrors,
+      hasValidationErrors: !settingsAvailable || hasSecretValidationErrors,
       prepareSave: prepareSecretSave,
       onSave: saveAllSecrets,
       onDiscard: discardAllSecrets,
     };
   }, [
     dirtySecretKeys.length,
+    secretDrafts,
     hasSecretValidationErrors,
+    settingsAvailable,
     prepareSecretSave,
     saveAllSecrets,
     discardAllSecrets,
@@ -909,7 +912,7 @@ export const ModelRoutesTab: React.FC = () => {
           <div className="space-y-3">
             {secretSettings.map((item) => {
               const draft = secretDrafts[item.key] ?? '';
-              const anySecretBusy = secretBusyKey !== null || saving;
+              const anySecretBusy = secretBusyKey !== null || saving || !settingsAvailable;
               const isFileFallback = item.key === 'harness.apiKey' && !item.isSet && item.source === 'file';
               const secretErr = draft.length > 0 ? validateSettingDraft(item, draft) : null;
               const inputId = `${secretIdPrefix}-${item.key}`;

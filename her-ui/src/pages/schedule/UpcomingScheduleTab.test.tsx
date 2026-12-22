@@ -9,6 +9,7 @@ const openConfirmMock = vi.fn();
 const pushToastMock = vi.fn();
 
 vi.mock('../../stores/consoleStore', () => ({
+  usePageEditor: vi.fn(),
   useConsole: () => ({
     openConfirm: openConfirmMock,
     pushToast: pushToastMock,

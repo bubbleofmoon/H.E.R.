@@ -17,7 +17,7 @@ import {
   PageHeader,
   Switch,
 } from '../components/Primitives';
-import { useConsole } from '../stores/consoleStore';
+import { useConsole, usePageEditor } from '../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../utils/format';
 
 interface CategoryMeta {
@@ -73,6 +73,7 @@ export const RulesPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  usePageEditor(busyId !== null);
   const mountedRef = useRef(true);
 
   useEffect(() => {

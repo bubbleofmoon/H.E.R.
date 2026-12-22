@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { verifyBackupRace } from './backupTiming.mjs';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
 import { verifySchedule, verifyScheduleRace, verifySharedEditors } from './schedule.mjs';
 import { verifyTimingRestart, verifyTimingRestore } from './timingRestore.mjs';
+import { verifyPalette } from './palette.mjs';
 
 const LIVE_POLL_PATHS = new Set([
   '/api/status',
@@ -374,6 +376,87 @@ export async function runFaultSuite({
           } finally {
             await page.unroute('**/api/settings/reset', resetHandler);
           }
+        });
+
+      await runCheck(results, page, watcher, 'settings-translation-coverage',
+        'The Chinese catalogue describes exactly the global settings served by Rust', async () => {
+          await openPage(page, canonical, '/settings', pages.settings);
+          const { settings } = await fixture.api('/api/settings');
+          const names = JSON.parse(await readFile(
+            new URL('../../../her-ui/src/catalog/settingNames.json', import.meta.url), 'utf8',
+          ));
+          const keys = entries => entries.map(entry => entry.key).sort();
+          assert.deepEqual(keys(names.settings), keys(settings));
+          assert.deepEqual(keys(names.groups), [...new Set(settings.map(item => item.group))].sort());
+          const cards = page.locator('main [data-setting-key]');
+          await cards.first().waitFor({ state: 'visible' });
+          const labels = await cards.evaluateAll(rows => rows.map(row => [row.dataset.settingKey, row.innerText]));
+          assert.equal(labels.length, settings.length);
+          const displayed = new Map(labels);
+          for (const { key, label } of names.settings) {
+            assert(displayed.get(key)?.includes(label), `Missing Chinese title for ${key}`);
+          }
+          const password = page.locator('main [data-setting-key="console.administratorPassword"]');
+          assert.equal(await password.locator('input, textarea, select, [role="switch"]').count(), 0);
+        });
+
+      await runCheck(results, page, watcher, 'settings-search-palette-keys',
+        'All Settings and Ctrl+K return the same live setting keys', async () => {
+          await openPage(page, canonical, '/settings', pages.settings);
+          const { settings } = await fixture.api('/api/settings');
+          const catalogue = new Set(settings.map(({ key }) => key));
+          const search = page.getByPlaceholder('搜索设置键名、标签、说明或分组…');
+          const palette = page.getByRole('combobox', { name: '全局命令搜索' });
+          const readKeys = locator => locator.evaluateAll(nodes => nodes.map(node => node.dataset.settingKey).sort());
+          const cases = [
+            ['socialV2.voice.enabled', 'socialV2.voice.enabled'],
+            ['socialV2.tools.sendVoice', 'socialV2.tools.sendVoice'],
+            ['SOCIALV2.voice.tts.enabled', 'socialV2.voice.tts.enabled'],
+            ['语音合成 SYNTHESIS yyhc', 'socialV2.voice.tts.enabled', 'socialV2.voice.tts.timeoutMs'],
+            ['语音合成 SYNTHESIS 开关 yyhc', 'socialV2.voice.tts.enabled'],
+            ['fsyygj', 'socialV2.tools.sendVoice'],
+            ['语音发送权限', 'socialV2.voice.enabled'],
+          ];
+          for (const [query, ...expected] of cases) {
+            for (const key of expected) assert(catalogue.has(key), `Missing setting ${key}`);
+            await search.fill(query);
+            await page.locator(`main [data-setting-key="${expected[0]}"]`).waitFor({ state: 'visible' });
+            const rows = await readKeys(page.locator('main [data-setting-key]'));
+            assert.deepEqual(rows, expected, query);
+            await page.keyboard.press('Control+k');
+            await palette.fill(query);
+            await page.locator(`[role="option"][data-setting-key="${expected[0]}"]`).waitFor({ state: 'visible' });
+            assert.deepEqual(await readKeys(page.locator('[role="option"][data-setting-key]')), rows, query);
+            await page.keyboard.press('Escape');
+            await palette.waitFor({ state: 'hidden' });
+          }
+        });
+
+      await runCheck(results, page, watcher, 'behavior-tools-search',
+        'Behavior shows actual tool counts and clears a miss by keyboard', async () => {
+          await openPage(page, canonical, '/behavior', pages.behavior);
+          const { settings } = await fixture.api('/api/settings');
+          const expected = settings.filter(item => item.group === 'tools').map(item => item.key).sort();
+          const search = page.getByPlaceholder('搜索 tools.* 键名或说明…');
+          const tools = page.locator('main [data-tool-key]');
+          const readKeys = () => tools.evaluateAll(nodes => nodes.map(node => node.dataset.toolKey).sort());
+          const count = n => page.getByText(`显示 ${n} / ${expected.length} 项`, { exact: true });
+          await count(expected.length).waitFor({ state: 'visible' });
+          assert.deepEqual(await readKeys(), expected);
+          for (const query of ['发送语音 fsyygj', 'socialV2.tools.sendVoice', '工具开关 sendvoice']) {
+            await search.fill(query);
+            await count(1).waitFor({ state: 'visible' });
+            assert.deepEqual(await readKeys(), ['socialV2.tools.sendVoice']);
+          }
+          await search.fill('socialV2.voice.enabled');
+          await count(0).waitFor({ state: 'visible' });
+          await search.press('Tab');
+          const clear = page.getByRole('button', { name: '清空筛选' });
+          assert(await clear.evaluate(el => el === document.activeElement));
+          await page.keyboard.press('Enter');
+          await count(expected.length).waitFor({ state: 'visible' });
+          assert.equal(await search.inputValue(), '');
+          assert.deepEqual(await readKeys(), expected);
         });
 
       await runCheck(results, page, watcher, 'ctrl-s-precedence',
@@ -790,6 +873,12 @@ export async function runFaultSuite({
               peerWatcher.detach();
             }
           });
+        });
+
+      await runCheck(results, page, watcher, 'palette-setting-keyboard',
+        'Keyboard traversal, composition and expiry in the settings palette', async () => {
+          await openPage(page, canonical, '/settings', pages.settings);
+          await verifyPalette(page, fixture, allowHttpErrors);
         });
 
       await runCheck(results, page, watcher, 'mid-edit-401-expiry',

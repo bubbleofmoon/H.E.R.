@@ -36,7 +36,7 @@ import {
   Switch,
   TextInput,
 } from '../components/Primitives';
-import { useConsole } from '../stores/consoleStore';
+import { useConsole, usePageEditor } from '../stores/consoleStore';
 import { MODE_OPTIONS } from '../utils/participationMode';
 
 function formatCost(symbol: string | undefined, cost: number | undefined): string {
@@ -68,6 +68,10 @@ export const OverviewPage: React.FC = () => {
   const [presetDraft, setPresetDraft] = useState('');
   const [busyAction, setBusyAction] = useState(false);
   const [customReplies, setCustomReplies] = useState<Record<string, string>>({});
+  usePageEditor(busyAction, React.useMemo(() => {
+    const changed = modeDraft !== (status?.mode ?? 'mimic') || presetDraft !== (status?.closedAgentPreset ?? '');
+    return changed || Object.values(customReplies).some(Boolean) ? { label: '总览中的未保存内容' } : null;
+  }, [modeDraft, presetDraft, status?.mode, status?.closedAgentPreset, customReplies]));
 
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);

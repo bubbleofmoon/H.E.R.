@@ -22,14 +22,14 @@ import {
   Switch,
   TextInput,
 } from '../../components/Primitives';
-import { useConsole } from '../../stores/consoleStore';
+import { useConsole, usePageEditor } from '../../stores/consoleStore';
 import { formatAppliesLabel, formatErrorMessage } from '../../utils/format';
 import {
   ExtraDirtySource,
-  localizeSettingItem,
   settingValuesEqual,
   useSettingsDrafts,
 } from '../../utils/herHelpers';
+import { indexSettings, settingMatcher } from '../../utils/settingSearch';
 import { MODE_OPTIONS } from '../../utils/participationMode';
 
 function isAdvancedBehaviorSetting(item: SettingItemView): boolean {
@@ -38,8 +38,9 @@ function isAdvancedBehaviorSetting(item: SettingItemView): boolean {
 }
 
 export const BehaviorParamsTab: React.FC = () => {
-  const { settings, navigate, jumpToSetting, refreshLiveData, openConfirm, pushToast } =
-    useConsole();
+  const {
+    settings, settingsAvailable, authLoading, navigate, jumpToSetting, refreshLiveData, openConfirm, pushToast,
+  } = useConsole();
 
   const [statusDetail, setStatusDetail] = useState<StatusDetail | null>(null);
   const [socialPaused, setSocialPaused] = useState<boolean | null>(null);
@@ -51,6 +52,7 @@ export const BehaviorParamsTab: React.FC = () => {
   const [savingMode, setSavingMode] = useState(false);
   const [togglingRoleMode, setTogglingRoleMode] = useState(false);
   const [togglingActivity, setTogglingActivity] = useState(false);
+  usePageEditor(savingMode || togglingRoleMode || togglingActivity);
 
   const [toolSearch, setToolSearch] = useState('');
   const [toolFilter, setToolFilter] = useState<'all' | 'on' | 'off' | 'modified'>('all');
@@ -178,6 +180,7 @@ export const BehaviorParamsTab: React.FC = () => {
     };
   }, [modeDirty, handleSaveMode, discardModeDraft]);
 
+  const index = useMemo(() => indexSettings(settings), [settings]);
   const behaviorSettings = useMemo(() => {
     const allowedGroups = new Set([
       'wake',
@@ -189,13 +192,12 @@ export const BehaviorParamsTab: React.FC = () => {
       'stickers',
       'alerts',
     ]);
-    return settings
-      .filter((item) => allowedGroups.has(item.group))
-      .map(localizeSettingItem);
-  }, [settings]);
+    return index.map(({ item }) => item).filter((item) => allowedGroups.has(item.group));
+  }, [index]);
 
   const { drafts, setDraft, handleReset } = useSettingsDrafts(behaviorSettings, '行为参数', {
     extraDirty: extraModeDirty,
+    checkLiveBaseline: true,
   });
 
   const wakeAndReplySettings = useMemo(
@@ -212,24 +214,24 @@ export const BehaviorParamsTab: React.FC = () => {
     [behaviorSettings],
   );
 
+  const toolIndex = useMemo(
+    () => index.filter(({ item }) => item.group === 'tools'),
+    [index],
+  );
   const toolSettings = useMemo(() => {
-    const q = toolSearch.trim().toLowerCase();
-    return behaviorSettings.filter((s) => {
-      if (s.group !== 'tools') return false;
-      const effectiveVal = drafts[s.key] !== undefined ? drafts[s.key] : s.value;
-      if (toolFilter === 'on' && effectiveVal !== true) return false;
-      if (toolFilter === 'off' && effectiveVal !== false) return false;
-      if (toolFilter === 'modified' && settingValuesEqual(s.value, s.default)) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        s.key.toLowerCase().includes(q) ||
-        s.label.toLowerCase().includes(q) ||
-        s.hint.toLowerCase().includes(q)
-      );
-    });
-  }, [behaviorSettings, drafts, toolSearch, toolFilter]);
+    const matches = settingMatcher(index, toolSearch);
+    return toolIndex
+      .filter((entry) => {
+        const { item } = entry;
+        const effectiveVal =
+          drafts[item.key] !== undefined ? drafts[item.key] : item.value;
+        if (toolFilter === 'on' && effectiveVal !== true) return false;
+        if (toolFilter === 'off' && effectiveVal !== false) return false;
+        if (toolFilter === 'modified' && settingValuesEqual(item.value, item.default)) return false;
+        return matches(entry);
+      })
+      .map((entry) => entry.item);
+  }, [index, toolIndex, toolSearch, drafts, toolFilter]);
 
   const mediaVoiceStickerSettings = useMemo(
     () =>
@@ -308,6 +310,7 @@ export const BehaviorParamsTab: React.FC = () => {
   const renderSettingCardItem = (item: SettingItemView) => (
     <div
       key={item.key}
+      data-tool-key={item.group === 'tools' ? item.key : undefined}
       className="rounded-md border border-hairline bg-subtle/35 p-3"
     >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -521,7 +524,7 @@ export const BehaviorParamsTab: React.FC = () => {
       <Card className="p-4">
         <CardHeader
           title="工具开关（tools.*）"
-          subtitle="支持按关键字与开启状态快速筛选 30 项运行时工具能力"
+          subtitle="按中英文名称、键名、说明或开关状态筛选"
           actions={
             <SegmentedControl
               value={toolFilter}
@@ -542,7 +545,18 @@ export const BehaviorParamsTab: React.FC = () => {
             placeholder="搜索 tools.* 键名或说明…"
           />
         </div>
-        {toolSettings.length === 0 ? (
+        {settingsAvailable && (
+          <p className="mb-3 text-compact text-fg-muted" aria-live="polite">
+            显示 {toolSettings.length} / {toolIndex.length} 项
+          </p>
+        )}
+        {!settingsAvailable && authLoading ? (
+          <EmptyState title="正在加载工具开关" description="正在读取工具目录，请稍候。" />
+        ) : !settingsAvailable ? (
+          <EmptyState title="工具设置读取失败" description="暂时无法读取工具开关，请稍后重试。" />
+        ) : toolIndex.length === 0 ? (
+          <EmptyState title="暂无工具开关" description="当前设置目录中没有工具开关。" />
+        ) : toolSettings.length === 0 ? (
           <EmptyState
             title="没有匹配的工具开关"
             description="尝试清空搜索词或切换状态筛选。"

@@ -32,7 +32,7 @@ import {
   subscribeScheduleSync,
 } from '../api/system';
 import { Badge, Button, Callout, PageHeader, Tabs } from '../components/Primitives';
-import { useConsole } from '../stores/consoleStore';
+import { useConsole, usePageEditor } from '../stores/consoleStore';
 import { isSettingDraftDirty, parseSettingDraftForSave } from '../utils/herHelpers';
 import { validateSettingDraft } from '../utils/settingValidation';
 import { RuntimeZoneInfo, formatErrorMessage } from '../utils/systemFormat';
@@ -117,6 +117,11 @@ export const SchedulePage: React.FC = () => {
     () => (verifiedSettings ?? settings).filter((s) => s.group === 'schedule'),
     [verifiedSettings, settings],
   );
+
+  const hiddenDraft = Object.keys(dirtyDrafts).some(key =>
+    tab !== 'upcoming' || !scheduleSettings.some(item => item.key === key));
+  usePageEditor(busy, React.useMemo(() =>
+    hiddenDraft ? { label: '日程设置草稿' } : null, [hiddenDraft]));
 
   // Prune any idle drafts whose value matches current verified server state so stale keys cannot linger.
   useEffect(() => {
@@ -557,6 +562,7 @@ export const SchedulePage: React.FC = () => {
     }
     setDirtyEntry({
       count: dirtySettings.length,
+      revision: dirtyDrafts,
       label: `日程设置：${dirtySettings.length} 项未保存更改`,
       hasValidationErrors: hasScheduleValidationErrors,
       onSave: handleSaveScheduleSettings,
@@ -565,6 +571,7 @@ export const SchedulePage: React.FC = () => {
   }, [
     tab,
     dirtySettings.length,
+    dirtyDrafts,
     hasScheduleValidationErrors,
     handleSaveScheduleSettings,
     handleDiscardScheduleSettings,
