@@ -1600,12 +1600,13 @@ mod native_tests {
 
     #[test]
     fn private_credential_creation_allows_read_sharing() {
+        use std::io::Write;
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
         let fixture = Fixture::new("share");
         let path = fixture.0.join("capture.out");
-        let _writer = create_protected_file(&path, AclPolicy::OwnerOnly).unwrap();
+        let mut writer = create_protected_file(&path, AclPolicy::OwnerOnly).unwrap();
         let reader = fs::OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -1614,6 +1615,12 @@ mod native_tests {
         assert_dacl_owner_only(&path, true, 0);
         verify_handle_trustees(&reader, AclPolicy::OwnerOnly)
             .expect("the owner-only file must belong to the user even under elevation");
+        let payload = b"fixture";
+        writer.write_all(payload).unwrap();
+        drop(reader);
+        drop(writer);
+        let bytes = read_verified_private_file(&path, AclPolicy::OwnerOnly).unwrap();
+        assert_eq!(bytes, payload);
     }
 
     #[test]
