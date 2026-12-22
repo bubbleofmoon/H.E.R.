@@ -8,6 +8,7 @@ import {
   getSessionRevision,
 } from './client';
 import type { QuotaBackoffStatus } from './run';
+import type { Timing } from './scheduleTiming';
 
 export interface OptionalResult<T> {
   available: boolean;
@@ -435,6 +436,7 @@ export function fetchBackupSettings(): Promise<{ ok: boolean; settings: BackupSe
 }
 
 export function saveBackupSettings(payload: {
+  expectedTiming?: Timing;
   dir?: string | null;
   keepDays?: number;
   time?: string | null;

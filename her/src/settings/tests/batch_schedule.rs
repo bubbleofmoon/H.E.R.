@@ -139,6 +139,55 @@ fn schedule_collision_checks_cover_set_reset_and_undo() {
 }
 
 #[test]
+fn expected_timing_accepts_defaults_and_policy_only() {
+    let (root, context) = settings_fixture("expected-timing");
+    let original = json!({"memory.digest.time": "03:00", "backup.time": "04:00", "memory.digest.checkMinute": 21});
+    let before = stored_config(&root);
+    let (status, _) = post(&context, "/api/backups/settings", json!({"keepDays": 9, "expectedTiming": original}));
+    assert_eq!(status, 400);
+    assert_eq!(stored_config(&root), before);
+    let body = json!({"time": "05:00", "keepDays": 12, "expectedTiming": original});
+    assert_eq!(post(&context, "/api/backups/settings", body).0, 200);
+    assert_eq!(setting_view(&context, "backup.time")["value"], json!("05:00"));
+    let history = history_page(&context, "?setting=backup.time").0;
+    let before_policy = stored_config(&root);
+    assert_eq!(post(&context, "/api/backups/settings", json!({"keepDays": 7})).0, 200);
+    assert_ne!(stored_config(&root), before_policy);
+    assert_eq!(stored_config(&root)["backup"]["keepDays"], 7);
+    assert_eq!(setting_view(&context, "backup.time")["value"], json!("05:00"));
+    assert_eq!(history_page(&context, "?setting=backup.time").0, history);
+}
+
+#[test]
+fn stale_and_colliding_timing_conflicts_are_distinct() {
+    let (root, context) = settings_fixture("stale-timing");
+    assert_eq!(schedule_setting(&context, "memory.digest.time", json!("02:00")).0, 200);
+    let stale = json!({"memory.digest.time": "03:00", "backup.time": "04:00", "memory.digest.checkMinute": 21});
+    let before_file = stored_config(&root);
+    let before_audit = audit_rows(&root);
+    let (status, error) = post(&context, "/api/backups/settings", json!({"time": "05:00", "keepDays": 12, "expectedTiming": stale}));
+    assert_eq!(status, 409);
+    assert_eq!(error["code"], json!("scheduleTimingConflict"));
+    assert_eq!(stored_config(&root), before_file);
+    assert_eq!(audit_rows(&root), before_audit);
+    let current = json!({"memory.digest.time": "02:00", "backup.time": "04:00", "memory.digest.checkMinute": 21});
+    let (status, error) = post(&context, "/api/backups/settings", json!({"time": "02:01", "expectedTiming": current}));
+    assert_eq!(status, 409);
+    assert_ne!(error["code"], json!("scheduleTimingConflict"));
+    assert_eq!(stored_config(&root), before_file);
+    assert_eq!(audit_rows(&root), before_audit);
+    let fetched = json!({
+        "memory.digest.time": setting_view(&context, "memory.digest.time")["value"],
+        "backup.time": setting_view(&context, "backup.time")["value"],
+        "memory.digest.checkMinute": setting_view(&context, "memory.digest.checkMinute")["value"]
+    });
+    assert_eq!(fetched, current);
+    let write = json!({"time": "05:00", "keepDays": 12, "expectedTiming": fetched});
+    assert_eq!(post(&context, "/api/backups/settings", write).0, 200);
+    assert_eq!(setting_view(&context, "backup.time")["value"], json!("05:00"));
+}
+
+#[test]
 fn backup_page_uses_store_and_refuses_collisions_across_midnight() {
     let (root, context) = settings_fixture("backup schedule settings");
     assert_eq!(schedule_setting(&context, "memory.digest.time", json!("23:45")).0, 200);
@@ -283,7 +332,10 @@ fn backup_settings_post_surfaces_committed_backup_time_when_config_write_fails()
     let (status, body) = post(
         &context,
         "/api/backups/settings",
-        json!({"time": "05:00", "keepDays": 12}),
+        json!({
+            "time": "05:00", "keepDays": 12,
+            "expectedTiming": {"memory.digest.time": "03:00", "backup.time": "04:00", "memory.digest.checkMinute": 21}
+        }),
     );
     crate::runtime::AUTHORITY_WRITE_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
     if config_path.is_dir() {
@@ -300,7 +352,25 @@ fn backup_settings_post_surfaces_committed_backup_time_when_config_write_fails()
         body["error"].as_str().is_some_and(|e| e.contains("backup.time") && e.contains("05:00")),
         "503 error message must mention committed backup.time: {body}"
     );
-    assert_eq!(setting_view(&context, "backup.time")["stored"], "05:00");
+    let committed = setting_view(&context, "backup.time");
+    assert_eq!(committed["stored"], "05:00");
+    assert!(committed["editRevision"].is_string());
+    let history = history_page(&context, "?setting=backup.time").0;
+    assert_eq!(history[0]["new"], "05:00");
+    assert_ne!(stored_config(&root)["backup"]["keepDays"], 12);
+    drop(context);
+
+    // Reopen before retrying only the unwritten policy. No new time revision is needed.
+    let reopened = RuntimeContext::from_root(&root.0).unwrap();
+    assert_eq!(setting_view(&reopened, "backup.time"), committed);
+    assert_eq!(history_page(&reopened, "?setting=backup.time").0, history);
+    let (status, receipt) = post(&reopened, "/api/backups/settings", json!({"keepDays": 12}));
+    assert_eq!(status, 200, "{receipt}");
+    drop(reopened);
+    let verified = RuntimeContext::from_root(&root.0).unwrap();
+    assert_eq!(stored_config(&root)["backup"]["keepDays"], 12);
+    assert_eq!(setting_view(&verified, "backup.time"), committed);
+    assert_eq!(history_page(&verified, "?setting=backup.time").0, history);
 }
 
 #[test]

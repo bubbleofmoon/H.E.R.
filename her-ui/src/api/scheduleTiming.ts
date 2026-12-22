@@ -28,6 +28,10 @@ export function readTiming(rows: readonly SettingItemView[] | null): Timing | nu
     : { 'memory.digest.time': digest, 'backup.time': backup, 'memory.digest.checkMinute': minute };
 }
 
+export function sameTiming(a: Timing, b: Timing): boolean {
+  return TIMING_KEYS.every(key => a[key] === b[key]);
+}
+
 export function timingReview(original: Timing, current: Timing, changes: Record<string, unknown>): string {
   const summary = (values: Timing) =>
     `摘要 ${values['memory.digest.time']}、备份 ${values['backup.time']}、每半小时第 ${values['memory.digest.checkMinute']} 分钟检查`;
