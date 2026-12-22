@@ -174,13 +174,14 @@ def shard_commands(commands, index, count, *, filtered):
     selected = [build]
     if os.name == 'nt' and count == 5 and not filtered:
         # Complementary libtest filters keep both runs serial and reported as unit.
-        # An explicit --filter would be ORed with the positive filter, so never combine them.
-        part = 'console::'
+        # An explicit --filter would be ORed with the positive filters, so never combine them.
+        parts = ('console::', 'harness::')
         unit = next(cmd for name, cmd in targets if name == 'unit')
         if index == 1:
-            return [build, ('unit', f'{unit} --skip {part}')]
+            exclude = ' '.join(f'--skip {part}' for part in parts)
+            return [build, ('unit', f'{unit} {exclude}')]
         if index == 2:
-            selected.append(('unit', f'{unit} {part}'))
+            selected.append(('unit', ' '.join((unit, *parts))))
         targets = [c for c in targets if c[0] != 'unit']
         index -= 1
         count -= 1
