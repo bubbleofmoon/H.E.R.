@@ -556,7 +556,7 @@ async function runLinuxViewport(browser, { viewport, theme, includeCaptures }) {
   });
 }
 
-async function runScheduleCheck(page, fixture, token, platform) {
+async function runWebViewSchedule(page, fixture, token) {
   const watcher = attachIssueWatchers(page);
   try {
     await openPage(page, fixture.origin, '/schedule', pages.schedule, token);
@@ -564,7 +564,7 @@ async function runScheduleCheck(page, fixture, token, platform) {
     const issues = await watcher.drain();
     assert.equal(issues.length, 0, issues.join('; '));
     report.faults.push({
-      id: `schedule-${platform}`, label: 'Atomic schedule, midnight boundary, history and keyboard retry', status: 'pass',
+      id: 'schedule-webview', label: 'Atomic schedule, midnight boundary, history and keyboard retry', status: 'pass',
     });
   } finally {
     watcher.detach();
@@ -621,7 +621,7 @@ if (isWindows) {
           bannerWatcher.detach();
         }
 
-        await runScheduleCheck(page, fixture, session, 'webview');
+        await runWebViewSchedule(page, fixture, session);
         for (const { route, heading } of WEBVIEW_ROUTES) {
           await captureRoute(page, {
             browser, size: nativeSize, route, theme: 'light', origin: fixture.origin, token: session, expectedHeading: heading,
@@ -649,8 +649,6 @@ if (isWindows) {
     }
     try {
       await withFixture(HER_TEST_CLI, async fixture => {
-        await withPage(browser, PRIMARY_VIEWPORT, fixture.origin,
-          page => runScheduleCheck(page, fixture, CONSOLE_TOKEN, 'chromium'));
         const canonical = canonicalOrigin(fixture.origin);
         const faultResults = await runFaultSuite({
           browser,

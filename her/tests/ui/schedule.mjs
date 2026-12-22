@@ -51,7 +51,10 @@ export async function verifySchedule(page, api) {
   const beforeFirst = await snapshot();
   await field(DIGEST).fill('04:00');
   await field(BACKUP).fill('03:00');
-  const first = await save(200, hideSave);
+  const first = await save(200, async () => {
+    await page.getByText('已保存 2 项日程设置', { exact: true }).waitFor({ state: 'visible' });
+    await hideSave();
+  });
   assert.deepEqual(first.postDataJSON().settings, { [DIGEST]: '04:00', [BACKUP]: '03:00' });
   await values({ ...INITIAL, [DIGEST]: '04:00', [BACKUP]: '03:00' });
   await checkHistory(beforeFirst, { [DIGEST]: '04:00', [BACKUP]: '03:00' });
