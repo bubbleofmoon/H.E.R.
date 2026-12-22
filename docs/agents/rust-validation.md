@@ -4,7 +4,7 @@
 
 - **Quick commands:**
   - `python -I scripts/ci-wait.py --workflow checks.yml --event pull_request|push --sha <sha> --timeout 7200` (or `--branch <ref> --target <name> --os linux|windows --sha <sha>` for `quick.yml`).
-  - `python -I scripts/ci/affected-targets.py --base origin/main --windows-only --batch-minutes 18 --max-targets 7` (packs touched Windows `quick.yml` targets under 18 weight-minutes and `<=7` targets per dispatch so compile + tests fit inside `quick.yml`'s 45-minute cap).
+  - `python -I scripts/ci/affected-targets.py --base origin/main --windows-only --batch-minutes 18 --max-targets 7` packs up to 7 Windows targets and 18 weight-minutes per batch. Windows batches containing the `unit` target have a 75-minute timeout. All other Quick jobs have 45 minutes.
   - `python -I scripts/ci/dispatch-windows-quick.py --ref <branch> [--include-console-ui]` dispatches the Windows `quick.yml` batches and waits once via `scripts/ci-wait.py`. Read redirected stdout and stderr as UTF-8 and use the wait exit code for the result.
   - `python -I scripts/ci/summarize-failed-run.py <run-id>` (extracts per-job `UNLISTED FAILURES`, `test result: FAILED`, and `panicked at` assertions without runner/artifact upload noise).
   - `python -I scripts/ci/run-scans.py --repo-only` for non-script changes (`check-repo.py` + `check-invariants.py` + `test_affected_targets.py`), or `--only <suite,...>` (omit both for the full script-test gate).
@@ -52,7 +52,7 @@
 - **`scripts/ci/run-tests.py`:** `--shard K/5`, `--only NAMES`, `--filter TEST`, `--known-red scripts/ci/known-red.txt` (shard timings in `scripts/ci/ci_suite.py`; `release_install` passes `--features parity-clock,release-test-keys`; `memory_library` runs `her-memory`; `voice_helper` runs `her-voice`; `scripts` target runs `scripts/ci/run-script-tests.py` covering every `scripts/lifecycle/test-*.py` not in exempt list).
 - **Windows unit tests.** In an unfiltered five-way run, shard 1 runs `unit` with `--skip console::` before the launcher checks. Shard 2 runs the matching `console::` tests. Both use `--test-threads=1` and report failures under `unit`. Shards 2–5 share the other targets. Linux, `--only`, explicit `--filter` and other shard counts keep whole commands.
 - **`known-red.txt`:** `<os> <target> <test> #<ticket>` (`linux|windows|any`; coordinator-only; matches exit 101 + exact failure count + listed tests; PR body lists additions).
-- **`.github/workflows/quick.yml`:** `workflow_dispatch` (`target`, `filter`, `os`, `sha` ancestor check, `cache` `on|off`; split Windows batches <=45m; `check` and `lint` run separately; `lint` uploads `fmt-patch` and `clippy-fix-patch` — inspect `clippy --fix exit` before applying partial hunks). The Cargo cache key includes the SHA-256 hash of `her/Cargo.lock`, `her-memory/Cargo.lock`, and `her-voice/Cargo.lock` (`quick-<os>-<lock_hash>`); pass `cache=off` to skip both restore and save when a cache is poisoned.
+- **`.github/workflows/quick.yml`** accepts `target`, `filter`, `os`, `sha` and `cache` through `workflow_dispatch`. The optional `sha` must be an ancestor of the selected head. Use the batch limits above. Run `check` and `lint` separately. Inspect `clippy --fix exit` before applying partial hunks from the `fmt-patch` and `clippy-fix-patch` lint artifacts. The Cargo cache key includes the SHA-256 hash of `her/Cargo.lock`, `her-memory/Cargo.lock` and `her-voice/Cargo.lock` (`quick-<os>-<lock_hash>`). Pass `cache=off` to skip both restore and save when a cache is poisoned.
 
 ## Console UI evidence
 
