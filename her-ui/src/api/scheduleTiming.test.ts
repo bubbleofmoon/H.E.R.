@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { saveTiming } from './scheduleTiming';
+import { readTiming, saveTiming } from './scheduleTiming';
 
 type Applied = { setting: string; value: unknown; revision: unknown; changed?: unknown };
-const save = () => saveTiming({ 'memory.digest.time': '02:17', 'memory.digest.checkMinute': 11 });
+const baseline = { 'memory.digest.time': '03:00', 'backup.time': '04:00', 'memory.digest.checkMinute': 21 };
+const save = () => saveTiming({ 'memory.digest.time': '02:17', 'memory.digest.checkMinute': 11 }, baseline);
 const time = { setting: 'memory.digest.time', value: '02:17', revision: 1, changed: true };
 const minute = { setting: 'memory.digest.checkMinute', value: 11, revision: 2, changed: false };
 const ack = (applied: readonly Applied[]) => Response.json({ ok: true, applied });
@@ -59,5 +60,27 @@ describe('saveTiming', () => {
     expect(result).toMatchObject({ state });
     expect(result).toHaveProperty('error');
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+const rows = Object.entries(baseline).map(([key, value]) => ({
+  key, value, scope: 'global', group: 'schedule', label: key, hint: '', applies: 'live', kind: { type: 'time' },
+}));
+
+describe('effective timing snapshots', () => {
+  it('ignores other scopes and reads even a colliding triple for repair', () => {
+    expect(readTiming([...rows, { ...rows[0], scope: 'conversation', value: '10:10' }])).toEqual(baseline);
+    expect(readTiming(rows.map(row => row.key === 'backup.time' ? { ...row, value: '03:00' } : row)))
+      .toEqual({ ...baseline, 'backup.time': '03:00' });
+  });
+
+  it.each([
+    { rows: rows.slice(1) },
+    { rows: [...rows, rows[0]] },
+    { rows: [{ ...rows[0], value: '24:00' }, ...rows.slice(1)] },
+    { rows: [...rows.slice(0, 2), { ...rows[2], value: 30 }] },
+    { rows: [...rows.slice(0, 2), { ...rows[2], value: '21' }] },
+  ])('refuses incomplete or unreliable timing snapshots', ({ rows }) => {
+    expect(readTiming(rows)).toBeNull();
   });
 });

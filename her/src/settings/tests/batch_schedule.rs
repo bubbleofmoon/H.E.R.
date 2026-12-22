@@ -5,6 +5,120 @@ fn schedule_setting(context: &RuntimeContext, key: &str, value: Value) -> (u16, 
 }
 
 #[test]
+fn schedule_rejects_bad_expected_timing_and_stale_untouched_baseline() {
+    let (root, context) = settings_fixture("schedule-conflict");
+    let invalid = [
+        json!("03:00"),
+        Value::Null,
+        json!({"memory.digest.time": "03:00", "backup.time": "04:00"}),
+        json!({"memory.digest.time": "03:00", "backup.time": "04:00", "memory.digest.checkMinute": 21, "extra.time": "05:00"}),
+        json!({"memory.digest.time": "03:00", "backup.time": "04:00", "memory.digest.checkMinute": "21"}),
+        json!({"memory.digest.time": "9:99", "backup.time": "04:00", "memory.digest.checkMinute": 21}),
+        json!({"memory.digest.time": "25:00", "backup.time": "04:00", "memory.digest.checkMinute": 21}),
+        json!({"memory.digest.time": "03:00", "backup.time": "04:00", "memory.digest.checkMinute": 30}),
+    ];
+    for expected in invalid {
+        let (status, _) = post(
+            &context,
+            "/api/settings/schedule",
+            json!({"settings": {"memory.digest.time": "02:13"}, "expectedTiming": expected}),
+        );
+        assert_eq!(status, 400);
+    }
+    assert!(!settings_db(&root).exists());
+    assert_eq!(
+        setting_view(&context, "memory.digest.time")["value"],
+        json!("03:00")
+    );
+    assert_eq!(
+        setting_view(&context, "backup.time")["value"],
+        json!("04:00")
+    );
+    assert_eq!(
+        setting_view(&context, "memory.digest.checkMinute")["value"],
+        json!(21)
+    );
+
+    assert_eq!(
+        schedule_setting(&context, "backup.time", json!("05:00")).0,
+        200
+    );
+    let before = audit_rows(&root);
+    let (status, receipt) = post(
+        &context,
+        "/api/settings/schedule",
+        json!({
+            "settings": {"memory.digest.time": "02:13"},
+            "expectedTiming": {"memory.digest.time": "03:00", "backup.time": "04:00", "memory.digest.checkMinute": 21},
+        }),
+    );
+    assert_eq!(status, 409);
+    assert_eq!(receipt["code"], "scheduleTimingConflict");
+    assert_eq!(audit_rows(&root), before);
+    assert_eq!(
+        setting_view(&context, "memory.digest.time")["value"],
+        json!("03:00")
+    );
+    assert_eq!(
+        setting_view(&context, "backup.time")["value"],
+        json!("05:00")
+    );
+    assert_eq!(
+        setting_view(&context, "memory.digest.checkMinute")["value"],
+        json!(21)
+    );
+}
+
+#[test]
+fn schedule_accepts_restored_baseline_unrelated_settings_and_legacy_updates() {
+    let (root, context) = settings_fixture("schedule-ok");
+    assert_eq!(
+        schedule_setting(&context, "backup.time", json!("05:00")).0,
+        200
+    );
+    assert_eq!(
+        schedule_setting(&context, "backup.time", json!("04:00")).0,
+        200
+    );
+    assert_eq!(schedule_setting(&context, QUIET_KEY, json!(4000)).0, 200);
+    let before = audit_rows(&root);
+    let (status, receipt) = post(
+        &context,
+        "/api/settings/schedule",
+        json!({
+            "settings": {"memory.digest.time": "02:13"},
+            "expectedTiming": {"memory.digest.time": "03:00", "backup.time": "04:00", "memory.digest.checkMinute": 21},
+        }),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(receipt["applied"].as_array().unwrap().len(), 1);
+    assert_eq!(audit_rows(&root).len(), before.len() + 1);
+    assert_eq!(
+        setting_view(&context, "memory.digest.time")["value"],
+        json!("02:13")
+    );
+    assert_eq!(
+        setting_view(&context, "backup.time")["value"],
+        json!("04:00")
+    );
+    assert_eq!(
+        setting_view(&context, "memory.digest.checkMinute")["value"],
+        json!(21)
+    );
+
+    let (status, _) = post(
+        &context,
+        "/api/settings/schedule",
+        json!({"settings": {"backup.time": "04:30"}}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        setting_view(&context, "backup.time")["value"],
+        json!("04:30")
+    );
+}
+
+#[test]
 fn schedule_collision_checks_cover_set_reset_and_undo() {
     let (root, context) = settings_fixture("schedule settings");
     let (status, body) = schedule_setting(&context, "memory.digest.time", json!("03:31"));

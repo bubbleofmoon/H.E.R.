@@ -232,7 +232,7 @@ fn set(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
 /// can be repaired atomically without intermediate 409 failures.
 fn schedule(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let context = caller.context();
-    let fields = body_fields(body, &["settings"])?;
+    let fields = body_fields(body, &["settings", "expectedTiming"])?;
     let settings = fields
         .get("settings")
         .and_then(Value::as_object)
@@ -242,6 +242,7 @@ fn schedule(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)>
         settings.iter().map(|(key, value)| (key.as_str(), value)).collect();
     caller.with_authority(|authority| {
         crate::config_tx::commit_setting_write(context, authority, || {
+            crate::settings::check_expected_timing(context, fields.get("expectedTiming"))?;
             let applied =
                 crate::settings::apply_schedule(context, &updates, "administrator", "console")?;
             let entries: Vec<Value> = applied
@@ -366,6 +367,8 @@ fn failure(status: u16, message: &str) -> (u16, &'static str, String) {
     let mut body = json!({"ok": false, "error": message});
     if status == 409 && message == crate::settings::REVISION_CONFLICT {
         body["code"] = json!("settingsRevisionConflict");
+    } else if status == 409 && message == crate::settings::TIMING_CONFLICT {
+        body["code"] = json!("scheduleTimingConflict");
     }
     (status, JSON_TYPE, body.to_string())
 }

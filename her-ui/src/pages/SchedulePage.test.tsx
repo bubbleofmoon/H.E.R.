@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
+import { markSessionChanged } from '../api/client';
 import { hasActiveScheduleWrites } from '../api/system';
 import { ConfirmModal, StickySaveBar, ToastHost } from '../components/Primitives';
 import { ConsoleProvider } from '../stores/consoleStore';
@@ -10,6 +11,9 @@ const BACKUP = 'backup.time';
 const CHECK = 'memory.digest.checkMinute';
 const CAP = 'reminders.maxTotal';
 const BATCH = '/api/settings/schedule';
+const INITIAL = { [DIGEST]: '03:00', [BACKUP]: '04:00', [CHECK]: 21 };
+const conflict = () => Response.json(
+  { ok: false, code: 'scheduleTimingConflict', error: 'changed' }, { status: 409 });
 
 type Values = Record<string, string | number>;
 
@@ -19,7 +23,7 @@ function receipt(settings: Values) {
 }
 
 async function fixture(initial: Values = {}) {
-  const saved: Values = { [DIGEST]: '03:00', [BACKUP]: '04:00', [CHECK]: 21, [CAP]: 20, ...initial };
+  const saved: Values = { ...INITIAL, [CAP]: 20, ...initial };
   const requests: { path: string; body: Record<string, unknown> }[] = [];
   const write = vi.fn(async (settings: Values) => {
     Object.assign(saved, settings);
@@ -52,7 +56,8 @@ async function fixture(initial: Values = {}) {
   const mount = () => render(<ConsoleProvider><SchedulePage /><StickySaveBar /><ToastHost /><ConfirmModal /></ConsoleProvider>);
   const page = mount();
   await waitFor(() => expect(screen.getByLabelText(DIGEST)).toHaveValue(saved[DIGEST]));
-  return { page, mount, requests, saved, write, failReads: () => { readError = true; } };
+  return { page, mount, requests, saved, write,
+    failReads: () => { readError = true; }, enableReads: () => { readError = false; } };
 }
 
 function edit(values: Values) {
@@ -79,7 +84,7 @@ it.each<{ before: Values; changes: Values }>([
   edit(changes);
   save();
   await waitFor(() => expect(requests).toHaveLength(1));
-  expect(requests[0]).toEqual({ path: BATCH, body: { settings: changes } });
+  expect(requests[0]).toEqual({ path: BATCH, body: { settings: changes, expectedTiming: { ...INITIAL, ...before } } });
   expect(saved).toMatchObject(changes);
   await waitFor(() => expect(screen.queryByRole('button', { name: '保存' })).toBeNull());
 });
@@ -170,4 +175,79 @@ it('blocks a remounted editor during a pending save and refreshes the new page w
   save();
   await waitFor(() => expect(saved[CHECK]).toBe(12));
   expect(requests).toHaveLength(2);
+});
+
+it('holds all three original times until a trusted refresh and explicit conflict review', async () => {
+  const { requests, saved, write } = await fixture();
+  edit({ [DIGEST]: '02:13' });
+  saved[BACKUP] = '06:00';
+  write.mockResolvedValueOnce(conflict());
+  save();
+  const review = await screen.findByText(/日程时间冲突。原值/);
+  expect(review.closest('[role="alert"]')).toBeTruthy();
+  expect(review).toHaveTextContent('04:00');
+  expect(review).toHaveTextContent('06:00');
+  expect(review).toHaveTextContent('02:13');
+  expect(requests[0].body).toEqual({ settings: { [DIGEST]: '02:13' }, expectedTiming: INITIAL });
+  expect(screen.getByLabelText(DIGEST)).toHaveValue('02:13');
+  save();
+  const confirm = await screen.findByRole('button', { name: '确认并保存' });
+  expect(requests).toHaveLength(1);
+  fireEvent.click(confirm);
+  await waitFor(() => expect(saved[DIGEST]).toBe('02:13'));
+  expect(requests[1].body).toEqual({
+    settings: { [DIGEST]: '02:13' }, expectedTiming: { ...INITIAL, [BACKUP]: '06:00' },
+  });
+});
+
+it('does not approve a proposal edited after confirmation opened', async () => {
+  const { requests, saved, write } = await fixture();
+  edit({ [DIGEST]: '02:13' });
+  saved[CHECK] = 8;
+  write.mockResolvedValueOnce(conflict());
+  save();
+  await screen.findByText(/日程时间冲突。原值/);
+  save();
+  const confirm = await screen.findByRole('button', { name: '确认并保存' });
+  edit({ [CHECK]: 12 });
+  fireEvent.click(confirm);
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(requests).toHaveLength(1);
+  expect(screen.getByLabelText(CHECK)).toHaveValue(12);
+});
+
+it('blocks stale review after an unreadable refresh, preserving the original draft', async () => {
+  const { requests, saved, write, failReads, enableReads } = await fixture();
+  edit({ [BACKUP]: '08:00' });
+  saved[CHECK] = 8;
+  write.mockImplementationOnce(async () => {
+    failReads();
+    return conflict();
+  });
+  save();
+  await screen.findByText(/刷新失败/);
+  save();
+  await waitFor(() => expect(hasActiveScheduleWrites()).toBe(false));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(requests).toHaveLength(1);
+  enableReads();
+  fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+  await waitFor(() => expect(screen.getByText(/日程时间冲突。原值/)).toHaveTextContent('08:00'));
+  expect(screen.getByLabelText(BACKUP)).toHaveValue('08:00');
+  save();
+  await screen.findByRole('button', { name: '确认并保存' });
+  expect(requests).toHaveLength(1);
+});
+
+it('ignores an old session response and never posts the remainder into a new session', async () => {
+  const { requests, write } = await fixture();
+  write.mockImplementationOnce(async () => {
+    markSessionChanged();
+    return conflict();
+  });
+  edit({ [DIGEST]: '01:14', [CAP]: 42 });
+  save();
+  await waitFor(() => expect(hasActiveScheduleWrites()).toBe(false));
+  expect(requests.map(r => r.path)).toEqual([BATCH]);
+  expect(screen.queryByText(/changed/)).toBeNull();
 });

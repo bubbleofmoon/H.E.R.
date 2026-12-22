@@ -146,7 +146,7 @@ pub(crate) use store::{
     archive_effective_model_endpoint, archive_known_secrets, archive_model_endpoint_override,
     backup_source, bootstrap_credentials,
     canonical_conversation, check_store_schema, classify_archive_model_endpoint_override,
-    complete_timing, console_changes,
+    check_expected_timing, complete_timing, console_changes,
     conversation_admitted, conversation_value, conversation_value_checked, conversation_value_checked_now, conversation_view,
     direct_change_error, learning_allowed, learning_allowed_now, temporary, learning_scope_within,
     harness_credential, has_endpoint_credentials,
@@ -166,7 +166,7 @@ pub(crate) use store::{
     apply_policy_changes, apply_policy_undo, policy_undo_changes, PolicyChange, PolicyReceipt,
     original_settings_config, scrub_config_endpoint, verify_archive_store, POLICY_BINDING,
     Applied, Change, InspectError, ModelEndpointSource, StoreInspection, WriteChecks,
-    StoredEndpointOverride, CONVERSATION_ERROR, STORAGE_ERROR, STORE_SIDECARS, WAL_SWITCH_WAIT, REVISION_CONFLICT,
+    StoredEndpointOverride, CONVERSATION_ERROR, STORAGE_ERROR, STORE_SIDECARS, TIMING_CONFLICT, WAL_SWITCH_WAIT, REVISION_CONFLICT,
 };
 
 /// #154: a request's `confirm` member: missing is false, a boolean is itself, anything else is 400.

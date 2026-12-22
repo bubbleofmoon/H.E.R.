@@ -5,6 +5,7 @@ import {
   SettingsResponse,
   apiRequest,
   fetchSettingsList,
+  getSessionRevision,
 } from './client';
 import type { QuotaBackoffStatus } from './run';
 
@@ -512,14 +513,15 @@ let settingsWriteGen = 0;
 let activeScheduleWrites = 0;
 let sharedScheduleSettings: SettingItemView[] | null = null;
 let sharedScheduleStale = false;
+let sharedSession = getSessionRevision();
 const scheduleSyncListeners = new Set<() => void>();
 
 function emitScheduleSync(): void {
   scheduleSyncListeners.forEach((fn) => fn());
 }
 
-export function getSettingsWriteGen(): number {
-  return settingsWriteGen;
+export function getSettingsWriteGen(): string {
+  return `${getSessionRevision()}:${settingsWriteGen}`;
 }
 
 export function bumpSettingsWriteGen(): void {
@@ -536,8 +538,8 @@ export function getSharedScheduleState(): {
   activeWrites: number;
 } {
   return {
-    settings: sharedScheduleSettings,
-    stale: sharedScheduleStale,
+    settings: sharedSession === getSessionRevision() ? sharedScheduleSettings : null,
+    stale: sharedSession !== getSessionRevision() || sharedScheduleStale,
     activeWrites: activeScheduleWrites,
   };
 }
@@ -555,23 +557,24 @@ export function finishScheduleWrite(): void {
 
 export function commitSharedSettingsRead(
   response: SettingsResponse,
-  readStartGen: number,
+  readStartGen: string,
 ): boolean {
-  if (readStartGen !== settingsWriteGen) {
+  if (readStartGen !== getSettingsWriteGen()) {
     return false;
   }
   if (!response.ok || response.storeError || !Array.isArray(response.settings)) {
     markSharedSettingsReadFailed(readStartGen);
     return false;
   }
+  sharedSession = getSessionRevision();
   sharedScheduleSettings = response.settings;
   sharedScheduleStale = false;
   emitScheduleSync();
   return true;
 }
 
-export function markSharedSettingsReadFailed(readStartGen: number): void {
-  if (readStartGen !== settingsWriteGen) {
+export function markSharedSettingsReadFailed(readStartGen: string): void {
+  if (readStartGen !== getSettingsWriteGen()) {
     return;
   }
   sharedScheduleStale = true;
@@ -584,7 +587,7 @@ export function markSharedScheduleStale(): void {
 }
 
 export async function refreshSharedScheduleSettings(): Promise<SettingItemView[] | null> {
-  const readStartGen = settingsWriteGen;
+  const readStartGen = getSettingsWriteGen();
   try {
     const res = await fetchSettingsList();
     return commitSharedSettingsRead(res, readStartGen) ? res.settings : null;
