@@ -8,6 +8,7 @@ import { runFaultSuite } from './faults.mjs';
 import { CONSOLE_TOKEN, withFixture } from './fixture.mjs';
 import { writeReport } from './report.mjs';
 import { allowHttpErrors, allowNetworkAborts, openPage, pages, unavailablePages, walks } from './walk.mjs';
+import { verifySchedule } from './schedule.mjs';
 
 const catalogue = JSON.parse(await fs.readFile(new URL('./catalogue.json', import.meta.url)));
 validateCatalogue(catalogue, walks, unavailablePages);
@@ -555,6 +556,21 @@ async function runLinuxViewport(browser, { viewport, theme, includeCaptures }) {
   });
 }
 
+async function runScheduleCheck(page, fixture, token, platform) {
+  const watcher = attachIssueWatchers(page);
+  try {
+    await openPage(page, fixture.origin, '/schedule', pages.schedule, token);
+    await allowHttpErrors(page, [409], () => verifySchedule(page, fixture.api), '/api/settings/schedule');
+    const issues = await watcher.drain();
+    assert.equal(issues.length, 0, issues.join('; '));
+    report.faults.push({
+      id: `schedule-${platform}`, label: 'Atomic schedule, midnight boundary, history and keyboard retry', status: 'pass',
+    });
+  } finally {
+    watcher.detach();
+  }
+}
+
 if (isWindows) {
   const browser = 'WebView2';
   let nativeSize;
@@ -605,6 +621,7 @@ if (isWindows) {
           bannerWatcher.detach();
         }
 
+        await runScheduleCheck(page, fixture, session, 'webview');
         for (const { route, heading } of WEBVIEW_ROUTES) {
           await captureRoute(page, {
             browser, size: nativeSize, route, theme: 'light', origin: fixture.origin, token: session, expectedHeading: heading,
@@ -632,6 +649,8 @@ if (isWindows) {
     }
     try {
       await withFixture(HER_TEST_CLI, async fixture => {
+        await withPage(browser, PRIMARY_VIEWPORT, fixture.origin,
+          page => runScheduleCheck(page, fixture, CONSOLE_TOKEN, 'chromium'));
         const canonical = canonicalOrigin(fixture.origin);
         const faultResults = await runFaultSuite({
           browser,
