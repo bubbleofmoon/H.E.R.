@@ -21,6 +21,10 @@ use crate::loopback_http::{Deadlines, HttpError, HttpResponse, ResponseLimits};
 #[path = "shadow_paired.rs"]
 pub mod paired;
 
+#[cfg(test)]
+#[path = "shadow_strategies_tests.rs"]
+mod strategies;
+
 const USAGE: &str = "\
 usage: her-cli eval shadow --synthetic-score-checks --json
        her-cli eval shadow --runtime-root <root> --history <file.jsonl> [--persona <file.json>] [--thresholds <file.json>] [--turns <N=200>] [--private-target <N=80>] [--group-target <N=120>] [--spot-check-out <file.json>] [--paired --gold-labels <file.json> [--provenance <synthetic|private>] [--synthetic-fixture-embeddings <file.json>] [--replay-id <id>]] [--json]";
@@ -1450,13 +1454,19 @@ fn with_arm_root<T>(
 }
 
 pub(super) fn run_arm(spec: ArmSpec<'_>) -> Result<ShadowArmRun, String> {
-    with_arm_root(|root| run_arm_in_root(spec, root))
+    with_arm_root(|root| run_arm_in_root(
+        spec,
+        root,
+        #[cfg(test)]
+        None,
+    ))
 }
 
 /// Stage and evaluate one isolated arm, including optional dense migration.
 fn run_arm_in_root(
     spec: ArmSpec<'_>,
     root: Arc<DisposableShadowRoot>,
+    #[cfg(test)] probe: Option<strategies::Probe>,
 ) -> Result<ShadowArmRun, String> {
     let runtime_root = spec.runtime_root.to_path_buf();
     let selected_turns = spec.selected_turns.to_vec();
@@ -1624,6 +1634,8 @@ fn run_arm_in_root(
                 *entry
             };
             let recent_list = recents.entry(turn.conv.clone()).or_default();
+            #[cfg(test)]
+            let seq = probe.as_ref().map_or(seq, |p| p.resume(recent_list));
             let msg_val = write_turn_social_state(&ctx, &turn.conv, turn, seq, recent_list, full_text_cap)?;
 
             let (prev_gen, prev_recalled) = read_wake_briefing_state(&ctx, &turn.conv, &token, None)?;
@@ -1760,6 +1772,10 @@ fn run_arm_in_root(
                 None => return Err("missing sparse shadow reference".into()),
             };
             in_process_model_requests += captured.len();
+            #[cfg(test)]
+            if let Some(p) = &probe {
+                p.observe(&captured);
+            }
             let mut prompt_tokens = 0;
             let mut tool_schema_tokens = 0;
             let mut repeated_prefix_tokens = 0;
@@ -2416,6 +2432,7 @@ mod tests {
                         capture_spot_checks: false,
                     },
                     root.clone(),
+                    None,
                 )?;
                 assert_eq!(arm.turns_replayed, 1);
                 let sample = &arm.turns[0];
