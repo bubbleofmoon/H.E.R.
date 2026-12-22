@@ -225,7 +225,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [qqLoginState, setQqLoginState] = useState('unknown');
   const [liveDisconnected, setLiveDisconnected] = useState(false);
   const [settings, setSettings] = useState<SettingItemView[]>([]);
-  const settingsRef = useRef<{ seq: number; generation: string; items: SettingItemView[] } | null>(null);
+  const settingsRef = useRef<{ generation: string; items: SettingItemView[] } | null>(null);
   const [settingsAvailable, setSettingsAvailable] = useState(false);
   const hadTimingBaseline = useRef(false);
   const [settingsSearchPolicy, setSettingsSearchPolicy] = useState<SettingsSearchPolicy | null>(null);
@@ -425,6 +425,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   useLayoutEffect(() => {
     return subscribeSettingsRead((rows, writing) => {
       if (!writing || signingOutRef.current) return;
+      settingsRef.current = rows ? { generation: getSettingsWriteGen(), items: rows } : null;
       setSettingsAvailable(rows !== null);
       if (!rows) return;
       // Keep the verified post-write snapshot even if the dashboard refresh fails.
@@ -437,6 +438,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (signingOutRef.current) return;
     const seq = ++liveSeqRef.current;
     const generation = hasActiveScheduleWrites() ? null : getSettingsWriteGen();
+    // A poll during publication cannot replace or invalidate its verified receipt.
+    if (generation !== null) settingsRef.current = null;
     const qqEpoch = qqEventSeqRef.current;
     const results = await Promise.allSettled([
       fetchConsoleStatus(),
@@ -505,7 +508,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const complete = checked && Boolean(readTiming(rows ?? null));
       // A fallback value after a store error must never make a pending draft look saved.
       const usable = checked && (complete || !hadTimingBaseline.current);
-      settingsRef.current = usable && rows ? { seq, generation, items: rows } : null;
+      settingsRef.current = usable && rows ? { generation, items: rows } : null;
       setSettingsAvailable(usable);
       setSettingsSearchPolicy(usable ? response?.searchPolicy ?? null : null);
       if (complete && response) {
@@ -554,6 +557,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const cancelRefresh = useCallback(() => {
     authSeqRef.current++;
     liveSeqRef.current++;
+    settingsRef.current = null;
   }, []);
 
   const clearSession = useCallback(() => {
@@ -581,7 +585,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const onAuthPage = pathname === '/login' || pathname === '/setup';
       if (onAuthPage && entry !== navigationSeqRef.current) return;
       setAuthStatus(status);
-      if (!status.authenticated) liveSeqRef.current++;
+      if (!status.authenticated) {
+        liveSeqRef.current++;
+        settingsRef.current = null;
+      }
       if (!status.passwordSet && !isDesktopOrigin()) {
         if (pathname !== '/setup') navigate('setup');
         return;
@@ -973,8 +980,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const unavailable = () => pushToast('设置或编辑状态已变化，请刷新后重新定位。', 'warn');
       const currentTarget = () => {
         const snapshot = settingsRef.current;
-        if (!snapshot || snapshot.seq !== liveSeqRef.current || signingOutRef.current ||
-            snapshot.generation !== getSettingsWriteGen() || hasActiveScheduleWrites() ||
+        if (!snapshot || signingOutRef.current || hasActiveScheduleWrites() ||
+            snapshot.generation !== getSettingsWriteGen() ||
             savingPageRef.current || inspectorBusyRef.current || isSettingWriteLocked(key) ||
             Array.from(editorsRef.current).some(editor => editor.busy)) return;
         // fetchSettingsList has already excluded retired and non-global entries.

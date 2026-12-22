@@ -167,7 +167,7 @@ export const SettingsRegistryTab: React.FC = () => {
         </div>
       </Card>
 
-      {groupedSections.length === 0 ? (
+      {settingsAvailable && groupedSections.length === 0 ? (
         <EmptyState
           icon={<SlidersHorizontal className="h-5 w-5" />}
           title="没有匹配的设置项"

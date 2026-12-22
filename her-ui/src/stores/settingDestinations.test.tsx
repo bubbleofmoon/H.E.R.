@@ -27,7 +27,13 @@ const tool = { ...alpha, key: 'socialV2.tools.sendVoice' };
 const endpoint = { ...model, key: 'harness.apiBaseUrl', value: 'https://fixture.invalid/v1', kind: { type: 'model endpoint' } };
 const secret = { ...alpha, key: 'harness.apiKey', group: 'endpoint credentials', kind: { type: 'password' }, value: undefined };
 const order = { ...alpha, key: 'webSearch.providerOrder', value: ['a', 'b'], kind: { type: 'ordered list', options: ['a', 'b'] } };
+const timing = [
+  { ...alpha, key: 'memory.digest.time', value: '01:00', kind: { type: 'daily time' } },
+  { ...alpha, key: 'memory.digest.checkMinute', value: 12, kind: { type: 'integer' } },
+  { ...alpha, key: 'backup.time', value: '04:00', kind: { type: 'daily time' } },
+];
 const items = [
+  ...timing,
   alpha, beta, managed, model, tool, endpoint, secret, order,
   { ...beta, key: 'fixture.schedule', group: 'schedule', label: 'Schedule fixture' },
   { ...beta, key: 'allow.groups', group: 'security', kind: { type: 'id list' }, value: ['13', '27'] },
@@ -161,13 +167,39 @@ it('refuses a stale-catalogue jump that would discard a draft until a fresh read
   expect(discard).toHaveBeenCalledTimes(1);
 });
 
+it.each([false, true])('uses a verified schedule receipt immediately, including a dashboard poll during the write (%s)', async poll => {
+  const { beginScheduleWrite, finishScheduleWrite, refreshSharedScheduleSettings } = await import('../api/system');
+  const { result, jump } = await setup();
+  beginScheduleWrite();
+  try {
+    await act(async () => { expect(await refreshSharedScheduleSettings()).not.toBeNull(); });
+    if (poll) await act(result.current.refreshLiveData);
+    jump(alpha.key);
+    expect(result.current.inspector).toBeNull();
+  } finally {
+    finishScheduleWrite();
+  }
+  jump(alpha.key);
+  await waitFor(() => expect(drawerSwitch()).toHaveFocus());
+});
+
+it('distinguishes a failed refresh from zero matching settings', async () => {
+  const { result, catalogue } = await setup('/settings');
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'absent-key' } });
+  expect(screen.getByText('没有匹配的设置项')).toBeInTheDocument();
+  catalogue.mockRejectedValueOnce(new Error('offline'));
+  await act(result.current.refreshLiveData);
+  expect(screen.getByText(/设置读取失败/)).toBeInTheDocument();
+  expect(screen.queryByText('没有匹配的设置项')).not.toBeInTheDocument();
+});
+
 it('keeps the source and drafts for absent, scoped, duplicate or unavailable destinations', async () => {
   const { result, jump, edit, catalogue, discard } = await setup();
   edit();
   for (const key of ['absent', 'scoped', 'unscoped', 'fixture']) jump(key);
   expect(result.current.confirmRequest).toBeNull();
   expect(result.current.inspector).toBeNull();
-  for (const reply of [{ ok: true, settings: [alpha, alpha] }, { ok: false, settings: items }]) {
+  for (const reply of [{ ok: true, settings: [...timing, alpha, alpha] }, { ok: false, settings: items }]) {
     catalogue.mockResolvedValueOnce(Response.json(reply));
     await act(result.current.refreshLiveData);
     jump(alpha.key);
@@ -296,7 +328,7 @@ it.each(['missing', 'fallback'])('protects Schedule drafts against a %s source a
   const field = () => screen.getByRole('switch', { name: 'Schedule fixture' });
   fireEvent.click(field());
   const response = condition === 'missing'
-    ? { ok: true, settings: [alpha] }
+    ? { ok: true, settings: [...timing, alpha] }
     : { ok: true, storeError: 'offline', settings: items.map(item => ({ ...item, value: true })) };
   catalogue.mockImplementation(async () => Response.json(response));
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '刷新' })); });
@@ -348,7 +380,7 @@ it('uses a new baseline after an explicit drawer discard', async () => {
   jump(beta.key);
   fireEvent.click(drawerSwitch());
   const fresh = { ...beta, editRevision: 'v2' };
-  catalogue.mockImplementation(async () => Response.json({ ok: true, settings: [fresh] }));
+  catalogue.mockImplementation(async () => Response.json({ ok: true, settings: [...timing, fresh] }));
   await act(result.current.refreshLiveData);
   fireEvent.click(within(drawer()).getByRole('button', { name: '放弃' }));
   fireEvent.click(drawerSwitch());
@@ -366,7 +398,7 @@ it('rechecks a retained source when a refresh removes its key', async () => {
   fireEvent.click(getSwitch());
   act(() => result.current.setInspector({ kind: 'setting', key: alpha.key }));
   fireEvent.click(drawerSwitch());
-  catalogue.mockResolvedValueOnce(Response.json({ ok: true, settings: [beta] }));
+  catalogue.mockResolvedValueOnce(Response.json({ ok: true, settings: [...timing, beta] }));
   await act(result.current.refreshLiveData);
   jump(beta.key);
   expect(result.current.confirmRequest?.description).toMatch(/行为参数.*抽屉/);
@@ -457,7 +489,7 @@ it.each(['page', 'drawer', 'target', 'scope', 'missing scope', 'expiry', 'pendin
       const stale = change.endsWith('scope') ? { scope: change === 'scope' ? 'local' : undefined } : { editRevision: 'v2' };
       catalogue.mockResolvedValueOnce(change === 'expiry'
         ? Response.json({ ok: false }, { status: 401 })
-        : Response.json({ ok: true, settings: [{ ...alpha, ...stale }, beta] }));
+        : Response.json({ ok: true, settings: [...timing, { ...alpha, ...stale }, beta] }));
       await act(result.current.refreshLiveData);
     }
     await act(async () => original.onConfirm());
