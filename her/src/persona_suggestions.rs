@@ -3,6 +3,7 @@
 //! limits, owner notices, and one-step undo (`docs/agents/prompts-modes.md`, Ticket #31 / #553).
 
 mod manual;
+mod undo;
 
 use crate::conversation_state::ConversationState;
 use crate::evolution_store::{
@@ -1564,13 +1565,13 @@ pub(crate) fn submit_from_tool_with_route(
                 }
             };
 
+            let application = crate::turn_ledger::mint_id("activation-");
             match crate::persona::finalize_auto_candidate(
                 context,
                 &persona_id,
                 candidate_version,
                 base_version,
-                true,
-                None,
+                Ok(&application),
                 &crate::persona::no_authority,
             ) {
                 Ok(active_now) => {
@@ -1596,19 +1597,20 @@ pub(crate) fn submit_from_tool_with_route(
                         item["proposedText"] = json!(gate.final_proposed_text.clone());
                         item["patch"] = gate.final_patch.clone();
                         item["gateSummary"] = summary_val.clone();
+                        item["applicationId"] = json!(application);
+                        item["applicationOrigin"] = json!(if gate.summary.narrowed { "narrowed" } else { "auto" });
+                        let mut ledger = ledger_entry_from_suggestion(
+                            context,
+                            &item,
+                            crate::evolution_ledger::LedgerStatus::Accepted,
+                            Some(base_version),
+                            Some(active_now),
+                            outcome_msg.clone(),
+                            Some(full_summary.clone()),
+                        );
+                        crate::evolution_store::bind_acceptance(&item, &mut ledger)?;
                         save_suggestion_tx(tx, &item)?;
-                        insert_ledger_entry_in_tx(
-                            tx,
-                            ledger_entry_from_suggestion(
-                                context,
-                                &item,
-                                crate::evolution_ledger::LedgerStatus::Accepted,
-                                Some(base_version),
-                                Some(active_now),
-                                outcome_msg.clone(),
-                                Some(full_summary.clone()),
-                            ),
-                        )?;
+                        insert_ledger_entry_in_tx(tx, ledger)?;
                         Ok(())
                     });
                     if let Err((_, store_err)) = store_res {
@@ -1661,8 +1663,7 @@ pub(crate) fn submit_from_tool_with_route(
                         &persona_id,
                         candidate_version,
                         base_version,
-                        false,
-                        Some(&err),
+                        Err(&err),
                         &crate::persona::no_authority,
                     );
                     let store_res = mutate_persona_suggestions(context, |tx| {
@@ -1762,8 +1763,7 @@ fn settle_failed_faithfulness(
         persona_id,
         candidate_version,
         base_version,
-        false,
-        Some(fail_summary),
+        Err(fail_summary),
         &crate::persona::no_authority,
     );
     match finalize_res {
@@ -2056,60 +2056,7 @@ pub(crate) fn undo(
     id: &str,
     authority: crate::persona::Authority<'_>,
 ) -> Result<Value, Failure> {
-    let id = id.trim();
-    if id.is_empty() {
-        return Err(fail(400, "id is required"));
-    }
-    let _auth_check = authority()?;
-    drop(_auth_check);
-
-    let suggestion = find_persona_suggestion(context, id)?
-        .ok_or_else(|| fail(404, "suggestion not found"))?;
-    let status = suggestion["status"].as_str().unwrap_or("");
-    if status != "applied" && status != "approved" {
-        return Err(fail(409, "suggestion is not in an undoable state"));
-    }
-    let persona_id = suggestion["personaId"]
-        .as_str()
-        .ok_or_else(|| fail(409, "suggestion missing personaId"))?
-        .to_string();
-    let prev_ver = suggestion["previousActiveVersion"]
-        .as_u64()
-        .ok_or_else(|| fail(409, "suggestion has no previous version to restore"))?;
-
-    let (active_ver, persona_name) =
-        crate::persona::rollback_to_version(context, &persona_id, prev_ver, authority)?;
-
-    let updated = mutate_persona_suggestions(context, |tx| {
-        let mut item = load_suggestion_tx(tx, id)?
-            .ok_or_else(|| fail(404, "suggestion not found"))?;
-        item["status"] = json!("reverted");
-        item["resolvedBy"] = json!("undo");
-        item["undoneAt"] = json!(now());
-        save_suggestion_tx(tx, &item)?;
-        insert_ledger_entry_in_tx(
-            tx,
-            ledger_entry_from_suggestion(
-                context,
-                &item,
-                crate::evolution_ledger::LedgerStatus::Reverted,
-                item["appliedVersion"].as_u64(),
-                Some(active_ver),
-                format!("undone by owner; rolled back to v{active_ver}"),
-                Some(json!({"stage": "undo", "resolvedBy": "owner"})),
-            ),
-        )?;
-        Ok(item)
-    })?;
-
-    Ok(json!({
-        "ok": true,
-        "id": id,
-        "personaId": persona_id,
-        "personaName": persona_name,
-        "activeVersion": active_ver,
-        "suggestion": updated
-    }))
+    undo::apply(context, id, authority)
 }
 
 /// Console `POST /api/personas/auto-rules`: updates `editMode` / `autoRules` and optionally
@@ -2262,6 +2209,142 @@ mod tests {
         crate::evolution_ledger::query_entries(ctx, &Default::default())
             .unwrap()
             .0
+    }
+
+    // These fixtures exercise publication and undo, independently of the slow evaluator.
+    fn passed_gate(item: &Value) -> crate::regression_gate::GateOutcome {
+        use crate::regression_gate::{scoring, GateOutcome, GateSummary};
+        GateOutcome {
+            passed: true,
+            final_proposed_text: item["proposedText"].as_str().unwrap().to_owned(),
+            final_patch: json!({"notes": item["proposedText"]}),
+            final_candidate: Value::Null,
+            summary: GateSummary {
+                passed: true,
+                deduplicated_rejection: false,
+                narrowed: false,
+                narrowing_attempts: 0,
+                narrowed_condition: None,
+                layer1_failures: vec![],
+                delta_hurt: 0,
+                delta_gap: 0,
+                delta_gain: 1,
+                pinned_count: 0,
+                delta_tokens: 0,
+                cost_budget_tokens: scoring::annealed_cost_budget(0, 1),
+                cost_ok: true,
+                leakage_ok: true,
+                leakage_findings: vec![],
+                pruned_lines: 0,
+                regret_summary: vec![],
+                rejection_reason: None,
+                faithfulness_passed: Some(true),
+                model_l2_passed: None,
+            },
+        }
+    }
+
+    fn approved_manual(label: &str) -> Fixture {
+        let (fix, item) = pending_manual(label, false);
+        let doc = crate::persona::load(&fix.context).unwrap();
+        let base = crate::persona::active_version_record(&doc, "p1").unwrap();
+        let approved = manual::settle(
+            &fix.context, &item, &base, passed_gate(&item), &crate::persona::open_authority,
+        ).unwrap();
+        assert_eq!(approved["activeVersion"], 2);
+        fix
+    }
+
+    fn assert_undo_refused(fix: &Fixture, active: u64, from_body: bool) {
+        let open = &crate::persona::open_authority;
+        let ctx = RuntimeContext::from_root(&fix.root).unwrap();
+        let before = manual_outcomes(&ctx).len();
+        let err = if from_body {
+            undo_from_body(&ctx, &json!({"id": "ps1"}), open)
+        } else {
+            undo(&ctx, "ps1", open)
+        }.unwrap_err();
+        assert_eq!(err.0, 409);
+        let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+        assert_eq!(crate::persona::load(&reopened).unwrap()["personas"]["p1"]["activeVersion"], active);
+        assert_eq!(find_persona_suggestion(&reopened, "ps1").unwrap().unwrap()["status"], "approved");
+        assert_eq!(manual_outcomes(&reopened).len(), before);
+    }
+
+    #[test]
+    fn undo_refuses_after_update_activates_newer_version() {
+        let fix = approved_manual("undo-newer");
+        let updated = crate::persona::update(
+            &fix.context, &json!({"id":"p1","notes":"new"}), &crate::persona::open_authority,
+        ).unwrap();
+        assert_eq!(updated["activeVersion"], 3);
+        assert_undo_refused(&fix, 3, false);
+    }
+
+    #[test]
+    fn undo_refuses_an_explicit_reselection_even_after_switching_back() {
+        for steps in [&[2][..], &[1, 2]] {
+            let fix = approved_manual(&format!("undo-reselect-{}", steps.len()));
+            for version in steps {
+                crate::persona::approve(
+                    &fix.context, &json!({"id":"p1", "version":version}), &crate::persona::open_authority,
+                ).unwrap();
+            }
+            assert_undo_refused(&fix, 2, true);
+        }
+    }
+
+    #[test]
+    fn undo_refuses_when_activation_proof_is_missing() {
+        let fix = approved_manual("undo-no-proof");
+        let mut doc = crate::persona::load(&fix.context).unwrap();
+        doc["personas"]["p1"].as_object_mut().unwrap().remove("suggestionActivation");
+        std::fs::write(fix.root.join("data/personas.json"), doc.to_string()).unwrap();
+        assert_undo_refused(&fix, 2, false);
+    }
+
+    #[test]
+    fn undo_requires_exact_predecessor_application_decision_and_permission() {
+        let fix = approved_manual("undo-proof");
+        let ctx = &fix.context;
+        let path = fix.root.join("data/personas.json");
+        let doc = crate::persona::load(ctx).unwrap();
+        let mut damaged = doc.clone();
+        damaged["personas"]["p1"]["versions"][0]["notes"] = json!("replaced");
+        std::fs::write(&path, damaged.to_string()).unwrap();
+        assert_undo_refused(&fix, 2, true);
+        damaged = doc.clone();
+        damaged["personas"]["p1"]["versions"][0]["approved"] = json!(false);
+        std::fs::write(&path, damaged.to_string()).unwrap();
+        assert_undo_refused(&fix, 2, false);
+        std::fs::write(&path, doc.to_string()).unwrap();
+
+        let authority_calls = std::cell::Cell::new(0);
+        let revoked = || {
+            authority_calls.set(authority_calls.get() + 1);
+            if authority_calls.get() == 1 { Ok(None) } else { Err(fail(403, "revoked")) }
+        };
+        assert_eq!(undo(ctx, "ps1", &revoked).unwrap_err().0, 403);
+        assert_eq!(crate::persona::load(ctx).unwrap(), doc);
+        let mut changed = find_persona_suggestion(ctx, "ps1").unwrap().unwrap();
+        assert_eq!(changed["applicationOrigin"], "manual");
+        changed["reason"] = json!("changed");
+        mutate_persona_suggestions(ctx, |tx| save_suggestion_tx(tx, &changed)).unwrap();
+        assert_undo_refused(&fix, 2, false);
+    }
+
+    #[test]
+    fn undo_succeeds_when_only_inactive_core_draft_exists() {
+        let fix = approved_manual("undo-inactive-core-draft");
+        let ctx = &fix.context;
+        let open = &crate::persona::open_authority;
+        let draft = crate::persona::update(ctx, &json!({"id": "p1", "core": "changed core"}), open).unwrap();
+        assert_eq!(draft["activeVersion"], 2);
+        crate::persona::assign(ctx, &json!({"default": "p1"}), open).unwrap();
+        undo(ctx, "ps1", open).unwrap();
+        let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+        assert_eq!(crate::persona::load(&reopened).unwrap()["personas"]["p1"]["activeVersion"], 1);
+        assert_eq!(find_persona_suggestion(&reopened, "ps1").unwrap().unwrap()["status"], "reverted");
     }
 
     struct EvalHookGuard;
@@ -4029,6 +4112,13 @@ mod tests {
         assert_eq!(gs["deltaHurt"], 0, "{gs}");
         assert!(gs["deltaGain"].as_u64().unwrap_or(0) >= 1, "{gs}");
         assert!(gs["pinnedCount"].as_u64().unwrap_or(0) >= 1, "{gs}");
+
+        let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+        let id = auto_res["id"].as_str().unwrap();
+        let accepted = find_persona_suggestion(&reopened, id).unwrap().unwrap();
+        assert_eq!(accepted["applicationOrigin"], "narrowed");
+        let restored = undo(&reopened, id, open).unwrap();
+        assert_eq!(restored["activeVersion"], accepted["previousActiveVersion"]);
 
         // Manual approve also runs Regression Gate and refuses fabricated/contradictory edits
         update_auto_rules(
