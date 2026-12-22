@@ -34,6 +34,7 @@ export class ApiRequestError extends Error {
 
 export interface SettingItemView {
   key: string;
+  scope?: string;
   label: string;
   hint: string;
   group: string;
@@ -101,6 +102,10 @@ type UnauthorizedHandler = () => void;
 
 let onUnauthorized: UnauthorizedHandler | null = null;
 let sessionRevision = 0;
+
+export function getSessionRevision(): number {
+  return sessionRevision;
+}
 
 // Requests from a prior browser session still reject, but cannot redirect its replacement.
 export function markSessionChanged(): void {

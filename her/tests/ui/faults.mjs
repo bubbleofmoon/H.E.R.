@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
+import { verifyScheduleRace } from './schedule.mjs';
 
 const LIVE_POLL_PATHS = new Set([
   '/api/status',
@@ -731,6 +732,27 @@ export async function runFaultSuite({
           const saveBar = page.locator('div.fixed.bottom-0').filter({ hasText: '全局设置有 1 项未保存更改' });
           await saveBar.getByRole('button', { name: '放弃', exact: true }).click();
           await saveBar.waitFor({ state: 'hidden', timeout: 5000 });
+        });
+
+      await runCheck(results, page, watcher, 'schedule-two-browsers',
+        'Only one browser can publish a shared timing baseline before explicit conflict review', async () => {
+          await withPage(browser, viewport, fixture.origin, async peer => {
+            const peerWatcher = attachIssueWatchers(peer);
+            try {
+              await peer.goto(`${canonical}/login`, { waitUntil: 'domcontentloaded' });
+              await peer.getByPlaceholder('输入管理员密码…').fill('fixture-phrase-one');
+              await peer.getByRole('button', { name: '登录' }).first().click();
+              await peer.waitForURL(url => url.pathname === '/');
+              await Promise.all([page, peer].map(p => openPage(p, canonical, '/schedule', pages.schedule)));
+              const path = '/api/settings/schedule';
+              await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+                () => verifyScheduleRace(page, peer, fixture.api), path), path);
+              const issues = await peerWatcher.drain();
+              assert.equal(issues.length, 0, issues.join('; '));
+            } finally {
+              peerWatcher.detach();
+            }
+          });
         });
 
       await runCheck(results, page, watcher, 'mid-edit-401-expiry',

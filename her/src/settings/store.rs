@@ -3486,6 +3486,31 @@ pub(crate) fn apply_checked(
     store(context, setting, Some(value), normalized, actor, source, checks)
 }
 
+pub(crate) const TIMING_CONFLICT: &str = "The schedule changed. Review its three current values before saving.";
+
+/// Called inside the administrator's configuration gate, before publishing any changes.
+/// Compare effective values, including defaults. Unrelated writes and restored values are fine.
+pub(crate) fn check_expected_timing(
+    context: &RuntimeContext,
+    expected: Option<&Value>,
+) -> Result<(), (u16, String)> {
+    let Some(expected) = expected else { return Ok(()) };
+    let keys = [&super::DIGEST_TIME, &super::BACKUP_TIME, &super::DIGEST_CHECK_MINUTE];
+    if expected.as_object().map(|values| values.len()) != Some(keys.len())
+        || keys.iter().any(|key| key.normalize(&expected[key.key]).is_none())
+    {
+        return Err((400, "expectedTiming must contain all three valid schedule times".to_string()));
+    }
+
+    let mut document = raw_config(context).map_err(|error| (503, error))?;
+    let stored = stored_values(context).map_err(|error| (503, error))?;
+    overlay_values(&mut document, &stored);
+    if keys.iter().any(|key| key.read(&document) != expected[key.key]) {
+        return Err((409, TIMING_CONFLICT.to_string()));
+    }
+    Ok(())
+}
+
 /// Tests the effective schedule after applying all writes in this request. Callers hold the configuration gate.
 fn check_schedule_change(
     mut document: Value,

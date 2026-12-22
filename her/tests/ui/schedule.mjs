@@ -74,3 +74,57 @@ export async function verifySchedule(page, api) {
   await values({ ...INITIAL, [DIGEST]: '23:45', [BACKUP]: '00:15' });
   await checkHistory(beforeReject, { [DIGEST]: '23:45', [BACKUP]: '00:15' });
 }
+
+export async function verifyScheduleRace(left, right, api) {
+  const rows = Object.fromEntries((await api('/api/settings')).settings.map((r) => [r.key, r]));
+  assert.ok(rows[DIGEST]?.label, 'missing digest setting');
+  const baseline = { [DIGEST]: rows[DIGEST].value, [BACKUP]: rows[BACKUP].value, [MINUTE]: rows[MINUTE].value };
+  assert.equal(baseline[MINUTE], 21);
+  const history = async () => (await api('/api/settings/history?setting=' + DIGEST)).entries;
+  const initialHistory = await history();
+  const bodyFor = (value) => ({ settings: { [DIGEST]: value }, expectedTiming: { ...baseline } });
+  const isSchedulePost = (r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/settings/schedule';
+  const waitSchedule = (page) => page.waitForResponse(isSchedulePost);
+  const label = rows[DIGEST].label;
+  const leftField = left.getByLabel(label, { exact: true });
+  const rightField = right.getByLabel(label, { exact: true });
+  await Promise.all([leftField.fill('02:10'), rightField.fill('05:11')]);
+  const [leftResponse, rightResponse] = await Promise.all([
+    waitSchedule(left), waitSchedule(right), left.keyboard.press('Control+s'), right.keyboard.press('Control+s'),
+  ]);
+  const race = [
+    { page: left, field: leftField, value: '02:10', response: leftResponse },
+    { page: right, field: rightField, value: '05:11', response: rightResponse },
+  ];
+  for (const item of race) assert.deepEqual(item.response.request().postDataJSON(), bodyFor(item.value));
+  const [winner, loser] = race.sort((a, b) => a.response.status() - b.response.status());
+  assert.equal(winner.response.status(), 200);
+  assert.equal(loser.response.status(), 409);
+  assert.equal((await loser.response.json()).code, 'scheduleTimingConflict');
+  const values = Object.fromEntries((await api('/api/settings')).settings.map((r) => [r.key, r.value]));
+  assert.deepEqual(
+    { [DIGEST]: values[DIGEST], [BACKUP]: values[BACKUP], [MINUTE]: values[MINUTE] },
+    { ...baseline, [DIGEST]: winner.value },
+  );
+  const raceHistory = await history();
+  assert.deepEqual(raceHistory.slice(1), initialHistory);
+  assert.equal(raceHistory[0].new, winner.value);
+  const alert = loser.page.getByRole('alert').filter({ hasText: '日程时间冲突。原值' });
+  await alert.waitFor({ state: 'visible' });
+  const message = await alert.innerText();
+  for (const value of [baseline[DIGEST], winner.value, loser.value]) assert(message.includes(value));
+  assert.equal(await winner.field.inputValue(), winner.value);
+  assert.equal(await loser.field.inputValue(), loser.value);
+  await loser.page.keyboard.press('Control+s');
+  const confirm = loser.page.getByRole('button', { name: '确认并保存', exact: true });
+  await confirm.waitFor({ state: 'visible' });
+  const [retryResponse] = await Promise.all([waitSchedule(loser.page), confirm.click()]);
+  assert.equal(retryResponse.status(), 200);
+  assert.deepEqual(retryResponse.request().postDataJSON(), {
+    settings: { [DIGEST]: loser.value }, expectedTiming: { ...baseline, [DIGEST]: winner.value },
+  });
+  const retryHistory = await history();
+  assert.deepEqual(retryHistory.slice(1), raceHistory);
+  assert.equal(retryHistory[0].new, loser.value);
+  await loser.page.getByRole('button', { name: '保存', exact: true }).waitFor({ state: 'hidden' });
+}

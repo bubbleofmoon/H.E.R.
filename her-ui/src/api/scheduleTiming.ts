@@ -1,10 +1,46 @@
-import { ApiRequestError, apiRequest } from './client';
+import { ApiRequestError, SettingItemView, apiRequest } from './client';
 
 const TIMING_KEYS = ['memory.digest.time', 'backup.time', 'memory.digest.checkMinute'] as const;
 export type TimingKey = (typeof TIMING_KEYS)[number];
+export type Timing = {
+  'memory.digest.time': string;
+  'backup.time': string;
+  'memory.digest.checkMinute': number;
+};
+
+export function readTiming(rows: readonly SettingItemView[] | null): Timing | null {
+  if (rows === null) return null;
+  const found: Partial<Timing> = {};
+  for (const row of rows) {
+    if (row?.scope !== 'global') continue;
+    const { key, value } = row;
+    if (key === 'memory.digest.time' || key === 'backup.time') {
+      if (found[key] !== undefined || typeof value !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value)) return null;
+      found[key] = value;
+    } else if (key === 'memory.digest.checkMinute') {
+      if (found[key] !== undefined || typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 29) return null;
+      found[key] = value;
+    }
+  }
+  const { 'memory.digest.time': digest, 'backup.time': backup, 'memory.digest.checkMinute': minute } = found;
+  return digest === undefined || backup === undefined || minute === undefined
+    ? null
+    : { 'memory.digest.time': digest, 'backup.time': backup, 'memory.digest.checkMinute': minute };
+}
+
+export function timingReview(original: Timing, current: Timing, changes: Record<string, unknown>): string {
+  const summary = (values: Timing) =>
+    `摘要 ${values['memory.digest.time']}、备份 ${values['backup.time']}、每半小时第 ${values['memory.digest.checkMinute']} 分钟检查`;
+  return `原值为${summary(original)}。当前为${summary(current)}。拟保存${summary({ ...current, ...changes })}。`;
+}
+
+export function isTimingConflict(error: unknown): boolean {
+  return error instanceof ApiRequestError && error.status === 409 && error.payload.code === 'scheduleTimingConflict';
+}
+
 export type SaveTimingResult =
   | { state: 'committed' }
-  | { state: 'refused' | 'uncertain'; error: unknown };
+  | { state: 'conflict' | 'refused' | 'uncertain'; error: unknown };
 
 export function isTimingKey(key: string): key is TimingKey {
   return TIMING_KEYS.some(k => k === key);
@@ -27,17 +63,18 @@ function completeReceipt(raw: Record<string, unknown>, settings: Record<string, 
   return pending.size === 0;
 }
 
-export async function saveTiming(settings: Record<string, unknown>): Promise<SaveTimingResult> {
+export async function saveTiming(settings: Record<string, unknown>, expectedTiming: Timing): Promise<SaveTimingResult> {
   const keys = Object.keys(settings);
   if (!keys.length || !keys.every(isTimingKey)) {
     return { state: 'refused', error: new Error('请选择需要保存的日程时间') };
   }
   try {
-    const raw = await apiRequest('/api/settings/schedule', { method: 'POST', body: { settings } });
+    const raw = await apiRequest('/api/settings/schedule', { method: 'POST', body: { settings, expectedTiming } });
     return completeReceipt(raw, settings)
       ? { state: 'committed' }
       : { state: 'uncertain', error: new Error('日程保存回执不完整') };
   } catch (error) {
+    if (isTimingConflict(error)) return { state: 'conflict', error };
     return { state: isWriteRefusal(error) ? 'refused' : 'uncertain', error };
   }
 }

@@ -4,10 +4,11 @@ import {
   ApiRequestError,
   SettingItemView,
   fetchSettingsList,
+  getSessionRevision,
   resetSettingValue,
   saveSettingValue,
 } from '../api/client';
-import { isTimingKey, isWriteRefusal, saveTiming } from '../api/scheduleTiming';
+import { Timing, isTimingKey, isWriteRefusal, readTiming, saveTiming, timingReview } from '../api/scheduleTiming';
 import {
   LegacyTaskRow,
   RunView,
@@ -67,6 +68,9 @@ export const SchedulePage: React.FC = () => {
 
   const initialShared = getSharedScheduleState();
   const [dirtyDrafts, setDirtyDrafts] = useState<Record<string, unknown>>({});
+  const editVersion = useRef(0);
+  const [timingBase, setTimingBase] = useState<Timing | null>(null);
+  const [timingConflict, setTimingConflict] = useState(false);
   const [verifiedSettings, setVerifiedSettings] = useState<SettingItemView[] | null>(
     initialShared.settings,
   );
@@ -155,6 +159,16 @@ export const SchedulePage: React.FC = () => {
     () => dirtySettings.some((s) => validateSettingDraft(s, dirtyDrafts[s.key]) !== null),
     [dirtyDrafts, dirtySettings],
   );
+
+  const proposedTiming = useMemo(() => Object.fromEntries(
+    dirtySettings.filter(s => isTimingKey(s.key))
+      .map(s => [s.key, parseSettingDraftForSave(s, dirtyDrafts[s.key])]),
+  ), [dirtySettings, dirtyDrafts]);
+  const timingDirty = Object.keys(proposedTiming).length > 0;
+  const currentTiming = useMemo(() => scheduleBaselineStale ? null : readTiming(verifiedSettings),
+    [scheduleBaselineStale, verifiedSettings]);
+  const review = timingConflict && timingBase && currentTiming
+    ? timingReview(timingBase, currentTiming, proposedTiming) : null;
 
   const loadUpcoming = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -319,6 +333,15 @@ export const SchedulePage: React.FC = () => {
 
   const handleDraftChange = useCallback(
     (key: string, val: unknown) => {
+      if (isTimingKey(key) && (!timingBase || (!timingDirty && !busy))) {
+        if (!currentTiming) {
+          pushToast('请先刷新并核对三个日程时间', 'warn');
+          return;
+        }
+        setTimingBase(currentTiming);
+        setTimingConflict(false);
+      }
+      editVersion.current += 1;
       settingEditGenRef.current[key] = (settingEditGenRef.current[key] ?? 0) + 1;
       const serverItem = scheduleSettings.find((s) => s.key === key);
       setDirtyDrafts((prev) => {
@@ -338,7 +361,7 @@ export const SchedulePage: React.FC = () => {
         return next;
       });
     },
-    [scheduleSettings],
+    [busy, currentTiming, pushToast, scheduleSettings, timingBase, timingDirty],
   );
 
   const verifyLiveScheduleBaseline = useCallback(async () => {
@@ -348,7 +371,7 @@ export const SchedulePage: React.FC = () => {
       refreshLiveData(),
       mountedRef.current ? loadUpcoming() : Promise.resolve(),
     ]);
-    return verified && !getSharedScheduleState().stale;
+    return Boolean(readTiming(verified)) && !getSharedScheduleState().stale;
   }, [loadUpcoming, refreshLiveData]);
 
   const handleResetSetting = useCallback(
@@ -402,9 +425,10 @@ export const SchedulePage: React.FC = () => {
     [busy, openConfirm, pushToast, verifyLiveScheduleBaseline],
   );
 
-  const handleSaveScheduleSettings = useCallback(async () => {
+  const submitSchedule = useCallback(async (baseline: Timing | null) => {
     if (busy || hasActiveScheduleWrites() || dirtySettings.length === 0 || hasScheduleValidationErrors) return;
 
+    const session = getSessionRevision();
     const changes = dirtySettings.map(setting => ({
       setting,
       value: parseSettingDraftForSave(setting, dirtyDrafts[setting.key]),
@@ -421,23 +445,33 @@ export const SchedulePage: React.FC = () => {
     if (touchesBackup) beginExternalBackupTimeSave();
     setBusy(true);
     try {
-      if (getSharedScheduleState().stale) {
-        await refreshSharedScheduleSettings();
-        if (mountedRef.current) pushToast('请核对刷新后的日程设置再保存', 'warn');
+      if (getSharedScheduleState().stale || (timingDirty && (!baseline || !currentTiming))) {
+        const fresh = readTiming(await refreshSharedScheduleSettings());
+        if (mountedRef.current && session === getSessionRevision()) {
+          pushToast(fresh ? '请核对刷新后的日程设置再保存' : '尚无法核对日程时间，请刷新后重试', 'warn');
+        }
         return;
       }
       const timing = changes.filter(c => isTimingKey(c.setting.key));
-      if (timing.length) {
-        const result = await saveTiming(Object.fromEntries(timing.map(c => [c.setting.key, c.value])));
+      if (timing.length && baseline) {
+        const result = await saveTiming(proposedTiming, baseline);
+        if (session !== getSessionRevision()) return;
         if (result.state === 'committed') {
           saved.push(...timing);
+          if (mountedRef.current) {
+            setTimingBase({ ...baseline, ...proposedTiming });
+            setTimingConflict(false);
+          }
+        } else if (result.state === 'conflict') {
+          if (mountedRef.current) setTimingConflict(true);
+          failures.push('日程时间已在别处更改，草稿已保留');
         } else {
           const outcome = result.state === 'refused' ? '保存被拒绝' : '结果未确认';
           failures.push(`日程时间${outcome}：${formatErrorMessage(result.error)}`);
         }
       }
       for (const item of changes) {
-        if (!mountedRef.current) break;
+        if (!mountedRef.current || session !== getSessionRevision()) break;
         const { setting, value } = item;
         if (isTimingKey(setting.key) || !current(item)) continue;
         try {
@@ -450,8 +484,9 @@ export const SchedulePage: React.FC = () => {
       }
 
       // Read back even after losing the response or leaving the page. Never replay a write.
+      if (session !== getSessionRevision()) return;
       const verified = await verifyLiveScheduleBaseline();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || session !== getSessionRevision()) return;
       if (!verified) failures.push('刷新失败，请刷新核对后再操作');
       if (saved.length) {
         setDirtyDrafts(prev => {
@@ -470,9 +505,34 @@ export const SchedulePage: React.FC = () => {
       finishScheduleWrite();
       if (mountedRef.current) setBusy(false);
     }
-  }, [busy, dirtyDrafts, dirtySettings, hasScheduleValidationErrors, pushToast, verifyLiveScheduleBaseline]);
+  }, [busy, currentTiming, dirtyDrafts, dirtySettings, hasScheduleValidationErrors, proposedTiming,
+    pushToast, timingDirty, verifyLiveScheduleBaseline]);
+
+  const handleSaveScheduleSettings = useCallback(() => {
+    if (!timingDirty || !timingConflict) return submitSchedule(timingBase);
+    if (!review || !currentTiming) {
+      pushToast('请刷新并核对最新的三个日程时间', 'warn');
+      return;
+    }
+    const version = editVersion.current;
+    const readGen = getSettingsWriteGen();
+    openConfirm({
+      title: '确认日程时间变更',
+      description: review,
+      confirmLabel: '确认并保存',
+      onConfirm: () => {
+        if (!mountedRef.current || readGen !== getSettingsWriteGen() || version !== editVersion.current ||
+            getSharedScheduleState().stale) {
+          pushToast('草稿或日程已变化，请重新核对', 'warn');
+          return;
+        }
+        return submitSchedule(currentTiming);
+      },
+    });
+  }, [timingDirty, timingBase, timingConflict, currentTiming, review, submitSchedule, openConfirm, pushToast]);
 
   const handleDiscardScheduleSettings = useCallback(() => {
+    editVersion.current += 1;
     for (const s of dirtySettings) {
       settingEditGenRef.current[s.key] = (settingEditGenRef.current[s.key] ?? 0) + 1;
     }
@@ -551,6 +611,12 @@ export const SchedulePage: React.FC = () => {
       {loadNotice && (
         <Callout tone="warn" role="status" compact>
           {loadNotice}
+        </Callout>
+      )}
+
+      {timingConflict && timingDirty && !busy && (
+        <Callout tone="warn" role="alert">
+          {review ? `日程时间冲突。${review}再次保存前需要确认。` : '日程时间冲突。请刷新后再核对草稿。'}
         </Callout>
       )}
 
