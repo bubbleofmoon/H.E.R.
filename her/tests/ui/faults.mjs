@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
-import { verifySchedule, verifyScheduleRace } from './schedule.mjs';
+import { verifySchedule, verifyScheduleRace, verifySharedEditors } from './schedule.mjs';
 
 const LIVE_POLL_PATHS = new Set([
   '/api/status',
@@ -741,7 +741,7 @@ export async function runFaultSuite({
         });
 
       await runCheck(results, page, watcher, 'schedule-two-browsers',
-        'Only one browser can publish a shared timing baseline before explicit conflict review', async () => {
+        'Review competing Schedule, Settings, Memory and drawer drafts in two browsers', async () => {
           await withPage(browser, viewport, fixture.origin, async peer => {
             const peerWatcher = attachIssueWatchers(peer);
             try {
@@ -753,6 +753,12 @@ export async function runFaultSuite({
               const path = '/api/settings/schedule';
               await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
                 () => verifyScheduleRace(page, peer, fixture.api), path), path);
+              await Promise.all([
+                openPage(page, canonical, '/settings', pages.settings),
+                openPage(peer, canonical, '/memory', pages.memory),
+              ]);
+              await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+                () => verifySharedEditors(page, peer, fixture.api), path), path);
               const issues = await peerWatcher.drain();
               assert.equal(issues.length, 0, issues.join('; '));
             } finally {

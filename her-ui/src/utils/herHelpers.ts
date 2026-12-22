@@ -1,5 +1,7 @@
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ApiRequestError, fetchSettingsList, isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
+import { ApiRequestError, getSessionRevision, fetchSettingsList, isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
+import { Timing, isTimingKey, publishTiming, readTiming, sameTiming, timingNotice, timingReview } from '../api/scheduleTiming';
+import { getSettingsWriteGen } from '../api/system';
 import { useConsole } from '../stores/consoleStore';
 import { formatErrorMessage } from './format';
 import {
@@ -399,7 +401,7 @@ export function useLatestCallback<Args extends unknown[], R>(
   fn: (...args: Args) => R,
 ): (...args: Args) => R {
   const fnRef = useRef(fn);
-  useEffect(() => {
+  useLayoutEffect(() => {
     fnRef.current = fn;
   });
   return useCallback((...args: Args) => fnRef.current(...args), []);
@@ -469,7 +471,10 @@ export function useSettingsDrafts(
     checkLiveBaseline?: boolean;
   } = {},
 ) {
-  const { resetSetting, openConfirm, pushToast, refreshLiveData, setDirtyEntry } = useConsole();
+  const { settings, settingsAvailable, resetSetting, openConfirm, pushToast, refreshLiveData, setDirtyEntry } = useConsole();
+  const currentTiming = useMemo(() => settingsAvailable ? readTiming(settings) : null, [settings, settingsAvailable]);
+  const timingBase = useRef<Timing | null>(null);
+  const editVersion = useRef(0);
   const [drafts, setDrafts] = useState<Record<string, unknown>>({});
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -527,8 +532,16 @@ export function useSettingsDrafts(
 
   const hasValidationErrors = Object.keys(validationErrors).length > 0;
 
-  const setDraft = useCallback((key: string, value: unknown) => {
+  const setDraft = useLatestCallback((key: string, value: unknown) => {
     const item = itemsRef.current.find((setting) => setting.key === key);
+    if (isTimingKey(key) && !dirtyKeys.some(isTimingKey)) {
+      if (!currentTiming) {
+        pushToast('请刷新并核对三个日程时间再编辑', 'warn');
+        return;
+      }
+      timingBase.current = currentTiming;
+    }
+    editVersion.current += 1;
     if (checkLiveBaseline && item) {
       if (!isSettingDraftDirty(item, value)) delete draftBaseRef.current[key];
       else if (!draftBaseRef.current[key]) {
@@ -542,12 +555,13 @@ export function useSettingsDrafts(
     }
     draftRevRef.current[key] = (draftRevRef.current[key] ?? 0) + 1;
     setDrafts((prev) => ({ ...prev, [key]: value }));
-  }, [checkLiveBaseline]);
+  });
 
   const getDraftBaseline = useCallback((key: string) => draftBaseRef.current[key], []);
 
   const clearDraft = useCallback((key: string) => {
     delete draftBaseRef.current[key];
+    editVersion.current += 1;
     draftRevRef.current[key] = (draftRevRef.current[key] ?? 0) + 1;
     setDrafts((prev) => {
       if (!(key in prev)) return prev;
@@ -558,6 +572,8 @@ export function useSettingsDrafts(
   }, []);
 
   const discardAll = useCallback(() => {
+    editVersion.current += 1;
+    timingBase.current = null;
     for (const key of Object.keys(draftRevRef.current)) {
       draftRevRef.current[key] = (draftRevRef.current[key] ?? 0) + 1;
     }
@@ -576,10 +592,11 @@ export function useSettingsDrafts(
         expectedRevision?: string;
         credentialEndpoint?: string | null;
       }[],
-      captured?: {
+      captured: {
         initialEndpoint: string | null;
         defaultEndpoint: string | null;
         suppressErrorToast?: boolean;
+        timing?: { expected: Timing; changes: Record<string, unknown>; valid: () => boolean };
       },
     ): Promise<{ saved: number; failed: string[]; resolvedEndpoint?: string | null }> => {
       if (snapshots.length === 0) {
@@ -588,16 +605,26 @@ export function useSettingsDrafts(
 
       const stillCurrentDraft = ({ key, rev }: { key: string; rev: number }) =>
         (draftRevRef.current[key] ?? 0) === rev;
+      const session = getSessionRevision();
+      const { timing } = captured;
+      const stale = () => timing && !timing.valid();
+      const abort = () => {
+        const reason = '草稿或日程已变化，请重新核对';
+        if (!captured.suppressErrorToast) pushToast(reason, 'warn');
+        return { saved: 0, failed: [reason] };
+      };
+      if (stale()) return abort();
       let active = snapshots.filter(stillCurrentDraft);
       if (active.length === 0) return { saved: 0, failed: [] };
 
-      if (checkLiveBaseline) {
-        const baselines = active.flatMap(({ key }) =>
+      const standalone = active.filter(({ key }) => !isTimingKey(key));
+      if (checkLiveBaseline && standalone.length) {
+        const baselines = standalone.flatMap(({ key }) =>
           draftBaseRef.current[key] ? [draftBaseRef.current[key]] : [],
         );
         let reason: string | null = null;
         try {
-          if (baselines.length !== active.length || !await haveCurrentSettings(baselines)) {
+          if (baselines.length !== standalone.length || !await haveCurrentSettings(baselines)) {
             reason = '设置已在别处更改或暂不可读取。草稿已保留，请核对当前值后重新编辑。';
           }
         } catch {
@@ -607,6 +634,7 @@ export function useSettingsDrafts(
           if (!captured?.suppressErrorToast) pushToast(reason, 'warn');
           return { saved: 0, failed: [reason] };
         }
+        if (stale() || session !== getSessionRevision()) return abort();
         active = active.filter(stillCurrentDraft);
         if (active.length === 0) return { saved: 0, failed: [] };
       }
@@ -660,16 +688,10 @@ export function useSettingsDrafts(
       };
 
       const endpointEntry = active.find((entry) => entry.key === MODEL_ENDPOINT_KEY);
-      const otherEntries = active.filter((entry) => entry.key !== MODEL_ENDPOINT_KEY);
+      const otherEntries = active.filter(({ key }) => key !== MODEL_ENDPOINT_KEY && !isTimingKey(key));
       const outcomes: Awaited<ReturnType<typeof saveOne>>[] = [];
-      const fallbackEndpoint: string | null = captured
-        ? captured.defaultEndpoint
-        : (resolveActiveModelEndpoint(itemsRef.current, null) ?? null);
-      let resolvedEndpoint: string | null = captured
-        ? captured.initialEndpoint
-        : (activeEndpointRef.current !== undefined
-            ? activeEndpointRef.current
-            : (resolveActiveModelEndpoint(itemsRef.current) ?? null));
+      const fallbackEndpoint = captured.defaultEndpoint;
+      let resolvedEndpoint = captured.initialEndpoint;
 
       if (endpointEntry) {
         const epOutcome = await saveOne(endpointEntry);
@@ -688,7 +710,9 @@ export function useSettingsDrafts(
               : fallbackEndpoint;
       }
 
-      // Reserve every remaining key's per-key write lock in api/client.ts synchronously on tick 0.
+      if (session !== getSessionRevision()) return abort();
+      // Register the whole timing group before starting independent, per-key writes.
+      const publishing = timing && !stale() ? publishTiming(timing.changes, timing.expected) : null;
       const restOutcomes = await Promise.all(otherEntries.filter(stillCurrentDraft).map((entry) => {
         if (!MODEL_CREDENTIAL_KEYS.has(entry.key)) return saveOne(entry);
         const endpoint = endpointEntry || entry.credentialEndpoint === undefined
@@ -709,6 +733,16 @@ export function useSettingsDrafts(
       const failed: string[] = [];
       const warnings: string[] = [];
       const savedEntries: { key: string; rev: number }[] = [];
+      const result = await publishing;
+      if (session !== getSessionRevision()) return abort();
+      if (timing) {
+        if (result?.state === 'committed') {
+          savedEntries.push(...active.filter(({ key }) => isTimingKey(key)));
+          timingBase.current = { ...timing.expected, ...timing.changes };
+        }
+        const message = result ? timingNotice(result) : '草稿或日程已变化，请重新核对';
+        if (message) failed.push(message);
+      }
 
       for (const out of outcomes) {
         if (out.ok) {
@@ -719,11 +753,12 @@ export function useSettingsDrafts(
         }
       }
 
+      if (savedEntries.length || result) await refreshLiveData();
+      if (session !== getSessionRevision()) return abort();
       if (savedEntries.length > 0) {
         for (const { key, rev } of savedEntries) {
           if ((draftRevRef.current[key] ?? 0) === rev) delete draftBaseRef.current[key];
         }
-        await refreshLiveData();
         await onSettledRef.current?.(savedEntries.map((e) => e.key));
         if (mountedRef.current) {
           setDrafts((prev) => {
@@ -741,9 +776,8 @@ export function useSettingsDrafts(
       }
 
       if (failed.length > 0) {
-        if (!captured?.suppressErrorToast) {
-          pushToast(`部分${labelPrefix}保存失败：${failed[0]}`, 'danger');
-        }
+        if (savedEntries.length) failed[0] = `已保存 ${savedEntries.length} 项${labelPrefix}。${failed[0]}`;
+        if (!captured.suppressErrorToast) pushToast(failed.join('。'), 'danger');
       } else if (warnings.length > 0) {
         pushToast(
           `已保存 ${savedEntries.length} 项${labelPrefix}（唤醒计划刷新失败：${warnings.join('；')}）`,
@@ -800,6 +834,23 @@ export function useSettingsDrafts(
           item,
         };
       });
+      const timed = snapshots.filter(({ key }) => isTimingKey(key));
+      const version = editVersion.current;
+      const generation = getSettingsWriteGen();
+      const original = timingBase.current;
+      if (timed.length && (!currentTiming || !original)) {
+        await refreshLiveData();
+        const reason = '请核对刷新后的日程时间再保存';
+        pushToast(reason, 'warn');
+        return { saved: 0, failed: [reason] };
+      }
+      const timing = timed.length && currentTiming ? {
+        expected: currentTiming,
+        changes: Object.fromEntries(timed.map(({ item, key, value }) => [key, parseSettingDraftForSave(item, value)])),
+        valid: () => mountedRef.current && version === editVersion.current && generation === getSettingsWriteGen(),
+      } : undefined;
+      const review = timing && original && !sameTiming(original, timing.expected)
+        ? timingReview(original, timing.expected, timing.changes) : null;
       const confirmKeys = snapshots.filter((s) => s.confirm).map((s) => s.key);
       const decisionRouteItem = itemsRef.current.find((s) => s.key === 'harness.decision.route');
       const decisionRouteDraft = snapshots.find((s) => s.key === 'harness.decision.route')?.value;
@@ -829,12 +880,12 @@ export function useSettingsDrafts(
           }
         }
       }
-      if (confirmKeys.length > 0 || removedDecisionRoute) {
+      if (confirmKeys.length > 0 || removedDecisionRoute || review) {
         const title =
           confirmKeys.length > 0
             ? `确认修改 ${confirmKeys.length} 项安全设置？`
-            : `确认从路由链中移除决策路由 ${removedDecisionRoute}？`;
-        const descParts: string[] = [];
+            : removedDecisionRoute ? `确认从路由链中移除决策路由 ${removedDecisionRoute}？` : '确认日程时间变更';
+        const descParts: string[] = review ? [review] : [];
         if (confirmKeys.length > 0) {
           descParts.push(
             `待保存的受保护设置：${confirmKeys.join('、')}。\n确认后将立即生效，并在必要时重新评估访问权限。`,
@@ -848,18 +899,21 @@ export function useSettingsDrafts(
         openConfirm({
           title,
           description: descParts.join('\n\n'),
-          confirmLabel: '确认保存',
-          danger: true,
+          confirmLabel: review ? '确认并保存' : '确认保存',
+          danger: confirmKeys.length > 0 || Boolean(removedDecisionRoute),
           onConfirm: async () => {
             if (mountedRef.current) setSaving(true);
             try {
               const batch = await executeSaveBatch(snapshots, {
                 initialEndpoint: capturedEndpoint,
                 defaultEndpoint: capturedDefaultEndpoint,
+                timing,
                 suppressErrorToast: true,
               });
               if (batch.failed.length > 0) {
-                throw new Error(batch.failed.join('；'));
+                if (!timing) throw new Error(batch.failed.join('；'));
+                pushToast(batch.failed.join('。'), 'danger');
+                return;
               }
               if (afterExtraSave) {
                 await afterExtraSave(batch.resolvedEndpoint);
@@ -873,13 +927,14 @@ export function useSettingsDrafts(
       }
       return executeSaveBatch(snapshots, {
         initialEndpoint: capturedEndpoint,
+        timing,
         defaultEndpoint: capturedDefaultEndpoint,
       });
     },
-    [checkLiveBaseline, dirtyKeys, drafts, executeSaveBatch, openConfirm, pushToast],
+    [checkLiveBaseline, currentTiming, dirtyKeys, drafts, executeSaveBatch, openConfirm, pushToast, refreshLiveData],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!manageDirtyBar) return;
     const extraCount = extraDirty?.count ?? 0;
     const totalCount = dirtyKeys.length + extraCount;

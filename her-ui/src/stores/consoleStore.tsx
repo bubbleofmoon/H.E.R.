@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ApiRequestError,
   AuthStatusResponse,
@@ -231,7 +231,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     activeTabsRef.current = activeTabs;
   }, [activeTabs]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     dirtyEntryRef.current = dirtyEntry;
   }, [dirtyEntry]);
 

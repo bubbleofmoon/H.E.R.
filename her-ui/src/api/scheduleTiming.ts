@@ -1,4 +1,9 @@
-import { ApiRequestError, SettingItemView, apiRequest } from './client';
+import { ApiRequestError, SettingItemView, apiRequest, getSessionRevision } from './client';
+import {
+  beginExternalBackupTimeSave, beginScheduleWrite, bumpSettingsWriteGen, finishExternalBackupTimeSave,
+  finishScheduleWrite, hasActiveScheduleWrites, refreshSharedScheduleSettings,
+} from './system';
+import { formatErrorMessage } from '../utils/format';
 
 const TIMING_KEYS = ['memory.digest.time', 'backup.time', 'memory.digest.checkMinute'] as const;
 export type TimingKey = (typeof TIMING_KEYS)[number];
@@ -26,6 +31,10 @@ export function readTiming(rows: readonly SettingItemView[] | null): Timing | nu
   return digest === undefined || backup === undefined || minute === undefined
     ? null
     : { 'memory.digest.time': digest, 'backup.time': backup, 'memory.digest.checkMinute': minute };
+}
+
+export function sameTiming(a: Timing, b: Timing): boolean {
+  return TIMING_KEYS.every(key => a[key] === b[key]);
 }
 
 export function timingReview(original: Timing, current: Timing, changes: Record<string, unknown>): string {
@@ -76,5 +85,46 @@ export async function saveTiming(settings: Record<string, unknown>, expectedTimi
   } catch (error) {
     if (isTimingConflict(error)) return { state: 'conflict', error };
     return { state: isWriteRefusal(error) ? 'refused' : 'uncertain', error };
+  }
+}
+
+export type PublishTimingResult =
+  | { state: 'busy' }
+  | { state: 'superseded' }
+  | (SaveTimingResult & { current: Timing | null });
+
+export async function publishTiming(settings: Record<string, unknown>, baseline: Timing): Promise<PublishTimingResult> {
+  if (hasActiveScheduleWrites()) return { state: 'busy' };
+
+  const session = getSessionRevision();
+  const backup = 'backup.time' in settings;
+  beginScheduleWrite();
+  if (backup) beginExternalBackupTimeSave();
+
+  try {
+    const result = await saveTiming(settings, baseline);
+    if (getSessionRevision() !== session) return { state: 'superseded' };
+
+    bumpSettingsWriteGen();
+    const items = await refreshSharedScheduleSettings();
+    if (getSessionRevision() !== session) return { state: 'superseded' };
+    const current = readTiming(items);
+    return { ...result, current };
+  } finally {
+    if (backup) finishExternalBackupTimeSave();
+    finishScheduleWrite();
+  }
+}
+
+export function timingNotice(result: PublishTimingResult): string | null {
+  switch (result.state) {
+    case 'busy': return '已有日程设置写入正在进行，请稍后重试';
+    case 'superseded': return '会话已更改，请重新读取设置';
+    case 'committed': return result.current ? null : '日程时间已保存，刷新失败，请重新读取设置';
+    case 'conflict': return result.current
+      ? '日程时间已在别处更改，草稿已保留。请再次保存并核对三个时间'
+      : '日程时间已在别处更改，请刷新后核对';
+    case 'refused': return `日程时间保存被拒绝。请在日程页检查时间间隔。\n${formatErrorMessage(result.error)}`;
+    case 'uncertain': return result.current ? '日程时间保存结果未确认，已重新读取，请核对当前值' : '日程时间保存结果未确认，请刷新核对';
   }
 }
