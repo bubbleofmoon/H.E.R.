@@ -750,7 +750,9 @@ fn weekly_auto_applied_count(doc: &Value, persona_id: &str, now_ms: i64) -> usiz
                 .filter(|s| {
                     s["personaId"].as_str() == Some(persona_id)
                         && s["mode"].as_str() == Some("auto")
-                        && s["status"].as_str() == Some("applied")
+                        && (s["status"] == "applied"
+                            || (s["status"] == "reverted" && s["resolvedBy"] == "undo"
+                                && matches!(s["applicationOrigin"].as_str(), Some("auto" | "narrowed"))))
                         && s["createdAt"].as_i64().is_some_and(|t| t >= cutoff)
                 })
                 .count()
@@ -1608,7 +1610,7 @@ pub(crate) fn submit_from_tool_with_route(
                             outcome_msg.clone(),
                             Some(full_summary.clone()),
                         );
-                        crate::evolution_store::bind_acceptance(&item, &mut ledger)?;
+                        crate::evolution_store::bind_decision(&item, &mut ledger)?;
                         save_suggestion_tx(tx, &item)?;
                         insert_ledger_entry_in_tx(tx, ledger)?;
                         Ok(())
@@ -2056,7 +2058,7 @@ pub(crate) fn undo(
     id: &str,
     authority: crate::persona::Authority<'_>,
 ) -> Result<Value, Failure> {
-    undo::apply(context, id, authority)
+    undo::apply(context, id, None, authority)
 }
 
 /// Console `POST /api/personas/auto-rules`: updates `editMode` / `autoRules` and optionally
@@ -2119,7 +2121,10 @@ pub(crate) fn undo_from_body(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| fail(400, "id is required"))?;
-    undo(context, id, authority)
+    let expected = body.get("applicationId").map(|v| {
+        v.as_str().filter(|s| !s.is_empty()).ok_or_else(|| fail(400, "invalid applicationId"))
+    }).transpose()?;
+    undo::apply(context, id, expected, authority)
 }
 
 #[cfg(test)]
@@ -2346,6 +2351,8 @@ mod tests {
         assert_eq!(crate::persona::load(&reopened).unwrap()["personas"]["p1"]["activeVersion"], 1);
         assert_eq!(find_persona_suggestion(&reopened, "ps1").unwrap().unwrap()["status"], "reverted");
     }
+
+    mod undo_recovery;
 
     struct EvalHookGuard;
     impl Drop for EvalHookGuard {

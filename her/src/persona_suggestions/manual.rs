@@ -22,23 +22,30 @@ struct Publication {
     previous: String,
     last_rejection: i64,
     ledger_id: String,
-    approved: Value,
+    #[serde(default)]
+    prior_status: Option<String>,
+    // Keep the persisted field used by pending approvals from earlier builds.
+    #[serde(rename = "approved")]
+    decision: Value,
     ledger: NewLedgerEntry,
 }
 
-fn retry() -> Failure {
+pub(super) fn retry() -> Failure {
     fail(
         503,
-        "暂时无法确认审批结果。请刷新建议列表，若仍显示待处理，请重试审批。",
+        "暂时无法确认人设变更结果。请刷新建议列表，确认后再重试。",
     )
 }
 
 /// The list must allow retry without exposing an internal publication or ledger.
 pub(super) fn display_pending(item: &mut Value) {
     if let Some(fields) = item.as_object_mut() {
-        fields.remove("publication");
+        let publication = fields.remove("publication");
         if fields.get("status").is_some_and(|v| v == "publishing") {
-            fields.insert("status".to_owned(), json!("pending"));
+            let status = publication
+                .as_ref()
+                .and_then(|p| p["prior_status"].as_str());
+            fields.insert("status".to_owned(), json!(status.unwrap_or("pending")));
         }
     }
 }
@@ -69,7 +76,7 @@ fn finalize(
 
 /// A library receipt is written in the same atomic replacement as its version.
 /// Ordinary edits preserve it, even if that version has since been pruned.
-fn recover(
+pub(super) fn recover(
     store: &mut ManualDecisions,
     writer: &LibraryWriter<'_>,
     expected: Option<&Value>,
@@ -97,38 +104,51 @@ fn recover_tx(tx: &Transaction<'_>, writer: &LibraryWriter<'_>) -> Result<Option
         .and_then(|o| o.remove("publication"))
         .ok_or_else(retry)?;
     let claim: Publication = serde_json::from_value(payload).map_err(|_| retry())?;
+    let decision = &claim.decision;
+    let ledger = &claim.ledger;
     if row["status"] != "publishing"
         || claim.token.is_empty()
         || claim.previous.is_empty()
         || claim.previous == claim.token
         || claim.ledger_id.is_empty()
-        || claim.approved["id"] != row["id"]
-        || claim.approved["personaId"] != row["personaId"]
-        || claim.approved["status"] != "approved"
-        || claim.ledger.suggestion_id.as_deref() != row["id"].as_str()
-        || claim.ledger.target_id != row["personaId"]
-        || claim.ledger.status != LedgerStatus::Accepted
-        || claim.approved["previousActiveVersion"] != row["baseVersion"]
-        || claim.approved["appliedVersion"].as_u64().is_none()
-        || claim.approved["appliedVersion"].as_u64() != claim.ledger.version_after
-        || claim.ledger.version_before != row["baseVersion"].as_u64()
+        || decision["id"] != row["id"]
+        || decision["personaId"] != row["personaId"]
+        || ledger.suggestion_id.as_deref() != row["id"].as_str()
+        || ledger.target_id != row["personaId"]
+        || ledger.target_kind != "persona"
+        || decision["previousActiveVersion"] != row["baseVersion"]
+        || decision["appliedVersion"].as_u64().is_none()
     {
         return Err(retry());
+    }
+    row["status"] = json!(claim.prior_status.as_deref().unwrap_or("pending"));
+    match ledger.status {
+        LedgerStatus::Accepted
+            if row["status"] == "pending"
+                && decision["status"] == "approved"
+                && decision["appliedVersion"].as_u64() == ledger.version_after
+                && ledger.version_before == row["baseVersion"].as_u64()
+                && decision
+                    .get("applicationId")
+                    .is_none_or(|id| id == &claim.token) => {}
+        LedgerStatus::Reverted => {
+            super::undo::verify_claim(tx, &row, decision, ledger, &claim.token)?;
+        }
+        _ => return Err(retry()),
     }
     let receipt = &writer.doc["lastManualApproval"];
     if receipt == &claim.token {
         finalize(
             tx,
-            &claim.approved,
+            &claim.decision,
             Some(&claim.ledger_id),
             claim.ledger,
             claim.last_rejection,
         )?;
-        Ok(Some(claim.approved))
+        Ok(Some(claim.decision))
     } else if receipt == &claim.previous {
         // Only an unpublished claim retains the exact prior receipt. Ordinary
         // persona edits and deletions preserve it even as the base changes.
-        display_pending(&mut row);
         save_suggestion_tx(tx, &row)?;
         Ok(Some(row))
     } else {
@@ -155,7 +175,11 @@ pub(super) fn read(
     }
     match item["status"].as_str() {
         Some("pending") => Ok(item),
-        Some("publishing") => {
+        Some("publishing")
+            if item["publication"]["prior_status"]
+                .as_str()
+                .is_none_or(|status| status == "pending") =>
+        {
             let mut store = ManualDecisions::open(context)?;
             let (recovered, superseded) =
                 persona::with_library_writer(context, authority, |writer| {
@@ -232,11 +256,57 @@ fn publish(
     writer: &mut LibraryWriter<'_>,
     store: &mut ManualDecisions,
     original: &Value,
-    mut item: Value,
-    mut ledger: NewLedgerEntry,
+    item: Value,
+    ledger: NewLedgerEntry,
     gate: &crate::regression_gate::GateSummary,
 ) -> Result<Value, Failure> {
     let base = original["baseVersion"].as_u64().ok_or_else(retry)?;
+    publish_decision(
+        writer,
+        store,
+        original,
+        item,
+        ledger,
+        |tx| require_current(tx, original, gate),
+        |doc, item, ledger| {
+            let (version, _) = persona::append_candidate(
+                doc,
+                &ledger.target_id,
+                base,
+                &item["patch"],
+                "manual-suggestion",
+                true,
+            )?;
+            item["appliedVersion"] = json!(version);
+            item["previousActiveVersion"] = json!(base);
+            ledger.version_after = Some(version);
+            ledger.observed_outcome = format!("manually approved by owner as v{version}");
+            let application = crate::turn_ledger::mint_id("approval-");
+            item["applicationId"] = json!(application);
+            item["applicationOrigin"] = json!("manual");
+            persona::record_activation(
+                &mut doc["personas"][&ledger.target_id],
+                &application,
+                version,
+                base,
+            )?;
+            crate::evolution_store::bind_decision(item, ledger)?;
+            Ok(application)
+        },
+    )
+}
+
+/// Only the writer prepared in this scope can replace the library receipt.
+/// Prepare changes in memory, reserving the exact decision before publication.
+pub(super) fn publish_decision(
+    writer: &mut LibraryWriter<'_>,
+    store: &mut ManualDecisions,
+    original: &Value,
+    mut item: Value,
+    mut ledger: NewLedgerEntry,
+    require: impl Fn(&Transaction<'_>) -> Result<(), Failure>,
+    prepare: impl FnOnce(&mut Value, &mut Value, &mut NewLedgerEntry) -> Result<String, Failure>,
+) -> Result<Value, Failure> {
     // Seed a positive receipt once, before the first reservation. Missing or
     // stripped metadata must never be mistaken for proof of non-publication.
     let previous = match writer.doc.get("lastManualApproval") {
@@ -245,7 +315,7 @@ fn publish(
             id.clone()
         }
         None => {
-            store.commit(|tx| require_current(tx, original, gate))?;
+            store.commit(&require)?;
             let id = crate::turn_ledger::mint_id("approval-base-");
             writer.doc["lastManualApproval"] = json!(id);
             writer.publish().map_err(|_| retry())?;
@@ -253,35 +323,18 @@ fn publish(
         }
         _ => return Err(retry()),
     };
-    let (version, _) = persona::append_candidate(
-        &mut writer.doc,
-        &ledger.target_id,
-        base,
-        &item["patch"],
-        "manual-suggestion",
-        true,
-    )?;
-    item["appliedVersion"] = json!(version);
-    item["previousActiveVersion"] = json!(base);
-    ledger.version_after = Some(version);
-    ledger.observed_outcome = format!("manually approved by owner as v{version}");
-    let application = crate::turn_ledger::mint_id("approval-");
-    item["applicationId"] = json!(application);
-    item["applicationOrigin"] = json!("manual");
-    persona::record_activation(
-        &mut writer.doc["personas"][&ledger.target_id], &application, version, base,
-    )?;
-    crate::evolution_store::bind_acceptance(&item, &mut ledger)?;
+    let token = prepare(&mut writer.doc, &mut item, &mut ledger)?;
     let mut reserved = original.clone();
     reserved["status"] = json!("publishing");
     let claim = store.commit(|tx| {
-        require_current(tx, original, gate)?;
+        require(tx)?;
         let claim = Publication {
-            token: application,
+            token,
+            prior_status: Some(original["status"].as_str().ok_or_else(retry)?.to_owned()),
             previous,
             last_rejection: rejection_ceiling(tx)?,
             ledger_id: reserve_ledger_id_in_tx(tx)?,
-            approved: item,
+            decision: item,
             ledger,
         };
         reserved["publication"] = serde_json::to_value(&claim).map_err(|_| retry())?;
@@ -298,14 +351,14 @@ fn publish(
             require_exact(tx, &reserved)?;
             finalize(
                 tx,
-                &claim.approved,
+                &claim.decision,
                 Some(&claim.ledger_id),
                 claim.ledger,
                 claim.last_rejection,
             )
         })
         .map_err(|_| retry())?;
-    Ok(claim.approved)
+    Ok(claim.decision)
 }
 
 pub(super) fn settle(
