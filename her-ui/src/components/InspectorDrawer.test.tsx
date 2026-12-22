@@ -343,6 +343,7 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
     });
 
     const input = await screen.findByLabelText('冷却秒数');
+    expect(screen.getByText('待翻译')).toBeInTheDocument();
     await act(async () => {
       fireEvent.change(input, { target: { value: '999' } });
     });
@@ -600,7 +601,7 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
       screen.getByRole('button', { name: 'open' }).click();
     });
 
-    const input = await screen.findByLabelText('主人 QQ');
+    const input = await screen.findByLabelText('主人 QQ 号');
     await act(async () => {
       fireEvent.change(input, { target: { value: '10002' } });
     });

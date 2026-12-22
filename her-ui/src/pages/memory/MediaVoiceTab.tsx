@@ -30,11 +30,11 @@ import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 import {
   handleInteractiveRowKeyDown,
-  localizeSettingItem,
   unicodeScalarLength,
   useSettingsDrafts,
   utf16Length,
 } from '../../utils/herHelpers';
+import { localizeSettingItem } from '../../utils/settingSearch';
 
 function sameStringArray(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((v, idx) => v === b[idx]);

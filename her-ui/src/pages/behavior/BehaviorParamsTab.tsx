@@ -26,10 +26,10 @@ import { useConsole } from '../../stores/consoleStore';
 import { formatAppliesLabel, formatErrorMessage } from '../../utils/format';
 import {
   ExtraDirtySource,
-  localizeSettingItem,
   settingValuesEqual,
   useSettingsDrafts,
 } from '../../utils/herHelpers';
+import { localizeSettingItem } from '../../utils/settingSearch';
 import { MODE_OPTIONS } from '../../utils/participationMode';
 
 function isAdvancedBehaviorSetting(item: SettingItemView): boolean {

@@ -13,6 +13,7 @@ const catalogue = [
   { key: synthesis, label: 'Voice synthesis (TTS)', hint: 'Allows local text-to-speech synthesis.', group: 'voice' },
   { key: 'harness.model', label: 'Model', hint: 'Model id', group: 'model and cost' },
   { key: 'harness.maxTokens', label: 'Retired tokens', hint: 'Retired', group: 'model and cost' },
+  { key: 'conversation.forwardLongReplies', scope: 'conversation', label: 'Scoped', hint: '', group: 'send limits' },
 ].map((row) => ({
   ...row, applies: 'live', kind: { type: 'switch' }, default: false, value: row.key === tool,
   stored: 'hidden-stored-text', overriddenBy: { value: 'hidden-override-text', source: 'test' },
@@ -58,6 +59,7 @@ it('finds the same identities in the registry and palette without indexing saved
     ['hidden-stored-text', []],
     ['hidden-override-text', []],
     ['harness.maxTokens', []],
+    ['conversation.forwardLongReplies', []],
   ] as const) {
     fireEvent.change(input, { target: { value: query } });
     expect(keys(container), query).toEqual(expected);

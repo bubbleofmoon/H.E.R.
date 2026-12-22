@@ -1,25 +1,8 @@
 import type { SettingItemView } from '../api/client';
-import { localizeSettingItem } from './herHelpers';
+import catalogue from '../catalog/settingNames.json';
 
-const GROUP_LABELS: Record<string, string> = {
-  'reply rhythm': '回复节奏',
-  wake: '唤醒与等待',
-  'send limits': '发送限制与拟真',
-  'model and cost': '模型与成本',
-  'prompt text': '人设与提示词文本',
-  rules: '规则集开关（红线需确认）',
-  security: '安全与准入（需确认）',
-  'turn engine': '回合引擎',
-  'memory and digest': '记忆与摘要',
-  schedule: '日程调度',
-  'endpoint credentials': '外部端点凭据',
-  'console authentication': '控制台鉴权',
-  tools: '工具开关',
-  voice: '语音合成与转写',
-  stickers: '表情包',
-  media: '媒体与图片',
-  alerts: '告警与通知',
-};
+const groupNames = new Map(catalogue.groups.map(({ key, label }) => [key, label]));
+const settingNames = new Map(catalogue.settings.map(entry => [entry.key, entry]));
 
 const KEY_PINYIN_ALIASES: Record<string, string> = {
   reply: 'hf hq huanxing jingmo',
@@ -49,8 +32,17 @@ const CURATED_ALIASES = new Map<string, string>([
 ]);
 
 export function groupLabel(group: string): string {
-  const label = Object.hasOwn(GROUP_LABELS, group) ? GROUP_LABELS[group] : undefined;
-  return label ? `${label} (${group})` : group;
+  const label = groupNames.get(group);
+  return label ? `${label} (${group})` : `${group}（待翻译）`;
+}
+
+export function hasSettingName(key: string): boolean {
+  return settingNames.has(key);
+}
+
+export function localizeSettingItem(item: SettingItemView): SettingItemView {
+  const name = settingNames.get(item.key);
+  return name ? { ...item, label: name.label, hint: name.hint ?? item.hint } : item;
 }
 
 export type SettingSearchEntry = {
@@ -67,7 +59,8 @@ export function indexSettings(settings: SettingItemView[]): SettingSearchEntry[]
       .map(([, initials]) => initials);
     const searchBlob = [
       original.key, original.label, original.hint, groupLabel(original.group),
-      item.label, item.hint, CURATED_ALIASES.get(original.key), ...aliases,
+      item.label, item.hint, settingNames.get(original.key)?.initials,
+      CURATED_ALIASES.get(original.key), ...aliases,
     ].join(' ').toLowerCase();
     return { item, searchBlob };
   });

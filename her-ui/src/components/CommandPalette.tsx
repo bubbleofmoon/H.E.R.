@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { NAV_ITEMS } from '../catalog/navigation';
 import { useConsole } from '../stores/consoleStore';
-import { groupLabel, indexSettings, settingMatcher, type SettingSearchEntry } from '../utils/settingSearch';
+import { groupLabel, hasSettingName, indexSettings, settingMatcher, type SettingSearchEntry } from '../utils/settingSearch';
 import { IconButton } from './Primitives';
 
 interface PaletteItem {
@@ -89,7 +89,7 @@ const CommandPaletteDialog: React.FC = () => {
       id: `set-${entry.item.key}`,
       category: '实时设置项',
       title: entry.item.label,
-      subtitle: `${groupLabel(entry.item.group)} · ${entry.item.key}`,
+      subtitle: `${groupLabel(entry.item.group)} · ${entry.item.key}${hasSettingName(entry.item.key) ? '' : ' · 待翻译'}`,
       searchBlob: entry.searchBlob,
       setting: entry,
       onSelect: () => jumpToSetting(entry.item.key, true),

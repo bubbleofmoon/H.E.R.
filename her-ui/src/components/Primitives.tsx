@@ -3,6 +3,7 @@ import { AlertTriangle, ArrowDown, ArrowUp, Check, Info, Plus, RotateCcw, Trash2
 import { SettingItemView } from '../api/client';
 import { ToastItem, useConsole } from '../stores/consoleStore';
 import { isSettingDraftDirty } from '../utils/herHelpers';
+import { hasSettingName } from '../utils/settingSearch';
 import { formatSettingDefaultPreview, validateSettingDraft } from '../utils/settingValidation';
 
 import {
@@ -251,18 +252,24 @@ export const SettingField: React.FC<{
   const isDirty = isSettingDraftDirty(setting, draftValue);
   const validationError = isDirty ? validateSettingDraft(setting, draftValue) : null;
   const defaultPreview = formatSettingDefaultPreview(setting);
+  const settingKey = (
+    <div className="break-all font-mono text-micro text-fg-muted">
+      {setting.key}
+      {!hasSettingName(setting.key) && <Badge tone="warn">待翻译</Badge>}
+    </div>
+  );
   const isInvalid = Boolean(validationError);
 
   if (readOnly) {
     return (
       <div className="space-y-1.5">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-compact font-medium text-fg">{setting.label}</span>
+          <span className="min-w-0 break-all text-compact font-medium text-fg">{setting.label}</span>
           <Badge tone={setting.isSet ? 'success' : 'warn'}>
             {setting.isSet ? '已设置' : '未设置'}
           </Badge>
         </div>
-        <div className="break-all font-mono text-micro text-fg-muted">{setting.key}</div>
+        {settingKey}
         <p className="text-compact text-fg-secondary">{setting.hint}</p>
       </div>
     );
@@ -271,7 +278,7 @@ export const SettingField: React.FC<{
   return (
     <div className="min-w-0 space-y-1.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <label htmlFor={inputId} className="min-w-0 text-compact font-medium text-fg">
+        <label htmlFor={inputId} className="min-w-0 break-all text-compact font-medium text-fg">
           {setting.label}
         </label>
         {(defaultPreview !== null || onReset) && (
@@ -298,7 +305,7 @@ export const SettingField: React.FC<{
           </div>
         )}
       </div>
-      <div className="break-all font-mono text-micro text-fg-muted">{setting.key}</div>
+      {settingKey}
 
       {kind.type === 'switch' ? (
         <div className="flex items-center gap-2 pt-0.5">
