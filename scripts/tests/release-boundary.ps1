@@ -52,7 +52,15 @@ function python {
       Copy-Item -LiteralPath "$assets\SHA256SUMS" -Destination $args[-1]
       return (@{trustGeneration = 1; sumsSha256 = $sumHash; binaries = $manifest.binaries} | ConvertTo-Json -Depth 5)
     }
-    'latest-published-tag' { return '{"tag":null}' }
+    'latest-published-tag' {
+      if ($case -eq 'rotation') { return '{"tag":"v0.0.9"}' }
+      return '{"tag":null}'
+    }
+    'check-rotation' {
+      $log.Add('rotation')
+      $global:LASTEXITCODE = 1
+      return
+    }
     'verify-go-ahead' { $log.Add('receipt'); return '{}' }
     'verify-manifest' { $log.Add('manifest'); return '{}' }
     'rehearse-feed' { $log.Add('rehearsal'); return '{"positiveInstall":"ok","negativeTamperedSignature":"refused"}' }
@@ -76,7 +84,8 @@ function gh {
       return '[{"ref":"refs/tags/v0.1.00"}]'
     }
     "api repos/$slug/git/ref/tags/$tag" {
-      return (@{object = @{type = 'commit'; sha = $sha}} | ConvertTo-Json)
+      $tip = if ($case -eq 'moved tag') { 'c' * 40 } else { $sha }
+      return (@{object = @{type = 'commit'; sha = $tip}} | ConvertTo-Json)
     }
     "api repos/$slug/actions/runs/123" {
       $run = @{path = $workflow; event = 'workflow_dispatch'; head_sha = $sha; head_branch = 'main'; status = 'completed'; conclusion = 'success'}
@@ -91,7 +100,12 @@ function gh {
       $dest = $args[[array]::IndexOf($args, '--dir') + 1]
       Copy-Item -Path "$assets\*.exe" -Destination $dest
       $downloadManifest = $global:fixtureManifest | ConvertTo-Json -Depth 5 | ConvertFrom-Json
-      if ($global:testCase -eq 'wrong key') { $downloadManifest.keys = @('ONE', 'two') }
+      switch ($global:testCase) {
+        'wrong key' { $downloadManifest.keys = @('ONE', 'two') }
+        'key order' { $downloadManifest.keys = @('two', 'one') }
+        'key count' { $downloadManifest.keys = @('one') }
+        'different generation' { $downloadManifest.trustGeneration = 2 }
+      }
       Write-Fixture "$dest\build-manifest.json" ($downloadManifest | ConvertTo-Json -Depth 5)
       if ($case -eq 'bytes') { Write-Fixture "$dest\her.exe" 'changed' }
       return
@@ -120,7 +134,7 @@ function gh {
     'release list' { return '[]' }
     'release view' {
       if ($case -eq 'extra asset') { $extra = @{name='other.exe'} }
-      if ($phase -eq 'Stage' -and -not $log.Contains('create')) {
+      if ($phase -eq 'Stage' -and -not $log.Contains('create') -and $case -notlike 'replace *') {
         $global:LASTEXITCODE = 1
         return 'release not found'
       }
@@ -128,10 +142,18 @@ function gh {
         @{name = $name; digest = 'sha256:' + (Get-FixtureHash "$assets\$name")}
       }
       if ($extra) { $files += $extra }
-      $published = $log.Contains('publish')
-      $id = if ($case -eq 'replacement draft') { 8 } else { 7 }
-      $body = if ($case -eq 'changed notes') { 'changed' } else { 'fixture' }
-      return (@{tagName=$tag; name=$tag; body=$body; databaseId=$id; targetCommitish=$sha; isDraft=(-not $published); isPrerelease=$false; isImmutable=$published; assets=$files} | ConvertTo-Json -Depth 4)
+      $published = $log.Contains('publish') -or ($phase -eq 'Verify' -and $case -ne 'draft')
+      $immutable = $published -and $case -ne 'mutable result'
+      $id = if ($case -eq 'replacement draft' -or ($case -eq 'replace changed' -and $log.Contains('rehearsal'))) { 8 } else { 7 }
+      $body = if ($case -eq 'changed notes') { 'changed' } else { $fixtureNotes }
+      if ($case -eq 'late edit' -and $log.Contains('download')) { $body = 'changed' }
+      $json = @{tagName=$tag; name=$tag; body=$body; databaseId=$id; targetCommitish=$sha; isDraft=(-not $published); isPrerelease=$false; isImmutable=$immutable; assets=$files} | ConvertTo-Json -Depth 4 -Compress
+      if ($case -eq 'native notes') {
+        $env:HER_FIXTURE_JSON = $json
+        & "$PSHOME\powershell.exe" -NoProfile -NonInteractive -Command '$bytes = [Text.Encoding]::UTF8.GetBytes($env:HER_FIXTURE_JSON); [Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)'
+        return
+      }
+      return $json
     }
     'release create' {
       if ($args -cnotcontains '--draft' -or $args -cnotcontains $sha) { throw 'expected a draft for the selected commit' }
@@ -139,12 +161,31 @@ function gh {
       return
     }
     'release download' {
+      if ($args[2] -eq 'v0.0.9') {
+        $log.Add('previous')
+        Copy-Item -LiteralPath "$assets\SHA256SUMS" -Destination $args[[array]::IndexOf($args, '--dir')+1]
+        return
+      }
       $log.Add('download')
       Copy-Item -Path "$assets\*" -Destination $args[[array]::IndexOf($args, '--dir')+1]
       return
     }
-    'release edit' { $log.Add('publish'); return }
-    'release verify' { $log.Add('verify'); return }
+    "api repos/$slug/releases/7" {
+      if ($args[2] -cne '--method') { throw 'expected release ID and method' }
+      if ($args[3] -ceq 'DELETE' -and $phase -eq 'Stage') {
+        $log.Add('delete')
+      } elseif ($args[3] -ceq 'PATCH' -and $phase -eq 'Publish' -and $args[4] -ceq '-F' -and $args[5] -ceq 'draft=false') {
+        $log.Add('publish')
+      } else {
+        throw 'unexpected release operation'
+      }
+      return
+    }
+    'release verify' {
+      if ($args[2] -cne $tag) { throw 'wrong tag' }
+      $log.Add('verify')
+      return
+    }
     'release verify-asset' {
       $log.Add('asset-' + [IO.Path]::GetFileName($args[3]))
       if ($case -eq 'post-check') { $global:LASTEXITCODE = 1 }
@@ -164,14 +205,15 @@ function Test-ReleaseCase($phase, $case, $expected, $pattern = '') {
     VaultRoot = $Root
     MinisignPath = "$Root\minisign.ps1"
   }
+  if ($phase -eq 'Approve') { $options.SmokeEvidence = 'smoke.md' }
   if ($phase -eq 'Stage') {
     $options.RunId = '123'
     $options.NotesFile = "$Root\notes.md"
     $options.MinisignKey = "$Root\dummy"
   }
   $global:fixtureManifest['dryRun'] = $case -eq 'dry manifest'
-  if ($case -eq 'wrong key') { $global:fixtureManifest['keys'] = @('ONE', 'two') } else { $global:fixtureManifest['keys'] = @('one','two') }
   if ($case -eq 'dry run') { $options.DryRun = $true }
+  if ($case -like 'replace *') { $options.ReplaceDraft = $true }
   $failure = ''
   try { & $scriptPath @options | Out-Null } catch { $failure = $_.Exception.Message }
   if (($pattern -and $failure -notmatch $pattern) -or (-not $pattern -and $failure) -or ($log -join ',') -cne $expected) {
@@ -185,7 +227,8 @@ foreach ($name in ($images + @('SHA256SUMS','SHA256SUMS.minisig'))) { Write-Fixt
 $manifest = New-Manifest
 $global:fixtureManifest = $manifest
 $sumHash = Get-FixtureHash "$assets\SHA256SUMS"
-Write-Fixture "$Root\notes.md" 'fixture'
+$fixtureNotes = "fixture`n" + [char]0x53D1 + [char]0x5E03 + " caf" + [char]0xE9
+Write-Fixture "$Root\notes.md" $fixtureNotes
 Write-Fixture "$Root\dummy" 'fixture'
 Write-Fixture "$Root\minisign.ps1" '$log.Add("sign"); $global:LASTEXITCODE = 0; Copy-Item -LiteralPath "$assets\SHA256SUMS.minisig" -Destination $args[[array]::IndexOf($args, "-x")+1]'
 
@@ -194,20 +237,68 @@ Test-ReleaseCase Stage 'existing tag' 'immutable' 'tag already exists'
 foreach ($name in @('branch','event','workflow')) { Test-ReleaseCase Stage $name 'immutable' 'release-build' }
 Test-ReleaseCase Stage commit 'immutable,download' 'commitSha'
 Test-ReleaseCase Stage 'dry manifest' 'immutable,download' 'dry-run'
-Test-ReleaseCase Stage 'wrong key' 'immutable,download' 'keys/trustGeneration'
+foreach ($name in @('wrong key','key order','key count','different generation')) {
+  Test-ReleaseCase Stage $name 'immutable,download' 'keys/trustGeneration'
+}
 Test-ReleaseCase Stage bytes 'immutable,download' 'SHA-256 mismatch'
 Test-ReleaseCase Stage 'dry run' 'download'
 Test-ReleaseCase Stage 'bad provenance' 'immutable,download,provenance' 'provenance'
 Test-ReleaseCase Stage 'different subject' 'immutable,download,provenance' 'provenance'
-Test-ReleaseCase Stage success 'immutable,download,provenance,sign,manifest,rehearsal,create'
+if (Get-ChildItem -LiteralPath "$Root\orch" -Recurse -File) {
+  throw 'Failed stages or a dry run retained downloaded files'
+}
+$staged = 'immutable,download,provenance,sign,manifest,rehearsal'
+$originalEncoding = [Console]::OutputEncoding
+try {
+  [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(437)
+  Test-ReleaseCase Stage 'native notes' "$staged,create"
+  if ([Console]::OutputEncoding.CodePage -ne 437) { throw 'Console encoding was not restored' }
+} finally {
+  [Console]::OutputEncoding = $originalEncoding
+}
+Test-ReleaseCase Stage 'rotation' 'immutable,download,provenance,sign,manifest,previous,rotation' 'rotation'
+Test-ReleaseCase Stage 'replace changed' $staged 'changed'
+Test-ReleaseCase Stage 'replace original' "$staged,delete,create"
+Test-ReleaseCase Stage success "$staged,create"
 
-Copy-Item -LiteralPath "$Root\orch\$tag\stage-receipt.json" -Destination "$Root\releases\$tag\go-ahead.json"
+[void][IO.Directory]::CreateDirectory("$Root\security")
+Write-Fixture "$Root\smoke.md" 'fixture'
+Write-Fixture "$Root\security\pre-v0.1.0-review.md" 'fixture'
+$stagePath = "$Root\orch\$tag\stage-receipt.json"
+$stageText = [IO.File]::ReadAllText($stagePath, $utf8)
+$stage = $stageText | ConvertFrom-Json
+if (-not (Test-Path -LiteralPath (Join-Path $stage.assetsDir 'her.exe') -PathType Leaf)) {
+  throw 'Missing staged assets referenced by the successful receipt'
+}
+function Read-Host {
+  $log.Add('confirm')
+  if ($case -eq 'wrong confirmation') { return $tag.ToUpperInvariant() }
+  return $tag
+}
+$stage.tag = 'v0.1.1'
+Write-Fixture $stagePath ($stage | ConvertTo-Json -Depth 6)
+Test-ReleaseCase Approve 'wrong receipt' '' 'stage receipt'
+Write-Fixture $stagePath $stageText
+Test-ReleaseCase Approve 'wrong confirmation' 'confirm' 'Confirmation mismatch'
+Test-ReleaseCase Approve success 'confirm'
+$goAhead = [IO.File]::ReadAllText("$Root\releases\$tag\go-ahead.json", $utf8) | ConvertFrom-Json
+if ($goAhead.releaseId -cne '7' -or -not $stage.notesSha256 -or $goAhead.notesSha256 -cne $stage.notesSha256) {
+  throw 'Approval lost the draft identity or the release notes digest'
+}
 $verified = 'receipt,download,manifest,provenance'
 Test-ReleaseCase Publish 'extra asset' '' 'five-asset'
 Test-ReleaseCase Publish 'replacement draft' '' 'draft'
 Test-ReleaseCase Publish 'changed notes' '' 'notes'
 Test-ReleaseCase Publish 'bad provenance' $verified 'provenance'
+Test-ReleaseCase Publish 'rotation' "$verified,previous,rotation" 'rotation'
+Test-ReleaseCase Publish 'late edit' "$verified,immutable" 'notes'
 Test-ReleaseCase Publish mutable "$verified,immutable" 'immutable'
 Test-ReleaseCase Publish 'existing tag' "$verified,immutable" 'tag already exists'
+Test-ReleaseCase Publish 'mutable result' "$verified,immutable,publish" 'not immutable'
+Test-ReleaseCase Publish 'moved tag' "$verified,immutable,publish" 'does not point'
 Test-ReleaseCase Publish 'post-check' "$verified,immutable,publish,verify,asset-her.exe" 'already published'
-Test-ReleaseCase Publish success "$verified,immutable,publish,verify,asset-her.exe,asset-her-cli.exe,asset-herupdate.exe,asset-SHA256SUMS,asset-SHA256SUMS.minisig"
+$checks = 'verify,asset-her.exe,asset-her-cli.exe,asset-herupdate.exe,asset-SHA256SUMS,asset-SHA256SUMS.minisig'
+Test-ReleaseCase Publish success "$verified,immutable,publish,$checks"
+Test-ReleaseCase Verify 'draft' '' 'still a draft'
+Test-ReleaseCase Verify 'moved tag' $verified 'does not point'
+Test-ReleaseCase Verify success "$verified,$checks"

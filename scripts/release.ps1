@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $true)]
-  [ValidateSet('Stage', 'Approve', 'Publish')]
+  [ValidateSet('Stage', 'Approve', 'Publish', 'Verify')]
   [string]$Action,
 
   [Parameter(Mandatory = $true)]
@@ -73,11 +73,15 @@ function Invoke-PythonStdin([string]$InputText, [string[]]$PyArgs) {
 
 function Get-GitHubReleaseState([string]$ReleaseTag) {
   $prevEap = $ErrorActionPreference
+  $prevEncoding = [Console]::OutputEncoding
   $ErrorActionPreference = 'Continue'
   try {
+    # Windows PowerShell decodes native stdout using the console code page.
+    [Console]::OutputEncoding = $Utf8NoBom
     $raw = & gh release view $ReleaseTag --repo $RepoSlug --json tagName,isDraft,isPrerelease,isImmutable,targetCommitish,assets,databaseId,body 2>&1
     $code = $LASTEXITCODE
   } finally {
+    [Console]::OutputEncoding = $prevEncoding
     $ErrorActionPreference = $prevEap
   }
   if ($code -ne 0) {
@@ -128,24 +132,45 @@ function Assert-BuildProvenance([string]$Dir, [string]$CommitSha) {
   throw 'No verified GitHub build provenance covers these three release images.'
 }
 
-function Assert-ReleaseAssets($Release, [string]$Dir, [string]$CommitSha) {
-  if ($Release.tagName -cne $Tag -or $Release.targetCommitish -cne $CommitSha -or $Release.isPrerelease) {
+function Get-NotesDigest([string]$Text) {
+  $stream = [IO.MemoryStream]::new($Utf8NoBom.GetBytes($Text))
+  try {
+    return (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()
+  } finally {
+    $stream.Dispose()
+  }
+}
+
+function Assert-ReleaseIdentity($Release, $Receipt) {
+  if ($Release.tagName -cne $Tag -or $Release.targetCommitish -cne $Receipt.commitSha -or $Release.isPrerelease) {
+    $CommitSha = $Receipt.commitSha
     throw "Release $Tag must target $CommitSha and must not be a prerelease."
+  }
+  if ($Receipt.releaseId -cnotmatch '\A[1-9][0-9]*\z' -or [string]$Release.databaseId -cne $Receipt.releaseId) {
+    throw 'The release no longer matches the staged draft.'
+  }
+  if ($null -eq $Release.body -or (Get-NotesDigest $Release.body) -cne $Receipt.notesSha256) {
+    throw 'The release notes no longer match the scanned text.'
   }
   $names = @($Release.assets | ForEach-Object { [string]$_.name })
   if ($names.Count -ne $AssetNames.Count -or (Compare-Object $AssetNames $names -CaseSensitive)) {
     throw "Release $Tag does not match the exact five-asset manifest"
   }
+}
+
+function Assert-AssetDigests($Release, [string]$Dir) {
   foreach ($asset in $Release.assets) {
     $hash = (Get-FileHash -LiteralPath (Join-Path $Dir $asset.name) -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($asset.digest -cne "sha256:$hash") { throw "GitHub digest mismatch for $($asset.name)" }
   }
 }
 
-function Assert-PublishedRelease([string]$Dir, [string]$CommitSha) {
+function Assert-PublishedRelease([string]$Dir, $Receipt) {
+  $CommitSha = $Receipt.commitSha
   $published = Get-GitHubReleaseState $Tag
   if (-not $published.isImmutable -or $published.isDraft) { throw "Release $Tag is not immutable" }
-  Assert-ReleaseAssets $published $Dir $CommitSha
+  Assert-ReleaseIdentity $published $Receipt
+  Assert-AssetDigests $published $Dir
   $ref = Get-RepositoryData "git/ref/tags/$Tag"
   if ($ref.object.type -cne 'commit' -or $ref.object.sha -cne $CommitSha) {
     throw "Published tag $Tag does not point to $CommitSha"
@@ -155,6 +180,21 @@ function Assert-PublishedRelease([string]$Dir, [string]$CommitSha) {
   foreach ($name in $AssetNames) {
     & gh release verify-asset $Tag (Join-Path $Dir $name) --repo $RepoSlug
     if ($LASTEXITCODE -ne 0) { throw "Release verification failed for $name" }
+  }
+}
+
+function Assert-KeyRotation([string]$workDir, [string]$attemptDir, [string]$minisign) {
+
+  $prevReleaseRaw = & gh release list --repo $RepoSlug --exclude-drafts --exclude-pre-releases --limit 100 --json tagName
+  if ($LASTEXITCODE -ne 0) { throw 'Cannot verify rotation compatibility against prior published releases' }
+  $latestInfo = (Invoke-PythonStdin ($prevReleaseRaw | Out-String) @($PipelinePy, 'latest-published-tag')) | ConvertFrom-Json
+  if ($latestInfo.tag) {
+    $prevTag = [string]$latestInfo.tag
+    $prevDir = Join-Path $attemptDir 'prev-release'
+    New-Item -ItemType Directory -Path $prevDir | Out-Null
+    & gh release download $prevTag --repo $RepoSlug --pattern 'SHA256SUMS' --dir $prevDir
+    if ($LASTEXITCODE -ne 0) { throw "Failed to download SHA256SUMS from previous published release $prevTag" }
+    $null = Invoke-PythonJson @($PipelinePy, 'check-rotation', '--repo', $RepoRoot, '--dir', $workDir, '--prev-sums', (Join-Path $prevDir 'SHA256SUMS'), '--minisign', $minisign)
   }
 }
 
@@ -193,7 +233,20 @@ function Invoke-Stage {
 
   $stageName = if ($DryRun) { "$Tag-dryrun" } else { $Tag }
   $stageDir = Join-Path $OrchRoot $stageName
-  $attemptDir = Join-Path $stageDir ([guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+  $attempt = New-Item -ItemType Directory -Path (Join-Path $stageDir ([guid]::NewGuid().ToString('N')))
+  $keep = $false
+  try {
+    Invoke-StageAttempt $stageDir $attempt.FullName $existing $notesText $minisign
+    $keep = -not $DryRun
+  } finally {
+    if (-not $keep) {
+      Remove-Item -LiteralPath $attempt.FullName -Recurse -Force
+    }
+  }
+}
+
+function Invoke-StageAttempt([string]$stageDir, [string]$attemptDir, $existing, [string]$notesText, [string]$minisign) {
   $workDir = Join-Path $attemptDir 'assets'
   New-Item -ItemType Directory -Path $workDir | Out-Null
 
@@ -238,7 +291,13 @@ function Invoke-Stage {
   $checksUrl = [string]$manifest.checksUrl
 
   $srcMeta = Invoke-PythonJson @($Verifier, 'validate-source', '--repo', $RepoRoot, '--tag', $Tag)
-  if ([int]$manifest.trustGeneration -ne [int]$srcMeta.trustGeneration -or (@($manifest.keys) -join ',') -ne (@($srcMeta.keys) -join ',')) {
+  $actualKeys = @($manifest.keys)
+  $expectedKeys = @($srcMeta.keys)
+  $keysMatch = $actualKeys.Count -eq $expectedKeys.Count
+  for ($i = 0; $keysMatch -and $i -lt $actualKeys.Count; $i++) {
+    $keysMatch = [string]::Equals($actualKeys[$i], $expectedKeys[$i], [StringComparison]::Ordinal)
+  }
+  if (-not $keysMatch -or [int]$manifest.trustGeneration -ne [int]$srcMeta.trustGeneration) {
     throw 'build-manifest.json keys/trustGeneration do not match local her/release-signing/'
   }
   if (-not $DryRun) {
@@ -270,18 +329,7 @@ function Invoke-Stage {
   if ($LASTEXITCODE -ne 0) { throw "minisign signing failed for $sumsPath" }
 
   $null = Invoke-PythonJson @($PipelinePy, 'verify-manifest', '--repo', $RepoRoot, '--tag', $Tag, '--dir', $workDir, '--minisign', $minisign)
-
-  $prevReleaseRaw = & gh release list --repo $RepoSlug --exclude-drafts --exclude-pre-releases --limit 100 --json tagName
-  if ($LASTEXITCODE -ne 0) { throw 'Cannot verify rotation compatibility against prior published releases' }
-  $latestInfo = (Invoke-PythonStdin ($prevReleaseRaw | Out-String) @($PipelinePy, 'latest-published-tag')) | ConvertFrom-Json
-  if ($latestInfo.tag) {
-    $prevTag = [string]$latestInfo.tag
-    $prevDir = Join-Path $attemptDir 'prev-release'
-    New-Item -ItemType Directory -Path $prevDir | Out-Null
-    & gh release download $prevTag --repo $RepoSlug --pattern 'SHA256SUMS' --dir $prevDir
-    if ($LASTEXITCODE -ne 0) { throw "Failed to download SHA256SUMS from previous published release $prevTag" }
-    $null = Invoke-PythonJson @($PipelinePy, 'check-rotation', '--repo', $RepoRoot, '--dir', $workDir, '--prev-sums', (Join-Path $prevDir 'SHA256SUMS'), '--minisign', $minisign)
-  }
+  Assert-KeyRotation $workDir $attemptDir $minisign
 
   $rehearsal = Invoke-PythonJson @($PipelinePy, 'rehearse-feed', '--dir', $workDir, '--tag', $Tag)
   if ($rehearsal.positiveInstall -ne 'ok' -or $rehearsal.negativeTamperedSignature -ne 'refused') {
@@ -301,8 +349,13 @@ function Invoke-Stage {
     rehearsal       = $rehearsal
   }
 
-  if ($null -ne $existing -and $existing.isDraft -and $ReplaceDraft) {
-    & gh release delete $Tag --repo $RepoSlug --yes
+  if ($existing -and $ReplaceDraft) {
+    $current = Get-GitHubReleaseState $Tag
+    $existingId = [string]$existing.databaseId
+    if ($existingId -cnotmatch '\A[1-9][0-9]*\z' -or -not $current.isDraft -or [string]$current.databaseId -cne $existingId) {
+      throw "Draft $Tag changed before replacement"
+    }
+    & gh api "repos/$RepoSlug/releases/$existingId" --method DELETE --silent
     if ($LASTEXITCODE -ne 0) { throw "Failed to delete existing draft release $Tag" }
   }
 
@@ -314,16 +367,17 @@ function Invoke-Stage {
 
   $draft = Get-GitHubReleaseState $Tag
   if (-not $draft.isDraft) { throw "Failed to confirm draft $Tag" }
-  Assert-ReleaseAssets $draft $workDir $commitSha
+  $receipt.releaseId = [string]$draft.databaseId
+  $receipt.notesSha256 = Get-NotesDigest $notesText
+  Assert-ReleaseIdentity $draft $receipt
+  Assert-AssetDigests $draft $workDir
   $receiptPath = Join-Path $stageDir 'stage-receipt.json'
   [IO.File]::WriteAllText($receiptPath, (($receipt | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n", $Utf8NoBom)
 
   Write-Host "Staged DRAFT release $Tag ($commitSha)."
-  Write-Host "Next steps:"
-  Write-Host "  1. Run docs/release-smoke.md checks and save evidence under $VaultRoot"
-  Write-Host "  2. Run: powershell -NoProfile -File scripts\release.ps1 -Action Approve -Tag $Tag -SmokeEvidence <vault-path>"
-  Write-Host "  3. Commit the go-ahead files in $VaultRoot, then run:"
-  Write-Host "     powershell -NoProfile -File scripts\release.ps1 -Action Publish -Tag $Tag"
+  Write-Host "Save smoke evidence in $VaultRoot and review the stage receipt under $OrchRoot."
+  Write-Host "Use these roots with -Action Approve -Tag $Tag and -SmokeEvidence <vault-path>."
+  Write-Host "Commit the approval in the vault. Publishing requires a separate owner decision."
 }
 
 function Resolve-VaultChild([string]$InputPath, [string]$Label) {
@@ -352,6 +406,9 @@ function Invoke-Approve {
   }
   $stage = ([IO.File]::ReadAllText($stageReceiptPath, $Utf8NoBom)) | ConvertFrom-Json
   if ($stage.dryRun) { throw 'Cannot approve a -DryRun receipt' }
+  if ($stage.tag -cne $Tag -or $stage.releaseId -cnotmatch '\A[1-9][0-9]*\z' -or $stage.notesSha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+    throw "Missing or mismatched stage receipt identity for $Tag. Stage the draft again."
+  }
   $smokeRel = Resolve-VaultChild $SmokeEvidence 'SmokeEvidence'
 
   $secRel = $null
@@ -363,13 +420,15 @@ function Invoke-Approve {
   Write-Host "Release go-ahead summary:"
   Write-Host "  Tag:             $Tag"
   Write-Host "  Commit SHA:      $($stage.commitSha)"
+  Write-Host "  Draft ID:        $($stage.releaseId)"
+  Write-Host "  Notes SHA-256:   $($stage.notesSha256)"
   Write-Host "  checks.yml URL:  $($stage.checksUrl)"
   Write-Host "  SHA256SUMS hash: $($stage.sumsSha256)"
   Write-Host "  Smoke evidence:  $smokeRel"
   if ($secRel) { Write-Host "  Security review: $secRel" }
 
   $typed = Read-Host "Type exact tag '$Tag' to record release go-ahead"
-  if ($typed -ne $Tag) {
+  if ($typed -cne $Tag) {
     throw "Confirmation mismatch ('$typed' != '$Tag'); aborted."
   }
 
@@ -383,6 +442,8 @@ function Invoke-Approve {
     checksUrl       = [string]$stage.checksUrl
     trustGeneration = [int]$stage.trustGeneration
     sumsSha256      = [string]$stage.sumsSha256
+    releaseId       = [string]$stage.releaseId
+    notesSha256     = [string]$stage.notesSha256
     smokeEvidence   = $smokeRel
     securityReview  = $secRel
     approvedAt      = $approvedAt
@@ -396,6 +457,8 @@ function Invoke-Approve {
     "- **Tag:** ``$Tag``",
     "- **Commit SHA:** ``$($stage.commitSha)``",
     "- **checks.yml:** $($stage.checksUrl)",
+    "- **Draft ID:** ``$($stage.releaseId)``",
+    "- **Notes SHA-256:** ``$($stage.notesSha256)``",
     "- **Trust generation:** $($stage.trustGeneration)",
     "- **SHA256SUMS SHA-256:** ``$($stage.sumsSha256)``",
     "- **Smoke evidence:** ``$smokeRel``"
@@ -409,13 +472,17 @@ function Invoke-Approve {
   Write-Host "Commit releases/$Tag/go-ahead.json and go-ahead.md in $VaultRoot before running Publish."
 }
 
-function Invoke-Publish {
+function Invoke-ReleaseCheck([bool]$Publish) {
   if ($DryRun) { throw '-DryRun is only supported with -Action Stage' }
   $minisign = Find-Minisign
 
   $release = Get-GitHubReleaseState $Tag
   if ($null -eq $release) { throw "Release $Tag does not exist on GitHub; run Stage first." }
-  if (-not $release.isDraft) { throw "Release $Tag is already published and immutable." }
+  if ($Publish) {
+    if (-not $release.isDraft) { throw "Release $Tag is already published and immutable." }
+  } else {
+    if ($release.isDraft) { throw "Release $Tag is still a draft. Nothing was published." }
+  }
   if ($release.isPrerelease) { throw "Release $Tag must not be marked prerelease." }
 
   $receiptPath = Join-Path $VaultRoot "releases\$Tag\go-ahead.json"
@@ -425,9 +492,7 @@ function Invoke-Publish {
   $receipt = ([IO.File]::ReadAllText($receiptPath, $Utf8NoBom)) | ConvertFrom-Json
   $commitSha = [string]$receipt.commitSha
   $expectedSumsSha = [string]$receipt.sumsSha256
-  if ($release.targetCommitish -ne $commitSha) {
-    throw "Draft targetCommitish ($($release.targetCommitish)) does not match go-ahead commitSha ($commitSha)"
-  }
+  Assert-ReleaseIdentity $release $receipt
 
   $null = Invoke-PythonJson @(
     $PipelinePy, 'verify-go-ahead',
@@ -442,14 +507,14 @@ function Invoke-Publish {
   New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
   try {
     & gh release download $Tag --repo $RepoSlug --dir $dlDir
-    if ($LASTEXITCODE -ne 0) { throw "Failed to download draft assets for $Tag" }
+    if ($LASTEXITCODE -ne 0) { throw "Failed to download assets for $Tag" }
 
     $actualSumsSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dlDir 'SHA256SUMS')).Hash.ToLowerInvariant()
     if ($actualSumsSha -ne $expectedSumsSha.ToLowerInvariant()) {
-      throw "Draft SHA256SUMS hash ($actualSumsSha) does not match go-ahead receipt ($expectedSumsSha)"
+      throw "SHA256SUMS hash ($actualSumsSha) does not match go-ahead receipt ($expectedSumsSha)"
     }
 
-    Assert-ReleaseAssets $release $dlDir $commitSha
+    Assert-AssetDigests $release $dlDir
     $null = Invoke-PythonJson @($PipelinePy, 'verify-manifest', '--repo', $RepoRoot, '--tag', $Tag, '--dir', $dlDir, '--minisign', $minisign)
 
     Assert-BuildProvenance $dlDir $commitSha
@@ -457,17 +522,31 @@ function Invoke-Publish {
       & gh release $command --help | Out-Null
       if ($LASTEXITCODE -ne 0) { throw "GitHub CLI must support gh release $command" }
     }
-    $current = Get-GitHubReleaseState $Tag
-    if (-not $current.isDraft -or $current.databaseId -ne $release.databaseId) { throw 'Draft changed during verification' }
-    Assert-ReleaseAssets $current $dlDir $commitSha
-    Assert-ReleasePolicy
-    & gh release edit $Tag --repo $RepoSlug --draft=false
-    if ($LASTEXITCODE -ne 0) { throw "Publication status unknown for $Tag. Inspect the release before retrying." }
-    try {
-      Assert-PublishedRelease $dlDir $commitSha
-    } catch {
-      throw "$Tag is already published. Repeat read-only verification before use. $($_.Exception.Message)"
+
+    if ($Publish) {
+      Assert-KeyRotation $dlDir $dlDir $minisign
+      Assert-ReleasePolicy
+
+      $current = Get-GitHubReleaseState $Tag
+      if ($null -eq $current -or -not $current.isDraft) {
+        throw "Release $Tag draft state changed during verification. Run read-only Verify before retrying."
+      }
+      Assert-ReleaseIdentity $current $receipt
+      Assert-AssetDigests $current $dlDir
+
+      & gh api "repos/$RepoSlug/releases/$($receipt.releaseId)" --method PATCH -F draft=false --silent
+      if ($LASTEXITCODE -ne 0) {
+        throw "Publication status unknown for $Tag. Run read-only Verify before retrying."
+      }
+      try {
+        Assert-PublishedRelease $dlDir $receipt
+      } catch {
+        throw "$Tag is already published. Run read-only Verify before use. $($_.Exception.Message)"
+      }
+    } else {
+      Assert-PublishedRelease $dlDir $receipt
     }
+
     Write-Host "Verified immutable release $Tag ($commitSha) and all five assets."
   } finally {
     if (Test-Path -LiteralPath $dlDir) { Remove-Item -LiteralPath $dlDir -Recurse -Force }
@@ -477,5 +556,6 @@ function Invoke-Publish {
 switch ($Action) {
   'Stage' { Invoke-Stage }
   'Approve' { Invoke-Approve }
-  'Publish' { Invoke-Publish }
+  'Publish' { Invoke-ReleaseCheck $true }
+  'Verify' { Invoke-ReleaseCheck $false }
 }
