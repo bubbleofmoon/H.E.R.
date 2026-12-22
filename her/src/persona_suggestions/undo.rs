@@ -70,6 +70,38 @@ pub(super) fn eligible(tx: &Transaction<'_>, doc: &Value, item: &Value) -> Resul
     persona::undo_target(doc, app.persona, app.token, app.applied, app.previous)
 }
 
+/// GET never retires a reservation. A retry of a pending Undo has to identify
+/// the original application even when its library replacement is already visible.
+pub(super) fn describe(tx: &Transaction<'_>, doc: &Value, item: &mut Value) -> Result<(), Failure> {
+    let publishing = item["status"] == "publishing";
+    manual::display_pending(item);
+    let (state, reason) = match item["status"].as_str() {
+        Some("applied" | "approved") if publishing => ("uncertain", None),
+        Some("applied" | "approved") => match eligible(tx, doc, item) {
+            Ok(_) => ("eligible", None),
+            Err((404 | 409, reason)) => ("unavailable", Some(reason)),
+            Err(error) => return Err(error),
+        },
+        Some("reverted") if item["resolvedBy"] == "undo" => {
+            if evolution_store::has_decision(tx, item)? {
+                ("settled", None)
+            } else {
+                ("unknown", Some("撤销记录与账本不一致".to_owned()))
+            }
+        }
+        _ => return Ok(()),
+    };
+    let active = item["personaId"]
+        .as_str()
+        .and_then(|id| persona::active_version_record(doc, id));
+    item["currentVersion"] = active.map_or(Value::Null, |v| v["version"].clone());
+    item["undoState"] = json!(state);
+    if let Some(reason) = reason {
+        item["undoReason"] = json!(reason);
+    }
+    Ok(())
+}
+
 fn reversal(item: &Value, token: &str, at: i64, name: &str) -> Value {
     let mut updated = item.clone();
     updated["status"] = json!("reverted");

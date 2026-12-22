@@ -1678,8 +1678,10 @@ pub(crate) fn list(
     persona_filter: Option<&str>,
     status_filter: Option<&str>,
 ) -> Result<Value, Failure> {
-    let doc = load(context)?;
     let personas_doc = crate::persona::load(context)?;
+    let doc = crate::evolution_store::read_persona_suggestions(context, |tx, item| {
+        undo::describe(tx, &personas_doc, item)
+    })?;
     let current_ms = now();
 
     let mut suggestions: Vec<Value> = doc["suggestions"]
@@ -2070,6 +2072,50 @@ mod tests {
         let approved = settle_passed(&fix.context, &item, &crate::persona::open_authority).unwrap();
         assert_eq!(approved["activeVersion"], 2);
         fix
+    }
+
+    #[test]
+    fn console_undo_explains_verified_stale_and_recovered_applications() {
+        let fix = approved_manual("console-receipt");
+        let ctx = &fix.context;
+        let open = &crate::persona::open_authority;
+        let listed = |status| list(ctx, Some("p1"), Some(status)).unwrap()["suggestions"][0].clone();
+        let ready = listed("approved");
+        assert_eq!(ready["undoState"], "eligible");
+        assert_eq!(ready["applicationOrigin"], "manual");
+        assert_eq!(ready["currentVersion"], 2);
+        assert!(listed("applied").is_null());
+        assert_eq!(undo_from_body(ctx, &json!({"id":"ps1", "applicationId":"wrong"}), open).unwrap_err().0, 409);
+        let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER stop_undo BEFORE UPDATE ON persona_suggestions
+             WHEN NEW.status='reverted' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        ).unwrap();
+        let request = json!({"id":"ps1","applicationId":ready["applicationId"]});
+        assert_eq!(undo_from_body(ctx, &request, open).unwrap_err().0, 503);
+        let uncertain = listed("approved");
+        assert_eq!(uncertain["undoState"], "uncertain");
+        assert!(uncertain.get("publication").is_none());
+        assert_eq!(manual_outcomes(ctx).len(), 1);
+        db.execute_batch("DROP TRIGGER stop_undo").unwrap();
+        assert_eq!(undo_from_body(ctx, &request, open).unwrap()["restoredVersion"], 1);
+        crate::persona::approve(ctx, &json!({"id":"p1","version":2}), open).unwrap();
+        let restored = listed("reverted");
+        assert_eq!(restored["undoState"], "settled");
+        assert_eq!(restored["restoredVersion"], 1);
+        assert_eq!(restored["currentVersion"], 2);
+        assert_eq!(manual_outcomes(ctx).len(), 2);
+    }
+
+    #[test]
+    fn console_undo_does_not_advertise_a_reselected_application() {
+        let fix = approved_manual("console-reselected");
+        let ctx = &fix.context;
+        let open = &crate::persona::open_authority;
+        crate::persona::approve(ctx, &json!({"id":"p1","version":2}), open).unwrap();
+        let item = &list(ctx, None, None).unwrap()["suggestions"][0];
+        assert_eq!(item["undoState"], "unavailable");
+        assert!(item["undoReason"].as_str().is_some_and(|s| !s.is_empty()));
     }
 
     fn assert_undo_refused(fix: &Fixture, active: u64, from_body: bool) {
@@ -3926,6 +3972,9 @@ mod tests {
         let open = &crate::persona::open_authority;
         let auto_res = submit_from_tool(&fix.context, &cfg, "private:8808", &args).unwrap();
         assert_eq!(auto_res["status"], "applied", "{auto_res}");
+        let page = list(&fix.context, Some(&p1), Some("applied")).unwrap();
+        assert_eq!(page["suggestions"][0]["applicationOrigin"], "narrowed");
+        assert_eq!(page["suggestions"][0]["undoState"], "eligible");
 
         let doc = crate::persona::load(&fix.context).unwrap();
         let active_ver = crate::persona::active_version_record(&doc, &p1).unwrap();

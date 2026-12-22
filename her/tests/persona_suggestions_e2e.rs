@@ -835,14 +835,25 @@ fn seam4_console_queue_mode_rules_and_locked_part_guards() {
     assert_eq!(st, 200, "approve ps1: {app}");
     assert_eq!(app["activeVersion"], 3);
 
+    let (st, manual) = rig.console("GET", "/api/personas/suggestions?status=approved", None);
+    assert_eq!(st, 200);
+    let first = &manual["suggestions"][0];
+    assert_eq!(first["id"], "ps1");
+    assert_eq!(first["applicationOrigin"], "manual");
+    assert_eq!(first["undoState"], "eligible");
+    assert_eq!(first["previousActiveVersion"], 2);
+    assert_eq!(first["currentVersion"], 3);
+
     // Undo ps1 -> rolls back to v2
     let (st, undone) = rig.console(
         "POST",
         "/api/personas/suggestions/undo",
-        Some(&json!({"id": "ps1"})),
+        Some(&json!({"id": "ps1", "applicationId": first["applicationId"]})),
     );
     assert_eq!(st, 200, "undo ps1: {undone}");
     assert_eq!(undone["activeVersion"], 2);
+    assert_eq!(undone["restoredVersion"], 2);
+    assert_eq!(undone["suggestion"]["applicationId"], first["applicationId"]);
 
     // Reject ps2
     let (st, rej) = rig.console(
@@ -1073,6 +1084,8 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         .iter()
         .find(|s| s["status"] == "applied")
         .expect("applied suggestion");
+    assert_eq!(applied["undoState"], "eligible");
+    assert_eq!(applied["applicationOrigin"], "auto");
     let suggestion_id = applied["id"].as_str().unwrap().to_string();
 
     let (_, item) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
