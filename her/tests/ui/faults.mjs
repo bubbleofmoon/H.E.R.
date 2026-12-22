@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
+import { verifyPalette } from './palette.mjs';
 
 const LIVE_POLL_PATHS = new Set([
   '/api/status',
@@ -813,6 +814,12 @@ export async function runFaultSuite({
           const saveBar = page.locator('div.fixed.bottom-0').filter({ hasText: '全局设置有 1 项未保存更改' });
           await saveBar.getByRole('button', { name: '放弃', exact: true }).click();
           await saveBar.waitFor({ state: 'hidden', timeout: 5000 });
+        });
+
+      await runCheck(results, page, watcher, 'palette-setting-keyboard',
+        'Keyboard traversal, composition and expiry in the settings palette', async () => {
+          await openPage(page, canonical, '/settings', pages.settings);
+          await verifyPalette(page, fixture, allowHttpErrors);
         });
 
       await runCheck(results, page, watcher, 'mid-edit-401-expiry',

@@ -472,6 +472,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const clearSession = useCallback(() => {
+    setPaletteOpen(false);
+    setSettingsAvailable(false);
+    setSettingsSearchPolicy(null);
+    setSettings([]);
     setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, authKind: null } : prev));
     consecutiveLiveFailuresRef.current = 0;
     setLiveDisconnected(false);
@@ -758,9 +762,25 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setInspectorState(target);
   }, [openConfirm]);
 
+  const composingTarget = useRef<EventTarget | null>(null);
+  useEffect(() => {
+    const start = (event: CompositionEvent) => { composingTarget.current = event.target; };
+    const end = (event: Event) => {
+      if (composingTarget.current === event.target) composingTarget.current = null;
+    };
+    window.addEventListener('compositionstart', start, true);
+    window.addEventListener('compositionend', end, true);
+    window.addEventListener('blur', end, true);
+    return () => {
+      window.removeEventListener('compositionstart', start, true);
+      window.removeEventListener('compositionend', end, true);
+      window.removeEventListener('blur', end, true);
+    };
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing) return;
+      if (event.isComposing || event.keyCode === 229 || composingTarget.current === event.target) return;
       const key = event.key.toLowerCase();
       if ((event.ctrlKey || event.metaKey) && key === 'k') {
         if (pageRef.current === 'login' || pageRef.current === 'setup') {
@@ -790,11 +810,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (paletteOpen) {
           setPaletteOpen(false);
         } else if (confirmRequest) {
-          if (!confirmBusy) {
-            if (!confirmBusyRef.current) {
-        setConfirmRequest(null);
-      }
-          }
+          if (!confirmBusy && !confirmBusyRef.current) setConfirmRequest(null);
         } else if (inspector) {
           setInspector(null);
         } else if (navDrawerOpen) {
