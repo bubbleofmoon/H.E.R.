@@ -5,6 +5,7 @@ import path from 'node:path';
 import { developmentRoot } from '../../../scripts/fixture-paths.mjs';
 import { validateCatalogue } from './catalogue.mjs';
 import { runFaultSuite } from './faults.mjs';
+import { verifyPalette } from './palette.mjs';
 import { CONSOLE_TOKEN, withFixture } from './fixture.mjs';
 import { writeReport } from './report.mjs';
 import { allowHttpErrors, allowNetworkAborts, openPage, pages, unavailablePages, walks } from './walk.mjs';
@@ -609,6 +610,16 @@ if (isWindows) {
           await captureRoute(page, {
             browser, size: nativeSize, route, theme: 'light', origin: fixture.origin, token: session, expectedHeading: heading,
           });
+        }
+        const paletteWatcher = attachIssueWatchers(page);
+        try {
+          await openPage(page, fixture.origin, '/settings', pages.settings, session);
+          await verifyPalette(page, fixture, allowHttpErrors);
+          const issues = await paletteWatcher.drain();
+          assert.equal(issues.length, 0, issues.join('; '));
+          report.faults.push({ id: 'palette-webview', label: 'WebView2 settings keyboard, composition and expiry', status: 'pass' });
+        } finally {
+          paletteWatcher.detach();
         }
       });
     });

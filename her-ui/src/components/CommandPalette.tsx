@@ -49,7 +49,7 @@ const CommandPaletteDialog: React.FC = () => {
   } = useConsole();
 
   const [query, setQuery] = useState('');
-  const [activeIndex, setActiveIndex] = useState(0);
+  const composing = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const optionRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const baseId = useId();
@@ -142,34 +142,38 @@ const CommandPaletteDialog: React.FC = () => {
     toggleTheme,
   ]);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) {
-      return allItems.slice(0, 14);
-    }
+  function resultsFor(text: string): PaletteItem[] {
+    const q = text.trim().toLowerCase();
+    if (!q) return allItems.slice(0, 14);
     const tokens = q.split(/\s+/);
     const matches = settingMatcher(index, q);
-    return allItems.filter((item) =>
-      item.setting ? matches(item.setting) : tokens.every((t) => item.searchBlob.includes(t)),
-    ).slice(0, 18);
-  }, [allItems, index, query]);
+    const items = allItems.filter((item) =>
+      item.setting ? matches(item.setting) : tokens.every((token) => item.searchBlob.includes(token)),
+    );
+    const exact = items.findIndex(item => item.setting?.item.key.toLowerCase() === q);
+    if (exact > 0) items.unshift(...items.splice(exact, 1));
+    return items;
+  }
 
-  const safeActiveIndex = filtered.length > 0 ? Math.min(activeIndex, filtered.length - 1) : 0;
-  const activeItem = filtered[safeActiveIndex];
+  // Capture even the initial selection. A refresh may move or remove it.
+  const [activeId, setActiveId] = useState<string | undefined>(() => allItems[0]?.id);
+  const filtered = resultsFor(query);
+  const activeIndex = filtered.findIndex(item => item.id === activeId);
+  const activeItem = filtered[activeIndex];
   const activeOptionId = activeItem ? `${baseId}-opt-${activeItem.id}` : undefined;
 
   useEffect(() => {
     if (!activeItem) return;
     optionRefs.current[activeItem.id]?.scrollIntoView?.({ block: 'nearest' });
-  }, [activeItem]);
+  }, [activeItem, activeIndex]);
 
-  const categories: PaletteItem['category'][] = ['页面与标签页', '会话', '实时设置项', '常用快捷操作'];
-  const grouped = categories
-    .map((cat) => ({
-      category: cat,
-      items: filtered.filter((item) => item.category === cat),
-    }))
-    .filter((group) => group.items.length > 0);
+  const groups = new Map<PaletteItem['category'], PaletteItem[]>();
+  for (const item of filtered) {
+    const group = groups.get(item.category);
+    if (group) group.push(item);
+    else groups.set(item.category, [item]);
+  }
+  const grouped = Array.from(groups, ([category, items]) => ({ category, items }));
 
   const runItem = (item: PaletteItem) => {
     setPaletteOpen(false);
@@ -203,23 +207,27 @@ const CommandPaletteDialog: React.FC = () => {
             aria-activedescendant={activeOptionId}
             aria-label="全局命令搜索"
             value={query}
+            onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={() => { composing.current = false; }}
+            onBlur={() => { composing.current = false; }}
             onChange={(e) => {
-              setQuery(e.target.value);
-              setActiveIndex(0);
+              const next = e.target.value;
+              setQuery(next);
+              setActiveId(resultsFor(next)[0]?.id);
             }}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
-              if (e.key === 'ArrowDown') {
+              if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                 e.preventDefault();
-                setActiveIndex((prev) => (filtered.length ? (prev + 1) % filtered.length : 0));
-              } else if (e.key === 'ArrowUp') {
+                if (!filtered.length) return;
+                const delta = e.key === 'ArrowDown' ? 1 : -1;
+                const next = activeIndex < 0
+                  ? (delta > 0 ? 0 : filtered.length - 1)
+                  : (activeIndex + delta + filtered.length) % filtered.length;
+                setActiveId(filtered[next].id);
+              } else if (e.key === 'Enter') {
                 e.preventDefault();
-                setActiveIndex((prev) =>
-                  filtered.length ? (prev - 1 + filtered.length) % filtered.length : 0,
-                );
-              } else if (e.key === 'Enter' && activeItem) {
-                e.preventDefault();
-                runItem(activeItem);
+                if (activeItem) runItem(activeItem);
               }
             }}
             placeholder="搜索页面、拼音缩写（如 hh / bf）、设置键名（如 sendVoice）或会话…"
@@ -255,8 +263,7 @@ const CommandPaletteDialog: React.FC = () => {
                   {g.category}
                 </div>
                 {g.items.map((item) => {
-                  const flatIdx = filtered.indexOf(item);
-                  const isActive = flatIdx === safeActiveIndex;
+                  const isActive = item === activeItem;
                   return (
                     <button
                       key={item.id}
@@ -268,7 +275,7 @@ const CommandPaletteDialog: React.FC = () => {
                       role="option"
                       data-setting-key={item.setting?.item.key}
                       aria-selected={isActive}
-                      onMouseEnter={() => setActiveIndex(flatIdx)}
+                      onMouseMove={() => setActiveId(item.id)}
                       onClick={() => runItem(item)}
                       className={`flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-[color,background-color,border-color] ${
                         isActive ? 'bg-accent-soft text-accent-fg' : 'hover:bg-subtle'
