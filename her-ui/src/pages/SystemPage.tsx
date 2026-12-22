@@ -27,7 +27,7 @@ import {
   subscribeSystemSync,
 } from '../api/system';
 import { Badge, Button, Callout, PageHeader, Tabs } from '../components/Primitives';
-import { useConsole } from '../stores/consoleStore';
+import { useConsole, usePageEditor } from '../stores/consoleStore';
 import { formatErrorMessage } from '../utils/systemFormat';
 import {
   BackupSettingsDirtyPatch,
@@ -76,6 +76,9 @@ export const SystemPage: React.FC = () => {
   const [releaseSaveActive, setReleaseSaveActive] = useState(() => hasActiveReleaseSaves());
   const [releasesLoading, setReleasesLoading] = useState(false);
   const [releaseDirty, setReleaseDirty] = useState<ReleaseDirtyPatch>({});
+  usePageEditor(busy || backupSaveActive || releaseSaveActive, React.useMemo(() =>
+    Object.keys(backupDirty).length || Object.keys(releaseDirty).length ? { label: '备份与更新设置草稿' } : null,
+  [backupDirty, releaseDirty]));
   const [deps, setDeps] = useState<DependenciesResponse | null>(null);
 
   const [mountId] = useState<number>(() => nextSystemMountId());

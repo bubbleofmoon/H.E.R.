@@ -1,6 +1,6 @@
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiRequestError, fetchSettingsList, isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
-import { useConsole } from '../stores/consoleStore';
+import { useConsole, usePageEditor } from '../stores/consoleStore';
 import { formatErrorMessage } from './format';
 import {
   containsRedactedMarker,
@@ -11,207 +11,6 @@ import {
 } from './settingValidation';
 
 export { unicodeScalarLength, utf8ByteLength };
-
-const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
-  'memory.enabled': {
-    label: '自动回忆',
-    hint: '控制自动附带的记忆。长期记忆提取和历史摘要有各自的设置。',
-  },
-  'memory.autoFlush.enabled': {
-    label: '计划 Digest 开关',
-    hint: '控制每日 Digest 和定期积压检查。暂停的计划还需在调度页恢复。',
-  },
-  'memory.learning.mode': {
-    label: '长期记忆提取',
-    hint: '默认仅由计划 Digest 提取。允许共用时，摘要与 Digest 只有在可见范围、用途、模型和预算相容时才会合并。',
-  },
-  'memory.temporary': {
-    label: '默认临时会话',
-    hint: '保留本会话上下文，排除新消息的长期学习。',
-  },
-  'memory.digest.time': {
-    label: '每日 Digest 时间',
-    hint: '当地时间，需与备份至少相隔 30 分钟。',
-  },
-  'memory.digest.checkMinute': {
-    label: 'Digest 检查分钟',
-    hint: '每半小时内的分钟数。不得与每日重型任务同时启动。',
-  },
-  'memory.digest.dailyTokenCap': {
-    label: 'Digest 每日用量上限',
-    hint: '对 Digest 和可共用的提取应用此上限。由账本记录实际用量。',
-  },
-  'harness.summaries': {
-    label: '历史摘要',
-    hint: '为已完成的历史轮次准备摘要。关闭后保留已采用的检查点。',
-  },
-  'harness.preparation.enabled': {
-    label: '后台检查点准备',
-    hint: '空闲或窗口压力满足条件时准备检查点。会话请求不等待后台结果。',
-  },
-  'harness.preparation.exclusive': {
-    label: '模型仅支持单个请求',
-    hint: '模型一次只能处理一个请求时请开启。开启后 HER 会跳过后台检查点准备。',
-  },
-  'harness.preparation.dailyTokenCap': {
-    label: '后台准备每日用量上限',
-    hint: '同时预留估算输入和允许输出。设为 0 暂停准备；未知用量当天保留预留额度。',
-  },
-  'wake.turnHardCapMs': {
-    label: 'Mimic 回合硬时限（毫秒）',
-    hint: '恢复默认后根据观察和收尾时间计算。',
-  },
-  'wake.turnCeilingMs': {
-    label: 'Mimic 绝对回合时限（毫秒）',
-    hint: '从派发时计时。等待和重试都计入。',
-  },
-  'webSearch.mode': {
-    label: '互动检索权限',
-    hint: '继承路由选择、仅允许 Managed，或关闭。会话限制可进一步收紧。',
-  },
-  'webSearch.automation': {
-    label: '自动唤醒检索权限',
-    hint: '适用于定时和提醒。默认关闭。',
-  },
-  'harness.apiBaseUrl': {
-    label: '模型接口地址（harness.apiBaseUrl）',
-    hint: 'OpenAI 兼容接口地址，支持回环 HTTP 或 HTTPS（保留显式路径前缀如 /compatible-mode/v1，仅裸域名自动补全 /v1）；留空或恢复默认将回退至 dependencies.json。修改此地址后，原端点绑定的密钥将失效，需重新输入。',
-  },
-  'harness.model': {
-    label: '默认会话模型（harness.model）',
-    hint: '未设置 harness.routes 时回合引擎默认使用的中继模型 ID；每回合开始时读取。若两者均未设置则无法启动对话回合。',
-  },
-  'harness.routes': {
-    label: '模型路由链（harness.routes）',
-    hint: '按优先级排列的模型路由 JSON 数组（含 id、model 及可选 reasoningEffort、maxOutputTokens、retry429）。恢复默认则回退为单独使用 harness.model。',
-  },
-  'harness.firstRoute': {
-    label: '首选起始路由（harness.firstRoute）',
-    hint: '全局首选尝试的模型路由 ID，置顶于默认回退链首；对话级覆盖仍优先。',
-  },
-  'harness.decision.route': {
-    label: '轻量决策路由（harness.decision.route）',
-    hint: '用于群聊模糊消息唤醒判定与回合后好感度微调的单次低成本模型路由 ID；留空/重置则保持基线规则，不产生额外模型流量。',
-  },
-  'harness.decision.timeoutMs': {
-    label: '决策路由单次超时（毫秒）',
-    hint: '每次 Decision call 单次尝试的端到端超时上限（1000–15000 毫秒，默认 5000）。',
-  },
-  'harness.contextTokens': {
-    label: '路由上下文窗口',
-    hint: '用 JSON 对象按路由 ID 设置窗口，每条 1,000 至 10,000,000 Token。未列出的路由默认使用 64,000。',
-  },
-  'harness.historyShare': {
-    label: '历史预算比例',
-    hint: '取值 0.1 至 0.95。比例四舍五入到千分位后乘以路由窗口，再向下取整，得到上下文软阈值。',
-  },
-  'memory.digest.model': {
-    label: '记忆摘要模型',
-    hint: '记忆摘要任务使用的中继模型 ID；未设置时沿用默认会话模型，每次摘要运行时读取。',
-  },
-  'memory.digest.timeoutSecs': {
-    label: '记忆摘要超时时间（秒）',
-    hint: '单次会话记忆摘要遍历模型路由链的总超时秒数上限。',
-  },
-  'webSearch.model': {
-    label: '网页检索辅助模型',
-    hint: '用于执行网页联网搜索或摘要的指定模型 ID（留空时沿用默认配置）。',
-  },
-  'webSearch.provider': {
-    label: '检索服务商',
-    hint: '自动选择时按通道优先级尝试。指定服务商后只发送检查过的检索词。使用 Responses 需要指定网页检索辅助模型。',
-  },
-  'webSearch.providerOrder': {
-    label: '网页检索通道优先级（webSearch.providerOrder）',
-    hint: '按顺序依次尝试的网页检索通道（支持 deepseek、tavily、bing，至少保留 1 项且不可重复）；每次搜索实时读取。',
-  },
-  'webSearch.apiKey': {
-    label: '网页检索 API 密钥（旧版兜底）',
-    hint: '旧版单一 DeepSeek 检索密钥兜底（8–4096 字节可打印 ASCII，不含空格）；仅显示已设置状态，不回显原文。',
-  },
-  'webSearch.apiKeys.deepseek': {
-    label: 'DeepSeek 检索密钥池（webSearch.apiKeys.deepseek）',
-    hint: '与当前 DeepSeek 检索端点绑定的有序 API 密钥池（最多 32 个），遇到 429/401/403 自动轮换并冷却；仅显示已设置数量，不回显原文。',
-  },
-  'webSearch.apiKeys.tavily': {
-    label: 'Tavily 检索密钥池（webSearch.apiKeys.tavily）',
-    hint: '与 Tavily 检索端点绑定的有序 API 密钥池（最多 32 个），遇到 429/401/403 自动轮换并冷却；仅显示已设置数量，不回显原文。',
-  },
-  'harness.apiKey': {
-    label: '对话模型接口 API 密钥（harness.apiKey）',
-    hint: '仅写凭据（8–4096 字节可打印 ASCII，不含空格），与当前生效的模型接口地址绑定；当使用 dependencies.json 默认地址且未在设置库保存时，回退读取 config/harness-api-key。更改模型接口地址后需重新输入。',
-  },
-  'voiceTranscription.enabled': {
-    label: '全局入站语音转文字（voiceTranscription.enabled）',
-    hint: '默认对所有未单独覆盖的 mimic、chatonly 和 closed-agent 会话启用本地入站 QQ 语音转文字（默认关闭）。',
-  },
-  'voiceTranscription.emotionEnabled': {
-    label: '入站语音情绪与事件提示（voiceTranscription.emotionEnabled）',
-    hint: '启用入站语音转文字时，在模型读取消息时附带检测到的说话人语气与笑声等音频事件提示（默认开启，即时生效）。',
-  },
-  'voiceTranscription.helper': {
-    label: '本地语音转写服务地址（voiceTranscription.helper）',
-    hint: '本地语音转写助手的回环 HTTP 来源（http://<回环 IP>:<端口>，不含路径与参数）；留空或重置时回退至 dependencies.json 中的 voice 地址。',
-  },
-  'voiceTranscription.maxBytes': {
-    label: '入站语音最大下载字节数（voiceTranscription.maxBytes）',
-    hint: '允许下载进行转写的入站 QQ 语音文件体积上限（64 KiB–4 MiB，默认 1 MiB）。',
-  },
-  'voiceTranscription.maxSeconds': {
-    label: '入站语音最长秒数（voiceTranscription.maxSeconds）',
-    hint: '允许转写的入站 SILK 语音最长时长上限（1–60 秒，默认 60 秒）。',
-  },
-  'voiceTranscription.timeoutMs': {
-    label: '入站语音转写超时（voiceTranscription.timeoutMs）',
-    hint: '单条语音下载与本地转写的总超时毫秒数上限（1000–20000 毫秒，默认 8000 毫秒）。',
-  },
-  'socialV2.voice.tts.enabled': {
-    label: '全局语音合成开关（socialV2.voice.tts.enabled）',
-    hint: '默认对所有未单独覆盖的二代仿真会话开启本地语音合成（默认关闭）。',
-  },
-  'socialV2.voice.tts.endpoint': {
-    label: '本地语音合成服务地址（socialV2.voice.tts.endpoint）',
-    hint: '本地 GPT-SoVITS 服务的回环 HTTP 来源（如 http://127.0.0.1:9880，仅限本机回环 IP）。',
-  },
-  'socialV2.voice.tts.maxChars': {
-    label: '语音合成最大字数（socialV2.voice.tts.maxChars）',
-    hint: '单条合成语音允许的最大字符数上限（10–500，默认 200）；超出时自动退回文本发送。',
-  },
-  'socialV2.voice.tts.timeoutMs': {
-    label: '语音合成超时（socialV2.voice.tts.timeoutMs）',
-    hint: '单次本地语音合成请求的总超时毫秒数上限（2000–60000 毫秒，默认 30000 毫秒）。',
-  },
-  'socialV2.voice.tts.refAudioPath': {
-    label: '合成参考音频路径（socialV2.voice.tts.refAudioPath）',
-    hint: '位于当前运行时语音库或 resources 目录内的参考音频相对路径（禁止越界路径）。',
-  },
-  'socialV2.voice.tts.promptText': {
-    label: '参考音频提示文本（socialV2.voice.tts.promptText）',
-    hint: '与参考音频对应的文字内容，供本地语音合成引擎对齐音色与断句。',
-  },
-  'socialV2.voice.tts.promptLang': {
-    label: '参考音频语种（socialV2.voice.tts.promptLang）',
-    hint: '参考音频提示文本的语言代码（zh / en / ja / yue / ko，默认 zh）。',
-  },
-  'socialV2.voice.tts.textLang': {
-    label: '合成文本目标语种（socialV2.voice.tts.textLang）',
-    hint: '待合成语音正文的目标语言代码（auto / zh / en / ja / yue / ko，默认 auto）。',
-  },
-  'socialV2.voice.tts.emotionRefs': {
-    label: '情绪参考音频映射（socialV2.voice.tts.emotionRefs）',
-    hint: '按情绪（neutral / happy / sad / angry / gentle / playful）映射参考音频 { refAudioPath, promptText, promptLang? }；路径须位于语音库或 resources 目录内。',
-  },
-};
-
-export function localizeSettingItem(item: SettingItemView): SettingItemView {
-  const override = SETTING_ZH_OVERRIDES[item.key];
-  if (!override) return item;
-  return {
-    ...item,
-    label: override.label,
-    hint: override.hint,
-  };
-}
 
 export function normalizeEndpointDraftValue(
   item: Pick<SettingItemView, 'key' | 'kind'> | undefined,
@@ -350,6 +149,7 @@ export function isSettingDraftDirty(item: SettingItemView, draftValue: unknown):
 export interface ExtraDirtySource {
   count: number;
   label: string;
+  editIdentity?: object;
   hasValidationErrors?: boolean;
   prepareSave?: () => ((resolvedEndpoint?: string | null) => Promise<void>) | null;
   onSave: (resolvedEndpoint?: string | null) => Promise<void>;
@@ -469,10 +269,11 @@ export function useSettingsDrafts(
     checkLiveBaseline?: boolean;
   } = {},
 ) {
-  const { resetSetting, openConfirm, pushToast, refreshLiveData, setDirtyEntry } = useConsole();
+  const { resetSetting, openConfirm, pushToast, refreshLiveData, setDirtyEntry, settingsAvailable } = useConsole();
   const [drafts, setDrafts] = useState<Record<string, unknown>>({});
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
+  usePageEditor(saving);
   const mountedRef = useRef(true);
   const itemsRef = useRef(items);
   const activeEndpointRef = useRef(options.activeEndpoint);
@@ -482,6 +283,11 @@ export function useSettingsDrafts(
   const checkLiveBaseline = options.checkLiveBaseline === true;
   const manageDirtyBar = options.manageDirtyBar !== false;
   const extraDirty = options.extraDirty ?? null;
+  const extraIdentity = extraDirty?.editIdentity ?? extraDirty;
+  const revision = useRef(0);
+  useLayoutEffect(() => {
+    revision.current++;
+  }, [drafts, extraIdentity]);
   const onSettledRef = useRef(options.onSettled);
 
   // An edit can arrive as soon as a newly loaded control is visible.
@@ -506,7 +312,7 @@ export function useSettingsDrafts(
       Object.entries(drafts)
         .filter(([key, val]) => {
           const item = items.find((s) => s.key === key);
-          return item ? isSettingDraftDirty(item, val) : false;
+          return !item || isSettingDraftDirty(item, val);
         })
         .map(([key]) => key),
     [drafts, items],
@@ -516,7 +322,10 @@ export function useSettingsDrafts(
     const errors: Record<string, string> = {};
     for (const key of dirtyKeys) {
       const item = items.find((s) => s.key === key);
-      if (!item) continue;
+      if (!item) {
+        errors[key] = '设置暂不可用，草稿已保留。';
+        continue;
+      }
       const err = validateSettingDraft(item, drafts[key]);
       if (err) {
         errors[key] = err;
@@ -525,7 +334,8 @@ export function useSettingsDrafts(
     return errors;
   }, [dirtyKeys, drafts, items]);
 
-  const hasValidationErrors = Object.keys(validationErrors).length > 0;
+  const hasValidationErrors = Object.keys(validationErrors).length > 0 ||
+    (checkLiveBaseline && dirtyKeys.length > 0 && !settingsAvailable);
 
   const setDraft = useCallback((key: string, value: unknown) => {
     const item = itemsRef.current.find((setting) => setting.key === key);
@@ -892,6 +702,7 @@ export function useSettingsDrafts(
             : extraDirty?.label || `有 ${totalCount} 项未保存更改`;
       setDirtyEntry({
         count: totalCount,
+        revision: revision.current,
         label,
         hasValidationErrors: hasValidationErrors || Boolean(extraDirty?.hasValidationErrors),
         onSave: async () => {
