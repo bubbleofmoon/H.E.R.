@@ -2,6 +2,18 @@
 
 This development-only example implements the same-device control and Stop experiment for #643. It creates its own fixture and uses the native button's actual Win32 class, label and enabled state to choose a unique control by meaning. The scope is one settled, synthetic typed goal and one explicitly selected fixture. The example has no runtime service entry point or installation step.
 
+## Offline dictation and dialogue
+
+Run `cargo test --example control_stop dialogue::` in the crate through a validation slot. These tests use synthetic documents and delayed callbacks. They never access devices, launch an editor, send a message or invoke a model.
+
+Documents start with no permission. Grant a verified synthetic field single-line or multiline access with `set_permission`. A target change clears that grant. A window or field with a zero identifier is unknown.
+
+For literal insertion, call `begin` on a verified press and `release` only on its matching release. Call `stop` if the button state becomes unknown or the owner interrupts. Pass only final text to `complete`. A newer press invalidates pending recognition. Literal insertion rejects control characters even in a multiline field.
+
+For dialogue, supply the approved source and destination documents. A typed request or the start of owner speech freezes their identities and revisions. Build edits with the ticket returned by `typed` or `settle`. Only multiline drafts admit line feeds as text. Check `playback_allowed` against the current documents before each audio chunk. Microphone and playback permissions are independent. Start a correction or signal takeover to retire pending work immediately. Stop requires an explicit resume.
+
+The tests verify separate receipts for two in-memory edits and reject a stale batch before either document changes. Device recognition, output latency, physical cancellation and independent application readback require separate evidence.
+
 ## Run
 
 Build the example with the repository's native validation slot. Use a new evidence directory within the ticket run area.

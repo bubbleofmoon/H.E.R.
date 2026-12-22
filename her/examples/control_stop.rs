@@ -1,3 +1,5 @@
+#[path = "control_stop/dialogue.rs"]
+pub mod dialogue;
 #[path = "control_stop/evidence.rs"]
 mod evidence;
 #[path = "control_stop/logical.rs"]
