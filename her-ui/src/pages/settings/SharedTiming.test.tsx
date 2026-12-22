@@ -276,18 +276,25 @@ async function drawerField(key: string) {
   return (await screen.findByRole('complementary')).querySelector('input')!;
 }
 
-it.each(['settings', 'drawer'] as const)('retires a reread draft after a lost save before an external revert in %s', async surface => {
+it.each([
+  ['settings', false], ['drawer', false], ['settings', true], ['drawer', true],
+] as const)('retires a lost save before external revert in %s with delayed readback %s', async (surface, delayed) => {
   const { requests, saved, write, reads, refresh } = await fixture();
   const input = surface === 'drawer' ? await drawerField(DIGEST) : field(DIGEST);
   write.mockImplementationOnce(async settings => {
     Object.assign(saved, settings);
     reads.mockClear();
+    if (delayed) {
+      const unavailable = () => Response.json({ ok: false }, { status: 503 });
+      reads.mockImplementationOnce(unavailable).mockImplementationOnce(unavailable);
+    }
     throw new Error('lost response');
   });
   fireEvent.change(input, { target: { value: '05:00' } });
   save();
   await screen.findByText(/结果未确认/);
   expect(reads).toHaveBeenCalled();
+  if (delayed) await refresh();
   expect(input).toHaveValue('05:00');
 
   saved[DIGEST] = INITIAL[DIGEST];
@@ -343,4 +350,20 @@ it.each(['models', 'drawer'] as const)('reviews a winning change before retry fr
   expect(requests[1]).toEqual({
     path: BATCH, body: { settings: { [DIGEST]: '02:17' }, expectedTiming: { ...INITIAL, [BACKUP]: '05:00' } },
   });
+});
+
+it.each(['settings', 'drawer'] as const)('shows the verified time when the dashboard read fails in %s', async surface => {
+  const { saved, write, reads, read } = await fixture();
+  const input = surface === 'drawer' ? await drawerField(DIGEST) : field(DIGEST);
+  write.mockImplementationOnce(async settings => {
+    Object.assign(saved, settings);
+    reads.mockImplementationOnce(() => read())
+      .mockImplementationOnce(() => read({ ...saved, ...INITIAL }, { storeError: 'unavailable' }));
+    return Response.json(receipt(settings));
+  });
+  fireEvent.change(input, { target: { value: '05:00' } });
+  save();
+  await screen.findByText(/已保存( 1 项|日程时间)/);
+  expect(input).toHaveValue('05:00');
+  expect(field(DIGEST)).toHaveValue('05:00');
 });

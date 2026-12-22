@@ -2,7 +2,7 @@ import React, { useLayoutEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import type { SettingItemView } from '../api/client';
 import { Timing, isTimingKey, publishTiming, readTiming, sameTiming, timingNotice, timingReview } from '../api/scheduleTiming';
-import { getSettingsWriteGen } from '../api/system';
+import { getSettingsWriteGen, subscribeSettingsRead } from '../api/system';
 import { useConsole } from '../stores/consoleStore';
 import { formatAppliesLabel } from '../utils/format';
 import {
@@ -75,6 +75,17 @@ export const InspectorDrawer: React.FC = () => {
       setDraftValue(undefined);
     }
   }, [inspector]);
+
+  const reconcileTiming = useLatestCallback((rows: SettingItemView[], writing: boolean) => {
+    if (writing || draftValue === undefined || !rawSettingItem || !isTimingKey(rawSettingItem.key)) return;
+    const current = rows.find(item => item.scope === 'global' && item.key === rawSettingItem.key);
+    if (current && !isSettingDraftDirty(current, draftValue)) {
+      draftBaselineRef.current = null;
+      draftRevRef.current += 1;
+      setDraftValue(undefined);
+    }
+  });
+  useLayoutEffect(() => subscribeSettingsRead(reconcileTiming), [reconcileTiming]);
 
   const handleDraftChange = (next: unknown) => {
     if (settingItem && isSettingDraftDirty(settingItem, next)) {

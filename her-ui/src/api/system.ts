@@ -435,8 +435,9 @@ function checkedBackupSettings(raw: Record<string, unknown>) {
   const settings = raw.settings;
   if (raw.ok === true && settings && typeof settings === 'object') {
     const { dir, keepDays, time, includeState, resolvedDir } = settings as Record<string, unknown>;
+    // Existing positive u64 policies can exceed the editor's exact range.
     if ((dir === null || typeof dir === 'string') &&
-        typeof keepDays === 'number' && Number.isSafeInteger(keepDays) && keepDays > 0 &&
+        typeof keepDays === 'number' && Number.isInteger(keepDays) && keepDays > 0 &&
         isDailyTime(time) &&
         typeof includeState === 'boolean' && typeof resolvedDir === 'string') {
       return { ok: true, settings: { dir, keepDays, time, includeState, resolvedDir } };
@@ -618,6 +619,17 @@ export function subscribeScheduleSync(listener: () => void): () => void {
   return () => {
     scheduleSyncListeners.delete(listener);
   };
+}
+
+// Ignore write lifecycle notifications that carry only an earlier snapshot.
+export function subscribeSettingsRead(listener: (rows: SettingItemView[], writing: boolean) => void): () => void {
+  let previous = getSharedScheduleState().settings;
+  return subscribeScheduleSync(() => {
+    const { settings, activeWrites, stale } = getSharedScheduleState();
+    if (previous === settings) return;
+    previous = settings;
+    if (settings && !stale) listener(settings, activeWrites > 0);
+  });
 }
 
 let nextSystemMountSeq = 1;

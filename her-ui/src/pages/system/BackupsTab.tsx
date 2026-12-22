@@ -64,13 +64,18 @@ interface BackupsTabProps {
   onRefreshAll: () => Promise<void>;
 }
 
+function retentionDays(value?: string): number | null {
+  const days = Number(value);
+  return Number.isSafeInteger(days) && days > 0 ? days : null;
+}
+
 export function pruneRevertedBackupDirty(
   prev: BackupSettingsDirtyPatch,
   baseline: BackupSettings,
 ): BackupSettingsDirtyPatch {
   const next = { ...prev };
   if (next.dir?.trim() === (baseline.dir || '')) delete next.dir;
-  if (next.keepDays?.trim() === String(baseline.keepDays)) delete next.keepDays;
+  if (retentionDays(next.keepDays) === baseline.keepDays) delete next.keepDays;
   if (next.time?.resolved === baseline.time) delete next.time;
   if (next.includeState === baseline.includeState) delete next.includeState;
   return Object.keys(next).length === Object.keys(prev).length ? prev : next;
@@ -110,12 +115,9 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
 
   const settingsReady = backupSettings !== null;
   const effectiveDir = backupDirty.dir !== undefined ? backupDirty.dir : backupSettings?.dir || '';
-  const effectiveKeepDays =
-    backupDirty.keepDays !== undefined
-      ? backupDirty.keepDays
-      : backupSettings
-        ? String(backupSettings.keepDays)
-        : '';
+  const oversized = backupSettings !== null && !Number.isSafeInteger(backupSettings.keepDays);
+  const effectiveKeepDays = backupDirty.keepDays ??
+    (backupSettings && !oversized ? String(backupSettings.keepDays) : '');
   const effectiveTime = backupDirty.time?.value ?? backupSettings?.time ?? '';
   const effectiveIncludeState =
     backupDirty.includeState !== undefined
@@ -149,9 +151,9 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
       submittedGens.dir = backupFieldGenRef.current.dir ?? 0;
     }
     if (backupDirty.keepDays !== undefined) {
-      const keepDays = Number(backupDirty.keepDays.trim());
-      if (!Number.isInteger(keepDays) || keepDays < 1) {
-        pushToast('保留天数需为大于等于 1 的整数', 'warn');
+      const keepDays = retentionDays(backupDirty.keepDays);
+      if (keepDays === null) {
+        pushToast('保留天数需为可精确表示的正整数', 'warn');
         return;
       }
       payload.keepDays = keepDays;
@@ -433,10 +435,12 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
                   id={`${fieldIdPrefix}-keep`}
                   type="number"
                   min={1}
+                  max={Number.MAX_SAFE_INTEGER}
                   disabled={!settingsReady}
                   value={effectiveKeepDays}
                   onChange={(e) => updateBackupField('keepDays', { keepDays: e.target.value })}
                 />
+                {oversized && <p>当前保留天数超出可精确显示的范围。不修改此项可保留原值，也可输入新的天数。</p>}
               </div>
               <div className="space-y-1">
                 <label htmlFor={`${fieldIdPrefix}-time`} className="block text-fg-secondary">

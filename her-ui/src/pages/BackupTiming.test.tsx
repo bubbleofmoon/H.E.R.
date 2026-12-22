@@ -18,8 +18,8 @@ const timeInput = () => screen.getByLabelText<HTMLInputElement>(/每日时间/);
 const keepInput = () => screen.getByLabelText<HTMLInputElement>(/保留天数/);
 const saveButton = () => screen.getByRole('button', { name: /保存备份设置/ });
 
-async function mount(timing: Values = { ...INITIAL }, time = INITIAL[BACKUP]) {
-  const backup = { dir: null, keepDays: 7, time, includeState: false, resolvedDir: 'test' };
+async function mount(timing: Values = { ...INITIAL }, time = INITIAL[BACKUP], keepDays = 7) {
+  const backup = { dir: null, keepDays, time, includeState: false, resolvedDir: 'test' };
   const posts: Body[] = [];
   const gets: string[] = [];
   const write = vi.fn(async (body: Body) => {
@@ -49,7 +49,7 @@ async function mount(timing: Values = { ...INITIAL }, time = INITIAL[BACKUP]) {
   window.history.replaceState(null, '', '/system');
   render(<ConsoleProvider><SystemPage /><ConfirmModal /><ToastHost /></ConsoleProvider>);
   fireEvent.click(await screen.findByText('备份与还原'));
-  await waitFor(() => expect(keepInput()).toHaveValue(7));
+  await waitFor(() => expect(keepInput()).toBeEnabled());
   expect(timeInput()).toHaveValue(time);
   return { posts, write, backup, timing, gets };
 }
@@ -228,4 +228,40 @@ it('guards unsaved backup policy on a tab switch', async () => {
   fireEvent.click(screen.getByText('更新与依赖'));
   await screen.findByRole('button', { name: '放弃并切换' });
   expect(keepInput()).toHaveValue(8);
+});
+
+it('refuses unsafe retention numbers before sending any changes', async () => {
+  const { posts } = await mount();
+  editTime();
+  fireEvent.change(keepInput(), { target: { value: String(Number.MAX_SAFE_INTEGER + 1) } });
+  await clickSave();
+  await screen.findByText(/保留天数需/);
+  expect(posts).toEqual([]);
+});
+
+it('allows correction of an existing retention value outside the exact range', async () => {
+  const { posts } = await mount(undefined, undefined, Number.MAX_SAFE_INTEGER + 1);
+  expect(keepInput()).toHaveValue(null);
+  expect(screen.getByText(/超出可精确显示的范围/)).toBeInTheDocument();
+  fireEvent.change(keepInput(), { target: { value: '8' } });
+  await clickSave();
+  await screen.findByText(/已保存备份策略设置/);
+  expect(posts).toEqual([{ keepDays: 8 }]);
+  expect(keepInput()).toHaveValue(8);
+});
+
+it('compares the parsed retention value after a lost response', async () => {
+  const { write, backup, posts } = await mount();
+  write.mockImplementationOnce(async () => {
+    backup.keepDays = 8;
+    throw new Error('lost');
+  });
+  fireEvent.change(keepInput(), { target: { value: '008' } });
+  await clickSave();
+  await screen.findByText(/结果未确认/);
+  await waitFor(() => expect(saveButton()).toBeDisabled());
+  editTime();
+  await clickSave();
+  await screen.findByText(/已保存备份策略设置/);
+  expect(posts).toEqual([{ keepDays: 8 }, { time: '05:00', expectedTiming: INITIAL }]);
 });

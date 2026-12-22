@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { readTiming } from '../api/timingValues';
+import { commitSharedSettingsRead, getSettingsWriteGen, hasActiveScheduleWrites, subscribeSettingsRead } from '../api/system';
 import {
   ApiRequestError,
   AuthStatusResponse,
@@ -362,9 +363,20 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setActiveTabs((prev) => ({ ...prev, [pageId]: tabId }));
   }, []);
 
+  useLayoutEffect(() => {
+    return subscribeSettingsRead((rows, writing) => {
+      if (!writing || signingOutRef.current) return;
+      // Keep the verified post-write snapshot even if the dashboard refresh fails.
+      hadTimingBaseline.current = true;
+      setSettings(rows);
+      setSettingsAvailable(true);
+    });
+  }, []);
+
   const refreshLiveData = useCallback(async () => {
     if (signingOutRef.current) return;
     const seq = ++liveSeqRef.current;
+    const generation = getSettingsWriteGen();
     const qqEpoch = qqEventSeqRef.current;
     const results = await Promise.allSettled([
       fetchConsoleStatus(),
@@ -426,16 +438,21 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setPendingCount(Array.isArray(items) ? items.length : 0);
     }
 
-    const response = settingsRes.status === 'fulfilled' ? settingsRes.value : null;
-    const rows = response?.settings;
-    const checked = Boolean(response?.ok && !response.storeError && Array.isArray(rows));
-    const complete = checked && Boolean(readTiming(rows ?? null));
-    // A fallback value after a store error must never make a pending draft look saved.
-    const usable = checked && (complete || !hadTimingBaseline.current);
-    setSettingsAvailable(usable);
-    setSettingsSearchPolicy(usable ? response?.searchPolicy ?? null : null);
-    if (complete) hadTimingBaseline.current = true;
-    if (Array.isArray(rows) && (usable || !hadTimingBaseline.current)) setSettings(rows);
+    if (generation === getSettingsWriteGen()) {
+      const response = settingsRes.status === 'fulfilled' ? settingsRes.value : null;
+      const rows = response?.settings;
+      const checked = Boolean(response?.ok && !response.storeError && Array.isArray(rows));
+      const complete = checked && Boolean(readTiming(rows ?? null));
+      // A fallback value after a store error must never make a pending draft look saved.
+      const usable = checked && (complete || !hadTimingBaseline.current);
+      setSettingsAvailable(usable);
+      setSettingsSearchPolicy(usable ? response?.searchPolicy ?? null : null);
+      if (complete && response) {
+        hadTimingBaseline.current = true;
+        if (!hasActiveScheduleWrites()) commitSharedSettingsRead(response, generation);
+      }
+      if (Array.isArray(rows) && (usable || !hadTimingBaseline.current)) setSettings(rows);
+    }
 
     if (statesRes.status === 'fulfilled') {
       const raw = statesRes.value;

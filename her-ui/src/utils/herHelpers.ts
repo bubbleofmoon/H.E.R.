@@ -2,7 +2,7 @@ import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useLa
 import { ApiRequestError, getSessionRevision, fetchSettingsList, isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
 import { Timing, isTimingKey, publishTiming, readTiming, sameTiming, timingNotice, timingReview } from '../api/scheduleTiming';
 import { useTimingRestore } from './useTimingRestore';
-import { getSettingsWriteGen } from '../api/system';
+import { getSettingsWriteGen, subscribeSettingsRead } from '../api/system';
 import { useConsole } from '../stores/consoleStore';
 import { formatErrorMessage } from './format';
 import {
@@ -571,6 +571,16 @@ export function useSettingsDrafts(
       return next;
     });
   }, []);
+
+  // A later, trusted refresh can be the first acknowledgement of an interrupted save.
+  const reconcileTiming = useLatestCallback((rows: SettingItemView[], writing: boolean) => {
+    if (writing) return;
+    for (const item of rows) {
+      if (item.scope === 'global' && isTimingKey(item.key) && item.key in drafts &&
+          !isSettingDraftDirty(item, drafts[item.key])) clearDraft(item.key);
+    }
+  });
+  useLayoutEffect(() => subscribeSettingsRead(reconcileTiming), [reconcileTiming]);
 
   const discardAll = useCallback(() => {
     editVersion.current += 1;
