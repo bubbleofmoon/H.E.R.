@@ -586,6 +586,7 @@ export function commitSharedSettingsRead(
   sharedSession = getSessionRevision();
   sharedScheduleSettings = response.settings;
   sharedScheduleStale = false;
+  settingsReaders.forEach(listener => listener(response.settings, hasActiveScheduleWrites()));
   emitScheduleSync();
   return true;
 }
@@ -594,8 +595,8 @@ export function markSharedSettingsReadFailed(readStartGen: string): void {
   if (readStartGen !== getSettingsWriteGen()) {
     return;
   }
-  sharedScheduleStale = true;
-  emitScheduleSync();
+  settingsReaders.forEach(listener => listener(null, hasActiveScheduleWrites()));
+  markSharedScheduleStale();
 }
 
 export function markSharedScheduleStale(): void {
@@ -621,15 +622,13 @@ export function subscribeScheduleSync(listener: () => void): () => void {
   };
 }
 
-// Ignore write lifecycle notifications that carry only an earlier snapshot.
-export function subscribeSettingsRead(listener: (rows: SettingItemView[], writing: boolean) => void): () => void {
-  let previous = getSharedScheduleState().settings;
-  return subscribeScheduleSync(() => {
-    const { settings, activeWrites, stale } = getSharedScheduleState();
-    if (previous === settings) return;
-    previous = settings;
-    if (settings && !stale) listener(settings, activeWrites > 0);
-  });
+// A write in progress can invalidate the shared snapshot without failing a read.
+type SettingsReader = (rows: SettingItemView[] | null, writing: boolean) => void;
+const settingsReaders = new Set<SettingsReader>();
+
+export function subscribeSettingsRead(listener: SettingsReader): () => void {
+  settingsReaders.add(listener);
+  return () => { settingsReaders.delete(listener); };
 }
 
 let nextSystemMountSeq = 1;

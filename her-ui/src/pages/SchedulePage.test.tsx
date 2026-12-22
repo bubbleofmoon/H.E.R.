@@ -306,7 +306,7 @@ it('invalidates a pending restore proposal when its field is edited', async () =
   expect(screen.getByLabelText(DIGEST)).toHaveValue('02:17');
 });
 
-it('does not publish a late read from an unmounted Schedule page', async () => {
+it.each([true, false])('preserves edits after a fresher read while Schedule is slow, remount %s', async remount => {
   const { page, mount, saved, schedule } = await fixture();
   let finish!: () => void;
   const pending = new Promise<void>(resolve => { finish = resolve; });
@@ -316,9 +316,13 @@ it('does not publish a late read from an unmounted Schedule page', async () => {
   });
   fireEvent.click(screen.getByRole('button', { name: '刷新' }));
   await waitFor(() => expect(schedule).toHaveBeenCalledTimes(2));
-  page.unmount();
   saved[DIGEST] = '05:10';
-  mount();
+  if (remount) {
+    page.unmount();
+    mount();
+  } else {
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  }
   await waitFor(() => expect(screen.getByLabelText(DIGEST)).toHaveValue('05:10'));
   edit({ [DIGEST]: '03:00' });
   await act(async () => finish());

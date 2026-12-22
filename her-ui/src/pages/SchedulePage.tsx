@@ -3,7 +3,6 @@ import { Plus, RefreshCw } from 'lucide-react';
 import {
   ApiRequestError,
   SettingItemView,
-  fetchSettingsList,
   getSessionRevision,
   resetSettingValue,
   saveSettingValue,
@@ -19,7 +18,6 @@ import {
   beginExternalBackupTimeSave,
   beginScheduleWrite,
   bumpSettingsWriteGen,
-  commitSharedSettingsRead,
   fetchSchedule,
   fetchScheduleHistory,
   fetchTaskRuns,
@@ -29,7 +27,6 @@ import {
   getSettingsWriteGen,
   getSharedScheduleState,
   hasActiveScheduleWrites,
-  markSharedSettingsReadFailed,
   refreshSharedScheduleSettings,
   runTaskNow,
   subscribeScheduleSync,
@@ -173,21 +170,17 @@ export const SchedulePage: React.FC = () => {
 
   const loadUpcoming = useCallback(async (readSettings = true) => {
     const seq = ++loadSeqRef.current;
-    const readGen = getSettingsWriteGen();
     activeLoadsRef.current += 1;
     setLoading(true);
     try {
-      const [schedRes, histRes, tasksRes, settingsRes] = await Promise.allSettled([
+      // All ordinary settings reads share the dashboard request sequence.
+      const [schedRes, histRes, tasksRes] = await Promise.allSettled([
         fetchSchedule(),
         fetchScheduleHistory(100),
         fetchTasks(),
-        readSettings ? fetchSettingsList() : null,
+        readSettings ? refreshLiveData() : null,
       ]);
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
-
-      const verified = !readSettings || (settingsRes.status === 'fulfilled' && settingsRes.value !== null &&
-        commitSharedSettingsRead(settingsRes.value, readGen));
-      if (settingsRes.status === 'rejected') markSharedSettingsReadFailed(readGen);
 
       const warnings: string[] = [];
       if (schedRes.status === 'fulfilled') {
@@ -207,7 +200,7 @@ export const SchedulePage: React.FC = () => {
       } else {
         warnings.push(`任务注册表 (${formatErrorMessage(tasksRes.reason, '读取失败')})`);
       }
-      if (!verified && readGen === getSettingsWriteGen()) {
+      if (readSettings && getSharedScheduleState().stale) {
         warnings.push('设置基准读取失败，请刷新后重试');
       }
       setLoadNotice(warnings.length > 0 ? `部分数据读取失败：${warnings.join('；')}` : null);
@@ -215,7 +208,7 @@ export const SchedulePage: React.FC = () => {
       activeLoadsRef.current = Math.max(0, activeLoadsRef.current - 1);
       if (mountedRef.current) setLoading(activeLoadsRef.current > 0);
     }
-  }, []);
+  }, [refreshLiveData]);
 
   const loadRuns = useCallback(
     async (opts?: { task?: string; before?: number | null; append?: boolean }) => {
@@ -370,11 +363,10 @@ export const SchedulePage: React.FC = () => {
     bumpSettingsWriteGen();
     const [verified] = await Promise.all([
       refreshSharedScheduleSettings(),
-      refreshLiveData(),
       mountedRef.current ? loadUpcoming(false) : Promise.resolve(),
     ]);
     return Boolean(readTiming(verified)) && !getSharedScheduleState().stale;
-  }, [loadUpcoming, refreshLiveData]);
+  }, [loadUpcoming]);
 
   const confirmTimingRestore = useTimingRestore();
   const handleResetSetting = useCallback(
@@ -592,7 +584,7 @@ export const SchedulePage: React.FC = () => {
               variant="secondary"
               disabled={loading || runsLoading}
               onClick={() => {
-                void Promise.all([loadUpcoming(), refreshLiveData()]);
+                void loadUpcoming();
                 if (tab === 'runs') void loadRuns({ task: taskFilter || undefined });
               }}
             >

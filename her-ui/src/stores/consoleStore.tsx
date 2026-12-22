@@ -1,6 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { readTiming } from '../api/timingValues';
-import { commitSharedSettingsRead, getSettingsWriteGen, hasActiveScheduleWrites, subscribeSettingsRead } from '../api/system';
+import {
+  commitSharedSettingsRead, getSettingsWriteGen, hasActiveScheduleWrites, markSharedSettingsReadFailed,
+  subscribeSettingsRead,
+} from '../api/system';
 import {
   ApiRequestError,
   AuthStatusResponse,
@@ -366,17 +369,18 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   useLayoutEffect(() => {
     return subscribeSettingsRead((rows, writing) => {
       if (!writing || signingOutRef.current) return;
+      setSettingsAvailable(rows !== null);
+      if (!rows) return;
       // Keep the verified post-write snapshot even if the dashboard refresh fails.
       hadTimingBaseline.current = true;
       setSettings(rows);
-      setSettingsAvailable(true);
     });
   }, []);
 
   const refreshLiveData = useCallback(async () => {
     if (signingOutRef.current) return;
     const seq = ++liveSeqRef.current;
-    const generation = getSettingsWriteGen();
+    const generation = hasActiveScheduleWrites() ? null : getSettingsWriteGen();
     const qqEpoch = qqEventSeqRef.current;
     const results = await Promise.allSettled([
       fetchConsoleStatus(),
@@ -449,7 +453,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setSettingsSearchPolicy(usable ? response?.searchPolicy ?? null : null);
       if (complete && response) {
         hadTimingBaseline.current = true;
-        if (!hasActiveScheduleWrites()) commitSharedSettingsRead(response, generation);
+        commitSharedSettingsRead(response, generation);
+      } else {
+        markSharedSettingsReadFailed(generation);
       }
       if (Array.isArray(rows) && (usable || !hadTimingBaseline.current)) setSettings(rows);
     }

@@ -573,8 +573,8 @@ export function useSettingsDrafts(
   }, []);
 
   // A later, trusted refresh can be the first acknowledgement of an interrupted save.
-  const reconcileTiming = useLatestCallback((rows: SettingItemView[], writing: boolean) => {
-    if (writing) return;
+  const reconcileTiming = useLatestCallback((rows: SettingItemView[] | null, writing: boolean) => {
+    if (writing || !rows) return;
     for (const item of rows) {
       if (item.scope === 'global' && isTimingKey(item.key) && item.key in drafts &&
           !isSettingDraftDirty(item, drafts[item.key])) clearDraft(item.key);

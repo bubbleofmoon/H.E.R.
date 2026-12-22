@@ -76,8 +76,8 @@ export const InspectorDrawer: React.FC = () => {
     }
   }, [inspector]);
 
-  const reconcileTiming = useLatestCallback((rows: SettingItemView[], writing: boolean) => {
-    if (writing || draftValue === undefined || !rawSettingItem || !isTimingKey(rawSettingItem.key)) return;
+  const reconcileTiming = useLatestCallback((rows: SettingItemView[] | null, writing: boolean) => {
+    if (writing || !rows || draftValue === undefined || !rawSettingItem || !isTimingKey(rawSettingItem.key)) return;
     const current = rows.find(item => item.scope === 'global' && item.key === rawSettingItem.key);
     if (current && !isSettingDraftDirty(current, draftValue)) {
       draftBaselineRef.current = null;
