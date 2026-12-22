@@ -12,12 +12,12 @@ interface TimingRestore {
   entry?: SettingsHistoryEntry;
   stillCurrent: () => boolean;
   onCommitted?: () => void;
-  refreshHistory?: () => Promise<void>;
+  refreshView?: () => Promise<void>;
 }
 
 export function useTimingRestore() {
   const { openConfirm, pushToast, navigate, refreshLiveData } = useConsole();
-  return useCallback(({ item, expected, entry, stillCurrent, onCommitted, refreshHistory }: TimingRestore) => {
+  return useCallback(({ item, expected, entry, stillCurrent, onCommitted, refreshView }: TimingRestore) => {
     const { key } = item;
     if (!isTimingKey(key)) return;
     const busy = () => {
@@ -51,7 +51,7 @@ export function useTimingRestore() {
         }
         const result = await restoreTiming(item, expected, entry);
         if (result.state === 'busy' || result.state === 'superseded') return;
-        await Promise.all([refreshLiveData(), refreshHistory?.()]);
+        await Promise.all([refreshLiveData(), refreshView?.()]);
         if (session !== getSessionRevision()) return;
         if (result.state === 'committed') {
           if (stillCurrent()) onCommitted?.();

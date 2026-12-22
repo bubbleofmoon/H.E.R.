@@ -173,7 +173,7 @@ export const SettingsHistoryTab: React.FC = () => {
         entry,
         expected: currentTiming,
         stillCurrent: () => mountedRef.current && seqRef.current === seq,
-        refreshHistory: () => loadHistory({ append: false, before: null }),
+        refreshView: () => mountedRef.current ? loadHistory({ append: false, before: null }) : Promise.resolve(),
       });
       return;
     }

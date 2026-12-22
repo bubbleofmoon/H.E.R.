@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { readTiming } from '../api/timingValues';
 import {
   ApiRequestError,
   AuthStatusResponse,
@@ -190,6 +191,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [liveDisconnected, setLiveDisconnected] = useState(false);
   const [settings, setSettings] = useState<SettingItemView[]>([]);
   const [settingsAvailable, setSettingsAvailable] = useState(false);
+  const hadTimingBaseline = useRef(false);
   const [settingsSearchPolicy, setSettingsSearchPolicy] = useState<SettingsSearchPolicy | null>(null);
   const [settingsMutationSeq, setSettingsMutationSeq] = useState(0);
   const [conversations, setConversations] = useState<ConversationStateSummary[]>([]);
@@ -424,12 +426,16 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setPendingCount(Array.isArray(items) ? items.length : 0);
     }
 
-    const checkedSettings = settingsRes.status === 'fulfilled' && settingsRes.value.ok && !settingsRes.value.storeError;
-    setSettingsAvailable(checkedSettings);
-    setSettingsSearchPolicy(checkedSettings ? settingsRes.value.searchPolicy ?? null : null);
-    if (settingsRes.status === 'fulfilled') {
-      setSettings(Array.isArray(settingsRes.value.settings) ? settingsRes.value.settings : []);
-    }
+    const response = settingsRes.status === 'fulfilled' ? settingsRes.value : null;
+    const rows = response?.settings;
+    const checked = Boolean(response?.ok && !response.storeError && Array.isArray(rows));
+    const complete = checked && Boolean(readTiming(rows ?? null));
+    // A fallback value after a store error must never make a pending draft look saved.
+    const usable = checked && (complete || !hadTimingBaseline.current);
+    setSettingsAvailable(usable);
+    setSettingsSearchPolicy(usable ? response?.searchPolicy ?? null : null);
+    if (complete) hadTimingBaseline.current = true;
+    if (Array.isArray(rows) && (usable || !hadTimingBaseline.current)) setSettings(rows);
 
     if (statesRes.status === 'fulfilled') {
       const raw = statesRes.value;
@@ -471,6 +477,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const clearSession = useCallback(() => {
+    hadTimingBaseline.current = false;
+    setSettings([]);
+    setSettingsAvailable(false);
+    setSettingsSearchPolicy(null);
     setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, authKind: null } : prev));
     consecutiveLiveFailuresRef.current = 0;
     setLiveDisconnected(false);

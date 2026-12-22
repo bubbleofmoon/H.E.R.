@@ -171,7 +171,7 @@ export const SchedulePage: React.FC = () => {
   const review = timingConflict && timingBase && currentTiming
     ? timingReview(timingBase, currentTiming, proposedTiming) : null;
 
-  const loadUpcoming = useCallback(async () => {
+  const loadUpcoming = useCallback(async (readSettings = true) => {
     const seq = ++loadSeqRef.current;
     const readGen = getSettingsWriteGen();
     activeLoadsRef.current += 1;
@@ -181,12 +181,13 @@ export const SchedulePage: React.FC = () => {
         fetchSchedule(),
         fetchScheduleHistory(100),
         fetchTasks(),
-        fetchSettingsList(),
+        readSettings ? fetchSettingsList() : null,
       ]);
-      const verified = settingsRes.status === 'fulfilled' && commitSharedSettingsRead(settingsRes.value, readGen);
-      if (settingsRes.status === 'rejected') markSharedSettingsReadFailed(readGen);
-
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
+
+      const verified = !readSettings || (settingsRes.status === 'fulfilled' && settingsRes.value !== null &&
+        commitSharedSettingsRead(settingsRes.value, readGen));
+      if (settingsRes.status === 'rejected') markSharedSettingsReadFailed(readGen);
 
       const warnings: string[] = [];
       if (schedRes.status === 'fulfilled') {
@@ -370,7 +371,7 @@ export const SchedulePage: React.FC = () => {
     const [verified] = await Promise.all([
       refreshSharedScheduleSettings(),
       refreshLiveData(),
-      mountedRef.current ? loadUpcoming() : Promise.resolve(),
+      mountedRef.current ? loadUpcoming(false) : Promise.resolve(),
     ]);
     return Boolean(readTiming(verified)) && !getSharedScheduleState().stale;
   }, [loadUpcoming, refreshLiveData]);
@@ -384,6 +385,7 @@ export const SchedulePage: React.FC = () => {
           item: setting,
           expected: currentTiming,
           stillCurrent: () => mountedRef.current && settingEditGenRef.current[setting.key] === startGen,
+          refreshView: () => mountedRef.current ? loadUpcoming(false) : Promise.resolve(),
           onCommitted: () => {
             setDirtyDrafts(prev => {
               const next = { ...prev };
@@ -437,7 +439,7 @@ export const SchedulePage: React.FC = () => {
         },
       });
     },
-    [busy, confirmTimingRestore, currentTiming, openConfirm, pushToast, verifyLiveScheduleBaseline],
+    [busy, confirmTimingRestore, currentTiming, loadUpcoming, openConfirm, pushToast, verifyLiveScheduleBaseline],
   );
 
   const submitSchedule = useCallback(async (baseline: Timing | null) => {

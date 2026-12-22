@@ -1,4 +1,6 @@
-import React, { useId } from 'react';
+import React, { useId, useLayoutEffect } from 'react';
+import { useLatestCallback } from '../../utils/herHelpers';
+import { isDailyTime } from '../../api/timingValues';
 import { ArchiveRestore, HardDriveDownload } from 'lucide-react';
 import { ApiRequestError, getSessionRevision } from '../../api/client';
 import { Timing, isTimingConflict, isWriteRefusal, readTiming, sameTiming, timingReview } from '../../api/scheduleTiming';
@@ -29,7 +31,7 @@ import { formatBytes, formatErrorMessage, formatRuntimeTime } from '../../utils/
 export interface BackupSettingsDirtyPatch {
   dir?: string;
   keepDays?: string;
-  time?: { value: string; baseline: Timing };
+  time?: { value: string; resolved: string; baseline: Timing };
   includeState?: boolean;
 }
 
@@ -62,7 +64,6 @@ interface BackupsTabProps {
   onRefreshAll: () => Promise<void>;
 }
 
-
 export function pruneRevertedBackupDirty(
   prev: BackupSettingsDirtyPatch,
   baseline: BackupSettings,
@@ -70,7 +71,7 @@ export function pruneRevertedBackupDirty(
   const next = { ...prev };
   if (next.dir?.trim() === (baseline.dir || '')) delete next.dir;
   if (next.keepDays?.trim() === String(baseline.keepDays)) delete next.keepDays;
-  if (next.time?.value.trim() === baseline.time) delete next.time;
+  if (next.time?.resolved === baseline.time) delete next.time;
   if (next.includeState === baseline.includeState) delete next.includeState;
   return Object.keys(next).length === Object.keys(prev).length ? prev : next;
 }
@@ -101,7 +102,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
   mountedRef,
   onRefreshAll,
 }) => {
-  const { settings, settingsAvailable, openConfirm, pushToast, refreshLiveData } = useConsole();
+  const { settings, settingsAvailable, openConfirm, pushToast, setDirtyEntry, refreshLiveData } = useConsole();
   const fieldIdPrefix = useId();
   const timing = settingsAvailable ? readTiming(settings) : null;
   const currentTiming = timing && !backupSettingsStale && timing['backup.time'] === backupSettings?.time
@@ -163,12 +164,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
         return;
       }
       payload.expectedTiming = currentTiming;
-      const timeVal = backupDirty.time.value.trim();
-      if (timeVal && !/^([01]\d|2[0-3]):[0-5]\d$/.test(timeVal)) {
-        pushToast('备份时间需为 HH:MM 格式（例如 04:00）', 'warn');
-        return;
-      }
-      payload.time = timeVal || null;
+      payload.time = backupDirty.time.value || null;
       submittedGens.time = backupFieldGenRef.current.time ?? 0;
     }
     if (backupDirty.includeState !== undefined) {
@@ -178,6 +174,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
 
     const hasDirChange = payload.dir !== undefined;
     const hasTimeChange = payload.time !== undefined;
+    const requestedTime = backupDirty.time?.resolved;
     const generation = getSettingsWriteGen();
     const versions = { ...backupFieldGenRef.current };
     const session = getSessionRevision();
@@ -218,8 +215,12 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
         try {
           const res = await saveBackupSettings(payload);
           if (session !== getSessionRevision()) return;
-          if (!res.ok || !res.settings || (payload.time && payload.time !== res.settings.time)) {
-            throw new Error('备份设置回执不完整');
+          const { dir, keepDays, includeState, time } = res.settings;
+          if ((payload.dir !== undefined && payload.dir !== dir) ||
+              (payload.keepDays !== undefined && payload.keepDays !== keepDays) ||
+              (payload.includeState !== undefined && payload.includeState !== includeState) ||
+              (requestedTime !== undefined && requestedTime !== time)) {
+            throw new Error('备份设置回执与提交不一致');
           }
           backupSetGenRef.current += 1;
           if (mountedRef.current) {
@@ -235,7 +236,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
             ? error.payload.committed : null;
           const time = committed && typeof committed === 'object' && 'backup.time' in committed
             ? committed['backup.time'] : null;
-          if (hasTimeChange && typeof time === 'string' && (time === payload.time || payload.time === null)) {
+          if (requestedTime !== undefined && time === requestedTime) {
             if (mountedRef.current) {
               clearSubmitted(true);
               setBackupSettings(prev => prev && { ...prev, time });
@@ -277,9 +278,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
     if (original && currentTiming && !sameTiming(original, currentTiming)) {
       openConfirm({
         title: '确认日程时间变更',
-        description: timingReview(original, currentTiming, {
-          'backup.time': payload.time ?? settings.find(row => row.key === 'backup.time')?.default ?? '默认时间',
-        }),
+        description: timingReview(original, currentTiming, { 'backup.time': requestedTime }),
         confirmLabel: '确认并保存',
         onConfirm: submit,
       });
@@ -287,6 +286,20 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
     }
     await submit();
   };
+
+  const save = useLatestCallback(handleSaveBackupSettings);
+  const dirtyCount = Object.keys(backupDirty).length;
+  useLayoutEffect(() => {
+    if (!dirtyCount) return;
+    setDirtyEntry({
+      count: dirtyCount,
+      label: `备份策略有 ${dirtyCount} 项未保存更改`,
+      hasValidationErrors: busy || backupSaveActive,
+      onSave: save,
+      onDiscard: () => setBackupDirty({}),
+    });
+    return () => setDirtyEntry(null);
+  }, [backupSaveActive, busy, dirtyCount, save, setBackupDirty, setDirtyEntry]);
 
   const handleRunBackupNow = () => {
     if (busy) return;
@@ -435,8 +448,15 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
                   disabled={!currentTiming}
                   value={effectiveTime}
                   onChange={e => {
-                    if (currentTiming) updateBackupField('time', {
-                      time: { value: e.target.value, baseline: backupDirty.time?.baseline ?? currentTiming },
+                    if (!currentTiming) return;
+                    const value = e.target.value;
+                    const resolved = value || settings.find(row => row.scope === 'global' && row.key === 'backup.time')?.default;
+                    if (!isDailyTime(resolved)) {
+                      pushToast('请核对备份时间或刷新默认值', 'warn');
+                      return;
+                    }
+                    updateBackupField('time', {
+                      time: { value, resolved, baseline: backupDirty.time?.baseline ?? currentTiming },
                     });
                   }}
                 />
@@ -446,6 +466,16 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
               <Callout tone="warn" compact>
                 暂时无法核对三个日程时间。请刷新后再改备份时间，其他策略仍可单独调整。
               </Callout>
+            )}
+            {backupDirty.time && (
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => {
+                backupFieldGenRef.current.time = (backupFieldGenRef.current.time ?? 0) + 1;
+                setBackupDirty(prev => {
+                  const next = { ...prev };
+                  delete next.time;
+                  return next;
+                });
+              }}>放弃时间修改</Button>
             )}
             <div className="flex items-center justify-between rounded-md border border-hairline px-3 py-2">
               <label htmlFor="backup-include-state">包含运行状态文件（完整快照）</label>

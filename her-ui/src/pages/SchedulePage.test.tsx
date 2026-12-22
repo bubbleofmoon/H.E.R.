@@ -30,11 +30,19 @@ async function fixture(initial: Values = {}) {
     return Response.json(receipt(settings));
   });
   let readError = false;
+  let omitted = '';
+  const reads = vi.fn();
+  const schedule = vi.fn(async () => Response.json({ ok: true, entries: [{
+    id: 'digest', kind: 'system', creator: 'system', repeat: 'daily ' + saved[DIGEST], status: 'active',
+    nextRunAt: null, actions: [], action: 'digest', conversation: null,
+  }] }));
   vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
     const path = String(input);
     if (path === '/api/auth/status') return Response.json({ ok: true, authenticated: true, passwordSet: true });
+    if (path === '/api/schedule') return schedule();
     if (path === '/api/settings') {
-      const settings = Object.entries(saved).map(([key, value]) => ({
+      reads();
+      const settings = Object.entries(saved).filter(([key]) => key !== omitted).map(([key, value]) => ({
         key, value, default: key === DIGEST ? INITIAL[DIGEST] : value, group: 'schedule', scope: 'global', applies: 'live', label: key, hint: '',
         kind: typeof value === 'string' ? { type: 'daily time' } : { type: 'integer', min: 0, max: key === CHECK ? 29 : 10000 },
       }));
@@ -60,8 +68,11 @@ async function fixture(initial: Values = {}) {
   const mount = () => render(<ConsoleProvider><SchedulePage /><StickySaveBar /><ToastHost /><ConfirmModal /></ConsoleProvider>);
   const page = mount();
   await waitFor(() => expect(screen.getByLabelText(DIGEST)).toHaveValue(saved[DIGEST]));
-  return { page, mount, requests, saved, write,
-    failReads: () => { readError = true; }, enableReads: () => { readError = false; } };
+  return {
+    page, mount, requests, saved, write, reads, schedule,
+    failReads: () => { readError = true; }, omit: (key: string) => { omitted = key; },
+    enableReads: () => { readError = false; omitted = ''; },
+  };
 }
 
 function edit(values: Values) {
@@ -142,16 +153,19 @@ it('reports a committed mutation separately from a failed refresh', async () => 
 });
 
 it('reads back an interrupted response without replaying a write', async () => {
-  const { saved, write, requests } = await fixture();
+  const { saved, write, requests, reads } = await fixture();
   write.mockImplementationOnce(async settings => {
-    Object.assign(saved, settings);
+    reads.mockClear();
+    Object.assign(saved, settings, { [BACKUP]: '06:00' });
     throw new Error('interrupted');
   });
   edit({ [DIGEST]: '02:17' });
   save();
   await screen.findByText(/结果未确认/);
   expect(requests).toHaveLength(1);
-  expect(saved[DIGEST]).toBe('02:17');
+  expect(reads).toHaveBeenCalled();
+  expect(screen.getByLabelText(BACKUP)).toHaveValue('06:00');
+  expect(screen.queryByRole('button', { name: '保存' })).toBeNull();
   expect(screen.getByLabelText(DIGEST)).toHaveValue('02:17');
 });
 
@@ -176,9 +190,16 @@ it('blocks a remounted editor during a pending save and refreshes the new page w
   await act(async () => finish());
   expect(screen.getByLabelText(DIGEST)).toHaveValue('02:20');
   expect(screen.getByLabelText(CHECK)).toHaveValue(12);
+  write.mockResolvedValueOnce(conflict());
   save();
+  await screen.findByText(/日程时间冲突。原值/);
+  expect(requests[1].body.expectedTiming).toEqual(INITIAL);
+  expect(screen.getByLabelText(CHECK)).toHaveValue(12);
+  save();
+  fireEvent.click(await screen.findByRole('button', { name: '确认并保存' }));
   await waitFor(() => expect(saved[CHECK]).toBe(12));
-  expect(requests).toHaveLength(2);
+  expect(requests).toHaveLength(3);
+  expect(requests[2].body.expectedTiming).toEqual({ ...INITIAL, [DIGEST]: '02:20' });
 });
 
 it('holds all three original times until a trusted refresh and explicit conflict review', async () => {
@@ -220,16 +241,19 @@ it('does not approve a proposal edited after confirmation opened', async () => {
   expect(screen.getByLabelText(CHECK)).toHaveValue(12);
 });
 
-it('blocks stale review after an unreadable refresh, preserving the original draft', async () => {
-  const { requests, saved, write, failReads, enableReads } = await fixture();
+it.each(['unreadable', 'incomplete'])('blocks review after a %s refresh, preserving the draft', async failure => {
+  const { requests, saved, write, failReads, omit, enableReads } = await fixture();
   edit({ [BACKUP]: '08:00' });
   saved[CHECK] = 8;
   write.mockImplementationOnce(async () => {
-    failReads();
+    if (failure === 'incomplete') omit(BACKUP);
+    else failReads();
     return conflict();
   });
   save();
   await screen.findByText(/刷新失败/);
+  expect(screen.getByLabelText(BACKUP)).toHaveValue('08:00');
+  expect(screen.getByRole('button', { name: '保存' })).toBeInTheDocument();
   save();
   await waitFor(() => expect(hasActiveScheduleWrites()).toBe(false));
   expect(screen.queryByRole('dialog')).toBeNull();
@@ -258,6 +282,7 @@ it('ignores an old session response and never posts the remainder into a new ses
 
 it('restores only the selected default against the three confirmed values', async () => {
   const { requests } = await fixture({ [DIGEST]: '02:10' });
+  await screen.findByText('daily 02:10');
   edit({ [DIGEST]: '02:17', [BACKUP]: '07:11' });
   fireEvent.click(screen.getAllByRole('button', { name: '恢复默认' })[0]);
   fireEvent.click(await screen.findByRole('button', { name: '确认恢复' }));
@@ -268,6 +293,7 @@ it('restores only the selected default against the three confirmed values', asyn
   }]);
   expect(screen.getByLabelText(DIGEST)).toHaveValue(INITIAL[DIGEST]);
   expect(screen.getByLabelText(BACKUP)).toHaveValue('07:11');
+  expect(screen.getByText('daily 03:00')).toBeInTheDocument();
 });
 
 it('invalidates a pending restore proposal when its field is edited', async () => {
@@ -278,4 +304,24 @@ it('invalidates a pending restore proposal when its field is edited', async () =
   await screen.findByText(/草稿或日程已变化/);
   expect(requests).toHaveLength(0);
   expect(screen.getByLabelText(DIGEST)).toHaveValue('02:17');
+});
+
+it('does not publish a late read from an unmounted Schedule page', async () => {
+  const { page, mount, saved, schedule } = await fixture();
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  schedule.mockImplementationOnce(async () => {
+    await pending;
+    return Response.json({ ok: true, entries: [] });
+  });
+  fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+  await waitFor(() => expect(schedule).toHaveBeenCalledTimes(2));
+  page.unmount();
+  saved[DIGEST] = '05:10';
+  mount();
+  await waitFor(() => expect(screen.getByLabelText(DIGEST)).toHaveValue('05:10'));
+  edit({ [DIGEST]: '03:00' });
+  await act(async () => finish());
+  expect(screen.getByRole('button', { name: '保存' })).toBeInTheDocument();
+  expect(screen.getByLabelText(DIGEST)).toHaveValue('03:00');
 });

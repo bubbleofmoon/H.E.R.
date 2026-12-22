@@ -733,13 +733,19 @@ export function useSettingsDrafts(
 
       const failed: string[] = [];
       const warnings: string[] = [];
-      const savedEntries: { key: string; rev: number }[] = [];
+      const settled: { key: string; rev: number }[] = [];
+      let saved = 0;
       const result = await publishing;
       if (session !== getSessionRevision()) return abort();
       if (timing) {
         if (result?.state === 'committed') {
-          savedEntries.push(...active.filter(({ key }) => isTimingKey(key)));
+          settled.push(...active.filter(({ key }) => isTimingKey(key)));
+          saved = settled.length;
           timingBase.current = { ...timing.expected, ...timing.changes };
+        } else if (result?.state === 'uncertain' && result.current) {
+          // A matching readback retires the draft without claiming this write succeeded.
+          const current = result.current;
+          settled.push(...active.filter(({ key }) => isTimingKey(key) && current[key] === timing.changes[key]));
         }
         const message = result ? timingNotice(result) : '草稿或日程已变化，请重新核对';
         if (message) failed.push(message);
@@ -747,25 +753,26 @@ export function useSettingsDrafts(
 
       for (const out of outcomes) {
         if (out.ok) {
-          savedEntries.push({ key: out.key, rev: out.rev });
+          settled.push({ key: out.key, rev: out.rev });
+          saved += 1;
           if (out.warn) warnings.push(`${out.key}: ${out.warn}`);
         } else {
           failed.push(out.error);
         }
       }
 
-      if (savedEntries.length || result) await refreshLiveData();
+      if (settled.length || result) await refreshLiveData();
       if (session !== getSessionRevision()) return abort();
-      if (savedEntries.length > 0) {
-        for (const { key, rev } of savedEntries) {
+      if (settled.length > 0) {
+        for (const { key, rev } of settled) {
           if ((draftRevRef.current[key] ?? 0) === rev) delete draftBaseRef.current[key];
         }
-        await onSettledRef.current?.(savedEntries.map((e) => e.key));
+        await onSettledRef.current?.(settled.map((e) => e.key));
         if (mountedRef.current) {
           setDrafts((prev) => {
             let changed = false;
             const next = { ...prev };
-            for (const { key, rev } of savedEntries) {
+            for (const { key, rev } of settled) {
               if (key in next && (draftRevRef.current[key] ?? 0) === rev) {
                 delete next[key];
                 changed = true;
@@ -777,18 +784,18 @@ export function useSettingsDrafts(
       }
 
       if (failed.length > 0) {
-        if (savedEntries.length) failed[0] = `已保存 ${savedEntries.length} 项${labelPrefix}。${failed[0]}`;
+        if (saved) failed[0] = `已保存 ${saved} 项${labelPrefix}。${failed[0]}`;
         if (!captured.suppressErrorToast) pushToast(failed.join('。'), 'danger');
       } else if (warnings.length > 0) {
         pushToast(
-          `已保存 ${savedEntries.length} 项${labelPrefix}（唤醒计划刷新失败：${warnings.join('；')}）`,
+          `已保存 ${saved} 项${labelPrefix}（唤醒计划刷新失败：${warnings.join('；')}）`,
           'warn',
         );
-      } else if (savedEntries.length > 0) {
-        pushToast(`已保存 ${savedEntries.length} 项${labelPrefix}`, 'success');
+      } else if (saved > 0) {
+        pushToast(`已保存 ${saved} 项${labelPrefix}`, 'success');
       }
 
-      return { saved: savedEntries.length, failed, resolvedEndpoint };
+      return { saved, failed, resolvedEndpoint };
     },
     [checkLiveBaseline, refreshLiveData, pushToast, labelPrefix],
   );

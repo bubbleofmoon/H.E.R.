@@ -29,6 +29,7 @@ import {
 import { Badge, Button, Callout, PageHeader, Tabs } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
 import { formatErrorMessage } from '../utils/systemFormat';
+import { useGuardedTab } from '../utils/herHelpers';
 import {
   BackupSettingsDirtyPatch,
   BackupsTab,
@@ -41,13 +42,11 @@ import {
   pruneRevertedReleaseDirty,
 } from './system/UpdatesTab';
 
-export const SystemPage: React.FC = () => {
-  const { activeTabs, setActiveTab, qqLoginState, refreshLiveData } = useConsole();
+const systemTabs = ['runtime', 'backups', 'updates'] as const;
 
-  const tab =
-    activeTabs.system === 'backups' || activeTabs.system === 'updates'
-      ? activeTabs.system
-      : 'runtime';
+export const SystemPage: React.FC = () => {
+  const { qqLoginState, refreshLiveData } = useConsole();
+  const [tab, changeTab] = useGuardedTab('system', 'runtime', systemTabs);
 
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -315,7 +314,7 @@ export const SystemPage: React.FC = () => {
           { id: 'updates', label: '更新与依赖' },
         ]}
         active={tab}
-        onChange={(id) => setActiveTab('system', id)}
+        onChange={changeTab}
       />
 
       {loadNotice && (

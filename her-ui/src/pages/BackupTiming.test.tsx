@@ -12,19 +12,19 @@ const CHECK = 'memory.digest.checkMinute';
 const INITIAL = { [DIGEST]: '03:00', [BACKUP]: '04:00', [CHECK]: 21 };
 const policyPath = '/api/backups/settings';
 type Values = Record<string, string | number>;
-type Body = { time?: string; keepDays?: number; expectedTiming?: Values };
+type Body = { time?: string | null; keepDays?: number; expectedTiming?: Values };
 
 const timeInput = () => screen.getByLabelText<HTMLInputElement>(/每日时间/);
 const keepInput = () => screen.getByLabelText<HTMLInputElement>(/保留天数/);
 const saveButton = () => screen.getByRole('button', { name: /保存备份设置/ });
 
-async function mount(timing: Values = { ...INITIAL }) {
-  const backup = { dir: null, keepDays: 7, time: '04:00', includeState: false, resolvedDir: 'test' };
+async function mount(timing: Values = { ...INITIAL }, time = INITIAL[BACKUP]) {
+  const backup = { dir: null, keepDays: 7, time, includeState: false, resolvedDir: 'test' };
   const posts: Body[] = [];
   const gets: string[] = [];
   const write = vi.fn(async (body: Body) => {
     if (body.keepDays !== undefined) backup.keepDays = body.keepDays;
-    if (body.time !== undefined) timing[BACKUP] = backup.time = body.time;
+    if (body.time !== undefined) timing[BACKUP] = backup.time = body.time ?? INITIAL[BACKUP];
     return Response.json({ ok: true, settings: backup });
   });
   vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
@@ -38,7 +38,9 @@ async function mount(timing: Values = { ...INITIAL }) {
     if (path === '/api/auth/status') return Response.json({ ok: true, authenticated: true, passwordSet: true });
     if (path === '/api/settings') return Response.json({
       ok: true,
-      settings: Object.entries(timing).map(([key, value]) => ({ key, value, scope: 'global' })),
+      settings: Object.entries(timing).map(([key, value]) => ({
+        key, value, scope: 'global', default: key === BACKUP ? INITIAL[BACKUP] : value,
+      })),
     });
     if (path === policyPath) return Response.json({ ok: true, settings: backup });
     return Response.json({ ok: true, backups: [], items: [], files: [], jobs: [] });
@@ -48,7 +50,7 @@ async function mount(timing: Values = { ...INITIAL }) {
   render(<ConsoleProvider><SystemPage /><ConfirmModal /><ToastHost /></ConsoleProvider>);
   fireEvent.click(await screen.findByText('备份与还原'));
   await waitFor(() => expect(keepInput()).toHaveValue(7));
-  expect(timeInput()).toHaveValue('04:00');
+  expect(timeInput()).toHaveValue(time);
   return { posts, write, backup, timing, gets };
 }
 
@@ -166,4 +168,64 @@ it('does not compete with a Schedule write', async () => {
   await clickSave();
   await screen.findByText(/已保存备份策略设置/);
   expect(posts).toEqual([{ time: '05:00', expectedTiming: INITIAL }]);
+});
+
+it('verifies a cleared time after a lost reply and retries only outstanding policy', async () => {
+  const initial = { ...INITIAL, [BACKUP]: '05:00' };
+  const { posts, write, backup, timing } = await mount({ ...initial }, initial[BACKUP]);
+  write.mockImplementationOnce(async () => {
+    timing[BACKUP] = backup.time = INITIAL[BACKUP];
+    throw new TypeError('lost');
+  });
+  fireEvent.change(timeInput(), { target: { value: '' } });
+  fireEvent.change(keepInput(), { target: { value: '8' } });
+  await clickSave();
+  await screen.findByText(/结果未确认/);
+  expect(posts).toEqual([{ time: null, keepDays: 8, expectedTiming: initial }]);
+  await waitFor(() => expect(timeInput()).toHaveValue(INITIAL[BACKUP]));
+  await clickSave();
+  await screen.findByText(/已保存备份策略设置/);
+  expect(posts[1]).toEqual({ keepDays: 8 });
+});
+
+it('keeps policy work when a 200 receipt omits a submitted field', async () => {
+  const { posts, write, backup, timing } = await mount();
+  write.mockImplementationOnce(async () => {
+    timing[BACKUP] = backup.time = '05:00';
+    return Response.json({ ok: true, settings: { time: '05:00' } });
+  });
+  editTime();
+  fireEvent.change(keepInput(), { target: { value: '8' } });
+  await clickSave();
+  await screen.findByText(/结果未确认/);
+  expect(keepInput()).toHaveValue(8);
+  await clickSave();
+  await screen.findByText(/已保存备份策略设置/);
+  expect(posts[1]).toEqual({ keepDays: 8 });
+});
+
+it('requires an explicit choice to drop an unverifiable time while preserving policy', async () => {
+  const { posts, write, timing } = await mount();
+  write.mockImplementationOnce(async () => {
+    delete timing[DIGEST];
+    return Response.json({ ok: false, code: 'scheduleTimingConflict', error: 'changed' }, { status: 409 });
+  });
+  editTime();
+  fireEvent.change(keepInput(), { target: { value: '8' } });
+  await clickSave();
+  await screen.findByText(/日程时间已在别处更改/);
+  expect(posts).toHaveLength(1);
+  expect(timeInput()).toBeDisabled();
+  fireEvent.click(screen.getByRole('button', { name: '放弃时间修改' }));
+  await clickSave();
+  await screen.findByText(/已保存备份策略设置/);
+  expect(posts.slice(1)).toEqual([{ keepDays: 8 }]);
+});
+
+it('guards unsaved backup policy on a tab switch', async () => {
+  await mount();
+  fireEvent.change(keepInput(), { target: { value: '8' } });
+  fireEvent.click(screen.getByText('更新与依赖'));
+  await screen.findByRole('button', { name: '放弃并切换' });
+  expect(keepInput()).toHaveValue(8);
 });

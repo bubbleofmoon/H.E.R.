@@ -6,37 +6,9 @@ import {
 } from './system';
 import { formatErrorMessage } from '../utils/format';
 
-const TIMING_KEYS = ['memory.digest.time', 'backup.time', 'memory.digest.checkMinute'] as const;
-export type TimingKey = (typeof TIMING_KEYS)[number];
-export type Timing = {
-  'memory.digest.time': string;
-  'backup.time': string;
-  'memory.digest.checkMinute': number;
-};
+import { type Timing, isTimingKey, readTiming } from './timingValues';
 
-export function readTiming(rows: readonly SettingItemView[] | null): Timing | null {
-  if (rows === null) return null;
-  const found: Partial<Timing> = {};
-  for (const row of rows) {
-    if (row?.scope !== 'global') continue;
-    const { key, value } = row;
-    if (key === 'memory.digest.time' || key === 'backup.time') {
-      if (found[key] !== undefined || typeof value !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value)) return null;
-      found[key] = value;
-    } else if (key === 'memory.digest.checkMinute') {
-      if (found[key] !== undefined || typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 29) return null;
-      found[key] = value;
-    }
-  }
-  const { 'memory.digest.time': digest, 'backup.time': backup, 'memory.digest.checkMinute': minute } = found;
-  return digest === undefined || backup === undefined || minute === undefined
-    ? null
-    : { 'memory.digest.time': digest, 'backup.time': backup, 'memory.digest.checkMinute': minute };
-}
-
-export function sameTiming(a: Timing, b: Timing): boolean {
-  return TIMING_KEYS.every(key => a[key] === b[key]);
-}
+export { type Timing, type TimingKey, isTimingKey, readTiming, sameTiming } from './timingValues';
 
 export function timingSummary(values: Timing): string {
   return `摘要 ${values['memory.digest.time']}、备份 ${values['backup.time']}、每半小时第 ${values['memory.digest.checkMinute']} 分钟检查`;
@@ -54,9 +26,6 @@ export type SaveTimingResult =
   | { state: 'committed' }
   | { state: 'conflict' | 'refused' | 'uncertain'; error: unknown };
 
-export function isTimingKey(key: string): key is TimingKey {
-  return TIMING_KEYS.some(k => k === key);
-}
 
 export function isWriteRefusal(error: unknown): boolean {
   return error instanceof ApiRequestError && error.status >= 400 && error.status < 500 && error.status !== 408;
@@ -116,7 +85,7 @@ export function restoreTiming(
     }
     const raw = await resetSettingValue(item.key, Boolean(item.confirm), item.editRevision, expected);
     return raw.ok === true && raw.setting === item.key && raw.value === item.default &&
-      Number.isSafeInteger(raw.revision) && typeof raw.changed === 'boolean';
+      typeof raw.revision === 'number' && Number.isSafeInteger(raw.revision) && raw.revision > 0 && typeof raw.changed === 'boolean';
   }));
 }
 

@@ -8,7 +8,7 @@ import {
   getSessionRevision,
 } from './client';
 import type { QuotaBackoffStatus } from './run';
-import type { Timing } from './scheduleTiming';
+import { type Timing, isDailyTime, readTiming } from './timingValues';
 
 export interface OptionalResult<T> {
   available: boolean;
@@ -431,8 +431,22 @@ export function fetchBackups(): Promise<{
   return apiRequest('/api/backups', { method: 'GET' });
 }
 
+function checkedBackupSettings(raw: Record<string, unknown>) {
+  const settings = raw.settings;
+  if (raw.ok === true && settings && typeof settings === 'object') {
+    const { dir, keepDays, time, includeState, resolvedDir } = settings as Record<string, unknown>;
+    if ((dir === null || typeof dir === 'string') &&
+        typeof keepDays === 'number' && Number.isSafeInteger(keepDays) && keepDays > 0 &&
+        isDailyTime(time) &&
+        typeof includeState === 'boolean' && typeof resolvedDir === 'string') {
+      return { ok: true, settings: { dir, keepDays, time, includeState, resolvedDir } };
+    }
+  }
+  throw new Error('备份设置回执不完整');
+}
+
 export function fetchBackupSettings(): Promise<{ ok: boolean; settings: BackupSettings }> {
-  return apiRequest('/api/backups/settings', { method: 'GET' });
+  return apiRequest('/api/backups/settings', { method: 'GET' }).then(checkedBackupSettings);
 }
 
 export function saveBackupSettings(payload: {
@@ -442,7 +456,7 @@ export function saveBackupSettings(payload: {
   time?: string | null;
   includeState?: boolean;
 }): Promise<{ ok: boolean; settings: BackupSettings }> {
-  return apiRequest('/api/backups/settings', { method: 'POST', body: payload });
+  return apiRequest('/api/backups/settings', { method: 'POST', body: payload }).then(checkedBackupSettings);
 }
 
 export function previewBackupRestore(
@@ -564,7 +578,7 @@ export function commitSharedSettingsRead(
   if (readStartGen !== getSettingsWriteGen()) {
     return false;
   }
-  if (!response.ok || response.storeError || !Array.isArray(response.settings)) {
+  if (!response.ok || response.storeError || !Array.isArray(response.settings) || !readTiming(response.settings)) {
     markSharedSettingsReadFailed(readStartGen);
     return false;
   }

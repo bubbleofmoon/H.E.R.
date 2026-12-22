@@ -110,7 +110,8 @@ export const InspectorDrawer: React.FC = () => {
     }
     const saveRev = draftRevRef.current;
     const baseline = draftBaselineRef.current ?? settingItem;
-    if (isTimingKey(settingItem.key)) {
+    const key = settingItem.key;
+    if (isTimingKey(key)) {
       const original = timingBase.current;
       const expected = settingsAvailable ? readTiming(settings) : null;
       if (!original || !expected) {
@@ -118,7 +119,7 @@ export const InspectorDrawer: React.FC = () => {
         pushToast('请核对刷新后的日程时间再保存', 'warn');
         return;
       }
-      const changes = { [settingItem.key]: parsedValue };
+      const changes = { [key]: parsedValue };
       const generation = getSettingsWriteGen();
       const submit = async () => {
         if (draftRevRef.current !== saveRev || generation !== getSettingsWriteGen()) {
@@ -131,7 +132,8 @@ export const InspectorDrawer: React.FC = () => {
           if (result.state === 'superseded') return;
           const notice = timingNotice(result);
           if (result.state !== 'busy') await refreshLiveData();
-          if (draftRevRef.current === saveRev && result.state === 'committed') {
+          const matched = result.state === 'uncertain' && result.current?.[key] === parsedValue;
+          if (draftRevRef.current === saveRev && (result.state === 'committed' || matched)) {
             draftBaselineRef.current = null;
             setDraftValue(undefined);
           }
