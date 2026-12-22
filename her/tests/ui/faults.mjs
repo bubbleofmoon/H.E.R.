@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { verifyBackupRace } from './backupTiming.mjs';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
 import { verifySchedule, verifyScheduleRace, verifySharedEditors } from './schedule.mjs';
+import { verifyTimingRestart, verifyTimingRestore } from './timingRestore.mjs';
 
 const LIVE_POLL_PATHS = new Set([
   '/api/status',
@@ -854,6 +855,17 @@ export async function runFaultSuite({
           assert.equal(storedTheme, null, `Expected unset localStorage.herTheme, got ${storedTheme}`);
           const hasDark = await darkPage.evaluate(() => document.documentElement.classList.contains('dark'));
           assert.equal(hasDark, true, 'Expected documentElement.classList.contains("dark") === true');
+        });
+      await runCheck(results, darkPage, watcher, 'timing-reset-undo',
+        'Restore one default and refuse stale or colliding undo before a verified retry', async () => {
+          await allowHttpErrors(darkPage, [409], () => verifyTimingRestore(
+            darkPage, fixture.api, () => openPage(darkPage, canonical, '/settings', pages.settings),
+          ), '/api/settings/undo');
+        });
+      await runCheck(results, darkPage, watcher, 'timing-restart',
+        'Preserve timing revisions, history and backup policy across a real fixture restart', async () => {
+          await darkPage.goto('about:blank');
+          await verifyTimingRestart(fixture);
         });
     } finally {
       watcher.detach();

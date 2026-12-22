@@ -9,6 +9,7 @@ import {
   saveSettingValue,
 } from '../api/client';
 import { Timing, isTimingKey, isWriteRefusal, readTiming, saveTiming, timingReview } from '../api/scheduleTiming';
+import { useTimingRestore } from '../utils/useTimingRestore';
 import {
   LegacyTaskRow,
   RunView,
@@ -374,8 +375,25 @@ export const SchedulePage: React.FC = () => {
     return Boolean(readTiming(verified)) && !getSharedScheduleState().stale;
   }, [loadUpcoming, refreshLiveData]);
 
+  const confirmTimingRestore = useTimingRestore();
   const handleResetSetting = useCallback(
     (setting: SettingItemView) => {
+      if (isTimingKey(setting.key)) {
+        const startGen = settingEditGenRef.current[setting.key];
+        confirmTimingRestore({
+          item: setting,
+          expected: currentTiming,
+          stillCurrent: () => mountedRef.current && settingEditGenRef.current[setting.key] === startGen,
+          onCommitted: () => {
+            setDirtyDrafts(prev => {
+              const next = { ...prev };
+              delete next[setting.key];
+              return next;
+            });
+          },
+        });
+        return;
+      }
       if (busy || inFlightWritesRef.current > 0 || hasActiveScheduleWrites()) {
         pushToast('当前有日程设置正在保存，请稍后再恢复默认', 'warn');
         return;
@@ -391,10 +409,8 @@ export const SchedulePage: React.FC = () => {
             return;
           }
           const startGen = settingEditGenRef.current[setting.key] ?? 0;
-          const touchesBackupTime = setting.key === 'backup.time';
           inFlightWritesRef.current += 1;
           beginScheduleWrite();
-          if (touchesBackupTime) beginExternalBackupTimeSave();
           try {
             await resetSettingValue(setting.key, Boolean(setting.confirm));
             pushToast(`已恢复默认：${setting.key}`, 'success');
@@ -416,13 +432,12 @@ export const SchedulePage: React.FC = () => {
             }
           } finally {
             inFlightWritesRef.current = Math.max(0, inFlightWritesRef.current - 1);
-            if (touchesBackupTime) finishExternalBackupTimeSave();
             finishScheduleWrite();
           }
         },
       });
     },
-    [busy, openConfirm, pushToast, verifyLiveScheduleBaseline],
+    [busy, confirmTimingRestore, currentTiming, openConfirm, pushToast, verifyLiveScheduleBaseline],
   );
 
   const submitSchedule = useCallback(async (baseline: Timing | null) => {
