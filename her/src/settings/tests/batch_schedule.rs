@@ -4,6 +4,100 @@ fn schedule_setting(context: &RuntimeContext, key: &str, value: Value) -> (u16, 
     post(context, "/api/settings/set", json!({"setting":key,"value":value}))
 }
 
+fn timing(digest: &str, backup: &str) -> Value {
+    json!({"memory.digest.time": digest, "backup.time": backup, "memory.digest.checkMinute": 21})
+}
+
+#[test]
+fn timing_reset_rejects_stale_or_colliding_values_and_only_restores_one_key() {
+    let (root, context) = settings_fixture("reset-guard");
+    let key = "memory.digest.time";
+    let (status, payload) = post(&context, "/api/settings/reset", json!({"setting": key, "expectedTiming": "03:00"}));
+    assert_eq!(status, 400, "{payload}");
+    assert!(!settings_db(&root).exists());
+    assert_eq!(setting_view(&context, key)["value"], json!("03:00"));
+    assert_eq!(setting_view(&context, "backup.time")["value"], json!("04:00"));
+    assert_eq!(setting_view(&context, "memory.digest.checkMinute")["value"], json!(21));
+
+    assert_eq!(schedule_setting(&context, key, json!("05:20")).0, 200);
+    assert_eq!(schedule_setting(&context, "backup.time", json!("03:10")).0, 200);
+    let before = audit_rows(&root);
+    let stale = timing("05:20", "04:00");
+    let (status, payload) = post(&context, "/api/settings/reset", json!({"setting": key, "expectedTiming": stale}));
+    assert_eq!(status, 409, "{payload}");
+    assert_eq!(payload["code"], json!("scheduleTimingConflict"));
+    assert_eq!(setting_view(&context, key)["value"], json!("05:20"));
+    assert_eq!(setting_view(&context, "backup.time")["value"], json!("03:10"));
+    assert_eq!(audit_rows(&root), before);
+
+    let colliding = timing("05:20", "03:10");
+    let (status, payload) = post(&context, "/api/settings/reset", json!({"setting": key, "expectedTiming": colliding}));
+    assert_eq!(status, 409, "{payload}");
+    assert_ne!(payload["code"], json!("scheduleTimingConflict"));
+    assert_eq!(setting_view(&context, key)["value"], json!("05:20"));
+    assert_eq!(setting_view(&context, "backup.time")["value"], json!("03:10"));
+    assert_eq!(audit_rows(&root), before);
+
+    assert_eq!(schedule_setting(&context, "backup.time", json!("04:00")).0, 200);
+    let (status, payload) = post(&context, "/api/settings/reset", json!({"setting": key, "expectedTiming": stale}));
+    assert_eq!(status, 200, "{payload}");
+    assert_eq!(setting_view(&context, key)["value"], json!("03:00"));
+    assert_eq!(setting_view(&context, "backup.time")["value"], json!("04:00"));
+    assert_eq!(setting_view(&context, "memory.digest.checkMinute")["value"], json!(21));
+    let (status, _) = post(&context, "/api/settings/reset", json!({"setting": key}));
+    assert_eq!(status, 200);
+}
+
+#[test]
+fn timing_undo_absent_predecessor_honors_guards_and_refuses_stale_entry() {
+    let (root, context) = settings_fixture("undo-absent-predecessor");
+    let key = "memory.digest.time";
+    assert_eq!(schedule_setting(&context, key, json!("06:10")).0, 200);
+    let entry = history_page(&context, "?setting=memory.digest.time").0[0]["entry"].as_i64().unwrap();
+    assert_eq!(schedule_setting(&context, "backup.time", json!("03:10")).0, 200);
+    let before = audit_rows(&root);
+    let (status, payload) = post(&context, "/api/settings/undo", json!({"entry": entry, "expectedTiming": "03:00"}));
+    assert_eq!(status, 400, "{payload}");
+    assert_eq!(setting_view(&context, key)["value"], json!("06:10"));
+    assert_eq!(setting_view(&context, "backup.time")["value"], json!("03:10"));
+    assert_eq!(audit_rows(&root), before);
+    let colliding = timing("06:10", "03:10");
+    let (status, payload) = post(&context, "/api/settings/undo", json!({"entry": entry, "expectedTiming": colliding}));
+    assert_eq!(status, 409, "{payload}");
+    assert_ne!(payload["code"], json!("scheduleTimingConflict"));
+    assert_eq!(setting_view(&context, key)["value"], json!("06:10"));
+    assert_eq!(setting_view(&context, "backup.time")["value"], json!("03:10"));
+    assert_eq!(audit_rows(&root), before);
+    let stale = timing("06:10", "04:00");
+    let (status, payload) = post(&context, "/api/settings/undo", json!({"entry": entry, "expectedTiming": stale}));
+    assert_eq!(status, 409, "{payload}");
+    assert_eq!(payload["code"], json!("scheduleTimingConflict"));
+    assert_eq!(setting_view(&context, key)["value"], json!("06:10"));
+    assert_eq!(audit_rows(&root), before);
+
+    assert_eq!(schedule_setting(&context, "backup.time", json!("04:00")).0, 200);
+    let (status, payload) = post(&context, "/api/settings/undo", json!({"entry": entry, "expectedTiming": stale}));
+    assert_eq!(status, 200, "{payload}");
+    let view = setting_view(&context, key);
+    assert_eq!(view["value"], json!("03:00"));
+    assert!(view["stored"].is_null());
+    let history = history_page(&context, "?setting=memory.digest.time").0;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["source"], "undo");
+    let reopened = RuntimeContext::from_root(&root.0).unwrap();
+    assert_eq!(history_page(&reopened, "?setting=memory.digest.time").0, history);
+    let reopened_view = setting_view(&reopened, key);
+    assert_eq!(reopened_view["value"], json!("03:00"));
+    assert!(reopened_view["stored"].is_null());
+    assert_eq!(setting_view(&context, "backup.time")["value"], json!("04:00"));
+
+    let after = audit_rows(&root);
+    let (status, payload) = post(&context, "/api/settings/undo", json!({"entry": entry}));
+    assert_eq!(status, 409, "{payload}");
+    assert_eq!(setting_view(&context, key)["value"], json!("03:00"));
+    assert_eq!(audit_rows(&root), after);
+}
+
 #[test]
 fn schedule_rejects_bad_expected_timing_and_stale_untouched_baseline() {
     let (root, context) = settings_fixture("schedule-conflict");

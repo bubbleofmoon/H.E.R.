@@ -261,16 +261,28 @@ fn schedule(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)>
     })
 }
 
+fn check_restore_timing(
+    context: &RuntimeContext,
+    target: Option<&crate::settings::Setting>,
+    expected: Option<&Value>,
+) -> Result<(), (u16, String)> {
+    if expected.is_some() && !target.is_some_and(|s| crate::settings::checks_schedule(s.key)) {
+        return Err((400, "expectedTiming requires a schedule time".to_string()));
+    }
+    crate::settings::check_expected_timing(context, expected)
+}
+
 /// `{"setting": <registry key>}`, plus `"confirm": true` for a security setting: stores the setting's default.
 fn reset(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let context = caller.context();
-    let fields = body_fields(body, &["setting", "confirm", "expectedRevision"])?;
+    let fields = body_fields(body, &["setting", "confirm", "expectedRevision", "expectedTiming"])?;
     let setting = setting_field(&fields)?;
     let revision = expected_revision(&fields)?;
     let found = crate::settings::find(setting);
     confirmed(&fields, found)?;
     let removed_decision_route = std::cell::RefCell::new(None);
     let commit = || -> Result<Value, (u16, String)> {
+        check_restore_timing(context, found, fields.get("expectedTiming"))?;
         let mut applied = if revision.is_some() {
             crate::settings::reset_checked(context, setting, "administrator", revision)
         } else {
@@ -297,7 +309,7 @@ fn reset(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
 /// names the entry, setting and stored value. Access changes revoke like a whitelist write.
 fn undo(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let context = caller.context();
-    let fields = body_fields(body, &["entry", "confirm"])?;
+    let fields = body_fields(body, &["entry", "confirm", "expectedTiming"])?;
     let entry = fields
         .get("entry")
         .and_then(Value::as_i64)
@@ -324,6 +336,7 @@ fn undo(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     };
     confirmed(&fields, target)?;
     let commit = || -> Result<Value, (u16, String)> {
+        check_restore_timing(context, target, fields.get("expectedTiming"))?;
         let permit = |setting: &crate::settings::Setting| -> Result<(), (u16, String)> {
             if target.is_none() && !access && setting.confirmed() {
                 return Err((409, format!("{} is a security setting: send the undo again", setting.key)));

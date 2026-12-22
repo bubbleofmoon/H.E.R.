@@ -1,6 +1,7 @@
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiRequestError, getSessionRevision, fetchSettingsList, isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
 import { Timing, isTimingKey, publishTiming, readTiming, sameTiming, timingNotice, timingReview } from '../api/scheduleTiming';
+import { useTimingRestore } from './useTimingRestore';
 import { getSettingsWriteGen } from '../api/system';
 import { useConsole } from '../stores/consoleStore';
 import { formatErrorMessage } from './format';
@@ -997,9 +998,20 @@ export function useSettingsDrafts(
     discardAll,
   ]);
 
+  const confirmTimingRestore = useTimingRestore();
   const handleReset = useCallback(
     (key: string) => {
       const item = itemsRef.current.find((s) => s.key === key);
+      if (item && isTimingKey(key)) {
+        const rev = draftRevRef.current[key];
+        confirmTimingRestore({
+          item,
+          expected: currentTiming,
+          stillCurrent: () => mountedRef.current && draftRevRef.current[key] === rev,
+          onCommitted: () => clearDraft(key),
+        });
+        return;
+      }
       const baseline = checkLiveBaseline ? draftBaseRef.current[key] ?? item : undefined;
       const needsConfirm = Boolean(item?.confirm);
       const decisionRouteVal = itemsRef.current.find(
@@ -1051,7 +1063,7 @@ export function useSettingsDrafts(
         },
       });
     },
-    [checkLiveBaseline, openConfirm, resetSetting, pushToast],
+    [checkLiveBaseline, clearDraft, confirmTimingRestore, currentTiming, openConfirm, resetSetting, pushToast],
   );
 
   return {

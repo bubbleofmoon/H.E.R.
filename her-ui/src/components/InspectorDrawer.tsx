@@ -17,6 +17,7 @@ import {
   useLatestCallback,
 } from '../utils/herHelpers';
 import { validateSettingDraft } from '../utils/settingValidation';
+import { useTimingRestore } from '../utils/useTimingRestore';
 import { AuditInspector } from './AuditInspector';
 import { Badge, Button, IconButton, SettingField } from './Primitives';
 import { ConversationInspector } from './ConversationInspector';
@@ -215,6 +216,7 @@ export const InspectorDrawer: React.FC = () => {
     return undefined;
   }, [inspector, isSettingDirty, settingValidationError, setInspectorDirty, stableSaveSetting]);
 
+  const confirmTimingRestore = useTimingRestore();
   if (!inspector) return null;
 
   const drawerResetKey =
@@ -225,6 +227,18 @@ export const InspectorDrawer: React.FC = () => {
   const handleResetSetting = async () => {
     if (!settingItem) return;
     const resetRev = draftRevRef.current;
+    if (isTimingKey(settingItem.key)) {
+      confirmTimingRestore({
+        item: settingItem,
+        expected: settingsAvailable ? readTiming(settings) : null,
+        stillCurrent: () => draftRevRef.current === resetRev,
+        onCommitted: () => {
+          draftBaselineRef.current = null;
+          setDraftValue(undefined);
+        },
+      });
+      return;
+    }
     const baseline = draftBaselineRef.current ?? settingItem;
     const executeReset = async (confirm: boolean) => {
       setBusy(true);

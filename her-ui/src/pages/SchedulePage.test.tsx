@@ -35,7 +35,7 @@ async function fixture(initial: Values = {}) {
     if (path === '/api/auth/status') return Response.json({ ok: true, authenticated: true, passwordSet: true });
     if (path === '/api/settings') {
       const settings = Object.entries(saved).map(([key, value]) => ({
-        key, value, default: value, group: 'schedule', scope: 'global', applies: 'live', label: key, hint: '',
+        key, value, default: key === DIGEST ? INITIAL[DIGEST] : value, group: 'schedule', scope: 'global', applies: 'live', label: key, hint: '',
         kind: typeof value === 'string' ? { type: 'daily time' } : { type: 'integer', min: 0, max: key === CHECK ? 29 : 10000 },
       }));
       return Response.json({ ok: true, settings, storeError: readError ? 'offline' : undefined });
@@ -44,6 +44,10 @@ async function fixture(initial: Values = {}) {
       const body = JSON.parse(String(init.body));
       requests.push({ path, body });
       if (path === BATCH) return write(body.settings);
+      if (path === '/api/settings/reset' && body.setting === DIGEST) {
+        saved[DIGEST] = INITIAL[DIGEST];
+        return Response.json({ ok: true, setting: DIGEST, value: INITIAL[DIGEST], revision: 2, changed: true });
+      }
       if (path === '/api/settings/set' && body.setting === CAP) {
         saved[CAP] = body.value;
         return Response.json({ ok: true, setting: CAP, value: body.value, changed: true, revision: 2 });
@@ -250,4 +254,28 @@ it('ignores an old session response and never posts the remainder into a new ses
   await waitFor(() => expect(hasActiveScheduleWrites()).toBe(false));
   expect(requests.map(r => r.path)).toEqual([BATCH]);
   expect(screen.queryByText(/changed/)).toBeNull();
+});
+
+it('restores only the selected default against the three confirmed values', async () => {
+  const { requests } = await fixture({ [DIGEST]: '02:10' });
+  edit({ [DIGEST]: '02:17', [BACKUP]: '07:11' });
+  fireEvent.click(screen.getAllByRole('button', { name: '恢复默认' })[0]);
+  fireEvent.click(await screen.findByRole('button', { name: '确认恢复' }));
+  await screen.findByText(/已恢复默认/);
+  expect(requests).toEqual([{
+    path: '/api/settings/reset',
+    body: { setting: DIGEST, expectedTiming: { ...INITIAL, [DIGEST]: '02:10' } },
+  }]);
+  expect(screen.getByLabelText(DIGEST)).toHaveValue(INITIAL[DIGEST]);
+  expect(screen.getByLabelText(BACKUP)).toHaveValue('07:11');
+});
+
+it('invalidates a pending restore proposal when its field is edited', async () => {
+  const { requests } = await fixture();
+  fireEvent.click(screen.getAllByRole('button', { name: '恢复默认' })[0]);
+  edit({ [DIGEST]: '02:17' });
+  fireEvent.click(await screen.findByRole('button', { name: '确认恢复' }));
+  await screen.findByText(/草稿或日程已变化/);
+  expect(requests).toHaveLength(0);
+  expect(screen.getByLabelText(DIGEST)).toHaveValue('02:17');
 });

@@ -1,4 +1,5 @@
-import { ApiRequestError, SettingItemView, apiRequest, getSessionRevision } from './client';
+import { ApiRequestError, SettingItemView, apiRequest, getSessionRevision, resetSettingValue } from './client';
+import { type SettingsHistoryEntry, undoGlobalSetting } from './config';
 import {
   beginExternalBackupTimeSave, beginScheduleWrite, bumpSettingsWriteGen, finishExternalBackupTimeSave,
   finishScheduleWrite, hasActiveScheduleWrites, refreshSharedScheduleSettings,
@@ -37,10 +38,12 @@ export function sameTiming(a: Timing, b: Timing): boolean {
   return TIMING_KEYS.every(key => a[key] === b[key]);
 }
 
+export function timingSummary(values: Timing): string {
+  return `摘要 ${values['memory.digest.time']}、备份 ${values['backup.time']}、每半小时第 ${values['memory.digest.checkMinute']} 分钟检查`;
+}
+
 export function timingReview(original: Timing, current: Timing, changes: Record<string, unknown>): string {
-  const summary = (values: Timing) =>
-    `摘要 ${values['memory.digest.time']}、备份 ${values['backup.time']}、每半小时第 ${values['memory.digest.checkMinute']} 分钟检查`;
-  return `原值为${summary(original)}。当前为${summary(current)}。拟保存${summary({ ...current, ...changes })}。`;
+  return `原值为${timingSummary(original)}。当前为${timingSummary(current)}。拟保存${timingSummary({ ...current, ...changes })}。`;
 }
 
 export function isTimingConflict(error: unknown): boolean {
@@ -77,11 +80,17 @@ export async function saveTiming(settings: Record<string, unknown>, expectedTimi
   if (!keys.length || !keys.every(isTimingKey)) {
     return { state: 'refused', error: new Error('请选择需要保存的日程时间') };
   }
-  try {
+  return timingRequest(async () => {
     const raw = await apiRequest('/api/settings/schedule', { method: 'POST', body: { settings, expectedTiming } });
-    return completeReceipt(raw, settings)
+    return completeReceipt(raw, settings);
+  });
+}
+
+async function timingRequest(send: () => Promise<boolean>): Promise<SaveTimingResult> {
+  try {
+    return await send()
       ? { state: 'committed' }
-      : { state: 'uncertain', error: new Error('日程保存回执不完整') };
+      : { state: 'uncertain', error: new Error('日程变更回执不完整') };
   } catch (error) {
     if (isTimingConflict(error)) return { state: 'conflict', error };
     return { state: isWriteRefusal(error) ? 'refused' : 'uncertain', error };
@@ -93,16 +102,33 @@ export type PublishTimingResult =
   | { state: 'superseded' }
   | (SaveTimingResult & { current: Timing | null });
 
-export async function publishTiming(settings: Record<string, unknown>, baseline: Timing): Promise<PublishTimingResult> {
+export function publishTiming(settings: Record<string, unknown>, baseline: Timing): Promise<PublishTimingResult> {
+  return runTimingWrite('backup.time' in settings, () => saveTiming(settings, baseline));
+}
+
+export function restoreTiming(
+  item: SettingItemView, expected: Timing, entry?: SettingsHistoryEntry,
+): Promise<PublishTimingResult> {
+  return runTimingWrite(item.key === 'backup.time', () => timingRequest(async () => {
+    if (entry) {
+      const raw = await undoGlobalSetting(entry.entry, Boolean(item.confirm), expected);
+      return raw.ok === true && raw.entry === entry.entry && raw.setting === item.key && raw.stored === entry.old;
+    }
+    const raw = await resetSettingValue(item.key, Boolean(item.confirm), item.editRevision, expected);
+    return raw.ok === true && raw.setting === item.key && raw.value === item.default &&
+      Number.isSafeInteger(raw.revision) && typeof raw.changed === 'boolean';
+  }));
+}
+
+async function runTimingWrite(backup: boolean, write: () => Promise<SaveTimingResult>): Promise<PublishTimingResult> {
   if (hasActiveScheduleWrites()) return { state: 'busy' };
 
   const session = getSessionRevision();
-  const backup = 'backup.time' in settings;
   beginScheduleWrite();
   if (backup) beginExternalBackupTimeSave();
 
   try {
-    const result = await saveTiming(settings, baseline);
+    const result = await write();
     if (getSessionRevision() !== session) return { state: 'superseded' };
 
     bumpSettingsWriteGen();

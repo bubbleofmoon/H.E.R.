@@ -32,9 +32,13 @@ async function fixture(surface: 'settings' | 'memory' = 'settings') {
     Object.assign(saved, settings);
     return Response.json(receipt(settings));
   });
+  const reset = vi.fn(async () => {
+    saved[DIGEST] = '02:24';
+    return Response.json({ ok: true, setting: DIGEST, value: saved[DIGEST], changed: true, revision: 2 });
+  });
   const reads = vi.fn(() => Response.json({ ok: true,
     settings: Object.entries(saved).map(([key, value]) => ({
-      key, value, default: value, group: 'schedule', scope: 'global', applies: 'live', label: key, hint: '',
+      key, value, default: key === DIGEST ? '02:24' : value, group: 'schedule', scope: 'global', applies: 'live', label: key, hint: '',
       confirm: key === PROTECTED,
       kind: key === PROTECTED ? { type: 'switch' } : typeof value === 'string' ? { type: 'daily time' }
         : { type: 'integer', min: 0, max: key === CHECK ? 29 : 10000 },
@@ -48,6 +52,7 @@ async function fixture(surface: 'settings' | 'memory' = 'settings') {
       const body = JSON.parse(String(init.body));
       requests.push({ path, body });
       if (path === BATCH) return write(body.settings);
+      if (path === '/api/settings/reset') return reset();
       if (path === '/api/settings/set' && [CAP, PROTECTED].includes(body.setting)) {
         saved[body.setting] = body.value;
         return Response.json({ ok: true, ...body, changed: true, revision: 2 });
@@ -62,7 +67,7 @@ async function fixture(surface: 'settings' | 'memory' = 'settings') {
     <InspectorDrawer /><StickySaveBar /><ToastHost /><ConfirmModal />
   </ConsoleProvider>);
   await waitFor(() => expect(field(DIGEST)).toHaveValue(INITIAL[DIGEST]));
-  return { requests, saved, write, reads };
+  return { requests, saved, write, reads, reset };
 }
 
 function card(key: string) {
@@ -213,4 +218,42 @@ it('keeps a newer edit and serializes writes when the drawer and page compete', 
   expect(field(DIGEST)).toHaveValue('02:19');
   expect(drawer.querySelector('input')).toHaveValue('06:10');
   expect(saved).toMatchObject({ ...INITIAL, [DIGEST]: '02:18' });
+});
+
+it.each(['settings', 'memory', 'drawer'] as const)('resets just the selected setting in %s', async surface => {
+  const { requests, saved } = await fixture(surface === 'memory' ? surface : 'settings');
+  edit({ [DIGEST]: '02:18', [CHECK]: 20 });
+  if (surface === 'drawer') {
+    fireEvent.click(within(card(DIGEST)!).getByRole('button', { name: /详情抽屉/ }));
+  }
+  const target = surface === 'drawer' ? await screen.findByRole('complementary') : card(DIGEST)!;
+  fireEvent.click(within(target).getByRole('button', { name: '恢复默认' }));
+  fireEvent.click(await screen.findByRole('button', { name: '确认恢复' }));
+  await screen.findByText(/已恢复默认/);
+  expect(requests).toEqual([{ path: '/api/settings/reset', body: { setting: DIGEST, expectedTiming: INITIAL } }]);
+  expect(saved).toMatchObject({ ...INITIAL, [DIGEST]: '02:24' });
+  expect(field(CHECK)).toHaveValue(20);
+  expect(field(DIGEST)).toHaveValue(surface === 'drawer' ? '02:18' : '02:24');
+});
+
+it('reads back a dropped reset response without overwriting a later edit', async () => {
+  const { reset, reads, saved, requests } = await fixture();
+  let reply!: () => void;
+  const pending = new Promise<void>(resolve => { reply = resolve; });
+  reset.mockImplementationOnce(async () => {
+    await pending;
+    saved[DIGEST] = '02:24';
+    throw new Error('lost response');
+  });
+  fireEvent.click(within(card(DIGEST)!).getByRole('button', { name: '恢复默认' }));
+  fireEvent.click(await screen.findByRole('button', { name: '确认恢复' }));
+  await waitFor(() => expect(reset).toHaveBeenCalledTimes(1));
+  expect(hasActiveScheduleWrites()).toBe(true);
+  edit({ [DIGEST]: '02:27' });
+  reads.mockClear();
+  reply();
+  await screen.findByText(/结果未确认/);
+  expect(reads).toHaveBeenCalled();
+  expect(field(DIGEST)).toHaveValue('02:27');
+  expect(requests).toHaveLength(1);
 });

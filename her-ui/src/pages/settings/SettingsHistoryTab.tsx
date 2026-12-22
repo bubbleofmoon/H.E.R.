@@ -6,6 +6,8 @@ import {
   undoGlobalSetting,
 } from '../../api/config';
 import { isRetiredModelSetting } from '../../api/client';
+import { isTimingKey, readTiming } from '../../api/scheduleTiming';
+import { useTimingRestore } from '../../utils/useTimingRestore';
 import { EmptyState, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, Button, Callout, Card, CardHeader, Select, TextInput } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
@@ -19,8 +21,10 @@ function formatHistoryValue(val: unknown, storedNone?: boolean): string {
 }
 
 export const SettingsHistoryTab: React.FC = () => {
+  const confirmTimingRestore = useTimingRestore();
   const {
     settings,
+    settingsAvailable,
     conversations,
     jumpToSetting,
     setInspector,
@@ -123,11 +127,23 @@ export const SettingsHistoryTab: React.FC = () => {
     };
   }, [loadHistory, debouncedSettingFilter, conversationFilter]);
 
+  const currentTiming = settingsAvailable ? readTiming(settings) : null;
+  const latestTiming = new Map<string, number>();
+  for (const row of entries) {
+    if (row.scope === 'global' && isTimingKey(row.setting) && !latestTiming.has(row.setting)) {
+      latestTiming.set(row.setting, row.entry);
+    }
+  }
+
   const canUndoEntry = (entry: SettingsHistoryEntry): { ok: boolean; reason?: string } => {
     if (isRetiredModelSetting(entry.setting)) {
       return { ok: false, reason: '已停用的限制仅保留历史记录' };
     }
     const meta = settingMap.get(entry.setting);
+    if (entry.scope === 'global' && isTimingKey(entry.setting)) {
+      if (!meta || !currentTiming) return { ok: false, reason: '请刷新核对三个日程时间' };
+      if (latestTiming.get(entry.setting) !== entry.entry) return { ok: false, reason: '只能撤销最新的时间变更' };
+    }
     if (
       meta?.kind.type === 'password' ||
       meta?.kind.type === 'password list' ||
@@ -149,6 +165,18 @@ export const SettingsHistoryTab: React.FC = () => {
   const handleUndo = (entry: SettingsHistoryEntry) => {
     if (undoingEntry !== null) return;
     const meta = settingMap.get(entry.setting);
+    if (entry.scope === 'global' && isTimingKey(entry.setting)) {
+      if (!meta || !canUndoEntry(entry).ok) return;
+      const seq = seqRef.current;
+      confirmTimingRestore({
+        item: meta,
+        entry,
+        expected: currentTiming,
+        stillCurrent: () => mountedRef.current && seqRef.current === seq,
+        refreshHistory: () => loadHistory({ append: false, before: null }),
+      });
+      return;
+    }
     const needsConfirm = Boolean(meta?.confirm);
     openConfirm({
       title: needsConfirm
@@ -301,7 +329,7 @@ export const SettingsHistoryTab: React.FC = () => {
               const isGlobalSetting = settingMap.has(entry.setting);
               const undoBusy = loading || loadingMore || isFilterPending || undoingEntry !== null;
               return (
-                <div key={entry.entry} className="space-y-2 py-3 text-compact">
+                <div key={entry.entry} data-history-entry={entry.entry} className="space-y-2 py-3 text-compact">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono font-semibold text-fg-muted">
