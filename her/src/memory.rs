@@ -713,24 +713,50 @@ pub(crate) fn open_lookup_under_gate(
     let Some(reader) = open_scoped_reader(&database)? else {
         return Ok(LookupStore::Retry);
     };
-    let search_identity = |db: &Connection| -> Result<Option<String>, String> {
-        her_memory::run_sql_within(db, deadline, || {
-            let (version, incarnation) = read_db_version_and_incarnation(db)
-                .map_err(her_memory::MigrationError::into_message)?;
-            Ok(incarnation.filter(|tag| version == her_memory::SCHEMA_VERSION && !tag.is_empty()))
-        })
-        .map_err(str::to_owned)?
+    // Keep contention distinct from a legacy database without a writable
+    // incarnation. Retry only before the caller starts a lookup transaction.
+    enum Identity {
+        Busy,
+        ReadOnly,
+        Current(String),
+    }
+    let search_identity = |db: &Connection| -> Result<Identity, String> {
+        match her_memory::run_sql_within(db, deadline, || read_db_version_and_incarnation(db))
+            .map_err(str::to_owned)?
+        {
+            Ok((her_memory::SCHEMA_VERSION, Some(tag))) if !tag.is_empty() => {
+                Ok(Identity::Current(tag))
+            }
+            Ok(_) => Ok(Identity::ReadOnly),
+            Err(her_memory::MigrationError::Sqlite(error))
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            {
+                Ok(Identity::Busy)
+            }
+            Err(error) => Err(error.into_message()),
+        }
     };
     let owner = crate::social_state::owner_conversation(cfg);
-    let tag = if requested_hits {
+    let identity = if requested_hits {
         search_identity(&reader)?
     } else {
-        None
+        Identity::ReadOnly
     };
-    let Some(expected) = tag else {
-        let store = MemoryStore::open_read_only_within(reader, owner, deadline)
-            .map_err(her_memory::ReadOnlyOpenError::into_message)?;
-        return Ok(LookupStore::Ready(store.with_guard(guard), false));
+    let expected = match identity {
+        Identity::Busy => return Ok(LookupStore::Retry),
+        Identity::Current(tag) => tag,
+        Identity::ReadOnly => {
+            let store = match MemoryStore::open_read_only_within(reader, owner, deadline) {
+                Ok(store) => store,
+                Err(her_memory::ReadOnlyOpenError::Sqlite(error))
+                    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+                {
+                    return Ok(LookupStore::Retry);
+                }
+                Err(error) => return Err(error.into_message()),
+            };
+            return Ok(LookupStore::Ready(store.with_guard(guard), false));
+        }
     };
 
     drop(reader);
@@ -745,8 +771,10 @@ pub(crate) fn open_lookup_under_gate(
     writer
         .busy_timeout(std::time::Duration::ZERO)
         .map_err(|error| error.to_string())?;
-    if search_identity(&writer)?.as_deref() != Some(expected.as_str()) {
-        return Err("memory search source changed".into());
+    match search_identity(&writer)? {
+        Identity::Current(actual) if actual == expected => {}
+        Identity::Busy => return Ok(LookupStore::Retry),
+        _ => return Err("memory search source changed".into()),
     }
     let store = MemoryStore::from_prepared_connection(writer, owner);
     Ok(LookupStore::Ready(store.with_guard(guard), true))
@@ -2638,15 +2666,58 @@ mod tests {
 
     #[test]
     fn explicit_search_busy_writer_releases_both_gates_and_rechecks_the_session() {
+        check_search_busy_writer(false);
+    }
+
+    #[test]
+    fn explicit_search_busy_schema_releases_both_gates_and_rechecks_the_session() {
+        check_search_busy_writer(true);
+    }
+
+    #[test]
+    fn explicit_search_read_only_busy_schema_requests_fresh_admission() {
+        let (_root, context) = checked_search_fixture();
+        let holder = open_ready_for_runtime(&context).unwrap();
+        holder
+            .pragma_update(None, "journal_mode", "DELETE")
+            .unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let cfg = context.load_config().unwrap();
+        let open = || {
+            open_lookup_under_gate(
+                &context,
+                &cfg,
+                crate::restore::writer_gate_shared(&context).unwrap(),
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+                false,
+            )
+        };
+        assert!(matches!(open().unwrap(), LookupStore::Retry));
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert!(matches!(open().unwrap(), LookupStore::Ready(_, false)));
+    }
+
+    fn check_search_busy_writer(block_schema: bool) {
         for revoke in [false, true] {
             let (_root, context) = checked_search_fixture();
             let holder = open_ready_for_runtime(&context).unwrap();
+            if block_schema {
+                holder
+                    .pragma_update(None, "journal_mode", "DELETE")
+                    .unwrap();
+            }
             holder.execute_batch(
                 "INSERT INTO memory(id,owner_type,owner_id,scope,kind,content,source,created_at)
                  VALUES (1,'session','group:77','group','fact','north orchard','manual',1);
-                 INSERT INTO memory_fts(rowid,seg) VALUES (1,'north orchard');
-                 BEGIN IMMEDIATE;",
+                 INSERT INTO memory_fts(rowid,seg) VALUES (1,'north orchard');",
             ).unwrap();
+            holder
+                .execute_batch(if block_schema {
+                    "BEGIN EXCLUSIVE"
+                } else {
+                    "BEGIN IMMEDIATE"
+                })
+                .unwrap();
             let other = context.clone();
             crate::memory_actions::AFTER_LOOKUP_BUSY.set(Some(Box::new(move || {
                 let restore = other
