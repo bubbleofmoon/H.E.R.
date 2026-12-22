@@ -1,6 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import type { SettingItemView } from '../api/client';
+import { Timing, isTimingKey, publishTiming, readTiming, sameTiming, timingNotice, timingReview } from '../api/scheduleTiming';
+import { getSettingsWriteGen } from '../api/system';
 import { useConsole } from '../stores/consoleStore';
 import { formatAppliesLabel } from '../utils/format';
 import {
@@ -27,6 +29,8 @@ export const InspectorDrawer: React.FC = () => {
     setInspector,
     navigate,
     settings,
+    settingsAvailable,
+    refreshLiveData,
     conversations,
     saveSetting,
     resetSetting,
@@ -41,6 +45,7 @@ export const InspectorDrawer: React.FC = () => {
   const draftRevRef = useRef(0);
   const draftBaselineRef = useRef<SettingItemView | null>(null);
   const draftEndpointRef = useRef<string | undefined>(undefined);
+  const timingBase = useRef<Timing | null>(null);
 
   const rawSettingItem =
     inspector?.kind === 'setting'
@@ -52,7 +57,7 @@ export const InspectorDrawer: React.FC = () => {
   const settingValidationError =
     settingItem && isSettingDirty ? validateSettingDraft(settingItem, draftValue) : null;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (inspector?.kind !== 'setting') {
       if (prevSettingKeyRef.current !== null) {
         prevSettingKeyRef.current = null;
@@ -73,6 +78,13 @@ export const InspectorDrawer: React.FC = () => {
   const handleDraftChange = (next: unknown) => {
     if (settingItem && isSettingDraftDirty(settingItem, next)) {
       if (!draftBaselineRef.current) {
+        if (isTimingKey(settingItem.key)) {
+          timingBase.current = settingsAvailable ? readTiming(settings) : null;
+          if (!timingBase.current) {
+            pushToast('请刷新并核对三个日程时间再编辑', 'warn');
+            return;
+          }
+        }
         draftBaselineRef.current = settingItem;
         if (MODEL_CREDENTIAL_KEYS.has(settingItem.key)) {
           draftEndpointRef.current = resolveActiveModelEndpoint(settings);
@@ -97,6 +109,45 @@ export const InspectorDrawer: React.FC = () => {
     }
     const saveRev = draftRevRef.current;
     const baseline = draftBaselineRef.current ?? settingItem;
+    if (isTimingKey(settingItem.key)) {
+      const original = timingBase.current;
+      const expected = settingsAvailable ? readTiming(settings) : null;
+      if (!original || !expected) {
+        await refreshLiveData();
+        pushToast('请核对刷新后的日程时间再保存', 'warn');
+        return;
+      }
+      const changes = { [settingItem.key]: parsedValue };
+      const generation = getSettingsWriteGen();
+      const submit = async () => {
+        if (draftRevRef.current !== saveRev || generation !== getSettingsWriteGen()) {
+          pushToast('草稿或日程已变化，请重新核对', 'warn');
+          return;
+        }
+        setBusy(true);
+        try {
+          const result = await publishTiming(changes, expected);
+          if (result.state === 'superseded') return;
+          const notice = timingNotice(result);
+          if (result.state !== 'busy') await refreshLiveData();
+          if (draftRevRef.current === saveRev && result.state === 'committed') {
+            draftBaselineRef.current = null;
+            setDraftValue(undefined);
+          }
+          pushToast(notice ?? '已保存日程时间', notice ? 'warn' : 'success');
+        } finally {
+          setBusy(false);
+        }
+      };
+      if (sameTiming(original, expected)) return submit();
+      openConfirm({
+        title: '确认日程时间变更',
+        description: timingReview(original, expected, changes),
+        confirmLabel: '确认并保存',
+        onConfirm: submit,
+      });
+      return;
+    }
     let expectedEndpoint: string | undefined;
     if (MODEL_CREDENTIAL_KEYS.has(settingItem.key)) {
       const resolvedEndpoint = draftEndpointRef.current;
@@ -150,7 +201,7 @@ export const InspectorDrawer: React.FC = () => {
 
   const stableSaveSetting = useLatestCallback(handleSaveSetting);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (inspector?.kind === 'setting') {
       setInspectorDirty(isSettingDirty, {
         hasValidationErrors: Boolean(settingValidationError),
@@ -314,6 +365,8 @@ export const InspectorDrawer: React.FC = () => {
                       variant="ghost"
                       disabled={!isSettingDirty || busy}
                       onClick={() => {
+                        draftBaselineRef.current = null;
+                        draftEndpointRef.current = undefined;
                         draftRevRef.current += 1;
                         setDraftValue(undefined);
                       }}

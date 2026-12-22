@@ -1,0 +1,216 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, expect, it, vi } from 'vitest';
+import { hasActiveScheduleWrites } from '../../api/system';
+import { InspectorDrawer } from '../../components/InspectorDrawer';
+import { ConfirmModal, StickySaveBar, ToastHost } from '../../components/Primitives';
+import { ConsoleProvider } from '../../stores/consoleStore';
+import { MemoryLibraryTab } from '../memory/MemoryLibraryTab';
+import { SettingsRegistryTab } from './SettingsRegistryTab';
+
+vi.mock('../memory/MemoryMigrationCard', () => ({ MemoryMigrationCard: () => null }));
+
+const DIGEST = 'memory.digest.time';
+const BACKUP = 'backup.time';
+const CHECK = 'memory.digest.checkMinute';
+const CAP = 'reminders.maxTotal';
+const BATCH = '/api/settings/schedule';
+
+type Values = Record<string, string | number | boolean>;
+
+function receipt(settings: Values) {
+  return { ok: true, applied: Object.entries(settings).map(([setting, value], i) =>
+    ({ setting, value, revision: i + 1, changed: true })).reverse() };
+}
+
+const PROTECTED = 'fixture.protected';
+const INITIAL = { [DIGEST]: '03:00', [BACKUP]: '04:00', [CHECK]: 21 };
+
+async function fixture(surface: 'settings' | 'memory' = 'settings') {
+  const saved: Values = { ...INITIAL, [CAP]: 20, [PROTECTED]: false };
+  const requests: { path: string; body: Record<string, unknown> }[] = [];
+  const write = vi.fn(async (settings: Values) => {
+    Object.assign(saved, settings);
+    return Response.json(receipt(settings));
+  });
+  const reads = vi.fn(() => Response.json({ ok: true,
+    settings: Object.entries(saved).map(([key, value]) => ({
+      key, value, default: value, group: 'schedule', scope: 'global', applies: 'live', label: key, hint: '',
+      confirm: key === PROTECTED,
+      kind: key === PROTECTED ? { type: 'switch' } : typeof value === 'string' ? { type: 'daily time' }
+        : { type: 'integer', min: 0, max: key === CHECK ? 29 : 10000 },
+    })),
+  }));
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+    const path = String(input);
+    if (path === '/api/auth/status') return Response.json({ ok: true, authenticated: true, passwordSet: true });
+    if (path === '/api/settings') return reads();
+    if (init?.method === 'POST' && path.startsWith('/api/settings/')) {
+      const body = JSON.parse(String(init.body));
+      requests.push({ path, body });
+      if (path === BATCH) return write(body.settings);
+      if (path === '/api/settings/set' && [CAP, PROTECTED].includes(body.setting)) {
+        saved[body.setting] = body.value;
+        return Response.json({ ok: true, ...body, changed: true, revision: 2 });
+      }
+      return Response.json({ ok: false, error: 'standalone timing write' }, { status: 400 });
+    }
+    return Response.json({ ok: true });
+  }));
+  window.history.replaceState(null, '', '/' + surface);
+  render(<ConsoleProvider>
+    {surface === 'settings' ? <SettingsRegistryTab /> : <MemoryLibraryTab />}
+    <InspectorDrawer /><StickySaveBar /><ToastHost /><ConfirmModal />
+  </ConsoleProvider>);
+  await waitFor(() => expect(field(DIGEST)).toHaveValue(INITIAL[DIGEST]));
+  return { requests, saved, write, reads };
+}
+
+function card(key: string) {
+  return document.querySelector<HTMLElement>(`[data-setting-key="${key}"]`);
+}
+
+function field(key: string) {
+  return card(key)?.querySelector('input') ?? screen.getByLabelText(key);
+}
+
+function edit(values: Values) {
+  for (const [key, value] of Object.entries(values)) {
+    if (typeof value === 'boolean') fireEvent.click(within(card(key)!).getByRole('switch'));
+    else fireEvent.change(field(key), { target: { value: String(value) } });
+  }
+}
+
+function save() {
+  fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  expect(hasActiveScheduleWrites()).toBe(false);
+});
+
+it('groups times hidden by registry filtering', async () => {
+  const { requests, saved } = await fixture();
+  edit({ [DIGEST]: '04:00' });
+  fireEvent.change(screen.getByPlaceholderText(/搜索设置/), { target: { value: BACKUP } });
+  await waitFor(() => expect(card(DIGEST)).toBeNull());
+  edit({ [BACKUP]: '03:00' });
+  save();
+  const settings = { [DIGEST]: '04:00', [BACKUP]: '03:00' };
+  await waitFor(() => expect(saved).toMatchObject(settings));
+  expect(requests).toEqual([{ path: BATCH, body: { settings, expectedTiming: INITIAL } }]);
+});
+
+it('saves the drawer before a page draft and requires review of the changed time', async () => {
+  const { requests, saved } = await fixture();
+  edit({ [DIGEST]: '02:18' });
+  fireEvent.click(within(card(BACKUP)!).getByRole('button', { name: /详情抽屉/ }));
+  const drawer = await screen.findByRole('complementary');
+  fireEvent.change(drawer.querySelector('input')!, { target: { value: '06:10' } });
+  save();
+  await waitFor(() => expect(saved[BACKUP]).toBe('06:10'));
+  expect(requests).toEqual([{ path: BATCH, body: { settings: { [BACKUP]: '06:10' }, expectedTiming: INITIAL } }]);
+  expect(field(DIGEST)).toHaveValue('02:18');
+  expect(saved[DIGEST]).toBe('03:00');
+});
+
+it('aborts a stale confirmation without writing any key and keeps the later draft', async () => {
+  const { requests, saved, write } = await fixture('settings');
+  edit({ [DIGEST]: '02:17', [PROTECTED]: true, [CAP]: 19 });
+  save();
+  expect(screen.getByRole('button', { name: '确认保存' })).toBeInTheDocument();
+  edit({ [CHECK]: 20 });
+  fireEvent.click(screen.getByRole('button', { name: '确认保存' }));
+  await screen.findByText(/草稿或日程已变化/);
+  expect(write).not.toHaveBeenCalled();
+  expect(requests).toEqual([]);
+  expect(saved).toMatchObject({ ...INITIAL, [CAP]: 20 });
+  expect(saved).not.toHaveProperty(PROTECTED, true);
+  expect(field(DIGEST)).toHaveValue('02:17');
+  expect(field(CHECK)).toHaveDisplayValue('20');
+});
+
+it('sends exact timing, warns on a lost response, and never replays', async () => {
+  const { requests, saved, write } = await fixture('memory');
+  write.mockImplementationOnce(async () => {
+    Object.assign(saved, { [DIGEST]: '02:17', [CHECK]: 20 });
+    throw new Error('lost');
+  });
+  edit({ [DIGEST]: '02:17', [CHECK]: 20 });
+  save();
+  await waitFor(() => expect(screen.getByText(/结果未确认/)).toBeInTheDocument());
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toEqual({
+    path: BATCH,
+    body: { expectedTiming: INITIAL, settings: { [DIGEST]: '02:17', [CHECK]: 20 } },
+  });
+  const warning = screen.getByText(/结果未确认/);
+  expect(warning).toHaveTextContent(/读取|重读|刷新|核对/);
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+it('keeps cap after a timing collision and retries only timing', async () => {
+  const { requests, saved, write } = await fixture('settings');
+  write.mockImplementationOnce(async () => Response.json({ error: 'collision' }, { status: 409 }));
+  edit({ [DIGEST]: '02:17', [CAP]: 19 });
+  save();
+  await screen.findByText(/已保存 1 项.*保存被拒绝/);
+  expect(saved[CAP]).toBe(19);
+  expect(saved[DIGEST]).toBe('03:00');
+  save();
+  await waitFor(() => expect(saved[DIGEST]).toBe('02:17'));
+  expect(requests).toHaveLength(3);
+  expect(requests[2]).toEqual({
+    path: BATCH,
+    body: { expectedTiming: INITIAL, settings: { [DIGEST]: '02:17' } },
+  });
+});
+
+it('uses a fresh confirmation after another browser wins during review', async () => {
+  const { requests, saved, write } = await fixture();
+  const stale = (time: string) => async () => {
+    saved[BACKUP] = time;
+    return Response.json({ ok: false, code: 'scheduleTimingConflict', error: 'stale' }, { status: 409 });
+  };
+  write.mockImplementationOnce(stale('05:00')).mockImplementationOnce(stale('06:00'));
+  edit({ [DIGEST]: '02:17' });
+  save();
+  await screen.findByText(/日程时间已在别处更改/);
+  save();
+  const confirm = () => screen.getByRole('button', { name: '确认并保存' });
+  expect(screen.getByText(/原值为摘要/)).toHaveTextContent(/04:00.*05:00.*02:17/);
+  fireEvent.click(confirm());
+  await waitFor(() => expect(screen.queryByRole('button', { name: '确认并保存' })).toBeNull());
+  expect(requests).toHaveLength(2);
+  save();
+  expect(screen.getByText(/原值为摘要/)).toHaveTextContent(/04:00.*06:00.*02:17/);
+  fireEvent.click(confirm());
+  await waitFor(() => expect(saved[DIGEST]).toBe('02:17'));
+  expect(requests[2].body.expectedTiming).toEqual({ ...INITIAL, [BACKUP]: '06:00' });
+});
+
+it('keeps a newer edit and serializes writes when the drawer and page compete', async () => {
+  const { requests, saved, write } = await fixture();
+  let reply!: () => void;
+  const pending = new Promise<void>(resolve => { reply = resolve; });
+  write.mockImplementationOnce(async settings => {
+    await pending;
+    Object.assign(saved, settings);
+    return Response.json(receipt(settings));
+  });
+  edit({ [DIGEST]: '02:18' });
+  save();
+  await waitFor(() => expect(requests).toHaveLength(1));
+  edit({ [DIGEST]: '02:19' });
+  fireEvent.click(within(card(BACKUP)!).getByRole('button', { name: /详情抽屉/ }));
+  const drawer = await screen.findByRole('complementary');
+  fireEvent.change(drawer.querySelector('input')!, { target: { value: '06:10' } });
+  save();
+  await screen.findByText(/已有日程设置写入/);
+  expect(requests).toHaveLength(1);
+  reply();
+  await screen.findByText(/已保存 1 项/);
+  expect(field(DIGEST)).toHaveValue('02:19');
+  expect(drawer.querySelector('input')).toHaveValue('06:10');
+  expect(saved).toMatchObject({ ...INITIAL, [DIGEST]: '02:18' });
+});
