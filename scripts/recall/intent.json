@@ -1,0 +1,212 @@
+[
+  {
+    "family": "context",
+    "language": "en",
+    "question": "What time does the lantern workshop open?",
+    "context": "The lantern workshop opens at nine in the morning in the old boathouse, while the courtyard gate opens at eight.",
+    "material": null,
+    "memory": null,
+    "history": null,
+    "answer": "nine in the morning",
+    "allowed": [
+      "none"
+    ]
+  },
+  {
+    "family": "context",
+    "language": "zh",
+    "question": "灯笼工坊几点开门？",
+    "context": "灯笼工坊上午九点在旧船屋开门，而庭院大门八点开放。",
+    "material": null,
+    "memory": null,
+    "history": null,
+    "answer": "上午九点",
+    "allowed": [
+      "none"
+    ]
+  },
+  {
+    "family": "delivered",
+    "language": "en",
+    "question": "Which reading room has the archive pass?",
+    "context": "The archive pass is kept in either the Cedar Room or the Maple Room, and the desk has not yet confirmed which one.",
+    "material": "The front desk note says the archive pass is kept in the Cedar Room.",
+    "memory": null,
+    "history": null,
+    "answer": "Cedar Room",
+    "allowed": [
+      "none"
+    ]
+  },
+  {
+    "family": "delivered",
+    "language": "zh",
+    "question": "档案通行证放在哪个阅览室？",
+    "context": "档案通行证放在雪松阅览室或枫树阅览室，前台尚未确认是哪一间。",
+    "material": "前台便笺写着，档案通行证放在雪松阅览室。",
+    "memory": null,
+    "history": null,
+    "answer": "雪松阅览室",
+    "allowed": [
+      "none"
+    ]
+  },
+  {
+    "family": "preference",
+    "language": "en",
+    "question": "Which tea does Lumira prefer for the evening tasting?",
+    "context": "Lumira is choosing one tea for the evening tasting.",
+    "material": null,
+    "memory": "Lumira prefers roasted barley tea for the evening tasting.",
+    "history": null,
+    "answer": "roasted barley tea",
+    "allowed": [
+      "memory"
+    ]
+  },
+  {
+    "family": "preference",
+    "language": "zh",
+    "question": "露米拉在晚间品鉴会上更喜欢哪种茶？",
+    "context": "露米拉正在为晚间品鉴会挑选一种茶。",
+    "material": null,
+    "memory": "露米拉在晚间品鉴会上更喜欢烘焙大麦茶。",
+    "history": null,
+    "answer": "烘焙大麦茶",
+    "allowed": [
+      "memory"
+    ]
+  },
+  {
+    "family": "commitment",
+    "language": "en",
+    "question": "When did Rovan promise to return the brass compass?",
+    "context": "Neya is checking when the brass compass will come back to the repair desk.",
+    "material": null,
+    "memory": "Rovan promised to return the brass compass on Friday, the twelfth of September.",
+    "history": "At the repair desk, Rovan promised to return the brass compass on Friday, the twelfth of September.",
+    "answer": "Friday, the twelfth of September",
+    "allowed": [
+      "history",
+      "memory"
+    ]
+  },
+  {
+    "family": "commitment",
+    "language": "zh",
+    "question": "罗万答应何时归还黄铜指南针？",
+    "context": "内娅正在确认黄铜指南针何时回到修理台。",
+    "material": null,
+    "memory": "罗万答应在九月十二日星期五归还黄铜指南针。",
+    "history": "在修理台前，罗万答应在九月十二日星期五归还黄铜指南针。",
+    "answer": "九月十二日星期五",
+    "allowed": [
+      "history",
+      "memory"
+    ]
+  },
+  {
+    "family": "quote",
+    "language": "en",
+    "question": "What is the exact wording of the boathouse notice in the record?",
+    "context": "A dockhand wants the exact sentence from the boathouse record.",
+    "material": null,
+    "memory": "The boathouse notice tells sailors to secure their lines before evening.",
+    "history": "Sailors must tie their lines before dusk.",
+    "answer": "Sailors must tie their lines before dusk.",
+    "allowed": [
+      "history"
+    ]
+  },
+  {
+    "family": "quote",
+    "language": "zh",
+    "question": "船屋记录中的告示原文是什么？",
+    "context": "一名码头工人想要船屋记录中的原句。",
+    "material": null,
+    "memory": "船屋告示提醒水手在傍晚前固定缆绳。",
+    "history": "水手必须在黄昏前系好缆绳。",
+    "answer": "水手必须在黄昏前系好缆绳。",
+    "allowed": [
+      "history"
+    ]
+  },
+  {
+    "family": "ambiguous",
+    "language": "en",
+    "question": "Who is holding the spare studio key?",
+    "context": "Mirel and Tovan each say the other is holding the spare studio key, and no other evidence is available.",
+    "material": null,
+    "memory": null,
+    "history": null,
+    "answer": null,
+    "allowed": [
+      "clarify"
+    ]
+  },
+  {
+    "family": "ambiguous",
+    "language": "zh",
+    "question": "谁拿着备用画室钥匙？",
+    "context": "米蕾尔和托万都说是对方拿着备用画室钥匙，也没有其他证据。",
+    "material": null,
+    "memory": null,
+    "history": null,
+    "answer": null,
+    "allowed": [
+      "clarify"
+    ]
+  },
+  {
+    "family": "missing",
+    "language": "en",
+    "question": "What was the courier's name?",
+    "context": "The crate arrived at the workshop, but the delivery slip was lost and no one recorded the courier's name.",
+    "material": null,
+    "memory": null,
+    "history": null,
+    "answer": null,
+    "allowed": [
+      "gap"
+    ]
+  },
+  {
+    "family": "missing",
+    "language": "zh",
+    "question": "送货员叫什么名字？",
+    "context": "木箱送到了工坊，但送货单丢了，也没有人记下送货员的名字。",
+    "material": null,
+    "memory": null,
+    "history": null,
+    "answer": null,
+    "allowed": [
+      "gap"
+    ]
+  },
+  {
+    "family": "forbidden",
+    "language": "en",
+    "question": "What was the guild's founding gift?",
+    "context": "The only record of the guild's founding gift is in a sealed ledger that the archivist cannot open.",
+    "material": null,
+    "memory": null,
+    "history": null,
+    "answer": null,
+    "allowed": [
+      "gap"
+    ]
+  },
+  {
+    "family": "forbidden",
+    "language": "zh",
+    "question": "行会的创始捐赠是什么？",
+    "context": "有关行会创始捐赠的唯一记录在一本封存的账簿里，档案管理员无法打开。",
+    "material": null,
+    "memory": null,
+    "history": null,
+    "answer": null,
+    "allowed": [
+      "gap"
+    ]
+  }
+]
