@@ -423,6 +423,24 @@ fn deliver_private_with(
         key,
         target,
     } = job;
+    // The library and ledger read can block. Check the recipient after it.
+    if let AlertTarget::PersonaUndo { id, application } = &target {
+        match crate::persona_suggestions::list(&context, None, Some("applied")) {
+            Ok(page) if page["suggestions"].as_array().is_some_and(|items| {
+                items.iter().any(|item| item["id"] == id.as_str()
+                    && item["applicationId"] == application.as_str()
+                    && item["undoState"] == "eligible")
+            }) => {}
+            Ok(_) => {
+                note(&context, &key, Outcome::Skipped, "persona application is no longer eligible");
+                return false;
+            }
+            Err(_) => {
+                note(&context, &key, Outcome::Failed, "persona undo eligibility unavailable");
+                return false;
+            }
+        }
+    }
     // Recheck the effective administrator before checkpointing or touching OneBot so a
     // stale queued alert cannot reach a previous owner or fail-open on unreadable config.
     let latest = match context.load_config() {
@@ -449,24 +467,7 @@ fn deliver_private_with(
     // The queue admission is durable, but not a send attempt. Persist uncertainty
     // before touching the network, so a crash cannot automatically duplicate a send.
     match &target {
-        AlertTarget::Plain => {}
-        AlertTarget::PersonaUndo { id, application } => {
-            match crate::persona_suggestions::list(&context, None, Some("applied")) {
-                Ok(page) if page["suggestions"].as_array().is_some_and(|items| {
-                    items.iter().any(|item| item["id"] == id.as_str()
-                        && item["applicationId"] == application.as_str()
-                        && item["undoState"] == "eligible")
-                }) => {}
-                Ok(_) => {
-                    note(&context, &key, Outcome::Skipped, "persona application is no longer eligible");
-                    return false;
-                }
-                Err(_) => {
-                    note(&context, &key, Outcome::Failed, "persona undo eligibility unavailable");
-                    return false;
-                }
-            }
-        }
+        AlertTarget::Plain | AlertTarget::PersonaUndo { .. } => {}
         AlertTarget::Gaps(gap_ids) if !gap_ids.is_empty() => {
             match crate::inbound::Journal::open(&context).and_then(|j| j.begin_gap_notice(gap_ids))
             {

@@ -59,6 +59,12 @@ pub(super) fn settle(
     );
     let mut store = ManualDecisions::open(context)?;
     persona::with_library_writer(context, authority, |writer| {
+        let group_blocked = if conversation.starts_with("group:") {
+            let (cfg, _) = persona::authority_config_now(&context.without_read_retries())?;
+            crate::rules::no_group_rewrite_owner_or_persona_enabled(&cfg)
+        } else {
+            false
+        };
         manual::recover(&mut store, writer, None)?;
         if persona::effective_id_in_doc(&writer.doc, conversation).as_deref() != Some(id)
             || writer.doc["personas"][id]["selectionId"] != original["evaluationSelection"]
@@ -89,7 +95,9 @@ pub(super) fn settle(
         let drift_blocked = rules["monthlyDriftPause"] != false && drift >= MONTHLY_DRIFT_CAP;
         let queued = store.commit(|tx| {
             manual::require_current(tx, original, &gate.summary)?;
-            let reason = if drift_blocked {
+            let reason = if group_blocked {
+                Some("group-rewrite-red-line")
+            } else if drift_blocked {
                 Some("monthlyDrift")
             } else {
                 limit(tx, id, per_week, at)?
@@ -122,6 +130,7 @@ pub(super) fn settle(
         if queued {
             return Ok(item);
         }
+        let fingerprint = ledger.edit_fingerprint.clone();
         manual::publish_decision(
             writer,
             &mut store,
@@ -130,6 +139,9 @@ pub(super) fn settle(
             ledger,
             |tx| {
                 manual::require_current(tx, original, &gate.summary)?;
+                if evolution_store::recently_rejected_in_tx(tx, id, &fingerprint)? {
+                    return Err(fail(409, "the same edit was rejected during evaluation"));
+                }
                 if let Some(reason) = limit(tx, id, per_week, at)? {
                     return Err(fail(409, reason));
                 }
@@ -177,13 +189,56 @@ pub(super) fn hand_to_review(
     let _permission = authority()?;
     store.commit(|tx| {
         let mut row = load_suggestion_tx(tx, id)?.ok_or_else(manual::retry)?;
-        if row == *original && row["status"] == "verifying" {
-            row["status"] = json!("pending");
-            row["queueReason"] = json!("interrupted-evaluation");
-            save_suggestion_tx(tx, &row)?;
+        if row != *original || row["status"] != "verifying" {
+            return Err(fail(409, "suggestion evaluation changed"));
         }
+        row["status"] = json!("pending");
+        row["queueReason"] = json!("interrupted-evaluation");
+        save_suggestion_tx(tx, &row)?;
         Ok(row)
     })
+}
+
+pub(super) fn recovery_id(item: &Value) -> Result<Option<String>, Failure> {
+    let evaluating = item["status"] == "verifying" && item.get("publication").is_none();
+    let interrupted =
+        item["status"] == "publishing" && item["publication"]["prior_status"] == "verifying";
+    (evaluating || interrupted)
+        .then(|| evolution_store::decision_digest(item))
+        .transpose()
+}
+
+/// The owner may reconcile the sole outstanding evaluation after restart or
+/// tool revocation. The displayed receipt identifies one exact row. Recovery
+/// never calls the evaluator or performs an activation.
+pub(crate) fn recover_automatic(
+    context: &RuntimeContext,
+    body: &Value,
+    authority: Authority<'_>,
+) -> Result<Value, Failure> {
+    let id = body["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| fail(400, "id is required"))?;
+    let receipt = body["recoveryId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| fail(400, "recoveryId is required"))?;
+    drop(authority()?);
+    let item =
+        find_persona_suggestion(context, id)?.ok_or_else(|| fail(404, "suggestion not found"))?;
+    if item["id"] != id || recovery_id(&item)?.as_deref() != Some(receipt) {
+        return Err(fail(409, "suggestion evaluation changed"));
+    }
+    let result = if item["status"] == "verifying" {
+        hand_to_review(context, &item, authority)?
+    } else {
+        let mut store = ManualDecisions::open(context)?;
+        persona::with_library_writer(context, authority, |writer| {
+            manual::recover(&mut store, writer, Some(&item))?.ok_or_else(manual::retry)
+        })?
+    };
+    Ok(json!({"ok":true, "id":id, "status":result["status"]}))
 }
 
 /// A retry belongs to the admitted call, independently of the sequential ID.

@@ -702,10 +702,7 @@ impl Authority {
             CheckError::Revoked(_) => (403, "tool authority changed".to_owned()),
             CheckError::Unavailable(_) => (503, "tool authority unavailable".to_owned()),
         })?;
-        if !self.profile.allows_configured_tool(None, &cfg, Some(&self.conversation), PERSONA_SUGGEST_EDIT)
-            || (self.conversation.starts_with("group:")
-                && crate::rules::no_group_rewrite_owner_or_persona_enabled(&cfg))
-        {
+        if !self.profile.allows_configured_tool(None, &cfg, Some(&self.conversation), PERSONA_SUGGEST_EDIT) {
             return Err((403, "tool is no longer enabled".to_owned()));
         }
         Ok(gate)

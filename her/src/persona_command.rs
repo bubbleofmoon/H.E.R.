@@ -20,20 +20,27 @@ pub(crate) fn is_persona_command_authorized(cfg: &Value, key: &str, sender: &str
         .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender))
 }
 
+fn private_authority(
+    context: &RuntimeContext, key: &str, sender: &str,
+) -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
+    let scoped = context.without_read_retries();
+    let gate = crate::conversation_state::acquire(&scoped)?;
+    let (latest, mode) = crate::persona::authority_config_now(&scoped)?;
+    if !is_persona_command_authorized(&latest, key, sender) {
+        return Err((403, "administrator changed".to_string()));
+    }
+    if !mode.is_companion() {
+        return Err((403, NOT_APPLICABLE.to_owned()));
+    }
+    Ok(Some(gate))
+}
+
 pub fn handle(context: &RuntimeContext, key: &str, sender: &str, plain: &str) -> Result<(), String> {
     let cfg = context.load_config().map_err(str::to_string)?;
     let administrator = is_persona_command_authorized(&cfg, key, sender);
     // A change commits only while the sender is still the administrator, checked again under the
     // configuration gate (the reply guard below protects only the reply).
-    let authority = || -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
-        let scoped = context.without_read_retries();
-        let gate = crate::conversation_state::acquire(&scoped)?;
-        let (latest, _) = crate::persona::authority_config_now(&scoped)?;
-        if !is_persona_command_authorized(&latest, key, sender) {
-            return Err((403, "administrator changed".to_string()));
-        }
-        Ok(Some(gate))
-    };
+    let authority = || private_authority(context, key, sender);
     let reply = if administrator { execute(context, plain, &authority) } else { REFUSAL.to_string() };
     let ob = crate::chat::onebot_of(context, &cfg)?;
     let guard = || -> Result<(), String> {
@@ -73,6 +80,7 @@ pub(crate) fn execute(context: &RuntimeContext, plain: &str, authority: crate::p
                     let name = res["personaName"].as_str().unwrap_or("");
                     format!("已撤销人设自改建议 {}，人设「{name}」撤销时恢复至 v{restored}。{current}", res["id"].as_str().unwrap_or(""))
                 }
+                Err((403, error)) if error == NOT_APPLICABLE => error,
                 Err((503, _)) => "暂时无法确认撤销结果，请刷新建议列表后重试。".to_owned(),
                 Err((_, error)) => format!("撤销人设自改建议失败：{error}"),
             };
@@ -105,6 +113,7 @@ pub(crate) fn execute(context: &RuntimeContext, plain: &str, authority: crate::p
     };
     let result = match crate::persona::assign(context, &body, authority) {
         Ok(result) => result,
+        Err((403, error)) if error == NOT_APPLICABLE => return error,
         Err((_, error)) => return format!("人设切换失败：{error}"),
     };
     let done = if body.get("default").is_some() {
@@ -155,7 +164,12 @@ mod tests {
         let before = std::fs::read(root.join("data/personas.json")).unwrap();
         assert_eq!(super::execute(&context, "/persona off group:1", &moved), "人设切换失败：administrator changed");
         assert_eq!(std::fs::read(root.join("data/personas.json")).unwrap(), before);
-        std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
+        let closing = || {
+            std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
+            super::private_authority(&context, "private:1", "1")
+        };
+        assert_eq!(super::execute(&context, "/persona off group:1", &closing), super::NOT_APPLICABLE);
+        assert_eq!(std::fs::read(root.join("data/personas.json")).unwrap(), before);
         let before = std::fs::read(root.join("data/personas.json")).unwrap();
         assert_eq!(super::execute(&context, "/persona", open), super::NOT_APPLICABLE);
         assert_eq!(super::execute(&context, "/persona 会计", open), super::NOT_APPLICABLE);

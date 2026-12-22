@@ -313,3 +313,224 @@ fn explicit_reselection_ends_the_original_evaluation_even_at_the_same_version() 
     );
     assert_eq!(replay(&fix)["status"], "pending");
 }
+
+#[test]
+fn owner_recovers_the_only_interrupted_application_without_a_new_tool_or_evaluation() {
+    for accepted in [false, true] {
+        let (fix, item, base) = setup("owner-standalone");
+        let ctx = &fix.context;
+        if accepted {
+            let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER test_stop BEFORE UPDATE ON persona_suggestions
+                WHEN NEW.status='applied' BEGIN SELECT RAISE(ABORT,'test stop'); END;",
+            )
+            .unwrap();
+            let mut gate = passed_gate(&item);
+            gate.summary.narrowed = true;
+            assert_eq!(
+                automatic::settle(ctx, &item, &base, gate, &open_authority)
+                    .unwrap_err()
+                    .0,
+                503
+            );
+            db.execute_batch("DROP TRIGGER test_stop").unwrap();
+        } else {
+            assert_eq!(
+                automatic::settle(ctx, &item, &base, passed_gate(&item), &|| Err(fail(
+                    403, "rotated"
+                )))
+                .unwrap_err()
+                .0,
+                403
+            );
+        }
+        let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+        let caller = crate::console_front::AdminCaller::new(&reopened);
+        let read = || {
+            let (status, _, body) = crate::console_persona::route(
+                caller,
+                "GET",
+                "/api/personas/suggestions",
+                &Default::default(),
+                "",
+            );
+            assert_eq!(status, 200, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()
+        };
+        let post = |receipt: &str| {
+            let body = json!({"id":"ps1","recoveryId":receipt});
+            crate::console_persona::route(
+                caller,
+                "POST",
+                "/api/personas/suggestions/recover",
+                &Default::default(),
+                &body.to_string(),
+            )
+            .0
+        };
+        let row = &read()["suggestions"][0];
+        assert!(row.get("publication").is_none());
+        assert_eq!(row["status"], "verifying");
+        let receipt = row["recoveryId"]
+            .as_str()
+            .expect("offer explicit reconciliation");
+        assert_eq!(post("stale"), 409);
+        let before = persona::load(&reopened).unwrap();
+        assert_eq!(post(receipt), 200);
+        assert_eq!(post(receipt), 409);
+        assert_eq!(persona::load(&reopened).unwrap(), before);
+        let page = read();
+        let after = &page["suggestions"][0];
+        assert!(after.get("recoveryId").is_none());
+        assert_eq!(manual_outcomes(&reopened).len(), usize::from(accepted));
+        if accepted {
+            assert_eq!(page["personas"][0]["weeklyUsed"], 1);
+            assert_eq!(after["undoState"], "eligible");
+            assert_eq!(after["applicationOrigin"], "narrowed");
+            undo_from_body(&reopened, after, &open_authority).unwrap();
+            assert_eq!(manual_outcomes(&reopened).len(), 2);
+        } else {
+            assert_eq!(after["status"], "pending");
+            assert!(
+                automatic::settle(ctx, &item, &base, passed_gate(&item), &open_authority).is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn automatic_reservation_preserves_a_sibling_rejection_during_evaluation() {
+    let (fix, mut item, base) = setup("competing-rejection");
+    let ctx = &fix.context;
+    item["editFingerprint"] = json!("same-edit");
+    let pending = mutate_persona_suggestions(ctx, |tx| {
+        save_suggestion_tx(tx, &item)?;
+        let mut sibling = item.clone();
+        sibling["status"] = json!("pending");
+        sibling
+            .as_object_mut()
+            .unwrap()
+            .remove("applicationRequest");
+        insert_new_suggestion_tx(tx, sibling)
+    })
+    .unwrap();
+    let gate = passed_gate(&item);
+    reject(ctx, &json!({"id":pending["id"]}), &open_authority).unwrap();
+    assert!(crate::evolution_ledger::is_recently_rejected(ctx, "p1", "same-edit").unwrap());
+    assert_eq!(
+        automatic::settle(ctx, &item, &base, gate, &open_authority)
+            .unwrap_err()
+            .0,
+        409
+    );
+    assert!(crate::evolution_ledger::is_recently_rejected(ctx, "p1", "same-edit").unwrap());
+    assert_eq!(
+        persona::load(ctx).unwrap()["personas"]["p1"]["activeVersion"],
+        2
+    );
+}
+
+#[test]
+fn automatic_group_policy_change_keeps_the_verified_proposal_for_manual_review() {
+    let (fix, mut item, base) = setup("group-policy");
+    let ctx = &fix.context;
+    item["conversation"] = json!("group:420042");
+    mutate_persona_suggestions(ctx, |tx| save_suggestion_tx(tx, &item)).unwrap();
+    let result = automatic::settle(ctx, &item, &base, passed_gate(&item), &open_authority).unwrap();
+    assert_eq!(result["status"], "pending");
+    assert_eq!(result["queueReason"], "group-rewrite-red-line");
+    assert_eq!(
+        persona::load(ctx).unwrap()["personas"]["p1"]["activeVersion"],
+        2
+    );
+    assert!(manual_outcomes(ctx).is_empty());
+}
+
+fn recover_request(ctx: &RuntimeContext, receipt: &str) -> u16 {
+    crate::console_persona::route(
+        crate::console_front::AdminCaller::new(ctx),
+        "POST",
+        "/api/personas/suggestions/recover",
+        &Default::default(),
+        &serde_json::json!({"id": "ps1", "recoveryId": receipt}).to_string(),
+    )
+    .0
+}
+
+fn browser_recovery_context(context: &mut RuntimeContext) {
+    use crate::console_auth;
+    let token = context.effective_console_token(&context.load_config().unwrap());
+    let id = [72; 32];
+    let port = 3999;
+    let last = crate::parity_clock::now_ms();
+    console_auth::seed_browser_session(context, port, &token, id, last).unwrap();
+    let token_digest = console_auth::credential_digest(&token);
+    let session = console_auth::admit_browser(
+        context,
+        &console_auth::canonical_origin(port),
+        Some(token_digest),
+        &[id],
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    context.console_authority = Some(console_auth::ConsoleAuthority::Browser {
+        token_digest,
+        grant: session.proof,
+    });
+}
+
+#[test]
+fn automatic_recovery_browser_contention_does_not_hold_social_gate() {
+    use crate::runtime::RuntimeArea;
+    use std::{cell::Cell, rc::Rc};
+
+    let (fix, item, _) = setup("browser-wait");
+    let mut ctx = fix.context.clone();
+    browser_recovery_context(&mut ctx);
+    let receipt = crate::evolution_store::decision_digest(&item).unwrap();
+
+    let blocker = ctx
+        .open_locked_file(RuntimeArea::Data, "locks/settings-store.lock")
+        .unwrap();
+    let probe = ctx.clone();
+    let contended = Rc::new(Cell::new(false));
+    let seen = contended.clone();
+    crate::runtime::ON_SETTINGS_CONTENTION.set(Some(Box::new(move || {
+        seen.set(true);
+        drop(
+            probe
+                .open_locked_file(RuntimeArea::Data, "locks/social-v2.lock")
+                .unwrap(),
+        );
+        drop(blocker);
+    })));
+
+    let status = recover_request(&ctx, &receipt);
+    drop(crate::runtime::ON_SETTINGS_CONTENTION.take());
+    assert_eq!(status, 200);
+    assert!(contended.get());
+}
+
+#[test]
+fn automatic_recovery_logout_rejects_stale_browser_session_without_modifying_suggestion() {
+    let (fix, item, _) = setup("browser-logout");
+    let mut ctx = fix.context.clone();
+
+    browser_recovery_context(&mut ctx);
+    let receipt = crate::evolution_store::decision_digest(&item).unwrap();
+    let original = find_persona_suggestion(&fix.context, "ps1")
+        .unwrap()
+        .unwrap();
+
+    crate::console_auth::auth_logout(&fix.context, ctx.console_authority.as_ref()).unwrap();
+
+    assert_eq!(recover_request(&ctx, &receipt), 401);
+    assert_eq!(
+        find_persona_suggestion(&fix.context, "ps1")
+            .unwrap()
+            .unwrap(),
+        original
+    );
+}

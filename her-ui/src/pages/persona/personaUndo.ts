@@ -40,6 +40,7 @@ function history(restored: number, current: unknown) {
 
 export function undoNotice(item: PersonaSuggestion, failedRead: boolean) {
   if (item.status === 'reverted' && item.resolvedBy === 'faithfulness') return null;
+  if (item.status === 'reverted' && item.undoState === 'unknown' && item.undoReason) return item.undoReason;
   if (item.undoState === 'settled' && isVersion(item.restoredVersion)) {
     return history(item.restoredVersion, failedRead ? undefined : item.currentVersion);
   }

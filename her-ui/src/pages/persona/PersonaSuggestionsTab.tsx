@@ -9,6 +9,7 @@ import {
   PersonaEditMode,
   PersonaSuggestion,
   PersonaSuggestionSummary,
+  recoverPersonaSuggestion,
   rejectPersonaSuggestion,
   undoPersonaSuggestion,
   updatePersonaAutoRules,
@@ -320,6 +321,44 @@ export const PersonaSuggestionsTab: React.FC = () => {
     });
   };
 
+  const handleRecovery = (item: PersonaSuggestion) => {
+    const recoveryId = item.recoveryId;
+    if (item.status !== 'verifying' || !recoveryId || loadError || publishing.current) return;
+    const view = revision.current;
+    const session = getSessionRevision();
+    const current = () => view === revision.current && session === getSessionRevision();
+    openConfirm({
+      title: '核对自动应用？',
+      description: `核对「${item.personaName}」的写入凭据。若尚未应用，将终止本次校验并转入人工审核。不会重复应用。`,
+      confirmLabel: '确认核对',
+      onConfirm: async () => {
+        if (publishing.current || !current()) return;
+        publishing.current = true;
+        setUndoBusy(true);
+        setOutcome('');
+        try {
+          let message = '自动应用结果未确认，请检查最新记录。';
+          try {
+            const result = await recoverPersonaSuggestion(item.id, recoveryId);
+            if (result.ok && result.id === item.id) {
+              if (result.status === 'applied') message = '已核实自动应用。';
+              if (result.status === 'pending') message = '已转入人工审核。';
+            }
+          } catch (error) {
+            message = error instanceof Error ? `核对未确认，${error.message}` : message;
+          }
+          if (!current()) return;
+          const refreshed = await loadData();
+          if (refreshed === null || session !== getSessionRevision()) return;
+          setOutcome(refreshed ? message : message + '刷新失败，当前状态未知。');
+        } finally {
+          publishing.current = false;
+          setUndoBusy(false);
+        }
+      },
+    });
+  };
+
   const handleUndo = (item: PersonaSuggestion) => {
     const action = undoAction(item);
     if (!action || loadError || publishing.current) return;
@@ -419,6 +458,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
                   id="suggestion-status-filter"
                   aria-label="按状态筛选"
                   controlSize="sm"
+                  disabled={loading}
                   value={statusFilter}
                   onChange={(e) => changeSelection(() => setStatusFilter(e.target.value))}
                 >
@@ -635,7 +675,9 @@ export const PersonaSuggestionsTab: React.FC = () => {
             {filteredSuggestions.map((item) => {
               const statusMeta = item.status === 'reverted' && item.resolvedBy === 'faithfulness'
                 ? { label: '校验未通过，已回滚', tone: 'warn' as const }
-                : STATUS_META[item.status] ?? {
+                : item.status === 'reverted' && item.undoState === 'unknown'
+                  ? { label: '撤销未核实', tone: 'warn' as const }
+                  : STATUS_META[item.status] ?? {
                 label: item.status,
                 tone: 'neutral' as BadgeTone,
               };
@@ -682,6 +724,16 @@ export const PersonaSuggestionsTab: React.FC = () => {
                             <span>拒绝</span>
                           </Button>
                         </>
+                      )}
+                      {!loadError && item.status === 'verifying' && item.recoveryId && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={undoBusy || savingRules}
+                          onClick={() => handleRecovery(item)}
+                        >
+                          核对自动应用
+                        </Button>
                       )}
                       {action && (
                         <Button

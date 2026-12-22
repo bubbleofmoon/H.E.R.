@@ -74,7 +74,11 @@ pub(super) fn eligible(tx: &Transaction<'_>, doc: &Value, item: &Value) -> Resul
 /// the original application even when its library replacement is already visible.
 pub(super) fn describe(tx: &Transaction<'_>, doc: &Value, item: &mut Value) -> Result<(), Failure> {
     let publishing = item["status"] == "publishing";
+    let recovery = super::automatic::recovery_id(item)?;
     manual::display_pending(item);
+    if let Some(receipt) = recovery {
+        item["recoveryId"] = json!(receipt);
+    }
     let (state, reason) = match item["status"].as_str() {
         Some("applied" | "approved") if publishing => ("uncertain", None),
         Some("applied" | "approved") => match eligible(tx, doc, item) {

@@ -31,6 +31,7 @@ export interface PersonaSuggestion {
   status: PersonaSuggestionStatus | string;
   createdAt: number;
   applicationId?: string;
+  recoveryId?: string;
   applicationOrigin?: 'manual' | 'auto' | 'narrowed';
   undoState?: 'eligible' | 'unavailable' | 'uncertain' | 'settled' | 'unknown';
   undoReason?: string;
@@ -142,6 +143,13 @@ export async function rejectPersonaSuggestion(
       id,
       ...(reason?.trim() ? { reason: reason.trim() } : {}),
     },
+  });
+}
+
+export async function recoverPersonaSuggestion(id: string, recoveryId: string) {
+  return apiRequest<{ ok: true; id: string; status: 'pending' | 'applied' }>('/api/personas/suggestions/recover', {
+    method: 'POST',
+    body: { id, recoveryId },
   });
 }
 

@@ -927,7 +927,7 @@ pub(crate) fn ensure_imported_at_root(root: &Path) -> Result<bool, Failure> {
                     )
                     .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
                 }
-                prune_suggestions_in_tx(&tx)?;
+                prune_suggestions_in_tx(&tx, None)?;
                 meta_set(&tx, &meta_k, "1")?;
             }
             migrated_paths.push(path);
@@ -1295,17 +1295,21 @@ pub(crate) fn is_recently_rejected(
     with_read_at_root(
         context.runtime_root(),
         || false,
-        |conn| {
-            let exists: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM ledger_recent_rejections WHERE target_id=?1 AND edit_fingerprint=?2)",
-                    params![target_id, edit_fingerprint],
-                    |r| r.get(0),
-                )
-                .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-            Ok(exists)
-        },
+        |conn| recently_rejected_in_tx(conn, target_id, edit_fingerprint),
     )
+}
+
+pub(crate) fn recently_rejected_in_tx(
+    conn: &Connection,
+    target_id: &str,
+    edit_fingerprint: &str,
+) -> Result<bool, Failure> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ledger_recent_rejections WHERE target_id=?1 AND edit_fingerprint=?2)",
+        params![target_id, edit_fingerprint],
+        |r| r.get(0),
+    )
+    .map_err(|e| db_err(503, STORAGE_ERROR, e))
 }
 
 pub(crate) fn accepted_rounds_count(context: &RuntimeContext, target_id: &str) -> usize {
@@ -1998,39 +2002,48 @@ fn upsert_suggestion_value_in_tx(
     }
 }
 
-fn prune_suggestions_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
-    loop {
-        let count: i64 = tx
-            .query_row("SELECT COUNT(*) FROM persona_suggestions", [], |r| r.get(0))
-            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-        if count <= SUGGESTIONS_MAX as i64 {
-            break;
+fn prune_suggestions_in_tx(tx: &Transaction<'_>, library: Option<&Value>) -> Result<(), Failure> {
+    let count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM persona_suggestions", [], |r| r.get(0))
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    let excess = count - SUGGESTIONS_MAX as i64;
+    if excess <= 0 {
+        return Ok(());
+    }
+    // Never retire an evaluation, an unresolved reservation or an unexpired
+    // charge. A later selection clears suggestionActivation, even if the same
+    // version is selected again. Legacy import has no locked library snapshot.
+    let active = library.map(|doc| {
+        let mut versions = serde_json::Map::new();
+        if let Some(personas) = doc["personas"].as_object() {
+            for (id, entry) in personas {
+                if entry["suggestionActivation"].is_string() {
+                    versions.insert(id.clone(), entry["activeVersion"].clone());
+                }
+            }
         }
-        // Preserve unresolved reservations, the most recent uninterrupted
-        // activation for each Persona and every charge in this week's window.
-        let cutoff = crate::parity_clock::now_ms() as i64 - crate::persona_suggestions::WEEK_MS;
-        let seq: i64 = tx.query_row(
-            "SELECT s.seq FROM persona_suggestions AS s
-             WHERE s.status != 'publishing' AND s.seq != (SELECT MAX(seq) FROM persona_suggestions)
+        Value::Object(versions).to_string()
+    });
+    let cutoff = crate::parity_clock::now_ms() as i64 - crate::persona_suggestions::WEEK_MS;
+    let deleted = tx.execute(
+        "DELETE FROM persona_suggestions WHERE seq IN (
+             SELECT s.seq FROM persona_suggestions AS s
+             WHERE s.status NOT IN ('publishing','verifying')
+               AND s.seq != (SELECT MAX(seq) FROM persona_suggestions)
                AND (s.mode='auto' AND COALESCE(json_extract(s.payload_json,'$.resolvedAt'),s.created_at_ms)>=?1
                         AND (s.status='applied' OR (s.status='reverted'
                              AND json_extract(s.payload_json,'$.applicationOrigin') IN ('auto','narrowed')))) IS NOT TRUE
                AND (s.status IN ('applied','approved') AND json_type(s.payload_json,'$.applicationId')='text'
-                        AND NOT EXISTS(SELECT 1 FROM persona_suggestions AS newer
-                            WHERE newer.persona_id=s.persona_id
-                              AND newer.status IN ('applied','approved','reverted')
-                              AND json_type(newer.payload_json,'$.applicationId')='text'
-                              AND json_extract(newer.payload_json,'$.appliedVersion') >
-                                  json_extract(s.payload_json,'$.appliedVersion'))) IS NOT TRUE
+                        AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(?2) AS active
+                            WHERE active.key=s.persona_id
+                              AND active.value=json_extract(s.payload_json,'$.appliedVersion')))) IS NOT TRUE
              ORDER BY (json_type(s.payload_json,'$.applicationId')='text'
                        AND s.status IN ('applied','approved','reverted')) IS TRUE,
-                      (s.status = 'pending'), s.seq LIMIT 1",
-            [cutoff],
-            |r| r.get(0),
-        ).optional().map_err(|e| db_err(503, STORAGE_ERROR, e))?
-            .ok_or_else(|| fail(409, "suggestion history is fully reserved"))?;
-        tx.execute("DELETE FROM persona_suggestions WHERE seq=?1", [seq])
-            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+                      (s.status = 'pending'), s.seq LIMIT ?3)",
+        params![cutoff, active, excess],
+    ).map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    if deleted != excess as usize {
+        return Err(fail(409, "suggestion history is fully reserved"));
     }
     Ok(())
 }
@@ -2351,11 +2364,33 @@ pub(crate) fn publishing_suggestion_tx(tx: &Transaction<'_>) -> Result<Option<Va
     Ok(Some(item))
 }
 
+/// Prepare the database before taking any application lock. Only a pinned
+/// library can distinguish a live Undo from a deleted or superseded Persona.
+pub(crate) fn mutate_suggestion_queue<T>(
+    context: &RuntimeContext,
+    authority: crate::persona::Authority<'_>,
+    change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    ensure_imported_at_root(context.runtime_root())?;
+    let conn = open_write_raw(context.runtime_root())?;
+    conn.busy_timeout(Duration::ZERO)
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    let mut store = ManualDecisions(conn);
+    crate::persona::with_library_writer(context, authority, |writer| {
+        store.commit(|tx| {
+            let result = change(tx)?;
+            prune_suggestions_in_tx(tx, Some(&writer.doc))?;
+            Ok(result)
+        })
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn mutate_persona_suggestions<T>(
     context: &RuntimeContext,
     f: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    with_write_tx_at_root(context.runtime_root(), f)
+    mutate_suggestion_queue(context, &crate::persona::no_authority, f)
 }
 
 pub(crate) fn require_new_application_tx(tx: &Transaction<'_>, key: &str) -> Result<(), Failure> {
@@ -2383,7 +2418,6 @@ pub(crate) fn insert_new_suggestion_tx(
     if upsert_suggestion_value_in_tx(tx, &suggestion, false)? != 1 {
         return Err(fail(503, DAMAGED_ERROR));
     }
-    prune_suggestions_in_tx(tx)?;
     Ok(suggestion)
 }
 

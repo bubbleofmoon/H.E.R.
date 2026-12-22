@@ -27,15 +27,19 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function mount(suggestions: object[] = [suggestion]) {
+async function mount(suggestions: object[] = [suggestion], first?: Promise<Response>) {
   window.history.replaceState(null, '', '/persona');
   const list = vi.fn(async () => Response.json({
     ok: true, autoPaused: {}, suggestions, personas: [persona, { ...persona, id: 'p2', name: '同伴' }],
   }));
   const undo = vi.fn<(body: unknown) => Promise<Response>>(async () => Response.json(receipt));
+  if (first) list.mockReturnValueOnce(first);
+  const recover = vi.fn<(body: unknown) => Promise<Response>>(async () =>
+    Response.json({ ok: true, id: 's1', status: 'applied' }));
   vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
     if (input === '/api/personas/suggestions') return list();
     if (input === '/api/personas/suggestions/undo') return undo(JSON.parse(String(init?.body)));
+    if (input === '/api/personas/suggestions/recover') return recover(JSON.parse(String(init?.body)));
     return Response.json({
       ok: true, passwordSet: true, authenticated: true, authKind: 'browser',
       settings: [], conversations: [], pending: [], state: 'ready',
@@ -43,7 +47,7 @@ async function mount(suggestions: object[] = [suggestion]) {
   }));
   render(<ConsoleProvider><PersonaSuggestionsTab /><ConfirmModal /></ConsoleProvider>);
   await screen.findByText('夜聊');
-  return { list, undo };
+  return { list, undo, recover };
 }
 
 function confirm(label = '撤销') {
@@ -236,4 +240,57 @@ it('shows unknown versions in selector and active badge and keeps failed check r
   fireEvent.change(screen.getByLabelText('按状态筛选'), { target: { value: 'reverted' } });
   expect(screen.getByText('检查回退')).toBeVisible();
   expect(screen.queryByText(/撤销资格未知/)).not.toBeInTheDocument();
+});
+
+it('does not lose the first list when a status change would cancel the only request', async () => {
+  const first = deferred();
+  const ready = mount([suggestion], first.promise);
+  const filter = await screen.findByLabelText('按状态筛选');
+  expect(filter).toBeDisabled();
+  await act(async () => first.resolve(Response.json({ ok: true, suggestions: [suggestion], personas: [persona] })));
+  await ready;
+  expect(filter).toBeEnabled();
+});
+
+it('does not claim a reversal when the ledger does not confirm it', async () => {
+  await mount([{ ...settled, resolvedBy: 'undo', undoState: 'unknown', undoReason: '撤销记录与账本不一致' }]);
+  expect(screen.getByText('撤销未核实')).toBeVisible();
+  expect(screen.getByText(/撤销记录与账本不一致/)).toBeVisible();
+  expect(screen.queryByText('已撤销')).not.toBeInTheDocument();
+});
+
+const interrupted = {
+  ...suggestion, status: 'verifying', mode: 'auto', recoveryId: 'digest-1',
+  applicationId: undefined, applicationOrigin: undefined, undoState: undefined,
+};
+
+it('recovers the exact automatic decision once and offers Undo only on a verified refresh', async () => {
+  const { list, recover } = await mount([interrupted, { ...interrupted, id: 's2', recoveryId: '', proposedText: '旧建议' }]);
+  const limit = screen.getByLabelText('每周自动次数上限');
+  fireEvent.change(limit, { target: { value: '8' } });
+  const held = deferred();
+  recover.mockReturnValueOnce(held.promise);
+  const after = { ...suggestion, status: 'applied', applicationOrigin: 'narrowed' };
+  list.mockResolvedValueOnce(Response.json({ ok: true, suggestions: [after], personas: [persona] }));
+  fireEvent.click(screen.getByRole('button', { name: '核对自动应用' }));
+  expect(screen.getByRole('dialog')).toHaveTextContent(/小汐.*人工审核/);
+  expect(screen.queryByRole('button', { name: '撤销' })).not.toBeInTheDocument();
+  const button = screen.getByRole('button', { name: '确认核对' });
+  fireEvent.click(button);
+  fireEvent.click(button);
+  await act(async () => held.resolve(Response.json({ ok: true, id: 's1', status: 'applied' })));
+  expect(await screen.findByRole('button', { name: '撤销' })).toBeVisible();
+  expect(recover).toHaveBeenCalledTimes(1);
+  expect(recover).toHaveBeenCalledWith({ id: 's1', recoveryId: 'digest-1' });
+  expect(screen.getByText(/已核实自动应用/)).toBeVisible();
+  expect(limit).toHaveValue(8);
+});
+
+it('withholds automatic Undo after recovery when the new list is unreadable', async () => {
+  const { list } = await mount([interrupted]);
+  list.mockRejectedValueOnce(new Error('offline'));
+  fireEvent.click(screen.getByRole('button', { name: '核对自动应用' }));
+  fireEvent.click(screen.getByRole('button', { name: '确认核对' }));
+  await screen.findByText(/已核实自动应用.*刷新失败/);
+  expect(screen.queryByRole('button', { name: '撤销' })).not.toBeInTheDocument();
 });

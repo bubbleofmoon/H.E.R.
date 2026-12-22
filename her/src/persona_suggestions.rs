@@ -3,6 +3,9 @@
 //! limits, owner notices, and one-step undo (`docs/agents/prompts-modes.md`, Ticket #31 / #553).
 
 mod automatic;
+pub(crate) use automatic::recover_automatic;
+#[cfg(test)]
+use crate::evolution_store::mutate_persona_suggestions;
 mod manual;
 mod undo;
 
@@ -10,7 +13,7 @@ use crate::conversation_state::ConversationState;
 use crate::evolution_store::{
     clear_persona_auto_paused_tx, find_persona_suggestion, insert_ledger_entry_in_tx,
     insert_new_suggestion_tx, is_persona_auto_paused_tx, load_persona_suggestions_doc,
-    load_suggestion_tx, mutate_persona_suggestions, save_suggestion_tx,
+    load_suggestion_tx, mutate_suggestion_queue, save_suggestion_tx,
     set_persona_auto_paused_tx, weekly_auto_applied_count_tx,
 };
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
@@ -1075,7 +1078,7 @@ pub(crate) fn submit_from_tool_with_route(
     // Bounded rejection-window deduplication via evolution_ledger::is_recently_rejected:
     // reject verbatim retries before running expensive checker/faithfulness checks or mutating versions.
     if crate::evolution_ledger::is_recently_rejected(context, &persona_id, &edit_fingerprint)
-        .unwrap_or(false)
+        .map_err(|(_, e)| e)?
     {
         return Ok(json!({
             "ok": true,
@@ -1149,7 +1152,7 @@ pub(crate) fn submit_from_tool_with_route(
     let group_rewrite_blocked = conversation.starts_with("group:")
         && crate::rules::no_group_rewrite_owner_or_persona_enabled(cfg);
     if edit_mode != "auto" || !part_allowed_for_auto || group_rewrite_blocked {
-        let saved = mutate_persona_suggestions(context, |tx| {
+        let saved = mutate_suggestion_queue(context, authority, |tx| {
             base_record["status"] = json!("pending");
             base_record["queueReason"] = json!(if group_rewrite_blocked {
                 "group-rewrite-red-line"
@@ -1182,7 +1185,7 @@ pub(crate) fn submit_from_tool_with_route(
         PauseHit { reason: &'static str, detail: String },
     }
 
-    let gate_decision = mutate_persona_suggestions(context, |tx| {
+    let gate_decision = mutate_suggestion_queue(context, authority, |tx| {
         if is_persona_auto_paused_tx(tx, &persona_id)? {
             base_record["status"] = json!("pending");
             base_record["queueReason"] = json!("auto-paused");
@@ -1311,7 +1314,7 @@ pub(crate) fn submit_from_tool_with_route(
         Ok(res) => res,
         Err(_) => {
             // Checker unavailable: NEVER self-approve; fall back to manual queue.
-            let saved = mutate_persona_suggestions(context, |tx| {
+            let saved = mutate_suggestion_queue(context, authority, |tx| {
                 base_record["status"] = json!("pending");
                 base_record["queueReason"] = json!("checker-unavailable");
                 insert_new_suggestion_tx(tx, base_record)
@@ -1329,7 +1332,7 @@ pub(crate) fn submit_from_tool_with_route(
 
     let Some((approved, checker_reason)) = parse_checker_json(&checker_text) else {
         // Malformed checker output: NEVER self-approve; fall back to manual queue.
-        let saved = mutate_persona_suggestions(context, |tx| {
+        let saved = mutate_suggestion_queue(context, authority, |tx| {
             base_record["status"] = json!("pending");
             base_record["queueReason"] = json!("checker-invalid-output");
             insert_new_suggestion_tx(tx, base_record)
@@ -1395,7 +1398,7 @@ pub(crate) fn submit_from_tool_with_route(
     });
 
     if !effective_approved {
-        let saved = mutate_persona_suggestions(context, |tx| {
+        let saved = mutate_suggestion_queue(context, authority, |tx| {
             base_record["status"] = json!("rejected");
             base_record["resolvedAt"] = json!(now());
             base_record["resolvedBy"] = json!("checker");
@@ -1426,7 +1429,7 @@ pub(crate) fn submit_from_tool_with_route(
     }
 
     // Keep the complete pre-evaluation proposal for the deciding transaction.
-    let original = mutate_persona_suggestions(context, |tx| {
+    let original = mutate_suggestion_queue(context, authority, |tx| {
         if let Some(key) = request_key {
             crate::evolution_store::require_new_application_tx(tx, key)?;
             base_record["applicationRequest"] = json!(key);
@@ -1527,7 +1530,7 @@ pub(crate) fn submit_from_tool_with_route(
             ) {
                 Ok(created) => created,
                 Err((_, err)) => {
-                    if let Err((_, store_err)) = mutate_persona_suggestions(context, |tx| {
+                    if let Err((_, store_err)) = mutate_suggestion_queue(context, authority, |tx| {
                         if let Some(mut item) = load_suggestion_tx(tx, &suggestion_id)? {
                             if item != original { return Err(fail(409, "suggestion changed")); }
                             item["status"] = json!("rejected");
@@ -1590,7 +1593,7 @@ fn settle_failed_faithfulness(
                 obj.insert("candidateVersion".to_string(), json!(candidate_version));
                 obj.insert("revertedTo".to_string(), json!(base_version));
             }
-            let store_res = mutate_persona_suggestions(context, |tx| {
+            let store_res = mutate_suggestion_queue(context, authority, |tx| {
                 let Some(mut item) = load_suggestion_tx(tx, suggestion_id)? else {
                     return Ok(());
                 };
@@ -1650,7 +1653,7 @@ fn settle_failed_faithfulness(
             }))
         }
         Err((_, revert_err)) => {
-            let store_res = mutate_persona_suggestions(context, |tx| {
+            let store_res = mutate_suggestion_queue(context, authority, |tx| {
                 if let Some(mut item) = load_suggestion_tx(tx, suggestion_id)? {
                     if item["status"] != "verifying" { return Err(fail(409, "suggestion changed")); }
                     item["status"] = json!("revert-failed");
@@ -1913,7 +1916,7 @@ pub(crate) fn update_auto_rules(
     let resume = body["resume"].as_bool() == Some(true);
 
     let auto_paused = if resume {
-        mutate_persona_suggestions(context, |tx| {
+        mutate_suggestion_queue(context, authority, |tx| {
             clear_persona_auto_paused_tx(tx, &id)?;
             Ok(Value::Null)
         })?

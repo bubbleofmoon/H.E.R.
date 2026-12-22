@@ -561,6 +561,55 @@ fn full_reversal_history_retains_the_next_unrelated_ledger_outcome() {
 }
 
 #[test]
+fn retention_retires_deleted_personas_but_preserves_in_flight_evaluation() {
+    let fix = approved_manual("retire-deleted");
+    let ctx = &fix.context;
+    let current = find_persona_suggestion(ctx, "ps1").unwrap().unwrap();
+    // These approvals are retired. The owner deleted every library entry
+    // except p1 and reclaiming a slot must keep p1's activation available.
+    mutate_persona_suggestions(ctx, |tx| {
+        for index in 0..199 {
+            let mut deleted = current.clone();
+            deleted["personaId"] = json!(format!("deleted-{index}"));
+            deleted["applicationId"] = json!(format!("activation-retired-{index}"));
+            insert_new_suggestion_tx(tx, deleted)?;
+        }
+        insert_new_suggestion_tx(tx, json!({"personaId":"p1","status":"pending"}))
+    })
+    .unwrap();
+    assert_eq!(
+        list(ctx, Some("p1"), Some("approved")).unwrap()["suggestions"][0]["undoState"],
+        "eligible"
+    );
+    assert_eq!(
+        load(ctx).unwrap()["suggestions"].as_array().unwrap().len(),
+        200
+    );
+}
+
+#[test]
+fn retention_never_evicts_the_in_flight_evaluator_to_admit_another_pending_row() {
+    let fix = Fixture::new("retire-verifying");
+    let ctx = &fix.context;
+    let live = mutate_persona_suggestions(ctx, |tx| {
+        for _ in 0..199 {
+            insert_new_suggestion_tx(tx, json!({"personaId":"p1","status":"pending"}))?;
+        }
+        let live = insert_new_suggestion_tx(
+            tx,
+            json!({
+                "personaId":"p1","status":"verifying","applicationRequest":"fixture"
+            }),
+        )?;
+        insert_new_suggestion_tx(tx, json!({"personaId":"p2","status":"pending"}))?;
+        Ok(live)
+    })
+    .unwrap();
+    let id = live["id"].as_str().unwrap();
+    assert_eq!(find_persona_suggestion(ctx, id).unwrap(), Some(live));
+}
+
+#[test]
 fn retention_preserves_latest_active_and_weekly_charges_among_retired_proofs() {
     let fix = approved_manual("full-undo-window");
     let ctx = &fix.context;

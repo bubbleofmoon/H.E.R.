@@ -1136,6 +1136,10 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
     );
     let (_, item_after_undo) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
     assert_eq!(item_after_undo["persona"]["activeVersion"], base_ver);
+    let (_, after_undo) = rig.console("GET", "/api/personas/suggestions", None);
+    let summary = after_undo["personas"].as_array().unwrap().iter()
+        .find(|s| s["id"] == p1).expect("persona after Undo");
+    assert_eq!(summary["weeklyUsed"], 1);
 
     // 3. Failing faithfulness check reverts candidate version and alerts owner
     // Disable monthlyDriftPause temporarily so this candidate reaches faithfulness rather than tripping the 15% drift cap first.
@@ -1179,19 +1183,19 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         "activeVersion must remain reverted to fail_base_ver"
     );
 
-    // 4. Weekly limit (perWeek=1) & unavailable checker fallback
-    let (_, rules_w1) = rig.console(
+    // 4. Weekly limit (perWeek=2) & unavailable checker fallback
+    let (_, rules_weekly) = rig.console(
         "POST",
         "/api/personas/auto-rules",
         Some(&json!({
             "id": p1,
             "editMode": "auto",
-            "autoRules": {"parts": ["notes"], "perWeek": 1, "monthlyDriftPause": true, "notify": true},
+            "autoRules": {"parts": ["notes"], "perWeek": 2, "monthlyDriftPause": true, "notify": true},
             "resume": true
         })),
     );
-    let before_week_ver = rules_w1["activeVersion"].as_u64().unwrap();
-    // First auto notes edit succeeds (uses up perWeek=1)
+    let before_week_ver = rules_weekly["activeVersion"].as_u64().unwrap();
+    // The first auto notes edit spends the second slot. Undo did not refund the first.
     rig.model.push_checker(ModelAction::CheckerJson(
         json!({"approved": true, "reason": "ok"}),
     ));
