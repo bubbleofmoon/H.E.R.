@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { verifyBackupRace } from './backupTiming.mjs';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
 import { verifySchedule, verifyScheduleRace, verifySharedEditors } from './schedule.mjs';
 
@@ -759,6 +760,29 @@ export async function runFaultSuite({
               ]);
               await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
                 () => verifySharedEditors(page, peer, fixture.api), path), path);
+              const issues = await peerWatcher.drain();
+              assert.equal(issues.length, 0, issues.join('; '));
+            } finally {
+              peerWatcher.detach();
+            }
+          });
+        });
+
+      await runCheck(results, page, watcher, 'backup-schedule-conflicts',
+        'Backups and Schedule refuse stale changes in both directions', async () => {
+          await withPage(browser, viewport, fixture.origin, async peer => {
+            const peerWatcher = attachIssueWatchers(peer);
+            try {
+              await peer.goto(`${canonical}/login`, { waitUntil: 'domcontentloaded' });
+              await peer.getByPlaceholder('输入管理员密码…').fill('fixture-phrase-one');
+              await peer.getByRole('button', { name: '登录' }).first().click();
+              await peer.waitForURL(url => url.pathname === '/');
+              await Promise.all([
+                openPage(page, canonical, '/system', pages.system),
+                openPage(peer, canonical, '/schedule', pages.schedule),
+              ]);
+              await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+                () => verifyBackupRace(page, peer, fixture.api), '/api/settings/schedule'), '/api/backups/settings');
               const issues = await peerWatcher.drain();
               assert.equal(issues.length, 0, issues.join('; '));
             } finally {
