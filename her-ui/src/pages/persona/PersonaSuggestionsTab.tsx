@@ -24,7 +24,7 @@ import {
   Switch,
   TextInput,
 } from '../../components/Primitives';
-import { useConsole } from '../../stores/consoleStore';
+import { useConsole, usePageEditor } from '../../stores/consoleStore';
 
 const EVOLVING_PART_OPTIONS: Array<{ id: string; label: string }> = [
   { id: 'notes', label: 'notes（笔记与观察）' },
@@ -82,6 +82,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
   const { openConfirm, pushToast, setDirtyEntry } = useConsole();
   const [loading, setLoading] = useState(true);
   const [savingRules, setSavingRules] = useState(false);
+  usePageEditor(savingRules);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [personas, setPersonas] = useState<PersonaSuggestionSummary[]>([]);
   const [suggestions, setSuggestions] = useState<PersonaSuggestion[]>([]);

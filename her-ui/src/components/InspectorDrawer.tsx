@@ -9,11 +9,12 @@ import {
   formatSettingWriteError,
   requireCurrentSetting,
   isSettingDraftDirty,
-  localizeSettingItem,
   parseSettingDraftForSave,
   resolveActiveModelEndpoint,
   useLatestCallback,
 } from '../utils/herHelpers';
+import { localizeSettingItem } from '../utils/settingSearch';
+import { focusSettingEditor } from '../utils/settingFocus';
 import { validateSettingDraft } from '../utils/settingValidation';
 import { AuditInspector } from './AuditInspector';
 import { Badge, Button, IconButton, SettingField } from './Primitives';
@@ -27,15 +28,19 @@ export const InspectorDrawer: React.FC = () => {
     setInspector,
     navigate,
     settings,
+    settingsAvailable,
     conversations,
     saveSetting,
     resetSetting,
     openConfirm,
     pushToast,
     setInspectorDirty,
+    settingJump,
   } = useConsole();
 
-  const [draftValue, setDraftValue] = useState<unknown>(undefined);
+  const panel = useRef<HTMLElement>(null);
+  const [draft, setDraft] = useState<{ key: string; value: unknown }>();
+  const draftValue = inspector?.kind === 'setting' && draft?.key === inspector.key ? draft.value : undefined;
   const [busy, setBusy] = useState(false);
   const prevSettingKeyRef = useRef<string | null>(null);
   const draftRevRef = useRef(0);
@@ -48,16 +53,17 @@ export const InspectorDrawer: React.FC = () => {
       : null;
   const settingItem = rawSettingItem ? localizeSettingItem(rawSettingItem) : null;
 
-  const isSettingDirty = settingItem !== null && isSettingDraftDirty(settingItem, draftValue);
-  const settingValidationError =
-    settingItem && isSettingDirty ? validateSettingDraft(settingItem, draftValue) : null;
+  const isSettingDirty = settingItem ? isSettingDraftDirty(settingItem, draftValue) : draftValue !== undefined;
+  const settingValidationError = isSettingDirty && (!settingsAvailable || !settingItem)
+    ? '设置暂不可用，已保留草稿。'
+    : settingItem && isSettingDirty ? validateSettingDraft(settingItem, draftValue) : null;
 
   useEffect(() => {
     if (inspector?.kind !== 'setting') {
       if (prevSettingKeyRef.current !== null) {
         prevSettingKeyRef.current = null;
         draftRevRef.current += 1;
-        setDraftValue(undefined);
+        setDraft(undefined);
       }
       return;
     }
@@ -66,12 +72,13 @@ export const InspectorDrawer: React.FC = () => {
       draftBaselineRef.current = null;
       draftEndpointRef.current = undefined;
       draftRevRef.current += 1;
-      setDraftValue(undefined);
+      setDraft(undefined);
     }
   }, [inspector]);
 
   const handleDraftChange = (next: unknown) => {
-    if (settingItem && isSettingDraftDirty(settingItem, next)) {
+    if (!settingItem) return;
+    if (isSettingDraftDirty(settingItem, next)) {
       if (!draftBaselineRef.current) {
         draftBaselineRef.current = settingItem;
         if (MODEL_CREDENTIAL_KEYS.has(settingItem.key)) {
@@ -83,7 +90,7 @@ export const InspectorDrawer: React.FC = () => {
       draftEndpointRef.current = undefined;
     }
     draftRevRef.current += 1;
-    setDraftValue(next);
+    setDraft({ key: settingItem.key, value: next });
   };
 
   const handleSaveSetting = async () => {
@@ -122,7 +129,7 @@ export const InspectorDrawer: React.FC = () => {
         if (draftRevRef.current === saveRev) {
           draftBaselineRef.current = null;
           draftEndpointRef.current = undefined;
-          setDraftValue(undefined);
+          setDraft(undefined);
         }
       } catch (err) {
         if (confirm) {
@@ -153,6 +160,7 @@ export const InspectorDrawer: React.FC = () => {
   useEffect(() => {
     if (inspector?.kind === 'setting') {
       setInspectorDirty(isSettingDirty, {
+        busy,
         hasValidationErrors: Boolean(settingValidationError),
         onSave: isSettingDirty && !settingValidationError ? stableSaveSetting : undefined,
       });
@@ -162,7 +170,15 @@ export const InspectorDrawer: React.FC = () => {
       setInspectorDirty(false);
     }
     return undefined;
-  }, [inspector, isSettingDirty, settingValidationError, setInspectorDirty, stableSaveSetting]);
+  }, [inspector, draftValue, busy, isSettingDirty, settingValidationError, setInspectorDirty, stableSaveSetting]);
+
+  const focused = useRef<typeof settingJump>(null);
+  useEffect(() => {
+    if (!settingJump?.openDrawer || focused.current === settingJump ||
+        rawSettingItem?.key !== settingJump.key || !panel.current) return;
+    focused.current = settingJump;
+    focusSettingEditor(panel.current, rawSettingItem);
+  }, [settingJump, rawSettingItem]);
 
   if (!inspector) return null;
 
@@ -184,7 +200,7 @@ export const InspectorDrawer: React.FC = () => {
         if (draftRevRef.current === resetRev) {
           draftBaselineRef.current = null;
           draftEndpointRef.current = undefined;
-          setDraftValue(undefined);
+          setDraft(undefined);
         }
       } catch (err) {
         if (confirm) {
@@ -211,6 +227,8 @@ export const InspectorDrawer: React.FC = () => {
 
   return (
     <aside
+      ref={panel}
+      tabIndex={-1}
       aria-label="右侧详情检视抽屉"
       className="fixed inset-y-0 right-0 z-drawer flex w-full max-w-[440px] flex-col border-l border-hairline bg-overlay shadow-overlay"
     >
@@ -219,14 +237,14 @@ export const InspectorDrawer: React.FC = () => {
           {inspector.kind === 'setting' && settingItem ? (
             <>
               <div className="flex items-center gap-2">
-                <h3 className="truncate text-heading font-semibold text-fg">
+                <h3 className="min-w-0 break-all text-heading font-semibold text-fg">
                   {settingItem.label}
                 </h3>
                 <Badge tone={settingItem.confirm ? 'warn' : 'accent'}>
                   {formatAppliesLabel(settingItem.applies)}
                 </Badge>
               </div>
-              <div className="mt-0.5 font-mono text-micro text-fg-muted">
+              <div className="mt-0.5 break-all font-mono text-micro text-fg-muted">
                 {settingItem.key}
               </div>
             </>
@@ -286,13 +304,22 @@ export const InspectorDrawer: React.FC = () => {
           <>
             <div className="flex-1 space-y-4 overflow-y-auto p-4 text-compact">
               {inspector.kind === 'setting' && settingItem ? (
-                <SettingField
-                  setting={settingItem}
-                  draftValue={draftValue}
-                  disabled={busy}
-                  onDraftChange={handleDraftChange}
-                  onReset={() => void handleResetSetting()}
-                />
+                <>
+                  <SettingField
+                    setting={settingItem}
+                    draftValue={draftValue}
+                    disabled={busy || !settingsAvailable}
+                    onDraftChange={handleDraftChange}
+                    onReset={() => void handleResetSetting()}
+                  />
+                  {rawSettingItem && (rawSettingItem.label !== settingItem.label || rawSettingItem.hint !== settingItem.hint) && (
+                    <details className="text-compact text-fg-secondary">
+                      <summary className="cursor-pointer text-accent-fg">查看原始名称和说明</summary>
+                      <p className="mt-1 break-all">{rawSettingItem.label}</p>
+                      <p className="break-words">{rawSettingItem.hint}</p>
+                    </details>
+                  )}
+                </>
               ) : inspector.kind === 'audit' ? (
                 <AuditInspector key={inspector.id} auditId={inspector.id} />
               ) : (
@@ -315,7 +342,9 @@ export const InspectorDrawer: React.FC = () => {
                       disabled={!isSettingDirty || busy}
                       onClick={() => {
                         draftRevRef.current += 1;
-                        setDraftValue(undefined);
+                        draftBaselineRef.current = null;
+                        draftEndpointRef.current = undefined;
+                        setDraft(undefined);
                       }}
                     >
                       放弃

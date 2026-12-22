@@ -34,6 +34,7 @@ export class ApiRequestError extends Error {
 
 export interface SettingItemView {
   key: string;
+  scope?: string;
   label: string;
   hint: string;
   group: string;
@@ -313,7 +314,12 @@ export function isRetiredModelSetting(key: string): boolean {
 export async function fetchSettingsList(): Promise<SettingsResponse> {
   const result = await apiRequest<SettingsResponse>('/api/settings', { method: 'GET' });
   if (!Array.isArray(result.settings)) return result;
-  return { ...result, settings: result.settings.filter(({ key }) => !isRetiredModelSetting(key)) };
+  return {
+    ...result,
+    settings: result.settings.filter(({ key, scope }) =>
+      scope === 'global' && !isRetiredModelSetting(key),
+    ),
+  };
 }
 
 const settingWriteChains = new Map<string, Promise<unknown>>();

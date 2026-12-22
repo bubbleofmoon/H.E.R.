@@ -17,7 +17,7 @@ import {
 } from '../api/run';
 import { EmptyState, SkeletonRows } from '../components/ConsoleWidgets';
 import { Badge, Button, Callout, Card, PageHeader, Select, TextInput } from '../components/Primitives';
-import { useConsole } from '../stores/consoleStore';
+import { useConsole, usePageEditor } from '../stores/consoleStore';
 import { handleInteractiveRowKeyDown } from '../utils/herHelpers';
 import { MODE_OPTIONS } from '../utils/participationMode';
 import { validateAddConversationId } from '../utils/settingValidation';
@@ -58,6 +58,7 @@ export const ConversationsPage: React.FC = () => {
   const [newId, setNewId] = useState('');
   const [newIdTouched, setNewIdTouched] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  usePageEditor(busyAction, React.useMemo(() => newId ? { label: '新会话草稿' } : null, [newId]));
 
   const addKindId = useId();
   const addIdInputId = useId();

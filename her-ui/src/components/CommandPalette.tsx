@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { NAV_ITEMS } from '../catalog/navigation';
 import { useConsole } from '../stores/consoleStore';
+import { groupLabel, hasSettingName, indexSettings, settingMatcher, type SettingSearchEntry } from '../utils/settingSearch';
 import { IconButton } from './Primitives';
 
 interface PaletteItem {
@@ -20,36 +21,10 @@ interface PaletteItem {
   title: string;
   subtitle: string;
   searchBlob: string;
+  setting?: SettingSearchEntry;
   onSelect: () => void;
 }
 
-const KEY_PINYIN_ALIASES: Record<string, string> = {
-  reply: 'hf hq huanxing jingmo',
-  wake: 'hx hxpl zdhx',
-  send: 'fs dxfs fy',
-  voice: 'yy yylb yyfs',
-  sticker: 'bqb',
-  media: 'mt',
-  memory: 'jy',
-  model: 'mx',
-  harness: 'mxly ly',
-  security: 'aq',
-  backup: 'bf hy',
-  allow: 'bmd yx',
-  deny: 'hmd jj',
-  owner: 'gl yz',
-  prompt: 'tsc ms',
-  rules: 'gz gzj',
-  schedule: 'rc',
-};
-
-function settingSearchBlob(key: string, label: string, group: string): string {
-  const aliases = Object.entries(KEY_PINYIN_ALIASES)
-    .filter(([token]) => key.toLowerCase().includes(token))
-    .map(([, p]) => p)
-    .join(' ');
-  return `${label} ${key} ${group} ${aliases}`.toLowerCase();
-}
 
 export const CommandPalette: React.FC = () => {
   const { paletteOpen } = useConsole();
@@ -62,6 +37,10 @@ const CommandPaletteDialog: React.FC = () => {
     setPaletteOpen,
     navigate,
     settings,
+    settingsAvailable,
+    authLoading,
+    authStatus,
+    refreshAuthAndShell,
     jumpToSetting,
     conversations,
     setInspector,
@@ -72,7 +51,7 @@ const CommandPaletteDialog: React.FC = () => {
   } = useConsole();
 
   const [query, setQuery] = useState('');
-  const [activeIndex, setActiveIndex] = useState(0);
+  const composing = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const optionRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const baseId = useId();
@@ -82,6 +61,8 @@ const CommandPaletteDialog: React.FC = () => {
     const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
     return () => window.clearTimeout(timer);
   }, []);
+
+  const index = useMemo(() => settingsAvailable ? indexSettings(settings) : [], [settings, settingsAvailable]);
 
   const allItems = useMemo<PaletteItem[]>(() => {
     const pages: PaletteItem[] = [];
@@ -106,13 +87,14 @@ const CommandPaletteDialog: React.FC = () => {
       }
     }
 
-    const settingItems: PaletteItem[] = settings.map((s) => ({
-      id: `set-${s.key}`,
+    const settingItems: PaletteItem[] = index.map((entry) => ({
+      id: `set-${entry.item.key}`,
       category: '实时设置项',
-      title: s.label,
-      subtitle: `${s.group} · ${s.key}`,
-      searchBlob: settingSearchBlob(s.key, s.label, s.group),
-      onSelect: () => jumpToSetting(s.key, true),
+      title: entry.item.label,
+      subtitle: `${groupLabel(entry.item.group)} · ${entry.item.key}${hasSettingName(entry.item.key) ? '' : ' · 待翻译'}`,
+      searchBlob: entry.searchBlob,
+      setting: entry,
+      onSelect: () => jumpToSetting(entry.item.key, true),
     }));
 
     const convItems: PaletteItem[] = conversations.map((c) => ({
@@ -143,8 +125,9 @@ const CommandPaletteDialog: React.FC = () => {
         subtitle: '拉取最新心跳、待处理队列与设置列表',
         searchBlob: '刷新 状态 refresh sx',
         onSelect: () => {
-          void refreshLiveData();
-          pushToast('已刷新运行状态', 'info');
+          if (authStatus?.authenticated) void refreshLiveData();
+          else void refreshAuthAndShell();
+          pushToast('正在刷新运行状态', 'info');
         },
       },
     ];
@@ -155,38 +138,47 @@ const CommandPaletteDialog: React.FC = () => {
     jumpToSetting,
     navigate,
     pushToast,
+    authStatus,
+    refreshAuthAndShell,
     refreshLiveData,
     setInspector,
-    settings,
+    index,
     theme,
     toggleTheme,
   ]);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) {
-      return allItems.slice(0, 14);
-    }
+  function resultsFor(text: string): PaletteItem[] {
+    const q = text.trim().toLowerCase();
+    if (!q) return allItems.slice(0, 14);
     const tokens = q.split(/\s+/);
-    return allItems.filter((item) => tokens.every((t) => item.searchBlob.includes(t))).slice(0, 18);
-  }, [allItems, query]);
+    const matches = settingMatcher(index, q);
+    const items = allItems.filter((item) =>
+      item.setting ? matches(item.setting) : tokens.every((token) => item.searchBlob.includes(token)),
+    );
+    const exact = items.findIndex(item => item.setting?.item.key.toLowerCase() === q);
+    if (exact > 0) items.unshift(...items.splice(exact, 1));
+    return items;
+  }
 
-  const safeActiveIndex = filtered.length > 0 ? Math.min(activeIndex, filtered.length - 1) : 0;
-  const activeItem = filtered[safeActiveIndex];
+  // Capture even the initial selection. A refresh may move or remove it.
+  const [activeId, setActiveId] = useState<string | undefined>(() => allItems[0]?.id);
+  const filtered = resultsFor(query);
+  const activeIndex = filtered.findIndex(item => item.id === activeId);
+  const activeItem = filtered[activeIndex];
   const activeOptionId = activeItem ? `${baseId}-opt-${activeItem.id}` : undefined;
 
   useEffect(() => {
     if (!activeItem) return;
     optionRefs.current[activeItem.id]?.scrollIntoView?.({ block: 'nearest' });
-  }, [activeItem]);
+  }, [activeItem, activeIndex]);
 
-  const categories: PaletteItem['category'][] = ['页面与标签页', '会话', '实时设置项', '常用快捷操作'];
-  const grouped = categories
-    .map((cat) => ({
-      category: cat,
-      items: filtered.filter((item) => item.category === cat),
-    }))
-    .filter((group) => group.items.length > 0);
+  const groups = new Map<PaletteItem['category'], PaletteItem[]>();
+  for (const item of filtered) {
+    const group = groups.get(item.category);
+    if (group) group.push(item);
+    else groups.set(item.category, [item]);
+  }
+  const grouped = Array.from(groups, ([category, items]) => ({ category, items }));
 
   const runItem = (item: PaletteItem) => {
     setPaletteOpen(false);
@@ -220,23 +212,27 @@ const CommandPaletteDialog: React.FC = () => {
             aria-activedescendant={activeOptionId}
             aria-label="全局命令搜索"
             value={query}
+            onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={() => { composing.current = false; }}
+            onBlur={() => { composing.current = false; }}
             onChange={(e) => {
-              setQuery(e.target.value);
-              setActiveIndex(0);
+              const next = e.target.value;
+              setQuery(next);
+              setActiveId(resultsFor(next)[0]?.id);
             }}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
-              if (e.key === 'ArrowDown') {
+              if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                 e.preventDefault();
-                setActiveIndex((prev) => (filtered.length ? (prev + 1) % filtered.length : 0));
-              } else if (e.key === 'ArrowUp') {
+                if (!filtered.length) return;
+                const delta = e.key === 'ArrowDown' ? 1 : -1;
+                const next = activeIndex < 0
+                  ? (delta > 0 ? 0 : filtered.length - 1)
+                  : (activeIndex + delta + filtered.length) % filtered.length;
+                setActiveId(filtered[next].id);
+              } else if (e.key === 'Enter') {
                 e.preventDefault();
-                setActiveIndex((prev) =>
-                  filtered.length ? (prev - 1 + filtered.length) % filtered.length : 0,
-                );
-              } else if (e.key === 'Enter' && activeItem) {
-                e.preventDefault();
-                runItem(activeItem);
+                if (activeItem) runItem(activeItem);
               }
             }}
             placeholder="搜索页面、拼音缩写（如 hh / bf）、设置键名（如 sendVoice）或会话…"
@@ -272,8 +268,7 @@ const CommandPaletteDialog: React.FC = () => {
                   {g.category}
                 </div>
                 {g.items.map((item) => {
-                  const flatIdx = filtered.indexOf(item);
-                  const isActive = flatIdx === safeActiveIndex;
+                  const isActive = item === activeItem;
                   return (
                     <button
                       key={item.id}
@@ -283,8 +278,9 @@ const CommandPaletteDialog: React.FC = () => {
                       }}
                       type="button"
                       role="option"
+                      data-setting-key={item.setting?.item.key}
                       aria-selected={isActive}
-                      onMouseEnter={() => setActiveIndex(flatIdx)}
+                      onMouseMove={() => setActiveId(item.id)}
                       onClick={() => runItem(item)}
                       className={`flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-[color,background-color,border-color] ${
                         isActive ? 'bg-accent-soft text-accent-fg' : 'hover:bg-subtle'
@@ -328,7 +324,12 @@ const CommandPaletteDialog: React.FC = () => {
           })}
         </div>
 
-        {grouped.length === 0 && (
+        {!settingsAvailable && (
+          <p role="status" className="px-4 py-2 text-compact text-fg-muted">
+            {authLoading ? '正在读取设置…' : '设置读取失败，暂时无法搜索设置。'}
+          </p>
+        )}
+        {settingsAvailable && grouped.length === 0 && (
           <div className="py-10 text-center text-compact text-fg-muted">
             没有找到匹配的页面、设置项或会话。试试输入 <code>hh</code>、<code>bf</code> 或{' '}
             <code>sendVoice</code>。
