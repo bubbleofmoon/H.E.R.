@@ -58,7 +58,14 @@ describe('CommandPalette combobox ARIA and active item scrolling', () => {
       expect(input).toHaveAttribute('aria-activedescendant', active);
       expect(input).toBeInTheDocument();
     }
+    for (const key of ['ArrowDown', 'ArrowUp', 'Enter', 'Escape', 'k']) {
+      fireEvent.keyDown(input, { key, ctrlKey: key === 'k' });
+      expect(input).toBeInTheDocument();
+      expect(input).toHaveAttribute('aria-activedescendant', active);
+    }
     fireEvent.compositionEnd(input, { data: '设置' });
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+    expect(input).toBeInTheDocument();
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('combobox')).toBeNull();
   });

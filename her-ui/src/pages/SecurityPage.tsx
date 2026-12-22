@@ -40,7 +40,7 @@ import {
   Switch,
   TextInput,
 } from '../components/Primitives';
-import { useConsole } from '../stores/consoleStore';
+import { useConsole, usePageEditor } from '../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../utils/format';
 import { AccessToolsSection } from './security/AccessToolsSection';
 import { WhitelistCard, WhitelistDraft } from './security/WhitelistCard';
@@ -407,6 +407,9 @@ export const SecurityPage: React.FC = () => {
   const [switchBusy, setSwitchBusy] = useState<string | null>(null);
   const [rehardenBusy, setRehardenBusy] = useState(false);
   const [wlSaving, setWlSaving] = useState(false);
+  usePageEditor(pwBusy || switchBusy !== null || rehardenBusy || wlSaving, React.useMemo(() =>
+    currentPassword || newPassword || confirmPassword ? { label: '密码表单' } : null,
+  [currentPassword, newPassword, confirmPassword]));
 
   const mountedRef = useRef(true);
   const activeLoadsRef = useRef(0);

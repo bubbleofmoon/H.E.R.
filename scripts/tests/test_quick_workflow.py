@@ -48,6 +48,14 @@ def step_script(name):
 
 
 class Concurrency(unittest.TestCase):
+    def test_windows_unit_timeout(self):
+        text = WORKFLOW.read_text(encoding='utf-8')
+        self.assertEqual(
+            [line.strip() for line in text.splitlines() if line.startswith('    timeout-minutes:')],
+            ["timeout-minutes: ${{ inputs.os == 'windows' && "
+             "contains(format(',{0},', inputs.target), ',unit,') && 75 || 45 }}"],
+        )
+
     def test_group_names_ref_target_os_and_filter(self):
         text = WORKFLOW.read_text(encoding='utf-8')
         self.assertIn('group: quick-${{ github.ref }}-${{ inputs.target }}-${{ inputs.os }}-${{ inputs.filter }}-${{ inputs.sha }}', text)

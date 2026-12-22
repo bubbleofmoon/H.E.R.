@@ -17,7 +17,7 @@ it('keeps a registry draft when its checked edit revision becomes stale', async 
     }
     if (path === '/api/settings') {
       return Response.json({ ok: true, settings: [{
-        key, editRevision: revision, value: 'route', default: 'route', group: 'model and cost',
+        key, scope: 'global', editRevision: revision, value: 'route', default: 'route', group: 'model and cost',
         label: 'Search mode', hint: '', applies: 'live', kind: { type: 'choice', options: ['route', 'managed', 'off'] },
       }] });
     }

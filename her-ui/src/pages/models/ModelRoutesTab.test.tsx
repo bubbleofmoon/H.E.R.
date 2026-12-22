@@ -54,7 +54,7 @@ describe('ModelRoutesTab context thresholds', () => {
       const url = String(input);
       if (init?.method === 'POST') writes.push(url);
       if (url === '/api/auth/status') return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
-      if (url === '/api/settings') return Response.json({ ok: true, settings, searchPolicy, storeError: storeError ? 'unavailable' : null });
+      if (url === '/api/settings') return Response.json({ ok: true, settings: settings.map(item => ({ ...item, scope: 'global' })), searchPolicy, storeError: storeError ? 'unavailable' : null });
       if (url === '/api/settings/models') return Response.json({
         ok: true, routes: routes.map((route, idx) => ({
           ...route,
@@ -320,7 +320,7 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
             ok: true,
             settings: [
               {
-                key: 'harness.apiBaseUrl',
+                scope: 'global', key: 'harness.apiBaseUrl',
                 label: '模型接口地址',
                 hint: '接口地址',
                 group: 'model and cost',
@@ -329,7 +329,7 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
                 kind: { type: 'model endpoint', maxChars: 2048 },
               },
               {
-                key: 'harness.apiKey',
+                scope: 'global', key: 'harness.apiKey',
                 label: '对话模型接口 API 密钥',
                 hint: '仅写凭据',
                 group: 'endpoint credentials',
@@ -338,7 +338,7 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
                 kind: { type: 'password' },
               },
               {
-                key: 'webSearch.apiKeys.tavily',
+                scope: 'global', key: 'webSearch.apiKeys.tavily',
                 label: 'Tavily 检索密钥池',
                 hint: '密钥池',
                 group: 'endpoint credentials',
@@ -424,7 +424,7 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
       const path = String(input);
       if (path === '/api/auth/status') return Response.json({ ok: true, authenticated: true, authKind: 'browser' });
       if (path === '/api/settings') return Response.json({ ok: true, settings: [
-        { key: 'harness.apiKey', label: 'Key', hint: '', kind: { type: 'password' }, editRevision: revision,
+        { scope: 'global', key: 'harness.apiKey', label: 'Key', hint: '', kind: { type: 'password' }, editRevision: revision,
           isSet: revision === original, boundElsewhere: revision !== original, applies: 'live', group: 'endpoint credentials' },
       ] });
       if (path === '/api/settings/models') return Response.json({ ok: true, routes: [], conversations: [] });
@@ -467,10 +467,10 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
       const path = String(input);
       if (path === '/api/auth/status') return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
       if (path === '/api/settings') return Response.json({ ok: true, settings: [
-        { key: 'harness.apiBaseUrl', value: currentEndpoint, editRevision: revision, group: 'model and cost',
+        { scope: 'global', key: 'harness.apiBaseUrl', value: currentEndpoint, editRevision: revision, group: 'model and cost',
           fallback: { source: 'dependencies.json', value: 'https://default.example.com/v1' },
           label: 'Endpoint', hint: '', applies: 'live', kind: { type: 'model endpoint' } },
-        { key: 'harness.apiKey', isSet: true, group: 'endpoint credentials',
+        { scope: 'global', key: 'harness.apiKey', isSet: true, group: 'endpoint credentials',
           label: 'Key', hint: '', applies: 'live', kind: { type: 'password' } },
       ] });
       if (path === '/api/settings/models') return Response.json({
@@ -525,7 +525,7 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
             ok: true,
             settings: [
               {
-                key: 'harness.routes',
+                scope: 'global', key: 'harness.routes',
                 label: '模型路由链',
                 hint: '路由链',
                 group: 'model and cost',
@@ -537,7 +537,7 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
                 kind: { type: 'route list' },
               },
               {
-                key: 'harness.apiKey',
+                scope: 'global', key: 'harness.apiKey',
                 label: '对话模型接口 API 密钥',
                 hint: '仅写凭据',
                 group: 'endpoint credentials',
@@ -546,7 +546,7 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
                 kind: { type: 'password' },
               },
               {
-                key: 'webSearch.apiKeys.tavily',
+                scope: 'global', key: 'webSearch.apiKeys.tavily',
                 label: 'Tavily 检索密钥池',
                 hint: '密钥池',
                 group: 'endpoint credentials',
@@ -719,7 +719,7 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
             ok: true,
             settings: [
               {
-                key: 'harness.decision.route',
+                scope: 'global', key: 'harness.decision.route',
                 label: 'Decision call route',
                 hint: 'decision route',
                 group: 'model and cost',
@@ -728,7 +728,7 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
                 kind: { type: 'route id', maxChars: 64 },
               },
               {
-                key: 'harness.decision.timeoutMs',
+                scope: 'global', key: 'harness.decision.timeoutMs',
                 label: 'Decision call timeout',
                 hint: 'decision timeout',
                 group: 'model and cost',
