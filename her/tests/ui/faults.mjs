@@ -428,6 +428,33 @@ export async function runFaultSuite({
           }
         });
 
+      await runCheck(results, page, watcher, 'behavior-tools-search',
+        'Behavior shows actual tool counts and clears a miss by keyboard', async () => {
+          await openPage(page, canonical, '/behavior', pages.behavior);
+          const { settings } = await fixture.api('/api/settings');
+          const expected = settings.filter(item => item.group === 'tools').map(item => item.key).sort();
+          const search = page.getByPlaceholder('搜索 tools.* 键名或说明…');
+          const tools = page.locator('main [data-tool-key]');
+          const readKeys = () => tools.evaluateAll(nodes => nodes.map(node => node.dataset.toolKey).sort());
+          const count = n => page.getByText(`显示 ${n} / ${expected.length} 项`, { exact: true });
+          await count(expected.length).waitFor({ state: 'visible' });
+          assert.deepEqual(await readKeys(), expected);
+          for (const query of ['发送语音 fsyygj', 'socialV2.tools.sendVoice', '工具开关 sendvoice']) {
+            await search.fill(query);
+            await count(1).waitFor({ state: 'visible' });
+            assert.deepEqual(await readKeys(), ['socialV2.tools.sendVoice']);
+          }
+          await search.fill('socialV2.voice.enabled');
+          await count(0).waitFor({ state: 'visible' });
+          await search.press('Tab');
+          const clear = page.getByRole('button', { name: '清空筛选' });
+          assert(await clear.evaluate(el => el === document.activeElement));
+          await page.keyboard.press('Enter');
+          await count(expected.length).waitFor({ state: 'visible' });
+          assert.equal(await search.inputValue(), '');
+          assert.deepEqual(await readKeys(), expected);
+        });
+
       await runCheck(results, page, watcher, 'ctrl-s-precedence',
         'Ctrl+S saves dirty setting InspectorDrawer before page StickySaveBar and calls preventDefault', async () => {
           await openPage(page, canonical, '/settings', pages.settings);
