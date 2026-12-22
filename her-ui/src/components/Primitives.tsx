@@ -696,19 +696,8 @@ export const SettingField: React.FC<{
 };
 
 export const StickySaveBar: React.FC = () => {
-  const { dirtyEntry } = useConsole();
-  const [busy, setBusy] = useState(false);
+  const { dirtyEntry, savingPage: busy, saveDirtyPage: handleSave } = useConsole();
   if (!dirtyEntry || dirtyEntry.count <= 0) return null;
-
-  const handleSave = async () => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      await dirtyEntry.onSave();
-    } finally {
-      setBusy(false);
-    }
-  };
 
   return (
     <div className="fixed inset-x-0 bottom-0 z-sticky border-t border-strong bg-overlay px-4 py-2.5 shadow-floating">
