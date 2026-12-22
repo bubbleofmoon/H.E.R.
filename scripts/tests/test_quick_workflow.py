@@ -53,7 +53,7 @@ class Concurrency(unittest.TestCase):
         self.assertEqual(
             [line.strip() for line in text.splitlines() if line.startswith('    timeout-minutes:')],
             ["timeout-minutes: ${{ inputs.os == 'windows' && "
-             "contains(format(',{0},', inputs.target), ',unit,') && 75 || 45 }}"],
+             "contains(format(',{0},', inputs.target), ',unit,') && 90 || 45 }}"],
         )
 
     def test_group_names_ref_target_os_and_filter(self):
