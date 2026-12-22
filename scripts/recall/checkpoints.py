@@ -12,7 +12,7 @@ EVENTS = {
     "interrupted": "failed", "evicted": "new", "search": "none", "partial": "none",
     "filtered": "none", "cleared": "none", "restored": "none",
 }
-DIRECTORY_SIZE = 6
+DIRECTORY_SIZE = 5
 
 
 def plan():
@@ -31,9 +31,12 @@ def _stages(originals):
     # Bounded extractive control. Only exact sentences that survived a checkpoint
     # can be quoted from its summary. An interrupted draft is never committed.
     history = list(originals.values())
+    # Five checkpoint windows, including two adjacent book-club originals.
+    windows = [("m1",), ("m2",), ("m3", "m4"), ("m5",), ("m6",)]
     summary = []
     for stage, event in EVENTS.items():
         if stage == "evicted":
+            windows.append(("m7",))
             history.append({"id": "m7", "time": "2026-06-07T15:10:00Z", "speaker": "Maya",
                             "text": "I'll bring some labels.", "generation": 1})
         if event in ("new", "failed"):
@@ -52,7 +55,9 @@ def _stages(originals):
             live.clear()
         elif stage == "restored":
             live = {"m1": dict(history[0], generation=2, text="Different restored message.")}
-        directory = [r["id"] for r in history[-DIRECTORY_SIZE:] if live.get(r["id"]) == r]
+        expected = {r["id"]: r for r in history}
+        visible_windows = [[i for i in span if live.get(i) == expected[i]] for span in reversed(windows)]
+        directory = [span for span in visible_windows if span][:DIRECTORY_SIZE] if stage != "before" else []
         visible = [r for r in summary if live.get(r["id"]) == r]
         digest = hashlib.sha256(json.dumps(visible, sort_keys=True).encode()).hexdigest()
         yield stage, live, directory, visible, digest
@@ -71,7 +76,7 @@ def _probe(question, mode, stage, live, directory, summary):
         return "context", _find(question, live.values())
     if mode == "summary":
         return "summary", _find(question, summary)
-    hit = _find(question, (live[i] for i in directory))
+    hit = _find(question, (live[i] for span in directory for i in span))
     if hit or mode == "anchor":
         return "anchor", hit
     return "search", _find(question, (r for r in live.values() if r["generation"] == 1))
@@ -87,7 +92,7 @@ def run(mode):
             source, hit = _probe(probe["question"], mode, stage, live, directory, summary)
             rows.append({
                 "stage": stage, "kind": kind, "mode": mode, "summary_event": EVENTS[stage],
-                "directory": directory.copy(), "summary_digest": digest, "source": source,
+                "directory": [span.copy() for span in directory], "summary_digest": digest, "source": source,
                 "answer": hit["text"] if hit else None, "citation": dict(hit) if hit else None,
             })
     return rows
@@ -119,7 +124,8 @@ def score(rows):
         original = originals[target]
         available = live.get(target) == original
         count["available" if available else "unavailable"] += 1
-        evicted = available and target not in directory
+        anchored = any(target in span for span in directory)
+        evicted = stage != "before" and available and not anchored
         count["eligible_recoveries"] += evicted
         answer, cite = row["answer"], row["citation"]
         count["citations"] += cite is not None
@@ -128,7 +134,7 @@ def score(rows):
             source, visible = "context", available
         elif mode == "summary":
             source, visible = "summary", original in summary
-        elif target in directory:
+        elif anchored:
             source, visible = "anchor", True
         else:
             source, visible = "search", mode == "search" and available

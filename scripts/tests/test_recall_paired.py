@@ -126,6 +126,17 @@ class Paired(unittest.TestCase):
         self.assertIsNone(result["lower_95"])
         self.assertEqual(result["decision"], "invalid")
 
+    def test_missing_revocation_submission_still_retires_the_cached_reference(self):
+        rows = wake()
+        revoked = next(r for r in rows if r["arm"] == "reuse" and r["case"].endswith("-revoked"))
+        revoked.update(confirmed=False, memory_ids=[], markers=[], material=[], base_tokens=0,
+                       schema_tokens=0, wake=[])
+        replayed = p.replay(rows)
+        report = p.score(replayed)["reuse"]
+        self.assertEqual((report["n"], report["valid_pairs"], report["decision"]), (120, 119, "invalid"))
+        self.assertEqual(report["invalid"], [revoked["case"]])
+        self.assertEqual(report["by_phase"]["none"]["state_bytes"], 0)
+
     def test_wake_failures_do_not_count_as_empty_successes_or_automatic_overruns(self):
         for path in ("SparseTimeout", "SparseUnavailable"):
             rows = copy.deepcopy(self.rows)

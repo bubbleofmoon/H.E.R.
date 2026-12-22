@@ -235,7 +235,8 @@ def _continue(w, label, cache, clock, delivered):
 def replay(wake):
     result, cache = [], Cache()
     for w, label in _pairs(wake, True):
-        if label["phase"] == "direct" and w["arm"] == "sparse":
+        # Withdraw access even if the turn was deferred before submission.
+        if w["arm"] == "reuse" and (label["phase"] == "direct" or not w["allowed"]):
             cache = Cache()
         clock = PLAN["phases"].index(label["phase"])
         result.append(_continue(w, label, cache, clock, _delivery(w, label)))

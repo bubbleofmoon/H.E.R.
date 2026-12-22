@@ -14,6 +14,8 @@ Pass `--replay "$OUT/cost.json"` to the cost report or `--replay "$OUT/reuse.jso
 
 The intent control scores the initial choice independently from the final answer and requires the declared supporting passage. Repeated-content bytes include recurring serialized question and context values, excluding outer JSON framing. A held reference supports an answer only if its previously delivered text is still visible.
 
+The checkpoint fixture follows ADR 0016's five-entry limit. Its book-club window covers two adjacent originals. Removing one original leaves the other visible. Removing an entire window frees a slot for an older one. The paired control discards a reuse reference on withdrawal even if no request was submitted.
+
 ## Matched Wake comparison
 
 Run the dedicated Rust test with one thread and keep its complete standard output. Stop if the test fails. The Python reader requires the matching plan digest and a successful test footer.

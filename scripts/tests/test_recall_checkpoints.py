@@ -36,13 +36,26 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual((retained["available"], retained["supported"], retained["lost"]),
                          (5, 4, 1))
 
+    def test_five_visible_checkpoint_entries_cap_the_directory_not_the_originals(self):
+        rows = c.run("anchor")
+        for receipt in rows:
+            self.assertLessEqual(len(receipt["directory"]), 5)
+        for stage in ("idle", "reuse", "pressure", "interrupted"):
+            row = at(rows, stage, "historical")
+            self.assertIn(["m3", "m4"], row["directory"])
+            self.assertEqual(row["citation"]["id"], "m1")
+        self.assertNotIn(["m1"], at(rows, "evicted", "historical")["directory"])
+        self.assertIn(["m4"], at(rows, "partial", "quote")["directory"])
+        # Filtering out the entire m2 span frees one slot for m1.
+        self.assertEqual(at(rows, "filtered", "historical")["citation"]["id"], "m1")
+
     def test_eviction_is_different_from_an_unavailable_original(self):
         anchor, search = c.run("anchor"), c.run("search")
         self.assertIsNone(at(anchor, "evicted", "historical")["answer"])
         old = at(search, "evicted", "historical")
         self.assertEqual(old["citation"], dict(ORIGINAL["m1"], generation=1))
         self.assertEqual(old["answer"], PROBES["historical"]["passage"])
-        self.assertNotIn("m1", old["directory"])
+        self.assertNotIn(["m1"], old["directory"])
         self.assertEqual(old["source"], "search")
         self.assertIsNone(at(search, "partial", "quote")["citation"])
         self.assertIsNone(at(search, "filtered", "speaker")["citation"])
@@ -59,9 +72,9 @@ class CheckpointTests(unittest.TestCase):
             self.assertEqual(result["citation_precision"], 1)
             self.assertEqual(result["supported"] + result["lost"], 42)
         self.assertGreater(summary["lost"], anchor["lost"])
-        self.assertEqual(anchor["lost"], 4)
-        self.assertEqual((search["lost"], search["recovered"]), (0, 4))
-        self.assertEqual(search["eligible_recoveries"], 4)
+        self.assertEqual(anchor["lost"], 3)
+        self.assertEqual((search["lost"], search["recovered"]), (0, 3))
+        self.assertEqual(search["eligible_recoveries"], 3)
         self.assertIsNone(at(c.run("summary"), "pressure", "quote")["citation"])
 
     def test_stale_correction_and_unsupported_answer(self):
