@@ -373,6 +373,37 @@ export async function runFaultSuite({
           }
         });
 
+      await runCheck(results, page, watcher, 'settings-search-palette-keys',
+        'All Settings and Ctrl+K return the same live setting keys', async () => {
+          await openPage(page, canonical, '/settings', pages.settings);
+          const { settings } = await fixture.api('/api/settings');
+          const catalogue = new Set(settings.map(({ key }) => key));
+          const search = page.getByPlaceholder('搜索设置键名、标签、说明或分组…');
+          const palette = page.getByRole('combobox', { name: '全局命令搜索' });
+          const readKeys = locator => locator.evaluateAll(nodes => nodes.map(node => node.dataset.settingKey).sort());
+          const cases = [
+            ['socialV2.voice.enabled', 'socialV2.voice.enabled'],
+            ['socialV2.tools.sendVoice', 'socialV2.tools.sendVoice'],
+            ['SOCIALV2.voice.tts.enabled', 'socialV2.voice.tts.enabled'],
+            ['语音合成 SYNTHESIS yyhc', 'socialV2.voice.tts.enabled'],
+            ['fsyygj', 'socialV2.tools.sendVoice'],
+            ['语音发送权限', 'socialV2.voice.enabled'],
+          ];
+          for (const [query, expected] of cases) {
+            assert(catalogue.has(expected), `Missing setting ${expected}`);
+            await search.fill(query);
+            await page.locator(`main [data-setting-key="${expected}"]`).waitFor({ state: 'visible' });
+            const rows = await readKeys(page.locator('main [data-setting-key]'));
+            assert.deepEqual(rows, [expected], query);
+            await page.keyboard.press('Control+k');
+            await palette.fill(query);
+            await page.locator(`[role="option"][data-setting-key="${expected}"]`).waitFor({ state: 'visible' });
+            assert.deepEqual(await readKeys(page.locator('[role="option"][data-setting-key]')), rows, query);
+            await page.keyboard.press('Escape');
+            await palette.waitFor({ state: 'hidden' });
+          }
+        });
+
       await runCheck(results, page, watcher, 'ctrl-s-precedence',
         'Ctrl+S saves dirty setting InspectorDrawer before page StickySaveBar and calls preventDefault', async () => {
           await openPage(page, canonical, '/settings', pages.settings);

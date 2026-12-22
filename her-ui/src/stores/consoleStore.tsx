@@ -424,7 +424,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setPendingCount(Array.isArray(items) ? items.length : 0);
     }
 
-    const checkedSettings = settingsRes.status === 'fulfilled' && settingsRes.value.ok && !settingsRes.value.storeError;
+    const checkedSettings = settingsRes.status === 'fulfilled' && settingsRes.value.ok
+      && !settingsRes.value.storeError && Array.isArray(settingsRes.value.settings);
     setSettingsAvailable(checkedSettings);
     setSettingsSearchPolicy(checkedSettings ? settingsRes.value.searchPolicy ?? null : null);
     if (settingsRes.status === 'fulfilled') {
