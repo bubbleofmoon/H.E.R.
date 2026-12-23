@@ -487,13 +487,32 @@ impl TurnOutcome {
     }
 }
 
+pub(crate) type ChatCheck = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+// Resets and grant changes may come from another process. Reuse the queue's epoch
+// check while an image is stuck, then check again at the admission boundary.
+async fn stale_during_preparation(check: Option<ChatCheck>) -> String {
+    let Some(check) = check else {
+        return std::future::pending().await;
+    };
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let check = Arc::clone(&check);
+        match tokio::task::spawn_blocking(move || check()).await {
+            Ok(Some(reason)) => return reason,
+            Ok(None) => {}
+            Err(_) => return format!("{ADMISSION_DEFERRED_PREFIX}会话检查未完成"),
+        }
+    }
+}
+
 pub(crate) enum TurnPayload {
     Chat {
         prompt: crate::chat::Prompt,
         mode: Mode,
         media: Vec<Value>,
         ack: Option<String>,
-        before_turn: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
+        before_turn: Option<ChatCheck>,
     },
     Reserved2 {
         harness_prompt: String,
@@ -836,7 +855,7 @@ impl TurnEngine {
                     &cfg,
                     inbound,
                     prompt_refs,
-                    &media,
+                    media,
                     before_turn,
                 )
                 .await
@@ -1138,10 +1157,12 @@ impl TurnEngine {
         cfg: &Value,
         inbound: Vec<String>,
         prompt_refs: Vec<Value>,
-        media: &[Value],
-        before_turn: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
+        media: Vec<Value>,
+        before_turn: Option<ChatCheck>,
     ) -> TurnOutcome {
         let mode = active.mode;
+        let timeout = Duration::from_secs(crate::pipeline::turn_timeout_secs(cfg));
+        active.chat_deadline = (!media.is_empty()).then(|| std::time::Instant::now() + timeout);
         let (adapter, _gates, _) = match self
             .admit_turn_adapter(&active.key, mode, &active.control)
             .await
@@ -1152,27 +1173,32 @@ impl TurnEngine {
             }
         };
         let adapter_id = adapter.id();
-        let context = self.context.clone();
-        let media_cfg = cfg.clone();
-        let media_vec = media.to_vec();
-        let media_parts = match tokio::task::spawn_blocking(move || {
-            crate::media::model_parts(&context, &media_cfg, &media_vec)
-        })
-        .await
-        {
-            Ok(parts) => parts,
-            Err(_) => {
-                return TurnOutcome::bridge_failure(
-                    adapter_id,
-                    None,
-                    None,
-                    true,
-                    "图片获取失败".into(),
-                );
+        let mut stale = None;
+        if let Some(end) = active.chat_deadline {
+            if let Err(reason) = active.media_remaining() {
+                return TurnOutcome::cancelled(adapter_id, None, None, reason);
             }
-        };
-        active.media_parts = media_parts;
-        if let Some(reason) = before_turn.and_then(|check| check()) {
+            let prepare = crate::media::model_parts(
+                self.context.clone(), cfg, media, end, active.control.subscribe_cancel(),
+            );
+            tokio::select! {
+                biased;
+                reason = stale_during_preparation(before_turn.clone()) => stale = Some(reason),
+                result = prepare => match result {
+                    Ok(parts) => active.media_parts = parts,
+                    Err(_) => {
+                        eprintln!("[media] preparation worker stopped");
+                        return TurnOutcome::bridge_failure(
+                            adapter_id, None, None, true, "图片获取失败".into(),
+                        );
+                    }
+                },
+            }
+            if let Err(reason) = active.media_remaining() {
+                return TurnOutcome::cancelled(adapter_id, None, None, reason);
+            }
+        }
+        if let Some(reason) = stale.or_else(|| before_turn.and_then(|check| check())) {
             let attribution = if reason == ADMISSION_CHANGED {
                 FailureAttribution::AdmissionChanged
             } else if let Some(msg) = reason.strip_prefix(ADMISSION_DEFERRED_PREFIX) {
@@ -1191,6 +1217,9 @@ impl TurnEngine {
                 admitted_token: None,
                 end_kind: None,
             };
+        }
+        if let Err(reason) = active.media_remaining() {
+            return TurnOutcome::cancelled(adapter_id, None, None, reason);
         }
         let token = match self.begin_ledger_turn(active, adapter_id, false, inbound, None) {
             Ok(t) => t,
@@ -1236,7 +1265,6 @@ impl TurnEngine {
         } else {
             crate::prompt::wrap_for_delivery_with_runtime(&self.context, "", cfg, at)
         };
-        let timeout = Duration::from_secs(crate::pipeline::turn_timeout_secs(cfg));
         self.execute_admitted(
             active,
             &adapter,
@@ -1331,6 +1359,9 @@ impl TurnEngine {
             .take()
         {
             hook();
+        }
+        if let Err(reason) = active.media_remaining() {
+            return Err(LedgerAdmissionError::Cancelled(reason));
         }
         let epoch = crate::send_outbox::token_epoch(&token);
         let map_begin_err = |err: String| {
@@ -2606,13 +2637,23 @@ impl TurnEngine {
             );
         }
 
+        let deadline = match active.media_remaining() {
+            Ok(Some(remaining)) => remaining,
+            Ok(None) => deadline,
+            Err(reason) => {
+                self.finish_turn(active, "cancelled", &reason);
+                return TurnOutcome::cancelled(
+                    "harness", Some(recorder.id), Some(active.turn_token.clone()), reason,
+                );
+            }
+        };
         let mut turn = match harness.admit_with_delivery(
             HarnessRequest {
                 id: recorder.id.clone(),
                 conversation: key.clone(),
                 generation: active.turn_epoch.clone(),
                 prompt,
-                media: active.media_parts.clone(),
+                media: std::mem::take(&mut active.media_parts),
                 profile: match active.mode {
                     Mode::ClosedAgent => active.mode.as_str().to_string(),
                     // Durable harness profiles are independent of the participation mode wire name.
@@ -3545,6 +3586,7 @@ struct ActiveTurn {
     last_attribution: Option<FailureAttribution>,
     ack: Option<String>,
     media_parts: Vec<Value>,
+    chat_deadline: Option<std::time::Instant>,
     chat_prompt: Option<crate::chat::Prompt>,
     admission: Option<crate::social_state::Admission>,
     journal_bound: bool,
@@ -3587,11 +3629,26 @@ impl ActiveTurn {
             last_attribution: None,
             ack: None,
             media_parts: Vec::new(),
+            chat_deadline: None,
             chat_prompt: None,
             admission: None,
             journal_bound: false,
             control,
         }
+    }
+
+    fn media_remaining(&self) -> Result<Option<Duration>, String> {
+        let Some(end) = self.chat_deadline else {
+            return Ok(None);
+        };
+        if let Some(reason) = self.control.cancel_reason() {
+            return Err(reason);
+        }
+        let remaining = end.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("turnTimeout".to_string());
+        }
+        Ok(Some(remaining))
     }
 
     fn turn_id(&self) -> Option<String> {
@@ -4096,6 +4153,102 @@ mod tests {
     impl Drop for EngineFixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[tokio::test]
+    async fn media_deadline_stop_before_begin_discards_even_a_prepared_label() {
+        let fix = EngineFixture::new(
+            "media-stop-before-ledger",
+            "chat",
+            json!({"consoleToken":"fixture-token","ownerQQ":8808,"allow":{"groups":[42]}}),
+        );
+        let script = Script::answering("must not run");
+        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true)
+            .unwrap()
+            .with_scripted(script.clone());
+        let control = TurnControl::default_harness();
+        let stop = control.clone();
+        engine.set_before_ledger_begin_hook(Box::new(move || stop.cancel("replaced")));
+        let outcome = engine.run(TurnRequest {
+            key: "group:42".into(),
+            reason: "chat".into(),
+            inbound: vec!["group:42|message:2".into()],
+            prompt_refs: vec![],
+            cfg: fix.cfg(),
+            control,
+            payload: TurnPayload::Chat {
+                prompt: "held".into(),
+                mode: Mode::ChatOnly,
+                media: vec![json!({"kind":"face","faceId":"unknown"})],
+                ack: None,
+                before_turn: None,
+            },
+        }).await;
+        assert!(matches!(outcome.disposition, TurnDisposition::Cancelled { reason } if reason == "replaced"));
+        assert!(script.seen().is_empty());
+        assert!(fix.turns().is_empty());
+    }
+
+    #[tokio::test]
+    async fn media_deadline_cancels_a_blocked_gateway_before_ledger_or_dispatch() {
+        for reason in ["stop", "reset", "superseded", "turnTimeout"] {
+            let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut fix = EngineFixture::new(
+                "media-deadline",
+                "chat",
+                json!({"consoleToken":"fixture-token","ownerQQ":8808,"allow":{"groups":[42]},
+                    "socialV2":{"turnTimeoutSecs": if reason == "turnTimeout" { 3 } else { 180 }}}),
+            );
+            std::fs::write(
+                fix.root.join("dependencies.json"),
+                json!({"model":"http://127.0.0.1:1",
+                       "onebot":format!("http://{}", gateway.local_addr().unwrap())}).to_string(),
+            )
+            .unwrap();
+            fix.context = RuntimeContext::from_root(&fix.root).unwrap();
+            let script = Script::answering("must not run");
+            let engine = TurnEngine::new(&fix.context, &fix.cfg(), true)
+                .unwrap()
+                .with_scripted(script.clone());
+            let control = TurnControl::default_harness();
+            let turn = engine.run(TurnRequest {
+                key: "group:42".into(),
+                reason: "chat".into(),
+                inbound: vec!["group:42|message:1".into()],
+                prompt_refs: vec![],
+                cfg: fix.cfg(),
+                control: control.clone(),
+                payload: TurnPayload::Chat {
+                    prompt: "held".into(),
+                    mode: Mode::ChatOnly,
+                    media: vec![json!({"file":"held.gif"}), json!({"file":"later.gif"})],
+                    ack: None,
+                    before_turn: None,
+                },
+            });
+            tokio::pin!(turn);
+            let (stream, _) = tokio::select! {
+                result = &mut turn => panic!("missed media gate: {result:?}"),
+                peer = tokio::time::timeout(Duration::from_secs(5), gateway.accept()) => {
+                    peer.expect("gateway request").unwrap()
+                }
+            };
+            let limit = if reason == "turnTimeout" {
+                Duration::from_secs(6)
+            } else {
+                control.cancel(reason);
+                Duration::from_secs(2)
+            };
+            let result = tokio::time::timeout(limit, &mut turn).await;
+            drop(stream);
+            let outcome = result.expect("the turn waited for the blocked gateway");
+            assert!(matches!(
+                &outcome.disposition,
+                TurnDisposition::Cancelled { reason: observed } if observed == reason
+            ), "{outcome:?}");
+            assert!(script.seen().is_empty());
+            assert!(fix.turns().is_empty());
         }
     }
 

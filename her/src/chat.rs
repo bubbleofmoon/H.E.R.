@@ -1926,7 +1926,7 @@ async fn worker_with_defer_counter(
             owner: job.owner, resets: job.resets, mode_stamp: job.mode_stamp.clone(),
             admission: job.admission.clone(), admission_retries: 0,
         };
-        let before_turn: Box<dyn FnOnce() -> Option<String> + Send> = Box::new(move || {
+        let before_turn: crate::turn_engine::ChatCheck = std::sync::Arc::new(move || {
             let cfg = match check_context.load_config() {
                 Ok(cfg) => cfg,
                 Err(_) => {

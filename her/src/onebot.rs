@@ -835,6 +835,27 @@ mod bounded_media_tests {
         assert!(request.starts_with("POST /set_input_status HTTP/1.1"));
         assert!(elapsed<std::time::Duration::from_secs(2),"cosmetic status blocked: {elapsed:?}");
     }
+    #[tokio::test]
+    async fn media_deadline_caps_the_gateway_body_wait_and_skips_expired_requests() {
+        use std::time::{Duration, Instant};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let ob = OneBot::try_new_url(&url, "synthetic".into()).unwrap();
+        let fetch = move |deadline| {
+            ob.request_bounded_until("get_image", serde_json::json!({"file":"held.gif"}), 1024, Some(deadline))
+        };
+        let worker = tokio::task::spawn_blocking(move || {
+            assert!(fetch(Instant::now()).is_none());
+            assert!(fetch(Instant::now() + Duration::from_millis(500)).is_none());
+        });
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), worker).await
+            .expect("still waiting for the full gateway timeout").unwrap();
+        drop(stream);
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+    }
+
     #[test]
     // Exercise the bounded wire reader through its gateway request interface.
     // The peer stays open, so success requires stopping at the byte cap.
@@ -852,7 +873,7 @@ mod bounded_media_tests {
         });
         let ob = OneBot::try_new_url(&format!("http://127.0.0.1:{port}"), "synthetic".into()).unwrap();
         let started = std::time::Instant::now();
-        assert!(ob.request_bounded("get_image", serde_json::json!({"file":"image.png"}), 1024).is_none());
+        assert!(ob.request_bounded_until("get_image", serde_json::json!({"file":"image.png"}), 1024, None).is_none());
         let elapsed = started.elapsed();
         release.send(()).unwrap(); server.join().unwrap();
         assert!(elapsed < std::time::Duration::from_secs(2), "read past cap until the peer closed: {elapsed:?}");
@@ -1168,30 +1189,40 @@ impl OneBot {
     }
 
     /// Media replies must be bounded on the wire, before JSON/base64 copies.
-    pub fn request_bounded(
+    pub fn request_bounded_until(
         &self,
         action: &str,
         params: serde_json::Value,
         max_bytes: usize,
+        deadline: Option<std::time::Instant>,
     ) -> Option<serde_json::Value> {
+        let body = params.to_string();
+        let mut limits = crate::loopback_http::Deadlines::split(
+            crate::loopback_http::DEFAULT_CONNECT_TIMEOUT,
+            crate::loopback_http::DEFAULT_WRITE_TIMEOUT,
+            crate::loopback_http::DEFAULT_READ_TIMEOUT,
+        );
+        if let Some(end) = deadline {
+            let remaining = end.checked_duration_since(std::time::Instant::now())?;
+            if remaining.is_zero() {
+                return None;
+            }
+            limits.total = Some(remaining);
+        }
         let reply = self
             .post_raw(
                 &format!("/{action}"),
-                &params.to_string(),
-                crate::loopback_http::Deadlines::split(
-                    crate::loopback_http::DEFAULT_CONNECT_TIMEOUT,
-                    crate::loopback_http::DEFAULT_WRITE_TIMEOUT,
-                    crate::loopback_http::DEFAULT_READ_TIMEOUT,
-                ),
+                &body,
+                limits,
                 crate::loopback_http::ResponseLimits::new(max_bytes),
             )
             .ok()?;
-        reply
+        let (value, _) = reply
             .parse_json::<serde_json::Value>(
                 crate::loopback_http::JsonSurrogates::ReplaceLoneWithFffd,
             )
-            .ok()
-            .map(|(v, _)| v)
+            .ok()?;
+        deadline.is_none_or(|end| std::time::Instant::now() < end).then_some(value)
     }
 
     pub(crate) fn post_raw(
@@ -1961,10 +1992,10 @@ mod tests {
         assert_eq!(reply["data"]["message_id"], 42);
         assert_eq!(reply["data"]["note"], "hi \u{FFFD}");
 
-        // request_bounded() applies cap to decoded body length (payload.len() fits, payload.len() - 1 fails).
-        let exact = ob.request_bounded("get_image", serde_json::json!({"file": "a.png"}), payload.len());
+        // request_bounded_until() applies cap to decoded body length (payload.len() fits, payload.len() - 1 fails).
+        let exact = ob.request_bounded_until("get_image", serde_json::json!({"file": "a.png"}), payload.len(), None);
         assert!(exact.is_some());
-        let too_small = ob.request_bounded("get_image", serde_json::json!({"file": "a.png"}), payload.len() - 1);
+        let too_small = ob.request_bounded_until("get_image", serde_json::json!({"file": "a.png"}), payload.len() - 1, None);
         assert!(too_small.is_none());
         assert_eq!(transport.connect_count(), 3);
     }
@@ -2166,9 +2197,9 @@ mod tests {
 
         let big_payload = serde_json::json!({"blob": "x".repeat(256)});
         mem.push_reply("get_image", MemoryReply::Ok(big_payload.clone()));
-        assert!(ob.request_bounded("get_image", serde_json::json!({"file": "a.png"}), 64).is_none());
+        assert!(ob.request_bounded_until("get_image", serde_json::json!({"file": "a.png"}), 64, None).is_none());
         mem.push_reply("get_image", MemoryReply::Ok(big_payload));
-        let fits = ob.request_bounded("get_image", serde_json::json!({"file": "a.png"}), 1024).unwrap();
+        let fits = ob.request_bounded_until("get_image", serde_json::json!({"file": "a.png"}), 1024, None).unwrap();
         assert_eq!(fits["retcode"], 0);
 
         ob.set_input_status(7707, 1);
