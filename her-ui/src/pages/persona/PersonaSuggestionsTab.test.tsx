@@ -38,6 +38,11 @@ describe('PersonaSuggestionsTab', () => {
       createdAt: number;
       appliedVersion: number | null;
       previousActiveVersion: number | null;
+      undoState?: string;
+      applicationOrigin?: string;
+      applicationId?: string;
+      currentVersion?: number;
+      restoredVersion?: number;
     }> = [
       {
         id: 'ps_1',
@@ -141,10 +146,14 @@ describe('PersonaSuggestionsTab', () => {
           calls.push({ url, body });
           const target = suggestions.find((s) => s.id === body?.id);
           if (target) {
-            target.status = 'applied';
+            target.status = 'approved';
             target.previousActiveVersion = activeVersion;
             activeVersion += 1;
             target.appliedVersion = activeVersion;
+            target.currentVersion = activeVersion;
+            target.applicationId = 'app-manual';
+            target.applicationOrigin = 'manual';
+            target.undoState = 'eligible';
           }
           payload = {
             ok: true,
@@ -160,6 +169,9 @@ describe('PersonaSuggestionsTab', () => {
           if (target) {
             target.status = 'reverted';
             activeVersion = target.previousActiveVersion ?? 1;
+            target.currentVersion = activeVersion;
+            target.restoredVersion = activeVersion;
+            target.undoState = 'settled';
           }
           payload = {
             ok: true,
@@ -167,6 +179,7 @@ describe('PersonaSuggestionsTab', () => {
             personaId: 'p1',
             personaName: '小汐',
             activeVersion,
+            restoredVersion: activeVersion,
             suggestion: target,
           };
         } else if (url === '/api/personas/suggestions/reject') {
