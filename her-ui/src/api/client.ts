@@ -302,10 +302,6 @@ export async function submitLogout(): Promise<void> {
   markSessionChanged();
 }
 
-export async function fetchPendingItems(): Promise<{ pending?: unknown[]; items?: unknown[] }> {
-  return apiRequest<{ pending?: unknown[]; items?: unknown[] }>('/api/pending', { method: 'GET' });
-}
-
 export async function fetchReleaseStatus(): Promise<{ available?: { tag?: string } | null }> {
   return apiRequest<{ available?: { tag?: string } | null }>('/api/releases', { method: 'GET' });
 }

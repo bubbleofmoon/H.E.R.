@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile, unlink } from 'node:fs/promises';
+import path from 'node:path';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
 import { verifyPalette } from './palette.mjs';
 
@@ -99,6 +100,88 @@ async function runCheck(results, page, watcher, id, label, fn) {
   }
 }
 
+export async function verifyPendingSources(page, fixture, allowHttpErrors) {
+  const dataDir = path.join(fixture.root, 'data');
+  const interactions = path.join(dataDir, 'pending-owner-interaction.json');
+  const reminders = path.join(dataDir, 'schedule.json');
+  const schedule = await readFile(reminders);
+  const original = await readFile(interactions).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  const restore = () => original === null ? unlink(interactions) : writeFile(interactions, original);
+  const injected = 'invalid-fixture-input';
+  const refresh = page.getByRole('button', { name: '立即刷新' });
+  const unknown = page.getByRole('button', { name: '待处理队列总数未知' });
+  const approval = page.getByText('Fixture group approval approve', { exact: false }).first();
+  const waitReady = async () => {
+    await page.waitForFunction(button => button && !button.disabled, await refresh.elementHandle());
+  };
+  const isPendingGet = response =>
+    response.request().method() === 'GET' && new URL(response.url()).pathname === '/api/pending';
+
+  let pendingGets = 0;
+  const writes = [];
+  const onRequest = request => {
+    const pathname = new URL(request.url()).pathname;
+    if (request.method() === 'GET' && pathname === '/api/pending') pendingGets++;
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method())) writes.push(pathname);
+  };
+
+  const refreshPending = async () => {
+    await waitReady();
+    const before = pendingGets;
+    const [response] = await Promise.all([
+      page.waitForResponse(isPendingGet),
+      refresh.click(),
+    ]);
+    assert.equal(pendingGets, before + 1, 'one GET per refresh');
+    return response;
+  };
+  async function check(interactionOk, reminderOk, label) {
+    const response = await refreshPending();
+    assert.equal(response.status(), interactionOk || reminderOk ? 200 : 503);
+    const body = await response.json();
+    if (interactionOk || reminderOk) {
+      assert.deepEqual(body.sources, { interactions: interactionOk, reminders: reminderOk });
+      assert.equal(body.pending.length, reminderOk ? 2 : 0);
+    } else {
+      assert.equal(body.ok, false);
+    }
+    assert.equal(JSON.stringify(body).includes(injected), false);
+    await page.getByText(label).first().waitFor({ state: 'visible' });
+    await unknown.waitFor({ state: interactionOk && reminderOk ? 'hidden' : 'visible' });
+    await approval.waitFor({ state: reminderOk ? 'visible' : 'hidden' });
+    assert.equal(await page.getByText(injected).count(), 0);
+  }
+
+  await approval.waitFor({ state: 'visible' });
+  page.on('request', onRequest);
+  async function breakSources() {
+    try {
+      await writeFile(interactions, injected);
+      await check(false, true, '管理员交互暂不可用');
+      await writeFile(reminders, injected);
+      await allowHttpErrors(page, [503], () => check(false, false, '待处理队列暂不可用'), '/api/pending');
+    } finally {
+      await restore();
+    }
+    await check(true, false, '提醒审批暂不可用');
+  }
+
+  try {
+    try {
+      await breakSources();
+    } finally {
+      await writeFile(reminders, schedule);
+    }
+    await check(true, true, '需管理员在 QQ 私聊确认/答复');
+  } finally {
+    page.off('request', onRequest);
+  }
+  assert.deepEqual(writes, []);
+}
+
 export async function runFaultSuite({
   browser,
   viewport,
@@ -137,6 +220,10 @@ export async function runFaultSuite({
       await runCheck(results, page, watcher, 'delayed-out-of-order',
         'Share status across the header and Overview, recover by keyboard and drop older replies',
         () => verifySharedStatus(page, allowHttpErrors));
+
+      await runCheck(results, page, watcher, 'pending-sources',
+        'Verify partial pending sources, total outage and recovery without writes',
+        () => verifyPendingSources(page, fixture, allowHttpErrors));
 
       await runCheck(results, page, watcher, 'partial-500-malformed-json',
         'Partial HTTP 500 + malformed JSON render graceful error notices without pageerror/CSP', async () => {

@@ -12,7 +12,6 @@ import {
   sessionRevisionNow,
   subscribeSession,
   fetchConversationStates,
-  fetchPendingItems,
   fetchQqLoginState,
   fetchReleaseStatus,
   fetchSettingsList,
@@ -24,7 +23,7 @@ import {
   setUnauthorizedHandler,
   submitLogout,
 } from '../api/client';
-import { fetchStatusDetail, type StatusDetail } from '../api/run';
+import { fetchPendingDetailed, fetchStatusDetail, type PendingQueue, type StatusDetail } from '../api/run';
 import {
   InspectorTarget,
   LEGACY_REDIRECTS,
@@ -121,7 +120,10 @@ interface ConsoleContextValue extends Observation {
   jumpToSetting: (key: string, openDrawer?: boolean) => void;
   runState: string;
   globalMode: string;
-  pendingCount: number;
+  queue: PendingQueue | null;
+  pendingLoading: boolean;
+  pendingCount: number | null;
+  refreshAfterDecision: () => Promise<void>;
   updateAvailable: string | null;
   qqLoginState: string;
   triggerQqLoginWindow: () => void;
@@ -231,7 +233,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     : statusPhase === 'stale' ? '状态已过期'
     : statusDetail?.socialV2Paused === true ? '已暂停'
     : statusDetail?.socialV2Paused === false ? '运行中' : '调度状态未知';
-  const [pendingCount, setPendingCount] = useState(0);
+  const [queue, setQueue] = useState<PendingQueue | null | undefined>(undefined);
+  const pendingSeq = useRef(0);
+  const pendingCount = queue?.sources.interactions && queue.sources.reminders ? queue.pending.length : null;
   const [updateAvailable, setUpdateAvailable] = useState<string | null>(null);
   const [qqLoginState, setQqLoginState] = useState('unknown');
   const [liveDisconnected, setLiveDisconnected] = useState(false);
@@ -434,17 +438,30 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   useEffect(() => subscribeSession(() => {
     liveSeqRef.current++;
+    pendingSeq.current++;
+    setQueue(undefined);
     setObservation(initialObservation);
   }), []);
+
+  const refreshAfterDecision = useCallback(async () => {
+    const seq = ++pendingSeq.current;
+    setQueue(undefined);
+    // The decision is committed. Only the read can be retried.
+    const next = await fetchPendingDetailed().catch(() => null);
+    if (seq !== pendingSeq.current || signingOutRef.current) return;
+    setQueue(next);
+    if (!next?.sources.reminders || !next.sources.interactions) pushToast('审批已处理，待办未能完整刷新，请刷新总览。', 'warn');
+  }, [pushToast]);
 
   const refreshLiveData = useCallback(async () => {
     if (signingOutRef.current) return;
     const seq = ++liveSeqRef.current;
     const session = sessionRevisionNow();
+    const queueRequest = ++pendingSeq.current;
     const qqEpoch = qqEventSeqRef.current;
     const results = await Promise.allSettled([
       fetchStatusDetail(),
-      fetchPendingItems(),
+      fetchPendingDetailed(),
       fetchSettingsList(),
       fetchConversationStates(),
       fetchQqLoginState(),
@@ -466,6 +483,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       consecutiveLiveFailuresRef.current = 0;
       setLiveDisconnected(false);
       setObservation(initialObservation);
+      setQueue(undefined);
       return;
     } else if (anyFulfilled) {
       consecutiveLiveFailuresRef.current = 0;
@@ -497,11 +515,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setUpdateAvailable(fallbackUpdate);
     }
 
-    if (pendingRes.status === 'fulfilled') {
-      const items = Array.isArray(pendingRes.value.pending)
-        ? pendingRes.value.pending
-        : pendingRes.value.items;
-      setPendingCount(Array.isArray(items) ? items.length : 0);
+    if (queueRequest === pendingSeq.current) {
+      setQueue(pendingRes.status === 'fulfilled' ? pendingRes.value : null);
     }
 
     const checkedSettings = settingsRes.status === 'fulfilled' && settingsRes.value.ok
@@ -548,10 +563,12 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const cancelRefresh = useCallback(() => {
     authSeqRef.current++;
     liveSeqRef.current++;
+    pendingSeq.current++;
   }, []);
 
   const clearSession = useCallback(() => {
     setObservation(initialObservation);
+    setQueue(undefined);
     settingsRef.current = null;
     setSettingJump(null);
     setConfirmRequest(null);
@@ -578,6 +595,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!status.authenticated) {
         liveSeqRef.current++;
         setObservation(initialObservation);
+        pendingSeq.current++;
+        setQueue(undefined);
       }
       if (!status.passwordSet && !isDesktopOrigin()) {
         if (pathname !== '/setup') navigate('setup');
@@ -1107,7 +1126,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         ...observation,
         runState,
         globalMode,
+        queue: queue ?? null,
+        pendingLoading: queue === undefined,
         pendingCount,
+        refreshAfterDecision,
         updateAvailable,
         qqLoginState,
         triggerQqLoginWindow,

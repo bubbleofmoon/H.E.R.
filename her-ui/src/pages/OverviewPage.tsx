@@ -10,11 +10,9 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import {
-  PendingItem,
   TokenSeriesResponse,
   TokenSummaryResponse,
   fetchInboundGaps,
-  fetchPendingDetailed,
   fetchTokenSeries24h,
   fetchTokenSummary,
   fetchTurns,
@@ -54,12 +52,20 @@ export const OverviewPage: React.FC = () => {
     statusPhase,
     statusAt,
     runState,
+    queue,
+    pendingCount,
+    pendingLoading,
   } = useConsole();
 
   const [loading, setLoading] = useState(true);
   const lastUpdated = statusAt === null ? '—' : new Date(statusAt).toLocaleTimeString('zh-CN', { hour12: false });
-  const [partialError, setPartialError] = useState<string | null>(null);
-  const [pending, setPending] = useState<PendingItem[]>([]);
+  const [failed, setFailed] = useState<string[]>([]);
+  const pending = queue?.pending ?? [];
+  const missing = pendingLoading ? '' : !queue ? '待处理队列暂不可用'
+    : !queue.sources.interactions ? '管理员交互暂不可用'
+    : !queue.sources.reminders ? '提醒审批暂不可用' : '';
+  const errors = missing ? ['待处理队列', ...failed] : failed;
+  const countLabel = pendingLoading ? '读取中' : pendingCount === null ? '总数未知' : `${pendingCount} 项`;
   const [series24h, setSeries24h] = useState<TokenSeriesResponse | null>(null);
   const [tokenSummary, setTokenSummary] = useState<TokenSummaryResponse | null>(null);
   const [pausedTurnCount, setPausedTurnCount] = useState(0);
@@ -89,9 +95,8 @@ export const OverviewPage: React.FC = () => {
     const seq = ++loadSeqRef.current;
     if (!quiet) setLoading(true);
 
-    const [pendingRes, seriesRes, summaryRes, turnsRes, gapsRes] =
+    const [seriesRes, summaryRes, turnsRes, gapsRes] =
       await Promise.allSettled([
-        fetchPendingDetailed(),
         fetchTokenSeries24h(),
         fetchTokenSummary(),
         fetchTurns(),
@@ -101,12 +106,6 @@ export const OverviewPage: React.FC = () => {
     if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
     const failedSources: string[] = [];
-
-    if (pendingRes.status === 'fulfilled') {
-      setPending(pendingRes.value.pending);
-    } else {
-      failedSources.push('待处理队列');
-    }
 
     if (seriesRes.status === 'fulfilled') {
       setSeries24h(seriesRes.value);
@@ -132,11 +131,7 @@ export const OverviewPage: React.FC = () => {
       failedSources.push('入站缺口');
     }
 
-    if (failedSources.length > 0) {
-      setPartialError(`部分监控数据读取失败：${failedSources.join('、')}`);
-    } else {
-      setPartialError(null);
-    }
+    setFailed(failedSources);
 
     setLoading(false);
   }, []);
@@ -272,9 +267,9 @@ export const OverviewPage: React.FC = () => {
         }
       />
 
-      {partialError && (
+      {errors.length > 0 && (
         <Callout tone="warn" role="alert" compact>
-          {partialError}
+          部分监控数据读取失败：{errors.join('、')}
         </Callout>
       )}
 
@@ -344,10 +339,11 @@ export const OverviewPage: React.FC = () => {
         <Card className="p-3.5">
           <div className="text-micro font-medium text-fg-muted">待处理审批与提问</div>
           <div className="mt-1 text-title font-semibold tabular-nums text-fg">
-            {pending.length}
+            {pendingCount ?? countLabel}
           </div>
           <div className="mt-1 text-micro text-fg-secondary">
-            {pending.length > 0 ? '需管理员在 QQ 私聊确认/答复' : '当前无阻塞的待办项'}
+            {pendingLoading ? '正在核实待办' : missing ? `已确认 ${pending.length} 项`
+              : pending.length > 0 ? '需管理员在 QQ 私聊确认/答复' : '当前无阻塞的待办项'}
           </div>
         </Card>
 
@@ -403,14 +399,15 @@ export const OverviewPage: React.FC = () => {
           <CardHeader
             title="待处理审批与提问"
             subtitle="只读展示 /api/pending 队列：当前后端通过管理员 QQ 私聊接收答复，可在此一键复制指令或答复文本"
-            actions={<Badge tone={pending.length > 0 ? 'warn' : 'neutral'}>{pending.length} 项</Badge>}
+            actions={<Badge tone={pendingCount === 0 ? 'neutral' : 'warn'}>{countLabel}</Badge>}
           />
           <div className="divide-y divide-hairline">
-            {loading && status === null && pending.length === 0 ? (
+            {missing && <div className="p-4 text-warn-fg" role="status">{missing}，请刷新重试。</div>}
+            {pendingLoading ? (
               <div className="p-4">
                 <SkeletonLines lines={3} />
               </div>
-            ) : pending.length === 0 ? (
+            ) : pendingCount === 0 ? (
               <div className="p-4">
                 <EmptyState
                   title="暂无待处理审批或提问"

@@ -27,6 +27,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
     runState,
     globalMode,
     pendingCount,
+    pendingLoading,
     updateAvailable,
     theme,
     toggleTheme,
@@ -143,14 +144,15 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
             <Badge tone="neutral" className="hidden sm:inline-flex">
               {globalMode}
             </Badge>
-            {pendingCount > 0 && (
+            {!pendingLoading && pendingCount !== 0 && (
               <button
                 type="button"
+                aria-label={pendingCount === null ? '待处理队列总数未知' : `待处理 ${pendingCount} 项`}
                 onClick={() => navigate('overview')}
                 className="inline-flex h-7 items-center gap-1 rounded-md border border-warn-border bg-warn-soft px-2 text-compact font-medium text-warn-fg"
               >
                 <Bell className="h-3 w-3" />
-                <span>{pendingCount}</span>
+                <span>{pendingCount ?? '?'}</span>
               </button>
             )}
             {updateAvailable && (

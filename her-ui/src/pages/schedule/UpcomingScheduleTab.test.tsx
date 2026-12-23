@@ -7,10 +7,12 @@ import { UpcomingScheduleTab } from './UpcomingScheduleTab';
 const runScheduleActionMock = vi.fn().mockResolvedValue({ ok: true });
 const openConfirmMock = vi.fn();
 const pushToastMock = vi.fn();
+const refreshAfterDecision = vi.fn().mockResolvedValue(undefined);
 
 vi.mock('../../stores/consoleStore', () => ({
   usePageEditor: vi.fn(),
   useConsole: () => ({
+    refreshAfterDecision,
     openConfirm: openConfirmMock,
     pushToast: pushToastMock,
   }),
@@ -25,7 +27,8 @@ vi.mock('../../api/system', async (importOriginal) => {
 });
 
 describe('UpcomingScheduleTab HER attribution and group approvals', () => {
-  it('marks HER items as HER, shows target member, and triggers approve on pending group reminders', async () => {
+  it.each(['approve', 'deny'])('refreshes the verified queue after %s of a group reminder', async (action) => {
+    vi.clearAllMocks();
     const user = userEvent.setup();
     const setBusy = vi.fn();
     const setCreateOpen = vi.fn();
@@ -86,8 +89,11 @@ describe('UpcomingScheduleTab HER attribution and group approvals', () => {
     expect(screen.getByText(/1001/)).toBeInTheDocument();
     expect(screen.getAllByText('群聊提醒待批').length).toBeGreaterThanOrEqual(2);
 
-    const approveBtn = screen.getByRole('button', { name: '批准' });
-    await user.click(approveBtn);
-    expect(runScheduleActionMock).toHaveBeenCalledWith('approval:remapp-1', 'approve', {});
+    await user.click(screen.getByRole('button', { name: action === 'approve' ? '批准' : '拒绝' }));
+    if (action === 'deny') await openConfirmMock.mock.calls[0][0].onConfirm();
+    expect(runScheduleActionMock).toHaveBeenCalledWith('approval:remapp-1', action, {});
+    expect(refreshAfterDecision).toHaveBeenCalledTimes(1);
+    expect(onRefreshUpcoming).toHaveBeenCalledTimes(1);
+    expect(onRefreshUpcoming).toHaveBeenCalledWith('approval:remapp-1');
   });
 });

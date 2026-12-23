@@ -386,9 +386,27 @@ export async function saveSocialV2Activity(
   });
 }
 
-export async function fetchPendingDetailed(): Promise<{ pending: PendingItem[] }> {
-  const res = await apiRequest<{ pending?: PendingItem[] }>('/api/pending', { method: 'GET' });
-  return { pending: Array.isArray(res.pending) ? res.pending : [] };
+export interface PendingQueue {
+  pending: PendingItem[];
+  sources: { interactions: boolean; reminders: boolean };
+}
+
+export async function fetchPendingDetailed(): Promise<PendingQueue> {
+  const { pending, sources } = await apiRequest<PendingQueue>('/api/pending', { method: 'GET' });
+  if (!Array.isArray(pending) || typeof sources?.interactions !== 'boolean' ||
+      typeof sources.reminders !== 'boolean' || !(sources.interactions || sources.reminders)) {
+    throw new Error('待处理队列不可用');
+  }
+  for (const item of pending) {
+    const reminder = item?.kind === 'reminderApproval' || item?.toolName === 'reminder_create' ||
+      item?.toolName === 'reminder_change';
+    if (typeof item?.key !== 'string' || !item.key.trim() ||
+        !['approval', 'reminderApproval', 'question'].includes(item.kind) ||
+        !(reminder ? sources.reminders : sources.interactions)) {
+      throw new Error('待处理项来源未确认');
+    }
+  }
+  return { pending, sources };
 }
 
 export async function fetchTokenSeries24h(): Promise<TokenSeriesResponse> {
