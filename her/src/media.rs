@@ -1,9 +1,39 @@
 //! Frozen-JS media acquisition/fallbacks, shared by inline delivery and media tools.
-use crate::media_normalize::{normalize_diagnosed, Normalized};
+use crate::media_normalize::{normalize_while, Normalized};
 use crate::onebot::OneBot;
 use crate::runtime::RuntimeContext;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+use std::time::Instant;
+
+mod incoming;
+pub(crate) use incoming::model_parts;
+
+struct Budget<'a> {
+    deadline: Option<Instant>,
+    cancelled: &'a dyn Fn() -> bool,
+    reduced: std::cell::Cell<bool>,
+}
+
+impl Budget<'_> {
+    fn unlimited() -> Self {
+        Self {
+            deadline: None,
+            cancelled: &|| false,
+            reduced: std::cell::Cell::new(false),
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if (self.cancelled)() {
+            return Err("preparation_cancelled".into());
+        }
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err("preparation_timeout".into());
+        }
+        Ok(())
+    }
+}
 
 // Reserve the worst-case source size before any I/O. No queued request retains
 // source bytes: four permits cap decoded source buffers at 4 * 20 MiB/process.
@@ -13,9 +43,14 @@ pub fn admit_source() -> Option<tokio::sync::SemaphorePermit<'static>> {
     SOURCE_GATE.try_acquire().ok()
 }
 
-fn read_image_path_diagnosed(path: &std::path::Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read;
+fn read_image_path_diagnosed(
+    path: &std::path::Path,
+    max_bytes: usize,
+    budget: &Budget<'_>,
+) -> Result<Vec<u8>, String> {
+    budget.check()?;
     let file = std::fs::File::open(path).map_err(|_| "gateway_local_read_failed".to_string())?;
+    budget.check()?;
     let meta_len = file
         .metadata()
         .map_err(|_| "gateway_local_read_failed".to_string())?
@@ -25,10 +60,28 @@ fn read_image_path_diagnosed(path: &std::path::Path, max_bytes: usize) -> Result
             "local_bytes_exceeded(bytes={meta_len},max={max_bytes})"
         ));
     }
+    read_image_stream(file, max_bytes, budget)
+}
+
+fn read_image_stream(
+    file: impl std::io::Read,
+    max_bytes: usize,
+    budget: &Budget<'_>,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut input = file.take(max_bytes as u64 + 1);
     let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "gateway_local_read_failed".to_string())?;
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        budget.check()?;
+        match input.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("gateway_local_read_failed".into()),
+        }
+    }
+    budget.check()?;
     if bytes.len() > max_bytes {
         return Err(format!(
             "local_bytes_exceeded(bytes={},max={max_bytes})",
@@ -39,7 +92,7 @@ fn read_image_path_diagnosed(path: &std::path::Path, max_bytes: usize) -> Result
 }
 
 pub fn read_image_path(path: &std::path::Path, max_bytes: usize) -> Result<Vec<u8>, ()> {
-    read_image_path_diagnosed(path, max_bytes).map_err(|_| ())
+    read_image_path_diagnosed(path, max_bytes, &Budget::unlimited()).map_err(|_| ())
 }
 
 #[derive(Clone, Copy)]
@@ -155,13 +208,19 @@ pub fn format_failure_log(media_type: &str, reason: &str) -> String {
     format!("[media] acquire failed: media_type={media_type} reason={reason}")
 }
 
-fn accepted_diagnosed(bytes: Vec<u8>, limits: Limits) -> Result<(Normalized, usize), String> {
+fn accepted_diagnosed(
+    bytes: Vec<u8>,
+    limits: Limits,
+    budget: &Budget<'_>,
+) -> Result<(Normalized, usize), String> {
+    budget.check()?;
     let raw = bytes.len();
     if raw > limits.bytes {
         return Err(format!("bytes_exceeded(bytes={raw},max={})", limits.bytes));
     }
-    let normalized = normalize_diagnosed(&bytes, limits.pixels)
+    let normalized = normalize_while(&bytes, limits.pixels, || budget.check().is_ok())
         .map_err(|e| format!("normalize:{}", e.diagnostic()))?;
+    budget.check()?;
     Ok((normalized, raw))
 }
 
@@ -196,16 +255,26 @@ fn qq_downscaled_spec_url(raw: &str) -> Option<String> {
     Some(out.into())
 }
 
-fn fetch_url_bytes_with<F>(url: &str, max_bytes: usize, mut fetcher: F) -> Result<Vec<u8>, String>
+fn fetch_url_bytes_with<F>(
+    url: &str,
+    max_bytes: usize,
+    budget: &Budget<'_>,
+    mut fetcher: F,
+) -> Result<Vec<u8>, String>
 where
     F: FnMut(&str, usize) -> Result<Vec<u8>, String>,
 {
+    budget.check()?;
     match fetcher(url, max_bytes) {
         Ok(bytes) => Ok(bytes),
         Err(err) => {
             let reason = classify_fetch_error(&err);
             if reason == "fetch_body_too_large" {
                 if let Some(fallback_url) = qq_downscaled_spec_url(url) {
+                    budget.check()?;
+                    if budget.deadline.is_some() && budget.reduced.replace(true) {
+                        return Err(reason.to_string());
+                    }
                     return fetcher(&fallback_url, max_bytes).map_err(|err2| {
                         format!("{reason};spec720:{}", classify_fetch_error(&err2))
                     });
@@ -218,22 +287,31 @@ where
 
 /// Fetch image bytes through `safe_fetch`, retrying oversized QQ NT `spec=0` URLs at `spec=720`.
 pub fn fetch_url_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    fetch_url_bytes_with(url, max_bytes, |u, cap| {
+    fetch_url_bytes_with(url, max_bytes, &Budget::unlimited(), |u, cap| {
         crate::safe_fetch::fetch_bytes(u, cap).map(|f| f.bytes)
     })
 }
 
-fn from_url_diagnosed(url: &str, limits: Limits) -> Result<(Normalized, usize), String> {
-    let bytes = fetch_url_bytes(url, limits.bytes)?;
-    accepted_diagnosed(bytes, limits)
+fn from_url_diagnosed(
+    url: &str,
+    limits: Limits,
+    budget: &Budget<'_>,
+) -> Result<(Normalized, usize), String> {
+    let bytes = fetch_url_bytes_with(url, limits.bytes, budget, |u, cap| {
+        crate::safe_fetch::fetch_image_until(u, cap, budget.deadline, budget.cancelled)
+            .map(|f| f.bytes)
+    })?;
+    accepted_diagnosed(bytes, limits, budget)
 }
 
 fn try_gateway_b64_fields(
     obj: &Value,
     limits: Limits,
+    budget: &Budget<'_>,
     reasons: &mut Vec<String>,
 ) -> Option<(Normalized, usize)> {
     for name in ["data", "base64", "file"] {
+        budget.check().ok()?;
         let Some(s) = obj.get(name).and_then(Value::as_str) else {
             continue;
         };
@@ -281,7 +359,7 @@ fn try_gateway_b64_fields(
             continue;
         }
         match STANDARD.decode(compact) {
-            Ok(bytes) => match accepted_diagnosed(bytes, limits) {
+            Ok(bytes) => match accepted_diagnosed(bytes, limits, budget) {
                 Ok(img) => return Some(img),
                 Err(reason) => reasons.push(format!("gateway_b64:{name}:{reason}")),
             },
@@ -301,6 +379,7 @@ fn from_gateway_diagnosed(
     ob: &OneBot,
     media: &Value,
     limits: Limits,
+    budget: &Budget<'_>,
 ) -> Result<(Normalized, usize), String> {
     let file = media
         .get("file")
@@ -311,13 +390,16 @@ fn from_gateway_diagnosed(
     if !safe_file_ref(file) {
         return Err("gateway_unsafe_file_ref".to_string());
     }
+    budget.check()?;
     let reply = ob
-        .request_bounded(
+        .request_bounded_until(
             "get_image",
             json!({"file": file}),
             limits.bytes.saturating_mul(4) / 3 + 4096,
+            budget.deadline,
         )
         .ok_or_else(|| "gateway_request_failed".to_string())?;
+    budget.check()?;
     if reply.get("retcode").and_then(Value::as_i64).unwrap_or(0) != 0 || reply["status"] == "failed"
     {
         return Err("gateway_reply_failed".to_string());
@@ -326,11 +408,12 @@ fn from_gateway_diagnosed(
         .get("data")
         .ok_or_else(|| "gateway_missing_data".to_string())?;
     let mut reasons = Vec::new();
-    if let Some(img) = try_gateway_b64_fields(obj, limits, &mut reasons) {
+    if let Some(img) = try_gateway_b64_fields(obj, limits, budget, &mut reasons) {
         return Ok(img);
     }
+    budget.check()?;
     if let Some(url) = obj.get("url").and_then(Value::as_str) {
-        match from_url_diagnosed(url, limits) {
+        match from_url_diagnosed(url, limits, budget) {
             Ok(img) => return Ok(img),
             Err(reason) => reasons.push(format!("gateway_url:{reason}")),
         }
@@ -348,26 +431,30 @@ fn from_gateway_diagnosed(
             reasons.join(";")
         });
     };
+    budget.check()?;
     let Ok(path) = std::fs::canonicalize(raw_path) else {
         return push_joined(reasons, "gateway_local_missing");
     };
     let Some(home_dir) = cfg.pointer("/snowluma/homeDir").and_then(Value::as_str) else {
         return push_joined(reasons, "gateway_missing_home_dir");
     };
+    budget.check()?;
     let Ok(home) = std::fs::canonicalize(home_dir) else {
         return push_joined(reasons, "gateway_missing_home_dir");
     };
     if !path.starts_with(home) {
         return push_joined(reasons, "gateway_local_outside_home");
     }
+    budget.check()?;
     let Ok(runtime_root) = std::fs::canonicalize(context.runtime_root()) else {
         return push_joined(reasons, "gateway_missing_runtime_root");
     };
     if !path.starts_with(runtime_root) {
         return push_joined(reasons, "gateway_local_outside_root");
     }
-    match read_image_path_diagnosed(&path, limits.bytes) {
-        Ok(bytes) => match accepted_diagnosed(bytes, limits) {
+    budget.check()?;
+    match read_image_path_diagnosed(&path, limits.bytes, budget) {
+        Ok(bytes) => match accepted_diagnosed(bytes, limits, budget) {
             Ok(img) => Ok(img),
             Err(reason) => push_joined(reasons, &reason),
         },
@@ -405,6 +492,7 @@ fn fetch_image_diagnosed(
     ob: Option<&OneBot>,
     media: &Value,
     limits: Limits,
+    budget: &Budget<'_>,
 ) -> Result<(Normalized, usize), String> {
     let id = emoji_id(media);
     let sticker = media["kind"] == "sticker"
@@ -414,13 +502,13 @@ fn fetch_image_diagnosed(
             .map(|v| v == "1" || v == 1)
             .unwrap_or(false);
     let gateway = || match ob {
-        Some(ob) => from_gateway_diagnosed(context, cfg, ob, media, limits),
+        Some(ob) => from_gateway_diagnosed(context, cfg, ob, media, limits, budget),
         None => Err("gateway_unavailable".to_string()),
     };
     let urls = || {
         let mut errors = Vec::new();
         if let Some(url) = media.get("url").and_then(Value::as_str) {
-            match from_url_diagnosed(url, limits) {
+            match from_url_diagnosed(url, limits, budget) {
                 Ok(img) => return Ok(img),
                 Err(reason) => errors.push(format!("url:{reason}")),
             }
@@ -431,7 +519,7 @@ fn fetch_image_diagnosed(
                 &id[..2]
             );
             if media.get("url").and_then(Value::as_str).map(str::trim) != Some(candidate.as_str()) {
-                match from_url_diagnosed(&candidate, limits) {
+                match from_url_diagnosed(&candidate, limits, budget) {
                     Ok(img) => return Ok(img),
                     Err(reason) => errors.push(format!("qq_sticker:{reason}")),
                 }
@@ -451,7 +539,8 @@ pub fn image_values(n: &Normalized) -> Vec<Value> {
         .iter()
         .enumerate()
         .map(|(i, img)| {
-            let mut v = json!({"mimeType": img.mime, "data": STANDARD.encode(&img.bytes)});
+            let mut v = json!({"mimeType": img.mime});
+            v["data"] = Value::String(STANDARD.encode(&img.bytes));
             if n.images.len() > 1 {
                 v["frameIndex"] = json!(i + 1);
                 if i == 0 {
@@ -466,79 +555,35 @@ pub fn image_values(n: &Normalized) -> Vec<Value> {
         .collect()
 }
 
-pub fn images(context: &RuntimeContext, cfg: &Value, media_list: &[Value]) -> Vec<Value> {
-    let limits = Limits::from_config(cfg);
-    let ob = crate::console::media_onebot(context, cfg).ok();
-    let mut out = Vec::new();
-    let mut total = 0;
-    for (i, media) in media_list.iter().enumerate() {
+struct Item {
+    base: Value,
+    kind: &'static str,
+}
+
+struct Prepared {
+    entries: Vec<Value>,
+    raw: usize,
+}
+
+impl Item {
+    fn new(index: usize, media: &Value, limits: Limits) -> Self {
         let kind = match media.get("kind").and_then(Value::as_str) {
             Some("face") => "face",
             Some("sticker") => "sticker",
             _ => "image",
         };
-        let mut base = json!({"index": i + 1, "kind": kind});
-        if i >= limits.count {
-            eprintln!(
-                "{}",
-                format_failure_log(
-                    kind,
-                    &format!("batch_count_exceeded(index={},max={})", i + 1, limits.count)
-                )
+        let mut base = json!({"index": index + 1, "kind": kind});
+        if index >= limits.count {
+            let reason = format!(
+                "batch_count_exceeded(index={},max={})",
+                index + 1,
+                limits.count
             );
+            eprintln!("{}", format_failure_log(kind, &reason));
             base["text"] = json!(format!("（超过单条上限 {}，已跳过）", limits.count));
-            out.push(base);
-            continue;
+            return Self { base, kind };
         }
-        if !media.is_object() {
-            continue;
-        }
-        for field in ["file", "url", "emojiId", "summary", "subType"]
-            .into_iter()
-            .filter(|_| kind != "face")
-        {
-            if let Some(v) = media
-                .get(field)
-                .filter(|v| !v.is_null() && *v != "" && *v != 0 && *v != false)
-            {
-                base[field] = json!(v
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| v.to_string()));
-            }
-        }
-        let Some(_source) = admit_source() else {
-            eprintln!("{}", format_failure_log(kind, "source_gate_busy"));
-            base["text"] = json!(if kind == "face" {
-                let id = media
-                    .get("faceId")
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| v.to_string())
-                    })
-                    .unwrap_or_default();
-                base["faceId"] = json!(id);
-                let summary = media.get("summary").and_then(Value::as_str).unwrap_or("");
-                if summary.is_empty() {
-                    format!("[表情#{id}]")
-                } else {
-                    format!("[表情:{summary}]")
-                }
-            } else {
-                format!(
-                    "（{}获取失败）",
-                    if kind == "sticker" {
-                        "表情"
-                    } else {
-                        "图片"
-                    }
-                )
-            });
-            out.push(base);
-            continue;
-        };
-        let (image, fallback, success_text) = if kind == "face" {
+        if kind == "face" {
             let id = media
                 .get("faceId")
                 .map(|v| {
@@ -551,23 +596,62 @@ pub fn images(context: &RuntimeContext, cfg: &Value, media_list: &[Value]) -> Ve
                 base["faceId"] = json!(id);
             }
             let summary = media.get("summary").and_then(Value::as_str).unwrap_or("");
-            let fallback = if summary.is_empty() {
+            base["text"] = json!(if summary.is_empty() {
                 format!("[表情#{id}]")
             } else {
                 format!("[表情:{summary}]")
-            };
-            let face = id
-                .parse::<i64>()
-                .ok()
-                .and_then(|id| {
-                    ob.as_ref()?.request_bounded(
+            });
+        } else {
+            base["text"] = json!(format!(
+                "（{}获取失败）",
+                if kind == "sticker" {
+                    "表情"
+                } else {
+                    "图片"
+                }
+            ));
+        }
+        Self { base, kind }
+    }
+
+    fn failure(&self, reason: &str) -> Prepared {
+        eprintln!("{}", format_failure_log(self.kind, reason));
+        Prepared {
+            entries: vec![self.base.clone()],
+            raw: 0,
+        }
+    }
+
+    fn prepare(
+        &self,
+        context: &RuntimeContext,
+        cfg: &Value,
+        ob: Option<&OneBot>,
+        media: &Value,
+        limits: Limits,
+        budget: &Budget<'_>,
+    ) -> Prepared {
+        if let Err(reason) = budget.check() {
+            return self.failure(&reason);
+        }
+        let (image, success_text) = if self.kind == "face" {
+            let id = self
+                .base
+                .get("faceId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let parsed = id.parse::<i64>().ok();
+            let face = parsed
+                .and_then(|face_id| {
+                    ob?.request_bounded_until(
                         "fetch_face_entity",
-                        json!({"face_id": id, "refresh": false}),
+                        json!({"face_id": face_id, "refresh": false}),
                         64 * 1024,
+                        budget.deadline,
                     )
                 })
                 .filter(|r| r.get("retcode").and_then(Value::as_i64).unwrap_or(0) == 0)
-                .and_then(|r| r.get("data").cloned());
+                .and_then(|mut r| r.get_mut("data").map(Value::take));
             let desc = face
                 .as_ref()
                 .and_then(|f| {
@@ -577,104 +661,168 @@ pub fn images(context: &RuntimeContext, cfg: &Value, media_list: &[Value]) -> Ve
                         .or_else(|| f.get("emoji_name_alias")?.as_array()?.first()?.as_str())
                 })
                 .unwrap_or("");
-            let img = match face.as_ref().and_then(|f| f.get("url")?.as_str()) {
-                Some(u) => from_url_diagnosed(u, limits),
-                None => Err(if face.is_some() {
-                    "face_missing_url".to_string()
-                } else if id.parse::<i64>().is_err() {
-                    "face_invalid_id".to_string()
-                } else {
-                    "face_gateway_failed".to_string()
-                }),
+            let image = match face.as_ref().and_then(|f| f.get("url")?.as_str()) {
+                Some(url) => from_url_diagnosed(url, limits, budget),
+                None => {
+                    let reason = if face.is_some() {
+                        "face_missing_url"
+                    } else if parsed.is_none() {
+                        "face_invalid_id"
+                    } else {
+                        "face_gateway_failed"
+                    };
+                    Err(reason.to_string())
+                }
             };
             let text = if desc.is_empty() {
                 String::new()
             } else {
                 format!("[表情:{desc}]")
             };
-            (
-                img,
-                if text.is_empty() {
-                    fallback
-                } else {
-                    text.clone()
-                },
-                text,
-            )
+            (image, text)
         } else {
             (
-                fetch_image_diagnosed(context, cfg, ob.as_ref(), media, limits),
-                format!(
-                    "（{}获取失败）",
-                    if kind == "sticker" {
-                        "表情"
-                    } else {
-                        "图片"
-                    }
-                ),
+                fetch_image_diagnosed(context, cfg, ob, media, limits, budget),
                 String::new(),
             )
         };
+        if let Err(reason) = budget.check() {
+            return self.failure(&reason);
+        }
         match image {
-            Ok((n, raw_len)) => {
-                if total + raw_len > limits.bytes {
-                    eprintln!(
-                        "{}",
-                        format_failure_log(
-                            kind,
-                            &format!(
-                                "batch_bytes_exceeded(total={total},raw={raw_len},max={})",
-                                limits.bytes
-                            )
-                        )
-                    );
-                    base["text"] = json!(format!(
-                        "（{}体积超过上限，已略过）",
-                        if kind == "sticker" {
-                            "表情"
-                        } else {
-                            "图片"
-                        }
-                    ));
-                    out.push(base);
-                    continue;
-                }
-                total += raw_len;
-                for img in image_values(&n) {
-                    let mut entry = base.clone();
-                    entry["text"] = json!(success_text);
-                    for (k, v) in img.as_object().into_iter().flatten() {
-                        entry[k] = v.clone();
-                    }
-                    if !success_text.is_empty() {
-                        if let Some(note) = img.get("text").and_then(Value::as_str) {
-                            entry["text"] = json!(format!("{success_text} {note}"));
-                        }
-                    }
-                    out.push(entry);
-                }
-            }
+            Ok((normalized, raw)) => Prepared {
+                entries: self.success_entries(&normalized, &success_text),
+                raw,
+            },
             Err(reason) => {
-                eprintln!("{}", format_failure_log(kind, &reason));
-                base["text"] = json!(fallback);
-                out.push(base);
+                let mut missing = self.failure(&reason);
+                if !success_text.is_empty() {
+                    missing.entries[0]["text"] = Value::String(success_text);
+                }
+                missing
             }
         }
+    }
+
+    fn success_entries(&self, normalized: &Normalized, caption: &str) -> Vec<Value> {
+        image_values(normalized)
+            .into_iter()
+            .map(|mut frame| {
+                let note = frame.get("text").and_then(Value::as_str).unwrap_or("");
+                let text = match (caption, note) {
+                    ("", note) => note.to_owned(),
+                    (caption, "") => caption.to_owned(),
+                    _ => format!("{caption} {note}"),
+                };
+                for (field, value) in self.base.as_object().into_iter().flatten() {
+                    frame[field] = value.clone();
+                }
+                frame["text"] = Value::String(text);
+                frame
+            })
+            .collect()
+    }
+
+    fn accept(&self, prepared: Prepared, total: &mut usize, limits: Limits) -> Vec<Value> {
+        let Prepared { entries, raw } = prepared;
+        if *total + raw > limits.bytes {
+            let reason = format!(
+                "batch_bytes_exceeded(total={total},raw={raw},max={})",
+                limits.bytes
+            );
+            eprintln!("{}", format_failure_log(self.kind, &reason));
+            let mut base = self.base.clone();
+            base["text"] = json!(format!(
+                "（{}体积超过上限，已略过）",
+                if self.kind == "sticker" {
+                    "表情"
+                } else {
+                    "图片"
+                }
+            ));
+            return vec![base];
+        }
+        *total += raw;
+        entries
+    }
+}
+
+pub fn images(context: &RuntimeContext, cfg: &Value, media_list: &[Value]) -> Vec<Value> {
+    let limits = Limits::from_config(cfg);
+    let ob = crate::console::media_onebot(context, cfg).ok();
+    let mut out = Vec::new();
+    let mut total = 0;
+    for (index, media) in media_list.iter().enumerate() {
+        if !media.is_object() && index < limits.count {
+            continue;
+        }
+        let mut item = Item::new(index, media, limits);
+        if index >= limits.count {
+            out.push(item.base);
+            continue;
+        }
+        if item.kind != "face" {
+            for field in ["file", "url", "emojiId", "summary", "subType"] {
+                if let Some(v) = media
+                    .get(field)
+                    .filter(|v| !v.is_null() && *v != "" && *v != 0 && *v != false)
+                {
+                    item.base[field] = Value::String(
+                        v.as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| v.to_string()),
+                    );
+                }
+            }
+        }
+        let Some(_source) = admit_source() else {
+            if item.kind == "face" && item.base.get("faceId").is_none() {
+                item.base["faceId"] = json!("");
+            }
+            out.extend(item.failure("source_gate_busy").entries);
+            continue;
+        };
+        let result = item.prepare(
+            context,
+            cfg,
+            ob.as_ref(),
+            media,
+            limits,
+            &Budget::unlimited(),
+        );
+        out.extend(item.accept(result, &mut total, limits));
     }
     out
 }
 
-pub fn model_parts(context: &RuntimeContext, cfg: &Value, list: &[Value]) -> Vec<Value> {
+fn parts_for(entries: Vec<Value>) -> Vec<Value> {
     let mut parts = Vec::new();
-    for img in images(context, cfg, list) {
+    for mut img in entries {
         let label = if img["kind"] == "face" {
             "表情"
         } else {
             "图片"
         };
-        parts.push(json!({"type": "text", "text": format!("[{label}{}]{}", img["index"], img.get("text").and_then(Value::as_str).unwrap_or(""))}));
-        if img.get("data").is_some() {
-            parts.push(json!({"type": "image", "mediaType": img["mimeType"], "data": img["data"], "name": format!("qq-image-{}.{}", img["index"], img["mimeType"].as_str().unwrap_or("image/jpeg").split('/').nth(1).unwrap_or("jpg"))}));
+        let text = format!(
+            "[{label}{}]{}",
+            img["index"],
+            img["text"].as_str().unwrap_or("")
+        );
+        parts.push(json!({"type": "text", "text": text}));
+        if let Some(data) = img.get_mut("data").map(Value::take) {
+            let subtype = img["mimeType"]
+                .as_str()
+                .unwrap_or("image/jpeg")
+                .split('/')
+                .nth(1)
+                .unwrap_or("jpg");
+            let mut part = json!({
+                "type": "image",
+                "mediaType": img["mimeType"],
+                "name": format!("qq-image-{}.{}", img["index"], subtype)
+            });
+            part["data"] = data;
+            parts.push(part);
         }
     }
     parts
@@ -683,6 +831,80 @@ pub fn model_parts(context: &RuntimeContext, cfg: &Value, list: &[Value]) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delayed_file_read_cannot_continue_or_reach_the_decoder_after_stop() {
+        use std::cell::Cell;
+        struct FileChunk<'a>(&'a Cell<bool>);
+        impl std::io::Read for FileChunk<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(!self.0.replace(true), "read again after cancellation");
+                buf[0] = 1;
+                Ok(1)
+            }
+        }
+        let cancelled = Cell::new(false);
+        let budget = Budget {
+            cancelled: &|| cancelled.get(),
+            ..Budget::unlimited()
+        };
+        assert_eq!(
+            read_image_stream(FileChunk(&cancelled), 16, &budget).unwrap_err(),
+            "preparation_cancelled"
+        );
+        assert_eq!(
+            normalize_while(&[], 1, || !cancelled.get())
+                .unwrap_err()
+                .diagnostic(),
+            "preparation_stopped"
+        );
+        assert!(read_image_stream(&[0u8; 17][..], 16, &Budget::unlimited())
+            .unwrap_err()
+            .starts_with("local_bytes_exceeded"));
+        assert_eq!(
+            read_image_stream(&[0u8; 16][..], 16, &Budget::unlimited())
+                .unwrap()
+                .len(),
+            16
+        );
+    }
+
+    #[test]
+    fn smaller_image_retry_is_shared_by_an_items_sources_and_cannot_outlive_the_turn() {
+        let url = "https://multimedia.nt.qq.com.cn/download?spec=0";
+        let budget = Budget {
+            deadline: Some(Instant::now() + std::time::Duration::from_secs(30)),
+            ..Budget::unlimited()
+        };
+        let mut attempts = Vec::new();
+        for _ in 0..2 {
+            assert!(fetch_url_bytes_with(url, 10, &budget, |url, limit| {
+                attempts.push((url.to_string(), limit));
+                Err("响应体超过大小上限".into())
+            })
+            .is_err());
+        }
+        assert_eq!(
+            attempts,
+            [
+                (url.to_string(), 10),
+                (url.replace("spec=0", "spec=720"), 10),
+                (url.to_string(), 10),
+            ]
+        );
+        let stop = std::cell::Cell::new(false);
+        let stopped = Budget {
+            cancelled: &|| stop.get(),
+            reduced: std::cell::Cell::new(false),
+            ..budget
+        };
+        let error = fetch_url_bytes_with(url, 10, &stopped, |raw, _| {
+            assert_eq!(raw, url);
+            stop.set(true);
+            Err("响应体超过大小上限".into())
+        });
+        assert_eq!(error.unwrap_err(), "preparation_cancelled");
+    }
 
     #[test]
     fn classify_fetch_error_maps_safe_fetch_and_redacts_secrets() {
@@ -744,7 +966,8 @@ mod tests {
             false,
         ));
         let ok_obj = json!({"data": "", "base64": "not-base64!", "file": png_b64});
-        let (_, raw) = try_gateway_b64_fields(&ok_obj, limits, &mut reasons).unwrap();
+        let (_, raw) =
+            try_gateway_b64_fields(&ok_obj, limits, &Budget::unlimited(), &mut reasons).unwrap();
         assert!(raw > 0);
         assert_eq!(reasons, vec!["gateway_b64:base64:decode_failed"]);
 
@@ -753,7 +976,10 @@ mod tests {
         malformed_gif.pop();
         let bad_gif = STANDARD.encode(malformed_gif);
         let fail_obj = json!({"data": bad_gif, "base64": "", "file": "C:/not/a/file.gif"});
-        assert!(try_gateway_b64_fields(&fail_obj, limits, &mut err_reasons).is_none());
+        assert!(
+            try_gateway_b64_fields(&fail_obj, limits, &Budget::unlimited(), &mut err_reasons)
+                .is_none()
+        );
         assert_eq!(
             err_reasons,
             vec!["gateway_b64:data:normalize:gif_missing_trailer"]
@@ -767,10 +993,11 @@ mod tests {
             bytes: 10,
             pixels: 64_000_000,
         };
-        let err = accepted_diagnosed(vec![0u8; 11], limits).unwrap_err();
+        let err = accepted_diagnosed(vec![0u8; 11], limits, &Budget::unlimited()).unwrap_err();
         assert_eq!(err, "bytes_exceeded(bytes=11,max=10)");
 
-        let err2 = accepted_diagnosed(b"<html>".to_vec(), limits).unwrap_err();
+        let err2 =
+            accepted_diagnosed(b"<html>".to_vec(), limits, &Budget::unlimited()).unwrap_err();
         assert_eq!(err2, "normalize:unsupported_format");
     }
 
@@ -781,7 +1008,12 @@ mod tests {
             bytes: 1024,
             pixels: 64_000_000,
         };
-        let url_err = from_url_diagnosed("ftp://secret.example/private.png", limits).unwrap_err();
+        let url_err = from_url_diagnosed(
+            "ftp://secret.example/private.png",
+            limits,
+            &Budget::unlimited(),
+        )
+        .unwrap_err();
         assert_eq!(url_err, "fetch_invalid_url");
         assert!(!url_err.contains("secret"));
 
@@ -848,7 +1080,7 @@ mod tests {
             "https://multimedia.nt.qq.com.cn/download?appid=1406&fileid=abc&spec=720&rkey=rk";
 
         let mut seen = Vec::new();
-        let bytes = fetch_url_bytes_with(orig, 1024, |u, _| {
+        let bytes = fetch_url_bytes_with(orig, 1024, &Budget::unlimited(), |u, _| {
             seen.push(u.to_string());
             if u == orig {
                 Err("响应体超过大小上限".to_string())
@@ -861,7 +1093,7 @@ mod tests {
         assert_eq!(seen, vec![orig.to_string(), downscaled.to_string()]);
 
         let mut seen_forbidden = Vec::new();
-        let err = fetch_url_bytes_with(orig, 1024, |u, _| {
+        let err = fetch_url_bytes_with(orig, 1024, &Budget::unlimited(), |u, _| {
             seen_forbidden.push(u.to_string());
             Err("抓取失败：HTTP 403".to_string())
         })
@@ -869,7 +1101,7 @@ mod tests {
         assert_eq!(err, "fetch_http_status");
         assert_eq!(seen_forbidden, vec![orig.to_string()]);
 
-        let both_err = fetch_url_bytes_with(orig, 1024, |u, _| {
+        let both_err = fetch_url_bytes_with(orig, 1024, &Budget::unlimited(), |u, _| {
             if u == orig {
                 Err("响应体超过大小上限".to_string())
             } else {
