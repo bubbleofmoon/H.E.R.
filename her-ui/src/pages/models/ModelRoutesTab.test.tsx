@@ -72,7 +72,7 @@ describe('ModelRoutesTab context thresholds', () => {
       const url = String(input);
       if (init?.method === 'POST') writes.push(url);
       if (url === '/api/auth/status') return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
-      if (url === '/api/settings') return Response.json({ ok: true, settings: settings.map(item => ({ ...item, scope: 'global' })), searchPolicy, storeError: storeError ? 'unavailable' : null });
+      if (url === '/api/settings') return Response.json({ ok: true, settings: settings.map(item => ({ ...item, scope: 'global', ...(!storeError && ['harness.routes', 'harness.model', 'harness.decision.route'].includes(item.key) ? { routeRevision: 'a'.repeat(64) } : {}) })), searchPolicy, storeError: storeError ? 'unavailable' : null });
       if (url === '/api/settings/models') {
         onModelsRequest?.();
         if (modelsGate) await modelsGate;
@@ -385,11 +385,21 @@ describe('ModelRoutesTab context thresholds', () => {
 
     const backend = vi.mocked(fetch).getMockImplementation();
     vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const endpoint = String(input);
+      if (endpoint === '/api/settings/routes/preview') {
+        return Response.json({
+          ok: true, routeRevision: 'a'.repeat(64), proposalRevision: 'd'.repeat(64),
+          beforeCount: 2, afterCount: 1, repairInvalidList: false, losesLastModel: false,
+          decisionEffect: 'unchanged', decisionMissing: false,
+        });
+      }
       const response = await backend!(input, init);
-      if (String(input) !== '/api/settings') return response;
+      if (endpoint !== '/api/settings') return response;
       const result = await response.json();
       const routeItem = result.settings.find((item: SettingItemView) => item.key === 'harness.routes');
       routeItem.value = [{ id: 'primary', model: 'other-tab' }];
+      routeItem.editRevision = 'fixture-revision-two';
+      for (const item of result.settings) if (item.routeRevision) item.routeRevision = 'b'.repeat(64);
       return Response.json(result);
     });
 
@@ -405,14 +415,19 @@ describe('ModelRoutesTab context thresholds', () => {
     const editor = screen.getByRole('textbox', { name: '模型路由链（harness.routes）' });
     fireEvent.change(editor, { target: { value: draft } });
     const backend = vi.mocked(fetch).getMockImplementation();
-    const received: { expectedRevision?: string }[] = [];
-    const expected = action === 'reset' ? 'b'.repeat(64) : 'fixture-revision-one';
+    const received: { expectedRevision?: string; settings?: Record<string, unknown>; confirm?: boolean; proposalRevision?: string }[] = [];
+    const expected = action === 'reset' ? 'b'.repeat(64) : 'a'.repeat(64);
     vi.mocked(fetch).mockImplementation(async (input, init) => {
       const endpoint = String(input);
       if (!endpoint.startsWith('/api/settings/') || init?.method !== 'POST') return backend!(input, init);
       if (endpoint === '/api/settings/routes/reset-preview') return Response.json({
         ok: true, setting: 'harness.routes', routeRevision: expected,
         beforeCount: 2, afterCount: 1, losesLastModel: false, repairInvalidList: false, decisionEffect: 'unchanged',
+      });
+      if (endpoint === '/api/settings/routes/preview') return Response.json({
+        ok: true, routeRevision: expected, proposalRevision: 'd'.repeat(64),
+        beforeCount: 2, afterCount: 1, repairInvalidList: false, losesLastModel: false,
+        decisionEffect: 'unchanged', decisionMissing: false,
       });
       const write = JSON.parse(String(init?.body ?? '{}'));
       received.push(write);
@@ -433,10 +448,62 @@ describe('ModelRoutesTab context thresholds', () => {
     } else {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
       expect(await screen.findByText(/草稿已保留/)).toBeInTheDocument();
+      expect(Object.keys(received[0]?.settings ?? {})).toEqual(['harness.routes']);
+      expect(received[0]?.settings?.['harness.routes']).toEqual([
+        expect.objectContaining({ id: 'primary', model: 'mine', protocol: 'responses' }),
+      ]);
+      expect(received[0]?.confirm).toBe(true);
+      expect(received[0]?.proposalRevision).toBe('d'.repeat(64));
     }
     expect(received).toHaveLength(1);
     expect(received[0]?.expectedRevision).toBe(expected);
     expect(editor).toHaveValue(draft);
+  });
+
+  it('saves edited route fields through one grouped proposal', async () => {
+    await renderRoutes();
+    const draft = [
+      { id: 'primary', model: 'a', protocol: 'responses' },
+      { id: 'backup', model: 'b' },
+    ];
+    fireEvent.change(screen.getByRole('textbox', { name: '模型路由链（harness.routes）' }), {
+      target: { value: JSON.stringify(draft) },
+    });
+    const backend = vi.mocked(fetch).getMockImplementation();
+    const previews: { settings?: Record<string, unknown>; expectedRevision?: string }[] = [];
+    const applies: { settings?: Record<string, unknown>; expectedRevision?: string; confirm?: boolean; proposalRevision?: string }[] = [];
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const endpoint = String(input);
+      if (endpoint === '/api/settings/routes/preview') {
+        previews.push(JSON.parse(String(init?.body ?? '{}')));
+        return Response.json({
+          ok: true, routeRevision: 'a'.repeat(64), proposalRevision: 'd'.repeat(64),
+          beforeCount: 2, afterCount: 2, repairInvalidList: false, losesLastModel: false,
+          decisionEffect: 'unchanged', decisionMissing: false,
+        });
+      }
+      if (endpoint === '/api/settings/routes/apply') {
+        applies.push(JSON.parse(String(init?.body ?? '{}')));
+        return Response.json({
+          ok: true, proposalRevision: 'd'.repeat(64),
+          applied: [{ setting: 'harness.routes', changed: true, revision: 2 }],
+        });
+      }
+      return backend!(input, init);
+    });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
+    await vi.waitFor(() => expect(applies).toHaveLength(1));
+    expect(previews).toHaveLength(1);
+    expect(Object.keys(previews[0]?.settings ?? {})).toEqual(['harness.routes']);
+    expect(previews[0]?.expectedRevision).toBe('a'.repeat(64));
+    expect(applies[0]?.expectedRevision).toBe('a'.repeat(64));
+    expect(applies[0]?.confirm).toBe(true);
+    expect(applies[0]?.proposalRevision).toBe('d'.repeat(64));
+    expect(Object.keys(applies[0]?.settings ?? {})).toEqual(['harness.routes']);
+    expect(applies[0]?.settings?.['harness.routes']).toEqual([
+      expect.objectContaining({ id: 'primary', model: 'a', protocol: 'responses' }),
+      expect.objectContaining({ id: 'backup', model: 'b' }),
+    ]);
   });
 
   it('uses the model ID for an implicit route, including an unsaved model change', async () => {

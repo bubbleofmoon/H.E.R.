@@ -52,6 +52,7 @@ export interface SettingItemView {
   default?: unknown;
   stored?: unknown;
   editRevision?: string;
+  routeRevision?: string;
   kind: {
     type: string;
     min?: number;
@@ -336,7 +337,7 @@ export function isSettingWriteLocked(key: string): boolean {
   return (activeSettingWrites.get(key) ?? 0) > 0;
 }
 
-async function runWithSettingWriteLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+export async function runWithSettingWriteLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   activeSettingWrites.set(key, (activeSettingWrites.get(key) ?? 0) + 1);
   const prev = settingWriteChains.get(key) ?? Promise.resolve();
   const next = prev.catch(() => undefined).then(fn);
