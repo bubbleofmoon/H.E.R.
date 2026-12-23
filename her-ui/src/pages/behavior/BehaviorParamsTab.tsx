@@ -2,13 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, ChevronDown, ChevronRight, RefreshCw, Sliders } from 'lucide-react';
 import { SettingItemView } from '../../api/client';
 import {
-  fetchSocialV2Activity,
-  fetchStatusDetail,
   resetSocialV2,
   saveMode,
   saveRoleMode,
   setSocialV2Activity,
-  StatusDetail,
 } from '../../api/config';
 import { EmptyState, SearchInput, SegmentedControl } from '../../components/ConsoleWidgets';
 import {
@@ -37,18 +34,32 @@ function isAdvancedBehaviorSetting(item: SettingItemView): boolean {
   return item.key.startsWith('proactive.');
 }
 
+function isKnownMode(mode: string): boolean {
+  return MODE_OPTIONS.some((opt) => opt.value === mode);
+}
+
 export const BehaviorParamsTab: React.FC = () => {
   const {
-    settings, settingsAvailable, authLoading, navigate, jumpToSetting, refreshLiveData, openConfirm, pushToast,
+    settings, settingsAvailable, authLoading, navigate, jumpToSetting,
+    statusDetail, statusPhase, refreshLiveData, openConfirm, pushToast,
   } = useConsole();
 
-  const [statusDetail, setStatusDetail] = useState<StatusDetail | null>(null);
-  const [socialPaused, setSocialPaused] = useState<boolean | null>(null);
-  const [loadingRuntime, setLoadingRuntime] = useState(true);
-  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const runtimeReady = statusPhase === 'ready' && statusDetail !== null;
+  const loadingRuntime = statusPhase === 'loading';
+  const savedMode = statusDetail?.mode ?? '';
+  const savedPreset = statusDetail?.closedAgentPreset ?? '';
+  const socialPaused =
+    runtimeReady && typeof statusDetail.socialV2Paused === 'boolean'
+      ? statusDetail.socialV2Paused
+      : null;
+  const runtimeError =
+    statusPhase === 'unavailable'
+      ? '运行状态不可用，请点击“刷新状态”重试。'
+      : statusPhase === 'stale'
+        ? '运行状态可能已过期，请点击“刷新状态”重试。'
+        : null;
 
-  const [modeDraft, setModeDraft] = useState<string>('mimic');
-  const [presetDraft, setPresetDraft] = useState<string>('');
+  const [edit, setEdit] = useState<{ mode: string; preset: string } | null>(null);
   const [savingMode, setSavingMode] = useState(false);
   const [togglingRoleMode, setTogglingRoleMode] = useState(false);
   const [togglingActivity, setTogglingActivity] = useState(false);
@@ -59,100 +70,35 @@ export const BehaviorParamsTab: React.FC = () => {
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   const mountedRef = useRef(true);
-  const loadSeqRef = useRef(0);
-  const statusDetailRef = useRef<StatusDetail | null>(null);
-  const modeDraftRef = useRef(modeDraft);
-  const presetDraftRef = useRef(presetDraft);
-
-  useEffect(() => {
-    statusDetailRef.current = statusDetail;
-    modeDraftRef.current = modeDraft;
-    presetDraftRef.current = presetDraft;
-  }, [statusDetail, modeDraft, presetDraft]);
-
-  const loadRuntimeState = useCallback(
-    async (opts?: { preserveDrafts?: boolean }) => {
-      const seq = ++loadSeqRef.current;
-      setLoadingRuntime(true);
-      try {
-        const [statusRes, activityRes] = await Promise.allSettled([
-          fetchStatusDetail(),
-          fetchSocialV2Activity(),
-        ]);
-        if (!mountedRef.current || seq !== loadSeqRef.current) return;
-
-        const errors: string[] = [];
-        if (statusRes.status === 'fulfilled') {
-          const s = statusRes.value;
-          const prevStatus = statusDetailRef.current;
-          const wasModeDirty =
-            prevStatus !== null &&
-            (modeDraftRef.current !== prevStatus.mode ||
-              (modeDraftRef.current === 'closed-agent' &&
-                presetDraftRef.current !== (prevStatus.closedAgentPreset || '')));
-
-          setStatusDetail(s);
-          if (!opts?.preserveDrafts || !wasModeDirty) {
-            setModeDraft(s.mode);
-            setPresetDraft(s.closedAgentPreset || '');
-          }
-          if (activityRes.status !== 'fulfilled') {
-            setSocialPaused(Boolean(s.socialV2Paused));
-          }
-        } else {
-          errors.push(`状态读取失败：${formatErrorMessage(statusRes.reason)}`);
-        }
-
-        if (activityRes.status === 'fulfilled') {
-          setSocialPaused(Boolean(activityRes.value.paused));
-        } else {
-          errors.push(`暂停状态读取失败：${formatErrorMessage(activityRes.reason)}`);
-        }
-
-        if (errors.length > 0) {
-          const msg = errors.join('；');
-          setRuntimeError(msg);
-          pushToast(msg, 'danger');
-        } else {
-          setRuntimeError(null);
-        }
-      } finally {
-        if (mountedRef.current && seq === loadSeqRef.current) {
-          setLoadingRuntime(false);
-        }
-      }
-    },
-    [pushToast],
-  );
 
   useEffect(() => {
     mountedRef.current = true;
-    let cancelled = false;
-    void Promise.resolve().then(() => {
-      if (!cancelled) {
-        void loadRuntimeState({ preserveDrafts: false });
-      }
-    });
     return () => {
-      cancelled = true;
       mountedRef.current = false;
     };
-  }, [loadRuntimeState]);
+  }, []);
 
+  const modeValue = edit?.mode ?? savedMode;
+  const presetValue = edit?.preset ?? savedPreset;
+  const savedModeSupported = statusDetail !== null && isKnownMode(savedMode);
+  const canEditMode = runtimeReady && savedModeSupported;
+  const currentRoleMode = runtimeReady && (statusDetail.roleMode === 'active' || statusDetail.roleMode === 'silent')
+    ? statusDetail.roleMode : null;
   const modeDirty =
     statusDetail !== null &&
-    (modeDraft !== statusDetail.mode ||
-      (modeDraft === 'closed-agent' && presetDraft !== (statusDetail.closedAgentPreset || '')));
+    (modeValue !== savedMode ||
+      (modeValue === 'closed-agent' && presetValue !== savedPreset));
 
   const handleSaveMode = useCallback(async () => {
-    if (savingMode || statusDetail === null) return;
+    if (savingMode || !canEditMode || !isKnownMode(modeValue)) return;
     setSavingMode(true);
     try {
-      const preset = modeDraft === 'closed-agent' ? presetDraft.trim() : undefined;
-      const res = await saveMode(modeDraft, preset);
+      const preset = modeValue === 'closed-agent' ? presetValue.trim() : undefined;
+      const res = await saveMode(modeValue, preset);
       if (!mountedRef.current) return;
+      setEdit(null);
       pushToast(`运行模式已切换为 ${res.mode}`, 'success');
-      await Promise.all([loadRuntimeState({ preserveDrafts: false }), refreshLiveData()]);
+      await refreshLiveData();
     } catch (err) {
       if (mountedRef.current) {
         pushToast(formatErrorMessage(err, '切换运行模式失败'), 'danger');
@@ -162,12 +108,10 @@ export const BehaviorParamsTab: React.FC = () => {
         setSavingMode(false);
       }
     }
-  }, [savingMode, statusDetail, modeDraft, presetDraft, pushToast, loadRuntimeState, refreshLiveData]);
+  }, [savingMode, canEditMode, modeValue, presetValue, pushToast, refreshLiveData]);
 
   const discardModeDraft = useCallback(() => {
-    if (!statusDetailRef.current) return;
-    setModeDraft(statusDetailRef.current.mode);
-    setPresetDraft(statusDetailRef.current.closedAgentPreset || '');
+    setEdit(null);
   }, []);
 
   const extraModeDirty = useMemo<ExtraDirtySource | null>(() => {
@@ -247,13 +191,13 @@ export const BehaviorParamsTab: React.FC = () => {
   );
 
   const handleRoleModeChange = async (next: 'silent' | 'active') => {
-    if (togglingRoleMode || statusDetail === null || statusDetail.roleMode === next) return;
+    if (togglingRoleMode || !currentRoleMode || currentRoleMode === next) return;
     setTogglingRoleMode(true);
     try {
       const res = await saveRoleMode(next);
       if (!mountedRef.current) return;
       pushToast(`角色参与度已切换为 ${res.roleMode ?? next}`, 'success');
-      await Promise.all([loadRuntimeState({ preserveDrafts: true }), refreshLiveData()]);
+      await refreshLiveData();
     } catch (err) {
       if (mountedRef.current) {
         pushToast(formatErrorMessage(err, '切换角色参与度失败'), 'danger');
@@ -266,12 +210,11 @@ export const BehaviorParamsTab: React.FC = () => {
   };
 
   const handleToggleActivity = async (nextPaused: boolean) => {
-    if (togglingActivity) return;
+    if (togglingActivity || !runtimeReady || socialPaused === null) return;
     setTogglingActivity(true);
     try {
       const res = await setSocialV2Activity(nextPaused);
       if (!mountedRef.current) return;
-      setSocialPaused(res.paused);
       pushToast(res.paused ? '已暂停社交运行时调度' : '已恢复社交运行时调度', 'success');
       await refreshLiveData();
     } catch (err) {
@@ -297,7 +240,7 @@ export const BehaviorParamsTab: React.FC = () => {
           await resetSocialV2();
           if (!mountedRef.current) return;
           pushToast('已重置社交运行时状态', 'success');
-          await Promise.all([loadRuntimeState({ preserveDrafts: true }), refreshLiveData()]);
+          await refreshLiveData();
         } catch (err) {
           if (mountedRef.current) {
             pushToast(formatErrorMessage(err, '重置社交状态失败'), 'danger');
@@ -340,9 +283,6 @@ export const BehaviorParamsTab: React.FC = () => {
     </div>
   );
 
-  const currentRoleMode = statusDetail?.roleMode === 'silent' ? 'silent' : 'active';
-  const hasKnownModeOption = MODE_OPTIONS.some((opt) => opt.value === modeDraft);
-
   return (
     <div className="space-y-4">
       <Card className="p-4">
@@ -354,7 +294,7 @@ export const BehaviorParamsTab: React.FC = () => {
               size="sm"
               variant="secondary"
               disabled={loadingRuntime}
-              onClick={() => void loadRuntimeState({ preserveDrafts: true })}
+              onClick={() => void refreshLiveData()}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loadingRuntime ? 'animate-spin' : ''}`} />
               刷新状态
@@ -373,19 +313,23 @@ export const BehaviorParamsTab: React.FC = () => {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-compact font-semibold text-fg">运行模式</span>
               <div className="flex items-center gap-1.5">
-                <Badge tone="accent">{statusDetail?.mode || '—'}</Badge>
+                <Badge tone="accent">
+                  {statusPhase === 'stale' ? '上次确认' : '已保存'} {savedMode || '—'}
+                  {savedMode === 'closed-agent' && ` · 预设 ${savedPreset || '默认'}`}
+                  {runtimeReady && !savedModeSupported && '（暂不支持）'}
+                </Badge>
               </div>
             </div>
 
             <div className="space-y-2">
               <Select
                 aria-label="选择运行模式"
-                value={modeDraft}
-                disabled={savingMode || statusDetail === null}
-                onChange={(e) => setModeDraft(e.target.value)}
+                value={modeValue}
+                disabled={savingMode || !canEditMode}
+                onChange={(e) => setEdit({ mode: e.target.value, preset: presetValue })}
               >
-                {!hasKnownModeOption && (
-                  <option value={modeDraft}>{modeDraft}</option>
+                {!isKnownMode(modeValue) && (
+                  <option value={modeValue}>{modeValue || '—'}</option>
                 )}
                 {MODE_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -394,7 +338,7 @@ export const BehaviorParamsTab: React.FC = () => {
                 ))}
               </Select>
 
-              {modeDraft === 'closed-agent' && (
+              {modeValue === 'closed-agent' && (
                 <div>
                   <label
                     htmlFor="behavior-closed-agent-preset"
@@ -405,9 +349,9 @@ export const BehaviorParamsTab: React.FC = () => {
                   <TextInput
                     id="behavior-closed-agent-preset"
                     type="text"
-                    value={presetDraft}
-                    disabled={savingMode || statusDetail === null}
-                    onChange={(e) => setPresetDraft(e.target.value)}
+                    value={presetValue}
+                    disabled={savingMode || !canEditMode}
+                    onChange={(e) => setEdit({ mode: modeValue, preset: e.target.value })}
                     placeholder="输入预设 ID（可选）"
                   />
                 </div>
@@ -415,12 +359,12 @@ export const BehaviorParamsTab: React.FC = () => {
 
               <div className="flex items-center justify-between gap-2 pt-1">
                 <span className="text-micro text-fg-muted">
-                  通过 POST /api/mode 立即下发。
+                  应用后立即生效。
                 </span>
                 <Button
                   size="sm"
                   variant="primary"
-                  disabled={savingMode || statusDetail === null || !modeDirty}
+                  disabled={savingMode || !canEditMode || !isKnownMode(modeValue) || !modeDirty}
                   onClick={() => void handleSaveMode()}
                 >
                   {savingMode ? '应用中…' : '应用运行模式'}
@@ -436,18 +380,20 @@ export const BehaviorParamsTab: React.FC = () => {
                   角色参与模式（roleMode）
                 </span>
                 <Badge tone={currentRoleMode === 'active' ? 'success' : 'warn'}>
-                  {currentRoleMode === 'active' ? '主动参与' : '静默观察'}
+                  {currentRoleMode === 'active' ? '主动参与' : currentRoleMode === 'silent' ? '静默观察' : '状态未知'}
                 </Badge>
               </div>
-              <SegmentedControl
-                value={currentRoleMode}
-                disabled={togglingRoleMode || statusDetail === null}
-                onChange={(next) => void handleRoleModeChange(next)}
-                options={[
-                  { value: 'active', label: 'active · 主动发言' },
-                  { value: 'silent', label: 'silent · 静默观察' },
-                ]}
-              />
+              {currentRoleMode && (
+                <SegmentedControl
+                  value={currentRoleMode}
+                  disabled={togglingRoleMode}
+                  onChange={(next) => void handleRoleModeChange(next)}
+                  options={[
+                    { value: 'active', label: 'active · 主动发言' },
+                    { value: 'silent', label: 'silent · 静默观察' },
+                  ]}
+                />
+              )}
             </div>
 
             <div className="flex items-center justify-between gap-3 border-t border-hairline pt-2.5">
@@ -456,14 +402,16 @@ export const BehaviorParamsTab: React.FC = () => {
                   暂停社交调度（socialV2）
                 </div>
                 <div className="text-micro text-fg-muted">
-                  {socialPaused
-                    ? '当前处于暂停状态，仅保留人工与控制面操作。'
-                    : '当前正常监听并响应会话。'}
+                  {socialPaused === null
+                    ? '暂停状态不可用。'
+                    : socialPaused
+                      ? '二代仿真调度已暂停。'
+                      : '二代仿真调度未暂停。'}
                 </div>
               </div>
               <Switch
                 checked={socialPaused === true}
-                disabled={togglingActivity || socialPaused === null}
+                disabled={togglingActivity || !runtimeReady || socialPaused === null}
                 onChange={(next) => void handleToggleActivity(next)}
                 label="暂停社交调度"
               />

@@ -8,7 +8,9 @@ import {
   captureDesktopTokenFromUrl,
   clearDesktopBearer,
   fetchAuthStatus,
-  fetchConsoleStatus,
+  markSessionChanged,
+  sessionRevisionNow,
+  subscribeSession,
   fetchConversationStates,
   fetchPendingItems,
   fetchQqLoginState,
@@ -22,7 +24,7 @@ import {
   setUnauthorizedHandler,
   submitLogout,
 } from '../api/client';
-import { canonicalMode } from '../utils/participationMode';
+import { fetchStatusDetail, type StatusDetail } from '../api/run';
 import {
   InspectorTarget,
   LEGACY_REDIRECTS,
@@ -79,7 +81,15 @@ export interface DirtyEntry {
   onDiscard: () => void;
 }
 
-interface ConsoleContextValue {
+interface Observation {
+  statusDetail: StatusDetail | null;
+  statusPhase: 'loading' | 'ready' | 'stale' | 'unavailable';
+  statusAt: number | null;
+}
+
+const initialObservation: Observation = { statusDetail: null, statusPhase: 'loading', statusAt: null };
+
+interface ConsoleContextValue extends Observation {
   page: PageId;
   activeTabs: Record<string, string>;
   setActiveTab: (pageId: string, tabId: string) => void;
@@ -213,8 +223,14 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [expiredNotice, setExpiredNotice] = useState<string | null>(null);
-  const [runState, setRunState] = useState('检查中');
-  const [globalMode, setGlobalMode] = useState('—');
+  const [observation, setObservation] = useState(initialObservation);
+  const { statusDetail, statusPhase } = observation;
+  const globalMode = statusDetail?.mode ?? '—';
+  const runState = statusPhase === 'loading' ? '检查中'
+    : statusPhase === 'unavailable' ? '状态不可用'
+    : statusPhase === 'stale' ? '状态已过期'
+    : statusDetail?.socialV2Paused === true ? '已暂停'
+    : statusDetail?.socialV2Paused === false ? '运行中' : '调度状态未知';
   const [pendingCount, setPendingCount] = useState(0);
   const [updateAvailable, setUpdateAvailable] = useState<string | null>(null);
   const [qqLoginState, setQqLoginState] = useState('unknown');
@@ -416,12 +432,18 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setActiveTabs((prev) => ({ ...prev, [pageId]: tabId }));
   }, []);
 
+  useEffect(() => subscribeSession(() => {
+    liveSeqRef.current++;
+    setObservation(initialObservation);
+  }), []);
+
   const refreshLiveData = useCallback(async () => {
     if (signingOutRef.current) return;
     const seq = ++liveSeqRef.current;
+    const session = sessionRevisionNow();
     const qqEpoch = qqEventSeqRef.current;
     const results = await Promise.allSettled([
-      fetchConsoleStatus(),
+      fetchStatusDetail(),
       fetchPendingItems(),
       fetchSettingsList(),
       fetchConversationStates(),
@@ -430,7 +452,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ]);
     const [statusRes, pendingRes, settingsRes, statesRes, qqRes, releasesRes] = results;
 
-    if (seq !== liveSeqRef.current || signingOutRef.current) return;
+    if (seq !== liveSeqRef.current || signingOutRef.current || session !== sessionRevisionNow()) return;
 
     const hasUnauthorized = results.some(
       (res) =>
@@ -443,6 +465,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (hasUnauthorized) {
       consecutiveLiveFailuresRef.current = 0;
       setLiveDisconnected(false);
+      setObservation(initialObservation);
+      return;
     } else if (anyFulfilled) {
       consecutiveLiveFailuresRef.current = 0;
       setLiveDisconnected(false);
@@ -456,14 +480,14 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     let fallbackUpdate: string | null = null;
     if (statusRes.status === 'fulfilled') {
       const s = statusRes.value;
-      const stopped = s.socialV2Paused === true || s.stopped === true || s.paused === true;
-      setRunState(stopped ? '已暂停' : '运行中');
-      if (typeof s.mode === 'string' && s.mode) {
-        setGlobalMode(canonicalMode(s.mode));
-      }
+      setObservation({ statusDetail: s, statusPhase: 'ready', statusAt: Date.now() });
       if (typeof s.updateAvailable === 'string' && s.updateAvailable) {
         fallbackUpdate = s.updateAvailable;
       }
+    } else {
+      setObservation(previous => ({
+        ...previous, statusPhase: previous.statusDetail ? 'stale' : 'unavailable',
+      }));
     }
 
     if (releasesRes.status === 'fulfilled') {
@@ -527,6 +551,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const clearSession = useCallback(() => {
+    setObservation(initialObservation);
     settingsRef.current = null;
     setSettingJump(null);
     setConfirmRequest(null);
@@ -550,7 +575,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const onAuthPage = pathname === '/login' || pathname === '/setup';
       if (onAuthPage && entry !== navigationSeqRef.current) return;
       setAuthStatus(status);
-      if (!status.authenticated) liveSeqRef.current++;
+      if (!status.authenticated) {
+        liveSeqRef.current++;
+        setObservation(initialObservation);
+      }
       if (!status.passwordSet && !isDesktopOrigin()) {
         if (pathname !== '/setup') navigate('setup');
         return;
@@ -606,6 +634,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setUnauthorizedHandler(() => {
       if (signingOutRef.current) return;
       cancelRefresh();
+      markSessionChanged();
       setAuthLoading(false);
       clearSession();
       const current = `${window.location.pathname}${window.location.search}`;
@@ -1075,6 +1104,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setInspectorDirty,
         settingJump,
         jumpToSetting,
+        ...observation,
         runState,
         globalMode,
         pendingCount,
