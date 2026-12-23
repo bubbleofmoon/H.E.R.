@@ -630,7 +630,9 @@ impl Rig {
         let receipt = applied["applicationId"].as_str().unwrap();
         let expected = format!("/persona undo {id}:{receipt}");
         let state = lock(&self.onebot);
-        let commands: Vec<_> = state.private_sends.iter()
+        let commands: Vec<_> = state
+            .private_sends
+            .iter()
             .filter(|(uid, _)| *uid == OWNER_QQ)
             .flat_map(|(_, body)| body.lines())
             .filter_map(|line| line.find("/persona undo ").map(|start| &line[start..]))
@@ -867,7 +869,10 @@ fn seam4_console_queue_mode_rules_and_locked_part_guards() {
     assert_eq!(st, 200, "undo ps1: {undone}");
     assert_eq!(undone["activeVersion"], 2);
     assert_eq!(undone["restoredVersion"], 2);
-    assert_eq!(undone["suggestion"]["applicationId"], first["applicationId"]);
+    assert_eq!(
+        undone["suggestion"]["applicationId"],
+        first["applicationId"]
+    );
 
     // Reject ps2
     let (st, rej) = rig.console(
@@ -1137,8 +1142,12 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
     let (_, item_after_undo) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
     assert_eq!(item_after_undo["persona"]["activeVersion"], base_ver);
     let (_, after_undo) = rig.console("GET", "/api/personas/suggestions", None);
-    let summary = after_undo["personas"].as_array().unwrap().iter()
-        .find(|s| s["id"] == p1).expect("persona after Undo");
+    let summary = after_undo["personas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == p1)
+        .expect("persona after Undo");
     assert_eq!(summary["weeklyUsed"], 1);
 
     // 3. Failing faithfulness check reverts candidate version and alerts owner
