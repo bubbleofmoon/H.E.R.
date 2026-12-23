@@ -4695,7 +4695,7 @@ fn handle_mode_post_for(context: &RuntimeContext, body: &str) -> Result<Value, (
     let req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
     let raw = req.get("mode").and_then(Value::as_str).unwrap_or("");
     let preset = req.get("closedAgentPreset");
-    social_state::set_mode(context, raw, preset).map_err(SocialError::into_http)
+    social_state::set_mode(context, raw, preset, req.get("expected")).map_err(SocialError::into_http)
 }
 
 /// `GET /api/status` of a selected runtime reports what is stored there: the mode, the closed-agent
@@ -19222,6 +19222,143 @@ pub(super) mod tests {
             .filter(|n| n.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "残留临时文件：{leftovers:?}");
+    }
+
+    #[test]
+    fn mode_guard_normalizes_aliases_and_preserves_legacy_omitted_changes() {
+        let (_root, context) = fixture_runtime("mode-guard", "fixture-mode-token");
+        let stored = br#"{"mode":"closed-agent","closedAgentPreset":"kept","revision":"r1"}"#;
+        context
+            .write_atomic(RuntimeArea::Data, "mode.json", stored)
+            .unwrap();
+
+        for (requested, canonical) in [
+            ("chat", "chatonly"),
+            ("chatonly", "chatonly"),
+            ("simulation", "mimic"),
+            ("reserved2", "mimic"),
+            ("mimic", "mimic"),
+        ] {
+            let (code, body) = admin_request(
+                &context,
+                "POST",
+                "/api/mode",
+                Some(&json!({ "mode": requested })),
+            );
+            assert_eq!(code, 200);
+            assert_eq!(body["mode"], canonical);
+
+            let (code, status) = admin_request(&context, "GET", "/api/status", None);
+            assert_eq!(code, 200);
+            assert_eq!(status["mode"], canonical);
+            assert_eq!(status["closedAgentPreset"], "kept");
+        }
+    }
+
+    #[test]
+    fn mode_guard_checks_inactive_stored_preset_and_allows_explicit_clearing() {
+        let (_root, context) = fixture_runtime("mode-guard", "fixture-mode-token");
+        let stored = br#"{"mode":"chatonly","closedAgentPreset":"kept","revision":"r1"}"#;
+        context
+            .write_atomic(RuntimeArea::Data, "mode.json", stored)
+            .unwrap();
+
+        let (code, _) = admin_request(
+            &context,
+            "POST",
+            "/api/mode",
+            Some(&json!({
+                "mode": "chat",
+                "closedAgentPreset": "",
+                "expected": { "mode": "chatonly", "closedAgentPreset": "" }
+            })),
+        );
+        assert_eq!(code, 409);
+        assert_eq!(
+            std::fs::read(context.data_dir().join("mode.json"))
+                .unwrap()
+                .as_slice(),
+            &stored[..]
+        );
+
+        let (code, body) = admin_request(
+            &context,
+            "POST",
+            "/api/mode",
+            Some(&json!({
+                "mode": "chat",
+                "closedAgentPreset": "",
+                "expected": { "mode": "chat", "closedAgentPreset": "kept" }
+            })),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(body["mode"], "chatonly");
+        assert_eq!(body["closedAgentPreset"], "");
+
+        let (code, status) = admin_request(&context, "GET", "/api/status", None);
+        assert_eq!(code, 200);
+        assert_eq!(status["mode"], "chatonly");
+        assert_eq!(status["closedAgentPreset"], "");
+    }
+
+    #[test]
+    fn mode_guard_rejects_malformed_conditions_and_conflicting_saved_selection() {
+        let (_root, context) = fixture_runtime("mode-guard", "fixture-mode-token");
+        let stored = br#"{"mode":"mimic","closedAgentPreset":"saved","revision":"r1"}"#;
+        context
+            .write_atomic(RuntimeArea::Data, "mode.json", stored)
+            .unwrap();
+        let side_effects = || {
+            ["social-v2.json", "schedule.json", "inbound.db"].map(|name| {
+                let path = context.data_dir().join(name);
+                path.try_exists().unwrap().then(|| std::fs::read(path).unwrap())
+            })
+        };
+        let before = side_effects();
+
+        for expected in [
+            json!(null),
+            json!("mimic"),
+            json!({}),
+            json!({ "mode": "mimic" }),
+            json!({ "closedAgentPreset": "saved" }),
+            json!({ "mode": "mimic", "closedAgentPreset": "saved", "extra": true }),
+            json!({ "mode": null, "closedAgentPreset": "saved" }),
+            json!({ "mode": "mimic", "closedAgentPreset": null }),
+            json!({ "mode": "mimic", "closedAgentPreset": false }),
+            json!({ "mode": "bogus", "closedAgentPreset": "saved" }),
+        ] {
+            let (code, _) = admin_request(
+                &context,
+                "POST",
+                "/api/mode",
+                Some(&json!({
+                    "mode": "chat",
+                    "closedAgentPreset": "",
+                    "expected": expected
+                })),
+            );
+            assert_eq!(code, 400);
+        }
+
+        let (code, _) = admin_request(
+            &context,
+            "POST",
+            "/api/mode",
+            Some(&json!({
+                "mode": "chat",
+                "closedAgentPreset": "",
+                "expected": { "mode": "chatonly", "closedAgentPreset": "saved" }
+            })),
+        );
+        assert_eq!(code, 409);
+        assert_eq!(side_effects(), before);
+        assert_eq!(
+            std::fs::read(context.data_dir().join("mode.json"))
+                .unwrap()
+                .as_slice(),
+            &stored[..]
+        );
     }
 
     #[test]

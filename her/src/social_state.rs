@@ -966,18 +966,28 @@ pub(crate) fn mode_checked(context: &RuntimeContext) -> Result<Mode, SocialError
     Ok(mode_stamp(context)?.mode)
 }
 
+fn expected_selection(value: &Value) -> Result<(Mode, &str), SocialError> {
+    let invalid = || SocialError::BadInput("expected 必须仅含有效的 mode 和 closedAgentPreset 字符串".into());
+    let fields = value.as_object().filter(|fields| fields.len() == 2).ok_or_else(invalid)?;
+    let mode = fields.get("mode").and_then(Value::as_str).and_then(Mode::parse).ok_or_else(invalid)?;
+    let preset = fields.get("closedAgentPreset").and_then(Value::as_str).ok_or_else(invalid)?;
+    Ok((mode, preset))
+}
+
 pub(crate) fn set_mode(
     context: &RuntimeContext,
     raw_mode: &str,
     preset: Option<&Value>,
+    expected: Option<&Value>,
 ) -> Result<Value, SocialError> {
-    set_mode_with(context, raw_mode, preset, default_stopper().as_ref())
+    set_mode_with(context, raw_mode, preset, expected, default_stopper().as_ref())
 }
 
 pub(crate) fn set_mode_with(
     context: &RuntimeContext,
     raw_mode: &str,
     preset: Option<&Value>,
+    expected: Option<&Value>,
     stopper: &dyn SessionStopper,
 ) -> Result<Value, SocialError> {
     if crate::mode::is_retired_reserved(raw_mode) {
@@ -992,22 +1002,29 @@ pub(crate) fn set_mode_with(
                 .to_string(),
         ));
     };
+    let expected = expected.map(expected_selection).transpose()?;
     let _restore_gate =
         crate::restore::writer_gate_shared(context).map_err(SocialError::Unavailable)?;
     let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
-    set_mode_isolated_locked(context, mode, preset, stopper)
+    set_mode_isolated_locked(context, mode, preset, expected, stopper)
 }
 
 fn set_mode_isolated_locked(
     context: &RuntimeContext,
     mode: Mode,
     preset: Option<&Value>,
+    expected: Option<(Mode, &str)>,
     stopper: &dyn SessionStopper,
 ) -> Result<Value, SocialError> {
     let existing = context
         .read_optional_text(RuntimeArea::Data, "mode.json")
         .map_err(|_| SocialError::Unavailable("runtime mode is unavailable".to_string()))?;
     let (existing_mode, existing_preset, mut revision) = stored_selection(existing.as_deref())?;
+    // The interaction lock serializes mode writers. Compare the stored preset even
+    // while inactive, before rotating tokens, retiring sessions or pausing reminders.
+    if expected.is_some_and(|(original, preset)| existing_mode != Some(original) || existing_preset != preset) {
+        return Err(SocialError::Conflict("运行模式或预设已变更，请刷新后重试".into()));
+    }
     let preset_str = match preset {
         Some(v) => match v {
             Value::Null => String::new(),
@@ -1026,11 +1043,8 @@ fn set_mode_isolated_locked(
     let cfg = context
         .load_config()
         .map_err(|e| SocialError::Unavailable(e.to_string()))?;
-    let config_gate = if changed {
-        acquire_config_gate(context)?
-    } else {
-        None
-    };
+    // An inactive preset edit also publishes mode.json and must recheck authority.
+    let config_gate = acquire_config_gate(context)?;
     let affinity_sync = if changed {
         let sync = crate::config_tx::AffinityScopeSync::prepare_for_modes(
             context,
@@ -4503,7 +4517,7 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
             let stopper = FakeStopper::new(true);
             for input in [old, canonical] {
-                let reply = set_mode_with(&context, input, Some(&json!("unused")), &*stopper).unwrap();
+                let reply = set_mode_with(&context, input, Some(&json!("unused")), None, &*stopper).unwrap();
                 assert_eq!(reply["mode"], canonical);
                 let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
                 assert_eq!(stored["mode"], canonical);
@@ -4533,19 +4547,19 @@ mod tests {
                 std::fs::write(&path, text).unwrap();
             }
             assert_eq!(mode_stamp(&context).unwrap(), before);
-            set_mode_with(&context, "mimic", None, &*stopper).unwrap();
+            set_mode_with(&context, "mimic", None, None, &*stopper).unwrap();
             assert_eq!(mode_stamp(&context).unwrap(), before);
             assert_eq!(token(&context, key).unwrap().as_deref(), Some(token_before.as_str()));
         }
         for invalid in [r#"{"mode":"mimic","revision":false}"#, r#"{"conversations":{"group:42":"reserved"}}"#] {
             std::fs::write(&path, invalid).unwrap();
-            assert!(set_mode_with(&context, "mimic", None, &*stopper).is_err());
+            assert!(set_mode_with(&context, "mimic", None, None, &*stopper).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
             assert_eq!(token(&context, key).unwrap().as_deref(), Some(token_before.as_str()));
         }
         std::fs::write(&path, r#"{"mode":"reserved"}"#).unwrap();
         assert!(mode_checked(&context).is_err());
-        set_mode_with(&context, "chatonly", None, &*stopper).unwrap();
+        set_mode_with(&context, "chatonly", None, None, &*stopper).unwrap();
         assert_eq!(mode_checked(&context).unwrap(), Mode::ChatOnly);
         assert_ne!(token(&context, key).unwrap().as_deref(), Some(token_before.as_str()));
     }
@@ -4586,15 +4600,15 @@ mod tests {
         let tok = ensure_or_rotate(&context, "group:42", false).unwrap();
         crate::harness::store::seed_session(&context, "group:42", "mode-session", &tok);
 
-        let bad = set_mode_with(&context, "bogus", None, &*FakeStopper::new(true)).unwrap_err();
+        let bad = set_mode_with(&context, "bogus", None, None, &*FakeStopper::new(true)).unwrap_err();
         assert_eq!(bad.http_status(), 400);
 
         let stopper = FakeStopper::new(true);
-        let reply = set_mode_with(&context, "simulation", None, &*stopper).unwrap();
+        let reply = set_mode_with(&context, "simulation", None, None, &*stopper).unwrap();
         assert_eq!(reply["mode"], "mimic");
         assert_eq!(mode_checked(&context).unwrap(), Mode::Mimic);
 
-        let reply = set_mode_with(&context, "closed-agent", Some(&json!("p1")), &*stopper).unwrap();
+        let reply = set_mode_with(&context, "closed-agent", Some(&json!("p1")), None, &*stopper).unwrap();
         assert_eq!(reply["mode"], "closed-agent");
         assert!(reply.get("dshSynced").is_none());
         assert_eq!(
@@ -4666,10 +4680,10 @@ mod tests {
         store.set_item_paused(&owner_paused.id, true).unwrap();
 
         let stopper = FakeStopper::new(true);
-        set_mode_with(&context, "mimic", None, &*stopper).unwrap();
+        set_mode_with(&context, "mimic", None, None, &*stopper).unwrap();
         assert_eq!(store.item(&active.id).unwrap().unwrap().status, ItemStatus::Active);
         assert_eq!(store.item(&owner_paused.id).unwrap().unwrap().status, ItemStatus::Paused);
-        set_mode_with(&context, "chat", None, &*stopper).unwrap();
+        set_mode_with(&context, "chat", None, None, &*stopper).unwrap();
         assert_eq!(
             store.item(&active.id).unwrap().unwrap().status,
             ItemStatus::Paused,
@@ -4680,7 +4694,7 @@ mod tests {
             ItemStatus::Paused
         );
 
-        set_mode_with(&context, "reserved2", None, &*stopper).unwrap();
+        set_mode_with(&context, "reserved2", None, None, &*stopper).unwrap();
         assert_eq!(
             store.item(&active.id).unwrap().unwrap().status,
             ItemStatus::Active,
@@ -5000,7 +5014,7 @@ mod tests {
         drop(store);
 
         let stopper = FakeStopper::new(true);
-        set_mode_with(&context, "closed-agent", None, &*stopper).unwrap();
+        set_mode_with(&context, "closed-agent", None, None, &*stopper).unwrap();
 
         let store = crate::memory::open_store(&context, &cfg).unwrap();
         assert_eq!(
@@ -5010,7 +5024,7 @@ mod tests {
         );
         drop(store);
 
-        set_mode_with(&context, "reserved2", None, &*stopper).unwrap();
+        set_mode_with(&context, "reserved2", None, None, &*stopper).unwrap();
 
         let store = crate::memory::open_store(&context, &cfg).unwrap();
         let gen_after = store
@@ -5576,7 +5590,7 @@ mod tests {
         let root = TestDir::new("retired-reserved-mode");
         let context = test_context(&root, json!({}));
         std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-        let err = set_mode_with(&context, "reserved", None, &*FakeStopper::new(true)).unwrap_err();
+        let err = set_mode_with(&context, "reserved", None, None, &*FakeStopper::new(true)).unwrap_err();
         assert_eq!(err.http_status(), 400);
         assert!(
             err.message().contains("reserved") && err.message().contains("mimic") && err.message().contains("chatonly"),
