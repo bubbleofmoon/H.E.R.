@@ -3446,7 +3446,10 @@ mod tests {
             writer_done_tx.send(()).unwrap();
             opened
         });
-        wal_ready_rx.recv().unwrap();
+        if wal_ready_rx.recv().is_err() {
+            let writer = writer.join();
+            panic!("writer failed before signaling WAL readiness: {writer:?}");
+        }
 
         let reader_context = context.clone();
         let reader = std::thread::spawn(move || {
@@ -3459,8 +3462,12 @@ mod tests {
             Store::open_read_only(&reader_context, BUSY_WAIT)
         });
 
-        let writer = writer.join().unwrap().unwrap();
-        let reader = reader.join().unwrap();
+        let writer = writer.join();
+        let reader = reader.join();
+        let reader = reader.expect("reader thread panicked");
+        let writer = writer
+            .expect("writer thread panicked")
+            .expect("writer failed");
         assert!(
             reader.is_ok(),
             "an in-flight schema commit must not turn an empty cold-start database into an unsupported version: {reader:?}"
