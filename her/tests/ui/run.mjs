@@ -6,7 +6,7 @@ import { developmentRoot } from '../../../scripts/fixture-paths.mjs';
 import { validateCatalogue } from './catalogue.mjs';
 import { runFaultSuite } from './faults.mjs';
 import { verifyPalette } from './palette.mjs';
-import { verifyBehaviorLinks } from './inspection.mjs';
+import { verifyBehaviorLinks, verifyRetainedList } from './inspection.mjs';
 import { CONSOLE_TOKEN, withFixture } from './fixture.mjs';
 import { writeReport } from './report.mjs';
 import { allowHttpErrors, allowNetworkAborts, openPage, pages, unavailablePages, walks } from './walk.mjs';
@@ -616,6 +616,9 @@ if (isWindows) {
         try {
           await verifyBehaviorLinks(page, () => openPage(page, fixture.origin, '/behavior', pages.behavior, session));
           report.faults.push({ id: 'behavior-links-webview', label: 'Behavior keyboard navigation and draft retention', status: 'pass' });
+          await openPage(page, fixture.origin, '/conversations', pages.conversations, session);
+          await verifyRetainedList(page);
+          report.faults.push({ id: 'retained-list-webview', label: 'Read retained turns with keyboard and restore the drawer draft', status: 'pass' });
           await openPage(page, fixture.origin, '/settings', pages.settings, session);
           await verifyPalette(page, fixture, allowHttpErrors);
           const issues = await paletteWatcher.drain();

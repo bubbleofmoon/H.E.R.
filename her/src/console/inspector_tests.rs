@@ -77,6 +77,15 @@ fn inspector_lists_conversations() {
     let (fixture, context, _) = fixture();
     let (_, empty) = admin_request(&context, "GET", CONVERSATIONS, None);
     assert_eq!(empty["conversations"], json!([]));
+    let (_, absent) = admin_request(
+        &context,
+        "GET",
+        &format!("{CONVERSATIONS}?conversation=group:42"),
+        None,
+    );
+    assert_eq!(absent["conversation"], "group:42");
+    assert_eq!(absent["turns"], json!([]));
+    assert_eq!(absent["before"], Value::Null);
     assert!(!fixture.0.join("data/conversations.db").exists());
     let first = Recorder::begin(&context, "group:42", "dsh", "message", "", &[], None).unwrap();
     let second = Recorder::begin(
@@ -152,6 +161,8 @@ fn inspector_bounds_and_pages_conversation_turns() {
         "turn list is capped even when the client requests more"
     );
     assert_eq!(first["conversations"].as_array().unwrap().len(), 100);
+    assert_eq!(first["conversation"], key);
+    assert_eq!(first["before"], Value::Null);
     assert_eq!(first["turns"][0]["turnId"], turns[102]);
     assert_eq!(first["nextBefore"], turns[3]);
     let (_, default_page) = admin_request(&context, "GET", &browse, None);
@@ -166,6 +177,8 @@ fn inspector_bounds_and_pages_conversation_turns() {
         &format!("{browse}&before={}&limit=3", turns[3]),
         None,
     );
+    assert_eq!(older["conversation"], key);
+    assert_eq!(older["before"], turns[3]);
     let older_ids: Vec<_> = older["turns"]
         .as_array()
         .unwrap()
@@ -177,7 +190,9 @@ fn inspector_bounds_and_pages_conversation_turns() {
         [&turns[2], &turns[1], &turns[0]].map(String::as_str)
     );
     assert!(older["nextBefore"].is_null());
-    for query in ["limit=0", "before=missing"] {
+    let foreign = Recorder::begin(&context, "group:100", "dsh", "message", "", &[], None).unwrap();
+    let foreign_cursor = format!("before={}", foreign.id);
+    for query in ["limit=0", "before=missing", foreign_cursor.as_str()] {
         assert_eq!(
             admin_request(&context, "GET", &format!("{browse}&{query}"), None).0,
             400
