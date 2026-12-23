@@ -308,6 +308,7 @@ export function useSettingsDrafts(
     onSettled?: (keys: string[]) => void | Promise<void>;
     activeEndpoint?: string | null;
     checkLiveBaseline?: boolean;
+    writeBlocked?: (key: string) => boolean;
   } = {},
 ) {
   const { resetSetting, openConfirm, pushToast, refreshLiveData, setDirtyEntry, settingsAvailable } = useConsole();
@@ -316,6 +317,8 @@ export function useSettingsDrafts(
   const savingRef = useRef(false);
   usePageEditor(saving);
   const mountedRef = useRef(true);
+  const block = options.writeBlocked;
+  const writeBlocked = useLatestCallback((key: string) => block?.(key) ?? false);
   const itemsRef = useRef(items);
   const activeEndpointRef = useRef(options.activeEndpoint);
   const draftRevRef = useRef<Record<string, number>>({});
@@ -367,13 +370,13 @@ export function useSettingsDrafts(
         errors[key] = '设置暂不可用，草稿已保留。';
         continue;
       }
-      const err = validateSettingDraft(item, drafts[key]);
+      const err = block?.(key) ? '设置暂不可核实，草稿已保留。' : validateSettingDraft(item, drafts[key]);
       if (err) {
         errors[key] = err;
       }
     }
     return errors;
-  }, [dirtyKeys, drafts, items]);
+  }, [dirtyKeys, drafts, items, block]);
 
   const hasValidationErrors = Object.keys(validationErrors).length > 0 ||
     (checkLiveBaseline && dirtyKeys.length > 0 && !settingsAvailable);
@@ -480,6 +483,7 @@ export function useSettingsDrafts(
         expectedRevision?: string;
       }) => {
         try {
+          if (writeBlocked(key)) throw new Error('设置暂不可核实，草稿已保留。');
           if (item) {
             const validationError = validateSettingDraft(item, value);
             if (validationError) {
@@ -606,7 +610,7 @@ export function useSettingsDrafts(
 
       return { saved: savedEntries.length, failed, resolvedEndpoint };
     },
-    [checkLiveBaseline, refreshLiveData, pushToast, labelPrefix],
+    [checkLiveBaseline, refreshLiveData, pushToast, labelPrefix, writeBlocked],
   );
 
   const saveAll = useCallback(
@@ -831,6 +835,7 @@ export function useSettingsDrafts(
           try {
             if (checkLiveBaseline) await requireCurrentSetting(baseline);
             if (!current()) return;
+            if (writeBlocked(key)) throw new Error('设置暂不可核实，草稿已保留。');
             await resetSetting(key, needsConfirm || Boolean(preview), preview?.revision ?? baseline?.editRevision);
             if (!current()) return;
             await onSettledRef.current?.([key]);
@@ -852,7 +857,7 @@ export function useSettingsDrafts(
         },
       });
     },
-    [checkLiveBaseline, openConfirm, resetSetting, pushToast],
+    [checkLiveBaseline, openConfirm, resetSetting, writeBlocked, pushToast],
   );
 
   return {

@@ -1352,6 +1352,108 @@ fn harness_route_list_history_redacts_rotated_credentials() {
 }
 
 #[test]
+fn models_decision_route_collision_uses_authoritative_route_index() {
+    let (root, context) = model_fixture("models decision collision");
+    std::fs::write(root.0.join("config/harness-api-key"), "fixture-route-key-a").unwrap();
+    write_config(&root, |config| {
+        config["harness"] = json!({
+            "routes": [
+                {"id": "fixture-route-key-b", "model": "fixture-main"},
+                {"id": "fixture-route-key-a", "model": "fixture-small"}
+            ],
+            "decision": {"route": "fixture-route-key-a"}
+        });
+    });
+
+    assert_eq!(set_quiet(&context, json!(4500)).0, 200);
+    std::fs::write(root.0.join("config/harness-api-key"), "fixture-route-key-b").unwrap();
+
+    let (status, reply) = admin_request(&context, "GET", "/api/settings/models", None);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["routes"][0]["id"], "[REDACTED]");
+    assert_eq!(reply["routes"][1]["id"], "[REDACTED]");
+    assert!(!reply.to_string().contains("fixture-route-key-"));
+    assert_eq!(reply["chainState"], "ready");
+    assert_eq!(reply["decisionState"], "matched");
+    assert_eq!(reply["decisionRouteIndex"], json!(1), "{reply}");
+    assert_eq!(reply["firstRouteIndex"], json!(0), "{reply}");
+}
+
+#[test]
+fn models_chain_and_decision_states_contract() {
+    let (root, context) = model_fixture("models chain decision states");
+    let models = || {
+        let (status, reply) = admin_request(&context, "GET", "/api/settings/models", None);
+        assert_eq!(status, 200, "{reply}");
+        reply
+    };
+
+    write_config(&root, |config| config["harness"] = json!({"model": "fixture-default"}));
+    let reply = models();
+    assert_eq!(reply["chainState"], "ready");
+    assert_eq!(reply["decisionState"], "off");
+    assert_eq!(reply["decisionRouteIndex"], Value::Null);
+    assert_eq!(reply["firstRouteIndex"], json!(0));
+
+    write_config(&root, |cfg| cfg["harness"] = json!({"model":"fallback","decision":{"route":"fallback"}}));
+    let reply = models();
+    assert_eq!(reply["decisionState"], "matched");
+    assert_eq!(reply["decisionRouteIndex"], 0);
+
+    write_config(&root, |config| {
+        config["harness"] = json!({
+            "routes": [{"id": "only", "model": "fixture-default"}],
+            "decision": {"route": "gone"}
+        });
+    });
+    let reply = models();
+    assert_eq!(reply["chainState"], "ready");
+    assert_eq!(reply["decisionState"], "missing");
+    assert_eq!(reply["decisionRouteIndex"], Value::Null);
+    assert_eq!(reply["firstRouteIndex"], json!(0));
+
+    write_config(&root, |config| config["harness"] = json!({}));
+    let reply = models();
+    assert_eq!(reply["chainState"], "missing-model");
+    assert_eq!(reply["decisionState"], "off");
+    assert_eq!(reply["firstRouteIndex"], Value::Null);
+
+    write_config(&root, |config| config["harness"] = json!({"decision": {"route": "gone"}}));
+    let reply = models();
+    assert_eq!(reply["chainState"], "missing-model");
+    assert_eq!(reply["decisionState"], "missing");
+    assert_eq!(reply["decisionRouteIndex"], Value::Null);
+    assert_eq!(reply["firstRouteIndex"], Value::Null);
+
+    write_config(&root, |config| {
+        config["harness"] = json!({
+            "model": "fixture-default",
+            "routes": [{"id": "bad", "model": "m", "retry429": "bad"}],
+            "decision": {"route": "bad"}
+        });
+    });
+    let reply = models();
+    assert_eq!(reply["chainState"], "invalid-list");
+    assert_eq!(reply["decisionState"], "unavailable");
+    assert_eq!(reply["decisionRouteIndex"], Value::Null);
+    assert_eq!(reply["firstRouteIndex"], Value::Null);
+}
+
+#[test]
+fn models_states_unavailable_when_settings_store_is_unreadable() {
+    let (root, context) = model_fixture("models store unavailable");
+    write_config(&root, |cfg| cfg["harness"] = json!({"model":"fallback","decision":{"route":"fallback"}}));
+    std::fs::write(settings_db(&root), b"invalid store").unwrap();
+
+    let (status, reply) = admin_request(&context, "GET", "/api/settings/models", None);
+    assert_eq!(status, 503, "{reply}");
+    assert!(reply.get("routes").is_none());
+    assert!(reply.get("decisionRoute").is_none());
+    assert_eq!(reply["decisionRouteIndex"], Value::Null);
+    assert_eq!(reply["firstRouteIndex"], Value::Null);
+}
+
+#[test]
 fn decision_route_settings_and_route_deletion_warnings() {
     let (_root, context) = model_fixture("settings decision route");
 
