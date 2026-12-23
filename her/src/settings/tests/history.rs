@@ -82,12 +82,19 @@ fn settings_reset_of_a_model_id_without_a_default_stores_not_configured_over_the
     let (status, body) = post(&context, "/api/settings/set", json!({"setting": model.key, "value": null}));
     assert_eq!(status, 400, "a set still refuses null: {body}");
     let (entries, _) = history_page(&context, "");
-    let (status, body) = post(&context, "/api/settings/undo", json!({"entry": entries[0]["entry"]}));
+    let apply_undo = |entry: &Value| {
+        let (status, preview) = post(&context, "/api/settings/routes/undo-preview", json!({"entry": entry}));
+        assert_eq!(status, 200, "{preview}");
+        post(&context, "/api/settings/undo", json!({
+            "entry":entry, "confirm":true, "expectedRevision":preview["routeRevision"],
+        }))
+    };
+    let (status, body) = apply_undo(&entries[0]["entry"]);
     assert_eq!(status, 200, "{body}");
     assert_eq!(next_use(&context).as_deref(), Some("model-a"), "undoing the reset restores the old value");
     assert_eq!(stored_config(&root)["harness"]["model"], "file-model");
     let (entries, _) = history_page(&context, "");
-    let (status, body) = post(&context, "/api/settings/undo", json!({"entry": entries[0]["entry"]}));
+    let (status, body) = apply_undo(&entries[0]["entry"]);
     assert_eq!(status, 200, "undoing the undo stores the missing default again: {body}");
     assert_eq!(next_use(&context), None);
     assert_eq!(stored_config(&root)["harness"]["model"], "file-model");
@@ -489,7 +496,7 @@ fn settings_undo_takes_authority_gate_before_store_gate() {
         .open_locked_file(RuntimeArea::Data, "locks/authority.lock")
         .unwrap();
     let result = std::thread::scope(|scope| {
-        let undo = scope.spawn(|| crate::settings::undo(&context, entry, "administrator", &|_| Ok(())));
+        let undo = scope.spawn(|| crate::settings::undo(&context, entry, "administrator", None, &|_| Ok(())));
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!undo.is_finished(), "undo went ahead while authority_gate was held");
         let store_gate = context.open_locked_file(RuntimeArea::Data, "locks/settings-store.lock");

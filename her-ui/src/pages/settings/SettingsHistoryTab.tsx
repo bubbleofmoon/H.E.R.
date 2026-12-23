@@ -5,7 +5,10 @@ import {
   SettingsHistoryEntry,
   undoGlobalSetting,
 } from '../../api/config';
-import { isRetiredModelSetting } from '../../api/client';
+import { isRetiredModelSetting, sessionRevisionNow } from '../../api/client';
+import { previewRouteReset } from '../../utils/herHelpers';
+import { isRouteKey } from '../../api/routeEdits';
+import { undoRoute } from '../../api/routeUndo';
 import { EmptyState, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, Button, Callout, Card, CardHeader, Select, TextInput } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
@@ -146,22 +149,40 @@ export const SettingsHistoryTab: React.FC = () => {
     return { ok: true };
   };
 
-  const handleUndo = (entry: SettingsHistoryEntry) => {
+  const handleUndo = async (entry: SettingsHistoryEntry) => {
     if (undoingEntry !== null) return;
+    const session = sessionRevisionNow();
+    const current = () => mountedRef.current && sessionRevisionNow() === session;
     const meta = settingMap.get(entry.setting);
+    let preview: Awaited<ReturnType<typeof previewRouteReset>> | undefined;
+    if (entry.scope === 'global' && isRouteKey(entry.setting)) {
+      setUndoingEntry(entry.entry);
+      try {
+        preview = await previewRouteReset(entry);
+      } catch (error) {
+        if (current()) pushToast(formatErrorMessage(error, '无法核对撤销影响。'), 'danger');
+        return;
+      } finally {
+        if (current()) setUndoingEntry(null);
+      }
+      if (!current()) return;
+    }
     const needsConfirm = Boolean(meta?.confirm);
     openConfirm({
       title: needsConfirm
         ? `确认撤销安全设置 #${entry.entry}（${entry.setting}）？`
         : `确认撤销变更 #${entry.entry}（${entry.setting}）？`,
-      description: `将尝试把 ${entry.setting} 回滚至变更前的旧值：${formatHistoryValue(entry.old, entry.oldStoredNone)}。\n仅在仍为该设置最新一条变更时允许撤销。`,
+      description: preview?.description ?? `将尝试把 ${entry.setting} 回滚至变更前的旧值：${formatHistoryValue(entry.old, entry.oldStoredNone)}。\n仅在仍为该设置最新一条变更时允许撤销。`,
       confirmLabel: '确认撤销',
       danger: true,
       onConfirm: async () => {
+        if (!current()) return;
         setUndoingEntry(entry.entry);
         try {
-          const { wakeRefreshError } = await undoGlobalSetting(entry.entry, needsConfirm);
-          if (!mountedRef.current) return;
+          const { wakeRefreshError } = preview
+            ? await undoRoute(entry, preview.revision, session).then(() => ({wakeRefreshError: null}))
+            : await undoGlobalSetting(entry.entry, needsConfirm);
+          if (!current()) return;
           pushToast(
             wakeRefreshError
               ? `已撤销 ${entry.setting}（唤醒计划刷新失败：${wakeRefreshError}）`
@@ -170,11 +191,11 @@ export const SettingsHistoryTab: React.FC = () => {
           );
           await Promise.all([loadHistory({ append: false, before: null }), refreshLiveData()]);
         } catch (err) {
-          if (mountedRef.current) {
+          if (current()) {
             pushToast(formatErrorMessage(err, `撤销变更 #${entry.entry} 失败`), 'danger');
           }
         } finally {
-          if (mountedRef.current) {
+          if (current()) {
             setUndoingEntry(null);
           }
         }

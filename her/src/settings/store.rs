@@ -10,7 +10,7 @@ mod migration;
 mod policy;
 mod route_group;
 
-pub(crate) use route_group::{apply_route_changes, preview_route_changes, preview_route_reset};
+pub(crate) use route_group::{apply_route_changes, preview_route_changes, preview_route_reset, preview_route_undo};
 
 pub(crate) use edit_revision::REVISION_CONFLICT;
 pub(crate) use migration::{migrate_settings_under_config_gate, migration_needed, original_settings_config, verify_archive_store, POLICY_BINDING};
@@ -4183,6 +4183,68 @@ const UNKNOWN_ENTRY_ERROR: &str = "unknown history entry";
 const CHANGED_SINCE_ERROR: &str = "the setting changed after this entry; undo the later change first";
 const NOT_UNDOABLE_ERROR: &str = "this entry cannot be undone";
 const OLD_VALUE_REFUSED_ERROR: &str = "the old value of this entry is no longer accepted";
+const ROUTE_CONFIRMATION_MISSING_ERROR: &str = "route confirmation is required for this entry";
+const ROUTE_CONFIRMATION_MISMATCH_ERROR: &str = "route confirmation does not apply to this entry";
+
+type HistoryEntry = (String, String, String, Option<String>, Option<String>);
+
+fn fetch_history_entry(
+    conn: &Connection,
+    entry: i64,
+) -> Result<HistoryEntry, (u16, String)> {
+    conn.query_row(
+        "SELECT scope, key, source, old_value, new_value FROM settings_audit WHERE id=?1",
+        [entry],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    )
+    .optional()
+    .map_err(|_: rusqlite::Error| (503, STORAGE_ERROR.to_string()))?
+    .ok_or((404, UNKNOWN_ENTRY_ERROR.to_string()))
+}
+
+fn checked_predecessor(
+    conn: &Connection,
+    entry: i64,
+    setting: &Setting,
+    old_text: Option<&str>,
+    new_text: Option<&str>,
+) -> Result<(Option<(String, i64)>, Option<Value>), (u16, String)> {
+    let later: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM settings_audit WHERE scope='global' AND key=?1 AND id>?2",
+            params![setting.key, entry],
+            |row| row.get(0),
+        )
+        .map_err(|_: rusqlite::Error| (503, STORAGE_ERROR.to_string()))?;
+    let current = stored_row(conn, setting.key)?;
+    if later > 0 || current.as_ref().map(|(text, _)| text.as_str()) != new_text {
+        return Err((409, CHANGED_SINCE_ERROR.to_string()));
+    }
+    let restored = old_text
+        .map(|text| {
+            serde_json::from_str::<Value>(text)
+                .ok()
+                .and_then(|value| setting.storable(&value))
+                .ok_or((409, OLD_VALUE_REFUSED_ERROR.to_string()))
+        })
+        .transpose()?;
+    if setting.key == ROLLOUT_GROUPS.key && restored.is_none() {
+        return Err((
+            409,
+            "This entry has no previous rollout list to restore. Set or reset rollout.rustGroups explicitly.".to_string(),
+        ));
+    }
+    if setting.key == HARNESS_ROUTES.key
+        && restored.is_none()
+        && stored_row(conn, UNSEEDED_ROUTES_MARKER_KEY)?.is_some()
+    {
+        return Err((
+            409,
+            "This entry overwrote an unseeded harness.routes value in config.json. Set or reset harness.routes explicitly.".to_string(),
+        ));
+    }
+    Ok((current, restored))
+}
 
 /// What `undo` restored.
 pub(crate) struct Undone {
@@ -4207,10 +4269,12 @@ pub(crate) struct Undone {
 /// plain path, which looked at the entry before it existed or before it was known, refuses a security setting here).
 /// An entry whose scope is not `global` is a conversation's (#218, `conversation::undo_entry`, the same rules for that
 /// conversation; `permit` is not asked, no conversation setting being a security setting). An undo never migrates.
+/// `expected_route` is the confirmed route revision: required for route entries and refused for other settings.
 pub(crate) fn undo(
     context: &RuntimeContext,
     entry: i64,
     actor: &str,
+    expected_route: Option<&str>,
     permit: &dyn Fn(&Setting) -> Result<(), (u16, String)>,
 ) -> Result<Undone, (u16, String)> {
     // An undone setting has audit rows, which the seed skips, so an undo names no key to seed.
@@ -4218,17 +4282,11 @@ pub(crate) fn undo(
     // `restore.rs`, because `remove_from_config` writes `config.json` inside the transaction.
     let authority = context.authority_gate().map_err(|error| (503, error))?;
     write_store(context, true, &[], false, Some(&authority), None, |conn, document, harness_key| {
-        let failed = |_: rusqlite::Error| (503, STORAGE_ERROR.to_string());
-        let row: Option<(String, String, String, Option<String>, Option<String>)> = conn
-            .query_row(
-                "SELECT scope, key, source, old_value, new_value FROM settings_audit WHERE id=?1",
-                [entry],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            )
-            .optional()
-            .map_err(failed)?;
-        let (scope, key, source, old_text, new_text) = row.ok_or((404, UNKNOWN_ENTRY_ERROR.to_string()))?;
+        let (scope, key, source, old_text, new_text) = fetch_history_entry(conn, entry)?;
         if scope != "global" {
+            if expected_route.is_some() {
+                return Err((409, ROUTE_CONFIRMATION_MISMATCH_ERROR.to_string()));
+            }
             return conversation::undo_entry(conn, context, document, entry, (scope, key, source, old_text, new_text), actor)
                 .map(|undone| (undone, false));
         }
@@ -4264,39 +4322,18 @@ pub(crate) fn undo(
             .filter(|setting| !setting.secret && scope == "global" && source != "migration")
             .ok_or((409, NOT_UNDOABLE_ERROR.to_string()))?;
         permit(setting)?;
-        let later: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM settings_audit WHERE scope='global' AND key=?1 AND id>?2",
-                params![setting.key, entry],
-                |row| row.get(0),
-            )
-            .map_err(failed)?;
-        let current = stored_row(conn, setting.key)?;
-        if later > 0 || current.as_ref().map(|(text, _)| text.as_str()) != new_text.as_deref() {
-            return Err((409, CHANGED_SINCE_ERROR.to_string()));
-        }
-        let restored = old_text
-            .map(|text| {
-                serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|value| setting.storable(&value))
-                    .ok_or((409, OLD_VALUE_REFUSED_ERROR.to_string()))
-            })
-            .transpose()?;
-        if setting.key == ROLLOUT_GROUPS.key && restored.is_none() {
-            return Err((
-                409,
-                "This entry has no previous rollout list to restore. Set or reset rollout.rustGroups explicitly.".to_string(),
-            ));
-        }
-        if setting.key == HARNESS_ROUTES.key
-            && restored.is_none()
-            && stored_row(conn, UNSEEDED_ROUTES_MARKER_KEY)?.is_some()
-        {
-            return Err((
-                409,
-                "This entry overwrote an unseeded harness.routes value in config.json. Set or reset harness.routes explicitly.".to_string(),
-            ));
+        let (current, restored) = checked_predecessor(
+            conn,
+            entry,
+            setting,
+            old_text.as_deref(),
+            new_text.as_deref(),
+        )?;
+        if route_group::contains(setting.key) {
+            let expected = expected_route.ok_or((400, ROUTE_CONFIRMATION_MISSING_ERROR.to_string()))?;
+            route_group::check_undo(document, conn, entry, setting, restored.as_ref(), expected)?;
+        } else if expected_route.is_some() {
+            return Err((409, ROUTE_CONFIRMATION_MISMATCH_ERROR.to_string()));
         }
         if let Some(restored) = &restored {
             reject_credential_text(
