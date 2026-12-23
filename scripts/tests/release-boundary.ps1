@@ -141,6 +141,9 @@ function gh {
       $files = foreach ($name in ($images + @('SHA256SUMS','SHA256SUMS.minisig'))) {
         @{name = $name; digest = 'sha256:' + (Get-FixtureHash "$assets\$name")}
       }
+      if ($case -eq 'late asset edit' -and $log.Contains('download')) {
+        $files[0].digest = 'sha256:' + ('0' * 64)
+      }
       if ($extra) { $files += $extra }
       $published = $log.Contains('publish') -or ($phase -eq 'Verify' -and $case -ne 'draft')
       $immutable = $published -and $case -ne 'mutable result'
@@ -292,6 +295,7 @@ Test-ReleaseCase Publish 'changed notes' '' 'notes'
 Test-ReleaseCase Publish 'bad provenance' $verified 'provenance'
 Test-ReleaseCase Publish 'rotation' "$verified,previous,rotation" 'rotation'
 Test-ReleaseCase Publish 'late edit' "$verified,immutable" 'notes'
+Test-ReleaseCase Publish 'late asset edit' "$verified,immutable" 'digest mismatch for her.exe'
 Test-ReleaseCase Publish mutable "$verified,immutable" 'immutable'
 Test-ReleaseCase Publish 'existing tag' "$verified,immutable" 'tag already exists'
 Test-ReleaseCase Publish 'mutable result' "$verified,immutable,publish" 'not immutable'
