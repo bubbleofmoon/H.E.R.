@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { markSessionChanged } from '../../api/client';
 import type { SettingItemView, SettingsSearchPolicy } from '../../api/client';
 import { ConfirmModal, StickySaveBar, ToastHost } from '../../components/Primitives';
 import { ConsoleProvider } from '../../stores/consoleStore';
@@ -16,11 +17,28 @@ describe('ModelRoutesTab context thresholds', () => {
     vi.unstubAllGlobals();
   });
 
-  async function renderRoutes({ implicit = false, storeError = false, policy = false, noReceipts = false, searchPolicy = searchPolicyDefaults } = {}) {
+  async function renderRoutes({
+    implicit = false,
+    storeError = false,
+    policy = false,
+    noReceipts = false,
+    searchPolicy = searchPolicyDefaults,
+    routes: routeFixture = null as { id: string; model: string }[] | null,
+    modelsRoutes = null as { id: string; model: string }[] | null,
+    modelsGate = null as Promise<void> | null,
+    onModelsRequest = null as (() => void) | null,
+    modelsStoreError = null as string | null,
+    modelsOk = true,
+    modelsReject = false,
+    chainState = (storeError || modelsStoreError ? 'unavailable' : 'ready') as 'ready' | 'missing-model' | 'invalid-list' | 'unavailable',
+    decisionState = (storeError || modelsStoreError ? 'unavailable' : 'off') as 'off' | 'matched' | 'missing' | 'unavailable',
+    decisionRouteIndex = null as number | null,
+    firstRouteIndex = (storeError || modelsStoreError ? null : 0) as number | null,
+  } = {}) {
     window.history.replaceState(null, '', '/models');
-    const routes = implicit
+    const routes = routeFixture ?? (implicit
       ? [{ id: 'primary', model: 'primary' }]
-      : [{ id: 'primary', model: 'a' }, { id: 'backup', model: 'b' }];
+      : [{ id: 'primary', model: 'a' }, { id: 'backup', model: 'b' }]);
     const settings: SettingItemView[] = [
       { key: 'harness.model', value: 'primary', kind: { type: 'model id', maxChars: 200 } },
       { key: 'harness.historyShare', value: 0.82, default: 0.82, kind: { type: 'number', min: 0.1, max: 0.95 } },
@@ -55,24 +73,36 @@ describe('ModelRoutesTab context thresholds', () => {
       if (init?.method === 'POST') writes.push(url);
       if (url === '/api/auth/status') return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
       if (url === '/api/settings') return Response.json({ ok: true, settings: settings.map(item => ({ ...item, scope: 'global' })), searchPolicy, storeError: storeError ? 'unavailable' : null });
-      if (url === '/api/settings/models') return Response.json({
-        ok: true, routes: routes.map((route, idx) => ({
-          ...route,
-          idlePolicy: idx === 0
-            ? { cacheTtlMinutes: 2.5, inputTokenCap: 4200 }
-            : { cacheTtlMinutes: null, inputTokenCap: 5300 },
-        })), conversations: [],
-        turnLimits: { chatSeconds: 120, chatSource: 'file', mimicHardCapMs: 420_000, mimicCeilingMs: 1_800_000 },
-        workCoverage: noReceipts ? {
-          digest: null, pendingPackets: null, joint: null, sharing: 'eligible', lastPreparation: null,
-        } : {
-          digest: { originals: 14, replies: 4, gaps: 2 },
-          pendingPackets: 1,
-          sharing: 'scheduledOnly',
-          lastPreparation: 'digestBudget',
-          joint: { submitted: 3, withoutVerifiedDigest: 1 },
-        },
-      });
+      if (url === '/api/settings/models') {
+        onModelsRequest?.();
+        if (modelsGate) await modelsGate;
+        if (modelsReject) throw new Error('models unavailable');
+        return Response.json({
+          ok: modelsOk,
+          ...(modelsStoreError ? { storeError: modelsStoreError } : {}),
+          routes: (modelsRoutes ?? routes).map((route, idx) => ({
+            ...route,
+            idlePolicy: idx === 0
+              ? { cacheTtlMinutes: 2.5, inputTokenCap: 4200 }
+              : { cacheTtlMinutes: null, inputTokenCap: 5300 },
+          })),
+          conversations: [],
+          chainState,
+          decisionState,
+          decisionRouteIndex,
+          firstRouteIndex,
+          turnLimits: { chatSeconds: 120, chatSource: 'file', mimicHardCapMs: 420_000, mimicCeilingMs: 1_800_000 },
+          workCoverage: noReceipts ? {
+            digest: null, pendingPackets: null, joint: null, sharing: 'eligible', lastPreparation: null,
+          } : {
+            digest: { originals: 14, replies: 4, gaps: 2 },
+            pendingPackets: 1,
+            sharing: 'scheduledOnly',
+            lastPreparation: 'digestBudget',
+            joint: { submitted: 3, withoutVerifiedDigest: 1 },
+          },
+        });
+      }
       if (url === '/api/schedule/tasks') return Response.json({
         ok: true, desired: { state: 'running', wants: { live: true, console: true, jobs: true } },
         tasks: [{ id: 'memory-digest', enabled: false, running: false }, { id: 'memory-digest-check', enabled: true, running: false }],
@@ -226,6 +256,127 @@ describe('ModelRoutesTab context thresholds', () => {
     expect(screen.queryByLabelText('旧的 Token 限额')).toBeNull();
   });
 
+  it('shows the decision call as off without marking a route', async () => {
+    await renderRoutes({ decisionState: 'off', decisionRouteIndex: null, firstRouteIndex: 0 });
+
+    expect(screen.getByText(/决策调用已关闭/)).toBeInTheDocument();
+    for (const label of ['#1 · primary', '#2 · backup']) {
+      const row = screen.getByText(label).parentElement!;
+      expect(within(row).queryByText('决策路由')).not.toBeInTheDocument();
+    }
+    expect(screen.queryByText(/已保存的决策路由不在当前列表中/)).not.toBeInTheDocument();
+  });
+
+  it('matches the authoritative decision row when masked displayed ids collide', async () => {
+    await renderRoutes({
+      routes: [
+        { id: '[REDACTED]', model: 'masked-a' },
+        { id: '[REDACTED]', model: 'masked-b' },
+      ],
+      decisionState: 'matched',
+      decisionRouteIndex: 1,
+      firstRouteIndex: 0,
+    });
+
+    const firstRow = screen.getByText('#1 · [REDACTED]').parentElement!;
+    const secondRow = screen.getByText('#2 · [REDACTED]').parentElement!;
+    expect(within(firstRow).getByText('当前首选')).toBeInTheDocument();
+    expect(within(firstRow).queryByText('决策路由')).not.toBeInTheDocument();
+    expect(within(secondRow).getByText('决策路由')).toBeInTheDocument();
+  });
+
+  it('warns when the saved decision route is missing and explains restore or disable', async () => {
+    await renderRoutes({
+      chainState: 'ready',
+      decisionState: 'missing',
+      decisionRouteIndex: null,
+      firstRouteIndex: 0,
+    });
+
+    const warning = screen.getByText(/已保存的决策路由不在当前列表中/);
+    expect(warning).toHaveTextContent(/恢复/);
+    expect(warning).toHaveTextContent(/关闭|禁用|停用/);
+    for (const label of ['#1 · primary', '#2 · backup']) {
+      const row = screen.getByText(label).parentElement!;
+      expect(within(row).queryByText('决策路由')).not.toBeInTheDocument();
+    }
+    expect(screen.queryByText(/决策调用已关闭/)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['store error', { modelsStoreError: 'unavailable', chainState: 'unavailable' as const, firstRouteIndex: null }],
+    ['unavailable chain state', { chainState: 'unavailable' as const, firstRouteIndex: null }],
+    ['negative ok', { modelsOk: false }],
+    ['transport error', { modelsReject: true }],
+  ] as const)('blocks route writes for %s', async (_name, overrides) => {
+    await renderRoutes(overrides);
+    expect(await screen.findByRole('textbox', { name: '模型路由链（harness.routes）' })).toBeDisabled();
+    expect(screen.getByLabelText('默认会话模型（harness.model）')).toBeDisabled();
+  });
+
+  it.each(['invalid-list', 'missing-model'] as const)('allows route repair for %s', async (chainState) => {
+    await renderRoutes({
+      chainState,
+      decisionState: chainState === 'invalid-list' ? 'unavailable' : 'off',
+      decisionRouteIndex: null,
+      firstRouteIndex: null,
+    });
+    expect(await screen.findByRole('textbox', { name: '模型路由链（harness.routes）' })).toBeEnabled();
+  });
+
+  it('shows the decision route as unverifiable when the settings store is unavailable', async () => {
+    await renderRoutes({ storeError: true });
+
+    expect(screen.getByText(/决策路由暂不可核实/)).toBeInTheDocument();
+    expect(screen.queryByText(/已保存的决策路由不在当前列表中/)).not.toBeInTheDocument();
+    for (const label of ['#1 · primary', '#2 · backup']) {
+      const row = screen.getByText(label).parentElement!;
+      expect(within(row).queryByText('决策路由')).not.toBeInTheDocument();
+    }
+  });
+
+  it('treats an invalid route list as unverifiable', async () => {
+    await renderRoutes({
+      chainState: 'invalid-list',
+      decisionState: 'unavailable',
+      decisionRouteIndex: null,
+      firstRouteIndex: null,
+    });
+
+    expect(screen.getByText(/决策路由暂不可核实/)).toBeInTheDocument();
+    expect(screen.queryByText(/已保存的决策路由不在当前列表中/)).not.toBeInTheDocument();
+  });
+
+  it('explains an absent conversation model separately from an invalid list', async () => {
+    await renderRoutes({
+      modelsRoutes: [], chainState: 'missing-model', decisionState: 'missing', firstRouteIndex: null,
+    });
+    expect(screen.getByText(/尚未配置普通对话模型/)).toBeInTheDocument();
+    expect(screen.getByText(/已保存的决策路由不在当前列表中/)).toBeInTheDocument();
+    expect(screen.queryByText(/模型路由列表无效/)).not.toBeInTheDocument();
+  });
+
+  it('ignores a late models response after the session changes', async () => {
+    let startModels!: () => void;
+    let releaseModels!: () => void;
+    const modelsStarted = new Promise<void>((resolve) => { startModels = resolve; });
+    const modelsGate = new Promise<void>((resolve) => { releaseModels = resolve; });
+    await renderRoutes({
+      modelsGate,
+      modelsRoutes: [{ id: 'late', model: 'late-stale-model' }],
+      onModelsRequest: startModels,
+    });
+
+    await act(async () => { await modelsStarted; });
+    act(() => { markSessionChanged(); });
+    await act(async () => {
+      releaseModels();
+      await modelsGate;
+    });
+
+    expect(screen.queryByText(/late-stale-model/)).not.toBeInTheDocument();
+  });
+
   it('keeps the route draft when another tab has changed the stored routes', async () => {
     const writes = await renderRoutes();
     const editor = screen.getByRole('textbox', { name: '模型路由链（harness.routes）' });
@@ -351,6 +502,7 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
         } else if (url === '/api/settings/models') {
           payload = {
             ok: true,
+            chainState: 'missing-model', decisionState: 'off',
             routes: [],
             conversations: [],
             effectiveModelEndpoint: 'https://api.example.com/v1',
@@ -394,8 +546,8 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
     expect(secretInput).toHaveAttribute('aria-invalid', 'true');
     const describedBy = secretInput.getAttribute('aria-describedby');
     expect(describedBy).toBeTruthy();
-    const alert = screen.getByRole('alert');
-    expect(alert.id).toBe(describedBy);
+    const alert = document.getElementById(describedBy!);
+    expect(alert).toHaveAttribute('role', 'alert');
     expect(screen.getByRole('button', { name: '保存密钥' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
 
@@ -411,7 +563,7 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
     });
 
     expect(secretInput).not.toHaveAttribute('aria-invalid');
-    expect(screen.queryByRole('alert')).toBeNull();
+    expect(document.getElementById(describedBy!)).toBeNull();
     expect(screen.getByRole('button', { name: '保存密钥' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
   });
@@ -560,6 +712,7 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
           payload = {
             ok: true,
             firstRoute: 'primary',
+            chainState: 'ready', decisionState: 'off', firstRouteIndex: 0,
             routes: [
               { id: 'primary', model: 'gpt-5', reasoningEffort: null, maxOutputTokens: null, retry429: false },
               { id: 'backup', model: 'gpt-4.1', reasoningEffort: null, maxOutputTokens: null, retry429: true },
@@ -625,6 +778,7 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
             ok: true,
             setting: 'conversation.route',
             firstRoute: 'backup',
+            chainState: 'ready', decisionState: 'off', firstRouteIndex: 1,
             routes: [
               { id: 'primary', model: 'gpt-5', reasoningEffort: null, maxOutputTokens: null, retry429: false },
               { id: 'backup', model: 'gpt-4.1', reasoningEffort: null, maxOutputTokens: null, retry429: true },
@@ -743,6 +897,10 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
             ok: true,
             setting: 'conversation.route',
             firstRoute: 'primary',
+            chainState: 'ready',
+            decisionState: 'missing',
+            decisionRouteIndex: null,
+            firstRouteIndex: 0,
             decisionRoute: 'retired-fast',
             decisionRouteInChain: false,
             decisionRouteWarning:

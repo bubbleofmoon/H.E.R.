@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, KeyRound, RefreshCw, Star } from 'lucide-react';
-import { SettingItemView } from '../../api/client';
+import { sessionRevisionNow, SettingItemView, subscribeSession } from '../../api/client';
 import {
   DetailedModelRoute,
   DetailedModelsResponse,
@@ -107,6 +107,7 @@ export const ModelRoutesTab: React.FC = () => {
     async (opts?: { syncSettings?: boolean }): Promise<DetailedModelsResponse | null> => {
       const seq = ++loadSeqRef.current;
       const capturedMutationSeq = settingsMutationSeqRef.current;
+      const capturedSession = sessionRevisionNow();
       setLoadState('loading');
       let fetchedModels: DetailedModelsResponse | null = null;
       try {
@@ -115,6 +116,9 @@ export const ModelRoutesTab: React.FC = () => {
           ...(opts?.syncSettings ? [refreshLiveData()] : []),
         ]);
         if (!mountedRef.current || seq !== loadSeqRef.current) return null;
+        if (capturedSession !== sessionRevisionNow() || capturedMutationSeq !== settingsMutationSeqRef.current) {
+          return null;
+        }
         if (modelsRes.status === 'fulfilled') {
           setModelsData(modelsRes.value);
           setModelsSyncedSeq(capturedMutationSeq);
@@ -145,6 +149,15 @@ export const ModelRoutesTab: React.FC = () => {
       mountedRef.current = false;
     };
   }, [loadModels]);
+
+  useEffect(() => {
+    return subscribeSession(() => {
+      loadSeqRef.current += 1;
+      setModelsData(null);
+      setModelsSyncedSeq(0);
+      setLoadState('error');
+    });
+  }, []);
 
   useEffect(() => {
     if (settingsMutationSeq > lastObservedMutationSeqRef.current) {
@@ -384,6 +397,16 @@ export const ModelRoutesTab: React.FC = () => {
     [loadModels],
   );
 
+  const currentModels = settingsAvailable && loadState === 'ready' && modelsSyncedSeq === settingsMutationSeq &&
+    modelsData && modelsData.ok !== false && !modelsData.storeError ? modelsData : null;
+  const routeWritable = currentModels && (
+    currentModels.chainState === 'ready' || currentModels.chainState === 'invalid-list' ||
+    currentModels.chainState === 'missing-model'
+  );
+  const routeBlocked = (key: string) => !routeWritable && [
+    'harness.routes', 'harness.firstRoute', 'harness.decision.route', 'harness.model',
+  ].includes(key);
+
   const { drafts, dirtyKeys, saving, setDraft, clearDraft, getDraftBaseline, handleReset } = useSettingsDrafts(
     curatedModelSettings,
     '模型设置',
@@ -392,6 +415,7 @@ export const ModelRoutesTab: React.FC = () => {
       onSettled: onModelSettingSettled,
       activeEndpoint: activeEndpointInfo.endpoint,
       checkLiveBaseline: true,
+      writeBlocked: routeBlocked,
     },
   );
   const draftsRef = useRef(drafts);
@@ -539,11 +563,18 @@ export const ModelRoutesTab: React.FC = () => {
     });
   }, [modelsData, harnessRoutesItem, rawRoutesStored]);
 
+  const checkedModels = currentModels && !currentModels.error ? currentModels : null;
+  const readyChain = checkedModels?.chainState === 'ready';
+  const authoritativeFirstRouteIndex = readyChain ? checkedModels.firstRouteIndex : null;
+  const authoritativeDecisionRouteIndex = readyChain && checkedModels.decisionState === 'matched'
+    ? checkedModels.decisionRouteIndex : null;
   const canReorderStoredRoutes = Boolean(
-    settingsAvailable && modelsSyncedSeq === settingsMutationSeq &&
-    routesAlignedWithStored && modelsData && modelsData.routes.length > 1 &&
+    readyChain && routesAlignedWithStored && checkedModels.routes.length > 1 &&
     !dirtyKeys.includes('harness.routes') && !saving,
   );
+  const canPin = readyChain && !reordering && !saving && firstRouteItem && !firstRouteItem.redacted &&
+    harnessRoutesItem && !harnessRoutesItem.redacted && !dirtyKeys.includes('harness.firstRoute') &&
+    !dirtyKeys.includes('harness.routes');
 
   const handleMoveRoute = async (index: number, delta: -1 | 1) => {
     if (!canReorderStoredRoutes || !rawRoutesStored || !modelsData || !harnessRoutesItem || reordering) return;
@@ -572,8 +603,7 @@ export const ModelRoutesTab: React.FC = () => {
   };
 
   const handlePinFirstRoute = async (routeId: string) => {
-    if (reordering || saving || !settingsAvailable || !firstRouteItem || !harnessRoutesItem ||
-      dirtyKeys.includes('harness.firstRoute') || dirtyKeys.includes('harness.routes')) return;
+    if (!canPin || !firstRouteItem || !harnessRoutesItem || !routeId || routeId.includes('[REDACTED]')) return;
     setReordering(true);
     try {
       if (!await haveCurrentSettings([firstRouteItem, harnessRoutesItem])) {
@@ -667,9 +697,7 @@ export const ModelRoutesTab: React.FC = () => {
     return `${prefix}${parts.join(' / ')} (${unit}${p.estimated ? ', 估算' : ''})`;
   };
 
-  const checkedModels = settingsAvailable && loadState === 'ready' && modelsSyncedSeq === settingsMutationSeq &&
-    modelsData && modelsData.ok !== false && !modelsData.error && !modelsData.storeError
-    ? modelsData : null;
+  const decisionStatus = loading ? 'loading' : currentModels?.decisionState ?? 'unavailable';
 
   const routeErrors = [
     modelsData?.error,
@@ -711,16 +739,53 @@ export const ModelRoutesTab: React.FC = () => {
           </Callout>
         )}
 
-        {modelsData?.decisionRoute && modelsData.decisionRouteInChain === false && (
+        {currentModels?.chainState === 'invalid-list' && (
           <Callout tone="warn" role="alert" compact className="mb-3">
-            {modelsData.decisionRouteWarning ||
-              `当前决策路由 harness.decision.route = ${modelsData.decisionRoute} 不在可用路由链中，Decision call 将处于失效状态。`}
+            模型路由列表无效，决策路由暂不可核实。请修复 harness.routes 配置后刷新路由。
+          </Callout>
+        )}
+
+        {currentModels?.chainState === 'missing-model' && (
+          <Callout tone="warn" role="alert" compact className="mb-3">
+            尚未配置普通对话模型。请配置 harness.model 或添加模型路由。
+          </Callout>
+        )}
+
+        {decisionStatus === 'loading' && (
+          <Callout tone="neutral" compact className="mb-3">
+            正在加载模型路由详情，加载完成前不会变更路由设置。
+          </Callout>
+        )}
+
+        {decisionStatus === 'off' && (
+          <Callout tone="neutral" compact className="mb-3">
+            决策调用已关闭。如需启用请配置 harness.decision.route 后刷新路由。
+          </Callout>
+        )}
+
+        {decisionStatus === 'matched' && (
+          <Callout tone="neutral" compact className="mb-3">
+            决策调用使用下方标为「决策路由」的模型。
+          </Callout>
+        )}
+
+        {decisionStatus === 'missing' && (
+          <Callout tone="warn" role="alert" compact className="mb-3">
+            已保存的决策路由不在当前列表中{currentModels?.decisionRoute ? `（${currentModels.decisionRoute}）` : ''}。请恢复对应模型路由后刷新路由，或将 harness.decision.route 设为空以关闭决策调用。
+          </Callout>
+        )}
+
+        {decisionStatus === 'unavailable' && currentModels?.chainState !== 'invalid-list' && (
+          <Callout tone="warn" role="alert" compact className="mb-3">
+            {loadState === 'error'
+              ? '决策路由暂不可核实。模型路由详情加载失败，请检查网络后刷新路由重试。'
+              : '决策路由暂不可核实。请刷新路由或检查配置读取状态后再试。'}
           </Callout>
         )}
 
         {harnessRoutesItem?.redacted && (
           <Callout tone="neutral" compact className="mb-3">
-            注意：当前 `harness.routes` 已脱敏（redacted），上下移排序已禁用以免覆盖隐藏字段；如需调整首选模型请使用「设为首选」。
+            当前路由列表已脱敏，无法安全地重新排序或设置首选模型。
           </Callout>
         )}
 
@@ -741,11 +806,11 @@ export const ModelRoutesTab: React.FC = () => {
         ) : (
           <div className="space-y-2">
             {modelsData.routes.map((route, idx) => {
-              const isFirst =
-                modelsData.firstRoute === route.id || (!modelsData.firstRoute && idx === 0);
+              const isFirst = authoritativeFirstRouteIndex === idx;
+              const isDecisionRoute = authoritativeDecisionRouteIndex === idx;
               return (
                 <div
-                  key={route.id}
+                  key={`${route.id}-${idx}`}
                   className="rounded-md border border-hairline bg-subtle/35 p-3 text-compact"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
@@ -758,9 +823,7 @@ export const ModelRoutesTab: React.FC = () => {
                           {route.health?.state || 'unknown'}
                         </Badge>
                         {isFirst && <Badge tone="accent">当前首选</Badge>}
-                        {modelsData.decisionRoute === route.id && (
-                          <Badge tone="accent">决策路由</Badge>
-                        )}
+                        {isDecisionRoute && <Badge tone="accent">决策路由</Badge>}
                         {route.retry429 && <Badge tone="neutral">429 自动重试</Badge>}
                       </div>
                       <div className="font-mono text-micro text-fg-secondary">
@@ -777,12 +840,11 @@ export const ModelRoutesTab: React.FC = () => {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {firstRouteItem && modelsData.firstRoute !== route.id && (
+                      {firstRouteItem && !isFirst && (
                         <Button
                           size="sm"
                           variant="secondary"
-                          disabled={reordering || saving || !settingsAvailable ||
-                            dirtyKeys.includes('harness.firstRoute') || dirtyKeys.includes('harness.routes')}
+                          disabled={!canPin || route.id.includes('[REDACTED]')}
                           onClick={() => void handlePinFirstRoute(route.id)}
                         >
                           <Star className="h-3 w-3" />
@@ -872,7 +934,7 @@ export const ModelRoutesTab: React.FC = () => {
                 <SettingField
                   setting={item}
                   draftValue={drafts[item.key]}
-                  disabled={secretBusyKey !== null || saving || !settingsAvailable}
+                  disabled={secretBusyKey !== null || saving || !settingsAvailable || routeBlocked(item.key)}
                   onDraftChange={(next) => setDraft(item.key, next)}
                   onReset={() => handleReset(item.key)}
                 />

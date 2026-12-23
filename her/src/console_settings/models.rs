@@ -8,9 +8,7 @@
 //! gate.
 
 use crate::runtime::RuntimeContext;
-use crate::settings::{
-    CONVERSATION_ROUTE, HARNESS_DECISION_ROUTE, HARNESS_FIRST_ROUTE, HARNESS_ROUTES,
-};
+use crate::settings::{CONVERSATION_ROUTE, HARNESS_FIRST_ROUTE, HARNESS_ROUTES};
 use serde_json::{json, Value};
 
 /// The global settings API applies the same credential masking as the model route list. This changes only response
@@ -81,26 +79,47 @@ pub(super) fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
             "mimicCeilingMs": crate::wake::turn_ceiling_ms(cfg),
         });
     }
-    reply["firstRoute"] = json!(HARNESS_FIRST_ROUTE.read(cfg).as_str().map(shown));
-    let raw_decision_route = HARNESS_DECISION_ROUTE
-        .read(cfg)
-        .as_str()
-        .map(str::to_string);
-    let chain = match crate::harness::routes::chain(cfg) {
-        Ok(chain) => chain,
-        Err(error) => {
-            reply["error"] = json!(error);
-            Vec::new()
+    let reliable = models_snap.store_error.is_none();
+    let first = HARNESS_FIRST_ROUTE.read(cfg);
+    let decision = crate::harness::decision::configured_route_id(cfg);
+    let (chain, chain_state) = if reliable {
+        match crate::harness::routes::chain(cfg) {
+            Ok(chain) => (chain, "ready"),
+            Err(error) => {
+                reply["error"] = json!(error);
+                let state = match HARNESS_ROUTES.found_in(cfg) {
+                    None | Some(Value::Null) => "missing-model",
+                    Some(_) => "invalid-list",
+                };
+                (Vec::new(), state)
+            }
         }
+    } else {
+        (Vec::new(), "unavailable")
     };
-    let decision_route_in_chain = raw_decision_route
-        .as_deref()
-        .is_some_and(|id| chain.iter().any(|known| known.id == id));
-    let shown_decision_route = raw_decision_route.as_deref().map(shown);
+    // The console must never try to disambiguate equal masked labels.
+    let position = |id: &str| chain.iter().position(|known| known.id == id);
+    let decision_index = decision.as_deref().and_then(position);
+    let decision_state = if matches!(chain_state, "unavailable" | "invalid-list") {
+        "unavailable"
+    } else if decision.is_none() {
+        "off"
+    } else if decision_index.is_some() {
+        "matched"
+    } else {
+        "missing"
+    };
+    let first_index = first.as_str().and_then(position).or_else(|| (!chain.is_empty()).then_some(0));
+    let shown_decision_route = decision.as_deref().filter(|_| reliable).map(shown);
+    reply["chainState"] = json!(chain_state);
+    reply["decisionState"] = json!(decision_state);
+    reply["decisionRouteIndex"] = json!(decision_index);
+    reply["firstRouteIndex"] = json!(first_index);
+    reply["firstRoute"] = json!(first.as_str().filter(|_| reliable).map(shown));
     reply["decisionRoute"] = json!(shown_decision_route);
-    reply["decisionRouteInChain"] = json!(decision_route_in_chain);
+    reply["decisionRouteInChain"] = json!(decision_index.is_some());
     reply["decisionRouteWarning"] = match shown_decision_route.as_deref() {
-        Some(id) if !decision_route_in_chain => json!(format!(
+        Some(id) if decision_state == "missing" => json!(format!(
             "Decision route '{id}' is not in harness.routes; decision calls are inactive until restored or updated"
         )),
         _ => Value::Null,
