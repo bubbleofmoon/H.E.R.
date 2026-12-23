@@ -1,5 +1,5 @@
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ApiRequestError, fetchSettingsList, isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
+import { apiRequest, ApiRequestError, sessionRevisionNow, fetchSettingsList, isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
 import { useConsole, usePageEditor } from '../stores/consoleStore';
 import { formatErrorMessage } from './format';
 import {
@@ -256,6 +256,47 @@ export function formatSettingWriteError(item: SettingItemView | undefined, error
   return item?.kind.type === 'password' || item?.kind.type === 'password list'
     ? fallback
     : formatErrorMessage(error, fallback);
+}
+
+export async function previewRouteReset(): Promise<{ description: string; revision: string }> {
+  const raw = await apiRequest<unknown>('/api/settings/routes/reset-preview', {
+    method: 'POST',
+    body: {},
+  });
+  const invalid = () => new Error('路由重置预览返回无效数据，未执行重置。');
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw invalid();
+  const record = raw as Record<string, unknown>;
+  if (record.ok !== true || record.setting !== 'harness.routes') throw invalid();
+  const { routeRevision, beforeCount, afterCount, repairInvalidList, losesLastModel, decisionEffect } = record;
+  const isCount = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+  if (
+    typeof routeRevision !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(routeRevision) ||
+    !isCount(beforeCount) ||
+    !isCount(afterCount) || afterCount > 1 ||
+    typeof repairInvalidList !== 'boolean' ||
+    losesLastModel !== (beforeCount > 0 && afterCount === 0) ||
+    (decisionEffect !== 'unchanged' &&
+      decisionEffect !== 'lost' &&
+      decisionEffect !== 'restored' &&
+      decisionEffect !== 'changed-model')
+  ) {
+    throw invalid();
+  }
+  const effects = {
+    unchanged: '决策路由的匹配状态不变。',
+    lost: '已保存的决策路由将不再匹配，决策调用会暂停。',
+    restored: '已保存的决策路由将恢复匹配。',
+    'changed-model': '决策路由仍然匹配，但将调用不同的模型或协议。',
+  };
+  const parts = [
+    repairInvalidList ? '当前列表无效，重置将清除无效列表。' : '将清除全局路由列表。',
+    `可用对话路由从 ${beforeCount} 条变为 ${afterCount} 条。回退模型和已保存的决策路由 ID 均保留。`,
+    effects[decisionEffect],
+  ];
+  if (losesLastModel) parts.push('重置后将没有可用的对话模型。');
+  return { description: parts.join(''), revision: routeRevision };
 }
 
 export function useSettingsDrafts(
@@ -754,42 +795,46 @@ export function useSettingsDrafts(
   ]);
 
   const handleReset = useCallback(
-    (key: string) => {
+    async (key: string) => {
       const item = itemsRef.current.find((s) => s.key === key);
       const baseline = checkLiveBaseline ? draftBaseRef.current[key] ?? item : undefined;
+      const rev = draftRevRef.current[key] ?? 0;
+      const session = sessionRevisionNow();
+      const current = () => mountedRef.current && session === sessionRevisionNow();
+      let preview: Awaited<ReturnType<typeof previewRouteReset>> | undefined;
+      if (key === 'harness.routes') {
+        try {
+          preview = await previewRouteReset();
+        } catch (err) {
+          if (current()) pushToast(formatSettingWriteError(item, err, '无法核实重置影响。'), 'danger');
+          return;
+        }
+        if (!current() || (draftRevRef.current[key] ?? 0) !== rev) return;
+      }
       const needsConfirm = Boolean(item?.confirm);
-      const decisionRouteVal = itemsRef.current.find(
-        (s) => s.key === 'harness.decision.route',
-      )?.value;
-      const warnsDecisionRoute =
-        key === 'harness.routes' &&
-        typeof decisionRouteVal === 'string' &&
-        decisionRouteVal.trim().length > 0;
       openConfirm({
-        title: needsConfirm
+        title: preview ? '确认重置路由链？' : needsConfirm
           ? `确认恢复安全设置 ${key} 为默认值？`
-          : warnsDecisionRoute
-            ? `确认重置路由链（当前决策路由为 ${decisionRouteVal}）？`
-            : `确认恢复 ${key} 为默认值？`,
-        description: needsConfirm
+          : `确认恢复 ${key} 为默认值？`,
+        description: preview?.description ?? (needsConfirm
           ? '此操作会重置受保护的安全设置并移除未保存草稿，在必要时重新评估访问权限。'
-          : warnsDecisionRoute
-            ? `当前决策路由 harness.decision.route 引用了 "${decisionRouteVal}"。重置路由链后 Decision call 将失效，直到重新配置路由。`
-            : '恢复后将清除该设置项的自定义值，并同步移除未保存草稿。',
+          : '恢复后将清除该设置项的自定义值，并同步移除未保存草稿。'),
         confirmLabel: '确认恢复',
-        danger: needsConfirm || warnsDecisionRoute,
+        danger: needsConfirm || Boolean(preview),
         onConfirm: async () => {
           if (isSettingWriteLocked(key)) {
             pushToast(`${key} 正在写入中，请稍后再恢复默认`, 'warn');
             return;
           }
-          const rev = draftRevRef.current[key] ?? 0;
+          if (!current()) return;
           if (mountedRef.current) setSaving(true);
           try {
             if (checkLiveBaseline) await requireCurrentSetting(baseline);
-            await resetSetting(key, needsConfirm, baseline?.editRevision);
+            if (!current()) return;
+            await resetSetting(key, needsConfirm || Boolean(preview), preview?.revision ?? baseline?.editRevision);
+            if (!current()) return;
             await onSettledRef.current?.([key]);
-            if (!mountedRef.current) return;
+            if (!current()) return;
             if ((draftRevRef.current[key] ?? 0) === rev) delete draftBaseRef.current[key];
             setDrafts((prev) => {
               if (!(key in prev) || (draftRevRef.current[key] ?? 0) !== rev) {

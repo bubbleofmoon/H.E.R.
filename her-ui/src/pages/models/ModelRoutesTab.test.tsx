@@ -255,13 +255,18 @@ describe('ModelRoutesTab context thresholds', () => {
     fireEvent.change(editor, { target: { value: draft } });
     const backend = vi.mocked(fetch).getMockImplementation();
     const received: { expectedRevision?: string }[] = [];
+    const expected = action === 'reset' ? 'b'.repeat(64) : 'fixture-revision-one';
     vi.mocked(fetch).mockImplementation(async (input, init) => {
       const endpoint = String(input);
       if (!endpoint.startsWith('/api/settings/') || init?.method !== 'POST') return backend!(input, init);
+      if (endpoint === '/api/settings/routes/reset-preview') return Response.json({
+        ok: true, setting: 'harness.routes', routeRevision: expected,
+        beforeCount: 2, afterCount: 1, losesLastModel: false, repairInvalidList: false, decisionEffect: 'unchanged',
+      });
       const write = JSON.parse(String(init?.body ?? '{}'));
       received.push(write);
       // Another tab commits immediately after this tab's last successful read.
-      return write.expectedRevision === 'fixture-revision-one'
+      return write.expectedRevision === expected
         ? Response.json({ ok: false, code: 'settingsRevisionConflict', error: 'setting revision changed; refresh and review your draft' }, { status: 409 })
         : Response.json({ ok: true, value: null });
     });
@@ -269,6 +274,7 @@ describe('ModelRoutesTab context thresholds', () => {
     if (action === 'reset') {
       const field = screen.getByRole('group', { name: '路由链设置项' });
       fireEvent.click(within(field).getByRole('button', { name: '恢复默认' }));
+      await screen.findByRole('dialog');
       await act(async () => {
         fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认恢复' }));
       });
@@ -277,7 +283,8 @@ describe('ModelRoutesTab context thresholds', () => {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
       expect(await screen.findByText(/草稿已保留/)).toBeInTheDocument();
     }
-    expect(received[0]?.expectedRevision).toBe('fixture-revision-one');
+    expect(received).toHaveLength(1);
+    expect(received[0]?.expectedRevision).toBe(expected);
     expect(editor).toHaveValue(draft);
   });
 

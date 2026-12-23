@@ -185,6 +185,60 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
     expect(field).toHaveValue(8000);
   });
 
+  it.each(['success', 'stale', 'lost'] as const)('previews and confirms one drawer route reset (%s)', async outcome => {
+    const key = 'harness.routes';
+    const routeRevision = 'b'.repeat(64);
+    const writes: unknown[] = [];
+    let previews = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/api/auth/status') return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
+      if (input === '/api/settings') {
+        if (writes.length && outcome === 'success') return Response.json({ ok: false }, { status: 503 });
+        const value = [{ id: 'main', model: 'old' }];
+        return Response.json({ ok: true, settings: [{
+          key, label: '模型路由链', hint: '', scope: 'global', group: 'model and cost', applies: 'live',
+          editRevision: 'a'.repeat(64), value, stored: value, kind: { type: 'route list' },
+        }] });
+      }
+      if (input === '/api/settings/routes/reset-preview') {
+        previews += 1;
+        return Response.json({
+          ok: true, setting: key, routeRevision, beforeCount: 1, afterCount: 1,
+          repairInvalidList: false, losesLastModel: false, decisionEffect: 'changed-model',
+        });
+      }
+      if (input === '/api/settings/reset') {
+        writes.push(JSON.parse(String(init?.body)));
+        if (outcome === 'stale') return Response.json({ ok: false, error: 'changed elsewhere' }, { status: 409 });
+        if (outcome === 'lost') throw new TypeError('connection lost');
+        return Response.json({ ok: true, setting: key, value: null, revision: 2, changed: true });
+      }
+      return Response.json({ ok: true });
+    });
+    render(<ConsoleProvider><InspectorProbe target={{ kind: 'setting', key }} /><ToastHost /></ConsoleProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'open' }));
+    const field = await screen.findByRole('textbox');
+    const draft = '[{"id":"main","model":"newer"}]';
+    fireEvent.change(field, { target: { value: draft } });
+    const reset = screen.getByRole('button', { name: '恢复默认' });
+    fireEvent.click(reset);
+    await screen.findByText('确认重置路由链？');
+    expect(screen.getByText(/不同的模型/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(writes).toEqual([]);
+    fireEvent.click(reset);
+    fireEvent.click(await screen.findByRole('button', { name: '确认重置' }));
+    if (outcome === 'success') {
+      await screen.findByText(/已重置路由列表/);
+      await screen.findByText(/设置列表刷新失败/);
+    } else {
+      await screen.findByText(outcome === 'stale' ? /草稿已保留/ : /无法确认重置结果/);
+      expect(field).toHaveValue(draft);
+    }
+    expect(previews).toBe(2);
+    expect(writes).toEqual([{ setting: key, confirm: true, expectedRevision: routeRevision }]);
+  });
+
   it.each([false, true])('uses the draft baseline for a %s reset in the registry inspector', async (reset) => {
     const key = 'wake.batchWindowMs';
     const revision = 'a'.repeat(64);

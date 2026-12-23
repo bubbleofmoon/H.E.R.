@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
-import type { SettingItemView } from '../api/client';
+import { sessionRevisionNow, type SettingItemView } from '../api/client';
 import { useConsole } from '../stores/consoleStore';
 import { formatAppliesLabel } from '../utils/format';
 import {
@@ -8,6 +8,7 @@ import {
   MODEL_ENDPOINT_KEY,
   formatSettingWriteError,
   requireCurrentSetting,
+  previewRouteReset,
   isSettingDraftDirty,
   parseSettingDraftForSave,
   resolveActiveModelEndpoint,
@@ -189,15 +190,16 @@ export const InspectorDrawer: React.FC = () => {
 
   const handleResetSetting = async () => {
     if (!settingItem) return;
+    const session = sessionRevisionNow();
     const resetRev = draftRevRef.current;
     const baseline = draftBaselineRef.current ?? settingItem;
-    const executeReset = async (confirm: boolean) => {
+    const executeReset = async (confirm: boolean, expectedRevision = baseline.editRevision) => {
       setBusy(true);
       try {
         await requireCurrentSetting(baseline);
-        if (draftRevRef.current !== resetRev) return;
-        await resetSetting(settingItem.key, confirm, baseline.editRevision);
-        if (draftRevRef.current === resetRev) {
+        if (draftRevRef.current !== resetRev || sessionRevisionNow() !== session) return;
+        await resetSetting(settingItem.key, confirm, expectedRevision);
+        if (session === sessionRevisionNow() && draftRevRef.current === resetRev) {
           draftBaselineRef.current = null;
           draftEndpointRef.current = undefined;
           setDraft(undefined);
@@ -211,6 +213,23 @@ export const InspectorDrawer: React.FC = () => {
         setBusy(false);
       }
     };
+
+    if (settingItem.key === 'harness.routes') {
+      try {
+        const preview = await previewRouteReset();
+        if (draftRevRef.current !== resetRev || sessionRevisionNow() !== session) return;
+        openConfirm({
+          title: '确认重置路由链？',
+          description: preview.description,
+          confirmLabel: '确认重置',
+          danger: true,
+          onConfirm: () => executeReset(true, preview.revision),
+        });
+      } catch (err) {
+        if (sessionRevisionNow() === session) pushToast(formatSettingWriteError(settingItem, err, '获取路由重置预览失败'), 'danger');
+      }
+      return;
+    }
 
     if (settingItem.confirm) {
       openConfirm({
