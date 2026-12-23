@@ -273,3 +273,87 @@ pub(crate) fn apply_route_changes(
         "applied": applied,
     }))
 }
+
+fn undo_proof(
+    document: &Value,
+    conn: &Connection,
+    entry: i64,
+    setting: &Setting,
+    restored: Option<&Value>,
+) -> Result<(Value, String), (u16, String)> {
+    let (effective, route_revision) = snapshot(document, Some(conn))?;
+    let mut digest = Sha256::new();
+    digest.update(b"harness.routes.undo.v1");
+    digest.update(route_revision.as_bytes());
+    digest.update(setting.key.as_bytes());
+    digest.update(entry.to_be_bytes());
+    if let Some(value) = restored {
+        let encoded =
+            serde_json::to_vec(value).map_err(|_| (503, STORAGE_ERROR.to_string()))?;
+        digest.update([1u8]);
+        digest.update((encoded.len() as u64).to_be_bytes());
+        digest.update(encoded);
+    } else {
+        digest.update([0u8]);
+    }
+    Ok((effective, format!("{:x}", digest.finalize())))
+}
+
+pub(crate) fn preview_route_undo(
+    context: &RuntimeContext,
+    entry: i64,
+) -> Result<Value, (u16, String)> {
+    read_routes(context, |document, conn| {
+        let conn = conn.ok_or((404, UNKNOWN_ENTRY_ERROR.to_string()))?;
+        let (scope, key, source, old_text, new_text) = fetch_history_entry(conn, entry)?;
+        let setting = MEMBERS
+            .iter()
+            .find(|setting| setting.key == key)
+            .ok_or((409, NOT_UNDOABLE_ERROR.to_string()))?;
+        if scope != "global" || source == "migration" {
+            return Err((409, NOT_UNDOABLE_ERROR.to_string()));
+        }
+        let (_, restored) =
+            checked_predecessor(conn, entry, setting, old_text.as_deref(), new_text.as_deref())?;
+        let (before, route_revision) =
+            undo_proof(document, conn, entry, setting, restored.as_ref())?;
+        let mut after = before.clone();
+        match restored.as_ref() {
+            Some(value) => {
+                if !set_at(&mut after, setting.pointer, value.clone()) {
+                    return Err((503, STORAGE_ERROR.to_string()));
+                }
+            }
+            None => remove_at(&mut after, setting.pointer),
+        }
+        validate_routes(&after)?;
+        let c = consequences(&before, &after);
+        Ok(json!({
+            "ok": true,
+            "setting": setting.key,
+            "entry": entry,
+            "routeRevision": route_revision,
+            "beforeCount": c.before_count,
+            "afterCount": c.after_count,
+            "repairInvalidList": c.repair_invalid_list,
+            "losesLastModel": c.loses_last_model,
+            "decisionEffect": c.decision_effect,
+            "decisionMissing": c.decision_missing,
+        }))
+    })
+}
+
+pub(super) fn check_undo(
+    document: &Value,
+    conn: &Connection,
+    entry: i64,
+    setting: &Setting,
+    restored: Option<&Value>,
+    expected: &str,
+) -> Result<(), (u16, String)> {
+    let (_, actual) = undo_proof(document, conn, entry, setting, restored)?;
+    if actual != expected {
+        return Err((409, ROUTE_CONFIRMATION_MISMATCH_ERROR.to_string()));
+    }
+    Ok(())
+}

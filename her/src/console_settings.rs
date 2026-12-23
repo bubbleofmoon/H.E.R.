@@ -38,6 +38,7 @@ pub fn route(
         ("POST", "/api/settings/routes/preview") => route_change(caller, body, false),
         ("POST", "/api/settings/routes/apply") => route_change(caller, body, true),
         ("POST", "/api/settings/routes/reset-preview") => reset_preview(caller, body),
+        ("POST", "/api/settings/routes/undo-preview") => undo_preview(caller, body),
         ("POST", "/api/settings/reset") => reset(caller, body),
         ("POST", "/api/settings/undo") => undo(caller, body),
         ("POST", "/api/settings/conversation/set") => conversation::set(caller, body),
@@ -346,16 +347,33 @@ fn reset(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     Ok(reply)
 }
 
+fn history_id(fields: &Map<String, Value>) -> Result<i64, (u16, String)> {
+    fields.get("entry")
+        .and_then(Value::as_i64)
+        .filter(|entry| *entry > 0)
+        .ok_or((400, "entry must be a positive integer".to_string()))
+}
+
+fn undo_preview(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
+    let entry = history_id(&body_fields(body, &["entry"])?)?;
+    let context = caller.context();
+    caller.with_authority(|authority| {
+        crate::config_tx::commit_setting_write(context, authority, || {
+            crate::settings::preview_route_undo(context, entry)
+        })
+    })
+}
+
 /// `{"entry": <history entry id>}`, plus `"confirm": true` when the entry's setting is a security setting; the reply
 /// names the entry, setting and stored value. Access changes revoke like a whitelist write.
 fn undo(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let context = caller.context();
-    let fields = body_fields(body, &["entry", "confirm"])?;
-    let entry = fields
-        .get("entry")
-        .and_then(Value::as_i64)
-        .filter(|entry| *entry > 0)
-        .ok_or((400, "entry must be a positive integer".to_string()))?;
+    let fields = body_fields(body, &["entry", "confirm", "expectedRevision"])?;
+    let entry = history_id(&fields)?;
+    let expected = expected_revision(&fields)?;
+    if expected.is_some() && fields.get("confirm").and_then(Value::as_bool) != Some(true) {
+        return Err((400, "route undo requires confirmation".to_string()));
+    }
     // Fail closed. An unknown entry (404) or a retired setting (409) is answered by the undo itself, under the store gate,
     // and since the entry may be created between this look and that answer, a look that did not name the entry's setting
     // never lets the plain path undo a security setting. When the look fails otherwise, an unconfirmed undo is refused
@@ -383,7 +401,7 @@ fn undo(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
             }
             Ok(())
         };
-        let undone = crate::settings::undo(context, entry, "administrator", &permit)?;
+        let undone = crate::settings::undo(context, entry, "administrator", expected, &permit)?;
         let mut reply = json!({"ok": true, "entry": entry, "setting": undone.key, "stored": undone.stored});
         if let Some(conversation) = undone.conversation {
             reply["conversation"] = json!(conversation);
