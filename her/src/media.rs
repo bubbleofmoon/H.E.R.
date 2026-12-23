@@ -723,9 +723,8 @@ impl Item {
             .collect()
     }
 
-    fn accept(&self, prepared: Prepared, total: &mut usize, limits: Limits) -> Vec<Value> {
-        let Prepared { entries, raw } = prepared;
-        if *total + raw > limits.bytes {
+    fn charge(&self, raw: usize, total: &mut usize, limits: Limits) -> Result<(), Value> {
+        if raw > limits.bytes - *total {
             let reason = format!(
                 "batch_bytes_exceeded(total={total},raw={raw},max={})",
                 limits.bytes
@@ -740,10 +739,10 @@ impl Item {
                     "图片"
                 }
             ));
-            return vec![base];
+            return Err(base);
         }
         *total += raw;
-        entries
+        Ok(())
     }
 }
 
@@ -790,7 +789,10 @@ pub fn images(context: &RuntimeContext, cfg: &Value, media_list: &[Value]) -> Ve
             limits,
             &Budget::unlimited(),
         );
-        out.extend(item.accept(result, &mut total, limits));
+        match item.charge(result.raw, &mut total, limits) {
+            Ok(()) => out.extend(result.entries),
+            Err(label) => out.push(label),
+        }
     }
     out
 }

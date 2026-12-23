@@ -1090,6 +1090,10 @@ fn status_reports_the_stored_role_and_role_mode() {
 #[path = "fixtures/media.rs"]
 mod media_fixtures;
 
+#[cfg(feature = "parity-clock")]
+#[path = "fixtures/media_window.rs"]
+mod media_window;
+
 #[test]
 fn review_chat_market_sticker_reaches_model_as_images() {
     let mut rig = Rig::new("review-market-chat", Seed::default());
@@ -1505,21 +1509,27 @@ fn ticket24_social_v2_reset_drops_queued_chat_jobs() {
 /// a revocation and undo that happened during the download.
 #[test]
 fn ticket24_fix2_a_chat_job_waiting_for_its_image_does_not_run_after_revoke_and_undo() {
+    revoke_during_image_download(None);
+}
+
+#[cfg(feature = "parity-clock")]
+#[test]
+fn ordered_media_window_discards_both_obsolete_items_after_revoke_and_undo() {
+    revoke_during_image_download(Some(2));
+}
+
+fn revoke_during_image_download(media_window: Option<usize>) {
     let mut rig = Rig::new("t24-chat-media-epoch", Seed::default());
     lock(&rig.gateway).hold_images = true;
-    rig.start();
-    rig.push(group_event(
-        24101,
-        1001,
-        "tester",
-        "",
-        vec![
-            text_seg("image-before-revoke"),
-            json!({"type":"image","data":{"file":"ticket24-hold.gif"}}),
-        ],
-    ));
+    rig.start_candidate(None, media_window);
+    let count = media_window.unwrap_or(1);
+    let mut segments = vec![text_seg("image-before-revoke")];
+    for _ in 0..count {
+        segments.push(json!({"type":"image","data":{"file":"ticket24-hold.gif"}}));
+    }
+    rig.push(group_event(24101, 1001, "tester", "", segments));
     assert!(
-        wait_for(LONG, || rig.gateway_calls("get_image") > 0),
+        wait_for(LONG, || rig.gateway_calls("get_image") == count),
         "the image download never started"
     );
     let (status, reply) = rig.console(
@@ -1549,6 +1559,8 @@ fn ticket24_fix2_a_chat_job_waiting_for_its_image_does_not_run_after_revoke_and_
     rig.wait_texts(GROUP_KEY, 2);
     assert!(no_prompt_contains(&rig, "image-before-revoke"));
     assert_eq!(rig.model.prompts().len(), 1);
+    assert_eq!(rig.gateway_calls("get_image"), count);
+    assert_eq!(rig.ledger().iter().filter(|r| r["k"] == "begun").count(), 1);
 }
 
 /// S2 through the product path: a whole reset while a reserved2 turn runs stops that turn in DSH,
