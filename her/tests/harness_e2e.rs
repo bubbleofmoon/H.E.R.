@@ -2132,14 +2132,35 @@ fn deadline_during_quote_lookup_revokes_authority_and_settles_the_dispatched_too
 
 #[test]
 fn unknown_qq_delivery_pauses_before_another_effect_or_automatic_reply() {
-    let model = FakeModel::script(vec![
+    check_uncertain_send(false);
+}
+
+#[test]
+fn prior_refusal_then_uncertain_qq_delivery_on_next_route_pauses_once() {
+    check_uncertain_send(true);
+}
+
+fn check_uncertain_send(refuse_first: bool) {
+    let mut replies = vec![
         ModelReply::ToolCalls(vec![
             json!({"id":"unknown-send","name":"qq_send_private_message","arguments":{"userId":OWNER,"message":"unknown tool send"}}),
             json!({"id":"after-unknown-send","name":"qq_send_private_message","arguments":{"userId":OWNER,"message":"must not follow an unknown send"}}),
         ]),
         ModelReply::Text("must not relay after unknown send".into()),
-    ]);
+    ];
+    if refuse_first {
+        replies.insert(0, ModelReply::Refusal);
+    }
+    let expected_calls = if refuse_first { 2 } else { 1 };
+    let model = FakeModel::script(replies);
     let mut rig = owner_harness_rig("harness-unknown-send", &model);
+    if refuse_first {
+        set_harness_config(
+            &rig,
+            json!({"routes":[{"id":"a","model":"model-a"},{"id":"b","model":"model-b"}]}),
+            60,
+        );
+    }
     lock(&rig.gateway).lose_text = Some("unknown tool send".into());
     rig.start();
     says(
@@ -2182,8 +2203,23 @@ fn unknown_qq_delivery_pauses_before_another_effect_or_automatic_reply() {
         1
     );
     assert!(texts.iter().all(|s| s == ACK || s == "unknown tool send"
+        || (refuse_first && s.contains("class=refusal"))
         || s == "[private:8808] 回合失败：harness turn paused (send-unresolved): QQ send delivery could not be confirmed; administrator confirmation required before retry"));
-    assert_eq!(lock(&model.requests).len(), 1);
+    assert_eq!(lock(&model.requests).len(), expected_calls);
+    if refuse_first {
+        assert!(wait_for(LONG, || !rig
+            .data_lines("logs/model-refusals.jsonl")
+            .is_empty()));
+        let rows = rig.data_lines("logs/model-refusals.jsonl");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert_eq!(row["turnId"], id);
+        assert_eq!(row["errorClass"], "refusal");
+        assert_eq!(row["route"], "a");
+        assert_eq!(row["model"], "model-a");
+        assert_eq!(row["provider"], "openai");
+        assert_eq!(row["modelCall"], 1);
+    }
     says(
         &rig,
         OWNER_KEY,
@@ -2192,7 +2228,7 @@ fn unknown_qq_delivery_pauses_before_another_effect_or_automatic_reply() {
         "new input must remain blocked",
     );
     thread::sleep(Duration::from_millis(700));
-    assert_eq!(lock(&model.requests).len(), 1);
+    assert_eq!(lock(&model.requests).len(), expected_calls);
     assert_eq!(
         conversation_facts(&rig)["turns"].as_array().unwrap().len(),
         1
@@ -2216,7 +2252,7 @@ fn unknown_qq_delivery_pauses_before_another_effect_or_automatic_reply() {
         .ledger()
         .iter()
         .any(|r| r["k"] == "ended" && r["outcome"] == "cancelled"));
-    assert_eq!(lock(&model.requests).len(), 1);
+    assert_eq!(lock(&model.requests).len(), expected_calls);
 }
 
 #[test]
@@ -2868,6 +2904,44 @@ fn hotfix82_harness_memory_filter_preserves_generated_ids() {
     assert!(
         replay.contains("#1 推断·fact"),
         "replayed generated memory ID remains intact: {replay}"
+    );
+}
+
+#[test]
+fn refusal_log_write_failure_does_not_retry_or_duplicate_delivery() {
+    let model = FakeModel::script(vec![ModelReply::StreamedRefusal]);
+    let mut rig = harness_rig("harness-refusal-log-write-failure", &model);
+    rig.start();
+
+    let refusal_log = rig.root.join("data/logs/model-refusals.jsonl");
+    fs::create_dir_all(refusal_log.parent().unwrap()).unwrap();
+    fs::create_dir(&refusal_log).unwrap();
+
+    rig.push(group_event(
+        81804,
+        1001,
+        "tester",
+        "",
+        vec![text_seg("trigger a refusal")],
+    ));
+
+    assert!(wait_for(LONG, || rig
+        .ledger()
+        .iter()
+        .any(|r| r["k"] == "ended" && r["outcome"] == "failed")));
+
+    let alerts = rig.wait_texts(OWNER_KEY, 1);
+    assert!(alerts[0].contains("class=refusal"), "{alerts:?}");
+
+    assert_eq!(
+        lock(&model.requests).len(),
+        1,
+        "refusal log write failure must not cause another model attempt"
+    );
+    assert_eq!(
+        rig.texts_to(GROUP_KEY),
+        vec![ACK.to_string()],
+        "no automatic answer or duplicate acknowledgement"
     );
 }
 
@@ -5279,6 +5353,94 @@ fn refusal_replays_two_waits_and_unread_at_the_failed_model_call() {
 }
 
 #[test]
+fn refusal_same_model_on_two_routes_records_first_route_and_call() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let release = Arc::new(AtomicBool::new(false));
+    let wait_args = json!({
+        "key": GROUP_KEY,
+        "token": "",
+        "purpose": "messages",
+        "timeoutMs": 5000
+    });
+    let model = FakeModel::script(vec![
+        ModelReply::Refusal,
+        ModelReply::HeldTools {
+            calls: vec![reserved2_call(
+                "wait-one",
+                "qq_wait_for_messages",
+                wait_args,
+            )],
+            started: Arc::new(AtomicBool::new(false)),
+            release: release.clone(),
+        },
+        ModelReply::Refusal,
+    ]);
+    let mut rig = reserved2_fixture("refusal-same-model-two-routes", &model);
+    set_harness_config(
+        &rig,
+        json!({
+            "routes": [
+                {"id": "a", "model": "same-model"},
+                {"id": "b", "model": "same-model"}
+            ]
+        }),
+        60,
+    );
+    rig.start();
+    reserved2_push_mention(&rig, 4701, "WAKE_SECRET");
+    assert!(wait_for(LONG, || lock(&model.requests).len() > 1));
+    reserved2_push_mention(&rig, 4702, "WAIT_SECRET");
+    let mut expected_ref = Value::Null;
+    assert!(wait_for(LONG, || {
+        let state = rig.data_json("social-v2.json");
+        let found = state["conversations"][GROUP_KEY]["recentMessages"]
+            .as_array()
+            .and_then(|messages| messages.iter().find(|m| m["messageId"] == "4702"));
+        if let Some(found) = found {
+            expected_ref = json!({"messageId": found["messageId"], "seq": found["seq"]});
+        }
+        found.is_some()
+    }));
+    release.store(true, Ordering::SeqCst);
+
+    assert!(wait_for(LONG, || !rig
+        .data_lines("logs/model-refusals.jsonl")
+        .is_empty()));
+    assert!(wait_for(LONG, || reserved2_group_ends(&rig) == 1));
+
+    let requests = lock(&model.requests);
+    let models: Vec<&str> = requests
+        .iter()
+        .map(|req| req["model"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(models, ["same-model", "same-model", "same-model"]);
+    let follow_up = tool_wire_packet(&requests[2], "wait-one");
+    assert!(follow_up["newMessages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["messageId"] == expected_ref["messageId"] && m["seq"] == expected_ref["seq"]));
+    assert!(follow_up.to_string().contains("WAIT_SECRET"));
+    drop(requests);
+
+    let rows = rig.data_lines("logs/model-refusals.jsonl");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let record = &rows[0];
+    assert_eq!(record["key"], GROUP_KEY);
+    assert_eq!(record["route"], "a");
+    assert_eq!(record["modelCall"], 1);
+    let refs = record["messages"].as_array().unwrap();
+    assert_eq!(
+        refs.len(),
+        1,
+        "only the wake should be referenced: {record}"
+    );
+    assert_eq!(refs[0]["messageId"], "4701");
+    assert!(!record.to_string().contains("WAIT_SECRET"));
+}
+
+#[test]
 fn refusal_model_call_index_counts_retry_and_failover() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -5407,6 +5569,7 @@ fn refusal_model_call_index_counts_retry_and_failover() {
             })
             .unwrap();
         assert_eq!(route, expected_route);
+        assert_eq!(record["route"], expected_route);
         let replay: Vec<Value> = replay_query
             .query_map(rusqlite::params![turn_id.as_str(), call_index], |row| {
                 row.get::<_, String>(0)

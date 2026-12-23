@@ -322,20 +322,6 @@ pub(crate) enum Miss {
     Failed { class: &'static str },
 }
 
-impl Miss {
-    /// The content-free failure class of this miss (`model_failure::Failure::class`): a 429 is `quota`, an empty
-    /// answer `empty-response` and a dropped stream `network`.
-    pub(crate) fn class(&self) -> &'static str {
-        match self {
-            Miss::RateLimited { .. } => "quota",
-            Miss::Empty => "empty-response",
-            Miss::Dropped => "network",
-            Miss::InputLength(_) => "input-length",
-            Miss::Failed { class } => class,
-        }
-    }
-}
-
 /// What the turn knows when one of its requests misses.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Situation {
@@ -1164,12 +1150,11 @@ pub(crate) fn model_failure(error: &genai::Error) -> crate::model_failure::Failu
             return failure;
         }
     }
-    if let genai::Error::StreamResponseNotSse { status, body, .. } = error {
-        if let Some(failure) = crate::model_failure::plain_output_failure(body) {
-            return failure;
-        }
+    if let genai::Error::StreamResponseNotSse { status, content_type, .. } = error {
         return if !status.is_success() {
             Failure::new("backend", &status.as_u16().to_string())
+        } else if content_type.starts_with("text/html") {
+            Failure::new("backend", "BACKEND_ERROR")
         } else {
             Failure::new("backend", "NON_SSE_RESPONSE")
         };
@@ -1180,13 +1165,29 @@ pub(crate) fn model_failure(error: &genai::Error) -> crate::model_failure::Failu
     Failure::new("network", "MODEL_CONNECTION_ERROR")
 }
 
-/// Classifies a `genai::Error` into a `Miss`, its redacted content-free summary, and any quota-backoff signal.
+/// Redacts any credential overlap in a failure's cause code, preserving its safe class.
+pub(crate) fn redacted_failure(
+    failure: crate::model_failure::Failure,
+    credentials: &[String],
+) -> crate::model_failure::Failure {
+    let code = redact_credentials(&failure.code, credentials);
+    if code == failure.code {
+        failure
+    } else {
+        crate::model_failure::Failure::new(failure.class, &code)
+    }
+}
+
+/// Classifies a `genai::Error` into a `Miss`, its redacted content-free failure, and any quota-backoff signal.
 pub(crate) fn classify_genai_error_with_quota(
     error: &genai::Error,
     credentials: &[String],
-) -> (Miss, String, Option<crate::quota_backoff::QuotaSignal>) {
+) -> (
+    Miss,
+    crate::model_failure::Failure,
+    Option<crate::quota_backoff::QuotaSignal>,
+) {
     let failure = model_failure(error);
-    let summary = redact_credentials(&failure.summary(), credentials);
     let (wait, ratelimit_zero) = quota_headers(error);
     let retry_after_ms = wait.map(|d| d.as_millis().min(i64::MAX as u128) as i64);
     if (failure.class == "quota" && failure.code == "429") || ratelimit_zero {
@@ -1196,7 +1197,11 @@ pub(crate) fn classify_genai_error_with_quota(
                 retry_after_ms,
             },
         );
-        return (Miss::RateLimited { wait }, summary, Some(signal));
+        return (
+            Miss::RateLimited { wait },
+            redacted_failure(failure, credentials),
+            Some(signal),
+        );
     }
     let quota_signal = if failure.class == "quota" {
         Some(quota_signal_from_parsed(wait, false).unwrap_or(
@@ -1217,7 +1222,11 @@ pub(crate) fn classify_genai_error_with_quota(
         }
         _ => Miss::Failed { class: failure.class },
     };
-    (miss, summary, quota_signal)
+    (
+        miss,
+        redacted_failure(failure, credentials),
+        quota_signal,
+    )
 }
 
 /// One route request that failed over or ended its turn, as the pipeline reports it.
@@ -1225,8 +1234,10 @@ pub(crate) fn classify_genai_error_with_quota(
 pub struct RouteFailure {
     pub route: String,
     pub model: String,
-    /// The content-free failure summary (`model_failure::Failure::summary`).
-    pub summary: String,
+    /// The content-free failure (`model_failure::Failure::summary` renders at edges).
+    pub failure: crate::model_failure::Failure,
+    /// The chain ended on this failure, without a fallback.
+    pub terminal: bool,
     pub model_call: usize,
     pub message_refs: Vec<Value>,
 }
@@ -1433,7 +1444,7 @@ pub(crate) enum StepResult<T> {
     /// arrived (e.g. refusal, empty answer, length stop) so usage is recorded before deciding retry/failover.
     Missed {
         miss: Miss,
-        summary: String,
+        failure: crate::model_failure::Failure,
         response_usage: Option<Option<Usage>>,
         request_bytes: usize,
         message_refs: Vec<Value>,
@@ -1533,11 +1544,10 @@ impl RouteStep for OneShotStep {
             {
                 return StepResult::Missed {
                     miss: Miss::Failed { class: "egress-blocked" },
-                    summary: crate::model_failure::Failure::new(
+                    failure: crate::model_failure::Failure::new(
                         "egress-blocked",
                         "CLOUD_EGRESS_BLOCKED",
-                    )
-                    .summary(),
+                    ),
                     response_usage: None,
                     request_bytes,
                     message_refs: Vec::new(),
@@ -1555,7 +1565,7 @@ impl RouteStep for OneShotStep {
                 Err(_) => {
                     return StepResult::Missed {
                         miss: Miss::Failed { class: "network" },
-                        summary: "network".into(),
+                        failure: crate::model_failure::Failure::new("network", "MODEL_CONNECTION_ERROR"),
                         response_usage: None,
                         request_bytes,
                         message_refs: Vec::new(),
@@ -1569,8 +1579,10 @@ impl RouteStep for OneShotStep {
             {
                 return StepResult::Missed {
                     miss: Miss::Failed { class: "network" },
-                    summary: crate::model_failure::Failure::new("network", "MODEL_CONNECTION_ERROR")
-                        .summary(),
+                    failure: crate::model_failure::Failure::new(
+                        "network",
+                        "MODEL_CONNECTION_ERROR",
+                    ),
                     response_usage: None,
                     request_bytes,
                     message_refs: Vec::new(),
@@ -1656,7 +1668,7 @@ impl RouteStep for OneShotStep {
                     let cut = self.shortened_by_bound || ctx.repeats > 0;
                     return StepResult::Missed {
                         miss: Miss::Failed { class: "timeout" },
-                        summary: "timeout".into(),
+                        failure: crate::model_failure::Failure::new("timeout", "TIMEOUT"),
                         response_usage: None,
                         request_bytes,
                         message_refs: Vec::new(),
@@ -1665,11 +1677,11 @@ impl RouteStep for OneShotStep {
                     };
                 }
                 Ok(Err(error)) => {
-                    let (miss, summary, quota_signal) =
+                    let (miss, failure, quota_signal) =
                         classify_genai_error_with_quota(&error, ctx.credentials);
                     return StepResult::Missed {
                         miss,
-                        summary,
+                        failure,
                         response_usage: None,
                         request_bytes,
                         message_refs: Vec::new(),
@@ -1715,7 +1727,7 @@ impl RouteStep for OneShotStep {
                     };
                     return StepResult::Missed {
                         miss,
-                        summary: redact_credentials(&failure.summary(), ctx.credentials),
+                        failure: redacted_failure(failure, ctx.credentials),
                         response_usage: Some(usage),
                         request_bytes,
                         message_refs: Vec::new(),
@@ -2061,7 +2073,7 @@ impl ChainExecutor {
                 }
                 StepResult::Missed {
                     miss,
-                    summary,
+                    failure,
                     request_bytes,
                     message_refs,
                     observe_health,
@@ -2094,7 +2106,8 @@ impl ChainExecutor {
                         remaining,
                     };
                     let next = decide(&miss, &situation);
-                    let class = miss.class();
+                    let class = failure.class;
+                    let summary = failure.summary();
                     let event_tag = if self.cfg.track_steps { summary.as_str() } else { class };
                     let effective_quota_signal = quota_signal.or_else(|| match &miss {
                         Miss::RateLimited { wait } => Some(
@@ -2135,7 +2148,8 @@ impl ChainExecutor {
                                 RouteFailure {
                                     route: route.id.clone(),
                                     model: route.model.clone(),
-                                    summary: summary.clone(),
+                                    failure,
+                                    terminal: true,
                                     model_call: self.step + 1,
                                     message_refs,
                                 },
@@ -2171,7 +2185,8 @@ impl ChainExecutor {
                                 RouteFailure {
                                     route: route.id.clone(),
                                     model: route.model.clone(),
-                                    summary: summary.clone(),
+                                    failure,
+                                    terminal: false,
                                     model_call: self.step + 1,
                                     message_refs,
                                 },
@@ -2732,7 +2747,7 @@ mod tests {
                 Miss::RateLimited {
                     wait: Some(Duration::ZERO),
                 },
-                "model/backend quota (429)".to_string(),
+                crate::model_failure::Failure::new("quota", "429"),
                 Some(crate::quota_backoff::QuotaSignal {
                     reason: "429",
                     retry_after_ms: Some(0),
@@ -2751,7 +2766,7 @@ mod tests {
                 Miss::RateLimited {
                     wait: Some(Duration::ZERO),
                 },
-                "model/backend backend (BACKEND_ERROR)".to_string(),
+                crate::model_failure::Failure::new("backend", "BACKEND_ERROR"),
                 Some(crate::quota_backoff::QuotaSignal {
                     reason: "x-ratelimit-remaining:0",
                     retry_after_ms: Some(0),
@@ -2768,7 +2783,7 @@ mod tests {
             classify_genai_error_with_quota(&err_500_zero, &[]),
             (
                 Miss::Failed { class: "backend" },
-                "model/backend backend (BACKEND_ERROR)".to_string(),
+                crate::model_failure::Failure::new("backend", "BACKEND_ERROR"),
                 None,
             )
         );
@@ -2782,7 +2797,7 @@ mod tests {
             classify_genai_error_with_quota(&err_402_quota_zero, &[]),
             (
                 Miss::Failed { class: "quota" },
-                "model/backend quota (insufficient_quota)".to_string(),
+                crate::model_failure::Failure::new("quota", "insufficient_quota"),
                 Some(crate::quota_backoff::QuotaSignal {
                     reason: "quota",
                     retry_after_ms: Some(0),
@@ -2890,7 +2905,7 @@ mod tests {
         },
         Missed {
             miss: Miss,
-            summary: String,
+            failure: crate::model_failure::Failure,
             response_usage: Option<Option<Usage>>,
             observe_health: bool,
         },
@@ -2952,12 +2967,12 @@ mod tests {
                     },
                     ScriptAction::Missed {
                         miss,
-                        summary,
+                        failure,
                         response_usage,
                         observe_health,
                     } => StepResult::Missed {
                         miss,
-                        summary,
+                        failure,
                         response_usage,
                         request_bytes: 128,
                         message_refs: Vec::new(),
@@ -3020,7 +3035,7 @@ mod tests {
         let mut step = ScriptedStep::new(vec![
             ScriptAction::Missed {
                 miss: Miss::Failed { class: "backend" },
-                summary: "model/backend backend (500)".into(),
+                failure: crate::model_failure::Failure::new("backend", "500"),
                 response_usage: None,
                 observe_health: true,
             },
@@ -3052,19 +3067,19 @@ mod tests {
         let mut step2 = ScriptedStep::new(vec![
             ScriptAction::Missed {
                 miss: Miss::Failed { class: "backend" },
-                summary: "model/backend backend (502)".into(),
+                failure: crate::model_failure::Failure::new("backend", "502"),
                 response_usage: None,
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Failed { class: "backend" },
-                summary: "model/backend backend (503)".into(),
+                failure: crate::model_failure::Failure::new("backend", "503"),
                 response_usage: None,
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Failed { class: "backend" },
-                summary: "model/backend backend (504)".into(),
+                failure: crate::model_failure::Failure::new("backend", "504"),
                 response_usage: None,
                 observe_health: true,
             },
@@ -3085,7 +3100,7 @@ mod tests {
         let mut exec3 = ChainExecutor::new(turn_chain_cfg(&fixture.context, route3, "group:100"));
         let mut step3 = ScriptedStep::new(vec![ScriptAction::Missed {
             miss: Miss::Failed { class: "backend" },
-            summary: "model/backend backend (505)".into(),
+            failure: crate::model_failure::Failure::new("backend", "505"),
             response_usage: None,
             observe_health: true,
         }]);
@@ -3106,31 +3121,31 @@ mod tests {
         let mut step = ScriptedStep::new(vec![
             ScriptAction::Missed {
                 miss: Miss::RateLimited { wait: Some(Duration::from_millis(1)) },
-                summary: "model/backend quota (429)".into(),
+                failure: crate::model_failure::Failure::new("quota", "429"),
                 response_usage: None,
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Empty,
-                summary: "model/backend empty-response (EMPTY_ANSWER)".into(),
+                failure: crate::model_failure::Failure::new("empty-response", "EMPTY_ANSWER"),
                 response_usage: Some(Some(sample_usage())),
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Empty,
-                summary: "model/backend empty-response (EMPTY_ANSWER)".into(),
+                failure: crate::model_failure::Failure::new("empty-response", "EMPTY_ANSWER"),
                 response_usage: Some(Some(sample_usage())),
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Empty,
-                summary: "model/backend empty-response (EMPTY_ANSWER)".into(),
+                failure: crate::model_failure::Failure::new("empty-response", "EMPTY_ANSWER"),
                 response_usage: Some(Some(sample_usage())),
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Empty,
-                summary: "model/backend empty-response (EMPTY_ANSWER)".into(),
+                failure: crate::model_failure::Failure::new("empty-response", "EMPTY_ANSWER"),
                 response_usage: Some(Some(sample_usage())),
                 observe_health: true,
             },
@@ -3191,7 +3206,7 @@ mod tests {
         let mut step = ScriptedStep::new(vec![
             ScriptAction::Missed {
                 miss: Miss::Failed { class: "refusal" },
-                summary: "model/backend refusal (MODEL_REFUSAL)".into(),
+                failure: crate::model_failure::Failure::new("refusal", "MODEL_REFUSAL"),
                 response_usage: Some(None),
                 observe_health: true,
             },
@@ -3212,7 +3227,7 @@ mod tests {
         let mut step_cut = ScriptedStep::new(vec![
             ScriptAction::Missed {
                 miss: Miss::Failed { class: "timeout" },
-                summary: "model/backend timeout (TIMEOUT)".into(),
+                failure: crate::model_failure::Failure::new("timeout", "TIMEOUT"),
                 response_usage: None,
                 observe_health: false,
             },
@@ -3229,7 +3244,7 @@ mod tests {
         exec_disp.mark_dispatched();
         let mut step_disp = ScriptedStep::new(vec![ScriptAction::Missed {
             miss: Miss::Failed { class: "timeout" },
-            summary: "model/backend timeout (TIMEOUT)".into(),
+            failure: crate::model_failure::Failure::new("timeout", "TIMEOUT"),
             response_usage: None,
             observe_health: true,
         }]);
@@ -3251,7 +3266,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut step = ScriptedStep::new(vec![ScriptAction::Missed {
             miss: Miss::RateLimited { wait: Some(Duration::from_secs(10)) },
-            summary: "model/backend quota (429)".into(),
+            failure: crate::model_failure::Failure::new("quota", "429"),
             response_usage: None,
             observe_health: true,
         }]);
@@ -3277,7 +3292,7 @@ mod tests {
         let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
         let mut step2 = ScriptedStep::new(vec![ScriptAction::Missed {
             miss: Miss::Empty,
-            summary: "model/backend empty-response (EMPTY_ANSWER)".into(),
+            failure: crate::model_failure::Failure::new("empty-response", "EMPTY_ANSWER"),
             response_usage: None,
             observe_health: true,
         }]);
@@ -3313,7 +3328,7 @@ mod tests {
                     self.flag.store(true, Ordering::SeqCst);
                     StepResult::Missed {
                         miss: Miss::Failed { class: "backend" },
-                        summary: "model/backend backend (500)".into(),
+                        failure: crate::model_failure::Failure::new("backend", "500"),
                         response_usage: None,
                         request_bytes: 64,
                         message_refs: Vec::new(),
@@ -3370,7 +3385,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     StepResult::Missed {
                         miss: Miss::Failed { class: "backend" },
-                        summary: "model/backend backend (500)".into(),
+                        failure: crate::model_failure::Failure::new("backend", "500"),
                         response_usage: None,
                         request_bytes: 64,
                         message_refs: Vec::new(),
@@ -3419,13 +3434,13 @@ mod tests {
         let mut step = ScriptedStep::new(vec![
             ScriptAction::Missed {
                 miss: Miss::Dropped,
-                summary: "model/backend network (INCOMPLETE_STREAM)".into(),
+                failure: crate::model_failure::Failure::new("network", "INCOMPLETE_STREAM"),
                 response_usage: None,
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Dropped,
-                summary: "model/backend network (INCOMPLETE_STREAM)".into(),
+                failure: crate::model_failure::Failure::new("network", "INCOMPLETE_STREAM"),
                 response_usage: None,
                 observe_health: true,
             },
@@ -3453,7 +3468,7 @@ mod tests {
         exec.mark_sent();
         let mut step3 = ScriptedStep::new(vec![ScriptAction::Missed {
             miss: Miss::Failed { class: "backend" },
-            summary: "model/backend backend (500)".into(),
+            failure: crate::model_failure::Failure::new("backend", "500"),
             response_usage: None,
             observe_health: true,
         }]);
@@ -3470,7 +3485,7 @@ mod tests {
         let mut walk_step = ScriptedStep::new(vec![
             ScriptAction::Missed {
                 miss: Miss::Empty,
-                summary: "empty-response".into(),
+                failure: crate::model_failure::Failure::new("empty-response", "EMPTY_ANSWER"),
                 response_usage: Some(Some(sample_usage())),
                 observe_health: true,
             },
@@ -4502,13 +4517,13 @@ mod tests {
         let mut step4 = ScriptedStep::new(vec![
             ScriptAction::Missed {
                 miss: Miss::RateLimited { wait: None },
-                summary: "model/backend quota (429)".into(),
+                failure: crate::model_failure::Failure::new("quota", "429"),
                 response_usage: None,
                 observe_health: true,
             },
             ScriptAction::Missed {
                 miss: Miss::Failed { class: "network" },
-                summary: "model/backend network (MODEL_CONNECTION_ERROR)".into(),
+                failure: crate::model_failure::Failure::new("network", "MODEL_CONNECTION_ERROR"),
                 response_usage: None,
                 observe_health: true,
             },
@@ -4554,7 +4569,7 @@ mod tests {
             classify_genai_error_with_quota(&json_429, &[]),
             (
                 Miss::RateLimited { wait: None },
-                "model/backend quota (429)".to_string(),
+                crate::model_failure::Failure::new("quota", "429"),
                 Some(crate::quota_backoff::QuotaSignal {
                     reason: "429",
                     retry_after_ms: None,
@@ -4571,7 +4586,7 @@ mod tests {
             classify_genai_error_with_quota(&json_quota, &[]),
             (
                 Miss::Failed { class: "quota" },
-                "model/backend quota (insufficient_quota)".to_string(),
+                crate::model_failure::Failure::new("quota", "insufficient_quota"),
                 Some(crate::quota_backoff::QuotaSignal {
                     reason: "quota",
                     retry_after_ms: None,
@@ -4588,7 +4603,7 @@ mod tests {
             classify_genai_error_with_quota(&json_refusal, &[]),
             (
                 Miss::Failed { class: "refusal" },
-                "model/backend refusal (MODEL_REFUSAL)".to_string(),
+                crate::model_failure::Failure::new("refusal", "MODEL_REFUSAL"),
                 None,
             )
         );
@@ -4602,17 +4617,19 @@ mod tests {
             classify_genai_error_with_quota(&html_err, &[]),
             (
                 Miss::Failed { class: "backend" },
-                "model/backend backend (BACKEND_ERROR)".to_string(),
+                crate::model_failure::Failure::new("backend", "BACKEND_ERROR"),
                 None,
             )
         );
 
+        let misleading = wrap_not_sse(200, "text/plain", "Error: safety quota timeout");
+        assert_eq!(model_failure(&misleading), crate::model_failure::Failure::new("backend", "NON_SSE_RESPONSE"));
         let plain_non_sse = wrap_not_sse(200, "text/plain", "unexpected plain payload");
         assert_eq!(
             classify_genai_error_with_quota(&plain_non_sse, &[]),
             (
                 Miss::Failed { class: "backend" },
-                "model/backend backend (NON_SSE_RESPONSE)".to_string(),
+                crate::model_failure::Failure::new("backend", "NON_SSE_RESPONSE"),
                 None,
             )
         );
@@ -4631,7 +4648,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     StepResult::Missed {
                         miss: Miss::RateLimited { wait: None },
-                        summary: "model/backend quota (429)".into(),
+                        failure: crate::model_failure::Failure::new("quota", "429"),
                         response_usage: None,
                         request_bytes: 0,
                         message_refs: Vec::new(),

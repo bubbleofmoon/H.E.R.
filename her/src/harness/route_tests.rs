@@ -817,7 +817,7 @@ async fn harness_routes_an_explicit_error_fails_over_to_the_next_route() {
     let failures = turn.route_failures();
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert_eq!((failures[0].route.as_str(), failures[0].model.as_str()), ("a", "model-a"));
-    assert_eq!(class(&failures[0].summary), "backend");
+    assert_eq!(failures[0].failure.class, "backend");
     assert_eq!(turn.model(), "model-b", "the turn reports the route that answered");
     let steps = rig.records("failover-step");
     assert_eq!(steps.len(), 1, "{steps:?}");
@@ -825,6 +825,23 @@ async fn harness_routes_an_explicit_error_fails_over_to_the_next_route() {
         steps[0].contains("route a") && steps[0].contains(" bytes;") && steps[0].contains("next route b"),
         "the record names the route and the request size: {steps:?}"
     );
+    rig.no_more_requests().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn harness_routes_a_diagnostic_like_answer_without_fallback() {
+    let rig = rig("diagnostic-answer", two_routes(), None).await;
+    let answer = "Error: quota timeout is a sample diagnostic";
+    let server = serve(rig.model.clone(), vec![text(answer)]);
+    let mut turn = rig.admit("diagnostic-answer-1");
+    assert_eq!(
+        ended(&mut turn).await,
+        Ok(answer.to_string()),
+        "successful text must be kept exactly"
+    );
+    assert_eq!(models(&server.await.unwrap()), ["model-a"]);
+    assert_eq!(rig.attempts(), [attempt("a", "model-a", "completed")]);
+    assert!(turn.route_failures().is_empty());
     rig.no_more_requests().await;
 }
 
@@ -837,7 +854,7 @@ async fn harness_routes_a_refusal_fails_over_to_the_next_route() {
     assert_eq!(models(&server.await.unwrap()), ["model-a", "model-b"]);
     let failures = turn.route_failures();
     assert!(
-        failures.len() == 1 && failures[0].model == "model-a" && class(&failures[0].summary) == "refusal",
+        failures.len() == 1 && failures[0].model == "model-a" && failures[0].failure.class == "refusal",
         "the refused route is reported with its model: {failures:?}"
     );
     rig.no_more_requests().await;
@@ -930,7 +947,7 @@ async fn harness_routes_a_repeat_429_on_the_unchanged_request_moves_to_the_next_
     assert_eq!(ended(&mut turn).await, Ok("from b".to_string()));
     assert_eq!(models(&server.await.unwrap()), ["model-a", "model-a", "model-b"]);
     let failures = turn.route_failures();
-    assert!(failures.len() == 1 && failures[0].route == "a" && class(&failures[0].summary) == "quota", "{failures:?}");
+    assert!(failures.len() == 1 && failures[0].route == "a" && failures[0].failure.class == "quota", "{failures:?}");
     rig.no_more_requests().await;
 }
 
@@ -979,7 +996,7 @@ async fn harness_routes_empty_answers_retry_three_times_then_fail_over() {
         "three retries on the same route, then the next route"
     );
     let failures = turn.route_failures();
-    assert!(failures.len() == 1 && class(&failures[0].summary) == "empty-response", "{failures:?}");
+    assert!(failures.len() == 1 && failures[0].failure.class == "empty-response", "{failures:?}");
     rig.no_more_requests().await;
 }
 
@@ -1652,7 +1669,7 @@ async fn model_endpoint_preserves_explicit_path_prefix_for_turns_and_one_shot() 
     let stream_err = ended(&mut stream_err_turn).await.expect_err("500 stream must fail");
     assert!(!stream_err.contains("synthetic-model-key-7"));
     for failure in stream_err_turn.route_failures() {
-        assert!(!failure.summary.contains("synthetic-model-key-7"));
+        assert!(!failure.failure.summary().contains("synthetic-model-key-7"));
     }
     for reason in rig.records("route-failed") {
         assert!(!reason.contains("synthetic-model-key-7"));
@@ -1842,10 +1859,9 @@ async fn oneshot_step_preserves_structured_error_summary_and_rejects_stop_reason
         cancellation: super::routes::Cancellation::none(),
     };
     match step.step(ctx1).await {
-        StepResult::Missed { summary, .. } => {
-            let classified = crate::model_failure::Failure::classify("", &summary);
-            assert_eq!(classified.class, "quota");
-            assert_eq!(classified.code, "429", "structured 429 code must be preserved in summary: {summary}");
+        StepResult::Missed { failure, .. } => {
+            assert_eq!(failure.class, "quota");
+            assert_eq!(failure.code, "429", "structured 429 code must be preserved");
         }
         other => panic!("expected Missed on 429, got {}", match other {
             StepResult::Answered { .. } => "Answered",
@@ -1869,9 +1885,9 @@ async fn oneshot_step_preserves_structured_error_summary_and_rejects_stop_reason
         cancellation: super::routes::Cancellation::none(),
     };
     match step.step(ctx2).await {
-        StepResult::Missed { miss, summary, .. } => {
+        StepResult::Missed { miss, failure, .. } => {
             assert!(matches!(miss, Miss::Failed { class: "output-truncated" }));
-            assert!(summary.contains("MAX_OUTPUT_TOKENS"), "StopReason::Length must fail closed: {summary}");
+            assert_eq!(failure.code, "MAX_OUTPUT_TOKENS");
         }
         _ => panic!("StopReason::Length must be rejected as Missed"),
     }
