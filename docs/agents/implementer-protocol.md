@@ -9,14 +9,14 @@ Read, in order: `AGENTS.md`, the `AGENTS.md` nearest your code (such as `her/AGE
 ## Public and vault
 
 - Development is public on `bubbleofmoon/H.E.R.`; specs, raw evidence, chat/session samples, memory data and production incident detail stay in `C:/her-vault` (`bubbleofmoon/H.E.R.-vault`). Move nothing from the vault into this repository except owner-approved persona text (ADR 0002).
-- Only the coordinator posts to GitHub, opens or merges pull requests, or reruns/cancels CI. All issue/PR/comment text goes through `scripts/gh-public.ps1` (`scan-public.py` + `gitleaks`). Name vault or evidence files by path only; never paste logs, chats, account-home paths, credentials or 7+ digit runs into public text.
+- Only the coordinator posts to GitHub, opens or merges pull requests, or handles hosted workflows. All issue/PR/comment text goes through `scripts/gh-public.ps1` (`scan-public.py` + `gitleaks`). Name vault or evidence files by path only; never paste logs, chats, account-home paths, credentials or 7+ digit runs into public text.
 
 ## Workspace and checks
 
 - Work only in the assigned worktree (`C:/her-wt/<ticket>`) on branch `her/<n>-<slug>` based on `origin/main` for ordinary tickets or the coordinator's integration branch for staged tracks. Never commit to `main` or force-push. Keep temporary scripts/files in `C:/her-orch/<ticket>/tmp`, never inside the checkout.
-- No host needs a full local Rust build; hosted `checks.yml` compiles, lints, formats and runs Rust test shards. Run script tests (`scripts/tests/*.py`) locally; run native Windows Rust checks only when required for a Windows-native gate through `scripts/cargo-slot.ps1` into `C:/her-targets/<ticket>`.
+- Run validation locally. Use the affected Rust targets from `scripts/ci/affected-targets.py`, `scripts/ci/run-tests.py` and the host-specific `scripts/cargo-slot.ps1` flow in `docs/agents/rust-validation.md`; run formatting, clippy, repository/script scans and the public scan required by that document. Put tool output under `C:/her-orch/<ticket>/`.
 - Wait for background `cargo-slot.ps1` runs to finish without polling.
-- Never poll GitHub (`gh run watch`, `--watch`, loops or repeated `gh run view`) or run `scripts/ci-wait.py` from a worker.
+- Do not start, dispatch or wait for hosted CI. Never poll GitHub (`gh run watch`, `--watch`, loops or repeated `gh run view`) or run `scripts/ci-wait.py` from a worker.
 
 ## How to work
 
@@ -26,7 +26,7 @@ Read, in order: `AGENTS.md`, the `AGENTS.md` nearest your code (such as `her/AGE
 - **Full behavior:** implement the behavior for all valid inputs without test skips, hardcoded cases, or stubbed paths.
 - **Safety:** never contact real QQ, DSH, model or TTS services, and never write production roots (`C:/qqbot`, `C:/qqbot-rust`, `C:/her-orch/relay`, `~/.dsh`, `memory.db`).
 - **Known pitfalls check:** confirm resource/process/temp cleanup on failure paths, boundary conditions on both sides of thresholds, resolved paths, no stale artifacts, `#[cfg(test)]` vs non-test visibility, all callers (including `#[cfg(windows)]`) updated, line endings/file modes preserved, and clean plain commits.
-- **Pre-review self-check:** before reporting ready: (1) grep every sibling caller of any changed admission, token or mode guard; (2) grep and run affected sibling E2E tests whenever a shared HTTP/API response shape, route contract, redaction helper, settings-registry default, or persisted state field changes; (3) re-capture a failing red receipt (`cargo-slot.ps1 -ExpectFail` or equivalent) whenever test fixtures or assertions changed; (4) run `npm --prefix her-ui run build` and persist `ui-build.log` under `C:/her-orch/<ticket>/evidence/` whenever `her-ui/` changed.
+- **Pre-review self-check:** before reporting ready: (1) grep every sibling caller of any changed admission, token or mode guard; (2) grep and run affected sibling E2E tests whenever a shared HTTP/API response shape, route contract, redaction helper, settings-registry default, or persisted state field changes; (3) re-capture a failing red receipt (`cargo-slot.ps1 -ExpectFail` or equivalent) whenever test fixtures or assertions changed; (4) run `npm --prefix her-ui run build` and persist `ui-build.log` under `C:/her-orch/<ticket>/evidence/` whenever `her-ui/` changed; (5) supply the committed diff and public issue/spec references to the coordinator for Codex self-review and fresh `agy` Gemini Neon independent review.
 
 ## Report
 
