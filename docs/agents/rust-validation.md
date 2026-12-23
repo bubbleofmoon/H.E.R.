@@ -4,7 +4,7 @@
 
 - **Quick commands:**
   - `python -I scripts/ci-wait.py --workflow checks.yml --event pull_request|push --sha <sha> --timeout 7200` (or `--branch <ref> --target <name> --os linux|windows --sha <sha>` for `quick.yml`).
-  - `python -I scripts/ci/affected-targets.py --base origin/main --windows-only --batch-minutes 18 --max-targets 7` packs up to 7 Windows targets and 18 weight-minutes per batch. Windows batches containing the `unit` target have a 75-minute timeout. All other Quick jobs have 45 minutes.
+  - `python -I scripts/ci/affected-targets.py --base origin/main --windows-only --batch-minutes 18 --max-targets 7` packs up to 7 Windows targets and 18 weight-minutes per batch. Windows batches containing the `unit` target have a 90-minute timeout. All other Quick jobs have 45 minutes.
   - `python -I scripts/ci/dispatch-windows-quick.py --ref <branch> [--include-console-ui]` dispatches the Windows `quick.yml` batches and waits once via `scripts/ci-wait.py`. Read redirected stdout and stderr as UTF-8 and use the wait exit code for the result.
   - `python -I scripts/ci/summarize-failed-run.py <run-id>` (extracts per-job `UNLISTED FAILURES`, `test result: FAILED`, and `panicked at` assertions without runner/artifact upload noise).
   - `python -I scripts/ci/run-scans.py --repo-only` for non-script changes (`check-repo.py` + `check-invariants.py` + `test_affected_targets.py`), or `--only <suite,...>` (omit both for the full script-test gate).
