@@ -297,7 +297,7 @@ export function useSettingsDrafts(
     onSettledRef.current = options.onSettled;
   }, [items, options.activeEndpoint, options.onSettled]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -689,7 +689,8 @@ export function useSettingsDrafts(
     [checkLiveBaseline, dirtyKeys, drafts, executeSaveBatch, openConfirm, pushToast],
   );
 
-  useEffect(() => {
+  // Publish the dirty entry with the controls so an immediate Ctrl+S sees this edit.
+  useLayoutEffect(() => {
     if (!manageDirtyBar) return;
     const extraCount = extraDirty?.count ?? 0;
     const totalCount = dirtyKeys.length + extraCount;

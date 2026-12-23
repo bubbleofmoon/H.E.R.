@@ -345,27 +345,34 @@ export interface ModelRoutesResponse {
 
 export async function fetchStatusDetail(): Promise<StatusDetail> {
   const status = await apiRequest<StatusDetail>('/api/status', { method: 'GET' });
-  if (typeof status?.mode !== 'string' || !status.mode.trim()) {
+  if (typeof status?.mode !== 'string' || !status.mode.trim() ||
+      (status.closedAgentPreset !== undefined && typeof status.closedAgentPreset !== 'string')) {
     throw new Error('参与状态不可用');
   }
   return { ...status, mode: canonicalMode(status.mode) };
 }
 
-export async function saveMode(
-  selected: string,
-  closedAgentPreset?: string,
-): Promise<{ ok: boolean; mode: string; closedAgentPreset?: string }> {
-  const mode = canonicalMode(selected);
+export interface ModeSelection {
+  mode: string;
+  closedAgentPreset: string;
+}
+
+export function selectionOf(status: StatusDetail): ModeSelection {
+  return { mode: status.mode, closedAgentPreset: status.closedAgentPreset ?? '' };
+}
+
+export function sameSelection(a: ModeSelection, b: ModeSelection): boolean {
+  return a.mode === b.mode && a.closedAgentPreset === b.closedAgentPreset;
+}
+
+export async function saveMode(next: ModeSelection, expected: ModeSelection): Promise<ModeSelection> {
+  const mode = canonicalMode(next.mode);
   if (!MODE_OPTIONS.some(option => option.value === mode)) throw new Error('请选择支持的参与模式');
-  const body =
-    mode === 'closed-agent'
-      ? { mode, closedAgentPreset: closedAgentPreset ?? '' }
-      : closedAgentPreset !== undefined
-        ? { mode, closedAgentPreset }
-        : { mode };
   return apiRequest('/api/mode', {
     method: 'POST',
-    body,
+    body: mode === 'closed-agent'
+      ? { mode, closedAgentPreset: next.closedAgentPreset, expected }
+      : { mode, expected },
   });
 }
 

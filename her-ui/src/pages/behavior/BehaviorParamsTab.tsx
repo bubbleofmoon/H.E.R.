@@ -1,9 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronRight, RefreshCw, Sliders } from 'lucide-react';
 import { SettingItemView } from '../../api/client';
 import {
   resetSocialV2,
-  saveMode,
   saveRoleMode,
   setSocialV2Activity,
 } from '../../api/config';
@@ -20,6 +19,7 @@ import {
   TextInput,
 } from '../../components/Primitives';
 import { useConsole, usePageEditor } from '../../stores/consoleStore';
+import { useModeEditor } from '../../stores/useModeEditor';
 import { formatAppliesLabel, formatErrorMessage } from '../../utils/format';
 import {
   ExtraDirtySource,
@@ -59,8 +59,10 @@ export const BehaviorParamsTab: React.FC = () => {
         ? '运行状态可能已过期，请点击“刷新状态”重试。'
         : null;
 
-  const [edit, setEdit] = useState<{ mode: string; preset: string } | null>(null);
-  const [savingMode, setSavingMode] = useState(false);
+  const {
+    mode: modeValue, preset: presetValue, draft, change, supported: savedModeSupported,
+    available: canEditMode, saving: savingMode, conflict, canSave, save, discard,
+  } = useModeEditor();
   const [togglingRoleMode, setTogglingRoleMode] = useState(false);
   const [togglingActivity, setTogglingActivity] = useState(false);
   usePageEditor(savingMode || togglingRoleMode || togglingActivity);
@@ -78,51 +80,16 @@ export const BehaviorParamsTab: React.FC = () => {
     };
   }, []);
 
-  const modeValue = edit?.mode ?? savedMode;
-  const presetValue = edit?.preset ?? savedPreset;
-  const savedModeSupported = statusDetail !== null && isKnownMode(savedMode);
-  const canEditMode = runtimeReady && savedModeSupported;
   const currentRoleMode = runtimeReady && (statusDetail.roleMode === 'active' || statusDetail.roleMode === 'silent')
     ? statusDetail.roleMode : null;
-  const modeDirty =
-    statusDetail !== null &&
-    (modeValue !== savedMode ||
-      (modeValue === 'closed-agent' && presetValue !== savedPreset));
-
-  const handleSaveMode = useCallback(async () => {
-    if (savingMode || !canEditMode || !isKnownMode(modeValue)) return;
-    setSavingMode(true);
-    try {
-      const preset = modeValue === 'closed-agent' ? presetValue.trim() : undefined;
-      const res = await saveMode(modeValue, preset);
-      if (!mountedRef.current) return;
-      setEdit(null);
-      pushToast(`运行模式已切换为 ${res.mode}`, 'success');
-      await refreshLiveData();
-    } catch (err) {
-      if (mountedRef.current) {
-        pushToast(formatErrorMessage(err, '切换运行模式失败'), 'danger');
-      }
-    } finally {
-      if (mountedRef.current) {
-        setSavingMode(false);
-      }
-    }
-  }, [savingMode, canEditMode, modeValue, presetValue, pushToast, refreshLiveData]);
-
-  const discardModeDraft = useCallback(() => {
-    setEdit(null);
-  }, []);
-
-  const extraModeDirty = useMemo<ExtraDirtySource | null>(() => {
-    if (!modeDirty) return null;
-    return {
-      count: 1,
-      label: '未应用的运行模式变更',
-      onSave: handleSaveMode,
-      onDiscard: discardModeDraft,
-    };
-  }, [modeDirty, handleSaveMode, discardModeDraft]);
+  const extraModeDirty = useMemo<ExtraDirtySource | null>(() => draft && ({
+    count: 1,
+    editIdentity: draft,
+    label: '未应用的运行模式变更',
+    hasValidationErrors: !canSave,
+    onSave: save,
+    onDiscard: discard,
+  }), [draft, canSave, save, discard]);
 
   const index = useMemo(() => indexSettings(settings), [settings]);
   const behaviorSettings = useMemo(() => {
@@ -325,8 +292,8 @@ export const BehaviorParamsTab: React.FC = () => {
               <Select
                 aria-label="选择运行模式"
                 value={modeValue}
-                disabled={savingMode || !canEditMode}
-                onChange={(e) => setEdit({ mode: e.target.value, preset: presetValue })}
+                disabled={!canEditMode}
+                onChange={e => change(e.target.value, presetValue)}
               >
                 {!isKnownMode(modeValue) && (
                   <option value={modeValue}>{modeValue || '—'}</option>
@@ -350,13 +317,18 @@ export const BehaviorParamsTab: React.FC = () => {
                     id="behavior-closed-agent-preset"
                     type="text"
                     value={presetValue}
-                    disabled={savingMode || !canEditMode}
-                    onChange={(e) => setEdit({ mode: modeValue, preset: e.target.value })}
+                    disabled={!canEditMode}
+                    onChange={e => change(modeValue, e.target.value)}
                     placeholder="输入预设 ID（可选）"
                   />
                 </div>
               )}
 
+              {conflict && (
+                <p className="text-caption text-warn-fg" role="status">
+                  模式或预设已在别处变更。请核对已保存的值，放弃旧草稿后重新编辑。
+                </p>
+              )}
               <div className="flex items-center justify-between gap-2 pt-1">
                 <span className="text-micro text-fg-muted">
                   应用后立即生效。
@@ -364,8 +336,8 @@ export const BehaviorParamsTab: React.FC = () => {
                 <Button
                   size="sm"
                   variant="primary"
-                  disabled={savingMode || !canEditMode || !isKnownMode(modeValue) || !modeDirty}
-                  onClick={() => void handleSaveMode()}
+                  disabled={!canSave}
+                  onClick={() => void save()}
                 >
                   {savingMode ? '应用中…' : '应用运行模式'}
                 </Button>

@@ -9729,6 +9729,8 @@ pub(super) mod tests {
     #[test]
     fn browser_authority_rechecked_at_each_writer_gate() {
         let writes = [
+            ("/api/mode", json!({"mode":"chatonly","expected":{"mode":"mimic","closedAgentPreset":""}})),
+            ("/api/mode", json!({"mode":"mimic","closedAgentPreset":"future","expected":{"mode":"mimic","closedAgentPreset":""}})),
             ("/api/settings/set", json!({"setting":"reply.wakeQuietMs","value":4000})),
             ("/api/whitelist", json!({"confirm":true,"allow":{"groups":[7001]}})),
             ("/api/security", json!({"confirm":true,"outboundGuard":false})),

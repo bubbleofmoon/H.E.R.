@@ -864,11 +864,15 @@ export const walks = {
     mode: async ({ page }) => {
       const select = page.getByLabel('选择运行模式');
       for (const mode of ['chatonly', 'mimic']) {
+        const expected = { mode: mode === 'chatonly' ? 'mimic' : 'chatonly', closedAgentPreset: '' };
         await select.selectOption(mode);
-        await click(page, page.getByRole('button', { name: '应用运行模式' }), 'POST', '/api/mode',
-          200, true, req => assert.equal(req.postDataJSON().mode, mode));
+        await observe(page, 'POST', '/api/mode',
+          () => mode === 'chatonly'
+            ? page.keyboard.press('Control+s')
+            : page.getByRole('button', { name: '应用运行模式' }).click(),
+          200, true, req => assert.deepEqual(req.postDataJSON(), { mode, expected }));
         await page.locator('header').getByText(mode, { exact: true }).waitFor({ state: 'visible' });
-        await page.waitForFunction(el => !el.disabled, await select.elementHandle());
+        await page.getByRole('button', { name: '放弃', exact: true }).waitFor({ state: 'hidden' });
         assert.equal(await select.inputValue(), mode);
       }
     },
