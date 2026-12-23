@@ -97,21 +97,45 @@ function RetainedTurnList({ conversation, onOpenTurn }: {
   );
 }
 
-export function RetainedTurnDialog({ conversation, origin, onReturn }: {
+export interface TurnInspection {
   conversation: string;
+  directId?: string;
   origin: HTMLElement;
+}
+
+export function InspectTurnButton({ turn, onOpen }: {
+  turn: { key: string; turnId: string };
+  onOpen: (target: TurnInspection) => void;
+}) {
+  const { key, turnId } = turn;
+  if (typeof key !== 'string' || !key.trim() || typeof turnId !== 'string' || !turnId.trim()) return null;
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      aria-label={`检视轮次 ${turnId}`}
+      onClick={event => onOpen({ conversation: key, directId: turnId, origin: event.currentTarget })}
+    >
+      检视轮次
+    </Button>
+  );
+}
+
+export function RetainedTurnDialog({ conversation, directId, origin, fallback, onReturn }: TurnInspection & {
+  fallback: React.RefObject<HTMLElement | null>;
   onReturn: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [session] = useState(sessionRevisionNow);
   const current = useSyncExternalStore(subscribeSession, sessionRevisionNow);
-  const [turnId, setTurnId] = useState<string | null>(null);
+  const [selected, setTurnId] = useState<string | null>(null);
+  const turnId = directId ?? selected;
   const turnButton = useRef<HTMLButtonElement | null>(null);
   const listScroll = useRef(0);
   const title = useId();
 
   function back() {
-    if (turnId !== null && session === current) setTurnId(null);
+    if (selected !== null && session === current) setTurnId(null);
     else onReturn();
   }
 
@@ -124,13 +148,15 @@ export function RetainedTurnDialog({ conversation, origin, onReturn }: {
 
   useLayoutEffect(() => {
     const dialog = ref.current!;
+    const section = fallback.current;
     dialog.showModal();
     dialog.querySelector('button')?.focus();
     return () => {
       dialog.close();
-      origin.focus({ preventScroll: true });
+      const target = origin.isConnected ? origin : section;
+      target?.focus({ preventScroll: true });
     };
-  }, [origin]);
+  }, [origin, fallback]);
 
   useLayoutEffect(() => {
     const dialog = ref.current!;
@@ -166,15 +192,17 @@ export function RetainedTurnDialog({ conversation, origin, onReturn }: {
           <h2 id={title} className="font-semibold">{turnId !== null ? '轮次时间线' : '已保留轮次'}</h2>
           <p className="break-all text-caption text-fg-muted">{conversation} · 只读{turnId === null && ' · 从新到旧'}</p>
         </div>
-        <Button onClick={back}>{turnId !== null ? '返回列表' : '返回'}</Button>
+        <Button onClick={back}>{selected !== null && session === current ? '返回列表' : '返回'}</Button>
       </div>
       {session !== current
         ? <p role="alert">浏览器会话已变化，请返回后重新打开。</p>
         : (
           <>
-            <div hidden={turnId !== null}>
-              <RetainedTurnList key={conversation} conversation={conversation} onOpenTurn={openTimeline} />
-            </div>
+            {directId === undefined && (
+              <div hidden={turnId !== null}>
+                <RetainedTurnList key={conversation} conversation={conversation} onOpenTurn={openTimeline} />
+              </div>
+            )}
             {turnId !== null && (
               <RetainedTimeline conversation={conversation} turnId={turnId} />
             )}

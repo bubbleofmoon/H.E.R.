@@ -114,7 +114,70 @@ async function verifyLiveTimeline(page, fixture, trigger, list) {
   }
 }
 
-export async function verifyRetainedList(page, fixture) {
+async function inspectExact(page, scope, turnId) {
+  const button = scope.getByRole('button', { name: `检视轮次 ${turnId}`, exact: true });
+  const reads = [];
+  const track = request => {
+    const url = new URL(request.url());
+    if (url.pathname.startsWith('/api/inspector/') || request.method() !== 'GET') {
+      reads.push([request.method(), url.pathname, Object.fromEntries(url.searchParams)]);
+    }
+  };
+  page.on('request', track);
+  try {
+    await button.press('Enter');
+    const dialog = page.getByRole('dialog', { name: '轮次时间线' });
+    await dialog.getByText(turnId, { exact: true }).first().waitFor({ state: 'visible' });
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    await page.waitForFunction(el => document.activeElement === el, await button.elementHandle());
+    assert.deepEqual(reads, [['GET', '/api/inspector/turn', { conversation: GROUP_KEY, turnId, after: '0' }]]);
+  } finally {
+    page.off('request', track);
+  }
+}
+
+export async function verifyRetainedList(page, fixture, openAudit) {
+  const db = new DatabaseSync(path.join(fixture.root, 'data', 'conversations.db'));
+  const paused = 'fixture-paused-turn';
+  const recent = 'fixture-recent-turn';
+  const later = Array.from({ length: 21 }, (_, index) => `fixture-newer-${index}`);
+  try {
+    db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+    const add = db.prepare(`INSERT INTO turn_ledger_turns(id, begun_order, key, backend, session_id, begun_at, state, ended_at)
+      SELECT ?, COALESCE(MAX(begun_order), 0) + 1, ?, 'harness', 'fixture-session', ?, 'completed', ? FROM turn_ledger_turns`);
+    const now = Date.now();
+    add.run(recent, GROUP_KEY, now, now);
+    db.prepare("UPDATE turn_ledger_turns SET pause_reason='send-unresolved' WHERE id=?").run(paused);
+    db.exec('COMMIT');
+    try {
+      await verifyDrawer(page, fixture, async drawer => {
+        // The clicked rows are both beyond the first retained page by the time inspection starts.
+        db.exec('BEGIN IMMEDIATE');
+        for (const [i, id] of later.entries()) add.run(id, GROUP_KEY, now + i + 1, now + i + 1);
+        db.exec('COMMIT');
+        await inspectExact(page, drawer, recent);
+        await inspectExact(page, drawer, paused);
+      });
+      await openAudit();
+      await page.getByRole('tab', { name: '恢复与中断记录' }).press('Enter');
+      const recovery = page.getByRole('region', { name: '全局回合账本' });
+      await recovery.getByText(/发送结果未知/).first().waitFor({ state: 'visible' });
+      await inspectExact(page, recovery, paused);
+    } finally {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      db.exec('BEGIN IMMEDIATE');
+      const remove = db.prepare('DELETE FROM turn_ledger_turns WHERE id=?');
+      for (const id of [recent, ...later]) remove.run(id);
+      db.prepare("UPDATE turn_ledger_turns SET pause_reason='fixture-paused' WHERE id=?").run(paused);
+      db.exec('COMMIT');
+    }
+  } finally {
+    db.close();
+  }
+}
+
+async function verifyDrawer(page, fixture, inspectRows) {
   const search = page.getByLabel('搜索会话名、ID、人设、路由');
   const query = GROUP_KEY.split(':')[1];
   await search.fill(query);
@@ -164,6 +227,7 @@ export async function verifyRetainedList(page, fixture) {
     await verifyLiveTimeline(page, fixture, trigger, dialog);
     assert.equal(await search.inputValue(), query);
     assert.ok(Math.abs(await trigger.evaluate(node => node.getBoundingClientRect().top) - top) < 2);
+    await inspectRows(drawer);
     await drawer.getByRole('tab', { name: '互动与状态' }).press('Enter');
     assert.equal(await prompt.inputValue(), draft);
     assert.deepEqual(writes, []);
