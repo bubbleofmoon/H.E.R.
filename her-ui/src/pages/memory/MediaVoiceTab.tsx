@@ -26,15 +26,15 @@ import {
   SettingField,
   TextInput,
 } from '../../components/Primitives';
-import { useConsole } from '../../stores/consoleStore';
+import { useConsole, usePageEditor } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 import {
   handleInteractiveRowKeyDown,
-  localizeSettingItem,
   unicodeScalarLength,
   useSettingsDrafts,
   utf16Length,
 } from '../../utils/herHelpers';
+import { localizeSettingItem } from '../../utils/settingSearch';
 
 function sameStringArray(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((v, idx) => v === b[idx]);
@@ -88,7 +88,6 @@ export const MediaVoiceTab: React.FC = () => {
   const [voiceVerify, setVoiceVerify] = useState(true);
   const [voiceReadback, setVoiceReadback] = useState(false);
   const [voiceResult, setVoiceResult] = useState<VoiceSendResponse | null>(null);
-
   const mountedRef = useRef(true);
   const stickerGenRef = useRef(0);
   const voiceGenRef = useRef(0);
@@ -143,6 +142,22 @@ export const MediaVoiceTab: React.FC = () => {
     (manualVoiceTarget === '__custom__' || allowlistedDestinations.includes(manualVoiceTarget))
       ? manualVoiceTarget
       : (allowlistedDestinations[0] ?? '__custom__');
+
+  const firstDestination = allowlistedDestinations[0];
+  usePageEditor(stickerBusy || voiceBusy, React.useMemo(() => {
+    const original = editingSticker && stickers.find(item => item.id === editingSticker.id);
+    const editing = editingSticker && (!original || editingSticker.note !== original.localNote ||
+      editingSticker.usage !== original.usage || !sameStringArray(editingSticker.tags, original.tags) ||
+      editingSticker.tagDraft || editingSticker.remark !== editingSticker.originalRemark);
+    const voiceChanged = voiceTarget !== (firstDestination ?? '__custom__') ||
+      voiceCustomTarget || voiceFile !== (voiceData?.voices?.[0]?.name ?? '') ||
+      voiceVolume !== '1' || voiceLoudness !== 'normal' || voiceNormalize || !voiceVerify || voiceReadback;
+    const collecting = collectOpen && collectKey !== (firstDestination ?? '');
+    return editing || collecting || collectMessageId || collectSeq || collectRemark || voiceChanged
+      ? { label: '表情与语音草稿' } : null;
+  }, [editingSticker, stickers, collectMessageId, collectSeq, collectRemark,
+    firstDestination, collectOpen, collectKey, voiceTarget, voiceCustomTarget,
+    voiceFile, voiceData, voiceVolume, voiceLoudness, voiceNormalize, voiceVerify, voiceReadback]));
 
   const mediaSettings = useMemo(
     () =>

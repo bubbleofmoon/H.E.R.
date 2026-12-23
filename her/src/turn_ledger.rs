@@ -1597,19 +1597,32 @@ pub(crate) fn record_held(
     key: &str,
     inbound: &[String],
 ) -> Result<(), String> {
-    record_held_checked(context, key, inbound, None)
+    record_held_checked(&mut open_write(context)?, key, inbound, None, None).map(|_| ())
+}
+
+pub(crate) enum HeldPublication {
+    Written,
+    Cancelled,
+    Deferred(String),
 }
 
 pub(crate) fn record_held_checked(
-    context: &RuntimeContext,
+    conn: &mut Connection,
     key: &str,
     inbound: &[String],
     expected_resets: Option<usize>,
-) -> Result<(), String> {
-    let mut conn = open_write(context)?;
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(db_err)?;
+    stopped: Option<&dyn Fn() -> bool>,
+) -> Result<HeldPublication, String> {
+    // A guarded publication holds the social gate. It must never queue behind
+    // a writer, and any Stop observed before commit must roll the event back.
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(tx) => tx,
+        Err(err) if stopped.is_some() && matches!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ) => return Ok(HeldPublication::Deferred(db_err(err))),
+        Err(err) => return Err(db_err(err)),
+    };
     if let Some(expected) = expected_resets {
         if reset_count_in_tx(&tx, key)? != expected {
             return Err(ADMISSION_RESET_STALE_ERR.to_string());
@@ -1624,8 +1637,11 @@ pub(crate) fn record_held_checked(
         )
         .map_err(db_err)?;
     }
+    if stopped.is_some_and(|check| check()) {
+        return Ok(HeldPublication::Cancelled);
+    }
     tx.commit().map_err(db_err)?;
-    Ok(())
+    Ok(HeldPublication::Written)
 }
 
 pub(crate) fn requeue_held_if_unchanged(

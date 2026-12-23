@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConsoleProvider, useConsole } from './consoleStore';
 
@@ -330,6 +330,29 @@ describe('ConsoleProvider global Ctrl+S / Cmd+S shortcut', () => {
       );
     });
     expect(dispatchSaveKey(false).defaultPrevented).toBe(false);
+  });
+
+  it('leaves composition control keys to the editor, including WebView keyCode 229', async () => {
+    const save = vi.fn();
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ShortcutProbe onPageSave={save} onInspectorSave={vi.fn()} />
+          <input aria-label="editor" />
+        </ConsoleProvider>,
+      );
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'page-dirty' }));
+    const editor = screen.getByLabelText('editor');
+    editor.focus();
+    fireEvent.compositionStart(editor);
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+    fireEvent.keyDown(editor, { key: 's', metaKey: true });
+    fireEvent.compositionEnd(editor);
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true, keyCode: 229 });
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+    expect(save).toHaveBeenCalledTimes(1);
   });
 
   it('prioritizes open dirty inspector over page sticky save bar and blocks when invalid, modal, or palette is open', async () => {

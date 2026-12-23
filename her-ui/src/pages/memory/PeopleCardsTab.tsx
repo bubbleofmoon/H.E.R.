@@ -12,7 +12,7 @@ import {
 } from '../../api/memoryCards';
 import { EmptyState, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, BadgeTone, Button, Card, CardHeader, Select, TextInput } from '../../components/Primitives';
-import { useConsole } from '../../stores/consoleStore';
+import { useConsole, usePageEditor } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 
 function provenanceLabel(provenance?: string | null): { text: string; tone: 'success' | 'accent' | 'neutral' } {
@@ -225,6 +225,10 @@ export const PeopleCardsTab: React.FC = () => {
   };
 
   const currentAffinity = detail?.affinity ?? DEFAULT_AFFINITY;
+  usePageEditor(actionBusy, React.useMemo(() =>
+    oldLine || newLine || (detail && affinityInput !== String(currentAffinity.score))
+      ? { label: '人物卡更正' } : null,
+  [oldLine, newLine, detail, affinityInput, currentAffinity.score]));
 
   const submitAffinityAction = async (
     payload: { action: 'set' | 'pin' | 'reset'; score?: number; pinned?: boolean },

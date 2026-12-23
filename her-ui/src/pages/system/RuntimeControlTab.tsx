@@ -10,7 +10,7 @@ import {
   setLifecycleState,
 } from '../../api/system';
 import { Badge, Button, Card, CardHeader, Select, TextInput } from '../../components/Primitives';
-import { useConsole } from '../../stores/consoleStore';
+import { useConsole, usePageEditor } from '../../stores/consoleStore';
 import { formatErrorMessage } from '../../utils/systemFormat';
 
 interface RuntimeControlTabProps {
@@ -45,6 +45,9 @@ export const RuntimeControlTab: React.FC<RuntimeControlTabProps> = ({
   const [testKind, setTestKind] = useState<'group' | 'private'>('private');
   const [testTargetId, setTestTargetId] = useState('');
   const [testMessage, setTestMessage] = useState('');
+  usePageEditor(false, React.useMemo(() =>
+    testMessage || testTargetId || lifecycleReason || maintMinutes !== '30' ? { label: '运行控制表单' } : null,
+  [testMessage, testTargetId, lifecycleReason, maintMinutes]));
   const testMsgGenRef = useRef(0);
 
   const effectiveQqState = qqLoginState || 'unknown';

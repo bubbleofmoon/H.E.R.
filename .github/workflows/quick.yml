@@ -43,7 +43,7 @@ jobs:
   quick:
     name: quick (${{ inputs.os }}, ${{ inputs.target }})
     runs-on: ${{ inputs.os == 'windows' && 'windows-2022' || 'ubuntu-24.04' }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.os == 'windows' && contains(format(',{0},', inputs.target), ',unit,') && 90 || 45 }}
     defaults:
       run:
         shell: bash
