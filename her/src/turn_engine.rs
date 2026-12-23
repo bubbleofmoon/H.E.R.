@@ -1251,27 +1251,25 @@ impl TurnEngine {
             if let Err(reason) = active.media_remaining() {
                 return TurnOutcome::cancelled(adapter_id, None, None, reason);
             }
-            let media: Arc<[Value]> = media.into();
+            let cutoff = async {
+                stale = Some(stale_during_preparation(before_turn.clone()).await);
+            };
             let prepare = crate::media::model_parts(
-                self.context.clone(), cfg, media.clone(), end, active.control.subscribe_cancel(),
+                self.context.clone(),
+                cfg,
+                media,
+                end,
+                active.control.subscribe_cancel(),
+                cutoff,
             );
-            tokio::select! {
-                biased;
-                reason = stale_during_preparation(before_turn.clone()) => {
-                    if reason.starts_with(ADMISSION_DEFERRED_PREFIX) || reason == ADMISSION_CHANGED {
-                        active.control.save_prepared(crate::media::unavailable_parts(cfg, &media));
-                    }
-                    stale = Some(reason);
+            match prepare.await {
+                Ok(parts) => active.control.save_prepared(parts),
+                Err(_) => {
+                    eprintln!("[media] preparation worker stopped");
+                    return TurnOutcome::bridge_failure(
+                        adapter_id, None, None, true, "图片获取失败".into(),
+                    );
                 }
-                result = prepare => match result {
-                    Ok(parts) => active.control.save_prepared(parts),
-                    Err(_) => {
-                        eprintln!("[media] preparation worker stopped");
-                        return TurnOutcome::bridge_failure(
-                            adapter_id, None, None, true, "图片获取失败".into(),
-                        );
-                    }
-                },
             }
             if let Err(reason) = active.media_remaining() {
                 return TurnOutcome::cancelled(adapter_id, None, None, reason);
@@ -1381,27 +1379,30 @@ impl TurnEngine {
         }
         let expected_resets = active.admission.as_ref().map(|adm| adm.reset_count as usize);
         if let Some(blocking) = crate::turn_ledger::blocking_turn_for(&self.context, &active.key)? {
+            use crate::turn_ledger::HeldPublication;
+            let stop = active.control.subscribe_cancel();
+            let stopped = || *stop.borrow() || active.chat_deadline.is_some_and(|end| std::time::Instant::now() >= end);
             let _media_gate = if let Some(expected) = active.media_generation.as_ref() {
                 active.media_remaining().map_err(LedgerAdmissionError::Cancelled)?;
-                let stop = active.control.subscribe_cancel();
                 let unavailable = |_| LedgerAdmissionError::Deferred("会话检查未完成".into());
-                let gate = crate::conversation_state::acquire(&self.context).map_err(unavailable)?;
+                let gate = crate::conversation_state::try_acquire(&self.context).map_err(unavailable)?;
                 let current = media_token_snapshot(&self.context, &active.key).map_err(unavailable)?;
                 if &current != expected {
                     return Err(LedgerAdmissionError::Cancelled("会话令牌已变化，丢弃旧附件".into()));
                 }
-                if *stop.borrow() || active.chat_deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+                if stopped() {
                     return Err(LedgerAdmissionError::Cancelled("会话已停止或超时".into()));
                 }
                 Some(gate)
             } else {
                 None
             };
-            crate::turn_ledger::record_held_checked(
+            let publication = crate::turn_ledger::record_held_checked(
                 &self.context,
                 &active.key,
                 &inbound,
                 expected_resets,
+                _media_gate.as_ref().map(|_| &stopped as &dyn Fn() -> bool),
             )
             .map_err(|err| {
                 if err == crate::turn_ledger::ADMISSION_RESET_STALE_ERR {
@@ -1410,6 +1411,11 @@ impl TurnEngine {
                     LedgerAdmissionError::Failed(err)
                 }
             })?;
+            match publication {
+                HeldPublication::Written => {}
+                HeldPublication::Deferred(err) => return Err(LedgerAdmissionError::Deferred(err)),
+                HeldPublication::Cancelled => return Err(LedgerAdmissionError::Cancelled("会话已停止或超时".into())),
+            }
             return Err(LedgerAdmissionError::Held {
                 blocking_turn: blocking.id,
                 inbound,
@@ -2044,7 +2050,8 @@ impl TurnEngine {
         text: &str,
     ) -> crate::chat::SendReport {
         let key = &probe.key;
-        let report = match self.context.load_config() {
+        let revoked = std::cell::Cell::new(false);
+        let mut report = match self.context.load_config() {
             Ok(cfg) => crate::chat::send_recorded(
                 &self.context,
                 &self.ob,
@@ -2054,9 +2061,11 @@ impl TurnEngine {
                 text,
                 crate::chat::send_delay_ms(&cfg),
                 &|| {
-                    self.check_authority_probe(probe)
-                        .map_err(AuthorityCheckError::into_message)?;
-                    probe.check_media_stop()
+                    if let Err(error) = self.check_authority_probe(probe) {
+                        revoked.set(!error.is_unavailable());
+                        return Err(error.into_message());
+                    }
+                    probe.check_media_stop().inspect_err(|_| revoked.set(true))
                 },
             ),
             Err(error) => crate::chat::SendReport {
@@ -2064,6 +2073,9 @@ impl TurnEngine {
                 ..Default::default()
             },
         };
+        if probe.media_stop.is_some() && report.guard_failure.is_some() && revoked.get() {
+            report.guard_failure = Some(crate::chat::GuardFailure::Revoked);
+        }
         if let Some(error) = &report.error {
             println!("[chat] {key} 发送未完成：{error}");
         }
@@ -2237,10 +2249,8 @@ impl TurnEngine {
             self.pause_unknown(active, "send-unresolved", detail);
             return DeliveryOutcome::PausedUnknown(detail.into());
         }
-        if report.guard_stopped {
-            if let Err(reason) = active.media_remaining() {
-                return DeliveryOutcome::Cancelled(reason);
-            }
+        if report.guard_failure == Some(crate::chat::GuardFailure::Revoked) {
+            return DeliveryOutcome::Cancelled(report.error.unwrap_or_else(|| "会话授权已撤回".into()));
         }
         report.error.map_or(DeliveryOutcome::Ok, DeliveryOutcome::Failed)
     }
@@ -2846,10 +2856,10 @@ impl TurnEngine {
                         detail,
                     );
                 }
-                if let Err(reason) = active.media_remaining() {
-                    if report.guard_stopped {
-                        return self.finish_media_stop(active, "harness", recorder.id, reason);
-                    }
+                if report.guard_failure == Some(crate::chat::GuardFailure::Revoked) {
+                    return self.finish_media_stop(active, "harness", recorder.id, error);
+                }
+                if active.media_remaining().is_err() {
                     // A definite gateway rejection stays a failure even if Stop raced its receipt.
                     if let Some(paused) = self.revoke_media_or_pause(active, "harness", &recorder.id) {
                         return paused;
@@ -3093,6 +3103,13 @@ impl TurnEngine {
                         Some(active.turn_token.clone()),
                         reason,
                     );
+                }
+                // A failed provider may have finished before Stop reached a later
+                // acknowledgement or failure line. Keep the original failure and receipt.
+                if active.media_remaining().is_err() {
+                    if let Some(paused) = self.revoke_media_or_pause(active, "harness", &recorder.id) {
+                        return paused;
+                    }
                 }
                 self.finish_turn(active, "failed", &error);
                 let attribution = active.last_attribution.take().unwrap_or(
@@ -4499,8 +4516,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn media_deadline_persona_failure_observes_the_actual_dispatch_boundary() {
-        for action in ["live", "stop", "rotate", "expired"] {
+    async fn media_deadline_guard_rechecks_each_purpose_after_durable_attempt() {
+        for (purpose, action) in [
+            ("failure", "live"), ("failure", "stop"), ("failure", "rotate"), ("failure", "expired"),
+            ("ack", "rotate"), ("reply", "rotate"), ("ack", "unreadable"), ("reply", "unreadable"),
+        ] {
             let (fix, _, _) = media_peers().await;
             let control = TurnControl::default_harness();
             let request = media_request(&fix, &control);
@@ -4514,6 +4534,7 @@ mod tests {
             let probe = active.probe();
             let ctx = fix.context.clone();
             let epoch = active.turn_epoch.clone();
+            let sender = engine.clone();
             let report = tokio::task::spawn_blocking(move || {
                 crate::runtime::APPEND_TEST_HOOK.with(|hook| {
                     *hook.borrow_mut() = Some(Box::new(move |stage, bytes| {
@@ -4522,12 +4543,18 @@ mod tests {
                                 control.cancel("stop");
                             } else if action == "rotate" {
                                 crate::social_state::rotate_if_epoch(&ctx, "group:42", std::slice::from_ref(&epoch)).unwrap();
+                            } else if action == "unreadable" {
+                                std::fs::write(ctx.data_dir().join("social-v2.json"), b"{broken").unwrap();
                             }
                         }
                         Ok(())
                     }));
                 });
-                let result = engine.send_persona_failure_line_probe(&probe);
+                let result = if purpose == "failure" {
+                    sender.send_persona_failure_line_probe(&probe)
+                } else {
+                    sender.send_chat_text_probe(&probe, purpose, "fixture")
+                };
                 crate::runtime::APPEND_TEST_HOOK.with(|hook| hook.borrow_mut().take());
                 result
             }).await.unwrap();
@@ -4540,7 +4567,41 @@ mod tests {
             } else {
                 assert_eq!(rows[2]["k"], if action == "live" { "confirmed" } else { "cancelled" });
             }
+            if purpose != "failure" {
+                let verdict = engine.chat_delivery_outcome(&mut active, report);
+                if action == "rotate" {
+                    assert!(matches!(verdict, DeliveryOutcome::Cancelled(_)), "{purpose} should be cancelled");
+                } else {
+                    assert!(matches!(verdict, DeliveryOutcome::Failed(_)), "{purpose} should fail on unreadable state");
+                }
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn media_deadline_busy_held_writer_defers_outside_the_social_gate() {
+        let (fix, _, _) = media_peers().await;
+        let key = "group:42";
+        let blocking = crate::turn_ledger::Recorder::begin(
+            &fix.context, key, "harness", "chat", "active-ep", &[], None,
+        ).unwrap();
+        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
+        let control = TurnControl::default_harness();
+        let request = || {
+            let mut req = media_request(&fix, &control);
+            req.inbound = vec!["group:42|message:3".into()];
+            req
+        };
+        let writer = crate::harness::store::open_write_connection(&fix.context).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let outcome = engine.run(request()).await;
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(outcome.is_deferred(), "{outcome:?}");
+        assert!(crate::turn_ledger::held_events_of(&fix.context, key).unwrap().is_empty());
+        let held = engine.run(request()).await;
+        assert!(matches!(held.disposition, TurnDisposition::Held { .. }), "{held:?}");
+        assert_eq!(crate::turn_ledger::held_events_of(&fix.context, key).unwrap().len(), 1);
+        blocking.end("completed", "done").unwrap();
     }
 
     #[tokio::test]
@@ -4616,7 +4677,7 @@ mod tests {
             let request = || {
                 let mut req = media_request(&fix, &control);
                 let TurnPayload::Chat { media, ack, .. } = &mut req.payload else { unreachable!() };
-                *media = vec![json!({"file":"held.gif"})];
+                *media = vec![json!({"file":"ready.png"}), json!({"file":"held.gif"})];
                 *ack = None;
                 req
             };
@@ -4630,6 +4691,23 @@ mod tests {
             }));
             let attempt = engine.run(first);
             tokio::pin!(attempt);
+            let serve_first = async {
+                use base64::Engine;
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let (mut image, _) = gateway.accept().await.unwrap();
+                let mut bytes = [0; 4096];
+                assert!(image.read(&mut bytes).await.unwrap() > 0);
+                let png = base64::engine::general_purpose::STANDARD.encode(
+                    crate::media_normalize::fixtures::still(image::ImageFormat::Png, 2, 2, false),
+                );
+                let body = json!({"status":"ok","retcode":0,"data":{"base64":png}}).to_string();
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                image.write_all(reply.as_bytes()).await.unwrap();
+            };
+            tokio::select! {
+                result = &mut attempt => panic!("expected first image request: {result:?}"),
+                reply = tokio::time::timeout(Duration::from_secs(4), serve_first) => reply.unwrap(),
+            }
             let _held = tokio::select! {
                 result = &mut attempt => panic!("expected gateway request: {result:?}"),
                 peer = tokio::time::timeout(Duration::from_secs(4), gateway.accept()) => peer.unwrap().unwrap(),
@@ -4637,6 +4715,14 @@ mod tests {
             unavailable.store(true, std::sync::atomic::Ordering::Release);
             let deferred = tokio::time::timeout(Duration::from_secs(3), attempt).await.unwrap();
             assert!(deferred.is_deferred(), "{deferred:?}");
+            {
+                let state = control.state.lock().unwrap();
+                let parts = &state.prepared;
+                assert_eq!(parts.len(), 3, "{parts:?}");
+                assert!(parts[0]["text"].as_str().unwrap().starts_with("[图片1]"));
+                assert_eq!(parts[1]["type"], "image");
+                assert_eq!(parts[2]["text"], "[图片2]（图片获取失败）");
+            }
             if rotate {
                 crate::social_state::rotate_if_epoch(&fix.context, key, &[crate::social_state::generation(&token)]).unwrap();
             }
@@ -4654,6 +4740,40 @@ mod tests {
                 assert_eq!(script.seen().len(), 1);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn media_deadline_provider_respects_a_learning_grant_withdrawn_after_capture() {
+        let (fix, model, _) = media_peers().await;
+        crate::upstream_capture::test_support::arm(&fix.context, "harness");
+        let key = "group:42";
+        crate::settings::apply_conversation(
+            &fix.context, key, "conversation.temporary", &json!(false), "fixture", "console",
+        ).unwrap();
+        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
+        let mut request = media_request(&fix, &TurnControl::default_harness());
+        let TurnPayload::Chat { ack, .. } = &mut request.payload else { unreachable!() };
+        *ack = None;
+        let ctx = fix.context.clone();
+        let (changed, observed) = tokio::sync::oneshot::channel();
+        crate::harness::AFTER_MEDIA_CAPTURE.set(Some(Box::new(move || {
+            let token = crate::social_state::token(&ctx, key).unwrap().unwrap();
+            crate::settings::apply_conversation(
+                &ctx, key, "conversation.temporary", &json!(true), "fixture", "console",
+            ).unwrap();
+            assert!(crate::social_state::holds_token(&ctx, key, &token).unwrap());
+            changed.send(()).unwrap();
+        })));
+        let outcome = tokio::select! {
+            biased;
+            _ = model.accept() => panic!("submitted a menu with a revoked learning grant"),
+            result = tokio::time::timeout(Duration::from_secs(5), engine.run(request)) => result.unwrap(),
+        };
+        observed.await.unwrap();
+        assert_eq!(crate::upstream_capture::test_support::armed_or_claimed(&fix.context), (true, false));
+        assert!(crate::upstream_capture::test_support::captured(&fix.context).is_none());
+        assert!(matches!(outcome.disposition, TurnDisposition::Cancelled { .. }), "{outcome:?}");
+        assert!(!fix.turns()[0].state.is_open());
     }
 
     #[tokio::test]
@@ -4682,7 +4802,7 @@ mod tests {
     #[tokio::test]
     async fn media_deadline_stop_during_ack_keeps_its_receipt_without_sending_the_answer() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for rejected in [false, true] {
+        for (rejected, provider_failed) in [(false, false), (true, false), (false, true)] {
             let (fix, model, gateway) = media_peers().await;
             let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
             let control = TurnControl::default_harness();
@@ -4692,6 +4812,12 @@ mod tests {
                     let (mut stream, _) = model.accept().await.unwrap();
                     let mut buf = vec![0u8; 65536];
                     assert!(stream.read(&mut buf).await.unwrap() > 0);
+                    if provider_failed {
+                        let body = r#"{"error":{"message":"fixture rejection","type":"invalid_request_error"}}"#;
+                        let response = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                        return;
+                    }
                     let c1 = json!({"id":"fake","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,"delta":{"role":"assistant","content":"response withheld"},"finish_reason":null}]}).to_string();
                     let c2 = json!({"id":"fake","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}).to_string();
                     let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
@@ -4706,7 +4832,8 @@ mod tests {
                     let reader = crate::harness::Harness::open(&fix.context).unwrap();
                     loop {
                         match reader.status(&id).unwrap() {
-                            Some(crate::harness::Status::Completed(_)) => break,
+                            Some(crate::harness::Status::Completed(_)) if !provider_failed => break,
+                            Some(crate::harness::Status::Failed(_)) if provider_failed => break,
                             Some(crate::harness::Status::Running) => tokio::time::sleep(Duration::from_millis(10)).await,
                             state => panic!("expected completed assistant before Stop: {state:?}"),
                         }
@@ -4741,6 +4868,9 @@ mod tests {
             assert_eq!(records[1]["k"], "attempt");
             if rejected {
                 assert_eq!(records[2]["k"], "not_committed");
+                assert!(matches!(outcome.disposition, TurnDisposition::Failed { .. }), "{outcome:?}");
+            } else if provider_failed {
+                assert_eq!(records[2]["k"], "confirmed");
                 assert!(matches!(outcome.disposition, TurnDisposition::Failed { .. }), "{outcome:?}");
             } else {
                 assert_eq!(records[2]["k"], "confirmed");

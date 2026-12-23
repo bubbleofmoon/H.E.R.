@@ -3032,7 +3032,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     Ok(ctx.route.input_capacity(fresh, &live, max_tokens))
                 };
             let mut can_refit = true;
-            let (attempt, prefix, submitted_material) = loop {
+            let (attempt, prefix, submitted_material, capture) = loop {
                 if let Err(failure) = check_time(self.cancelled, self.deadline) {
                     return abort(failure);
                 }
@@ -3094,6 +3094,19 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 )
                 .map_err(Failure::Failed)
                 .and_then(|projected| {
+                    // Capture can block on the filesystem. Authorize the actual
+                    // fitted request after that work and publish only on submit.
+                    let capture = if projected.0 {
+                        None
+                    } else {
+                        crate::upstream_capture::snapshot(self.context, || {
+                            ctx.capture_request(&fitted.chat, max_tokens)
+                        })
+                    };
+                    #[cfg(test)]
+                    if let Some(change) = AFTER_MEDIA_CAPTURE.take() {
+                        change();
+                    }
                     let view_deadline = self
                         .deadline
                         .into_std()
@@ -3119,7 +3132,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     {
                         return Err(Failure::Failed("model view changed before submission".into()));
                     }
-                    Ok(projected)
+                    Ok((projected, capture))
                 });
 
                 // Any synchronous policy read can cross a turn boundary. Preserve
@@ -3139,7 +3152,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 if let Err(failure) = check_time(self.cancelled, self.deadline) {
                     return withdraw(failure);
                 }
-                let (reserve_again, submitted_material) = match (validation, live_cap) {
+                let ((reserve_again, submitted_material), capture) = match (validation, live_cap) {
                     (_, Err(reason)) if reason == DEADLINE_EXCEEDED => {
                         return withdraw(Failure::Failed(reason));
                     }
@@ -3159,7 +3172,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     can_refit = false;
                     continue;
                 }
-                break (attempt, prefix, submitted_material);
+                break (attempt, prefix, submitted_material, capture);
             };
             let budget::Request {
                 kept,
@@ -3169,26 +3182,8 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 ..
             } = fitted;
             let request_bytes = size.bytes;
-            crate::upstream_capture::offer(
-                self.context,
-                crate::upstream_capture::Route::Harness,
-                || ctx.capture_request(&chat, max_tokens),
-            );
-            #[cfg(test)]
-            if let Some(change) = AFTER_MEDIA_CAPTURE.take() {
-                change();
-            }
-            if !self.request.media.is_empty() {
-                // Synchronous capture may finish after Stop or a generation change.
-                // Withdraw the reservation before either provider or shadow sees it.
-                let current = check_bound(self.request, self.cancelled, self.deadline)
-                    .and_then(|_| check_time(self.cancelled, self.deadline));
-                if let Err(failure) = current {
-                    return abort(match self.store.not_submitted(&self.request.id, &attempt) {
-                        Ok(()) => failure,
-                        Err(error) => Failure::Failed(error),
-                    });
-                }
+            if let Some(snapshot) = capture {
+                snapshot.offer(self.context, crate::upstream_capture::Route::Harness);
             }
             ctx.submit(attempt.clone(), prefix);
             self.progress

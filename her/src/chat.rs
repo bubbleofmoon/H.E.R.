@@ -818,6 +818,12 @@ pub fn session_title(key: &str, group_name: &str) -> String {
 
 // ───────────────────────── recorded sending ─────────────────────────
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardFailure {
+    Refused,
+    Revoked,
+}
+
 #[derive(Debug, Default)]
 pub struct SendReport {
     pub parts: usize,
@@ -828,7 +834,7 @@ pub struct SendReport {
     /// Recovery lacks durable proof of at least one outcome.
     pub unknown: bool,
     /// The first failure was a local guard refusal, before the wire call.
-    pub guard_stopped: bool,
+    pub guard_failure: Option<GuardFailure>,
 }
 
 impl SendReport {
@@ -926,7 +932,9 @@ fn send_recorded_inline<Locks>(
     };
     let prepare = |recorded: &Recorded<'_>, idx: usize, report: &mut SendReport| {
         let mut check = |stage| guard(stage).map_err(|why| {
-            report.guard_stopped = report.error.is_none();
+            if report.error.is_none() {
+                report.guard_failure = Some(GuardFailure::Refused);
+            }
             format!("发送已取消：{why}")
         });
         check(SendCheck::BeforeAttempt)?;
@@ -1314,6 +1322,52 @@ pub enum Outcome {
     Dispatched { plain: String, sender: String },
 }
 
+// One bridge owns its conversation workers across gateway reconnects. A queued
+// job retains the original turn control until settlement or explicit eviction.
+#[derive(Clone, Default)]
+pub(crate) struct Workers(std::sync::Arc<std::sync::Mutex<Queues>>);
+
+#[derive(Default)]
+struct Queues {
+    senders: HashMap<String, tokio::sync::mpsc::UnboundedSender<Job>>,
+    pending: HashMap<String, String>,
+}
+
+struct Pending {
+    queues: std::sync::Weak<std::sync::Mutex<Queues>>,
+    events: Vec<String>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(queues) = self.queues.upgrade() {
+            let mut state = queues.lock().unwrap_or_else(|p| p.into_inner());
+            for key in &self.events {
+                state.pending.remove(key);
+            }
+        }
+    }
+}
+
+impl Workers {
+    pub(crate) async fn replayable(
+        &self, journal: &SharedJournal,
+    ) -> Result<Vec<(i64, crate::inbound::AdmittedReplayable)>, String> {
+        // Snapshot before reading SQLite. A finishing job cannot be handed to
+        // the new connection between the durable read and this exclusion.
+        let owned = {
+            let mut queues = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            let Queues { senders, pending } = &mut *queues;
+            let active: std::collections::HashSet<_> = pending.values().collect();
+            senders.retain(|key, sender| active.contains(key) && !sender.is_closed());
+            pending.keys().cloned().collect::<std::collections::HashSet<_>>()
+        };
+        let mut saved = journal.admitted_replayable_with_seq().await?;
+        saved.retain(|(_, row)| !owned.contains(&row.item.event_key));
+        Ok(saved)
+    }
+}
+
 struct Job {
     prompt: Prompt,
     media: Vec<Value>,
@@ -1328,6 +1382,7 @@ struct Job {
     admission: Option<crate::social_state::Admission>,
     admission_retries: u8,
     control: Option<crate::turn_engine::TurnControl>,
+    pending: Option<Pending>,
 }
 
 pub struct Hub {
@@ -1336,7 +1391,7 @@ pub struct Hub {
     ob: OneBot,
     lookups: Lookups,
     voice_stt: crate::voice_stt::VoiceTranscriber,
-    workers: HashMap<String, tokio::sync::mpsc::UnboundedSender<Job>>,
+    workers: Workers,
     interactions: Option<std::sync::Arc<crate::closed_agent::Hub>>,
 }
 
@@ -1354,7 +1409,7 @@ impl Hub {
             ob: onebot_of(context, cfg)?,
             lookups: Lookups::new(context, onebot_of(context, cfg)?),
             voice_stt: crate::voice_stt::VoiceTranscriber::new(context.clone(), journal),
-            workers: HashMap::new(),
+            workers: Workers::default(),
             interactions,
         })
     }
@@ -1735,15 +1790,31 @@ impl Hub {
                     admission,
                     admission_retries: 0,
                     control: None,
+                    pending: None,
                 });
                 Ok(Outcome::Dispatched { plain, sender })
             }
         }
     }
 
-    fn dispatch(&mut self, key: &str, job: Job) {
-        let sender = self
-            .workers
+    pub(crate) fn with_workers(mut self, workers: Workers) -> Self {
+        self.workers = workers;
+        self
+    }
+
+    fn dispatch(&mut self, key: &str, mut job: Job) {
+        let mut state = self.workers.0.lock().unwrap_or_else(|p| p.into_inner());
+        if job.inbound.iter().any(|event| state.pending.contains_key(event)) {
+            return;
+        }
+        for event in &job.inbound {
+            state.pending.insert(event.clone(), key.to_string());
+        }
+        job.pending = Some(Pending {
+            queues: std::sync::Arc::downgrade(&self.workers.0),
+            events: job.inbound.clone(),
+        });
+        let sender = state.senders
             .entry(key.to_string())
             .or_insert_with(|| {
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1752,6 +1823,7 @@ impl Hub {
                 tx
             })
             .clone();
+        drop(state);
         if sender.send(job).is_err() {
             println!("[chat] {key} 的回合队列已关闭");
         }
@@ -1837,7 +1909,6 @@ async fn worker_with_defer_counter(
     };
     const ADMISSION_RETRY_MS: i64 = 100;
     const ADMISSION_RETRY_CAP: u8 = 3;
-    let mut engine: Option<TurnEngine> = None;
     let mut waiting: BoundedQueue<Job> = BoundedQueue::new(QUEUE_MAX);
     // Keep the job that hit a switch failure ahead of later jobs, even if the waiting queue fills.
     let mut switch_retry: Option<(i64, Job)> = None;
@@ -1918,19 +1989,16 @@ async fn worker_with_defer_counter(
                 continue;
             }
         }
-        if engine.is_none() {
-            match TurnEngine::new(&context, &cfg, true) {
-                Ok(e) => {
-                    engine = Some(e.with_owner_interactions(mailbox.clone()));
-                }
-                Err(error) => {
-                    println!("[chat] ❌ {key} 无法初始化回合引擎：{error}");
-                    let _ = journal.mark_handled(job.inbound, now_ms()).await;
-                    continue;
-                }
+        // Workers can outlive a socket. Bind OneBot from this attempt's
+        // current settings instead of retaining a disconnected gateway.
+        let engine = match TurnEngine::new(&context, &cfg, true) {
+            Ok(e) => e.with_owner_interactions(mailbox.clone()),
+            Err(error) => {
+                println!("[chat] ❌ {key} 无法初始化回合引擎：{error}");
+                let _ = journal.mark_handled(job.inbound, now_ms()).await;
+                continue;
             }
-        }
-        let engine = engine.as_ref().expect("engine set above");
+        };
         // The same epoch check runs again right before the turn begins (after media downloads).
         let (check_context, check_key) = (context.clone(), key.clone());
         let epoch = Job {
@@ -1938,6 +2006,7 @@ async fn worker_with_defer_counter(
             owner: job.owner, resets: job.resets, mode_stamp: job.mode_stamp.clone(),
             admission: job.admission.clone(), admission_retries: 0,
             control: None,
+            pending: None,
         };
         let before_turn: crate::turn_engine::ChatCheck = std::sync::Arc::new(move || {
             let cfg = match check_context.load_config() {
@@ -2124,6 +2193,7 @@ mod tests {
             prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), owner: false, resets, mode_stamp,
             admission: None, admission_retries: 0,
             control: None,
+            pending: None,
         };
         let stamp = crate::social_state::mode_stamp(&context).unwrap();
         assert_eq!(stale_job(&context, &cfg, key, &job(Some(0), stamp.clone())), JobCheck::Valid, "a current job runs");
@@ -2184,6 +2254,7 @@ mod tests {
             mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
             admission: None, admission_retries: 0,
             control: None,
+            pending: None,
         };
         let (status, reply) = crate::console::admin_request(&context, "POST", "/api/whitelist", Some(&serde_json::json!({"allow": {"groups": [42]}, "confirm": true})));
         assert_eq!(status, 200, "{reply}");
@@ -2522,7 +2593,7 @@ mod tests {
             assert!(stop.get());
             assert!(peer.calls().is_empty(), "{purpose} was submitted after Stop");
             assert_eq!(report.confirmed, 0);
-            assert!(report.error.is_some() && report.guard_stopped && !report.unknown);
+            assert!(report.error.is_some() && report.guard_failure == Some(GuardFailure::Refused) && !report.unknown);
             let kinds: Vec<_> = rows.iter().map(|row| row["k"].as_str().unwrap()).collect();
             assert_eq!(kinds, ["intent", "attempt", "cancelled"]);
         }
@@ -3090,7 +3161,7 @@ mod tests {
                 ));
             }
         }
-        assert!(hub.workers.is_empty());
+        assert!(hub.workers.0.lock().unwrap().senders.is_empty());
         let window = Reader::open(&context, key, &cfg)
             .unwrap()
             .range(39, 40, 20)
@@ -3360,7 +3431,7 @@ mod tests {
             std::fs::write(&path, json!({"mode":next,"revision":"new"}).to_string()).unwrap();
             let outcome = hub.handle(&cfg, &inb, &key).await.unwrap();
             assert!(matches!(outcome, Outcome::Done), "a stale message entered {next}");
-            assert!(hub.workers.is_empty());
+            assert!(hub.workers.0.lock().unwrap().senders.is_empty());
             assert!(journal.run(|j| j.replayable()).await.unwrap().is_empty());
         }
         drop(hub);
@@ -3939,6 +4010,7 @@ mod tests {
             admission: None,
             admission_retries: 0,
             control: None,
+            pending: None,
         };
         assert_eq!(stale_job(&context, &cfg, key, &job), JobCheck::Valid);
         let now = crate::parity_clock::now_ms();
@@ -4240,6 +4312,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_deadline_reconnect_during_backoff_keeps_one_acquisition_and_generation() {
+        for rotate in [true, false] {
+            let model = t249_start_fake_model();
+            let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (root, _, journal) = t249_setup_runtime("media-reconnect", "chat", json!({}), &model.url);
+            std::fs::write(root.join("dependencies.json"), json!({
+                "model":model.url, "onebot":format!("http://{}", gateway.local_addr().unwrap()),
+            }).to_string()).unwrap();
+            let context = RuntimeContext::from_root(&root).unwrap();
+            let key = "group:420042";
+            let event = "group:420042|message:held";
+            let cfg = context.load_config().unwrap();
+            let stamp = crate::social_state::mode_stamp(&context).unwrap();
+            let token = crate::social_state::ensure_or_rotate(&context, key, false).unwrap();
+            journal.record_received(event.into(), key.into(), "{}".into(), now_ms()).await.unwrap();
+            let job = || Job {
+                prompt: "inspect one image".into(), media: vec![json!({"file":"held.gif"})],
+                ack: None, inbound: vec![event.into()], owner: false, resets: Some(0),
+                mode_stamp: stamp.clone(), admission: None, admission_retries: 0, control: None,
+                pending: None,
+            };
+            let workers = Workers::default();
+            // Retain the actual worker handle to release its Windows journal
+            // before removing the disposable directory.
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let running = tokio::spawn(worker(context.clone(), journal.clone(), key.into(), rx, None));
+            workers.0.lock().unwrap().senders.insert(key.into(), tx);
+            let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap().with_workers(workers.clone());
+            hub.dispatch(key, job());
+            let _peer = tokio::time::timeout(Duration::from_secs(5), gateway.accept()).await.unwrap().unwrap();
+            let path = root.join("data/mode.json");
+            std::fs::write(&path, "{broken").unwrap();
+            let wait_stage = |expected| {
+                let journal = journal.clone();
+                async move {
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while journal.run(|j| j.stage_of(event)).await.unwrap().as_deref() != Some(expected) {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }).await.unwrap();
+                }
+            };
+            wait_stage("received").await;
+            drop(hub);
+            let mut next = Hub::new(&context, journal.clone(), &cfg, None).unwrap().with_workers(workers.clone());
+            let saved = workers.replayable(&journal).await.unwrap();
+            assert!(saved.is_empty(), "the existing worker still owns this event");
+            if rotate {
+                crate::social_state::rotate_if_epoch(&context, key, &[crate::social_state::generation(&token)]).unwrap();
+            }
+            // Even a replay already in a queue cannot claim the live event twice.
+            next.dispatch(key, job());
+            std::fs::write(&path, json!({"mode":"chat"}).to_string()).unwrap();
+            tokio::select! {
+                biased;
+                _ = gateway.accept() => panic!("attachment fetched again after reconnect"),
+                _ = wait_stage("handled") => {}
+            }
+            assert_eq!(model.prompts.lock().unwrap().len(), usize::from(!rotate));
+            drop(next);
+            drop(workers);
+            tokio::time::timeout(Duration::from_secs(5), running).await.unwrap().unwrap();
+            journal.drain().await;
+            drop(journal);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn s3_transient_deferrals_stay_open_and_recover_without_settling() {
         let model = t249_start_fake_model();
         let (root, context, journal) =
@@ -4324,6 +4465,7 @@ mod tests {
             admission: None,
             admission_retries: 0,
             control: None,
+            pending: None,
         })
         .unwrap();
 

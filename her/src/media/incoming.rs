@@ -2,6 +2,7 @@
 use super::{admit_source, parts_for, Budget, Item, Limits, Prepared};
 use crate::runtime::RuntimeContext;
 use serde_json::Value;
+use futures_util::FutureExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -11,9 +12,10 @@ const PREPARATION_LIMIT: Duration = Duration::from_secs(8);
 pub(crate) async fn model_parts(
     context: RuntimeContext,
     cfg: &Value,
-    media: Arc<[Value]>,
+    media: Vec<Value>,
     turn_end: Instant,
     cancel: watch::Receiver<bool>,
+    cutoff: impl std::future::Future<Output = ()>,
 ) -> Result<Vec<Value>, tokio::task::JoinError> {
     let started = Instant::now();
     let deadline = turn_end.min(started + PREPARATION_LIMIT);
@@ -38,6 +40,7 @@ pub(crate) async fn model_parts(
         limits,
         deadline,
         cancel,
+        cutoff,
         |extra| match (extra, paired) {
             (false, _) => admit_source(),
             (true, true) => super::source_slot(&super::SOURCE_GATE, true),
@@ -64,6 +67,7 @@ async fn prepare<P: Send + 'static>(
     limits: Limits,
     deadline: Instant,
     mut cancel: watch::Receiver<bool>,
+    cutoff: impl std::future::Future<Output = ()>,
     admit: impl Fn(bool) -> Option<P>,
     load: impl Fn(usize, &Item, &Budget<'_>) -> Prepared + Send + Sync + 'static,
 ) -> Result<Vec<Value>, tokio::task::JoinError> {
@@ -74,6 +78,8 @@ async fn prepare<P: Send + 'static>(
     let mut parts = Vec::new();
     let mut total = 0;
     let mut index = 0;
+    tokio::pin!(cutoff);
+    let mut interrupted = false;
     while index < items.len() {
         if stopped(&cancel) {
             return Ok(Vec::new());
@@ -83,7 +89,8 @@ async fn prepare<P: Send + 'static>(
             index += 1;
             continue;
         }
-        if Instant::now() >= deadline {
+        interrupted = interrupted || cutoff.as_mut().now_or_never().is_some();
+        if interrupted || Instant::now() >= deadline {
             parts.extend(parts_for(
                 items[index].failure("preparation_timeout").entries,
             ));
@@ -135,6 +142,10 @@ async fn prepare<P: Send + 'static>(
                     if let Some((slot, raw, output)) = result? {
                         ready[slot] = Some((raw, output));
                     }
+                }
+                _ = &mut cutoff => {
+                    interrupted = true;
+                    break;
                 }
                 _ = tokio::time::sleep_until(deadline.into()) => break,
             }
@@ -209,6 +220,7 @@ mod tests {
                 LIMITS,
                 Instant::now() + Duration::from_secs(12),
                 rx,
+                std::future::pending(),
                 move |extra| (!extra || paired).then_some(()),
                 move |i, item, _| {
                     if i == 0 && paired {
@@ -261,6 +273,7 @@ mod tests {
             LIMITS,
             Instant::now() + Duration::from_secs(1),
             rx,
+            std::future::pending(),
             move |_| slots.clone().try_acquire_owned().ok(),
             move |i, item, _| {
                 if i == 0 {
@@ -305,6 +318,7 @@ mod tests {
             LIMITS,
             end,
             rx,
+            std::future::pending(),
             admit,
             move |i, item, _| {
                 began.send(i).unwrap();
@@ -337,6 +351,7 @@ mod tests {
             LIMITS,
             end,
             rx,
+            std::future::pending(),
             admit,
             |i, item, _| {
                 let _last = super::super::source_slot(&GATE, false).unwrap();
@@ -380,6 +395,7 @@ mod tests {
                 LIMITS,
                 Instant::now() + Duration::from_secs(2),
                 rx.clone(),
+                std::future::pending(),
                 |_| SLOTS.try_acquire().ok(),
                 move |_, item, budget| {
                     let (hold, began) = (latch.clone(), began.clone());
@@ -445,6 +461,7 @@ mod tests {
                 LIMITS,
                 end,
                 rx,
+                std::future::pending(),
                 |_| {
                     calls.set(calls.get() + 1);
                     None::<()>
@@ -495,6 +512,7 @@ mod tests {
                 limits,
                 Instant::now() + Duration::from_secs(30),
                 rx,
+                std::future::pending(),
                 |extra| super::super::source_slot(&SLOTS, extra),
                 move |_, item, budget| {
                     let raw = source.clone();
@@ -592,6 +610,7 @@ mod tests {
                 LIMITS,
                 Instant::now() + Duration::from_secs(30),
                 rx,
+                std::future::pending(),
                 move |_| slots.clone().try_acquire_owned().ok(),
                 move |i, item, budget| {
                     assert_eq!(i, 0);
@@ -648,6 +667,7 @@ mod tests {
             LIMITS,
             end,
             rx,
+            std::future::pending(),
             move |_| slots.clone().try_acquire_owned().ok(),
             move |index, item, budget| {
                 assert_eq!(budget.deadline, Some(end));
