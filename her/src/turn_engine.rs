@@ -3272,6 +3272,7 @@ impl TurnEngine {
         let mut cancel_rx = active.control.subscribe_cancel();
         let mut invalidated = false;
         let mut capped = false;
+        let mut observed = false;
         let mut cancelled_externally = false;
         let work = async {
             if !turn.delay.is_zero() {
@@ -3291,6 +3292,9 @@ impl TurnEngine {
                 _ = async { drop(cancel_rx.wait_for(|stop| *stop).await) } => {
                     capped = active.control.cancel_reason().as_deref() == Some("turnTimeout");
                     cancelled_externally = !capped;
+                    if capped {
+                        observed = self.observed_at_cap_blocking(active, &recorder.id).await;
+                    }
                     break;
                 }
                 _ = &mut work => break,
@@ -3298,6 +3302,7 @@ impl TurnEngine {
                     match self.check_turn_cap_blocking(active).await {
                         Ok(false) => continue,
                         Ok(true) => {
+                            observed = self.observed_at_cap_blocking(active, &recorder.id).await;
                             self.revoke_admitted_turn(active);
                             capped = true;
                             break;
@@ -3351,10 +3356,7 @@ impl TurnEngine {
         let total_ms = begun.elapsed().as_millis() as i64;
 
         if capped || invalidated || cancelled_externally {
-            let observation = capped
-                && (matches!(turn.result, ScriptResult::ObservationSleep)
-                    || self.observed_at_cap_blocking(active, &recorder.id).await);
-            if observation {
+            if observed {
                 let facts = Facts {
                     ok: true,
                     end_kind: Some("completed".into()),
@@ -3424,32 +3426,6 @@ impl TurnEngine {
         }
 
         match turn.result {
-            ScriptResult::ObservationSleep => {
-                let facts = Facts {
-                    ok: true,
-                    end_kind: Some("completed".into()),
-                    cancel_reason: None,
-                    attempt,
-                    model: Some(turn.model),
-                    attempts: 1,
-                    prompt_chars,
-                    segments: Vec::new(),
-                    turn_ms,
-                    total_ms,
-                };
-                self.record_facts(&active.key, Some(&recorder.id), &facts);
-                self.finalize_cancellation(active, &recorder, "completed", "observationSleep");
-                TurnOutcome {
-                    disposition: TurnDisposition::Completed {
-                        observation_sleep: true,
-                        chars: 0,
-                    },
-                    adapter: "scripted",
-                    turn_id: Some(recorder.id),
-                    admitted_token: Some(active.turn_token.clone()),
-                    end_kind: Some("completed".into()),
-                }
-            }
             ScriptResult::Paused { reason, detail } => {
                 let facts = Facts {
                     ok: false,
@@ -3972,7 +3948,6 @@ pub(crate) enum ScriptResult {
         reason: String,
         detail: String,
     },
-    ObservationSleep,
 }
 
 #[cfg(test)]
@@ -5231,10 +5206,18 @@ mod tests {
         assert_eq!(timings[0]["cancelled"], true);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn t344_scripted_observes_cap_and_observation_sleep() {
+    #[derive(Clone, Copy)]
+    enum ObservationCapWait {
+        Live,
+        Released,
+        Receipt,
+        WrongDeadline,
+        WrongEpoch,
+    }
+
+    async fn run_scripted_observation_cap(name: &str, wait: ObservationCapWait) {
         let fix = EngineFixture::new(
-            "cap-sleep",
+            name,
             "reserved2",
             json!({"consoleToken":"fixture-token","ownerQQ":8808,"allow":{"groups":[42]}}),
         );
@@ -5246,13 +5229,15 @@ mod tests {
         let script = Script::sequence(vec![ScriptTurn {
             started_tx: Some(Arc::new(Mutex::new(Some(started_tx)))),
             release_rx: Some(release),
-            result: ScriptResult::ObservationSleep,
+            result: ScriptResult::Answer { text: "late".into(), end_kind: "endTurn", send_tool_ok: false },
             ..Default::default()
         }]);
-        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true)
+        let mut engine = TurnEngine::new(&fix.context, &fix.cfg(), true)
             .unwrap()
             .with_scripted(script)
             .with_cap_clock(Some(clock.clone()));
+        let peer = crate::onebot::MemoryOneBot::new();
+        engine.ob = OneBot::in_memory(peer.clone());
         let control = TurnControl::default_harness();
         let handle = tokio::spawn({
             let engine = engine.clone();
@@ -5286,22 +5271,67 @@ mod tests {
         let turns = fix.turns();
         let turn_id = turns[0].id.clone();
         let current_tok = crate::social_state::token(&fix.context, key).unwrap().unwrap();
-        let _lease = crate::social_state::hold_test_observation_wait(&fix.context, key, &current_tok, &turn_id);
+        let lease = crate::social_state::hold_test_observation_wait(&fix.context, key, &current_tok, &turn_id);
+        if !matches!(wait, ObservationCapWait::Live) {
+            drop(lease);
+        }
+        if matches!(wait, ObservationCapWait::Receipt | ObservationCapWait::WrongDeadline | ObservationCapWait::WrongEpoch) {
+            let epoch = crate::send_outbox::token_epoch(if matches!(wait, ObservationCapWait::WrongEpoch) {
+                "old-agent"
+            } else {
+                &current_tok
+            });
+            let deadline = if matches!(wait, ObservationCapWait::WrongDeadline) { 1_999 } else { 2_000 };
+            ConversationState::for_runtime(&fix.context)
+                .update(key, |conv| {
+                    conv.remove_field("activeWait");
+                    conv.wake_lifecycle_mut().set_turn_budget_ended(&turn_id);
+                    conv.set_field("waitBudget", json!({
+                        "scope": format!("{epoch}:{turn_id}"),
+                        "observationDeadline": deadline,
+                    }));
+                    Ok(())
+                })
+                .unwrap();
+        }
         clock.store(3_000, std::sync::atomic::Ordering::Release);
         let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            outcome.disposition,
-            TurnDisposition::Completed {
-                observation_sleep: true,
-                chars: 0,
-            }
-        );
-        let ended = crate::turn_ledger::read_turn(&fix.context, &turn_id).unwrap().unwrap();
-        assert_eq!(ended.state, crate::turn_ledger::State::Completed);
-        assert_eq!(ended.outcome_reason, "observationSleep");
+        let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+        let ended = crate::turn_ledger::read_turn(&reopened, &turn_id).unwrap().unwrap();
+        if !matches!(wait, ObservationCapWait::Live | ObservationCapWait::Receipt) {
+            assert!(!matches!(&outcome.disposition, TurnDisposition::Completed { .. }));
+            assert_eq!(ended.state, crate::turn_ledger::State::Cancelled);
+            assert_eq!(ended.outcome_reason, "turnTimeout");
+        } else {
+            assert_eq!(
+                outcome.disposition,
+                TurnDisposition::Completed {
+                    observation_sleep: true,
+                    chars: 0,
+                }
+            );
+            assert_eq!(ended.state, crate::turn_ledger::State::Completed);
+            assert_eq!(ended.outcome_reason, "observationSleep");
+        }
+        assert!(peer.calls().is_empty());
+        assert_eq!(fix.turns().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t344_scripted_observes_cap_and_observation_sleep() {
+        use ObservationCapWait::*;
+        for (name, wait) in [
+            ("cap-sleep-live", Live),
+            ("cap-sleep-released", Released),
+            ("cap-sleep-receipt", Receipt),
+            ("cap-wrong-deadline", WrongDeadline),
+            ("cap-wrong-epoch", WrongEpoch),
+        ] {
+            run_scripted_observation_cap(name, wait).await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
