@@ -812,6 +812,12 @@ pub fn images(context: &RuntimeContext, cfg: &Value, media_list: &[Value]) -> Ve
     out
 }
 
+/// A deferred admission may retry the check, never the interrupted acquisition.
+pub(crate) fn unavailable_parts(cfg: &Value, media: &[Value]) -> Vec<Value> {
+    let limits = Limits::from_config(cfg);
+    parts_for(media.iter().enumerate().map(|(i, value)| Item::new(i, value, limits).base).collect())
+}
+
 fn parts_for(entries: Vec<Value>) -> Vec<Value> {
     let mut parts = Vec::new();
     for mut img in entries {

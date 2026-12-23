@@ -849,6 +849,12 @@ fn target_of(key: &str) -> Option<Target> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendCheck {
+    BeforeAttempt,
+    Dispatch,
+}
+
 /// `sendToQQ`: split to the QQ limit, send part by part with the configured delay, check the
 /// guard right before every part, and record every part through the recorded send. Chat sends
 /// wait for the process-wide send chain like tool sends, but off the runtime worker
@@ -864,7 +870,7 @@ pub fn send_recorded(
     delay_ms: u64,
     guard: &dyn Fn() -> Result<(), String>,
 ) -> SendReport {
-    send_recorded_with_chain(context, ob, key, epoch, purpose, text, delay_ms, guard, || {
+    send_recorded_with_chain(context, ob, key, epoch, purpose, text, delay_ms, &|_| guard(), || {
         Ok(crate::recorded_send::send_chain())
     })
 }
@@ -878,7 +884,7 @@ pub(crate) fn send_recorded_with_chain<Locks>(
     purpose: &str,
     text: &str,
     delay_ms: u64,
-    guard: &dyn Fn() -> Result<(), String>,
+    guard: &dyn Fn(SendCheck) -> Result<(), String>,
     acquire_chain: impl FnOnce() -> Result<Locks, String>,
 ) -> SendReport {
     crate::recorded_send::off_worker(|| {
@@ -894,7 +900,7 @@ fn send_recorded_inline<Locks>(
     purpose: &str,
     text: &str,
     delay_ms: u64,
-    guard: &dyn Fn() -> Result<(), String>,
+    guard: &dyn Fn(SendCheck) -> Result<(), String>,
     acquire_chain: impl FnOnce() -> Result<Locks, String>,
 ) -> SendReport {
     use crate::recorded_send::{BeginError, History, Proof, Recorded, BATCH_BUSY};
@@ -919,11 +925,11 @@ fn send_recorded_inline<Locks>(
         }
     };
     let prepare = |recorded: &Recorded<'_>, idx: usize, report: &mut SendReport| {
-        let mut check = || guard().map_err(|why| {
+        let mut check = |stage| guard(stage).map_err(|why| {
             report.guard_stopped = report.error.is_none();
             format!("发送已取消：{why}")
         });
-        check()?;
+        check(SendCheck::BeforeAttempt)?;
         if let Some(mute) = crate::group_mute::active(context, key) {
             let cfg = context.load_config().unwrap_or_default();
             return Err(mute.refusal_text(crate::parity_clock::now_ms(), &cfg));
@@ -931,8 +937,8 @@ fn send_recorded_inline<Locks>(
         let at = recorded.attempt(idx, None)
             .map_err(|error| format!("发送意图未能持久记录，未发送：{error}"))?;
         // Stop or revocation may have arrived while the attempt was syncing.
-        if matches!(purpose, "ack" | "reply" | "closed-agent" | "stopped") {
-            check()?;
+        if literal || matches!(purpose, "ack" | "reply" | "closed-agent" | "stopped") {
+            check(SendCheck::Dispatch)?;
         }
         Ok(at)
     };
@@ -1064,7 +1070,7 @@ fn send_recorded_inline<Locks>(
         return report;
     }
     if literal {
-        if let Err(why) = guard() {
+        if let Err(why) = guard(SendCheck::BeforeAttempt) {
             report.error = Some(why);
             return report;
         }
@@ -1321,6 +1327,7 @@ struct Job {
     mode_stamp: crate::social_state::ModeStamp,
     admission: Option<crate::social_state::Admission>,
     admission_retries: u8,
+    control: Option<crate::turn_engine::TurnControl>,
 }
 
 pub struct Hub {
@@ -1727,6 +1734,7 @@ impl Hub {
                     mode_stamp: inb.mode_stamp.clone(),
                     admission,
                     admission_retries: 0,
+                    control: None,
                 });
                 Ok(Outcome::Dispatched { plain, sender })
             }
@@ -1929,6 +1937,7 @@ async fn worker_with_defer_counter(
             prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(),
             owner: job.owner, resets: job.resets, mode_stamp: job.mode_stamp.clone(),
             admission: job.admission.clone(), admission_retries: 0,
+            control: None,
         };
         let before_turn: crate::turn_engine::ChatCheck = std::sync::Arc::new(move || {
             let cfg = match check_context.load_config() {
@@ -1964,7 +1973,7 @@ async fn worker_with_defer_counter(
                     inbound: job.inbound.clone(),
                     prompt_refs: Vec::new(),
                     cfg: cfg.clone(),
-                    control: TurnControl::default_harness(),
+                    control: job.control.get_or_insert_with(TurnControl::default_harness).clone(),
                     payload: TurnPayload::Chat {
                         prompt: job.prompt.clone(),
                         mode: job.mode_stamp.mode,
@@ -2114,6 +2123,7 @@ mod tests {
         let job = |resets: Option<usize>, mode_stamp| Job {
             prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), owner: false, resets, mode_stamp,
             admission: None, admission_retries: 0,
+            control: None,
         };
         let stamp = crate::social_state::mode_stamp(&context).unwrap();
         assert_eq!(stale_job(&context, &cfg, key, &job(Some(0), stamp.clone())), JobCheck::Valid, "a current job runs");
@@ -2173,6 +2183,7 @@ mod tests {
             resets: crate::turn_ledger::reset_count(&context, key).ok(),
             mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
             admission: None, admission_retries: 0,
+            control: None,
         };
         let (status, reply) = crate::console::admin_request(&context, "POST", "/api/whitelist", Some(&serde_json::json!({"allow": {"groups": [42]}, "confirm": true})));
         assert_eq!(status, 200, "{reply}");
@@ -3927,6 +3938,7 @@ mod tests {
             mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
             admission: None,
             admission_retries: 0,
+            control: None,
         };
         assert_eq!(stale_job(&context, &cfg, key, &job), JobCheck::Valid);
         let now = crate::parity_clock::now_ms();
@@ -4311,6 +4323,7 @@ mod tests {
             mode_stamp,
             admission: None,
             admission_retries: 0,
+            control: None,
         })
         .unwrap();
 

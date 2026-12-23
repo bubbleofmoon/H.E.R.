@@ -2522,6 +2522,7 @@ fn audit_request_identity(
 std::thread_local! {
     static AFTER_ATTEMPT_RESERVED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static BEFORE_FINAL_CAPACITY: std::cell::Cell<Option<Box<dyn FnOnce(std::time::Instant)>>> = const { std::cell::Cell::new(None) };
+    pub(crate) static AFTER_MEDIA_CAPTURE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static BEFORE_MODEL_RECEIPT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static BEFORE_MODEL_SUBMISSION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
@@ -3173,6 +3174,22 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 crate::upstream_capture::Route::Harness,
                 || ctx.capture_request(&chat, max_tokens),
             );
+            #[cfg(test)]
+            if let Some(change) = AFTER_MEDIA_CAPTURE.take() {
+                change();
+            }
+            if !self.request.media.is_empty() {
+                // Synchronous capture may finish after Stop or a generation change.
+                // Withdraw the reservation before either provider or shadow sees it.
+                let current = check_bound(self.request, self.cancelled, self.deadline)
+                    .and_then(|_| check_time(self.cancelled, self.deadline));
+                if let Err(failure) = current {
+                    return abort(match self.store.not_submitted(&self.request.id, &attempt) {
+                        Ok(()) => failure,
+                        Err(error) => Failure::Failed(error),
+                    });
+                }
+            }
             ctx.submit(attempt.clone(), prefix);
             self.progress
                 .lock()

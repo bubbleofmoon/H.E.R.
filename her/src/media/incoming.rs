@@ -11,7 +11,7 @@ const PREPARATION_LIMIT: Duration = Duration::from_secs(8);
 pub(crate) async fn model_parts(
     context: RuntimeContext,
     cfg: &Value,
-    media: Vec<Value>,
+    media: Arc<[Value]>,
     turn_end: Instant,
     cancel: watch::Receiver<bool>,
 ) -> Result<Vec<Value>, tokio::task::JoinError> {
@@ -498,16 +498,29 @@ mod tests {
                 |extra| super::super::source_slot(&SLOTS, extra),
                 move |_, item, budget| {
                     let raw = source.clone();
-                    ready.send(raw.len()).unwrap();
-                    match normalize_while(&raw, limits.pixels, || budget.check().is_ok()) {
-                        Ok(img) => {
+                    // Report the actual production admission check. Even if the
+                    // test cancels immediately, this first check has already passed.
+                    let entered = std::cell::Cell::new(false);
+                    let worker = Budget {
+                        deadline: budget.deadline,
+                        cancelled: &|| {
+                            let stopped = (budget.cancelled)();
+                            if !entered.replace(true) {
+                                ready.send(source.len()).unwrap();
+                            }
+                            stopped
+                        },
+                        reduced: std::cell::Cell::new(false),
+                    };
+                    match super::super::accepted_diagnosed(raw, limits, &worker) {
+                        Ok((img, size)) => {
                             observed.send((count, true)).unwrap();
                             Prepared {
                                 entries: item.success_entries(&img, ""),
-                                raw: raw.len(),
+                                raw: size,
                             }
                         }
-                        Err(NormalizeError::Stopped) => {
+                        Err(reason) if reason == "normalize:preparation_stopped" => {
                             observed.send((count, false)).unwrap();
                             item.failure("preparation_stopped")
                         }

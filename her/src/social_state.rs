@@ -1241,8 +1241,10 @@ pub(crate) fn ensure_or_rotate_admitted(
     if admission.is_none() && expected_token.is_none() {
         return ensure_or_rotate_agent_token(context, key, rotate).map_err(SocialError::Storage);
     }
+    let mut entered = false;
     ConversationState::for_runtime(context)
         .update_document(|doc| {
+            entered = true;
             if let Some(adm) = admission {
                 let current_mode = mode_stamp_now(context).map_err(|e| (503, e.to_string()))?;
                 if current_mode != adm.mode {
@@ -1272,7 +1274,14 @@ pub(crate) fn ensure_or_rotate_admitted(
             doc.set_conversation(key, conv);
             Ok(token)
         })
-        .map_err(SocialError::from_http)
+        .map_err(|error| {
+            if expected_token.is_some() && !entered {
+                // No mutation ran. A later retry must still use the original generation.
+                SocialError::Unavailable("会话检查未完成".into())
+            } else {
+                SocialError::from_http(error)
+            }
+        })
 }
 
 /// Atomically rotate `key`'s token under the conversation-state write lock only when its current
