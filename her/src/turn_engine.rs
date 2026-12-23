@@ -2260,6 +2260,28 @@ impl TurnEngine {
         Some(Self::paused_unknown_outcome(adapter, id.into(), active.turn_token.clone(), detail))
     }
 
+    fn finish_ack_error(
+        &self,
+        active: &mut ActiveTurn,
+        adapter: &'static str,
+        id: String,
+        error: String,
+        guard_failure: Option<crate::chat::GuardFailure>,
+    ) -> TurnOutcome {
+        if guard_failure == Some(crate::chat::GuardFailure::Revoked) {
+            return self.finish_media_stop(active, adapter, id, error);
+        }
+        if active.media_remaining().is_err() {
+            // A definite gateway rejection stays a failure even if Stop raced its receipt.
+            if let Some(paused) = self.revoke_media_or_pause(active, adapter, &id) {
+                return paused;
+            }
+        }
+        let detail = format!("ack send failed: {error}");
+        self.finish_turn(active, "failed", &detail);
+        TurnOutcome::bridge_failure(adapter, Some(id), Some(active.turn_token.clone()), false, detail)
+    }
+
     fn finish_media_stop(&self, active: &mut ActiveTurn, adapter: &'static str, id: String, reason: String) -> TurnOutcome {
         if let Some(paused) = self.revoke_media_or_pause(active, adapter, &id) {
             return paused;
@@ -2458,7 +2480,7 @@ impl TurnEngine {
         let attempt = format!("harness:{}", recorder.id);
         let memory_store = crate::harness::TurnMemoryStore::new();
         let mut delivery = crate::harness::TurnDelivery {
-            media_cancel: active.chat_deadline.map(|_| active.control.cancel_tx.clone()),
+            turn_cancel: Some(active.control.cancel_tx.clone()),
             recorder: Some(recorder.clone()),
             inbound_learning_revision: active.admission.as_ref().and_then(|a| a.learning_revision),
             reserved2_budget: active.reserved2_budget,
@@ -2838,7 +2860,6 @@ impl TurnEngine {
                 );
             }
             if let Some(error) = report.error {
-                let detail = format!("ack send failed: {error}");
                 turn.cancel();
                 let _ = turn.wait().await;
                 if let Status::Paused { reason, detail } = turn.status() {
@@ -2850,91 +2871,63 @@ impl TurnEngine {
                         detail,
                     );
                 }
-                if report.guard_failure == Some(crate::chat::GuardFailure::Revoked) {
-                    return self.finish_media_stop(active, "harness", recorder.id, error);
-                }
-                if active.media_remaining().is_err() {
-                    // A definite gateway rejection stays a failure even if Stop raced its receipt.
-                    if let Some(paused) = self.revoke_media_or_pause(active, "harness", &recorder.id) {
-                        return paused;
-                    }
-                }
-                self.finish_turn(active, "failed", &detail);
-                return TurnOutcome::bridge_failure(
-                    "harness",
-                    Some(recorder.id),
-                    Some(active.turn_token.clone()),
-                    false,
-                    detail,
-                );
+                return self.finish_ack_error(active, "harness", recorder.id, error, report.guard_failure);
             }
         }
 
-        let mut cancel_rx = active.control.subscribe_cancel();
         let mut invalidated = false;
         let mut capped = false;
-        let result = if *cancel_rx.borrow() {
-            if active.control.cancel_reason().as_deref() == Some("turnTimeout") {
-                capped = true;
-            }
-            turn.cancel();
-            turn.wait().await
-        } else {
-            loop {
-                tokio::select! { biased;
-                    result = turn.wait() => break result,
-                    changed = cancel_rx.changed(), if !*cancel_rx.borrow() => {
-                        if changed.is_ok() && *cancel_rx.borrow() {
-                            if active.control.cancel_reason().as_deref() == Some("turnTimeout") {
-                                capped = true;
-                            }
-                            turn.cancel();
-                            break turn.wait().await;
+        // Dispatch sees the same stop signal even while this task is checking authority.
+        let result = loop {
+            tokio::select! { biased;
+                result = turn.wait() => break result,
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    #[cfg(test)]
+                    {
+                        let hook = self
+                            .harness_cap_poll_hook
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .take();
+                        if let Some(hook) = hook {
+                            let (release, wait) = tokio::sync::oneshot::channel();
+                            let _ = hook.send(release);
+                            let _ = wait.await;
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                        #[cfg(test)]
-                        {
-                            let hook = self
-                                .harness_cap_poll_hook
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .take();
-                            if let Some(hook) = hook {
-                                let (release, wait) = tokio::sync::oneshot::channel();
-                                let _ = hook.send(release);
-                                let _ = wait.await;
+                    match self.check_turn_cap_blocking(active).await {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            if self.observed_at_cap_blocking(active, &recorder.id).await
+                            {
+                                turn.mark_observation_sleep();
                             }
+                            self.revoke_admitted_turn(active);
+                            capped = true;
                         }
-                        match self.check_turn_cap_blocking(active).await {
-                            Ok(false) => continue,
-                            Ok(true) => {
-                                if self.observed_at_cap_blocking(active, &recorder.id).await
-                                {
-                                    turn.mark_observation_sleep();
-                                }
-                                self.revoke_admitted_turn(active);
-                                capped = true;
-                            }
-                            Err(_) if turn.deadline_revoked() => continue,
-                            Err(err) if err.is_unavailable() => {
-                                eprintln!(
-                                    "[turn] {} authority poll temporarily unavailable: {}",
-                                    key,
-                                    err.into_message()
-                                );
-                                continue;
-                            }
-                            Err(_) => invalidated = true,
+                        Err(_) if turn.deadline_revoked() => continue,
+                        Err(err) if err.is_unavailable() => {
+                            eprintln!(
+                                "[turn] {} authority poll temporarily unavailable: {}",
+                                key,
+                                err.into_message()
+                            );
+                            continue;
                         }
-                        turn.cancel();
-                        break turn.wait().await;
+                        Err(_) => invalidated = true,
                     }
+                    turn.cancel();
+                    break turn.wait().await;
                 }
             }
         };
 
         let mut status = turn.status();
+        if matches!(status, Status::Cancelled)
+            && active.control.cancel_reason().as_deref() == Some("turnTimeout")
+        {
+            capped = true;
+        }
         if !capped
             && active.reserved2_budget.is_some()
             && (matches!(status, Status::ObservationSleep)
@@ -3134,6 +3127,9 @@ impl TurnEngine {
                 }
             }
         }
+        if let Err(reason) = active.media_remaining() {
+            return self.finish_media_stop(active, "harness", recorder.id, reason);
+        }
 
         let sent_tool_reply = turn.sent_tool_reply();
         if active.mode == Mode::Mimic {
@@ -3245,7 +3241,7 @@ impl TurnEngine {
             .unwrap_or_else(|p| p.into_inner())
             .push((active.key.clone(), prompt.to_string()));
         if !active.control.is_cancelled() {
-            if let Some(ack) = active.ack.take() {
+            if let Some(ack) = active.ack.take().filter(|_| active.media_remaining().is_ok()) {
                 let report = self.send_chat_text(active, "ack", &ack).await;
                 if report.unknown {
                     let detail = "ack delivery is unverified".to_string();
@@ -3258,29 +3254,25 @@ impl TurnEngine {
                     );
                 }
                 if let Some(error) = report.error {
-                    let detail = format!("ack send failed: {error}");
-                    self.finish_turn(active, "failed", &detail);
-                    return TurnOutcome::bridge_failure(
-                        "scripted",
-                        Some(recorder.id),
-                        Some(active.turn_token.clone()),
-                        false,
-                        detail,
-                    );
+                    return self.finish_ack_error(active, "scripted", recorder.id, error, report.guard_failure);
                 }
             }
-            if let Some(tx_slot) = &turn.started_tx {
-                if let Some(tx) = tx_slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                    let _ = tx.send(());
+            if let Err(reason) = active.media_remaining() {
+                return self.finish_media_stop(active, "scripted", recorder.id, reason);
+            }
+            if !active.control.is_cancelled() {
+                if let Some(tx_slot) = &turn.started_tx {
+                    if let Some(tx) = tx_slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                        let _ = tx.send(());
+                    }
                 }
             }
         }
 
         let mut cancel_rx = active.control.subscribe_cancel();
         let mut invalidated = false;
-        let mut capped = *cancel_rx.borrow()
-            && active.control.cancel_reason().as_deref() == Some("turnTimeout");
-        let mut cancelled_externally = *cancel_rx.borrow() && !capped;
+        let mut capped = false;
+        let mut cancelled_externally = false;
         let work = async {
             if !turn.delay.is_zero() {
                 tokio::time::sleep(turn.delay).await;
@@ -3291,46 +3283,45 @@ impl TurnEngine {
         };
         tokio::pin!(work);
         let started = std::time::Instant::now();
-        if !cancelled_externally {
-            loop {
-                tokio::select! { biased;
-                    _ = &mut work => break,
-                    changed = cancel_rx.changed(), if !*cancel_rx.borrow() => {
-                        if changed.is_ok() && *cancel_rx.borrow() {
-                            if active.control.cancel_reason().as_deref() == Some("turnTimeout") {
-                                capped = true;
-                            } else {
-                                cancelled_externally = true;
-                            }
+        loop {
+            if let Err(reason) = active.media_remaining() {
+                return self.finish_media_stop(active, "scripted", recorder.id, reason);
+            }
+            tokio::select! { biased;
+                _ = async { drop(cancel_rx.wait_for(|stop| *stop).await) } => {
+                    capped = active.control.cancel_reason().as_deref() == Some("turnTimeout");
+                    cancelled_externally = !capped;
+                    break;
+                }
+                _ = &mut work => break,
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                    match self.check_turn_cap_blocking(active).await {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            self.revoke_admitted_turn(active);
+                            capped = true;
                             break;
                         }
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(25)) => {
-                        match self.check_turn_cap_blocking(active).await {
-                            Ok(false) => continue,
-                            Ok(true) => {
-                                self.revoke_admitted_turn(active);
-                                capped = true;
-                                break;
-                            }
-                            Err(err) if err.is_unavailable() => {
-                                eprintln!(
-                                    "[turn] {} scripted authority poll temporarily unavailable: {}",
-                                    active.key,
-                                    err.into_message()
-                                );
-                                continue;
-                            }
-                            Err(_) => {
-                                invalidated = true;
-                                break;
-                            }
+                        Err(err) if err.is_unavailable() => {
+                            eprintln!(
+                                "[turn] {} scripted authority poll temporarily unavailable: {}",
+                                active.key,
+                                err.into_message()
+                            );
+                            continue;
+                        }
+                        Err(_) => {
+                            invalidated = true;
+                            break;
                         }
                     }
                 }
             }
         }
 
+        if let Err(reason) = active.media_remaining() {
+            return self.finish_media_stop(active, "scripted", recorder.id, reason);
+        }
         let count = turn.route_failures.len();
         let is_fail = !capped && !invalidated && !cancelled_externally
             && matches!(&turn.result, ScriptResult::ModelFailure { .. });
@@ -4876,13 +4867,27 @@ mod tests {
     #[tokio::test]
     async fn media_deadline_stop_during_ack_keeps_its_receipt_without_sending_the_answer() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for (rejected, provider_failed) in [(false, false), (true, false), (false, true)] {
+        for (scripted, rejected, provider_failed) in [
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, false, false),
+            (true, true, false),
+        ] {
             let (fix, model, gateway) = media_peers().await;
             let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
+            let engine = if scripted {
+                engine.with_scripted(Script::sequence(vec![ScriptTurn::answering("response withheld")]))
+            } else {
+                engine
+            };
             let control = TurnControl::default_harness();
             let turn = engine.run(media_request(&fix, &control));
             let peers = async {
                 let serve_model = async {
+                    if scripted {
+                        return;
+                    }
                     let (mut stream, _) = model.accept().await.unwrap();
                     let mut buf = vec![0u8; 65536];
                     assert!(stream.read(&mut buf).await.unwrap() > 0);
@@ -4902,14 +4907,16 @@ mod tests {
                     let (mut ack, _) = gateway.accept().await.unwrap();
                     let mut buf = [0u8; 8192];
                     assert!(ack.read(&mut buf).await.unwrap() > 0);
-                    let id = fix.turns()[0].id.clone();
-                    let reader = crate::harness::Harness::open(&fix.context).unwrap();
-                    loop {
-                        match reader.status(&id).unwrap() {
-                            Some(crate::harness::Status::Completed(_)) if !provider_failed => break,
-                            Some(crate::harness::Status::Failed(_)) if provider_failed => break,
-                            Some(crate::harness::Status::Running) => tokio::time::sleep(Duration::from_millis(10)).await,
-                            state => panic!("expected completed assistant before Stop: {state:?}"),
+                    if !scripted {
+                        let id = fix.turns()[0].id.clone();
+                        let reader = crate::harness::Harness::open(&fix.context).unwrap();
+                        loop {
+                            match reader.status(&id).unwrap() {
+                                Some(crate::harness::Status::Completed(_)) if !provider_failed => break,
+                                Some(crate::harness::Status::Failed(_)) if provider_failed => break,
+                                Some(crate::harness::Status::Running) => tokio::time::sleep(Duration::from_millis(10)).await,
+                                state => panic!("expected completed assistant before Stop: {state:?}"),
+                            }
                         }
                     }
                     control.cancel("stop");
@@ -4936,10 +4943,12 @@ mod tests {
                     result = &mut turn => result,
                 }
             }).await.unwrap();
-            let records = crate::send_outbox::read_records(&fix.context).unwrap();
+            let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+            let records = crate::send_outbox::read_records(&reopened).unwrap();
             assert_eq!(records.len(), 3);
             assert_eq!(records[0]["purpose"], "ack");
             assert_eq!(records[1]["k"], "attempt");
+            assert_eq!(records[0]["k"], "intent");
             if rejected {
                 assert_eq!(records[2]["k"], "not_committed");
                 assert!(matches!(outcome.disposition, TurnDisposition::Failed { .. }), "{outcome:?}");
@@ -4950,7 +4959,15 @@ mod tests {
                 assert_eq!(records[2]["k"], "confirmed");
                 assert!(matches!(outcome.disposition, TurnDisposition::Cancelled { .. }), "{outcome:?}");
             }
-            assert!(!crate::social_state::holds_token(&fix.context, "group:42", &control.admitted_token("")).unwrap());
+            let id = outcome.turn_id.as_deref().expect("turn id");
+            let row = crate::turn_ledger::read_turn(&reopened, id).unwrap().expect("turn row");
+            let expected = if rejected || provider_failed {
+                crate::turn_ledger::State::Failed
+            } else {
+                crate::turn_ledger::State::Cancelled
+            };
+            assert_eq!(row.state, expected, "scripted={scripted} rejected={rejected} provider_failed={provider_failed}: {outcome:?}");
+            assert!(!crate::social_state::holds_token(&reopened, "group:42", &control.admitted_token("")).unwrap());
         }
     }
 
@@ -5053,6 +5070,99 @@ mod tests {
             }
             assert!(script.seen().is_empty());
             assert!(fix.turns().is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn t702_scripted_cancel_racing_release_is_durable_and_does_not_leak() {
+        use crate::turn_ledger::State;
+        let (fix, _model, gateway) = media_peers().await;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let script = Script::sequence(vec![
+            ScriptTurn {
+                started_tx: Some(Arc::new(Mutex::new(Some(started_tx)))),
+                release_rx: Some(release.clone()),
+                ..ScriptTurn::answering("must-not-deliver")
+            },
+            ScriptTurn::default(),
+        ]);
+        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap().with_scripted(script);
+        let request = |control, seq| TurnRequest {
+            key: "group:42".into(), reason: "chat".into(),
+            inbound: vec![format!("group:42|message:{seq}")], prompt_refs: vec![], cfg: fix.cfg(), control,
+            payload: TurnPayload::Chat {
+                prompt: "hello".into(), mode: Mode::ChatOnly, media: vec![], ack: None, before_turn: None,
+            },
+        };
+        let control = TurnControl::default_harness();
+        let first = engine.run(request(control.clone(), 1));
+        tokio::pin!(first);
+        tokio::select! {
+            result = &mut first => panic!("turn ended before release: {result:?}"),
+            ready = tokio::time::timeout(Duration::from_secs(5), started_rx) => ready.unwrap().unwrap(),
+        }
+        // Both futures are ready on the next poll. No terminal result was committed.
+        control.cancel("superseded");
+        release.notify_one();
+        let outcome = tokio::select! {
+            biased;
+            _ = gateway.accept() => panic!("sent a reply after cancellation"),
+            result = tokio::time::timeout(Duration::from_secs(5), &mut first) => result.unwrap(),
+        };
+        assert!(matches!(outcome.disposition, TurnDisposition::Cancelled { .. }), "{outcome:?}");
+        let fresh = TurnControl::default_harness();
+        let replacement = engine.run(request(fresh.clone(), 2)).await;
+        assert!(matches!(replacement.disposition, TurnDisposition::Completed { .. }), "{replacement:?}");
+        fresh.cancel("too late");
+        let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+        for (id, expected) in [(outcome.turn_id.unwrap(), State::Cancelled), (replacement.turn_id.unwrap(), State::Completed)] {
+            assert_eq!(crate::turn_ledger::read_turn(&reopened, &id).unwrap().unwrap().state, expected);
+        }
+        assert!(crate::send_outbox::read_records(&reopened).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn t702_lost_ack_pauses_bridge_and_keeps_unconfirmed_ack_on_script_and_harness() {
+        use crate::onebot::{MemoryOneBot, MemoryReply};
+
+        for scripted in [false, true] {
+            let (fix, _model, _) = media_peers().await;
+            let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
+            let mut engine = if scripted {
+                engine.with_scripted(Script::sequence(vec![ScriptTurn::answering(
+                    "answer must not be sent",
+                )]))
+            } else {
+                engine
+            };
+            let peer = MemoryOneBot::new();
+            peer.set_default_reply("send_group_msg", MemoryReply::Unknown("ack response lost".into()));
+            peer.set_default_reply("get_group_msg_history", MemoryReply::Ok(json!({"messages": []})));
+            engine.ob = OneBot::in_memory(peer.clone());
+            let outcome = tokio::time::timeout(Duration::from_secs(12),
+                engine.run(media_request(&fix, &TurnControl::default_harness())))
+                .await.expect("timed out waiting for paused turn");
+
+            assert!(
+                matches!(
+                    outcome.disposition,
+                    TurnDisposition::Paused { ref reason, .. } if reason == "send-unresolved"
+                ),
+                "scripted={scripted}: {outcome:?}"
+            );
+
+            let calls = peer.calls();
+            assert_eq!(calls.iter().filter(|call| call.action == "send_group_msg").count(), 1);
+            assert!(calls.iter().any(|call| call.action == "get_group_msg_history"));
+            let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+            let row = crate::turn_ledger::read_turn(&reopened, outcome.turn_id.as_deref().unwrap()).unwrap().unwrap();
+            assert_eq!(row.state, crate::turn_ledger::State::Paused);
+            assert_eq!(row.pause_reason, "send-unresolved");
+            let records = crate::send_outbox::read_records(&reopened).unwrap();
+            let kinds = records.iter().map(|row| row["k"].as_str().unwrap()).collect::<Vec<_>>();
+            assert_eq!(kinds, ["intent", "attempt", "unknown"], "scripted={scripted}: {records:?}");
+            assert_eq!(records[0]["purpose"], "ack");
         }
     }
 
