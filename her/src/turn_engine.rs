@@ -8,6 +8,7 @@
 //! Adapters: the harness (`Adapter::Harness`, `harness.rs`) and, in tests, the scripted adapter
 //! (`Script`).
 
+use crate::chat::JobCheck;
 use crate::config::Mode;
 use crate::conversation_state::ConversationState;
 use crate::onebot::OneBot;
@@ -81,31 +82,23 @@ pub(crate) fn handover_summary(
         .filter(|_| record.engine.as_deref() == Some("harness") && record.epoch.as_deref() == Some(generation)))
 }
 
-/// Return a retirement diagnostic when config actively pins a conversation or default engine to a retired CLI backend.
-/// Dormant `"backends": {"default": "dsh" | "harness" | "", "list": [...], "mcpRustBridge": true}` returns `None`.
+/// Dormant legacy settings do not participate in engine selection.
 pub(crate) fn retired_cli_pin(cfg: &Value, conversation: &str) -> Option<String> {
-    if let Some(id) = cfg
-        .pointer("/backends/sessions")
+    fn diagnostic(value: &Value, field: &str) -> Option<String> {
+        let Some(id) = value.as_str() else {
+            return Some(format!("{field} must be a string engine id"));
+        };
+        let id = id.trim();
+        if matches!(id, "" | "dsh" | "harness") {
+            return None;
+        }
+        Some(format!("legacy CLI backend \"{id}\" is retired; remove {field} to run on Harness"))
+    }
+
+    cfg.pointer("/backends/sessions")
         .and_then(|sessions| sessions.get(conversation))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty() && !matches!(*id, "dsh" | "harness"))
-    {
-        return Some(format!(
-            "legacy CLI backend \"{id}\" is retired; remove backends.sessions[\"{conversation}\"] to run on Harness"
-        ));
-    }
-    if let Some(id) = cfg
-        .pointer("/backends/default")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty() && !matches!(*id, "dsh" | "harness"))
-    {
-        return Some(format!(
-            "legacy CLI backend \"{id}\" is retired; remove backends.default to run on Harness"
-        ));
-    }
-    None
+        .and_then(|pin| diagnostic(pin, &format!("backends.sessions[{conversation:?}]")))
+        .or_else(|| cfg.pointer("/backends/default").and_then(|pin| diagnostic(pin, "backends.default")))
 }
 
 /// The turn engine (`Harness`).
@@ -147,7 +140,6 @@ pub(crate) const UNSUPPORTED_MODE: &str =
     "harness supports chatonly, owner-private closed-agent and mimic modes only";
 
 pub(crate) const ADMISSION_CHANGED: &str = "turn engine changed before admission";
-pub(crate) const ADMISSION_DEFERRED_PREFIX: &str = "admission-deferred:";
 
 /// The adapter that runs one admitted turn.
 #[derive(Clone)]
@@ -518,7 +510,7 @@ impl TurnOutcome {
     }
 }
 
-pub(crate) type ChatCheck = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub(crate) type ChatCheck = Arc<dyn Fn() -> JobCheck + Send + Sync>;
 
 fn media_token_snapshot(context: &RuntimeContext, key: &str) -> Result<Option<String>, crate::conversation_state::Failure> {
     let doc = ConversationState::for_runtime(context).read_optional_document()?;
@@ -527,7 +519,7 @@ fn media_token_snapshot(context: &RuntimeContext, key: &str) -> Result<Option<St
 
 // Resets and grant changes may come from another process. Reuse the queue's epoch
 // check while an image is stuck, then check again at the admission boundary.
-async fn stale_during_preparation(check: Option<ChatCheck>) -> String {
+async fn stale_during_preparation(check: Option<ChatCheck>) -> JobCheck {
     let Some(check) = check else {
         return std::future::pending().await;
     };
@@ -535,9 +527,9 @@ async fn stale_during_preparation(check: Option<ChatCheck>) -> String {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let check = Arc::clone(&check);
         match tokio::task::spawn_blocking(move || check()).await {
-            Ok(Some(reason)) => return reason,
-            Ok(None) => {}
-            Err(_) => return format!("{ADMISSION_DEFERRED_PREFIX}会话检查未完成"),
+            Ok(JobCheck::Valid) => {}
+            Ok(check) => return check,
+            Err(_) => return JobCheck::Defer("会话检查未完成"),
         }
     }
 }
@@ -805,28 +797,38 @@ impl TurnEngine {
         );
     }
 
+    fn live_selection(&self, key: &str, mode: Mode) -> Result<(Engine, Value), AdmissionError> {
+        let cfg = self
+            .context
+            .load_config()
+            .map_err(|error| AdmissionError::Deferred(error.to_string()))?;
+        let engine =
+            Engine::selected(&self.context, &cfg, key, mode).map_err(AdmissionError::Bridge)?;
+        Ok((engine, cfg))
+    }
+
     async fn admit_turn_adapter(
         &self,
         key: &str,
         mode: Mode,
         control: &TurnControl,
-    ) -> Result<(Adapter, Option<TurnGates>, Option<Value>), String> {
-        let release = crate::release::turn_guard(&self.context).await?;
-        let gate = turn_gate(&self.context, key).await?;
+    ) -> Result<(Adapter, Option<TurnGates>, Option<Value>), AdmissionError> {
+        let release = crate::release::turn_guard(&self.context)
+            .await
+            .map_err(AdmissionError::Bridge)?;
+        let gate = turn_gate(&self.context, key)
+            .await
+            .map_err(AdmissionError::Bridge)?;
         if control.route() == TurnRoute::ExpiredBeforeAdmission {
-            return Err(RESERVED2_CAP_BEFORE_ADMISSION.into());
+            return Err(AdmissionError::Expired);
         }
         let gates = (release, gate);
+        let (engine, cfg) = self.live_selection(key, mode)?;
+        let simulation = mode == Mode::Mimic;
         #[cfg(test)]
         if let Some(script) = &self.scripted {
             return Ok((Adapter::Scripted(script.clone()), Some(gates), None));
         }
-        let cfg = self
-            .context
-            .load_config()
-            .map_err(|error| error.to_string())?;
-        let engine = Engine::selected(&self.context, &cfg, key, mode)?;
-        let simulation = mode == Mode::Mimic;
         Ok((
             Adapter::for_engine(engine),
             Some(gates),
@@ -926,20 +928,12 @@ impl TurnEngine {
                 active.dispatch_wake.as_ref(),
                 active.recorder.is_none(),
             );
-            return TurnOutcome {
-                disposition: TurnDisposition::ExpiredBeforeAdmission,
-                adapter: "harness",
-                turn_id: None,
-                admitted_token: None,
-                end_kind: None,
-            };
+            return AdmissionError::Expired.into_outcome("harness");
         }
 
         let (adapter, _gates, admitted_cfg) = match admission {
             Ok(ok) => ok,
-            Err(error) => {
-                return TurnOutcome::bridge_failure("harness", None, None, true, error);
-            }
+            Err(error) => return error.into_outcome("harness"),
         };
         let _admitted_cfg = admitted_cfg.as_ref().unwrap_or(cfg);
         active.control.set_route(TurnRoute::Harness);
@@ -979,13 +973,7 @@ impl TurnEngine {
                         active.dispatch_wake.as_ref(),
                         true,
                     );
-                    return TurnOutcome {
-                        disposition: TurnDisposition::ExpiredBeforeAdmission,
-                        adapter: adapter_id,
-                        turn_id: None,
-                        admitted_token: None,
-                        end_kind: None,
-                    };
+                    return AdmissionError::Expired.into_outcome(adapter_id);
                 }
                 return TurnOutcome {
                     disposition: TurnDisposition::Held { blocking_turn },
@@ -1021,13 +1009,7 @@ impl TurnEngine {
                         active.dispatch_wake.as_ref(),
                         true,
                     );
-                    return TurnOutcome {
-                        disposition: TurnDisposition::ExpiredBeforeAdmission,
-                        adapter: adapter_id,
-                        turn_id: None,
-                        admitted_token: None,
-                        end_kind: None,
-                    };
+                    return AdmissionError::Expired.into_outcome(adapter_id);
                 }
                 return TurnOutcome::bridge_failure(adapter_id, None, None, true, error);
             }
@@ -1215,13 +1197,16 @@ impl TurnEngine {
             active.media_generation = Some(original.clone());
             let grant = before_turn.take();
             before_turn = Some(Arc::new(move || {
-                if let Some(reason) = grant.as_ref().and_then(|check| check()) {
-                    return Some(reason);
+                if let Some(check) = grant.as_ref() {
+                    match check() {
+                        JobCheck::Valid => {}
+                        reason => return reason,
+                    }
                 }
                 match media_token_snapshot(&context, &key) {
-                    Ok(token) if token == original => None,
-                    Ok(_) => Some("会话令牌已变化，丢弃旧附件".into()),
-                    Err(_) => Some(format!("{ADMISSION_DEFERRED_PREFIX}会话检查未完成")),
+                    Ok(token) if token == original => JobCheck::Valid,
+                    Ok(_) => JobCheck::Stale("会话令牌已变化，丢弃旧附件"),
+                    Err(_) => JobCheck::Defer("会话检查未完成"),
                 }
             }));
             let mut stop = active.control.subscribe_cancel();
@@ -1241,12 +1226,12 @@ impl TurnEngine {
         };
         let (adapter, _gates, _) = match admitted {
             Ok(ok) => ok,
-            Err(error) => {
-                return TurnOutcome::bridge_failure("harness", None, None, true, error);
-            }
+            Err(error) => return error.into_outcome("harness"),
         };
         let adapter_id = adapter.id();
-        let mut stale = active.chat_deadline.and_then(|_| before_turn.as_ref().and_then(|check| check()));
+        let mut stale = active.chat_deadline
+            .and_then(|_| before_turn.as_ref().map(|check| check()))
+            .filter(|check| *check != JobCheck::Valid);
         if let Some(end) = active.chat_deadline.filter(|_| stale.is_none() && !already_prepared) {
             if let Err(reason) = active.media_remaining() {
                 return TurnOutcome::cancelled(adapter_id, None, None, reason);
@@ -1275,20 +1260,22 @@ impl TurnEngine {
                 return TurnOutcome::cancelled(adapter_id, None, None, reason);
             }
         }
-        if let Some(reason) = stale.or_else(|| before_turn.and_then(|check| check())) {
-            let attribution = if reason == ADMISSION_CHANGED {
-                FailureAttribution::AdmissionChanged
-            } else if let Some(msg) = reason.strip_prefix(ADMISSION_DEFERRED_PREFIX) {
-                FailureAttribution::AdmissionDeferred(msg.to_string())
-            } else if active.chat_deadline.is_some() && crate::pipeline::is_cancellation_error(&reason) {
-                return TurnOutcome::cancelled(adapter_id, None, None, reason);
-            } else {
-                FailureAttribution::BridgeFailure { message: reason }
-            };
-            return TurnOutcome::admission_failed(adapter_id, attribution);
+        match stale.or_else(|| before_turn.map(|check| check())) {
+            Some(JobCheck::Stale(reason)) => {
+                return TurnOutcome::cancelled(adapter_id, None, None, reason.into());
+            }
+            Some(JobCheck::Defer(reason)) => {
+                return TurnOutcome::admission_failed(adapter_id, FailureAttribution::AdmissionDeferred(reason.into()));
+            }
+            Some(JobCheck::Valid) | None => {}
         }
         if let Err(reason) = active.media_remaining() {
             return TurnOutcome::cancelled(adapter_id, None, None, reason);
+        }
+        if active.chat_deadline.is_some() {
+            if let Err(error) = self.live_selection(&active.key, mode) {
+                return error.into_outcome(adapter_id);
+            }
         }
         let token = match self.begin_ledger_turn(active, adapter_id, false, inbound, None) {
             Ok(t) => t,
@@ -3660,7 +3647,29 @@ impl TurnEngine {
     }
 }
 
-const RESERVED2_CAP_BEFORE_ADMISSION: &str = "mimic wake reached turnTimeout before admission";
+enum AdmissionError {
+    Expired,
+    Deferred(String),
+    Bridge(String),
+}
+
+impl AdmissionError {
+    fn into_outcome(self, adapter: &'static str) -> TurnOutcome {
+        match self {
+            Self::Expired => TurnOutcome {
+                disposition: TurnDisposition::ExpiredBeforeAdmission,
+                adapter,
+                turn_id: None,
+                admitted_token: None,
+                end_kind: None,
+            },
+            Self::Deferred(reason) => TurnOutcome::admission_failed(
+                adapter, FailureAttribution::AdmissionDeferred(reason),
+            ),
+            Self::Bridge(message) => TurnOutcome::bridge_failure(adapter, None, None, true, message),
+        }
+    }
+}
 
 enum LedgerAdmissionError {
     Failed(String),
@@ -4526,6 +4535,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admission_job_check_rejects_stale_or_unreadable_before_and_after_media() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for mode in [Mode::ChatOnly, Mode::ClosedAgent, Mode::Mimic] {
+            for checks in [1, 2] {
+                for defer in [false, true] {
+                    let (fix, _model, _gateway) = media_peers().await;
+                    let script = Script::answering("must not run");
+                    let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap().with_scripted(script.clone());
+                    let mut request = media_request(&fix, &TurnControl::default_harness());
+                    let TurnPayload::Chat { mode: request_mode, before_turn, .. } = &mut request.payload else {
+                        unreachable!()
+                    };
+                    *request_mode = mode;
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let check_calls = calls.clone();
+                    *before_turn = Some(Arc::new(move || {
+                        if check_calls.fetch_add(1, Ordering::SeqCst) + 1 < checks {
+                            JobCheck::Valid
+                        } else if defer {
+                            JobCheck::Defer("permission denied")
+                        } else {
+                            JobCheck::Stale("admission-deferred:temporary read failure")
+                        }
+                    }));
+                    let outcome = engine.run(request).await;
+                    if defer {
+                        assert!(matches!(&outcome.disposition, TurnDisposition::Failed {
+                            attribution: FailureAttribution::AdmissionDeferred(_), unsubmitted: true, ..
+                        }), "{mode} {checks}: {outcome:?}");
+                    } else {
+                        assert!(matches!(&outcome.disposition, TurnDisposition::Cancelled { .. }),
+                            "{mode} {checks}: {outcome:?}");
+                    }
+                    assert_eq!(calls.load(Ordering::SeqCst), checks);
+                    assert!(script.seen().is_empty());
+                    assert!(fix.refusals().is_empty());
+                    assert!(fix.turns().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn admission_invalid_active_engine_selection_is_a_local_error() {
+        for bad in [Value::Null, json!(true), json!(7), json!(["dsh"]), json!({"invalid":"not-for-display"})] {
+            for (cfg, field) in [
+                (json!({"backends":{"sessions":{"group:42":bad}}}), "backends.sessions"),
+                (json!({"backends":{"default":bad}}), "backends.default"),
+            ] {
+                let message = retired_cli_pin(&cfg, "group:42").expect("malformed active pin must fail");
+                assert!(message.contains(field) && !message.contains("not-for-display"), "{message}");
+            }
+        }
+        let other = json!({"backends":{"sessions":{"group:43":false}, "default":"harness"}});
+        assert_eq!(retired_cli_pin(&other, "group:42"), None);
+    }
+
+    #[tokio::test]
+    async fn admission_rechecks_live_engine_and_config_before_dispatch() {
+        for late in [false, true] {
+            for invalid_pin in [false, true] {
+                let (fix, _model, _gateway) = media_peers().await;
+                let script = Script::answering("must not run");
+                let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap().with_scripted(script.clone());
+                let mut request = media_request(&fix, &TurnControl::default_harness());
+                let mut cfg = fix.cfg();
+                cfg["backends"] = json!({"sessions":{"group:42":"legacy"}});
+                let bytes = if invalid_pin { cfg.to_string() } else { "{broken".into() };
+                let path = fix.root.join("config/config.json");
+                if late {
+                    let TurnPayload::Chat { before_turn, .. } = &mut request.payload else {
+                        unreachable!()
+                    };
+                    *before_turn = Some(Arc::new(move || {
+                        std::fs::write(&path, &bytes).unwrap();
+                        JobCheck::Valid
+                    }));
+                } else {
+                    std::fs::write(path, bytes).unwrap();
+                }
+                let outcome = engine.run(request).await;
+                let TurnDisposition::Failed { attribution, unsubmitted: true, .. } = &outcome.disposition else {
+                    panic!("admission unexpectedly succeeded: {outcome:?}");
+                };
+                if invalid_pin {
+                    assert!(matches!(attribution, FailureAttribution::BridgeFailure { .. }), "{outcome:?}");
+                } else {
+                    assert!(matches!(attribution, FailureAttribution::AdmissionDeferred(_)), "{outcome:?}");
+                }
+                assert!(script.seen().is_empty());
+                assert!(fix.refusals().is_empty());
+                assert!(fix.turns().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn media_deadline_guard_rechecks_each_purpose_after_durable_attempt() {
         for (purpose, action) in [
             ("failure", "live"), ("failure", "stop"), ("failure", "rotate"), ("failure", "expired"),
@@ -4696,8 +4802,11 @@ mod tests {
             let check = unavailable.clone();
             let TurnPayload::Chat { before_turn, .. } = &mut first.payload else { unreachable!() };
             *before_turn = Some(Arc::new(move || {
-                check.load(std::sync::atomic::Ordering::Acquire)
-                    .then(|| format!("{ADMISSION_DEFERRED_PREFIX}temporary fixture read"))
+                if check.load(std::sync::atomic::Ordering::Acquire) {
+                    JobCheck::Defer("temporary fixture read")
+                } else {
+                    JobCheck::Valid
+                }
             }));
             let attempt = engine.run(first);
             tokio::pin!(attempt);
