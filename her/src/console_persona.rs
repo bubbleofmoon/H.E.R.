@@ -91,7 +91,7 @@ pub fn route(
             crate::persona_suggestions::recover_automatic(context, &b, &authority)
         }),
         ("POST", "/api/personas/auto-rules") => object().and_then(|b| {
-            caller.with_authority(|a| crate::persona_suggestions::update_auto_rules(context, &b, a))
+            crate::persona_suggestions::update_auto_rules(context, &b, &authority)
         }),
         ("GET", "/api/personas/wake-words") => crate::wake_words::view(context, query.get("conversation").map(String::as_str).unwrap_or("")),
         ("POST", "/api/personas/wake-words/undo") => object().and_then(|b| {

@@ -286,6 +286,17 @@ it('recovers the exact automatic decision once and offers Undo only on a verifie
   expect(limit).toHaveValue(8);
 });
 
+it('distinguishes a recovered failed evaluation from an owner Undo', async () => {
+  const { list, recover } = await mount([interrupted]);
+  recover.mockResolvedValueOnce(Response.json({ ok: true, id: 's1', status: 'reverted' }));
+  const after = { ...interrupted, status: 'reverted', resolvedBy: 'faithfulness', recoveryId: undefined };
+  list.mockResolvedValueOnce(Response.json({ ok: true, suggestions: [after], personas: [persona] }));
+  fireEvent.click(screen.getByRole('button', { name: '核对自动应用' }));
+  fireEvent.click(screen.getByRole('button', { name: '确认核对' }));
+  expect(await screen.findByText(/校验未通过，候选版本未启用/)).toBeVisible();
+  expect(screen.queryByRole('button', { name: '撤销' })).not.toBeInTheDocument();
+});
+
 it('withholds automatic Undo after recovery when the new list is unreadable', async () => {
   const { list } = await mount([interrupted]);
   list.mockRejectedValueOnce(new Error('offline'));

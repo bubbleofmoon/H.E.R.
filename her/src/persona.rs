@@ -1248,38 +1248,16 @@ pub(crate) fn update_auto_rules(
     })
 }
 
-/// Appends a candidate version built on top of `expected_base_version` with `source` (`"auto"` or
-/// `"manual-suggestion"`). When `auto_activate` is false, `activeVersion` remains untouched until
-/// faithfulness verification completes.
-pub(crate) fn create_candidate_version(
-    context: &RuntimeContext,
-    persona_id: &str,
-    expected_base_version: u64,
-    patched_fields: &Value,
-    source: &str,
-    auto_activate: bool,
-    authority: Authority<'_>,
-) -> Result<(u64, Value), Failure> {
-    mutate(context, authority, |doc| {
-        append_candidate(
-            doc,
-            persona_id,
-            expected_base_version,
-            patched_fields,
-            source,
-            auto_activate,
-        )
-    })
-}
-
+/// Keep a failed evaluation as an inspectable, inactive candidate in the
+/// same atomic library replacement as its receipt. Never activate it first.
 pub(crate) fn append_candidate(
     doc: &mut Value,
     persona_id: &str,
     expected_base_version: u64,
     patched_fields: &Value,
     source: &str,
-    auto_activate: bool,
-) -> Result<(u64, Value), Failure> {
+    failure: Option<&str>,
+) -> Result<u64, Failure> {
     let found = persona(doc, persona_id)?;
     let current_active =
         active(found).ok_or_else(|| fail(409, "persona has no approved active version"))?;
@@ -1297,7 +1275,10 @@ pub(crate) fn append_candidate(
     if name_taken(doc, next["name"].as_str().unwrap_or(""), Some(persona_id)) {
         return Err(fail(409, "persona name already exists"));
     }
-    if auto_activate {
+    if let Some(reason) = failure {
+        next["faithfulnessFailed"] = json!(true);
+        next["revertReason"] = json!(reason);
+    } else {
         next["approved"] = json!(true);
         next["approvedAt"] = json!(now());
         next["previousActiveVersion"] = json!(expected_base_version);
@@ -1305,39 +1286,14 @@ pub(crate) fn append_candidate(
     let entry = doc["personas"]
         .get_mut(persona_id)
         .ok_or_else(|| fail(404, "persona not found"))?;
-    if auto_activate {
+    if failure.is_none() {
         select_version(entry, next_num);
     }
-    match entry["versions"].as_array_mut() {
-        Some(list) => list.push(next.clone()),
-        None => entry["versions"] = json!([next.clone()]),
-    }
+    entry["versions"].as_array_mut()
+        .ok_or_else(|| fail(503, "persona versions are unavailable"))?
+        .push(next);
     prune(entry);
-    Ok((next_num, next))
-}
-
-/// Failed candidates remain inspectable and never take over a subsequent owner choice.
-pub(crate) fn reject_auto_candidate(
-    context: &RuntimeContext, persona_id: &str, candidate_version: u64,
-    expected_base_version: u64, reason: &str, authority: Authority<'_>,
-) -> Result<u64, Failure> {
-    mutate(context, authority, |doc| {
-        let entry = doc["personas"].get_mut(persona_id).ok_or_else(|| fail(404, "persona not found"))?;
-        if entry["activeVersion"].as_u64() != Some(expected_base_version) {
-            return Err(fail(409, "persona active version changed concurrently"));
-        }
-        let candidate = entry["versions"].as_array_mut()
-            .and_then(|list| list.iter_mut().find(|v| v["version"].as_u64() == Some(candidate_version)))
-            .ok_or_else(|| fail(404, "version not found"))?;
-        if candidate["approved"] == true {
-            return Err(fail(409, "candidate already approved"));
-        }
-        candidate["approved"] = json!(false);
-        candidate["approvedAt"] = Value::Null;
-        candidate["faithfulnessFailed"] = json!(true);
-        candidate["revertReason"] = json!(reason);
-        Ok(expected_base_version)
-    })
+    Ok(next_num)
 }
 
 /// A choice, including choosing the same version again, ends the previous activation.

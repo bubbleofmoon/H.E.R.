@@ -34,37 +34,59 @@ pub(super) fn settle(
         .as_str()
         .ok_or_else(manual::retry)?;
     let previous = original["baseVersion"].as_u64().ok_or_else(manual::retry)?;
-    if original["status"] != "verifying" || original["mode"] != "auto" || !gate.passed {
+    if original["status"] != "verifying"
+        || original["mode"] != "auto"
+        || gate.passed != gate.summary.passed
+    {
         return Err(fail(
             409,
-            "automatic application requires a passed evaluation",
+            "automatic decision requires a current evaluation",
         ));
     }
+    let failure = (!gate.passed).then(|| {
+        gate.summary
+            .rejection_reason
+            .as_deref()
+            .unwrap_or("regression gate rejected candidate")
+    });
     let mut item = original.clone();
     item["proposedText"] = json!(gate.final_proposed_text);
     item["patch"] = gate.final_patch;
     let mut summary = crate::regression_gate::gate_summary_json(&gate.summary);
     item["gateSummary"] = summary.clone();
-    summary["stage"] = json!("auto");
+    summary["stage"] = json!(if gate.passed {
+        "auto"
+    } else {
+        "regression_gate"
+    });
     summary["checker"] = original["checkerDecision"].clone();
     summary["evaluatedProposal"] = json!(evolution_store::decision_digest(original)?);
     let ledger = ledger_entry_from_suggestion(
         context,
         &item,
-        LedgerStatus::Accepted,
+        if gate.passed {
+            LedgerStatus::Accepted
+        } else {
+            LedgerStatus::Reverted
+        },
         Some(previous),
         None,
         String::new(),
         Some(summary),
     );
     let mut store = ManualDecisions::open(context)?;
-    persona::with_library_writer(context, authority, |writer| {
-        let group_blocked = if conversation.starts_with("group:") {
+    let group_blocked = std::cell::Cell::new(false);
+    let permission = || {
+        let guard = authority()?;
+        if conversation.starts_with("group:") {
             let (cfg, _) = persona::authority_config_now(&context.without_read_retries())?;
-            crate::rules::no_group_rewrite_owner_or_persona_enabled(&cfg)
-        } else {
-            false
-        };
+            group_blocked.set(crate::rules::no_group_rewrite_owner_or_persona_enabled(
+                &cfg,
+            ));
+        }
+        Ok(guard)
+    };
+    persona::with_library_writer(context, &permission, |writer| {
         manual::recover(&mut store, writer, None)?;
         if persona::effective_id_in_doc(&writer.doc, conversation).as_deref() != Some(id)
             || writer.doc["personas"][id]["selectionId"] != original["evaluationSelection"]
@@ -92,10 +114,11 @@ pub(super) fn settle(
         let drift = persona::baseline_version_for_drift(&writer.doc["personas"][id], at - MONTH_MS)
             .map(|v| text_drift_ratio(&v, &gate.final_candidate))
             .unwrap_or(0.0);
-        let drift_blocked = rules["monthlyDriftPause"] != false && drift >= MONTHLY_DRIFT_CAP;
+        let drift_blocked =
+            gate.passed && rules["monthlyDriftPause"] != false && drift >= MONTHLY_DRIFT_CAP;
         let queued = store.commit(|tx| {
             manual::require_current(tx, original, &gate.summary)?;
-            let reason = if group_blocked {
+            let reason = if group_blocked.get() {
                 Some("group-rewrite-red-line")
             } else if drift_blocked {
                 Some("monthlyDrift")
@@ -148,27 +171,49 @@ pub(super) fn settle(
                 Ok(())
             },
             |doc, item, ledger| {
-                let token = crate::turn_ledger::mint_id("activation-");
-                let (version, _) =
-                    persona::append_candidate(doc, id, previous, &item["patch"], "auto", true)?;
-                persona::record_activation(&mut doc["personas"][id], &token, version, previous)?;
-                item["status"] = json!("applied");
-                item["resolvedBy"] = json!("regression_gate");
+                let version =
+                    persona::append_candidate(doc, id, previous, &item["patch"], "auto", failure)?;
                 item["resolvedAt"] = json!(at);
                 item["appliedVersion"] = json!(version);
                 item["previousActiveVersion"] = json!(previous);
-                item["applicationId"] = json!(token);
-                item["applicationOrigin"] = json!(if gate.summary.narrowed {
-                    "narrowed"
-                } else {
-                    "auto"
-                });
                 ledger.created_at_ms = Some(at);
-                ledger.version_after = Some(version);
-                ledger.observed_outcome = if gate.summary.narrowed {
-                    format!("auto-accepted after [iff] narrowing and activated as v{version}")
+                let token = if let Some(reason) = failure {
+                    let token = crate::turn_ledger::mint_id("failed-");
+                    item["status"] = json!("reverted");
+                    item["resolvedBy"] = json!("faithfulness");
+                    item["failureId"] = json!(token);
+                    item["faithfulnessReport"] = item["gateSummary"].clone();
+                    ledger.version_after = Some(previous);
+                    ledger.observed_outcome = format!(
+                        "regression gate refused inactive v{version}, kept v{previous}: {reason}"
+                    );
+                    let evidence = ledger.gate_summary.as_mut().ok_or_else(manual::retry)?;
+                    evidence["candidateVersion"] = json!(version);
+                    evidence["revertedTo"] = json!(previous);
+                    token
                 } else {
-                    format!("auto-accepted by regression gate and activated as v{version}")
+                    let token = crate::turn_ledger::mint_id("activation-");
+                    persona::record_activation(
+                        &mut doc["personas"][id],
+                        &token,
+                        version,
+                        previous,
+                    )?;
+                    item["status"] = json!("applied");
+                    item["resolvedBy"] = json!("regression_gate");
+                    item["applicationId"] = json!(token);
+                    item["applicationOrigin"] = json!(if gate.summary.narrowed {
+                        "narrowed"
+                    } else {
+                        "auto"
+                    });
+                    ledger.version_after = Some(version);
+                    ledger.observed_outcome = if gate.summary.narrowed {
+                        format!("auto-accepted after [iff] narrowing and activated as v{version}")
+                    } else {
+                        format!("auto-accepted by regression gate and activated as v{version}")
+                    };
+                    token
                 };
                 evolution_store::bind_decision(item, ledger)?;
                 Ok(token)
@@ -225,8 +270,9 @@ pub(crate) fn recover_automatic(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| fail(400, "recoveryId is required"))?;
     drop(authority()?);
-    let item =
-        find_persona_suggestion(context, id)?.ok_or_else(|| fail(404, "suggestion not found"))?;
+    let current = find_persona_suggestion(context, id);
+    drop(authority()?);
+    let item = current?.ok_or_else(|| fail(404, "suggestion not found"))?;
     if item["id"] != id || recovery_id(&item)?.as_deref() != Some(receipt) {
         return Err(fail(409, "suggestion evaluation changed"));
     }
@@ -282,6 +328,12 @@ pub(super) fn response(
     let id = item["id"].as_str().ok_or_else(manual::retry)?;
     if item["status"] != "applied" {
         drop(authority()?);
+        if item["status"] == "reverted" && item["resolvedBy"] == "faithfulness" {
+            return Ok(json!({
+                "ok":false, "approved":false, "status":"reverted", "id":id,
+                "revertedTo":item["previousActiveVersion"], "reason":"忠实度校验未通过，候选版本未启用"
+            }));
+        }
         let paused = matches!(
             item["queueReason"].as_str(),
             Some("monthlyDrift" | "weeklyLimit" | "auto-paused")

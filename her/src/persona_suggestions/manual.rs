@@ -146,6 +146,27 @@ fn recover_tx(tx: &Transaction<'_>, writer: &LibraryWriter<'_>) -> Result<Option
                 return Err(retry());
             }
         }
+        LedgerStatus::Reverted if row["status"] == "verifying" => {
+            let evidence = ledger.gate_summary.as_ref().ok_or_else(retry)?;
+            let base = row["baseVersion"].as_u64().ok_or_else(retry)?;
+            if decision["status"] != "reverted"
+                || decision["resolvedBy"] != "faithfulness"
+                || decision["failureId"] != claim.token
+                || decision["appliedVersion"]
+                    .as_u64()
+                    .is_none_or(|v| v <= base)
+                || ledger.version_before != Some(base)
+                || ledger.version_after != Some(base)
+                || evidence["passed"] != false
+                || evidence["evaluatedProposal"] != crate::evolution_store::decision_digest(&row)?
+                || evidence["revertedDecision"]
+                    != crate::evolution_store::decision_digest(decision)?
+                || evidence["candidateVersion"] != decision["appliedVersion"]
+                || evidence["revertedTo"] != row["baseVersion"]
+            {
+                return Err(retry());
+            }
+        }
         LedgerStatus::Reverted => {
             super::undo::verify_claim(tx, &row, decision, ledger, &claim.token)?;
         }
@@ -290,13 +311,13 @@ fn publish(
         ledger,
         |tx| require_current(tx, original, gate),
         |doc, item, ledger| {
-            let (version, _) = persona::append_candidate(
+            let version = persona::append_candidate(
                 doc,
                 &ledger.target_id,
                 base,
                 &item["patch"],
                 "manual-suggestion",
-                true,
+                None,
             )?;
             item["appliedVersion"] = json!(version);
             item["previousActiveVersion"] = json!(base);

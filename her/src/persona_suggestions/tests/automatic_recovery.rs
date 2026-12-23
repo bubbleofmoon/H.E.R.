@@ -534,3 +534,193 @@ fn automatic_recovery_logout_rejects_stale_browser_session_without_modifying_sug
         original
     );
 }
+
+#[test]
+fn failed_evaluator_cannot_append_a_candidate_after_owner_recovery() {
+    let (fix, id, _) = automatic_fixture("fail-stopped");
+    let ctx = &fix.context;
+    update_auto_rules(
+        ctx,
+        &json!({
+            "id":id, "editMode":"auto", "autoRules":{
+                "parts":["compact"], "perWeek":5, "monthlyDriftPause":false, "notify":false
+            }
+        }),
+        &open_authority,
+    )
+    .unwrap();
+    let before = persona::load(ctx).unwrap();
+    let path = fix.root.clone();
+    let _guard = EvalHookGuard;
+    crate::regression_gate::PERSONA_EVALUATE_TEST_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let other = RuntimeContext::from_root(&path).unwrap();
+            let row = find_persona_suggestion(&other, "ps1").unwrap().unwrap();
+            assert_eq!(row["status"], "verifying");
+            let receipt = crate::evolution_store::decision_digest(&row).unwrap();
+            assert_eq!(recover_request(&other, &receipt), 200);
+            let mut gate = failed_gate(&row);
+            gate.final_patch = row["patch"].clone();
+            Some(gate)
+        }));
+    });
+    let result = submit_from_tool(
+        ctx,
+        &ctx.load_config().unwrap(),
+        "private:8808",
+        &json!({
+            "part":"compact", "proposedText":"我是另一个客服账号。", "reason":"漂移测试",
+            "evidenceMessageIds":["m-priv-1"]
+        }),
+    );
+    let other = RuntimeContext::from_root(&fix.root).unwrap();
+    assert_eq!(
+        find_persona_suggestion(&other, "ps1").unwrap().unwrap()["status"],
+        "pending"
+    );
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        persona::load(&other).unwrap() == before,
+        "late failure wrote the library"
+    );
+    assert!(manual_outcomes(&other).is_empty());
+}
+
+#[test]
+fn full_tool_keeps_uncertain_automatic_publication_error_until_recovery() {
+    let (fix, _, args) = automatic_fixture("uncertain-tool");
+    let ctx = &fix.context;
+    let root = fix.root.clone();
+    let _guard = EvalHookGuard;
+    crate::regression_gate::PERSONA_EVALUATE_TEST_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let other = RuntimeContext::from_root(&root).unwrap();
+            let row = find_persona_suggestion(&other, "ps1").unwrap().unwrap();
+            let base =
+                persona::active_version_record(&persona::load(&other).unwrap(), "p1").unwrap();
+            let db = Connection::open(root.join("data/evolution.db")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER test_stop BEFORE UPDATE ON persona_suggestions
+                WHEN NEW.status='applied' BEGIN SELECT RAISE(ABORT,'test stop'); END;",
+            )
+            .unwrap();
+            let mut gate = passed_gate(&row);
+            gate.final_patch = row["patch"].clone();
+            gate.final_candidate = overlay_candidate(&base, &gate.final_patch);
+            Some(gate)
+        }));
+    });
+    let result = submit_from_tool_with_route(
+        ctx,
+        &ctx.load_config().unwrap(),
+        "private:8808",
+        &args,
+        None,
+        Some("synthetic-call"),
+        &open_authority,
+    );
+    assert_eq!(
+        find_persona_suggestion(ctx, "ps1").unwrap().unwrap()["status"],
+        "publishing"
+    );
+    assert_eq!(result.unwrap_err(), manual::retry().1);
+    let before = persona::load(ctx).unwrap();
+    let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+    db.execute_batch("DROP TRIGGER test_stop").unwrap();
+    assert_eq!(replay(&fix)["status"], "applied");
+    assert_eq!(persona::load(ctx).unwrap(), before);
+    assert_eq!(manual_outcomes(ctx).len(), 1);
+}
+
+#[test]
+fn recovery_revocation_hides_missing_and_stale_rows() {
+    let (fix, item, _) = setup("recover-revoked");
+    for id in ["ps1", "absent"] {
+        let admitted = std::cell::Cell::new(false);
+        let authority = || {
+            if admitted.replace(true) {
+                Err(fail(401, "logged out"))
+            } else {
+                Ok(None)
+            }
+        };
+        let result = recover_automatic(
+            &fix.context,
+            &json!({"id":id,"recoveryId":"stale"}),
+            &authority,
+        );
+        assert_eq!(result.unwrap_err().0, 401);
+        assert_eq!(
+            find_persona_suggestion(&fix.context, "ps1")
+                .unwrap()
+                .unwrap(),
+            item
+        );
+    }
+}
+
+fn failed_gate(item: &Value) -> crate::regression_gate::GateOutcome {
+    let mut gate = passed_gate(item);
+    gate.passed = false;
+    gate.summary.passed = false;
+    gate.summary.rejection_reason = Some("synthetic regression".to_owned());
+    gate
+}
+
+#[test]
+fn failed_evaluator_preserves_a_tightened_group_policy() {
+    let (fix, mut item, base) = setup("failed-group");
+    let ctx = &fix.context;
+    item["conversation"] = json!("group:420042");
+    mutate_persona_suggestions(ctx, |tx| save_suggestion_tx(tx, &item)).unwrap();
+    let before = persona::load(ctx).unwrap();
+    let result = automatic::settle(ctx, &item, &base, failed_gate(&item), &open_authority).unwrap();
+    assert_eq!(result["queueReason"], "group-rewrite-red-line");
+    assert_eq!(persona::load(ctx).unwrap(), before);
+    assert!(manual_outcomes(ctx).is_empty());
+}
+
+#[test]
+fn failed_evaluator_recovers_one_inactive_candidate_without_charging_a_weekly_slot() {
+    let (fix, item, base) = setup("failed-commit");
+    let ctx = &fix.context;
+    let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER test_stop BEFORE UPDATE ON persona_suggestions
+        WHEN NEW.status='reverted' BEGIN SELECT RAISE(ABORT,'test stop'); END;",
+    )
+    .unwrap();
+    let result = automatic::settle(ctx, &item, &base, failed_gate(&item), &open_authority);
+    assert_eq!(result.unwrap_err(), manual::retry());
+    let before = persona::load(ctx).unwrap();
+    assert_eq!(before["personas"]["p1"]["activeVersion"], 2);
+    let versions = before["personas"]["p1"]["versions"].as_array().unwrap();
+    let latest = versions.last().unwrap();
+    assert_eq!(latest["version"], 3);
+    assert_eq!(latest["approved"], false);
+    assert_eq!(latest["faithfulnessFailed"], true);
+    assert!(manual_outcomes(ctx).is_empty());
+    db.execute_batch("DROP TRIGGER test_stop").unwrap();
+    let other = RuntimeContext::from_root(&fix.root).unwrap();
+    let listed = list(&other, None, None).unwrap();
+    let receipt = listed["suggestions"][0]["recoveryId"].as_str().unwrap();
+    let response = recover_automatic(
+        &other,
+        &json!({"id":"ps1","recoveryId":receipt}),
+        &open_authority,
+    )
+    .unwrap();
+    assert_eq!(response["status"], "reverted");
+    assert_eq!(
+        list(&other, None, None).unwrap()["personas"][0]["weeklyUsed"],
+        0
+    );
+    assert_eq!(replay(&fix)["ok"], false);
+    assert_eq!(persona::load(&other).unwrap(), before);
+    let outcomes = manual_outcomes(&other);
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(
+        outcomes[0].status,
+        crate::evolution_ledger::LedgerStatus::Reverted
+    );
+}

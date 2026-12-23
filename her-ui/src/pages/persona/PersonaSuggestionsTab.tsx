@@ -329,7 +329,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
     const current = () => view === revision.current && session === getSessionRevision();
     openConfirm({
       title: '核对自动应用？',
-      description: `核对「${item.personaName}」的写入凭据。若尚未应用，将终止本次校验并转入人工审核。不会重复应用。`,
+      description: `核对「${item.personaName}」的写入凭据。若已有结果，将核实校验记录。若尚未写入，将终止本次校验并转入人工审核。不会重复应用。`,
       confirmLabel: '确认核对',
       onConfirm: async () => {
         if (publishing.current || !current()) return;
@@ -343,6 +343,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
             if (result.ok && result.id === item.id) {
               if (result.status === 'applied') message = '已核实自动应用。';
               if (result.status === 'pending') message = '已转入人工审核。';
+              if (result.status === 'reverted') message = '校验未通过，候选版本未启用。';
             }
           } catch (error) {
             message = error instanceof Error ? `核对未确认，${error.message}` : message;

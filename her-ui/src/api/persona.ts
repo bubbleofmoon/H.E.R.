@@ -147,7 +147,7 @@ export async function rejectPersonaSuggestion(
 }
 
 export async function recoverPersonaSuggestion(id: string, recoveryId: string) {
-  return apiRequest<{ ok: true; id: string; status: 'pending' | 'applied' }>('/api/personas/suggestions/recover', {
+  return apiRequest<{ ok: true; id: string; status: 'pending' | 'applied' | 'reverted' }>('/api/personas/suggestions/recover', {
     method: 'POST',
     body: { id, recoveryId },
   });
