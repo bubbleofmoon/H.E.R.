@@ -960,7 +960,7 @@ pub(crate) fn ensure_imported_at_root(root: &Path) -> Result<bool, Failure> {
                     )
                     .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
                 }
-                prune_suggestions_in_tx(&tx)?;
+                prune_suggestions_in_tx(&tx, None)?;
                 meta_set(&tx, &meta_k, "1")?;
             }
             migrated_paths.push(path);
@@ -1112,9 +1112,17 @@ fn insert_raw_rejection_in_tx(
 }
 
 fn prune_ledger_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
+    // Retained applications need their own proof pair. Never let those pairs
+    // crowd the newest ordinary outcomes out of the rolling ledger window.
     tx.execute(
-        "DELETE FROM ledger_entries WHERE seq NOT IN (
+        "DELETE FROM ledger_entries AS e WHERE e.seq NOT IN (
             SELECT seq FROM ledger_entries ORDER BY seq DESC LIMIT ?1
+        ) AND NOT (
+            e.target_kind='persona' AND e.status IN ('accepted','reverted')
+            AND EXISTS(SELECT 1 FROM persona_suggestions AS s
+                       WHERE s.id=e.suggestion_id AND s.persona_id=e.target_id
+                         AND s.status IN ('approved','applied','reverted','publishing')
+                         AND json_type(s.payload_json,'$.applicationId')='text')
         )",
         [LEDGER_MAX_ENTRIES as i64],
     )
@@ -1254,6 +1262,12 @@ pub(crate) fn insert_outcome_with_id(
 
     if matches!(entry.status, LedgerStatus::Rejected | LedgerStatus::Reverted)
         && !entry.edit_fingerprint.is_empty()
+        && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ledger_recent_rejections
+              WHERE target_id=?1 AND edit_fingerprint=?2 AND seq>?3)",
+            params![entry.target_id, entry.edit_fingerprint, last_rejection],
+            |row| row.get::<_, bool>(0),
+        ).map_err(|e| db_err(503, STORAGE_ERROR, e))?
     {
         insert_raw_rejection_in_tx(
             tx,
@@ -1314,17 +1328,21 @@ pub(crate) fn is_recently_rejected(
     with_read_at_root(
         context.runtime_root(),
         || false,
-        |conn| {
-            let exists: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM ledger_recent_rejections WHERE target_id=?1 AND edit_fingerprint=?2)",
-                    params![target_id, edit_fingerprint],
-                    |r| r.get(0),
-                )
-                .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-            Ok(exists)
-        },
+        |conn| recently_rejected_in_tx(conn, target_id, edit_fingerprint),
     )
+}
+
+pub(crate) fn recently_rejected_in_tx(
+    conn: &Connection,
+    target_id: &str,
+    edit_fingerprint: &str,
+) -> Result<bool, Failure> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ledger_recent_rejections WHERE target_id=?1 AND edit_fingerprint=?2)",
+        params![target_id, edit_fingerprint],
+        |r| r.get(0),
+    )
+    .map_err(|e| db_err(503, STORAGE_ERROR, e))
 }
 
 pub(crate) fn accepted_rounds_count(context: &RuntimeContext, target_id: &str) -> usize {
@@ -2017,31 +2035,61 @@ fn upsert_suggestion_value_in_tx(
     }
 }
 
-fn prune_suggestions_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
-    loop {
-        let count: i64 = tx
-            .query_row("SELECT COUNT(*) FROM persona_suggestions", [], |r| r.get(0))
-            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-        if count <= SUGGESTIONS_MAX as i64 {
-            break;
+pub(crate) fn prune_suggestions_in_tx(tx: &Transaction<'_>, library: Option<&Value>) -> Result<(), Failure> {
+    let count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM persona_suggestions", [], |r| r.get(0))
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    let excess = count - SUGGESTIONS_MAX as i64;
+    if excess <= 0 {
+        return Ok(());
+    }
+    // Never retire an evaluation, an unresolved reservation or an unexpired
+    // charge. A later selection clears suggestionActivation, even if the same
+    // version is selected again. Legacy import has no locked library snapshot.
+    let active = library.map(|doc| {
+        let mut versions = serde_json::Map::new();
+        if let Some(personas) = doc["personas"].as_object() {
+            for (id, entry) in personas {
+                if entry["suggestionActivation"].is_string() {
+                    versions.insert(id.clone(), entry["activeVersion"].clone());
+                }
+            }
         }
-        // An activation may have reached personas.json before its final commit.
-        // Keep the reservation even when every other suggestion is pending.
-        let seq: i64 = tx
-            .query_row(
-                "SELECT seq FROM persona_suggestions WHERE status != 'publishing'
-                 ORDER BY (status = 'pending'), seq LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-        tx.execute("DELETE FROM persona_suggestions WHERE seq=?1", [seq])
-            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        Value::Object(versions).to_string()
+    });
+    let cutoff = crate::parity_clock::now_ms() as i64 - crate::persona_suggestions::WEEK_MS;
+    let deleted = tx.execute(
+        "DELETE FROM persona_suggestions WHERE seq IN (
+             SELECT s.seq FROM persona_suggestions AS s
+             WHERE s.status NOT IN ('publishing','verifying')
+               AND s.seq != (SELECT MAX(seq) FROM persona_suggestions)
+               AND (s.mode='auto' AND COALESCE(json_extract(s.payload_json,'$.resolvedAt'),s.created_at_ms)>=?1
+                        AND (s.status='applied' OR (s.status='reverted'
+                             AND json_extract(s.payload_json,'$.applicationOrigin') IN ('auto','narrowed')))) IS NOT TRUE
+               AND (s.status IN ('applied','approved') AND json_type(s.payload_json,'$.applicationId')='text'
+                        AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(?2) AS active
+                            WHERE active.key=s.persona_id
+                              AND active.value=json_extract(s.payload_json,'$.appliedVersion')))) IS NOT TRUE
+             ORDER BY (json_type(s.payload_json,'$.applicationId')='text'
+                       AND s.status IN ('applied','approved','reverted')) IS TRUE,
+                      (s.status = 'pending'), s.seq LIMIT ?3)",
+        params![cutoff, active, excess],
+    ).map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    if deleted != excess as usize {
+        return Err(fail(409, "suggestion history is fully reserved"));
     }
     Ok(())
 }
 
 pub(crate) fn load_persona_suggestions_doc(context: &RuntimeContext) -> Result<Value, Failure> {
+    read_persona_suggestions(context, |_, _| Ok(()))
+}
+
+/// Project console eligibility against the same read snapshot as the suggestion.
+pub(crate) fn read_persona_suggestions(
+    context: &RuntimeContext,
+    project: impl Fn(&Transaction<'_>, &mut Value) -> Result<(), Failure>,
+) -> Result<Value, Failure> {
     with_read_at_root(
         context.runtime_root(),
         || {
@@ -2053,6 +2101,7 @@ pub(crate) fn load_persona_suggestions_doc(context: &RuntimeContext) -> Result<V
             })
         },
         |conn| {
+            let conn = conn.unchecked_transaction().map_err(|e| db_err(503, STORAGE_ERROR, e))?;
             let next_id: u64 = conn
                 .query_row(
                     "SELECT value FROM evolution_meta WHERE key=?1",
@@ -2075,8 +2124,9 @@ pub(crate) fn load_persona_suggestions_doc(context: &RuntimeContext) -> Result<V
                 .map_err(|_| fail(503, DAMAGED_ERROR))?;
             let mut suggestions = Vec::with_capacity(raw_list.len());
             for raw in raw_list {
-                let parsed: Value =
+                let mut parsed: Value =
                     serde_json::from_str(&raw).map_err(|_| fail(503, DAMAGED_ERROR))?;
+                project(&conn, &mut parsed)?;
                 suggestions.push(parsed);
             }
 
@@ -2197,6 +2247,18 @@ fn has_publication(db: &Connection) -> rusqlite::Result<bool> {
 }
 
 impl ManualDecisions {
+    /// Queue changes may initialize a new store. Finish that work before taking authority.
+    pub(crate) fn prepare_queue(context: &RuntimeContext) -> Result<Self, Failure> {
+        ensure_imported_at_root(context.runtime_root())?;
+        Self::without_wait(open_write_raw(context.runtime_root())?)
+    }
+
+    fn without_wait(conn: Connection) -> Result<Self, Failure> {
+        conn.busy_timeout(Duration::ZERO)
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        Ok(Self(conn))
+    }
+
     pub(crate) fn open(context: &RuntimeContext) -> Result<Self, Failure> {
         let path = validate_db_and_sidecars(context.runtime_root(), PathIntent::WriteFile)?;
         let conn = Connection::open_with_flags(
@@ -2204,7 +2266,9 @@ impl ManualDecisions {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-        conn.busy_timeout(Duration::ZERO)
+        // The first PRAGMA can race a WAL last-close checkpoint. Wait only here,
+        // before acquiring fresh authority or the persona library writer.
+        conn.busy_timeout(BUSY_TIMEOUT)
             .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -2217,7 +2281,7 @@ impl ManualDecisions {
         }
         conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
             .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-        Ok(Self(conn))
+        Self::without_wait(conn)
     }
 
     pub(crate) fn has_publication(&self) -> Result<bool, Failure> {
@@ -2236,6 +2300,69 @@ impl ManualDecisions {
         tx.commit().map_err(|e| db_err(503, STORAGE_ERROR, e))?;
         Ok(result)
     }
+}
+
+pub(crate) fn decision_digest(item: &Value) -> Result<String, Failure> {
+    let serialized = serde_json::to_string(item)
+        .map_err(|_| fail(503, DAMAGED_ERROR))?;
+    use sha2::{Digest, Sha256};
+    Ok(format!("{:x}", Sha256::digest(serialized)))
+}
+
+pub(crate) fn bind_decision(
+    item: &Value,
+    ledger: &mut NewLedgerEntry,
+) -> Result<(), Failure> {
+    let digest = decision_digest(item)?;
+    let Some(gate_object) = ledger.gate_summary.as_mut().and_then(Value::as_object_mut) else {
+        return Err(fail(503, DAMAGED_ERROR));
+    };
+    let key = match ledger.status {
+        LedgerStatus::Accepted => "acceptedDecision",
+        LedgerStatus::Reverted => "revertedDecision",
+        _ => return Err(fail(503, DAMAGED_ERROR)),
+    };
+    gate_object.insert(key.to_owned(), Value::String(digest));
+    Ok(())
+}
+
+pub(crate) fn has_decision(
+    tx: &Transaction<'_>,
+    item: &Value,
+) -> Result<bool, Failure> {
+    let id = item["id"].as_str().ok_or_else(|| fail(503, DAMAGED_ERROR))?;
+    let target = item["personaId"].as_str().ok_or_else(|| fail(503, DAMAGED_ERROR))?;
+    let (status, from, to, key) = match item["status"].as_str() {
+        Some("approved" | "applied") => ("accepted", "previousActiveVersion", "appliedVersion", "acceptedDecision"),
+        Some("reverted") => ("reverted", "appliedVersion", "restoredVersion", "revertedDecision"),
+        _ => return Ok(false),
+    };
+    let mut stmt = tx
+        .prepare(
+            "SELECT version_before, version_after, gate_summary_json
+             FROM ledger_entries
+             WHERE target_kind='persona' AND status=?3
+               AND target_id=?1 AND suggestion_id=?2 LIMIT 2",
+        )
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    let mut rows = stmt
+        .query_map(params![target, id, status], |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    let Some((Some(before), Some(after), Some(summary))) = rows.next()
+        .transpose().map_err(|e| db_err(503, STORAGE_ERROR, e))? else {
+        return Ok(false);
+    };
+    if rows.next().is_some() || item[from] != before || item[to] != after {
+        return Ok(false);
+    }
+    let evidence: Value = serde_json::from_str(&summary).map_err(|_| fail(503, DAMAGED_ERROR))?;
+    Ok(evidence[key] == decision_digest(item)?)
 }
 
 /// The index columns used by competing writers and pruning must agree with
@@ -2285,11 +2412,16 @@ pub(crate) fn publishing_suggestion_tx(tx: &Transaction<'_>) -> Result<Option<Va
     Ok(Some(item))
 }
 
-pub(crate) fn mutate_persona_suggestions<T>(
-    context: &RuntimeContext,
-    f: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    with_write_tx_at_root(context.runtime_root(), f)
+pub(crate) fn require_new_application_tx(tx: &Transaction<'_>, key: &str) -> Result<(), Failure> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM persona_suggestions
+                       WHERE json_extract(payload_json, '$.applicationRequest')=?1)",
+        [key], |r| r.get(0),
+    ).map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+    if exists {
+        return Err(fail(409, "this suggestion request already has a decision"));
+    }
+    Ok(())
 }
 
 pub(crate) fn insert_new_suggestion_tx(
@@ -2305,7 +2437,6 @@ pub(crate) fn insert_new_suggestion_tx(
     if upsert_suggestion_value_in_tx(tx, &suggestion, false)? != 1 {
         return Err(fail(503, DAMAGED_ERROR));
     }
-    prune_suggestions_in_tx(tx)?;
     Ok(suggestion)
 }
 
@@ -2391,7 +2522,11 @@ pub(crate) fn weekly_auto_applied_count_tx(
     let count: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM persona_suggestions
-             WHERE persona_id=?1 AND mode='auto' AND status='applied' AND created_at_ms >= ?2",
+             WHERE persona_id=?1 AND mode='auto' AND COALESCE(json_extract(payload_json,'$.resolvedAt'),created_at_ms) >= ?2
+               AND (status='applied'
+                    OR (status='reverted' AND json_extract(payload_json,'$.resolvedBy')='undo'
+                        AND json_extract(payload_json,'$.applicationOrigin') IN ('auto','narrowed'))
+                    OR (status='publishing' AND json_extract(payload_json,'$.publication.prior_status')='applied'))",
             params![persona_id, cutoff_ms],
             |r| r.get(0),
         )
@@ -3428,7 +3563,7 @@ mod tests {
         let ps_doc = load_persona_suggestions_doc(&fix.context).unwrap();
         assert_eq!(ps_doc["autoPaused"]["p1"]["paused"], true);
         assert_eq!(ps_doc["suggestions"].as_array().unwrap().len(), 2);
-        let next = mutate_persona_suggestions(&fix.context, |tx| {
+        let next = crate::persona_suggestions::mutate_persona_suggestions(&fix.context, |tx| {
             insert_new_suggestion_tx(
                 tx,
                 json!({
