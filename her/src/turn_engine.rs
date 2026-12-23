@@ -139,8 +139,6 @@ impl Engine {
 pub(crate) const UNSUPPORTED_MODE: &str =
     "harness supports chatonly, owner-private closed-agent and mimic modes only";
 
-pub(crate) const ADMISSION_CHANGED: &str = "turn engine changed before admission";
-
 /// The adapter that runs one admitted turn.
 #[derive(Clone)]
 pub(crate) enum Adapter {
@@ -398,7 +396,6 @@ pub(crate) enum FailureAttribution {
     ModelReported { summary: String },
     PolicyRefusal { summary: String },
     BridgeFailure { message: String },
-    AdmissionChanged,
     AdmissionDeferred(String),
 }
 
@@ -503,7 +500,6 @@ impl TurnOutcome {
                 FailureAttribution::ModelReported { summary }
                 | FailureAttribution::PolicyRefusal { summary } => Some(summary.as_str()),
                 FailureAttribution::BridgeFailure { message } => Some(message.as_str()),
-                FailureAttribution::AdmissionChanged => Some(ADMISSION_CHANGED),
                 FailureAttribution::AdmissionDeferred(message) => Some(message.as_str()),
             },
         }

@@ -1919,7 +1919,6 @@ async fn worker_with_defer_counter(
         FailureAttribution, TurnControl, TurnDisposition, TurnEngine, TurnPayload, TurnRequest,
     };
     const ADMISSION_RETRY_MS: i64 = 100;
-    const ADMISSION_RETRY_CAP: u8 = 3;
     let mut waiting: BoundedQueue<Job> = BoundedQueue::new(QUEUE_MAX);
     // Keep the job that hit a switch failure ahead of later jobs, even if the waiting queue fills.
     let mut switch_retry: Option<(i64, Job)> = None;
@@ -2078,31 +2077,12 @@ async fn worker_with_defer_counter(
                     FailureAttribution::ModelReported { summary }
                     | FailureAttribution::PolicyRefusal { summary } => summary.as_str(),
                     FailureAttribution::BridgeFailure { message } => message.as_str(),
-                    FailureAttribution::AdmissionChanged => crate::turn_engine::ADMISSION_CHANGED,
                     FailureAttribution::AdmissionDeferred(message) => message.as_str(),
                 };
                 println!("[chat] ❌ {key} 回合失败：{error}");
-                match &attribution {
-                    FailureAttribution::AdmissionDeferred(_) => {
-                        defer_retry!(job, "");
-                        continue;
-                    }
-                    FailureAttribution::AdmissionChanged
-                        if job.admission_retries < ADMISSION_RETRY_CAP =>
-                    {
-                        if let Err(error) =
-                            journal.requeue_unsubmitted(job.inbound.clone(), now_ms()).await
-                        {
-                            println!("[chat] ❌ {key} 事件状态写入失败：{error}");
-                        }
-                        job.admission_retries += 1;
-                        switch_retry = Some((
-                            crate::parity_clock::now_ms().saturating_add(ADMISSION_RETRY_MS),
-                            job,
-                        ));
-                        continue;
-                    }
-                    _ => {}
+                if matches!(&attribution, FailureAttribution::AdmissionDeferred(_)) {
+                    defer_retry!(job, "");
+                    continue;
                 }
                 // Model errors, refusals and confirmed interaction closures already told the owner.
                 if let FailureAttribution::BridgeFailure { message } = &attribution {
