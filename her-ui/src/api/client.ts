@@ -114,6 +114,10 @@ export function sessionRevisionNow(): number {
   return sessionRevision;
 }
 
+export function getSessionRevision(): number {
+  return sessionRevision;
+}
+
 // Requests from a prior browser session still reject, but cannot redirect its replacement.
 export function markSessionChanged(): void {
   sessionRevision++;

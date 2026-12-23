@@ -9,7 +9,7 @@ pub const ROLE_RETIRED: &str = "角色卡已停用：请用 /persona 或控制�
 pub const NOT_APPLICABLE: &str = "closed-agent 模式不使用人设，人设未改变。";
 
 /// Whole-message forms: `/persona`, `/persona <name>`, `/persona <name|off> <conversation>`,
-/// and `/persona undo <suggestion-id>`.
+/// and `/persona undo <suggestion-id>:<application-id>`.
 pub fn is_persona_command(plain: &str) -> bool {
     let words: Vec<&str> = plain.split_whitespace().collect();
     words.first().is_some_and(|w| w.eq_ignore_ascii_case("/persona")) && words.len() <= 3
@@ -20,19 +20,27 @@ pub(crate) fn is_persona_command_authorized(cfg: &Value, key: &str, sender: &str
         .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender))
 }
 
+fn private_authority(
+    context: &RuntimeContext, key: &str, sender: &str,
+) -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
+    let scoped = context.without_read_retries();
+    let gate = crate::conversation_state::acquire(&scoped)?;
+    let (latest, mode) = crate::persona::authority_config_now(&scoped)?;
+    if !is_persona_command_authorized(&latest, key, sender) {
+        return Err((403, "administrator changed".to_string()));
+    }
+    if !mode.is_companion() {
+        return Err((403, NOT_APPLICABLE.to_owned()));
+    }
+    Ok(Some(gate))
+}
+
 pub fn handle(context: &RuntimeContext, key: &str, sender: &str, plain: &str) -> Result<(), String> {
     let cfg = context.load_config().map_err(str::to_string)?;
     let administrator = is_persona_command_authorized(&cfg, key, sender);
     // A change commits only while the sender is still the administrator, checked again under the
     // configuration gate (the reply guard below protects only the reply).
-    let authority = || -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
-        let gate = crate::conversation_state::acquire(context)?;
-        let latest = context.load_config().map_err(|_| (503, "configuration unavailable".to_string()))?;
-        if !is_persona_command_authorized(&latest, key, sender) {
-            return Err((403, "administrator changed".to_string()));
-        }
-        Ok(Some(gate))
-    };
+    let authority = || private_authority(context, key, sender);
     let reply = if administrator { execute(context, plain, &authority) } else { REFUSAL.to_string() };
     let ob = crate::chat::onebot_of(context, &cfg)?;
     let guard = || -> Result<(), String> {
@@ -59,6 +67,25 @@ pub(crate) fn execute(context: &RuntimeContext, plain: &str, authority: crate::p
         return NOT_APPLICABLE.to_string();
     }
     let words: Vec<&str> = plain.split_whitespace().collect();
+    if let [_, cmd, id] = words.as_slice() {
+        if cmd.eq_ignore_ascii_case("undo") {
+            return match crate::persona_suggestions::undo(context, id, authority) {
+                Ok(res) => {
+                    let restored = &res["restoredVersion"];
+                    let current = match res["activeVersion"].as_u64() {
+                        Some(v) if *restored == v => String::new(),
+                        Some(v) => format!("当前启用 v{v}。"),
+                        None => "当前版本不可用。".to_owned(),
+                    };
+                    let name = res["personaName"].as_str().unwrap_or("");
+                    format!("已撤销人设自改建议 {}，人设「{name}」撤销时恢复至 v{restored}。{current}", res["id"].as_str().unwrap_or(""))
+                }
+                Err((403, error)) if error == NOT_APPLICABLE => error,
+                Err((503, _)) => "暂时无法确认撤销结果，请刷新建议列表后重试。".to_owned(),
+                Err((_, error)) => format!("撤销人设自改建议失败：{error}"),
+            };
+        }
+    }
     let listing = match crate::persona::list(context) {
         Ok(listing) => listing,
         Err((_, error)) => return format!("人设库不可用：{error}"),
@@ -77,26 +104,16 @@ pub(crate) fn execute(context: &RuntimeContext, plain: &str, authority: crate::p
             Some(id) => json!({"default": id}),
             None => return format!("人设「{name}」不存在。"),
         },
-        [_, cmd, suggestion_id] if cmd.eq_ignore_ascii_case("undo") => {
-            return match crate::persona_suggestions::undo(context, suggestion_id, authority) {
-                Ok(res) => format!(
-                    "已撤销人设自改建议 {}，人设「{}」已回滚至 v{}。",
-                    suggestion_id,
-                    res["personaName"].as_str().unwrap_or(""),
-                    res["activeVersion"]
-                ),
-                Err((_, error)) => format!("撤销人设自改建议失败：{error}"),
-            };
-        }
         [_, "off", key] => json!({"conversation": key, "persona": null}),
         [_, name, key] => match id_of(name) {
             Some(id) => json!({"conversation": key, "persona": id}),
             None => return format!("人设「{name}」不存在。"),
         },
-        _ => return "用法：/persona、/persona <人设名>、/persona <人设名|off> <group:群号|private:QQ号>、/persona undo <建议编号>".to_string(),
+        _ => return "用法：/persona、/persona <人设名>、/persona <人设名|off> <group:群号|private:QQ号>、/persona undo <建议编号>:<应用编号>".to_string(),
     };
     let result = match crate::persona::assign(context, &body, authority) {
         Ok(result) => result,
+        Err((403, error)) if error == NOT_APPLICABLE => return error,
         Err((_, error)) => return format!("人设切换失败：{error}"),
     };
     let done = if body.get("default").is_some() {
@@ -147,7 +164,12 @@ mod tests {
         let before = std::fs::read(root.join("data/personas.json")).unwrap();
         assert_eq!(super::execute(&context, "/persona off group:1", &moved), "人设切换失败：administrator changed");
         assert_eq!(std::fs::read(root.join("data/personas.json")).unwrap(), before);
-        std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
+        let closing = || {
+            std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
+            super::private_authority(&context, "private:1", "1")
+        };
+        assert_eq!(super::execute(&context, "/persona off group:1", &closing), super::NOT_APPLICABLE);
+        assert_eq!(std::fs::read(root.join("data/personas.json")).unwrap(), before);
         let before = std::fs::read(root.join("data/personas.json")).unwrap();
         assert_eq!(super::execute(&context, "/persona", open), super::NOT_APPLICABLE);
         assert_eq!(super::execute(&context, "/persona 会计", open), super::NOT_APPLICABLE);
@@ -156,7 +178,7 @@ mod tests {
     }
 
     #[test]
-    fn persona_undo_command_reverts_applied_suggestion() {
+    fn persona_undo_command_refuses_a_status_without_acceptance() {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../backups/ticket 19 persona fixtures")
             .join(format!("command-undo-{}-{}", std::process::id(), crate::parity_clock::now_ms()));
@@ -173,7 +195,7 @@ mod tests {
         let pid = created["id"].as_str().unwrap().to_string();
         crate::persona::approve(&context, &serde_json::json!({"id": pid, "version": 1}), open).unwrap();
         crate::persona::update(&context, &serde_json::json!({"id": pid, "notes": "自动笔记。"}), open).unwrap();
-        crate::evolution_store::mutate_persona_suggestions(&context, |tx| {
+        crate::persona_suggestions::mutate_persona_suggestions(&context, |tx| {
             crate::evolution_store::insert_new_suggestion_tx(
                 tx,
                 serde_json::json!({
@@ -195,10 +217,10 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(super::is_persona_command("/persona undo ps1"));
-        let reply = super::execute(&context, "/persona undo ps1", open);
-        assert!(reply.contains("已撤销") && reply.contains("v1"), "{reply}");
-        assert_eq!(crate::persona::load(&context).unwrap()["personas"][&pid]["activeVersion"], 1);
+        assert!(super::is_persona_command("/persona undo ps1:activation-other"));
+        let reply = super::execute(&context, "/persona undo ps1:activation-other", open);
+        assert!(reply.contains("撤销人设自改建议失败"), "{reply}");
+        assert_eq!(crate::persona::load(&context).unwrap()["personas"][&pid]["activeVersion"], 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 
