@@ -23,7 +23,7 @@ import {
   setUnauthorizedHandler,
   submitLogout,
 } from '../api/client';
-import { fetchPendingDetailed, fetchStatusDetail, type PendingQueue, type StatusDetail } from '../api/run';
+import { fetchPendingDetailed, fetchStatusDetail, withoutExpiredQuestions, type PendingQueue, type StatusDetail } from '../api/run';
 import {
   InspectorTarget,
   LEGACY_REDIRECTS,
@@ -236,6 +236,15 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [queue, setQueue] = useState<PendingQueue | null | undefined>(undefined);
   const pendingSeq = useRef(0);
   const pendingCount = queue?.sources.interactions && queue.sources.reminders ? queue.pending.length : null;
+  useEffect(() => {
+    if (!queue) return;
+    const next = Math.min(...queue.pending.map(item => item.kind === 'question' ? item.expiresAt! : Infinity));
+    if (!Number.isFinite(next)) return;
+    const timer = window.setTimeout(() => {
+      setQueue(current => current === queue ? withoutExpiredQuestions(queue) : current);
+    }, Math.max(0, next - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [queue]);
   const [updateAvailable, setUpdateAvailable] = useState<string | null>(null);
   const [qqLoginState, setQqLoginState] = useState('unknown');
   const [liveDisconnected, setLiveDisconnected] = useState(false);
@@ -449,7 +458,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     // The decision is committed. Only the read can be retried.
     const next = await fetchPendingDetailed().catch(() => null);
     if (seq !== pendingSeq.current || signingOutRef.current) return;
-    setQueue(next);
+    setQueue(next && withoutExpiredQuestions(next));
     if (!next?.sources.reminders || !next.sources.interactions) pushToast('审批已处理，待办未能完整刷新，请刷新总览。', 'warn');
   }, [pushToast]);
 
@@ -516,7 +525,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     if (queueRequest === pendingSeq.current) {
-      setQueue(pendingRes.status === 'fulfilled' ? pendingRes.value : null);
+      setQueue(pendingRes.status === 'fulfilled' ? withoutExpiredQuestions(pendingRes.value) : null);
     }
 
     const checkedSettings = settingsRes.status === 'fulfilled' && settingsRes.value.ok

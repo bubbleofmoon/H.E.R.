@@ -182,6 +182,78 @@ export async function verifyPendingSources(page, fixture, allowHttpErrors) {
   assert.deepEqual(writes, []);
 }
 
+export async function verifyReplyIdentity(page) {
+  const label = '输入要回复给 QQ 的自定义文本';
+  const fields = page.getByLabel(label, { exact: true });
+  const refresh = page.getByRole('button', { name: '立即刷新' });
+  const first = { kind: 'question', key: 'private:42', sessionId: 'owner-a', requestId: 'ask-a',
+    expiresAt: Date.now() + 60_000, questions: [{ id: 'q', question: '选个颜色', options: [{ label: '蓝' }] }] };
+  const second = { ...first, requestId: 'ask-b' };
+  let response = { ok: true, pending: [], sources: { reminders: true, interactions: true } };
+  const writes = [];
+  const onRequest = request => {
+    if (request.method() !== 'GET') writes.push(new URL(request.url()).pathname);
+  };
+  const handler = route => route.fulfill({ json: response });
+  const reload = async (pending, interactions = true) => {
+    response = { ok: true, pending, sources: { reminders: true, interactions } };
+    await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === '/api/pending' && r.request().method() === 'GET'),
+      refresh.click(),
+    ]);
+  };
+  const expectDrafts = async values => {
+    await page.waitForFunction(({ label, values }) => {
+      const fields = Array.from(document.querySelectorAll('input')).filter(el => el.getAttribute('aria-label') === label);
+      return fields.length === values.length && fields.every((el, i) => el.value === values[i]);
+    }, { label, values });
+  };
+
+  // Use an isolated clipboard for synthetic replies, including denied access.
+  await page.evaluate(() => {
+    window.fixtureCopies = [];
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      writeText: async text => {
+        if (window.fixtureCopies.length) throw new Error('fixture access denied');
+        window.fixtureCopies.push(text);
+      },
+    } });
+  });
+  await page.route('**/api/pending', handler);
+  page.on('request', onRequest);
+  try {
+    await reload([first, second]);
+    await expectDrafts(['', '']);
+    await fields.nth(0).fill('甲的答复');
+    await fields.nth(1).fill('乙的答复');
+    await reload([second, first]);
+    await expectDrafts(['乙的答复', '甲的答复']);
+    const copy = page.getByRole('button', { name: '复制回复', exact: true });
+    await copy.nth(0).click();
+    await page.getByText('已复制答复，请在 QQ 私聊中发送。', { exact: true }).waitFor();
+    await copy.nth(1).click();
+    await page.getByText('无法访问剪贴板，请手动复制答复。', { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.fixtureCopies), ['乙的答复']);
+    await reload([], false);
+    await expectDrafts([]);
+    await page.getByText(/管理员交互暂不可用/).first().waitFor();
+    await reload([first]);
+    await expectDrafts(['甲的答复']);
+    await reload([second]);
+    await expectDrafts(['']);
+    await reload([]);
+    await expectDrafts([]);
+    assert.deepEqual(writes, []);
+  } finally {
+    page.off('request', onRequest);
+    await page.unroute('**/api/pending', handler);
+    await page.evaluate(() => {
+      delete navigator.clipboard;
+      delete window.fixtureCopies;
+    });
+  }
+}
+
 export async function runFaultSuite({
   browser,
   viewport,
@@ -224,6 +296,10 @@ export async function runFaultSuite({
       await runCheck(results, page, watcher, 'pending-sources',
         'Verify partial pending sources, total outage and recovery without writes',
         () => verifyPendingSources(page, fixture, allowHttpErrors));
+
+      await runCheck(results, page, watcher, 'reply-identity',
+        'Preserve verified question drafts and copy without sending or settling',
+        () => verifyReplyIdentity(page));
 
       await runCheck(results, page, watcher, 'partial-500-malformed-json',
         'Partial HTTP 500 + malformed JSON render graceful error notices without pageerror/CSP', async () => {

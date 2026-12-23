@@ -15,6 +15,7 @@ import {
   fetchInboundGaps,
   fetchTokenSeries24h,
   fetchTokenSummary,
+  pendingIdentity,
   fetchTurns,
   saveMode,
   saveRoleMode,
@@ -32,6 +33,7 @@ import {
   Switch,
   TextInput,
 } from '../components/Primitives';
+import { sessionRevisionNow, subscribeSession } from '../api/client';
 import { useConsole, usePageEditor } from '../stores/consoleStore';
 import { MODE_OPTIONS } from '../utils/participationMode';
 
@@ -75,10 +77,31 @@ export const OverviewPage: React.FC = () => {
   const modeDraft = modeEdit?.mode ?? status?.mode ?? '';
   const presetDraft = modeEdit?.preset ?? status?.closedAgentPreset ?? '';
   const [busyAction, setBusyAction] = useState(false);
-  const [customReplies, setCustomReplies] = useState<Record<string, string>>({});
+  const [customReplies, setCustomReplies] = useState<Record<string, { text: string; expiresAt: number }>>({});
+  useEffect(() => subscribeSession(() => setCustomReplies({})), []);
+  const [checkedQueue, setCheckedQueue] = useState(queue);
+  if (checkedQueue !== queue) {
+    setCheckedQueue(queue);
+    // A missing source hides controls. Only a verified response can settle a draft.
+    if (queue?.sources.interactions) {
+      const current = new Set(queue.pending.map(pendingIdentity));
+      setCustomReplies(replies => Object.fromEntries(Object.entries(replies).filter(([key]) => current.has(key))));
+    }
+  }
+  useEffect(() => {
+    // Visible expiry belongs to the shared queue. Hidden drafts expire during an outage too.
+    if (queue?.sources.interactions) return;
+    const next = Math.min(...Object.values(customReplies).map(reply => reply.expiresAt));
+    if (!Number.isFinite(next)) return;
+    const timer = window.setTimeout(() => {
+      const now = Date.now();
+      setCustomReplies(replies => Object.fromEntries(Object.entries(replies).filter(([, draft]) => draft.expiresAt > now)));
+    }, Math.max(0, next - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [queue, customReplies]);
   usePageEditor(busyAction, React.useMemo(() => {
     const changed = modeDraft !== (status?.mode ?? '') || presetDraft !== (status?.closedAgentPreset ?? '');
-    return changed || Object.values(customReplies).some(Boolean) ? { label: '总览中的未保存内容' } : null;
+    return changed || Object.values(customReplies).some(reply => reply.text) ? { label: '总览中的未保存内容' } : null;
   }, [modeDraft, presetDraft, status?.mode, status?.closedAgentPreset, customReplies]));
 
   const loadSeqRef = useRef(0);
@@ -220,14 +243,20 @@ export const OverviewPage: React.FC = () => {
     }
   };
 
-  const copyCommand = async (text: string) => {
+  const copyCommand = useCallback(async (text: string, expiresAt?: number) => {
+    if (expiresAt !== undefined && expiresAt <= Date.now()) return;
+    const session = sessionRevisionNow();
     try {
       await navigator.clipboard.writeText(text);
-      pushToast(`已复制指令：${text}`, 'success');
+      if (session === sessionRevisionNow()) {
+        pushToast(expiresAt === undefined ? `已复制指令：${text}` : '已复制答复，请在 QQ 私聊中发送。', 'success');
+      }
     } catch {
-      pushToast(`请手动复制：${text}`, 'info');
+      if (session === sessionRevisionNow()) {
+        pushToast(expiresAt === undefined ? `请手动复制：${text}` : '无法访问剪贴板，请手动复制答复。', 'info');
+      }
     }
-  };
+  }, [pushToast]);
 
   const inspectConversation = (key: string) => {
     navigate('conversations');
@@ -416,7 +445,7 @@ export const OverviewPage: React.FC = () => {
               </div>
             ) : (
               pending.map((item, idx) => {
-                const itemKey = `${item.key}-${item.requestId || item.sessionId || idx}`;
+                const itemKey = item.kind === 'question' ? pendingIdentity(item) : `${item.key}-${item.requestId || item.sessionId || idx}`;
                 return (
                 <div key={itemKey} className="space-y-2 p-4 text-compact">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -472,7 +501,7 @@ export const OverviewPage: React.FC = () => {
                     </Callout>
                   ) : (
                     <>
-                      {item.questions && item.questions.length > 0 && (
+                      {item.kind === 'question' && item.questions && item.questions.length > 0 && (
                         <div className="space-y-2">
                           {item.questions.length > 1 && (
                             <Callout tone="warn" compact>
@@ -492,7 +521,7 @@ export const OverviewPage: React.FC = () => {
                                       key={opt.label}
                                       size="sm"
                                       variant="secondary"
-                                      onClick={() => void copyCommand(opt.label)}
+                                      onClick={() => void copyCommand(opt.label, item.expiresAt)}
                                     >
                                       <Copy className="h-3 w-3" aria-hidden={true} />
                                       复制答复「{opt.label}」
@@ -503,8 +532,7 @@ export const OverviewPage: React.FC = () => {
                             </div>
                           ))}
                           {(() => {
-                            const replyStateKey = `${itemKey}-reply`;
-                            const customReply = customReplies[replyStateKey] || '';
+                            const customReply = customReplies[itemKey]?.text ?? '';
                             const isMulti = item.questions.length > 1;
                             return (
                               <div className="flex flex-wrap items-center gap-1.5">
@@ -520,7 +548,7 @@ export const OverviewPage: React.FC = () => {
                                   onChange={(e) =>
                                     setCustomReplies((prev) => ({
                                       ...prev,
-                                      [replyStateKey]: e.target.value,
+                                      [itemKey]: { text: e.target.value, expiresAt: item.expiresAt! },
                                     }))
                                   }
                                   placeholder={
@@ -534,7 +562,7 @@ export const OverviewPage: React.FC = () => {
                                   size="sm"
                                   variant="secondary"
                                   disabled={!customReply.trim()}
-                                  onClick={() => void copyCommand(customReply.trim())}
+                                  onClick={() => void copyCommand(customReply.trim(), item.expiresAt)}
                                 >
                                   <Copy className="h-3 w-3" aria-hidden={true} />
                                   {isMulti ? '复制统一回复' : '复制回复'}
