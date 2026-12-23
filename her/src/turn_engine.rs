@@ -1913,15 +1913,16 @@ impl TurnEngine {
         active: &mut ActiveTurn,
         attribution: Option<&FailureAttribution>,
     ) -> bool {
-        if active.recorder.is_none()
+        if !matches!(attribution, Some(FailureAttribution::ModelReported { .. }))
+            || active.recorder.is_none()
             || !self.live
             || active.turn_final
+            || active.owner_interaction_closed
             || active.mode == Mode::ClosedAgent
             || active.reason == "wakeReminder"
             || active.silent
             || active.control.is_cancelled()
             || active.media_remaining().is_err()
-            || matches!(attribution, Some(FailureAttribution::PolicyRefusal { .. }))
         {
             return false;
         }
@@ -2984,6 +2985,12 @@ impl TurnEngine {
         facts.segments = turn.timing(begun, capacity_wait);
         self.record_facts(&key, Some(&recorder.id), &facts);
 
+        active.owner_interaction_closed = turn.owner_interaction_closed();
+        let failed_without_interruption = matches!(status, Status::Failed(_))
+            && !capped
+            && !invalidated
+            && !turn.deadline_revoked()
+            && !active.owner_interaction_closed;
         // Persist earlier failures even when the final route reached a cap or paused.
         let failures = turn.route_failures();
         for failure in &failures {
@@ -3008,7 +3015,7 @@ impl TurnEngine {
                 &failure.failure,
                 &failure.message_refs,
                 Some(call),
-                failure.terminal && !capped && !invalidated && matches!(status, Status::Failed(_)),
+                failure.terminal && failed_without_interruption,
             );
         }
         if !failures.is_empty() {
@@ -3060,11 +3067,7 @@ impl TurnEngine {
             }
             _ => {}
         }
-        if matches!(&status, Status::Failed(_))
-            && turn.route_chain_exhausted()
-            && !capped
-            && !invalidated
-        {
+        if failed_without_interruption && turn.route_chain_exhausted() {
             let attr = active.last_attribution.clone();
             if self.send_persona_failure_line(active, attr.as_ref()).await {
                 return Self::paused_unknown_outcome(
@@ -3079,25 +3082,7 @@ impl TurnEngine {
         let text = match result {
             Ok(text) => text,
             Err(error) => {
-                active.owner_interaction_closed = turn.owner_interaction_closed();
-                if error == crate::harness::DEADLINE_EXCEEDED && !active.owner_interaction_closed {
-                    let classified = crate::model_failure::Failure::new("timeout", "TIMEOUT");
-                    self.alert_backend_failure(
-                        active,
-                        cfg,
-                        "harness",
-                        "openai",
-                        &model,
-                        &classified,
-                        &[],
-                        None,
-                        true,
-                    );
-                }
-                if (invalidated && !turn.deadline_revoked())
-                    || matches!(status, Status::Cancelled)
-                    || crate::pipeline::is_cancellation_error(&error)
-                {
+                if (invalidated && !turn.deadline_revoked()) || matches!(status, Status::Cancelled) {
                     let reason = if invalidated {
                         "mode, permission or turn generation changed".to_string()
                     } else {
@@ -3365,7 +3350,8 @@ impl TurnEngine {
 
         let count = turn.route_failures.len();
         let is_fail = !capped && !invalidated && !cancelled_externally
-            && matches!(&turn.result, ScriptResult::Fail { message, .. } if message != ADMISSION_CHANGED);
+            && matches!(&turn.result, ScriptResult::ModelFailure { .. });
+        let exhausted = matches!(&turn.result, ScriptResult::ModelFailure { route_chain_exhausted: true, .. });
         for (index, failure) in turn.route_failures.iter().enumerate() {
             let call = crate::model_failure::RefusalCall {
                 turn_id: &recorder.id,
@@ -3513,10 +3499,7 @@ impl TurnEngine {
                     end_kind: None,
                 }
             }
-            ScriptResult::Fail {
-                message,
-                route_chain_exhausted,
-            } => {
+            ScriptResult::ModelFailure { message, .. } | ScriptResult::BridgeFailure { message } => {
                 let facts = Facts {
                     ok: false,
                     end_kind: Some("error".into()),
@@ -3530,60 +3513,16 @@ impl TurnEngine {
                     total_ms,
                 };
                 self.record_facts(&active.key, Some(&recorder.id), &facts);
-                let attribution = if message == ADMISSION_CHANGED {
-                    FailureAttribution::AdmissionChanged
-                } else {
-                    let classified = crate::model_failure::Failure::classify("", &message);
-                    if let Some(attr) = active.last_attribution.clone() {
-                        if route_chain_exhausted
-                            && self.send_persona_failure_line(active, Some(&attr)).await
-                        {
-                            return Self::paused_unknown_outcome(
-                                "scripted",
-                                recorder.id,
-                                active.turn_token.clone(),
-                                "persona failure line delivery is unverified",
-                            );
-                        }
-                        attr
-                    } else if message.starts_with("model/backend ")
-                        || classified.class != "backend"
-                        || route_chain_exhausted
-                    {
-                        self.alert_backend_failure(
-                            active,
-                            cfg,
-                            "scripted",
-                            "scripted",
-                            &turn.model,
-                            &classified,
-                            &[],
-                            Some(crate::model_failure::RefusalCall {
-                                turn_id: &recorder.id,
-                                route: None,
-                                index: Some(1),
-                                rpc_id: None,
-                            }),
-                            true,
-                        );
-                        let attr = active.last_attribution.clone().unwrap();
-                        if route_chain_exhausted
-                            && self.send_persona_failure_line(active, Some(&attr)).await
-                        {
-                            return Self::paused_unknown_outcome(
-                                "scripted",
-                                recorder.id,
-                                active.turn_token.clone(),
-                                "persona failure line delivery is unverified",
-                            );
-                        }
-                        attr
-                    } else {
-                        FailureAttribution::BridgeFailure {
-                            message: message.clone(),
-                        }
-                    }
-                };
+                let attribution = active.last_attribution.take()
+                    .unwrap_or_else(|| FailureAttribution::BridgeFailure { message: message.clone() });
+                if exhausted && self.send_persona_failure_line(active, Some(&attribution)).await {
+                    return Self::paused_unknown_outcome(
+                        "scripted",
+                        recorder.id,
+                        active.turn_token.clone(),
+                        "persona failure line delivery is unverified",
+                    );
+                }
                 self.finish_turn(active, "failed", &message);
                 TurnOutcome {
                     disposition: TurnDisposition::Failed {
@@ -4026,7 +3965,10 @@ pub(crate) enum ScriptResult {
         end_kind: &'static str,
         send_tool_ok: bool,
     },
-    Fail {
+    BridgeFailure {
+        message: String,
+    },
+    ModelFailure {
         message: String,
         route_chain_exhausted: bool,
     },
@@ -4081,13 +4023,24 @@ impl ScriptTurn {
         }
     }
 
-    pub(crate) fn failing(message: &str, route_chain_exhausted: bool) -> Self {
+    fn model_failure(class: &'static str, code: &str, route_chain_exhausted: bool) -> Self {
+        let failure = crate::model_failure::Failure::new(class, code);
+        let default = Self::default();
         Self {
-            result: ScriptResult::Fail {
-                message: message.to_string(),
+            result: ScriptResult::ModelFailure {
+                message: failure.summary(),
                 route_chain_exhausted,
             },
-            ..Default::default()
+            route_failures: vec![ScriptRouteFailure {
+                route: "primary".into(),
+                model: default.model.clone(),
+                provider: "openai".into(),
+                failure,
+                model_call: 1,
+                message_refs: Vec::new(),
+                rpc_id: None,
+            }],
+            ..default
         }
     }
 
@@ -4144,7 +4097,12 @@ impl Script {
         } else if let Some(repeat) = &self.repeat {
             repeat.clone()
         } else {
-            ScriptTurn::failing("scripted sequence exhausted", false)
+            ScriptTurn {
+                result: ScriptResult::BridgeFailure {
+                    message: "scripted sequence exhausted".into(),
+                },
+                ..Default::default()
+            }
         }
     }
 }
@@ -5160,7 +5118,7 @@ mod tests {
                 message_refs: vec![json!({"messageId": "tool-9", "seq": 9})],
                 rpc_id: None,
             }],
-            result: ScriptResult::Fail {
+            result: ScriptResult::ModelFailure {
                 message: "model/backend refusal (SAFETY)".into(),
                 route_chain_exhausted: true,
             },
@@ -5213,6 +5171,49 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scripted_bridge_failure_does_not_inherit_earlier_model_evidence() {
+        let fix = EngineFixture::new(
+            "bridge-after-refusal",
+            "reserved2",
+            json!({"consoleToken":"fixture-token","ownerQQ":8808,"allow":{"groups":[42]}}),
+        );
+        let script = Script::sequence(vec![ScriptTurn {
+            result: ScriptResult::BridgeFailure {
+                message: "model/backend timeout (TIMEOUT)".into(),
+            },
+            ..ScriptTurn::model_failure("refusal", "SAFETY", false)
+        }]);
+        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true)
+            .unwrap()
+            .with_scripted(script);
+        let outcome = engine
+            .run(TurnRequest {
+                key: "group:42".into(),
+                reason: "atMention".into(),
+                inbound: vec![],
+                prompt_refs: vec![],
+                cfg: fix.cfg(),
+                control: TurnControl::default_harness(),
+                payload: TurnPayload::Reserved2 {
+                    harness_prompt: "wake".into(),
+                    self_identity: None,
+                    dispatch_token: None,
+                    dispatch_deadline: None,
+                    dispatch_wake: None,
+                    retries_remaining: Some(true),
+                },
+            })
+            .await;
+        assert!(matches!(
+            outcome.disposition,
+            TurnDisposition::Failed {
+                attribution: FailureAttribution::BridgeFailure { message },
+                ..
+            } if message.as_str() == "model/backend timeout (TIMEOUT)"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn t344_scripted_multi_turn_sequence_distinguishes_attributions_and_outcomes() {
         let fix = EngineFixture::new(
             "seq",
@@ -5222,11 +5223,7 @@ mod tests {
         let script = Script::sequence(vec![
             ScriptTurn {
                 unsubmitted: true,
-                result: ScriptResult::Fail {
-                    message: "model/backend timeout (TIMEOUT)".into(),
-                    route_chain_exhausted: false,
-                },
-                ..Default::default()
+                ..ScriptTurn::model_failure("timeout", "TIMEOUT", false)
             },
             ScriptTurn::paused("send-unresolved", "ambiguous delivery"),
             ScriptTurn::answering("all good"),
@@ -5759,7 +5756,12 @@ mod tests {
             }
         });
 
-        engine.send_persona_failure_line(&mut active2, None).await;
+        let persona_attribution = FailureAttribution::ModelReported {
+            summary: "test".into(),
+        };
+        engine
+            .send_persona_failure_line(&mut active2, Some(&persona_attribution))
+            .await;
         let _ = done_tx2.send(());
         ticker2.await.unwrap();
         releaser2.join().unwrap();
@@ -5839,7 +5841,7 @@ mod tests {
         set_fixture_failure_line(&fix);
         let ctx = RuntimeContext::from_root(&fix.root).unwrap();
         let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true).unwrap()
-            .with_scripted(Script::sequence(vec![ScriptTurn::failing("model/backend boom", true)]));
+            .with_scripted(Script::sequence(vec![ScriptTurn::model_failure("backend", "BACKEND", true)]));
         let outcome = engine.run(TurnRequest {
             key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
             cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
@@ -6785,42 +6787,17 @@ mod tests {
             .unwrap()
             .with_scripted(Script::sequence(vec![
                 // 1) Terminal route exhaustion -> must send persona failureLine despite historical missing-batch intents.
-                ScriptTurn::failing("model/backend boom", true),
+                ScriptTurn::model_failure("backend", "BACKEND", true),
                 // 2) Upstream policy refusal -> must stay silent (no persona failureLine).
-                ScriptTurn {
-                    route_failures: vec![ScriptRouteFailure {
-                        route: "primary".into(),
-                        model: "model-a".into(),
-                        provider: "openai".into(),
-                        failure: crate::model_failure::Failure::new("refusal", "SAFETY"),
-                        model_call: 1,
-                        message_refs: vec![],
-                        rpc_id: None,
-                    }],
-                    result: ScriptResult::Fail {
-                        message: "model/backend refusal (SAFETY)".into(),
-                        route_chain_exhausted: true,
-                    },
-                    ..Default::default()
-                },
+                ScriptTurn::model_failure("refusal", "SAFETY", true),
                 // 3) Dispatched timeout (cancelled by turnTimeout while in flight) -> must stay silent.
                 ScriptTurn {
                     started_tx: Some(Arc::new(Mutex::new(Some(started_tx)))),
                     release_rx: Some(timeout_release.clone()),
-                    result: ScriptResult::Fail {
-                        message: "model/backend timeout (TIMEOUT)".into(),
-                        route_chain_exhausted: false,
-                    },
-                    ..Default::default()
+                    ..ScriptTurn::model_failure("timeout", "TIMEOUT", false)
                 },
                 // 4) Non-exhausted dispatched timeout -> must stay silent.
-                ScriptTurn {
-                    result: ScriptResult::Fail {
-                        message: "model/backend timeout (TIMEOUT)".into(),
-                        route_chain_exhausted: false,
-                    },
-                    ..Default::default()
-                },
+                ScriptTurn::model_failure("timeout", "TIMEOUT", false),
             ]));
 
         let make_req = |control: TurnControl| TurnRequest {
