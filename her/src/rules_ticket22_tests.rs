@@ -93,6 +93,24 @@ fn rule_switch_and_audit_use_the_same_snapshot_during_an_intervening_setting_cha
 }
 
 #[test]
+fn rule_receipt_uses_the_outbound_guard_active_when_the_write_takes_the_gate() {
+    let (_root, context) = fixture_runtime("rule gate", "fixture-rules-token");
+    let key = "rules.redLines.noLeaks";
+    crate::settings::apply(&context, key, &json!(false), "fixture", "console").unwrap();
+    let other = context.clone();
+    crate::console_rules::BEFORE_RULE_WRITE.with(|slot| slot.set(Some(Box::new(move || {
+        let _gate = crate::config_tx::acquire_config_gate(&other).unwrap();
+        crate::settings::apply(&other, "security.outboundGuard", &json!(false), "fixture", "console").unwrap();
+    }))));
+    let (status, saved) = admin_request(&context, "POST", "/api/rules/toggle",
+        Some(&json!({"id":key, "enabled":true, "confirm":true})));
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["rule"]["enabled"], true);
+    assert_eq!(saved["rule"]["effectiveEnabled"], false, "{saved}");
+    assert!(saved["rule"]["dependencyNote"].as_str().unwrap().contains("security.outboundGuard"));
+}
+
+#[test]
 fn rule_toggle_commits_once_even_when_the_config_view_breaks_after_commit() {
     let (_root, context) = fixture_runtime("rule receipt", "fixture-rules-token");
     let key = "rules.boundary.pushBack";

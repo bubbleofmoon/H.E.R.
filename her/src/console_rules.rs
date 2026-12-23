@@ -11,6 +11,8 @@ const JSON_TYPE: &str = "application/json; charset=utf-8";
 std::thread_local! {
     pub(crate) static BEFORE_RULE_HISTORY: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    pub(crate) static BEFORE_RULE_WRITE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 pub fn is_route(path: &str) -> bool {
@@ -106,9 +108,19 @@ fn toggle(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
         .ok_or((400, "enabled must be true or false".to_string()))?;
     let confirm = crate::settings::confirm_field(&Value::Object(fields.clone()))?;
     crate::settings::check_confirmation(confirm, &[entry.setting])?;
-    let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
+    #[cfg(test)]
+    BEFORE_RULE_WRITE.with(|slot| {
+        if let Some(run) = slot.take() {
+            run();
+        }
+    });
     let mut reply = caller.with_authority(|authority| {
         crate::config_tx::commit_setting_write(context, authority, || {
+            // A concurrent Settings save may have changed the guard before we took the gate.
+            // Read once without queuing behind another writer or querying after commit.
+            let deadline = std::time::Instant::now() + crate::settings::WAL_SWITCH_WAIT;
+            let cfg = context.load_config_document_now(deadline, None)
+                .map_err(|_| (503, "rule configuration is unavailable".to_string()))?;
             let applied = crate::settings::apply(
                 context,
                 entry.setting.key,
