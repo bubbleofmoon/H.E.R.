@@ -1388,12 +1388,10 @@ struct Job {
 }
 
 impl Job {
-    async fn settle(mut self, journal: &SharedJournal, processing: bool) -> Result<(), String> {
+    async fn settle(mut self, journal: &SharedJournal) -> Result<(), String> {
         // Processing events cannot replay. Release ownership before recovery
         // sees the commit and emits its one notification for a returned hold.
-        if processing {
-            drop(self.pending.take());
-        }
+        drop(self.pending.take());
         journal.mark_handled(self.inbound, now_ms()).await
     }
 }
@@ -1980,13 +1978,12 @@ async fn worker_with_defer_counter(
                 None => break,
             }
         };
-        let processing = match journal.mark_processing(job.inbound.clone(), now_ms()).await {
-            Ok(()) => true,
-            Err(error) => {
-                println!("[chat] ❌ {key} 事件状态写入失败：{error}");
-                false
-            }
-        };
+        if let Err(error) = journal.mark_processing(job.inbound.clone(), now_ms()).await {
+            // Do not submit from a replayable receipt. Keep the original
+            // queued job and its ownership while the journal recovers.
+            defer_retry!(job, format!("❌ 事件状态写入失败，稍后重试：{error}"));
+            continue;
+        }
         let cfg = match context.load_config() {
             Ok(cfg) => cfg,
             Err(error) => {
@@ -1998,7 +1995,7 @@ async fn worker_with_defer_counter(
             JobCheck::Valid => {}
             JobCheck::Stale(reason) => {
                 println!("[chat] {key} {}", if reason.is_empty() { "模式或权限已变化，丢弃排队的指令" } else { reason });
-                let _ = job.settle(&journal, processing).await;
+                let _ = job.settle(&journal).await;
                 continue;
             }
             JobCheck::Defer(reason) => {
@@ -2012,7 +2009,7 @@ async fn worker_with_defer_counter(
             Ok(e) => e.with_owner_interactions(mailbox.clone()),
             Err(error) => {
                 println!("[chat] ❌ {key} 无法初始化回合引擎：{error}");
-                let _ = job.settle(&journal, processing).await;
+                let _ = job.settle(&journal).await;
                 continue;
             }
         };
@@ -2139,7 +2136,7 @@ async fn worker_with_defer_counter(
                 }
             }
         }
-        if let Err(error) = job.settle(&journal, processing).await {
+        if let Err(error) = job.settle(&journal).await {
             println!("[chat] ❌ {key} 事件状态写入失败：{error}");
         }
     }
@@ -4329,6 +4326,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_deadline_processing_failure_keeps_the_job_until_durable() {
+        let model = t249_start_fake_model();
+        let (root, context, journal) = t249_setup_runtime("journal-claim", "chat", json!({}), &model.url);
+        let key = "group:420042";
+        let event = "group:420042|message:plain";
+        let cfg = context.load_config().unwrap();
+        let stamp = crate::social_state::mode_stamp(&context).unwrap();
+        crate::social_state::ensure_or_rotate(&context, key, false).unwrap();
+        journal.record_received(event.into(), key.into(), "{}".into(), now_ms()).await.unwrap();
+
+        let conn = rusqlite::Connection::open(root.join("data/inbound.db")).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER media_deadline_block_processing
+             BEFORE UPDATE OF stage ON inbound_events
+             WHEN NEW.stage = 'processing'
+             BEGIN SELECT RAISE(ABORT, 'test'); END;",
+        )
+        .unwrap();
+
+        let defers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker_with_defer_counter(
+            context.clone(), journal.clone(), key.into(), rx, None, Some(defers.clone()),
+        ));
+        let workers = Workers::default();
+        workers.0.lock().unwrap().senders.insert(key.into(), tx);
+        let mut hub = Hub::new(&context, journal.clone(), &cfg, None)
+            .unwrap()
+            .with_workers(workers.clone());
+        hub.dispatch(key, Job {
+            prompt: "plain message".into(), media: vec![], ack: None, inbound: vec![event.into()],
+            owner: false, resets: Some(0), mode_stamp: stamp, admission: None,
+            admission_retries: 0, control: None, pending: None,
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let stage = journal.run(|j| j.stage_of(event)).await.unwrap();
+                assert!(model.prompts.lock().unwrap().is_empty(), "job submitted without a durable claim");
+                assert_eq!(stage.as_deref(), Some("received"), "the receipt must remain unprocessed");
+                if defers.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(workers.replayable(&journal).await.unwrap().is_empty());
+        conn.execute_batch("DROP TRIGGER media_deadline_block_processing;").unwrap();
+        drop(conn);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while journal.run(|j| j.stage_of(event)).await.unwrap().as_deref() != Some("handled") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(model.prompts.lock().unwrap().len(), 1);
+
+        drop(hub);
+        drop(workers);
+        tokio::time::timeout(Duration::from_secs(5), worker_handle).await.unwrap().unwrap();
+        journal.drain().await;
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn media_deadline_handed_back_event_is_visible_before_worker_resumes() {
         let (root, context, journal) = t249_setup_runtime("handoff", "chat", json!({}), "http://127.0.0.1:1");
         let key = "group:420042";
@@ -4361,7 +4425,7 @@ mod tests {
             }).await.unwrap();
         });
         wait.await.unwrap();
-        let mut settling = Box::pin(job.settle(&journal, true));
+        let mut settling = Box::pin(job.settle(&journal));
         assert!(futures_util::poll!(settling.as_mut()).is_pending());
         release.send(()).unwrap();
         paused.await.unwrap();
