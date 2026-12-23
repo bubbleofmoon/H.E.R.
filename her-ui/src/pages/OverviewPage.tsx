@@ -11,12 +11,10 @@ import {
 } from 'lucide-react';
 import {
   PendingItem,
-  StatusDetail,
   TokenSeriesResponse,
   TokenSummaryResponse,
   fetchInboundGaps,
   fetchPendingDetailed,
-  fetchStatusDetail,
   fetchTokenSeries24h,
   fetchTokenSummary,
   fetchTurns,
@@ -52,30 +50,33 @@ export const OverviewPage: React.FC = () => {
     conversations,
     pushToast,
     refreshLiveData,
+    statusDetail: status,
+    statusPhase,
+    statusAt,
+    runState,
   } = useConsole();
 
   const [loading, setLoading] = useState(true);
-  const [lastUpdated, setLastUpdated] = useState<string>('—');
+  const lastUpdated = statusAt === null ? '—' : new Date(statusAt).toLocaleTimeString('zh-CN', { hour12: false });
   const [partialError, setPartialError] = useState<string | null>(null);
-  const [status, setStatus] = useState<StatusDetail | null>(null);
   const [pending, setPending] = useState<PendingItem[]>([]);
   const [series24h, setSeries24h] = useState<TokenSeriesResponse | null>(null);
   const [tokenSummary, setTokenSummary] = useState<TokenSummaryResponse | null>(null);
   const [pausedTurnCount, setPausedTurnCount] = useState(0);
   const [unresolvedGapCount, setUnresolvedGapCount] = useState(0);
 
-  const [modeDraft, setModeDraft] = useState('mimic');
-  const [presetDraft, setPresetDraft] = useState('');
+  const [modeEdit, setModeEdit] = useState<{ mode: string; preset: string } | null>(null);
+  const modeDraft = modeEdit?.mode ?? status?.mode ?? '';
+  const presetDraft = modeEdit?.preset ?? status?.closedAgentPreset ?? '';
   const [busyAction, setBusyAction] = useState(false);
   const [customReplies, setCustomReplies] = useState<Record<string, string>>({});
   usePageEditor(busyAction, React.useMemo(() => {
-    const changed = modeDraft !== (status?.mode ?? 'mimic') || presetDraft !== (status?.closedAgentPreset ?? '');
+    const changed = modeDraft !== (status?.mode ?? '') || presetDraft !== (status?.closedAgentPreset ?? '');
     return changed || Object.values(customReplies).some(Boolean) ? { label: '总览中的未保存内容' } : null;
   }, [modeDraft, presetDraft, status?.mode, status?.closedAgentPreset, customReplies]));
 
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
-  const modeTouchedRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -84,13 +85,12 @@ export const OverviewPage: React.FC = () => {
     };
   }, []);
 
-  const loadAll = useCallback(async (quiet = false, resetModeDraft = false) => {
+  const loadAll = useCallback(async (quiet = false) => {
     const seq = ++loadSeqRef.current;
     if (!quiet) setLoading(true);
 
-    const [statusRes, pendingRes, seriesRes, summaryRes, turnsRes, gapsRes] =
+    const [pendingRes, seriesRes, summaryRes, turnsRes, gapsRes] =
       await Promise.allSettled([
-        fetchStatusDetail(),
         fetchPendingDetailed(),
         fetchTokenSeries24h(),
         fetchTokenSummary(),
@@ -101,18 +101,6 @@ export const OverviewPage: React.FC = () => {
     if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
     const failedSources: string[] = [];
-
-    if (statusRes.status === 'fulfilled') {
-      const s = statusRes.value;
-      setStatus(s);
-      if (resetModeDraft || !modeTouchedRef.current) {
-        setModeDraft(s.mode);
-        setPresetDraft(s.closedAgentPreset || '');
-        modeTouchedRef.current = false;
-      }
-    } else {
-      failedSources.push('运行状态');
-    }
 
     if (pendingRes.status === 'fulfilled') {
       setPending(pendingRes.value.pending);
@@ -150,19 +138,12 @@ export const OverviewPage: React.FC = () => {
       setPartialError(null);
     }
 
-    if (statusRes.status === 'fulfilled') {
-      const now = new Date();
-      setLastUpdated(
-        `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`,
-      );
-    }
-
     setLoading(false);
   }, []);
 
   const refreshAll = useCallback(
-    async (quiet = false, resetModeDraft = false) => {
-      await Promise.all([loadAll(quiet, resetModeDraft), refreshLiveData()]);
+    async (quiet = false) => {
+      await Promise.all([loadAll(quiet), refreshLiveData()]);
     },
     [loadAll, refreshLiveData],
   );
@@ -171,17 +152,17 @@ export const OverviewPage: React.FC = () => {
     let cancelled = false;
     void Promise.resolve().then(() => {
       if (!cancelled) {
-        void loadAll(false, true);
+        void loadAll();
       }
     });
     const timer = window.setInterval(() => {
       if (!document.hidden) {
-        void loadAll(true, false);
+        void loadAll(true);
       }
     }, 15_000);
     const onVisibility = () => {
       if (!document.hidden) {
-        void loadAll(true, false);
+        void loadAll(true);
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
@@ -193,15 +174,21 @@ export const OverviewPage: React.FC = () => {
   }, [loadAll]);
 
   const selectedMode = MODE_OPTIONS.find((option) => option.value === modeDraft);
+  const ready = statusPhase === 'ready';
+  const modeAvailable = ready && MODE_OPTIONS.some(option => option.value === status?.mode);
+  const roleAvailable = ready && (status?.roleMode === 'active' || status?.roleMode === 'silent');
+  const pauseAvailable = ready && typeof status?.socialV2Paused === 'boolean';
+  const gateway = ready ? status?.snowluma : undefined;
+  const gatewayReady = gateway?.ready === true;
 
   const handleSaveMode = async () => {
-    if (busyAction) return;
+    if (busyAction || !modeAvailable || !selectedMode) return;
     setBusyAction(true);
     try {
       await saveMode(modeDraft, modeDraft === 'closed-agent' ? presetDraft : undefined);
-      modeTouchedRef.current = false;
-      pushToast(`参与模式已切换为 ${selectedMode?.label || modeDraft}`, 'success');
-      await refreshAll(true, true);
+      setModeEdit(null);
+      pushToast(`参与模式已切换为 ${selectedMode.label}`, 'success');
+      await refreshAll(true);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '切换参与模式失败', 'danger');
     } finally {
@@ -210,13 +197,13 @@ export const OverviewPage: React.FC = () => {
   };
 
   const handleToggleSilent = async (nextSilent: boolean) => {
-    if (busyAction) return;
+    if (busyAction || !roleAvailable) return;
     setBusyAction(true);
     try {
       const target = nextSilent ? 'silent' : 'active';
       await saveRoleMode(target);
       pushToast(nextSilent ? '已开启全局静默模式' : '已恢复全局活跃响应', 'success');
-      await Promise.all([loadAll(true, false), refreshLiveData()]);
+      await refreshAll(true);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '切换静默状态失败', 'danger');
     } finally {
@@ -225,12 +212,12 @@ export const OverviewPage: React.FC = () => {
   };
 
   const handleTogglePaused = async (nextPaused: boolean) => {
-    if (busyAction) return;
+    if (busyAction || !pauseAvailable) return;
     setBusyAction(true);
     try {
       await saveSocialV2Activity(nextPaused);
       pushToast(nextPaused ? '已暂停二代仿真调度' : '已恢复二代仿真调度', 'success');
-      await Promise.all([loadAll(true, false), refreshLiveData()]);
+      await refreshAll(true);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '切换暂停状态失败', 'danger');
     } finally {
@@ -265,13 +252,7 @@ export const OverviewPage: React.FC = () => {
       <PageHeader
         title="总览"
         description="实时运行态势、待处理审批与提问、快捷模式切换及近期活动日志。"
-        badge={
-          status?.socialV2Paused ? (
-            <Badge tone="warn">已暂停</Badge>
-          ) : (
-            <Badge tone="success">运行中</Badge>
-          )
-        }
+        badge={<Badge tone={runState === '运行中' ? 'success' : 'warn'}>{runState}</Badge>}
         actions={
           <div className="flex items-center gap-2 text-compact text-fg-muted">
             <span className="inline-flex items-center gap-1 tabular-nums">
@@ -282,7 +263,7 @@ export const OverviewPage: React.FC = () => {
               size="sm"
               variant="secondary"
               disabled={loading}
-              onClick={() => void refreshAll(false, false)}
+              onClick={() => void refreshAll()}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden={true} />
               立即刷新
@@ -311,7 +292,7 @@ export const OverviewPage: React.FC = () => {
         </Callout>
       )}
 
-      {status?.quotaBackoff?.active && (
+      {ready && status?.quotaBackoff?.active && (
         <Callout tone="warn" role="alert" compact className="quota-backoff-banner">
           <div>
             配额退避中：已暂停机会型唤醒与主动搭话，指向性唤醒和管理员私聊不受影响。
@@ -344,18 +325,19 @@ export const OverviewPage: React.FC = () => {
         <Card className="p-3.5">
           <div className="text-micro font-medium text-fg-muted">桥接与网关</div>
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
-            <Badge tone={status?.snowluma?.connected ? 'success' : 'warn'}>
-              {status?.snowluma?.connected ? 'QQ 网关已连接' : 'QQ 网关未知/断开'}
+            <Badge tone={gatewayReady ? 'success' : 'warn'}>
+              {gatewayReady ? 'QQ 网关就绪'
+                : gateway?.connected === true && gateway.ready === false ? 'QQ 网关已连接，尚未就绪'
+                : gateway?.connected === false ? 'QQ 网关已断开' : 'QQ 网关状态未知'}
             </Badge>
-            {status?.quotaBackoff && (
-              <Badge tone={status.quotaBackoff.active ? 'warn' : 'neutral'}>
-                {status.quotaBackoff.active ? '配额退避中' : '配额正常'}
-              </Badge>
-            )}
+            <Badge tone={ready && status?.quotaBackoff?.active ? 'warn' : 'neutral'}>
+              {!ready || typeof status?.quotaBackoff?.active !== 'boolean' ? '配额状态未知'
+                : status.quotaBackoff.active ? '配额退避中' : '配额正常'}
+            </Badge>
           </div>
           <div className="mt-2 truncate text-micro text-fg-secondary">
-            {status?.snowluma?.hint ||
-              (status?.role ? `当前人设：${status.role}` : '使用默认人设分配')}
+            {gateway?.hint || (!ready ? '参与状态尚未确认' :
+              status?.role ? `当前人设：${status.role}` : '使用默认人设分配')}
           </div>
         </Card>
 
@@ -614,6 +596,11 @@ export const OverviewPage: React.FC = () => {
           <CardHeader title="快捷运行控制" subtitle="即时生效的全局参与开关与模式切换" />
           <div className="space-y-4 p-4 text-compact">
             <div className="space-y-2">
+              <p className="text-caption text-fg-muted">
+                {statusPhase === 'stale' ? '上次确认的参与模式' : '已保存的参与模式'} {status?.mode ?? '—'}
+                {status?.mode === 'closed-agent' && ` · 预设 ${status.closedAgentPreset || '默认'}`}
+                {ready && !modeAvailable && '（暂不支持）'}
+              </p>
               <div className="space-y-1">
                 <label htmlFor="overview-global-mode" className="block text-fg-secondary">
                   全局参与模式
@@ -621,13 +608,11 @@ export const OverviewPage: React.FC = () => {
                 <Select
                   id="overview-global-mode"
                   value={modeDraft}
-                  onChange={(e) => {
-                    modeTouchedRef.current = true;
-                    setModeDraft(e.target.value);
-                  }}
+                  disabled={busyAction || !modeAvailable}
+                  onChange={e => setModeEdit({ mode: e.target.value, preset: presetDraft })}
                 >
                   {!selectedMode && (
-                    <option value={modeDraft}>{modeDraft}</option>
+                    <option value={modeDraft}>{modeDraft || '—'}</option>
                   )}
                   {MODE_OPTIONS.map(({ value, label }) => (
                     <option key={value} value={value}>
@@ -646,10 +631,8 @@ export const OverviewPage: React.FC = () => {
                     id="overview-closed-agent-preset"
                     type="text"
                     value={presetDraft}
-                    onChange={(e) => {
-                      modeTouchedRef.current = true;
-                      setPresetDraft(e.target.value);
-                    }}
+                    disabled={busyAction || !modeAvailable}
+                    onChange={e => setModeEdit({ mode: modeDraft, preset: e.target.value })}
                     placeholder="可选预设 ID"
                   />
                 </div>
@@ -658,7 +641,7 @@ export const OverviewPage: React.FC = () => {
               <Button
                 size="sm"
                 variant="primary"
-                disabled={busyAction}
+                disabled={busyAction || !modeAvailable || !selectedMode}
                 onClick={() => void handleSaveMode()}
                 className="w-full"
               >
@@ -674,7 +657,7 @@ export const OverviewPage: React.FC = () => {
                 </div>
                 <Switch
                   checked={status?.roleMode === 'silent'}
-                  disabled={busyAction || !status}
+                  disabled={busyAction || !roleAvailable}
                   onChange={(next) => void handleToggleSilent(next)}
                   label="全局静默模式"
                 />
@@ -682,11 +665,11 @@ export const OverviewPage: React.FC = () => {
 
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5">
-                  {status?.socialV2Paused ? (
+                  {pauseAvailable && (status?.socialV2Paused ? (
                     <PauseCircle className="h-3.5 w-3.5 text-warn-fg" aria-hidden={true} />
                   ) : (
                     <PlayCircle className="h-3.5 w-3.5 text-success-fg" aria-hidden={true} />
-                  )}
+                  ))}
                   <div>
                     <div className="font-medium text-fg">暂停二代仿真调度</div>
                     <div className="text-micro text-fg-muted">仅冻结 mimic 唤醒与代理派发</div>
@@ -694,7 +677,7 @@ export const OverviewPage: React.FC = () => {
                 </div>
                 <Switch
                   checked={status?.socialV2Paused === true}
-                  disabled={busyAction || !status}
+                  disabled={busyAction || !pauseAvailable}
                   onChange={(next) => void handleTogglePaused(next)}
                   label="暂停二代仿真调度"
                 />
