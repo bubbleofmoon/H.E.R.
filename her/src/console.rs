@@ -4697,8 +4697,8 @@ fn handle_mode_post_for(context: &RuntimeContext, body: &str) -> Result<Value, (
 
 /// `GET /api/status` of a selected runtime reports what is stored there: the mode, the closed-agent
 /// preset, the active role and its role mode.
-fn overlay_runtime_status(context: &RuntimeContext, payload: &mut Value) -> Result<(), (u16, String)> {
-    let snapshot = social_state::mode_stamp(context).map_err(SocialError::into_http)?;
+fn overlay_runtime_status(context: &RuntimeContext, payload: &mut Value) -> Result<(), SocialError> {
+    let snapshot = social_state::mode_stamp(context)?;
     payload["mode"] = json!(snapshot.mode);
     payload["closedAgentPreset"] = json!(snapshot.closed_agent_preset);
     if let Ok(state) = read_role_state(context) {
@@ -8072,11 +8072,17 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
             let payload = match context.read_social_state() {
                 Ok(state) => {
                     let mut payload = handle_status_with_state(cfg, state);
-                    if let Err((code, message)) = overlay_runtime_status(context, &mut payload) {
+                    if let Err(error) = overlay_runtime_status(context, &mut payload) {
+                        let retired = matches!(&error, SocialError::RetiredMode(_));
+                        let (code, message) = error.into_http();
+                        let mut body = json!({ "ok": false, "error": message });
+                        if retired {
+                            body["retiredMode"] = json!(true);
+                        }
                         return (
                             code,
                             "application/json; charset=utf-8".to_string(),
-                            json!({ "ok": false, "error": message }).to_string(),
+                            body.to_string(),
                         );
                     }
                     payload["quotaBackoff"] = crate::quota_backoff::status_json(
@@ -9735,6 +9741,7 @@ pub(super) mod tests {
         let writes = [
             ("/api/mode", json!({"mode":"chatonly","expected":{"mode":"mimic","closedAgentPreset":""}})),
             ("/api/mode", json!({"mode":"mimic","closedAgentPreset":"future","expected":{"mode":"mimic","closedAgentPreset":""}})),
+            ("/api/mode", json!({"mode":"mimic","expected":{"retired":true}})),
             ("/api/settings/set", json!({"setting":"reply.wakeQuietMs","value":4000})),
             ("/api/whitelist", json!({"confirm":true,"allow":{"groups":[7001]}})),
             ("/api/security", json!({"confirm":true,"outboundGuard":false})),
@@ -9747,6 +9754,9 @@ pub(super) mod tests {
         ];
         for (path, body) in writes {
             let (root, context, cookie, _, _) = browser_fixture("browser revoked at gate");
+            if body["expected"]["retired"] == true {
+                std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved"}"#).unwrap();
+            }
             let before = std::fs::read(root.0.join("config/config.json")).unwrap();
             let context_for_cut = context.clone();
             AFTER_ADMISSION.with(|hook| *hook.borrow_mut() = Some(Box::new(move || {
@@ -19315,6 +19325,75 @@ pub(super) mod tests {
             .filter(|n| n.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "残留临时文件：{leftovers:?}");
+    }
+
+    #[test]
+    fn retired_mode_status_requires_exact_top_level_eligibility_and_rejects_unsafe_repairs() {
+        let (root, ctx) = fixture_runtime("retired-status", "fixture-retired-status");
+        let path = root.0.join("data/mode.json");
+        let repair = json!({"mode": "mimic", "expected": {"retired": true}});
+
+        let eligible = r#"{"mode":"reserved","closedAgentPreset":"keep-me","revision":"r1"}"#;
+        std::fs::write(&path, eligible).unwrap();
+        let (code, body) = admin_request(&ctx, "GET", "/api/status", None);
+        assert_eq!(code, 500, "{body}");
+        assert_eq!(body["retiredMode"], true, "top-level retired mode must be eligible: {body}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), eligible, "status mutated storage");
+
+        for (label, raw) in [
+            ("invalid revision", r#"{"mode":"reserved","revision":8}"#),
+            ("nested only", r#"{"mode":"mimic","conversations":{"group:42":"reserved"}}"#),
+            ("malformed JSON", r#"{"mode":"reserved""#),
+            (
+                "nested reserved",
+                r#"{"mode":"reserved","closedAgentPreset":"keep-me","conversations":{"group:42":{"mode":"reserved"}}}"#,
+            ),
+            (
+                "invalid sibling",
+                r#"{"mode":"reserved","closedAgentPreset":7,"revision":"r1"}"#,
+            ),
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            let (code, body) = admin_request(&ctx, "GET", "/api/status", None);
+            assert_eq!(code, 500, "{label}: {body}");
+            assert_ne!(body["retiredMode"], true, "{label} must not be repair-eligible: {body}");
+
+            let (code, body) = admin_request(&ctx, "POST", "/api/mode", Some(&repair));
+            assert_eq!(code, 500, "{label}: repair must be rejected: {body}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw, "{label} mutated storage");
+        }
+    }
+
+    #[test]
+    fn retired_mode_repair_validates_expected_preserves_preset_and_rejects_stale_tabs() {
+        let (root, ctx) = fixture_runtime("retired-repair", "fixture-retired-repair");
+        let path = root.0.join("data/mode.json");
+        let initial = r#"{"mode":"reserved","closedAgentPreset":"before","revision":"r1"}"#;
+        std::fs::write(&path, initial).unwrap();
+
+        for bad in [
+            json!({"mode": "mimic", "expected": "retired"}),
+            json!({"mode": "chatonly", "expected": {"retired": false}}),
+            json!({"mode": "chatonly", "expected": {"retired": true, "extra": 0}}),
+            json!({"mode": "mimic", "expected": {"retired": true}, "closedAgentPreset": "after"}),
+        ] {
+            let (code, body) = admin_request(&ctx, "POST", "/api/mode", Some(&bad));
+            assert_eq!(code, 400, "{bad}: {body}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), initial, "{bad} mutated storage");
+        }
+
+        let repair = json!({"mode": "mimic", "expected": {"retired": true}});
+        let (code, body) = admin_request(&ctx, "POST", "/api/mode", Some(&repair));
+        assert_eq!(code, 200, "{body}");
+        let repaired = std::fs::read_to_string(&path).unwrap();
+        let doc: Value = serde_json::from_str(&repaired).unwrap();
+        assert_eq!(doc["mode"], "mimic");
+        assert_eq!(doc["closedAgentPreset"], "before", "repair must preserve the stored preset");
+
+        let stale = json!({"mode": "chatonly", "expected": {"retired": true}});
+        let (code, body) = admin_request(&ctx, "POST", "/api/mode", Some(&stale));
+        assert_eq!(code, 409, "a repair superseded by another tab must conflict: {body}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), repaired, "stale repair mutated storage");
     }
 
     #[test]

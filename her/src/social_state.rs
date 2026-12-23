@@ -38,6 +38,7 @@ pub enum SocialError {
     NotFound(String),
     Conflict(String),
     Storage(String),
+    RetiredMode(String),
     Unavailable(String),
 }
 
@@ -49,7 +50,7 @@ impl SocialError {
             Self::Forbidden(_) => 403,
             Self::NotFound(_) => 404,
             Self::Conflict(_) => 409,
-            Self::Storage(_) => 500,
+            Self::Storage(_) | Self::RetiredMode(_) => 500,
             Self::Unavailable(_) => 503,
         }
     }
@@ -62,6 +63,7 @@ impl SocialError {
             | Self::NotFound(msg)
             | Self::Conflict(msg)
             | Self::Storage(msg)
+            | Self::RetiredMode(msg)
             | Self::Unavailable(msg) => msg,
         }
     }
@@ -74,6 +76,7 @@ impl SocialError {
             Self::NotFound(m) => Self::NotFound(format!("{m}{suffix}")),
             Self::Conflict(m) => Self::Conflict(format!("{m}{suffix}")),
             Self::Storage(m) => Self::Storage(format!("{m}{suffix}")),
+            Self::RetiredMode(m) => Self::RetiredMode(format!("{m}{suffix}")),
             Self::Unavailable(m) => Self::Unavailable(format!("{m}{suffix}")),
         }
     }
@@ -87,6 +90,7 @@ impl SocialError {
             | Self::NotFound(msg)
             | Self::Conflict(msg)
             | Self::Unavailable(msg)
+            | Self::RetiredMode(msg)
             | Self::Storage(msg) => msg,
         };
         (status, message)
@@ -898,7 +902,7 @@ impl Eq for ModeStamp {}
 
 fn validate_mode_text(raw: Option<&str>) -> Result<ModeStamp, SocialError> {
     let (mode, closed_agent_preset, revision) = stored_selection(raw)?;
-    let mode = mode.ok_or_else(|| SocialError::Storage(crate::mode::RETIRED_RESERVED_MESSAGE.to_string()))?;
+    let mode = mode.ok_or_else(|| SocialError::RetiredMode(crate::mode::RETIRED_RESERVED_MESSAGE.to_string()))?;
     Ok(ModeStamp { mode, closed_agent_preset, revision })
 }
 
@@ -966,12 +970,25 @@ pub(crate) fn mode_checked(context: &RuntimeContext) -> Result<Mode, SocialError
     Ok(mode_stamp(context)?.mode)
 }
 
-fn expected_selection(value: &Value) -> Result<(Mode, &str), SocialError> {
-    let invalid = || SocialError::BadInput("expected 必须仅含有效的 mode 和 closedAgentPreset 字符串".into());
-    let fields = value.as_object().filter(|fields| fields.len() == 2).ok_or_else(invalid)?;
+enum ExpectedSelection<'a> {
+    Active(Mode, &'a str),
+    Retired,
+}
+
+fn expected_selection(value: &Value) -> Result<ExpectedSelection<'_>, SocialError> {
+    let invalid = || SocialError::BadInput("原模式必须包含有效模式与预设，或明确指定修复已停用的模式".into());
+    let Some(fields) = value.as_object() else {
+        return Err(invalid());
+    };
+    if fields.len() == 1 && matches!(fields.get("retired"), Some(Value::Bool(true))) {
+        return Ok(ExpectedSelection::Retired);
+    }
+    if fields.len() != 2 {
+        return Err(invalid());
+    }
     let mode = fields.get("mode").and_then(Value::as_str).and_then(Mode::parse).ok_or_else(invalid)?;
     let preset = fields.get("closedAgentPreset").and_then(Value::as_str).ok_or_else(invalid)?;
-    Ok((mode, preset))
+    Ok(ExpectedSelection::Active(mode, preset))
 }
 
 pub(crate) fn set_mode(
@@ -1003,6 +1020,9 @@ pub(crate) fn set_mode_with(
         ));
     };
     let expected = expected.map(expected_selection).transpose()?;
+    if preset.is_some() && matches!(expected, Some(ExpectedSelection::Retired)) {
+        return Err(SocialError::BadInput("修复时不能同时修改预设".into()));
+    }
     let _restore_gate =
         crate::restore::writer_gate_shared(context).map_err(SocialError::Unavailable)?;
     let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
@@ -1013,7 +1033,7 @@ fn set_mode_isolated_locked(
     context: &RuntimeContext,
     mode: Mode,
     preset: Option<&Value>,
-    expected: Option<(Mode, &str)>,
+    expected: Option<ExpectedSelection<'_>>,
     stopper: &dyn SessionStopper,
 ) -> Result<Value, SocialError> {
     let existing = context
@@ -1022,7 +1042,10 @@ fn set_mode_isolated_locked(
     let (existing_mode, existing_preset, mut revision) = stored_selection(existing.as_deref())?;
     // The interaction lock serializes mode writers. Compare the stored preset even
     // while inactive, before rotating tokens, retiring sessions or pausing reminders.
-    if expected.is_some_and(|(original, preset)| existing_mode != Some(original) || existing_preset != preset) {
+    if expected.is_some_and(|prior| match prior {
+        ExpectedSelection::Active(original, preset) => existing_mode != Some(original) || existing_preset != preset,
+        ExpectedSelection::Retired => existing_mode.is_some(),
+    }) {
         return Err(SocialError::Conflict("运行模式或预设已变更，请刷新后重试".into()));
     }
     let preset_str = match preset {
