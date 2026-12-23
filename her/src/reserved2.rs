@@ -6871,55 +6871,113 @@ mod tests {
         }).await.expect("the wait-limit fixture must settle");
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ObservationCapEnd {
+        ObservationSleep,
+        TurnTimeout,
+    }
+
     #[tokio::test]
     async fn ticket159_reserved2_harness_observation_cap_completes_both_stores() {
+        observation_cap_with_refusal(false, ObservationCapEnd::ObservationSleep).await;
+    }
+
+    #[tokio::test]
+    async fn observation_cap_keeps_the_first_route_refusal_once() {
+        observation_cap_with_refusal(true, ObservationCapEnd::ObservationSleep).await;
+    }
+
+    #[tokio::test]
+    async fn observation_cap_refusal_turn_timeout_keeps_first_route_refusal() {
+        observation_cap_with_refusal(true, ObservationCapEnd::TurnTimeout).await;
+    }
+
+    async fn observation_cap_with_refusal(refuse_first: bool, mode: ObservationCapEnd) {
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             let model = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let (_root, mut hub, console) = harness_cap_fixture("harness-cap-observation", Some(model.local_addr().unwrap())).await;
+            if refuse_first {
+                let mut cfg = hub.context.load_config().unwrap();
+                cfg["harness"]["routes"] = json!([{"id":"a","model":"model-a"},{"id":"b","model":"model-b"}]);
+                hub.context.write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes()).unwrap();
+            }
             let (before_check, cap_poll) = tokio::sync::oneshot::channel();
             let _task = start_harness_cap_wake(&mut hub, |pipe| {
                 pipe.set_harness_cap_poll_hook(before_check);
             }).await;
             let (snapshot, _) = harness_cap_request(&console, "/api/socialV2/wake-snapshot").await;
             harness_cap_response(snapshot, "application/json", "null").await;
-            let (request, _) = harness_cap_request(&model, "/v1/chat/completions").await;
+            if refuse_first {
+                let (first, input) = harness_cap_request(&model, "/v1/chat/completions").await;
+                assert_eq!(input["model"], "model-a");
+                let chunk = json!({"id":"blocked","object":"chat.completion.chunk","model":"model-a",
+                    "choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]});
+                harness_cap_response(first, "text/event-stream", &format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
+            }
+            let (request, input) = harness_cap_request(&model, "/v1/chat/completions").await;
+            assert_eq!(input["model"], if refuse_first { "model-b" } else { "fake-chat" });
             let release_check = cap_poll.await.unwrap();
-            let call = json!({"index":0,"id":"observe","type":"function","function":{
-                "name":"qq_wait_for_messages","arguments":r#"{"key":"","token":"","purpose":"messages","timeoutMs":60000}"#
-            }});
-            let chunk = json!({"id":"observation-fixture","object":"chat.completion.chunk","model":"fake-chat",
-                "choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[call]},"finish_reason":null}]});
-            let end = json!({"id":"observation-fixture","object":"chat.completion.chunk","model":"fake-chat",
-                "choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
-            let body = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
-            harness_cap_response(request, "text/event-stream", &body).await;
-            let (wait, input) = harness_cap_request(&console, "/api/socialV2/wait").await;
-            assert_eq!(input["purpose"], "messages");
-
             let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
             let turn_id = turns.iter().find(|t| t.key == HARNESS_CAP_KEY).unwrap().id.clone();
-            let token = hub.active[HARNESS_CAP_KEY].admitted_token();
-            let generation = crate::send_outbox::token_epoch(&token);
-            let _lease = social_state::hold_test_observation_wait(&hub.context, HARNESS_CAP_KEY, &token, &turn_id);
-            set_harness_cap_engagement(&hub.context, Value::Null);
-            release_check.send(()).unwrap();
-            while social_state::token(&hub.context, HARNESS_CAP_KEY).unwrap().as_deref() == Some(token.as_str()) {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            harness_cap_http_response(wait, "403 Forbidden", "application/json", "{}").await;
-            wait_for_harness_cap_wake(&hub).await;
-            hub.tick("bot", 9001).await.unwrap();
+            if mode == ObservationCapEnd::TurnTimeout {
+                set_harness_cap_engagement(&hub.context, Value::Null);
+                release_check.send(()).unwrap();
+                wait_for_harness_cap_wake(&hub).await;
+                hub.tick("bot", 9001).await.unwrap();
+                let ended = crate::turn_ledger::read_turn(&hub.context, &turn_id).unwrap().unwrap();
+                assert_eq!(ended.state, crate::turn_ledger::State::Cancelled);
+                assert_eq!(ended.outcome_reason, "turnTimeout");
+                drop(request);
+            } else {
+                let call = json!({"index":0,"id":"observe","type":"function","function":{
+                    "name":"qq_wait_for_messages","arguments":r#"{"key":"","token":"","purpose":"messages","timeoutMs":60000}"#
+                }});
+                let chunk = json!({"id":"observation-fixture","object":"chat.completion.chunk","model":"fake-chat",
+                    "choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[call]},"finish_reason":null}]});
+                let end = json!({"id":"observation-fixture","object":"chat.completion.chunk","model":"fake-chat",
+                    "choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                let body = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+                harness_cap_response(request, "text/event-stream", &body).await;
+                let (wait, input) = harness_cap_request(&console, "/api/socialV2/wait").await;
+                assert_eq!(input["purpose"], "messages");
 
-            let ended = crate::turn_ledger::read_turn(&hub.context, &turn_id).unwrap().unwrap();
-            assert_eq!(ended.state, crate::turn_ledger::State::Completed);
-            assert_eq!(ended.outcome_reason, "observationSleep");
-            let db = rusqlite::Connection::open(hub.context.data_dir().join("conversations.db")).unwrap();
-            let state: String = db.query_row("SELECT state FROM turns WHERE id=?1", [&turn_id], |row| row.get(0)).unwrap();
-            assert_eq!(state, "completed", "the conversation store must agree with the observation sleep ledger end");
-            let harness = crate::harness::Harness::open(&hub.context).unwrap();
-            assert!(matches!(harness.status(&turn_id).unwrap(), Some(crate::harness::Status::ObservationSleep)));
-            let receipt = harness.wake_briefing(HARNESS_CAP_KEY, &generation).unwrap();
-            assert!(receipt["installed"].is_object(), "the completed observation must be eligible as a briefing receipt");
+                let token = hub.active[HARNESS_CAP_KEY].admitted_token();
+                let generation = crate::send_outbox::token_epoch(&token);
+                let _lease = social_state::hold_test_observation_wait(&hub.context, HARNESS_CAP_KEY, &token, &turn_id);
+                set_harness_cap_engagement(&hub.context, Value::Null);
+                release_check.send(()).unwrap();
+                while social_state::token(&hub.context, HARNESS_CAP_KEY).unwrap().as_deref() == Some(token.as_str()) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                harness_cap_http_response(wait, "403 Forbidden", "application/json", "{}").await;
+                wait_for_harness_cap_wake(&hub).await;
+                hub.tick("bot", 9001).await.unwrap();
+
+                let ended = crate::turn_ledger::read_turn(&hub.context, &turn_id).unwrap().unwrap();
+                assert_eq!(ended.state, crate::turn_ledger::State::Completed);
+                assert_eq!(ended.outcome_reason, "observationSleep");
+                let db = rusqlite::Connection::open(hub.context.data_dir().join("conversations.db")).unwrap();
+                let state: String = db.query_row("SELECT state FROM turns WHERE id=?1", [&turn_id], |row| row.get(0)).unwrap();
+                assert_eq!(state, "completed", "the conversation store must agree with the observation sleep ledger end");
+                let harness = crate::harness::Harness::open(&hub.context).unwrap();
+                assert!(matches!(harness.status(&turn_id).unwrap(), Some(crate::harness::Status::ObservationSleep)));
+                let receipt = harness.wake_briefing(HARNESS_CAP_KEY, &generation).unwrap();
+                assert!(receipt["installed"].is_object(), "the completed observation must be eligible as a briefing receipt");
+            }
+            if refuse_first {
+                let log = std::fs::read_to_string(hub.context.data_dir().join("logs/model-refusals.jsonl")).unwrap();
+                let rows: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+                assert_eq!(rows.len(), 1, "{rows:?}");
+                let row = &rows[0];
+                assert_eq!(row["turnId"], turn_id);
+                assert_eq!(row["provider"], "openai");
+                assert_eq!(row["model"], "model-a");
+                assert_eq!(row["modelCall"], 1);
+                assert_eq!(row["errorClass"], "refusal");
+                assert_eq!(row["errorCode"], "MODEL_REFUSAL");
+                assert_eq!(row["route"], "a");
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(50), model.accept()).await.is_err());
+            }
         }).await.expect("the observation cap fixture must settle");
     }
 
