@@ -871,7 +871,7 @@ fn revoking_the_group_while_the_model_runs_stops_the_reply() {
     rig.wait_texts(GROUP_KEY, 1);
     rig.wait_prompts(1);
     // The operator removes the group from the allow-list while the turn is in flight, then the model finishes it.
-    rig.revoke_group();
+    rig.revoke_group_while_turn_active();
     rig.model
         .release_slow
         .store(true, std::sync::atomic::Ordering::SeqCst);
