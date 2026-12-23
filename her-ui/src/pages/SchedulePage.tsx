@@ -33,7 +33,7 @@ import {
   subscribeScheduleSync,
 } from '../api/system';
 import { Badge, Button, Callout, PageHeader, Tabs } from '../components/Primitives';
-import { useConsole } from '../stores/consoleStore';
+import { useConsole, usePageEditor } from '../stores/consoleStore';
 import { isSettingDraftDirty, parseSettingDraftForSave } from '../utils/herHelpers';
 import { validateSettingDraft } from '../utils/settingValidation';
 import { RuntimeZoneInfo, formatErrorMessage } from '../utils/systemFormat';
@@ -160,6 +160,11 @@ export const SchedulePage: React.FC = () => {
     [verifiedSettings, settings],
   );
 
+  const hiddenDraft = Object.keys(dirtyDrafts).some(key =>
+    tab !== 'upcoming' || !scheduleSettings.some(item => item.key === key));
+  usePageEditor(busy, React.useMemo(() =>
+    hiddenDraft ? { label: '日程设置草稿' } : null, [hiddenDraft]));
+
   // Prune any idle drafts whose value matches current verified server state so stale keys cannot linger.
   useEffect(() => {
     const shared = getSharedScheduleState();
@@ -212,12 +217,8 @@ export const SchedulePage: React.FC = () => {
         fetchTasks(),
         fetchSettingsList(),
       ]);
-      if (settingsRes.status === 'fulfilled') {
-        const list = Array.isArray(settingsRes.value.settings) ? settingsRes.value.settings : [];
-        commitSharedSettingsRead(list, readGen);
-      } else {
-        markSharedSettingsReadFailed(readGen);
-      }
+      const verified = settingsRes.status === 'fulfilled' && commitSharedSettingsRead(settingsRes.value, readGen);
+      if (settingsRes.status === 'rejected') markSharedSettingsReadFailed(readGen);
 
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
@@ -239,8 +240,8 @@ export const SchedulePage: React.FC = () => {
       } else {
         warnings.push(`任务注册表 (${formatErrorMessage(tasksRes.reason, '读取失败')})`);
       }
-      if (settingsRes.status === 'rejected') {
-        warnings.push(`设置基准 (${formatErrorMessage(settingsRes.reason, '读取失败')})`);
+      if (!verified && readGen === getSettingsWriteGen()) {
+        warnings.push('设置基准读取失败，请刷新后重试');
       }
       setLoadNotice(warnings.length > 0 ? `部分数据读取失败：${warnings.join('；')}` : null);
     } finally {
@@ -780,6 +781,7 @@ export const SchedulePage: React.FC = () => {
     }
     setDirtyEntry({
       count: dirtySettings.length,
+      revision: dirtyDrafts,
       label: `日程设置：${dirtySettings.length} 项未保存更改`,
       hasValidationErrors: hasScheduleValidationErrors,
       onSave: handleSaveScheduleSettings,
@@ -788,6 +790,7 @@ export const SchedulePage: React.FC = () => {
   }, [
     tab,
     dirtySettings.length,
+    dirtyDrafts,
     hasScheduleValidationErrors,
     handleSaveScheduleSettings,
     handleDiscardScheduleSettings,

@@ -2,6 +2,7 @@ import {
   ApiRequestError,
   SLOW_API_TIMEOUT_MS,
   SettingItemView,
+  SettingsResponse,
   apiRequest,
   fetchSettingsList,
 } from './client';
@@ -553,13 +554,17 @@ export function finishScheduleWrite(): void {
 }
 
 export function commitSharedSettingsRead(
-  list: SettingItemView[],
+  response: SettingsResponse,
   readStartGen: number,
 ): boolean {
   if (readStartGen !== settingsWriteGen) {
     return false;
   }
-  sharedScheduleSettings = list;
+  if (!response.ok || response.storeError || !Array.isArray(response.settings)) {
+    markSharedSettingsReadFailed(readStartGen);
+    return false;
+  }
+  sharedScheduleSettings = response.settings;
   sharedScheduleStale = false;
   emitScheduleSync();
   return true;
@@ -582,11 +587,7 @@ export async function refreshSharedScheduleSettings(): Promise<SettingItemView[]
   const readStartGen = settingsWriteGen;
   try {
     const res = await fetchSettingsList();
-    const list = Array.isArray(res.settings) ? res.settings : [];
-    if (!commitSharedSettingsRead(list, readStartGen)) {
-      return null;
-    }
-    return list;
+    return commitSharedSettingsRead(res, readStartGen) ? res.settings : null;
   } catch {
     markSharedSettingsReadFailed(readStartGen);
     return null;

@@ -42,7 +42,7 @@ import {
   Tabs,
   TextInput,
 } from '../../components/Primitives';
-import { useConsole } from '../../stores/consoleStore';
+import { useConsole, usePageEditor } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 import { unicodeScalarLength, utf16Length } from '../../utils/herHelpers';
 
@@ -138,6 +138,16 @@ export const SlangTab: React.FC = () => {
     sources: string[];
     sourceDraft: string;
   } | null>(null);
+  usePageEditor(busy, React.useMemo(() => {
+    const original = editing && entries.find(entry => entry.id === editing.id);
+    const edited = editing && (!original || editing.content !== original.content ||
+      editing.meaning !== original.meaning || editing.usage !== original.usage ||
+      editing.example !== original.example || editing.risk !== original.risk || editing.sourceDraft ||
+      editing.sources.length !== original.sources.length ||
+      editing.sources.some((source, index) => source !== original.sources[index]));
+    const adding = newContent || newMeaning || newUsage || newExample || newRisk || newStatus !== 'confirmed';
+    return edited || adding ? { label: '黑话编辑草稿' } : null;
+  }, [editing, entries, newContent, newMeaning, newUsage, newExample, newRisk, newStatus]));
 
   const mountedRef = useRef(true);
   const loadGenRef = useRef(0);
@@ -381,6 +391,7 @@ export const SlangTab: React.FC = () => {
       setNewUsage('');
       setNewExample('');
       setNewRisk('');
+      setNewStatus('confirmed');
       setAddOpen(false);
       await loadSlang(true);
     } catch (err) {

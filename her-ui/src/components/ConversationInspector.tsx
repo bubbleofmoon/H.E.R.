@@ -690,11 +690,15 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
   useEffect(() => {
     setInspectorDirty(hasAnyDirty, {
+      busy,
       hasValidationErrors: saveBlocked,
       onSave: hasAnyDirty && !saveBlocked ? stableSaveAll : undefined,
     });
     return () => setInspectorDirty(false);
-  }, [hasAnyDirty, saveBlocked, setInspectorDirty, stableSaveAll]);
+  }, [
+    hasAnyDirty, saveBlocked, setInspectorDirty, stableSaveAll, busy, policyDrafts,
+    initialPromptDraft, draftPersona, draftVoiceOverrides, draftForwardLongReplies,
+  ]);
 
   const handleDiscardAll = () => {
     setInitialPromptDraft(initialPromptSaved);
