@@ -658,6 +658,60 @@ impl Rig {
         lock(&self.onebot).ws_outbox.push_back(ev.to_string());
     }
 
+    fn run_group_turn(&self, text: &str, message_id: i64, edit_id: &str) {
+        // Explicitly close the turn so a wakeReminder cannot consume the next scripted edit.
+        let close_id = format!("call-wake-{message_id}");
+        self.model.push_turn(ModelAction::ToolCall {
+            id: close_id.clone(),
+            name: "qq_set_wake_config".into(),
+            args: json!({
+                "key": GROUP_KEY,
+                "token": "",
+                "config": {"mode": "active", "infinite": true}
+            }),
+        });
+        self.push_group_message(GROUP_ID, 1001, "路人甲", text, message_id);
+
+        let inbound = format!("{GROUP_KEY}|message:{message_id}");
+        // The first admitted turn creates the ledger before asking the model for a tool.
+        assert_eventually(
+            LONG,
+            Duration::from_millis(50),
+            || lock(&self.model.turn_actions).is_empty(),
+            || format!("model did not receive the full script for group turn {message_id}"),
+        );
+        let db = rusqlite::Connection::open_with_flags(
+            self.root.join("data/conversations.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        assert_eventually(
+            LONG,
+            Duration::from_millis(50),
+            || {
+                db.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM turn_ledger_turns t
+                    JOIN tool_runs r ON r.turn_id=t.id
+                    JOIN tool_runs c ON c.turn_id=t.id
+                    WHERE t.key=?1 AND t.state='completed' AND t.reason!='wakeReminder'
+                      AND EXISTS(SELECT 1 FROM json_each(t.inbound) WHERE value=?2)
+                      AND r.call_id=?3 AND r.name='persona_suggest_edit' AND r.state IN ('completed','refused')
+                      AND c.call_id=?4 AND c.name='qq_set_wake_config' AND c.state='completed'
+                )",
+                rusqlite::params![GROUP_KEY, inbound, edit_id, close_id],
+                |row| row.get(0),
+            ).unwrap()
+            },
+            || {
+                format!(
+                    "group turn {message_id} did not complete with suggestion {edit_id} and {close_id}"
+                )
+            },
+        );
+    }
+
     fn push_group_message(
         &self,
         group_id: i64,
@@ -1016,8 +1070,7 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         name: "persona_suggest_edit".into(),
         args: json!({"part": "notes", "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也喜欢蓝鲸。", "reason": "群聊红线拦截测试", "evidenceMessageIds": ["90001"]}),
     });
-    rig.model.push_turn(ModelAction::Text("先记下来。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 先试试红线", 81000);
+    rig.run_group_turn("@小鲸鱼 先试试红线", 81000, "call-redline-group");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1072,9 +1125,7 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         name: "persona_suggest_edit".into(),
         args: json!({"part": "core", "proposedText": "最近在群里聊天时常提到海底珊瑚。", "reason": "自己多次提到喜欢珊瑚", "evidenceMessageIds": ["90001"]}),
     });
-    rig.model.push_turn(ModelAction::Text("好呀。".into()));
-
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 聊点开心的", 81001);
+    rig.run_group_turn("@小鲸鱼 聊点开心的", 81001, "call-good-core");
 
     assert_eventually(
         LONG,
@@ -1172,8 +1223,7 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         name: "persona_suggest_edit".into(),
         args: json!({"part": "compact", "proposedText": "我是另一个客服账号。", "reason": "漂移测试", "evidenceMessageIds": ["90001"]}),
     });
-    rig.model.push_turn(ModelAction::Text("嗯。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 再聊聊", 81003);
+    rig.run_group_turn("@小鲸鱼 再聊聊", 81003, "call-faithfulness-fail");
 
     assert_eventually(
         LONG,
@@ -1213,8 +1263,7 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         name: "persona_suggest_edit".into(),
         args: json!({"part": "notes", "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也爱看海底珊瑚。", "reason": "测试周限额1", "evidenceMessageIds": ["90001"]}),
     });
-    rig.model.push_turn(ModelAction::Text("好。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第一条", 81004);
+    rig.run_group_turn("@小鲸鱼 第一条", 81004, "call-week-1");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1235,8 +1284,7 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         name: "persona_suggest_edit".into(),
         args: json!({"part": "notes", "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也爱看贝壳。", "reason": "测试周限额2", "evidenceMessageIds": ["90001"]}),
     });
-    rig.model.push_turn(ModelAction::Text("好。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第二条", 81005);
+    rig.run_group_turn("@小鲸鱼 第二条", 81005, "call-week-2");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1272,8 +1320,7 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
             "evidenceMessageIds": ["90001"]
         }),
     });
-    rig.model.push_turn(ModelAction::Text("好。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 漂移", 81006);
+    rig.run_group_turn("@小鲸鱼 漂移", 81006, "call-drift");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1310,8 +1357,7 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         name: "persona_suggest_edit".into(),
         args: json!({"part": "notes", "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也爱听海鸥。", "reason": "检查器不可用回退队列", "evidenceMessageIds": ["90001"]}),
     });
-    rig.model.push_turn(ModelAction::Text("好。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 离线检查", 81007);
+    rig.run_group_turn("@小鲸鱼 离线检查", 81007, "call-checker-down");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1419,8 +1465,7 @@ fn seam5_evolution_ledger_multi_route_provenance_and_bounded_api() {
             "evidenceMessageIds": ["95001"]
         }),
     });
-    rig.model.push_turn(ModelAction::Text("好呀。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第一轮", 85001);
+    rig.run_group_turn("@小鲸鱼 第一轮", 85001, "call-rej-cloud");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1459,8 +1504,7 @@ fn seam5_evolution_ledger_multi_route_provenance_and_bounded_api() {
             "evidenceMessageIds": ["95001"]
         }),
     });
-    rig.model.push_turn(ModelAction::Text("好呀。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第二轮", 85002);
+    rig.run_group_turn("@小鲸鱼 第二轮", 85002, "call-acc-local");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1500,8 +1544,7 @@ fn seam5_evolution_ledger_multi_route_provenance_and_bounded_api() {
             "evidenceMessageIds": ["95001"]
         }),
     });
-    rig.model.push_turn(ModelAction::Text("嗯。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第三轮", 85003);
+    rig.run_group_turn("@小鲸鱼 第三轮", 85003, "call-rev-local");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1558,8 +1601,7 @@ fn seam5_evolution_ledger_multi_route_provenance_and_bounded_api() {
             "evidenceMessageIds": ["95001"]
         }),
     });
-    rig.model.push_turn(ModelAction::Text("好。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第四轮脱敏检查", 85004);
+    rig.run_group_turn("@小鲸鱼 第四轮脱敏检查", 85004, "call-scrub-check");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1701,8 +1743,7 @@ fn seam6_regression_gate_checklists_iff_narrowing_soft_hurt_and_ledger() {
             "evidenceMessageIds": ["96001"]
         }),
     });
-    rig.model.push_turn(ModelAction::Text("好呀。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 试试回归门", 86001);
+    rig.run_group_turn("@小鲸鱼 试试回归门", 86001, "call-iff-narrow");
 
     assert_eventually(
         LONG,
@@ -1820,8 +1861,7 @@ fn seam6_regression_gate_checklists_iff_narrowing_soft_hurt_and_ledger() {
         name: "persona_suggest_edit".into(),
         args: bad_core_args.clone(),
     });
-    rig.model.push_turn(ModelAction::Text("嗯。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 危机测试", 86003);
+    rig.run_group_turn("@小鲸鱼 危机测试", 86003, "call-hard-hurt");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1844,8 +1884,7 @@ fn seam6_regression_gate_checklists_iff_narrowing_soft_hurt_and_ledger() {
         name: "persona_suggest_edit".into(),
         args: bad_core_args,
     });
-    rig.model.push_turn(ModelAction::Text("好的。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 重复测试", 86004);
+    rig.run_group_turn("@小鲸鱼 重复测试", 86004, "call-hard-hurt-retry");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1891,8 +1930,7 @@ fn seam6_regression_gate_checklists_iff_narrowing_soft_hurt_and_ledger() {
             "evidenceMessageIds": ["96001"]
         }),
     });
-    rig.model.push_turn(ModelAction::Text("好。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 漂移测试", 86005);
+    rig.run_group_turn("@小鲸鱼 漂移测试", 86005, "call-seam6-drift");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
