@@ -4320,9 +4320,56 @@ pub(crate) struct RuleHistory {
     pub(crate) recent: Vec<Value>,
 }
 
-/// The newest twenty global rule edits and the latest edit for every rule
-/// come from one ordered snapshot. A newer unrelated setting never displaces a rule.
-pub(crate) fn rule_history(context: &RuntimeContext) -> Result<RuleHistory, String> {
+/// Read the switches and their retained audit in one SQLite snapshot. Corrupt history
+/// is independent of the live setting values.
+pub(crate) fn rule_snapshot(context: &RuntimeContext) -> Result<(Value, Option<RuleHistory>), String> {
+    let mut raw = raw_config(context)?;
+    let deadline = std::time::Instant::now() + WAL_SWITCH_WAIT;
+    let (stored, snowluma, history) = read_store_snapshot_until(context, deadline, |conn| {
+        migration::require_live_store(context, &raw, conn).map_err(InspectError::Fatal)?;
+        let Some(conn) = conn else {
+            return Ok((Vec::new(), Vec::new(), Some(RuleHistory::default())));
+        };
+        let stored = read_stored_values_checked(conn)?;
+        let snowluma = read_snowluma_overrides_checked(conn)?;
+        let history = match read_rule_history(conn, None) {
+            Ok(history) => Some(history),
+            Err(error) => {
+                eprintln!("[rules] 规则历史暂不可用：{}", error.into_message());
+                None
+            }
+        };
+        Ok((stored, snowluma, history))
+    })?;
+    overlay_policy_checked(&mut raw, &stored)?;
+    apply_snowluma_overrides(&mut raw, &snowluma);
+    Ok((context.normalized_config(&raw)?, history))
+}
+
+/// Enrich a committed reply outside the writer gate. Never attach another writer's audit.
+pub(crate) fn rule_receipt(context: &RuntimeContext, key: &str, revision: i64) -> Result<Value, String> {
+    let deadline = std::time::Instant::now() + WAL_SWITCH_WAIT;
+    read_store_now(context, deadline, |conn| {
+        let conn = conn.ok_or_else(|| InspectError::Fatal(STORAGE_ERROR.into()))?;
+        read_snapshot_tx(conn, |tx| {
+            let current: i64 = tx.query_row("SELECT revision FROM settings WHERE key=?1", [key], |r| r.get(0))
+                .map_err(InspectError::from_sqlite)?;
+            if current != revision {
+                return Err(InspectError::Fatal("rule changed after commit".into()));
+            }
+            read_rule_history(tx, Some(key))?.latest.remove(key)
+                .ok_or_else(|| InspectError::Fatal("missing rule receipt".into()))
+        })
+    })
+}
+
+fn read_rule_history(tx: &Connection, only: Option<&str>) -> Result<RuleHistory, InspectError> {
+    #[cfg(test)]
+    crate::console_rules::BEFORE_RULE_HISTORY.with(|slot| {
+        if let Some(run) = slot.take() {
+            run();
+        }
+    });
     const LIMIT: usize = 20;
     fn recorded(text: Option<String>) -> Result<(Value, bool), InspectError> {
         let Some(text) = text else { return Ok((Value::Null, false)) };
@@ -4331,45 +4378,41 @@ pub(crate) fn rule_history(context: &RuntimeContext) -> Result<RuleHistory, Stri
         Ok((json!(value), value.is_none()))
     }
 
-    let catalog = crate::rules::CATALOG;
-    let marks = std::iter::repeat_n("?", catalog.len()).collect::<Vec<_>>().join(",");
+    let keys: Vec<_> = crate::rules::CATALOG.iter().map(|rule| rule.setting.key)
+        .filter(|key| only.is_none_or(|wanted| *key == wanted)).collect();
+    let marks = std::iter::repeat_n("?", keys.len()).collect::<Vec<_>>().join(",");
     let sql = format!(
         "SELECT key, id, at_ms, actor, source, old_value, new_value
          FROM settings_audit WHERE scope = 'global' AND key IN ({marks}) ORDER BY id DESC"
     );
-    read_store(context, |conn| {
-        let Some(conn) = conn else { return Ok(RuleHistory::default()) };
-        read_snapshot_tx(conn, |tx| {
-            let mut history = RuleHistory::default();
-            let mut stmt = tx.prepare(&sql).map_err(InspectError::from_sqlite)?;
-            let keys = rusqlite::params_from_iter(catalog.iter().map(|rule| rule.setting.key));
-            let mut rows = stmt.query(keys).map_err(InspectError::from_sqlite)?;
-            while let Some(row) = rows.next().map_err(InspectError::from_sqlite)? {
-                let key: String = row.get(0).map_err(InspectError::from_sqlite)?;
-                if history.recent.len() == LIMIT && history.latest.contains_key(&key) {
-                    continue;
-                }
-                let (old, old_none) = recorded(row.get(5).map_err(InspectError::from_sqlite)?)?;
-                let (new, new_none) = recorded(row.get(6).map_err(InspectError::from_sqlite)?)?;
-                let entry = json!({
-                    "entry": row.get::<_, i64>(1).map_err(InspectError::from_sqlite)?,
-                    "atMs": row.get::<_, i64>(2).map_err(InspectError::from_sqlite)?,
-                    "actor": row.get::<_, String>(3).map_err(InspectError::from_sqlite)?,
-                    "source": row.get::<_, String>(4).map_err(InspectError::from_sqlite)?,
-                    "scope": "global", "setting": key,
-                    "old": old, "oldStoredNone": old_none, "new": new, "newStoredNone": new_none,
-                });
-                if history.recent.len() < LIMIT {
-                    history.recent.push(entry.clone());
-                }
-                history.latest.entry(key).or_insert(entry);
-                if history.latest.len() == catalog.len() && history.recent.len() == LIMIT {
-                    break;
-                }
-            }
-            Ok(history)
-        })
-    })
+    let mut history = RuleHistory::default();
+    let mut stmt = tx.prepare(&sql).map_err(InspectError::from_sqlite)?;
+    let params = rusqlite::params_from_iter(keys.iter());
+    let mut rows = stmt.query(params).map_err(InspectError::from_sqlite)?;
+    while let Some(row) = rows.next().map_err(InspectError::from_sqlite)? {
+        let key: String = row.get(0).map_err(InspectError::from_sqlite)?;
+        if history.recent.len() == LIMIT && history.latest.contains_key(&key) {
+            continue;
+        }
+        let (old, old_none) = recorded(row.get(5).map_err(InspectError::from_sqlite)?)?;
+        let (new, new_none) = recorded(row.get(6).map_err(InspectError::from_sqlite)?)?;
+        let entry = json!({
+            "entry": row.get::<_, i64>(1).map_err(InspectError::from_sqlite)?,
+            "atMs": row.get::<_, i64>(2).map_err(InspectError::from_sqlite)?,
+            "actor": row.get::<_, String>(3).map_err(InspectError::from_sqlite)?,
+            "source": row.get::<_, String>(4).map_err(InspectError::from_sqlite)?,
+            "scope": "global", "setting": key,
+            "old": old, "oldStoredNone": old_none, "new": new, "newStoredNone": new_none,
+        });
+        if history.recent.len() < LIMIT {
+            history.recent.push(entry.clone());
+        }
+        history.latest.entry(key).or_insert(entry);
+        if history.latest.len() == keys.len() && history.recent.len() == LIMIT {
+            break;
+        }
+    }
+    Ok(history)
 }
 
 /// The change history (`settings_audit`), newest first: at most `HISTORY_PAGE` entries with an id below `before` (from

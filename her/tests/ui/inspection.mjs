@@ -137,6 +137,45 @@ async function inspectExact(page, scope, turnId) {
   }
 }
 
+async function verifyHeldPage(page, drawer) {
+  const trigger = drawer.getByRole('button', { name: '检视保留轮次' });
+  await trigger.press('Enter');
+  const dialog = page.getByRole('dialog', { name: '已保留轮次' });
+  const more = dialog.getByRole('button', { name: '加载更早轮次' });
+  await more.waitFor({ state: 'visible' });
+  await dialog.getByRole('heading').click();
+  await page.keyboard.press('Shift+Tab');
+  assert.ok(await dialog.evaluate(node => node.contains(document.activeElement)));
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const pattern = '**/api/inspector/conversations?*';
+  const hold = async route => {
+    await gate;
+    await route.continue();
+  };
+  await page.route(pattern, hold);
+  try {
+    await more.press('Enter');
+    await dialog.getByText('正在加载更早轮次…').waitFor({ state: 'visible' });
+    for (const phase of ['pending', 'complete']) {
+      if (phase === 'complete') {
+        release();
+        await dialog.locator('[data-turn-id="fixture-paused-turn"]').waitFor({ state: 'visible' });
+      }
+      for (const key of ['Control+s', 'Control+k']) {
+        await page.keyboard.press(key);
+        assert.ok(await dialog.evaluate(node => node.contains(document.activeElement)), `${phase} ${key}`);
+      }
+    }
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    assert.ok(await trigger.evaluate(el => document.activeElement === el));
+  } finally {
+    release();
+    await page.unroute(pattern, hold);
+  }
+}
+
 export async function verifyRetainedList(page, fixture, openAudit) {
   const db = new DatabaseSync(path.join(fixture.root, 'data', 'conversations.db'));
   const paused = 'fixture-paused-turn';
@@ -156,6 +195,7 @@ export async function verifyRetainedList(page, fixture, openAudit) {
         db.exec('BEGIN IMMEDIATE');
         for (const [i, id] of later.entries()) add.run(id, GROUP_KEY, now + i + 1, now + i + 1);
         db.exec('COMMIT');
+        await verifyHeldPage(page, drawer);
         await inspectExact(page, drawer, recent);
         await inspectExact(page, drawer, paused);
       });

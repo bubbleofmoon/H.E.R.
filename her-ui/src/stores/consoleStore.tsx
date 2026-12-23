@@ -842,6 +842,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229 || composingTarget.current === event.target) return;
       const key = event.key.toLowerCase();
+      if (document.querySelector('dialog[open][data-turn-inspection]')) {
+        if ((event.ctrlKey || event.metaKey) && (key === 'k' || key === 's')) event.preventDefault();
+        return;
+      }
       if ((event.ctrlKey || event.metaKey) && key === 'k') {
         if (pageRef.current === 'login' || pageRef.current === 'setup') {
           return;

@@ -867,7 +867,7 @@ export function containTab(event: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'prev
   const first = targets[0];
   const last = targets[targets.length - 1];
   const active = document.activeElement;
-  if (!first || !panel.contains(active) || active === (event.shiftKey ? first : last)) {
+  if (!first || !targets.some(target => target === active) || active === (event.shiftKey ? first : last)) {
     event.preventDefault();
     (event.shiftKey ? last : first)?.focus();
   }

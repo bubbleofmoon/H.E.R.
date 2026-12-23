@@ -75,6 +75,50 @@ fn rule_history_filters_before_limiting_and_preserves_each_latest_global_entry()
 }
 
 #[test]
+fn rule_switch_and_audit_use_the_same_snapshot_during_an_intervening_setting_change() {
+    let (_root, context) = fixture_runtime("rule read coherence", "fixture-rules-token");
+    let key = "rules.boundary.pushBack";
+    crate::settings::apply(&context, key, &json!(false), "fixture", "console").unwrap();
+    let other = context.clone();
+    crate::console_rules::BEFORE_RULE_HISTORY.with(|slot| slot.set(Some(Box::new(move || {
+        crate::settings::apply(&other, key, &json!(true), "fixture", "console").unwrap();
+    }))));
+    let (status, listed) = admin_request(&context, "GET", "/api/rules", None);
+    assert_eq!(status, 200, "{listed}");
+    let row = listed["rules"].as_array().unwrap().iter().find(|r| r["id"] == key).unwrap();
+    assert_eq!(row["enabled"], row["lastAudit"]["new"]);
+    assert_eq!(row["enabled"], false);
+    let (_, refreshed) = admin_request(&context, "GET", "/api/rules", None);
+    assert_eq!(refreshed["recentAudit"][0]["new"], true);
+}
+
+#[test]
+fn rule_toggle_commits_once_even_when_the_config_view_breaks_after_commit() {
+    let (_root, context) = fixture_runtime("rule receipt", "fixture-rules-token");
+    let key = "rules.boundary.pushBack";
+    crate::settings::apply(&context, key, &json!(true), "fixture", "console").unwrap();
+    crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |conn| {
+            let value: String = conn.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0))?;
+            if value == "false" {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(())
+        }));
+    });
+    let (status, saved) = admin_request(&context, "POST", "/api/rules/toggle",
+        Some(&json!({"id":key, "enabled":false})));
+    crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| { slot.borrow_mut().take(); });
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["changed"], true);
+    assert_eq!(saved["rule"]["enabled"], false);
+    let (_, verified) = admin_request(&context, "GET", "/api/rules", None);
+    let rows = verified["recentAudit"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["new"], false);
+}
+
+#[test]
 fn rule_history_failure_does_not_hide_or_repeat_a_committed_toggle() {
     let (_root, context) = fixture_runtime("rule history unavailable", "fixture-rules-token");
     let key = "rules.boundary.pushBack";

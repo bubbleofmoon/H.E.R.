@@ -1,8 +1,8 @@
 import React from 'react';
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConfirmModal } from '../components/Primitives';
-import { ConsoleProvider } from '../stores/consoleStore';
+import { ConsoleProvider, useConsole } from '../stores/consoleStore';
 import { RulesPage } from './RulesPage';
 
 describe('RulesPage', () => {
@@ -14,7 +14,7 @@ describe('RulesPage', () => {
     vi.restoreAllMocks();
   });
 
-  function auditFixture() {
+  function auditFixture(failedRead = () => Response.json({ ok: false, error: 'refresh offline' }, { status: 503 })) {
     const setting = 'rules.boundary.pushBack';
     const changes = Array.from({ length: 20 }, (_, i) => ({
       entry: 43 - i, setting, scope: 'global', atMs: Date.UTC(2025, 1, 1),
@@ -33,7 +33,7 @@ describe('RulesPage', () => {
       const path = String(input);
       if (path === '/api/auth/status') return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
       if (path === '/api/rules') {
-        if (failed) return Response.json({ ok: false, error: 'refresh offline' }, { status: 503 });
+        if (failed) return failedRead();
         return Response.json(reply);
       }
       if (path === '/api/rules/toggle') {
@@ -41,7 +41,7 @@ describe('RulesPage', () => {
         posts.push(body);
         rule.enabled = body.enabled;
         failed = true;
-        return Response.json({ ok: true, rule: { ...rule, lastAudit: null }, historyAvailable: false, changed: true });
+        return Response.json({ ok: true, id: rule.id, enabled: rule.enabled, rule: { ...rule, lastAudit: null }, historyAvailable: false, changed: true });
       }
       return Response.json({ ok: true, settings: [], conversations: [], pending: [] });
     }));
@@ -86,6 +86,68 @@ describe('RulesPage', () => {
     expect(await screen.findByRole('list', { name: '最近规则变更' })).toBeVisible();
     expect(posts).toHaveLength(1);
     expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
+  });
+
+  it('keeps verified switches when history fields are missing or malformed', async () => {
+    const { reply } = auditFixture();
+    Object.assign(reply.recentAudit[0], { old: undefined });
+    render(<ConsoleProvider><RulesPage /></ConsoleProvider>);
+    expect(await screen.findByRole('switch')).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByText(/规则变更历史暂不可用/)).toBeVisible();
+    expect(screen.queryByText(/fixture editor/)).toBeNull();
+    Object.assign(reply, { recentAudit: undefined });
+    fireEvent.click(screen.getByRole('button', { name: '刷新规则' }));
+    await waitFor(() => expect(screen.getByRole('switch')).toBeEnabled());
+    expect(screen.getByText(/规则变更历史暂不可用/)).toBeVisible();
+  });
+
+  it('retains a committed switch if the next HTTP 200 is missing the rule list', async () => {
+    const { posts, restore } = auditFixture(() => Response.json({ ok: true }));
+    render(<ConsoleProvider><RulesPage /></ConsoleProvider>);
+    fireEvent.click(await screen.findByRole('switch'));
+    const retry = await screen.findByRole('button', { name: '重试' });
+    expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
+    restore();
+    fireEvent.click(retry);
+    expect(await screen.findByRole('list', { name: '最近规则变更' })).toBeVisible();
+    expect(posts).toHaveLength(1);
+  });
+
+  it('refreshes both the switch and audit after a settings drawer save', async () => {
+    function Drawer() {
+      const { saveSetting } = useConsole();
+      return <button onClick={() => void saveSetting('rules.boundary.pushBack', false)}>save in drawer</button>;
+    }
+    const { reply } = auditFixture();
+    render(<ConsoleProvider><RulesPage /><Drawer /></ConsoleProvider>);
+    expect(await screen.findByRole('switch')).toHaveAttribute('aria-checked', 'true');
+    reply.rules[0].enabled = false;
+    reply.rules[0].lastAudit.actor = 'drawer owner';
+    fireEvent.click(screen.getByText('save in drawer'));
+    await waitFor(() => expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false'));
+    expect(screen.getAllByText(/drawer owner/)).toHaveLength(2);
+  });
+
+  it('waits for an earlier mount’s pending toggle before exposing its replacement', async () => {
+    const { posts } = auditFixture();
+    const base = globalThis.fetch;
+    let finish!: () => void;
+    const held = new Promise<void>(resolve => { finish = resolve; });
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input) === '/api/rules/toggle') await held;
+      return base(input, init);
+    }));
+    const view = render(<ConsoleProvider><RulesPage key="first" /></ConsoleProvider>);
+    fireEvent.click(await screen.findByRole('switch'));
+    view.rerender(<ConsoleProvider><RulesPage key="second" /></ConsoleProvider>);
+    await act(async () => { await Promise.resolve(); });
+    try {
+      expect(screen.queryByRole('switch')).toBeNull();
+    } finally {
+      await act(async () => finish());
+    }
+    expect(await screen.findByRole('button', { name: '重试' })).toBeVisible();
+    expect(posts).toHaveLength(1);
   });
 
   it('lists rules by category, toggles non-red-line directly, and requires ConfirmModal to disable red lines', async () => {
@@ -156,7 +218,7 @@ describe('RulesPage', () => {
         if (url === '/api/auth/status') {
           payload = { ok: true, passwordSet: true, authenticated: true, authKind: 'browser' };
         } else if (url === '/api/rules') {
-          payload = { ok: true, rules: buildRules(), recentAudit: [] };
+          payload = { ok: true, rules: buildRules(), historyAvailable: true, recentAudit: [] };
         } else if (url === '/api/rules/toggle') {
           const body = JSON.parse(String(init?.body ?? '{}')) as {
             id: string;
@@ -179,6 +241,7 @@ describe('RulesPage', () => {
             id: body.id,
             enabled: body.enabled,
             changed: true,
+            historyAvailable: true,
             rule: updated,
           };
         } else if (url === '/api/settings') {

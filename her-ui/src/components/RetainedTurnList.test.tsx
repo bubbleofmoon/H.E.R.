@@ -143,6 +143,24 @@ describe('retained turn inspection', () => {
     expect(writes).toEqual([]);
   });
 
+  it('keeps focus inside during and after a held older-page read', async () => {
+    let release!: (reply: Response) => void;
+    const held = new Promise<Response>(resolve => { release = resolve; });
+    const { open, user, writes } = setup(async q => q.get('before') ? held : json(page([row(anchor)], anchor)));
+    const { dialog } = await open();
+    const more = await within(dialog).findByRole('button', { name: '加载更早轮次' });
+    more.focus();
+    await user.keyboard('{Enter}');
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    await user.keyboard('{Control>}sk{/Control}');
+    await act(async () => release(json(page([row(older)], null, anchor))));
+    expect(await within(dialog).findByText(older)).toBeVisible();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(writes).toEqual([]);
+  });
+
   it('uses complete cursors independently of the capped conversation menu and keeps the originating tab', async () => {
     const { user, open, reads, details, writes } = setup(async q => json(q.get('before')
       ? page([row(older)], null, anchor) : page([row(anchor)], anchor)));
@@ -161,7 +179,7 @@ describe('retained turn inspection', () => {
     expect(await within(dialog).findByText(older)).toBeVisible();
     expect(reads[1].get('before')).toBe(anchor);
     expect(within(dialog).getByText(anchor)).toBeVisible();
-    back.focus();
+    expect(back).toHaveFocus();
     await user.tab();
     expect(within(dialog).getByText(anchor)).toHaveFocus();
     await user.tab();

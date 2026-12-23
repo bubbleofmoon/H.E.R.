@@ -212,6 +212,8 @@
   animation: row-flash 2.2s ease-out forwards;
 }
 
+dialog:focus-visible,
+summary:focus-visible,
 button:focus-visible,
 a:focus-visible,
 [role="button"]:focus-visible,

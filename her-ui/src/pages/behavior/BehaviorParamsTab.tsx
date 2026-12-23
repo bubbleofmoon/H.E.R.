@@ -39,7 +39,7 @@ function isAdvancedBehaviorSetting(item: SettingItemView): boolean {
 
 export const BehaviorParamsTab: React.FC = () => {
   const {
-    settings, settingsAvailable, authLoading, navigate, jumpToSetting, refreshLiveData, openConfirm, pushToast,
+    settings, settingsAvailable, authLoading, savingPage, navigate, jumpToSetting, refreshLiveData, openConfirm, pushToast,
   } = useConsole();
 
   const [statusDetail, setStatusDetail] = useState<StatusDetail | null>(null);
@@ -52,7 +52,8 @@ export const BehaviorParamsTab: React.FC = () => {
   const [savingMode, setSavingMode] = useState(false);
   const [togglingRoleMode, setTogglingRoleMode] = useState(false);
   const [togglingActivity, setTogglingActivity] = useState(false);
-  usePageEditor(savingMode || togglingRoleMode || togglingActivity);
+  const runtimeBusy = savingMode || togglingRoleMode || togglingActivity;
+  usePageEditor(runtimeBusy);
 
   const [toolSearch, setToolSearch] = useState('');
   const [toolFilter, setToolFilter] = useState<'all' | 'on' | 'off' | 'modified'>('all');
@@ -478,10 +479,10 @@ export const BehaviorParamsTab: React.FC = () => {
           subtitle="在规则集里调整全局开关。要为某个群或好友单独设置，请先选择会话，再打开详情。"
         />
         <div className="flex flex-wrap gap-2">
-          <Button type="button" variant="secondary" onClick={() => navigate('rules')}>
+          <Button type="button" variant="secondary" disabled={savingPage || runtimeBusy} onClick={() => navigate('rules')}>
             全局规则集
           </Button>
-          <Button type="button" variant="secondary" onClick={() => navigate('conversations')}>
+          <Button type="button" variant="secondary" disabled={savingPage || runtimeBusy} onClick={() => navigate('conversations')}>
             会话级覆盖
           </Button>
         </div>

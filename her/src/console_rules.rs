@@ -7,6 +7,12 @@ use serde_json::{json, Map, Value};
 
 const JSON_TYPE: &str = "application/json; charset=utf-8";
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static BEFORE_RULE_HISTORY: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub fn is_route(path: &str) -> bool {
     path == "/api/rules" || path == "/api/rules/toggle"
 }
@@ -44,18 +50,7 @@ fn body_fields(body: &str, allowed: &[&str]) -> Result<Map<String, Value>, (u16,
     Ok(fields)
 }
 
-fn rule_audit_map(context: &RuntimeContext) -> (crate::settings::RuleHistory, bool) {
-    match crate::settings::rule_history(context) {
-        Ok(history) => (history, true),
-        Err(error) => {
-            eprintln!("[rules] 规则历史暂不可用：{error}");
-            (crate::settings::RuleHistory::default(), false)
-        }
-    }
-}
-
-fn rule_view(entry: &crate::rules::RuleEntry, cfg: &Value, last_audit: Option<&Value>) -> Value {
-    let enabled = crate::rules::enabled(entry, cfg);
+fn rule_view(entry: &crate::rules::RuleEntry, cfg: &Value, enabled: bool, last_audit: Option<&Value>) -> Value {
     let (effective_enabled, dependency_note) = if entry.id == "rules.redLines.noLeaks" {
         let legacy_guard = crate::settings::OUTBOUND_GUARD.switch(cfg);
         let eff = enabled && legacy_guard;
@@ -81,13 +76,12 @@ fn rule_view(entry: &crate::rules::RuleEntry, cfg: &Value, last_audit: Option<&V
 }
 
 fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
-    let cfg = context
-        .load_config()
-        .map_err(|e| (503, e.to_string()))?;
-    let (history, available) = rule_audit_map(context);
+    let (cfg, history) = crate::settings::rule_snapshot(context).map_err(|error| (503, error))?;
+    let available = history.is_some();
+    let history = history.unwrap_or_default();
     let rules: Vec<Value> = crate::rules::CATALOG
         .iter()
-        .map(|entry| rule_view(entry, &cfg, history.latest.get(entry.setting.key)))
+        .map(|entry| rule_view(entry, &cfg, crate::rules::enabled(entry, &cfg), history.latest.get(entry.setting.key)))
         .collect();
     Ok(json!({
         "ok": true,
@@ -112,7 +106,8 @@ fn toggle(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
         .ok_or((400, "enabled must be true or false".to_string()))?;
     let confirm = crate::settings::confirm_field(&Value::Object(fields.clone()))?;
     crate::settings::check_confirmation(confirm, &[entry.setting])?;
-    caller.with_authority(|authority| {
+    let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
+    let mut reply = caller.with_authority(|authority| {
         crate::config_tx::commit_setting_write(context, authority, || {
             let applied = crate::settings::apply(
                 context,
@@ -121,20 +116,26 @@ fn toggle(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
                 "administrator",
                 "console",
             )?;
-            let cfg = context
-                .load_config()
-                .map_err(|e| (503, e.to_string()))?;
-            let (history, available) = rule_audit_map(context);
-            let reply = json!({
+            Ok(json!({
                 "ok": true,
                 "id": entry.id,
-                "enabled": enabled,
+                "enabled": applied.value,
                 "changed": applied.changed,
                 "revision": applied.revision,
-                "historyAvailable": available,
-                "rule": rule_view(entry, &cfg, history.latest.get(entry.setting.key)),
-            });
-            Ok(reply)
+                "historyAvailable": false,
+                "rule": rule_view(entry, &cfg, enabled, None),
+            }))
         })
-    })
+    })?;
+    // The switch already committed. An unavailable receipt must never turn this into a failed write.
+    if let Some(revision) = reply["revision"].as_i64() {
+        match crate::settings::rule_receipt(context, entry.setting.key, revision) {
+            Ok(audit) => {
+                reply["rule"]["lastAudit"] = audit;
+                reply["historyAvailable"] = json!(true);
+            }
+            Err(error) => eprintln!("[rules] 变更记录暂不可用：{error}"),
+        }
+    }
+    Ok(reply)
 }

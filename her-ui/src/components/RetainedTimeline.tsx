@@ -51,6 +51,59 @@ function failure(error: unknown): string {
   return '时间线读取失败。';
 }
 
+function tokenCount(usage: Record<string, unknown>): number | null {
+  const { state, total, tokens, input, output } = usage;
+  if (state === 'contradictory' || state === 'unavailable') return null;
+  if (typeof total === 'number' && Number.isFinite(total)) return total;
+  if (state === 'partial') return null;
+  if (
+    typeof input === 'number' && Number.isFinite(input) &&
+    typeof output === 'number' && Number.isFinite(output)
+  ) {
+    return input + output;
+  }
+  return typeof tokens === 'number' ? tokens : null;
+}
+
+function usageSummary(usage: Record<string, unknown>): string {
+  const count = tokenCount(usage);
+  const amount = typeof count === 'number' && Number.isFinite(count)
+    ? `${count} tokens`
+    : '用量未知';
+
+  const { cost, currency, estimated } = usage;
+  const price = typeof cost === 'number' && Number.isFinite(cost) &&
+    typeof currency === 'string' && currency.length > 0
+    ? `${estimated ? '≈ ' : ''}${cost.toPrecision(4)} ${currency}`
+    : '费用未知';
+
+  return `${amount} · ${price}`;
+}
+
+function TimelineEvent({ event }: { event: Evidence }) {
+  const { payload, kind, at } = event;
+  const usage = record(payload) ? payload.usage : null;
+  const date = typeof at === 'number' ? new Date(at) : null;
+  const heading = <>事件 #{event.seq}</>;
+  return (
+    <li className="break-all">
+      <div className="flex flex-wrap gap-2 text-micro text-fg-muted">
+        {typeof kind === 'string' && <strong>{kind}</strong>}
+        {date && Number.isFinite(date.getTime()) && (
+          <time dateTime={date.toISOString()}>{date.toLocaleString('zh-CN', { hour12: false })}</time>
+        )}
+        {record(usage) && <span>{usageSummary(usage)}</span>}
+      </div>
+      {payload == null ? <span>{heading}</span> : (
+        <details>
+          <summary className="cursor-pointer">{heading}</summary>
+          <pre className="mt-1 whitespace-pre-wrap break-all rounded border border-hairline p-2 font-mono text-micro">{JSON.stringify(event, null, 2)}</pre>
+        </details>
+      )}
+    </li>
+  );
+}
+
 function Timeline({ turnId, conversation }: Target) {
   const [session] = useState(sessionRevisionNow);
   const current = useSyncExternalStore(subscribeSession, sessionRevisionNow);
@@ -75,10 +128,13 @@ function Timeline({ turnId, conversation }: Target) {
           const page = readTimeline(body, turnId, conversation, previous);
           previous = page.view;
           setView(page.view);
-          if (page.more) continue;
+          if (page.more) {
+            setReading(true);
+            continue;
+          }
           setError(null);
           setReading(false);
-          if (page.view.live) timer = setTimeout(read, 1500);
+          if (page.view.live) timer = setTimeout(read, 2000);
           return;
         }
       } catch (reason) {
@@ -100,9 +156,9 @@ function Timeline({ turnId, conversation }: Target) {
     setRequest({ previous: view });
   }
 
-  const status = view
-    ? error ? '读取中断，已保留上次结果。' : view.live ? '实时更新中' : '已读取全部已提交证据'
-    : reading && !error ? '正在加载时间线…' : '';
+  const status = reading ? (view ? '正在继续读取证据…' : '正在加载时间线…')
+    : error ? (view ? '读取中断，已保留上次结果。' : '')
+    : view?.live ? '实时更新中' : '已读取全部已提交证据';
 
   return (
     <section aria-label="轮次时间线" className="space-y-3 text-compact">
@@ -113,30 +169,23 @@ function Timeline({ turnId, conversation }: Target) {
           {view && (
             <div className="border-b border-hairline pb-2">
               <div className="break-all font-mono">{view.turn.turnId}</div>
-              <div className="text-caption text-fg-muted">{view.turn.code} · {view.turn.engine} · {view.turn.state} · {view.live ? '实时' : '停止更新'}</div>
+              <div className="text-micro text-fg-muted">{view.turn.code} · {view.turn.engine} · {view.turn.state} · {view.live ? '实时' : '停止更新'}</div>
             </div>
           )}
-          <p role="status" className="text-caption text-fg-muted">{status}</p>
+          <p role="status" className="text-micro text-fg-muted">{status}</p>
           {error && <div role="alert">{error} <Button disabled={reading} onClick={retry}>{reading ? '正在重试…' : '重试'}</Button></div>}
           {view && (
             <>
               {view.events.length === 0 && view.ledger === null ? (
-                <p className="text-caption text-fg-muted">此轮次暂无已提交证据。</p>
+                <p className="text-micro text-fg-muted">此轮次暂无已提交证据。</p>
               ) : (
                 <ol className="space-y-2">
-                  {view.events.map(event => (
-                    <li key={event.seq}>
-                      <details>
-                        <summary className="cursor-pointer">事件 #{event.seq}</summary>
-                        <pre className="mt-1 whitespace-pre-wrap break-all rounded border border-hairline p-2 font-mono text-caption">{JSON.stringify(event, null, 2)}</pre>
-                      </details>
-                    </li>
-                  ))}
+                  {view.events.map(event => <TimelineEvent key={event.seq} event={event} />)}
                 </ol>
               )}
               {view.ledger !== null && (
                 <details><summary className="cursor-pointer">旧版尝试与工具</summary>
-                  <pre className="mt-1 whitespace-pre-wrap break-all rounded border border-hairline p-2 font-mono text-caption">{JSON.stringify(view.ledger, null, 2)}</pre>
+                  <pre className="mt-1 whitespace-pre-wrap break-all rounded border border-hairline p-2 font-mono text-micro">{JSON.stringify(view.ledger, null, 2)}</pre>
                 </details>
               )}
             </>

@@ -79,7 +79,7 @@ function AuditDetails({ entry }: { entry: RuleAuditSummary }) {
 }
 
 export const RulesPage: React.FC = () => {
-  const { openConfirm, pushToast, refreshLiveData } = useConsole();
+  const { settingsMutationSeq, openConfirm, pushToast, refreshLiveData } = useConsole();
 
   const [rules, setRules] = useState<RuleEntryView[]>([]);
   const [recentAudit, setRecentAudit] = useState<RuleAuditSummary[] | null>(null);
@@ -120,7 +120,7 @@ export const RulesPage: React.FC = () => {
       mountedRef.current = false;
       requestId.current += 1;
     };
-  }, [readRules]);
+  }, [readRules, settingsMutationSeq]);
 
   const groupedRules = useMemo(() => {
     const groups: Record<RuleCategory, RuleEntryView[]> = {

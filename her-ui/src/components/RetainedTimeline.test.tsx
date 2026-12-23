@@ -38,17 +38,40 @@ afterEach(() => {
 
 describe('retained turn timeline', () => {
   it('orders nonconsecutive committed evidence and catches up immediately when a terminal page has more', async () => {
+    let finish!: (reply: Response) => void;
+    const last = new Promise<Response>(resolve => { finish = resolve; });
     const { reads, writes } = setup(async query => {
       expect(query.get('conversation')).toBe(conversation);
       expect(query.get('turnId')).toBe(turnId);
-      return json(query.get('after') === '0' ? page(0, [2, 5], { more: true }) : page(5, [9]));
+      return query.get('after') === '0' ? json(page(0, [2, 5], { more: true })) : last;
     });
     renderTimeline();
+    expect(await screen.findByText('事件 #5')).toBeVisible();
+    expect(screen.getByRole('status')).not.toHaveTextContent('已读取全部已提交证据');
+    await act(async () => finish(json(page(5, [9]))));
     expect(await screen.findByText('事件 #9')).toBeVisible();
     expect(screen.getAllByText(/^事件 #\d+$/).map(node => node.textContent)).toEqual(['事件 #2', '事件 #5', '事件 #9']);
     expect(reads.map(query => query.get('after'))).toEqual(['0', '5']);
     expect(screen.getByRole('status')).toHaveTextContent('已读取全部已提交证据');
     expect(writes).toEqual([]);
+  });
+
+  it('shows null markers, zero usage and cost independently without double counting reasoning', async () => {
+    const events = [
+      { seq: 2, kind: 'turn_started', at: 42, payload: null },
+      { seq: 3, kind: 'attempt', at: 45, payload: { usage: { total: 0 } } },
+      { seq: 4, kind: 'attempt', at: 55, payload: { usage: { input: 5, output: 2, reasoning: 1 } } },
+      { seq: 5, kind: 'attempt', at: 60, payload: { usage: { state: 'contradictory', total: 8, cost: 0, currency: 'CNY' } } },
+    ];
+    setup(async () => json({ ...page(0, [2, 3, 4, 5]), events }));
+    renderTimeline();
+    const marker = (await screen.findByText('事件 #2')).closest('li')!;
+    expect(marker.querySelector('details')).toBeNull();
+    expect(marker).toHaveTextContent('turn_started');
+    expect(marker.querySelector('time')).toBeVisible();
+    expect(screen.getByText('事件 #3').closest('li')).toHaveTextContent('0 tokens · 费用未知');
+    expect(screen.getByText('事件 #4').closest('li')).toHaveTextContent('7 tokens · 费用未知');
+    expect(screen.getByText('事件 #5').closest('li')).toHaveTextContent(/用量未知 · 0(\.0+)? CNY/);
   });
 
   it('renders legacy dsh evidence and its ledger', async () => {
@@ -147,7 +170,7 @@ describe('retained turn timeline', () => {
     const open = screen.getByText('事件 #3').closest('details')!;
     const closed = screen.getByText('事件 #5').closest('details')!;
     open.open = true;
-    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
     await flush();
     expect(screen.getByRole('alert')).toHaveTextContent('时间线读取失败。');
     expect(screen.getByRole('status')).toHaveTextContent('读取中断，已保留上次结果。');
@@ -190,7 +213,9 @@ describe('retained turn timeline', () => {
     expect(screen.getByRole('status')).toHaveTextContent('实时更新中');
 
     const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-    await advance(1500);
+    await advance(1999);
+    expect(reads).toHaveLength(1);
+    await advance(1);
     await advance(3000);
     expect(reads.map(q => q.get('after'))).toEqual(['0', '5']);
 
@@ -202,7 +227,7 @@ describe('retained turn timeline', () => {
 
     renderTimeline();
     await flush();
-    await advance(1500);
+    await advance(2000);
     expect(screen.getByRole('status')).toHaveTextContent('已读取全部已提交证据');
     expect(screen.getByText('事件 #8')).toBeVisible();
     await advance(5000);

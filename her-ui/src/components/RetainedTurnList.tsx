@@ -83,7 +83,7 @@ function RetainedTurnList({ conversation, onOpenTurn }: {
               >
                 {turn.turnId}
               </button>
-              <div className="text-caption text-fg-muted">{turn.code} · {turn.engine} · {turn.state}</div>
+              <div className="text-micro text-fg-muted">{turn.code} · {turn.engine} · {turn.state}</div>
             </li>
           ))}
         </ul>
@@ -175,7 +175,14 @@ export function RetainedTurnDialog({ conversation, directId, origin, fallback, o
     <dialog
       ref={ref}
       aria-labelledby={title}
-      className="m-auto max-h-4/5 w-full max-w-2xl overflow-y-auto overscroll-contain rounded-xl border border-strong bg-overlay p-4 text-fg shadow-overlay"
+      className="m-auto max-h-4/5 w-full max-w-2xl overflow-y-auto overscroll-contain rounded-xl border border-strong bg-overlay p-4 text-fg shadow-overlay backdrop:bg-scrim"
+      data-turn-inspection
+      onClickCapture={event => {
+        // A page or retry button can disappear immediately. Park focus on the persistent return action.
+        if (event.target instanceof Element && event.target.closest('button')) {
+          event.currentTarget.querySelector('button')?.focus({ preventScroll: true });
+        }
+      }}
       onCancel={event => { event.preventDefault(); back(); }}
       onKeyDown={event => {
         event.stopPropagation();
@@ -189,8 +196,8 @@ export function RetainedTurnDialog({ conversation, directId, origin, fallback, o
     >
       <div className="mb-3 flex items-center justify-between gap-2">
         <div>
-          <h2 id={title} className="font-semibold">{turnId !== null ? '轮次时间线' : '已保留轮次'}</h2>
-          <p className="break-all text-caption text-fg-muted">{conversation} · 只读{turnId === null && ' · 从新到旧'}</p>
+          <h2 id={title} className="text-heading font-semibold">{turnId !== null ? '轮次时间线' : '已保留轮次'}</h2>
+          <p className="break-all text-micro text-fg-muted">{conversation} · 只读{turnId === null && ' · 从新到旧'}</p>
         </div>
         <Button onClick={back}>{selected !== null && session === current ? '返回列表' : '返回'}</Button>
       </div>
