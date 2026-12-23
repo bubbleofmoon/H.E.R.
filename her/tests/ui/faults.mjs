@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { verifyRuleHistory } from './walk.mjs';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
 import { verifyPalette } from './palette.mjs';
 import { verifyBehaviorLinks } from './inspection.mjs';
@@ -825,6 +826,12 @@ export async function runFaultSuite({
         'Keyboard traversal, composition and expiry in the settings palette', async () => {
           await openPage(page, canonical, '/settings', pages.settings);
           await verifyPalette(page, fixture, allowHttpErrors);
+        });
+
+      await runCheck(results, page, watcher, 'rules-post-commit-read',
+        'Rule history read failure keeps the committed switch and retry only reads', async () => {
+          await openPage(page, canonical, '/rules', pages.rules);
+          await verifyRuleHistory(page);
         });
 
       await runCheck(results, page, watcher, 'mid-edit-401-expiry',

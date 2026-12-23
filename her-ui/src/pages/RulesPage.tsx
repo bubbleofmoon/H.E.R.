@@ -60,69 +60,67 @@ function CategoryIcon({ category }: { category: RuleCategory }) {
   return <Sliders className="h-4 w-4 text-fg-secondary" aria-hidden={true} />;
 }
 
-function formatAuditTime(ts?: number): string {
-  if (typeof ts !== 'number' || !Number.isFinite(ts)) return '—';
-  return formatDateTimeMs(ts);
+function auditValue(value: boolean | null, storedNone: boolean) {
+  if (value === null) return storedNone ? '空值' : '未设置';
+  return value ? '开启' : '关闭';
+}
+
+function AuditDetails({ entry }: { entry: RuleAuditSummary }) {
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 break-all text-micro text-fg-muted">
+      <span className="font-mono">#{entry.entry}</span>
+      <span className="tabular-nums">{formatDateTimeMs(entry.atMs)}</span>
+      <span>{entry.actor || '未知操作者'} · {entry.source || '未知来源'}</span>
+      <span className="text-fg">
+        {auditValue(entry.old, entry.oldStoredNone)} → {auditValue(entry.new, entry.newStoredNone)}
+      </span>
+    </div>
+  );
 }
 
 export const RulesPage: React.FC = () => {
   const { openConfirm, pushToast, refreshLiveData } = useConsole();
 
   const [rules, setRules] = useState<RuleEntryView[]>([]);
-  const [recentAudit, setRecentAudit] = useState<RuleAuditSummary[]>([]);
+  const [recentAudit, setRecentAudit] = useState<RuleAuditSummary[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   usePageEditor(busyId !== null);
   const mountedRef = useRef(true);
+  const requestId = useRef(0);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const loadRules = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetchRules();
-      if (!mountedRef.current) return;
-      setRules(Array.isArray(res.rules) ? res.rules : []);
-      setRecentAudit(Array.isArray(res.recentAudit) ? res.recentAudit : []);
-      setError(null);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setError(formatErrorMessage(err, '读取规则集失败'));
-    } finally {
-      if (mountedRef.current) {
-        setLoading(false);
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    void fetchRules()
-      .then((res) => {
-        if (cancelled || !mountedRef.current) return;
-        setRules(Array.isArray(res.rules) ? res.rules : []);
-        setRecentAudit(Array.isArray(res.recentAudit) ? res.recentAudit : []);
+  const readRules = useCallback(() => {
+    const current = ++requestId.current;
+    return fetchRules()
+      .then(res => {
+        if (current !== requestId.current) return;
+        setRules(res.rules);
+        setRecentAudit(res.historyAvailable ? res.recentAudit : null);
         setError(null);
       })
-      .catch((err) => {
-        if (cancelled || !mountedRef.current) return;
+      .catch(err => {
+        if (current !== requestId.current) return;
+        setRecentAudit(null);
         setError(formatErrorMessage(err, '读取规则集失败'));
       })
       .finally(() => {
-        if (!cancelled && mountedRef.current) {
-          setLoading(false);
-        }
+        if (current === requestId.current) setLoading(false);
       });
-    return () => {
-      cancelled = true;
-    };
   }, []);
+  const loadRules = useCallback(() => {
+    setLoading(true);
+    return readRules();
+  }, [readRules]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    void readRules();
+    return () => {
+      mountedRef.current = false;
+      requestId.current += 1;
+    };
+  }, [readRules]);
 
   const groupedRules = useMemo(() => {
     const groups: Record<RuleCategory, RuleEntryView[]> = {
@@ -149,9 +147,15 @@ export const RulesPage: React.FC = () => {
         });
         if (!mountedRef.current) return;
         setRules((prev) => prev.map((item) => (item.id === rule.id ? res.rule : item)));
+        setRecentAudit(null);
+        pushToast(`${rule.label} 已${res.rule.enabled ? '开启' : '关闭'}`, 'success');
         await loadRules();
-        await refreshLiveData();
-        pushToast(`${rule.label} 已${nextEnabled ? '开启' : '关闭'}`, 'success');
+        if (!mountedRef.current) return;
+        try {
+          await refreshLiveData();
+        } catch (err) {
+          if (mountedRef.current) pushToast(formatErrorMessage(err, '变更已保存，实时状态刷新失败'), 'warn');
+        }
       } catch (err) {
         const msg = formatErrorMessage(err, `切换规则「${rule.label}」失败`);
         if (rethrow) {
@@ -171,7 +175,7 @@ export const RulesPage: React.FC = () => {
 
   const handleToggle = useCallback(
     (rule: RuleEntryView, nextEnabled: boolean) => {
-      if (busyId) return;
+      if (busyId || loading) return;
       if (rule.requiresConfirm && !nextEnabled) {
         openConfirm({
           title: `确认关闭红线「${rule.label}」？`,
@@ -184,7 +188,7 @@ export const RulesPage: React.FC = () => {
       }
       void commitToggle(rule, nextEnabled, rule.requiresConfirm ? true : undefined, false);
     },
-    [busyId, commitToggle, openConfirm],
+    [busyId, loading, commitToggle, openConfirm],
   );
 
   const enabledCount = useMemo(() => rules.filter((r) => r.enabled).length, [rules]);
@@ -219,7 +223,7 @@ export const RulesPage: React.FC = () => {
           tone="danger"
           role="alert"
           actions={
-            <Button size="sm" variant="secondary" onClick={() => void loadRules()}>
+            <Button size="sm" variant="secondary" disabled={loading || busyId !== null} onClick={() => void loadRules()}>
               重试
             </Button>
           }
@@ -285,12 +289,11 @@ export const RulesPage: React.FC = () => {
                           {rule.dependencyNote}
                         </p>
                       )}
-                      {rule.lastAudit && (
-                        <p className="text-micro text-fg-muted">
-                          最近审计：{formatAuditTime(rule.lastAudit.ts)} · 操作者{' '}
-                          {rule.lastAudit.actor ?? 'administrator'} · 结果{' '}
-                          {String(rule.lastAudit.newValue ?? rule.enabled)}
-                        </p>
+                      {recentAudit && rule.lastAudit && (
+                        <div className="mt-1">
+                          <span className="text-micro text-fg-muted">最近变更</span>
+                          <AuditDetails entry={rule.lastAudit} />
+                        </div>
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-3">
@@ -298,7 +301,7 @@ export const RulesPage: React.FC = () => {
                         id={`rule-switch-${rule.id}`}
                         label={rule.label}
                         checked={rule.enabled}
-                        disabled={busyId !== null}
+                        disabled={loading || busyId !== null}
                         onChange={(next) => handleToggle(rule, next)}
                       />
                     </div>
@@ -310,33 +313,29 @@ export const RulesPage: React.FC = () => {
         })
       )}
 
-      {recentAudit.length > 0 && (
+      {rules.length > 0 && (
         <Card>
           <CardHeader
-            title="最近规则变更审计"
-            subtitle="由 settings.db 记录的最近规则集开关变更"
-            actions={<Badge tone="neutral">{recentAudit.length} 条</Badge>}
+            title="最近规则变更"
+            subtitle="按全局规则的记录顺序排列，最多显示 20 条"
+            actions={recentAudit && <Badge tone="neutral">{recentAudit.length} 条</Badge>}
           />
-          <div className="divide-y divide-hairline">
-            {recentAudit.slice(0, 10).map((entry, idx) => (
-              <div
-                key={entry.id ?? `${entry.setting ?? 'rule'}-${idx}`}
-                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-compact"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-micro text-fg">
-                    {entry.setting ?? '—'}
-                  </span>
-                  <Badge tone={entry.newValue === true ? 'success' : 'warn'}>
-                    {String(entry.oldValue ?? '—')} → {String(entry.newValue ?? '—')}
-                  </Badge>
-                </div>
-                <span className="font-mono text-micro tabular-nums text-fg-muted">
-                  {formatAuditTime(entry.ts)}
-                </span>
-              </div>
-            ))}
-          </div>
+          {recentAudit === null ? (
+            <p role="status" className="px-4 py-3 text-compact text-fg-muted">
+              {loading ? '正在读取规则变更历史…' : '规则变更历史暂不可用，开关显示上次确认的状态。'}
+            </p>
+          ) : recentAudit.length === 0 ? (
+            <p role="status" className="px-4 py-3 text-compact text-fg-muted">暂无规则变更记录。</p>
+          ) : (
+            <ol aria-label="最近规则变更" className="divide-y divide-hairline">
+              {recentAudit.map(entry => (
+                <li key={entry.entry} className="space-y-1 px-4 py-2.5 text-compact">
+                  <div className="break-all text-fg">{rules.find(rule => rule.id === entry.setting)?.label ?? entry.setting}</div>
+                  <AuditDetails entry={entry} />
+                </li>
+              ))}
+            </ol>
+          )}
         </Card>
       )}
     </div>

@@ -4,7 +4,6 @@
 use crate::console_front::AdminCaller;
 use crate::runtime::RuntimeContext;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
 
 const JSON_TYPE: &str = "application/json; charset=utf-8";
 
@@ -45,28 +44,14 @@ fn body_fields(body: &str, allowed: &[&str]) -> Result<Map<String, Value>, (u16,
     Ok(fields)
 }
 
-fn rule_audit_map(context: &RuntimeContext) -> (HashMap<&'static str, Value>, Vec<Value>) {
-    let Ok(history) = crate::settings::history(context, None, None, None) else {
-        return (HashMap::new(), Vec::new());
-    };
-    let Some(entries) = history["entries"].as_array() else {
-        return (HashMap::new(), Vec::new());
-    };
-    let mut latest: HashMap<&'static str, Value> = HashMap::new();
-    let mut recent: Vec<Value> = Vec::new();
-    for entry in entries {
-        let Some(key) = entry["setting"].as_str() else {
-            continue;
-        };
-        let Some(rule) = crate::rules::find(key) else {
-            continue;
-        };
-        latest.entry(rule.id).or_insert_with(|| entry.clone());
-        if recent.len() < 20 {
-            recent.push(entry.clone());
+fn rule_audit_map(context: &RuntimeContext) -> (crate::settings::RuleHistory, bool) {
+    match crate::settings::rule_history(context) {
+        Ok(history) => (history, true),
+        Err(error) => {
+            eprintln!("[rules] 规则历史暂不可用：{error}");
+            (crate::settings::RuleHistory::default(), false)
         }
     }
-    (latest, recent)
 }
 
 fn rule_view(entry: &crate::rules::RuleEntry, cfg: &Value, last_audit: Option<&Value>) -> Value {
@@ -99,15 +84,16 @@ fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     let cfg = context
         .load_config()
         .map_err(|e| (503, e.to_string()))?;
-    let (latest, recent) = rule_audit_map(context);
+    let (history, available) = rule_audit_map(context);
     let rules: Vec<Value> = crate::rules::CATALOG
         .iter()
-        .map(|entry| rule_view(entry, &cfg, latest.get(entry.id)))
+        .map(|entry| rule_view(entry, &cfg, history.latest.get(entry.setting.key)))
         .collect();
     Ok(json!({
         "ok": true,
         "rules": rules,
-        "recentAudit": recent,
+        "recentAudit": history.recent,
+        "historyAvailable": available,
     }))
 }
 
@@ -138,16 +124,15 @@ fn toggle(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
             let cfg = context
                 .load_config()
                 .map_err(|e| (503, e.to_string()))?;
-            let last_audit = crate::settings::history(context, Some(entry.id), None, None)
-                .ok()
-                .and_then(|h| h["entries"].as_array().and_then(|a| a.first().cloned()));
+            let (history, available) = rule_audit_map(context);
             let reply = json!({
                 "ok": true,
                 "id": entry.id,
                 "enabled": enabled,
                 "changed": applied.changed,
                 "revision": applied.revision,
-                "rule": rule_view(entry, &cfg, last_audit.as_ref()),
+                "historyAvailable": available,
+                "rule": rule_view(entry, &cfg, history.latest.get(entry.setting.key)),
             });
             Ok(reply)
         })
