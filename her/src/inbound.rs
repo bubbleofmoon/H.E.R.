@@ -1019,6 +1019,10 @@ pub(crate) fn pending_for_clear(
 impl Journal {
     /// 打开选定运行目录下的入站库。失败必须阻止启动：没有持久化就不能声称已确认接收。
     pub fn open(context: &RuntimeContext) -> Result<Self, String> {
+        Self::open_with_timeout(context, DEFAULT_BUSY_TIMEOUT)
+    }
+
+    fn open_with_timeout(context: &RuntimeContext, timeout: Duration) -> Result<Self, String> {
         let path = context
             .resolve_path(RuntimeArea::Data, DB_NAME, PathIntent::WriteFile)
             .map_err(|e| format!("入站数据库路径不可用：{e}"))?;
@@ -1027,17 +1031,18 @@ impl Journal {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let conn = Connection::open_with_flags(&path, flags)
             .map_err(|e| format!("打不开入站数据库：{e}"))?;
-        Self::init(conn)
+        Self::init(conn, timeout)
     }
 
     #[cfg(test)]
     pub fn open_at(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| format!("打不开入站数据库：{e}"))?;
-        Self::init(conn)
+        Self::init(conn, DEFAULT_BUSY_TIMEOUT)
     }
 
-    fn init(conn: Connection) -> Result<Self, String> {
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;")
+    fn init(conn: Connection, timeout: Duration) -> Result<Self, String> {
+        conn.busy_timeout(timeout).map_err(db_err)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
         let event_migrations = [
@@ -1269,7 +1274,27 @@ impl Journal {
         self.transition(keys, now, "received", "processing")
     }
 
+    /// A mode writer holds the social and transport gates. Reserve the inbox last,
+    /// without waiting, before retiring any token. Later arrivals belong to the new mode.
+    pub(crate) fn publish_mode_change(
+        context: &RuntimeContext,
+        now: i64,
+        publish: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let journal = Self::open_with_timeout(context, Duration::ZERO)?;
+        let tx = journal.immediate_tx()?;
+        tx.execute(
+            "UPDATE inbound_events SET stage = 'handled', updated_ms = ?1
+             WHERE stage = 'received' AND origin = 'live'",
+            [now],
+        )
+        .map_err(db_err)?;
+        publish()?;
+        tx.commit().map_err(db_err)
+    }
+
     /// 回合结束或事件不产生工作：`received`/`processing` → `handled`。
+    #[cfg(test)]
     pub fn mark_handled(&self, keys: &[String], now: i64) -> Result<(), String> {
         self.mark_handled_inner(keys, now)
             .map_err(JournalError::into_string)
@@ -1314,17 +1339,20 @@ impl Journal {
     }
 
     /// 仍需重放的实时事件（`received`），按保存顺序。
+    #[cfg(test)]
     pub fn replayable(&self) -> Result<Vec<Replayable>, String> {
         self.replayable_with_seq()
             .map(|rows| rows.into_iter().map(|(_, item)| item).collect())
     }
 
     /// 仍需重放的实时事件及库内严格递增序号（`received`），按保存顺序。
+    #[cfg(test)]
     pub fn replayable_with_seq(&self) -> Result<Vec<(i64, Replayable)>, String> {
         self.replayable_with_seq_inner()
             .map_err(JournalError::into_string)
     }
 
+    #[cfg(test)]
     fn replayable_with_seq_inner(&self) -> Result<Vec<(i64, Replayable)>, JournalError> {
         Ok(self
             .admitted_replayable_with_seq_inner()?

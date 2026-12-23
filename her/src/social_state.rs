@@ -1089,47 +1089,56 @@ fn set_mode_isolated_locked(
     } else {
         None
     };
+    let mut retired = BTreeMap::new();
+    let social_bytes = if changed {
+        let mut doc = read_console_document(context)
+            .and_then(SocialDocument::from_value)
+            .map_err(SocialError::from_http)?;
+        retired = sessions_for(context, &doc).map_err(SocialError::Unavailable)?;
+        doc.rotate_all_tokens();
+        Some(
+            crate::conversation_state::console_document_bytes(&doc.into_value())
+                .map_err(SocialError::Storage)?,
+        )
+    } else {
+        None
+    };
     // Never surrender transport authority between retiring the old generation
     // and publishing its replacement. Contention must leave the inbox intact.
     let authority = context.try_authority_gate().map_err(SocialError::Unavailable)?;
     if let Some(sync) = &affinity_sync {
         sync.mark_revoking_before_publish().map_err(SocialError::Unavailable)?;
     }
-    let mut retired = BTreeMap::new();
-    let published = (|| {
-        if changed {
-            let mut doc = read_console_document(context)
-                .and_then(SocialDocument::from_value)
-                .map_err(SocialError::from_http)?;
-            retired = sessions_for(context, &doc).map_err(SocialError::Unavailable)?;
-            doc.rotate_all_tokens();
-            let bytes = crate::conversation_state::console_document_bytes(&doc.into_value())
-                .map_err(SocialError::Storage)?;
-            let journal = crate::inbound::Journal::open(context).map_err(SocialError::Unavailable)?;
-            let keys: Vec<String> = journal
-                .replayable()
-                .map_err(SocialError::Unavailable)?
-                .into_iter()
-                .map(|e| e.event_key)
-                .collect();
-            authority.write_social_once(&config_gate, &bytes).map_err(SocialError::Unavailable)?;
-            journal.mark_handled(&keys, now_ms()).map_err(SocialError::Unavailable)?;
-        }
+    let mut mode_published = false;
+    let mut write_mode = || {
         authority.write_mode_once(&contents)
-            .map_err(|_| SocialError::Unavailable("runtime mode is unavailable".to_string()))
-    })();
+            .map_err(|_| "runtime mode is unavailable".to_string())?;
+        mode_published = true;
+        Ok(())
+    };
+    let published = if let Some(bytes) = social_bytes {
+        crate::inbound::Journal::publish_mode_change(context, now_ms(), || {
+            authority.write_social_once(&config_gate, &bytes)?;
+            write_mode()
+        })
+    } else {
+        write_mode()
+    }.map_err(SocialError::Unavailable);
     drop(authority);
-    if let Err(err) = published {
-        if let Some(sync) = &affinity_sync {
-            if let Err(rb_err) = sync.rollback_revoking() {
-                return Err(err.with_suffix(&format!(" ({rb_err})")));
-            }
-        }
-        return Err(err);
-    }
+
+    // A late inbox commit error cannot undo a mode already visible to readers.
     if let Some(sync) = &affinity_sync {
-        sync.mark_readmitted_after_publish()
-            .map_err(SocialError::Unavailable)?;
+        let result = if mode_published {
+            sync.mark_readmitted_after_publish()
+        } else {
+            sync.rollback_revoking()
+        };
+        if let Err(sync_err) = result {
+            return Err(match published {
+                Err(err) => err.with_suffix(&format!(" ({sync_err})")),
+                Ok(()) => SocialError::Unavailable(sync_err),
+            });
+        }
     }
     drop(config_gate);
     if changed {
@@ -1159,6 +1168,7 @@ fn set_mode_isolated_locked(
     for (key, session) in retired {
         let _ = stopper.stop_and_archive(context, &cfg, &key, &session);
     }
+    published?;
     crate::safe_println!("[console] 选定运行环境的模式已设置为 {mode}");
     Ok(json!({
         "ok": true,
@@ -4727,7 +4737,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_change_busy_transport_preserves_tokens_and_queued_input_until_retry() {
+    fn mode_change_busy_transport_or_inbox_preserves_tokens_and_queued_input_until_retry() {
         let root = TestDir::new("mode-authority-busy");
         let context = test_context(&root, json!({"ownerQQ":7001,"allow":{"groups":[42]}}));
         let stopper = FakeStopper::new(true);
@@ -4738,23 +4748,69 @@ mod tests {
         let journal = crate::inbound::Journal::open(&context).unwrap();
         let event = "group:42|message:1";
         journal.record_received_with_admission_sync(event, key, "{}", now_ms(), Some(&admission)).unwrap();
+        let processing = "group:42|message:2";
+        journal.record_received_with_admission_sync(processing, key, "{}", now_ms(), Some(&admission)).unwrap();
+        journal.mark_processing(&[processing.to_string()], now_ms()).unwrap();
+        let backfilled = "group:42|message:3";
+        journal.record_backfilled(backfilled, key, "{}", now_ms(), now_ms()).unwrap();
         drop(journal);
+
+        let inbox_db = root.0.join("data/inbound.db");
+        let state = |event_key: &str| -> (String, String) {
+            let conn = rusqlite::Connection::open(&inbox_db).unwrap();
+            conn.query_row(
+                "SELECT stage, origin FROM inbound_events WHERE event_key = ?1",
+                [event_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
         let queued = || crate::inbound::Journal::open(&context).unwrap().replayable().unwrap();
         assert_eq!(queued().len(), 1);
+
+        let assert_preserved = || {
+            assert_eq!(mode_checked(&context).unwrap(), Mode::Mimic);
+            assert_eq!(token(&context, key).unwrap().as_deref(), Some(original.as_str()));
+            let replayable = queued();
+            assert_eq!(replayable.len(), 1);
+            assert_eq!(replayable[0].event_key, event);
+            assert_eq!(state(event), ("received".to_string(), "live".to_string()));
+            assert_eq!(state(processing), ("processing".to_string(), "live".to_string()));
+            assert_eq!(state(backfilled), ("backfilled".to_string(), "backfill".to_string()));
+            assert!(stopper.recorded_stops().is_empty());
+        };
         let change = || set_mode_with(&context, "closed-agent", None, None, &*stopper);
+
         let guard = context.authority_gate().unwrap();
         let err = change().unwrap_err();
         drop(guard);
         assert_eq!(err.http_status(), 503);
-        assert_eq!(mode_checked(&context).unwrap(), Mode::Mimic);
-        assert_eq!(token(&context, key).unwrap().as_deref(), Some(original.as_str()));
-        assert_eq!(queued()[0].event_key, event);
-        assert!(stopper.recorded_stops().is_empty());
+        assert_preserved();
+
+        let inbox = rusqlite::Connection::open(&inbox_db).unwrap();
+        let blocker = rusqlite::Transaction::new_unchecked(
+            &inbox,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .unwrap();
+        let err = change().unwrap_err();
+        assert_eq!(err.http_status(), 503);
+        assert_preserved();
+        blocker.commit().unwrap();
+        drop(inbox);
+
+        let err = crate::inbound::Journal::publish_mode_change(&context, now_ms(), || {
+            Err("synthetic social publish failed".to_string())
+        }).unwrap_err();
+        assert_eq!(err, "synthetic social publish failed");
+        assert_preserved();
 
         change().unwrap();
         assert_eq!(mode_checked(&context).unwrap(), Mode::ClosedAgent);
         assert_ne!(token(&context, key).unwrap().as_deref(), Some(original.as_str()));
         assert!(queued().is_empty());
+        assert_eq!(state(processing), ("processing".to_string(), "live".to_string()));
+        assert_eq!(state(backfilled), ("backfilled".to_string(), "backfill".to_string()));
     }
 
     #[test]
