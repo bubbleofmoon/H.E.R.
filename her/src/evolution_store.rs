@@ -3054,7 +3054,7 @@ mod tests {
     #[test]
     fn sidecar_unlinked_after_open_is_absent() {
         let fix = Fixture::new("sidecar-unlink");
-        let path = fix.root.join("data/evolution.db-shm");
+        let path = fix.root.join("data").join("evolution.db-shm");
         fs::write(&path, b"fixture").unwrap();
         let result = check_plain_with(&path, "fixture", |p| {
             let file = open_no_follow_readonly(p)?;
@@ -3068,7 +3068,7 @@ mod tests {
     fn sidecar_recheck_is_bounded_and_revalidates_the_replacement() {
         let fix = Fixture::new("sidecar-replace");
         let root = fix.context.runtime_root();
-        let path = root.join("data/evolution.db-wal");
+        let path = root.join("data").join("evolution.db-wal");
         fs::write(&path, b"fixture").unwrap();
         assert!(validate_db_and_sidecars(root, PathIntent::ReadOptionalFile).is_ok());
         assert!(check_plain_one_link_if_exists(&path, "fixture").unwrap());
@@ -3085,7 +3085,7 @@ mod tests {
             assert_eq!(calls, expected_calls);
             assert_eq!(result.unwrap_err().0, 503);
         }
-        let alias = root.join("data/alias");
+        let alias = root.join("data").join("alias");
         for linked in [false, true] {
             let mut calls = 0;
             let result = check_plain_with(&path, "fixture", |p| {
@@ -3124,6 +3124,13 @@ mod tests {
     #[test]
     fn sidecar_disappearance_during_canonicalization_is_rechecked() {
         use crate::runtime::BEFORE_CANONICALIZE;
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                BEFORE_CANONICALIZE.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+
         let fix = Fixture::new("sidecar-resolve");
         let root = fix.context.runtime_root();
         for (name, denied) in [
@@ -3150,8 +3157,8 @@ mod tests {
                     Ok(())
                 }));
             });
+            let _reset = ResetHook;
             let result = validate_db_and_sidecars(root, PathIntent::ReadOptionalFile);
-            BEFORE_CANONICALIZE.with(|slot| *slot.borrow_mut() = None);
             assert_eq!(path.exists(), denied);
             if !denied && matches!(name, "evolution.db-wal" | "evolution.db-shm") {
                 assert!(result.is_ok(), "{name} {result:?}");
