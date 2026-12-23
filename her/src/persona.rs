@@ -150,6 +150,17 @@ type Failure = (u16, String);
 /// write commits (the console: configuration gate + fresh credential; `/persona`: gate + fresh owner).
 pub type Authority<'a> = &'a dyn Fn() -> Result<Option<crate::conversation_state::Gate>, (u16, String)>;
 
+/// Called under the configuration gate. Neither a tool nor a private command
+/// may wait for another settings writer while holding it.
+pub(crate) fn authority_config_now(context: &RuntimeContext) -> Result<(Value, crate::config::Mode), Failure> {
+    let deadline = std::time::Instant::now() + crate::conversation_state::SOCIAL_STATE_GATE_WAIT;
+    let unavailable = || fail(503, "configuration unavailable");
+    let mode = crate::social_state::mode_stamp_now(context).map_err(|_| unavailable())?.mode;
+    let raw = context.load_config_document_now(deadline, None).map_err(|_| unavailable())?;
+    let cfg = context.normalized_in_mode(&raw, Some(mode)).map_err(|_| unavailable())?;
+    Ok((cfg, mode))
+}
+
 pub(crate) fn no_authority() -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
     Ok(None)
 }
@@ -465,7 +476,7 @@ fn settle(entry: &mut Value, mut next: Value) -> u64 {
     if same {
         next["approved"] = json!(true);
         next["approvedAt"] = json!(now());
-        entry["activeVersion"] = json!(number);
+        select_version(entry, number);
     }
     match entry["versions"].as_array_mut() {
         Some(list) => list.push(next),
@@ -522,6 +533,10 @@ pub fn list(context: &RuntimeContext) -> Result<Value, Failure> {
 pub fn item(context: &RuntimeContext, id: &str) -> Result<Value, Failure> {
     let doc = load(context)?;
     let mut found = persona(&doc, id)?.clone();
+    if let Some(fields) = found.as_object_mut() {
+        fields.remove("suggestionActivation");
+        fields.remove("selectionId");
+    }
     if let Some(versions) = found["versions"].as_array_mut() {
         for v in versions.iter_mut().filter(|v| v.is_object()) {
             let core = crate::briefing::estimate_tokens(v["core"].as_str().unwrap_or(""));
@@ -596,7 +611,7 @@ pub fn approve(context: &RuntimeContext, body: &Value, authority: Authority<'_>)
             found["approved"] = json!(true);
             found["approvedAt"] = json!(at);
         }
-        entry["activeVersion"] = json!(number);
+        select_version(entry, number);
         Ok(json!({"ok": true, "id": id, "activeVersion": number}))
     })
 }
@@ -1233,38 +1248,16 @@ pub(crate) fn update_auto_rules(
     })
 }
 
-/// Appends a candidate version built on top of `expected_base_version` with `source` (`"auto"` or
-/// `"manual-suggestion"`). When `auto_activate` is false, `activeVersion` remains untouched until
-/// faithfulness verification completes.
-pub(crate) fn create_candidate_version(
-    context: &RuntimeContext,
-    persona_id: &str,
-    expected_base_version: u64,
-    patched_fields: &Value,
-    source: &str,
-    auto_activate: bool,
-    authority: Authority<'_>,
-) -> Result<(u64, Value), Failure> {
-    mutate(context, authority, |doc| {
-        append_candidate(
-            doc,
-            persona_id,
-            expected_base_version,
-            patched_fields,
-            source,
-            auto_activate,
-        )
-    })
-}
-
+/// Keep a failed evaluation as an inspectable, inactive candidate in the
+/// same atomic library replacement as its receipt. Never activate it first.
 pub(crate) fn append_candidate(
     doc: &mut Value,
     persona_id: &str,
     expected_base_version: u64,
     patched_fields: &Value,
     source: &str,
-    auto_activate: bool,
-) -> Result<(u64, Value), Failure> {
+    failure: Option<&str>,
+) -> Result<u64, Failure> {
     let found = persona(doc, persona_id)?;
     let current_active =
         active(found).ok_or_else(|| fail(409, "persona has no approved active version"))?;
@@ -1282,7 +1275,10 @@ pub(crate) fn append_candidate(
     if name_taken(doc, next["name"].as_str().unwrap_or(""), Some(persona_id)) {
         return Err(fail(409, "persona name already exists"));
     }
-    if auto_activate {
+    if let Some(reason) = failure {
+        next["faithfulnessFailed"] = json!(true);
+        next["revertReason"] = json!(reason);
+    } else {
         next["approved"] = json!(true);
         next["approvedAt"] = json!(now());
         next["previousActiveVersion"] = json!(expected_base_version);
@@ -1290,92 +1286,79 @@ pub(crate) fn append_candidate(
     let entry = doc["personas"]
         .get_mut(persona_id)
         .ok_or_else(|| fail(404, "persona not found"))?;
-    if auto_activate {
-        entry["activeVersion"] = json!(next_num);
+    if failure.is_none() {
+        select_version(entry, next_num);
     }
-    match entry["versions"].as_array_mut() {
-        Some(list) => list.push(next.clone()),
-        None => entry["versions"] = json!([next.clone()]),
-    }
+    entry["versions"].as_array_mut()
+        .ok_or_else(|| fail(503, "persona versions are unavailable"))?
+        .push(next);
     prune(entry);
-    Ok((next_num, next))
+    Ok(next_num)
 }
 
-/// Activates or reverts a candidate auto version after faithfulness verification.
-pub(crate) fn finalize_auto_candidate(
-    context: &RuntimeContext,
-    persona_id: &str,
-    candidate_version: u64,
-    expected_base_version: u64,
-    activate: bool,
-    revert_reason: Option<&str>,
-    authority: Authority<'_>,
-) -> Result<u64, Failure> {
-    mutate(context, authority, |doc| {
-        let found = persona(doc, persona_id)?;
-        let target = version(found, candidate_version).ok_or_else(|| fail(404, "version not found"))?;
-        if activate {
-            if !complete(target) {
-                return Err(fail(409, "version is damaged"));
-            }
-            if let Some(error) = over_budget(target) {
-                return Err(fail(409, &error));
-            }
-            if name_taken(doc, target["name"].as_str().unwrap_or(""), Some(persona_id)) {
-                return Err(fail(409, "persona name already exists"));
-            }
-            if found["activeVersion"].as_u64() != Some(expected_base_version) {
-                return Err(fail(409, "persona active version changed concurrently"));
-            }
-        }
-        let entry = doc["personas"].get_mut(persona_id).ok_or_else(|| fail(404, "persona not found"))?;
-        let at = now();
-        let list = entry["versions"].as_array_mut().ok_or_else(|| fail(503, "persona library is damaged"))?;
-        let candidate = list
-            .iter_mut()
-            .find(|v| v["version"].as_u64() == Some(candidate_version))
-            .ok_or_else(|| fail(404, "version not found"))?;
-        if activate {
-            candidate["approved"] = json!(true);
-            candidate["approvedAt"] = json!(at);
-            entry["activeVersion"] = json!(candidate_version);
-            Ok(candidate_version)
-        } else {
-            candidate["approved"] = json!(false);
-            candidate["approvedAt"] = Value::Null;
-            candidate["faithfulnessFailed"] = json!(true);
-            if let Some(reason) = revert_reason {
-                candidate["revertReason"] = json!(reason);
-            }
-            if entry["activeVersion"].as_u64() == Some(candidate_version) {
-                entry["activeVersion"] = json!(expected_base_version);
-            }
-            Ok(expected_base_version)
-        }
-    })
+/// A choice, including choosing the same version again, ends the previous activation.
+pub(crate) fn select_version(entry: &mut Value, number: u64) {
+    // A same-version reselection must invalidate an evaluator that captured the old choice.
+    entry["selectionId"] = json!(crate::turn_ledger::mint_id("selection-"));
+    entry["activeVersion"] = json!(number);
+    if let Some(fields) = entry.as_object_mut() {
+        fields.remove("suggestionActivation");
+    }
 }
 
-/// Rolls `persona_id` back to `target_version` (used by one-step undo).
-pub(crate) fn rollback_to_version(
-    context: &RuntimeContext,
-    persona_id: &str,
-    target_version: u64,
-    authority: Authority<'_>,
-) -> Result<(u64, String), Failure> {
-    mutate(context, authority, |doc| {
-        let found = persona(doc, persona_id)?;
-        let target = version(found, target_version).ok_or_else(|| fail(404, "previous version not found"))?;
-        if !complete(target) || target["approved"] != true {
-            return Err(fail(409, "previous version is not approved or is damaged"));
-        }
-        let name = target["name"].as_str().unwrap_or("").to_string();
-        if name_taken(doc, &name, Some(persona_id)) {
-            return Err(fail(409, "persona name already exists"));
-        }
-        let entry = doc["personas"].get_mut(persona_id).ok_or_else(|| fail(404, "persona not found"))?;
-        entry["activeVersion"] = json!(target_version);
-        Ok((target_version, name))
-    })
+fn approved_version<'a>(entry: &'a Value, number: u64, error: &str) -> Result<&'a Value, Failure> {
+    let versions = entry["versions"].as_array().ok_or_else(|| fail(409, error))?;
+    let mut matches = versions.iter().filter(|v| v["version"].as_u64() == Some(number));
+    let record = matches.next().ok_or_else(|| fail(409, error))?;
+    if matches.next().is_some() || !complete(record) || record["approved"] != true {
+        return Err(fail(409, error));
+    }
+    Ok(record)
+}
+
+fn activation_proof<'a>(
+    entry: &'a Value,
+    application: &str,
+    applied: u64,
+    previous: u64,
+) -> Result<(String, &'a str), Failure> {
+    if entry["activeVersion"].as_u64() != Some(applied) {
+        return Err(fail(409, "persona active version changed"));
+    }
+    let target = approved_version(entry, applied, "active version is ambiguous or damaged")?;
+    if previous == 0 || previous >= applied || target["previousActiveVersion"].as_u64() != Some(previous) {
+        return Err(fail(409, "suggestion predecessor is inconsistent"));
+    }
+    let predecessor = approved_version(entry, previous, "previous version is missing, unapproved or damaged")?;
+    let name = predecessor["name"].as_str().ok_or_else(|| fail(409, "previous name is unavailable"))?;
+    use sha2::{Digest, Sha256};
+    let identity = json!([entry["id"], application, target, predecessor]);
+    let proof = format!("{:x}", Sha256::digest(identity.to_string()));
+    Ok((proof, name))
+}
+
+pub(crate) fn record_activation(
+    entry: &mut Value, application: &str, applied: u64, previous: u64,
+) -> Result<(), Failure> {
+    let (proof, _) = activation_proof(entry, application, applied, previous)?;
+    entry["suggestionActivation"] = json!(proof);
+    Ok(())
+}
+
+pub(crate) fn undo_target(
+    doc: &Value, id: &str, application: &str, applied: u64, previous: u64,
+) -> Result<String, Failure> {
+    let entry = persona(doc, id)?;
+    let (proof, name) = activation_proof(entry, application, applied, previous)?;
+    let stored = entry["suggestionActivation"].as_str()
+        .ok_or_else(|| fail(409, "suggestion activation is unavailable or was superseded"))?;
+    if proof != stored || entry["id"] != id {
+        return Err(fail(409, "suggestion activation proof is inconsistent"));
+    }
+    if name_taken(doc, name, Some(id)) {
+        return Err(fail(409, "previous persona name is already in use"));
+    }
+    Ok(name.to_string())
 }
 
 #[cfg(test)]
