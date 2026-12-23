@@ -520,6 +520,92 @@ describe('ModelRoutesTab context thresholds', () => {
     expect(screen.queryByRole('table', { name: '上下文软阈值' })).toBeNull();
     expect(screen.getByText(/暂时无法预览/)).toBeInTheDocument();
   });
+
+  const reorderPrimary = { id: 'primary', model: 'a', reasoningEffort: 'high', maxOutputTokens: 32000, maxInputTokens: 64000, protocol: 'responses', retry429: true, pool: 'spare', search: 'native' };
+  const reorderBackup = { id: 'backup', model: 'b', reasoningEffort: null, maxOutputTokens: null, retry429: false };
+  const reorderRoutes = [reorderPrimary, reorderBackup];
+  const reorderMismatch = [{ ...reorderPrimary, model: 'other' }, reorderBackup];
+
+  function stubReorderWrites(
+    overrides: { preview?: Record<string, unknown>; apply?: Record<string, unknown> } = {},
+  ) {
+    const backend = vi.mocked(fetch).getMockImplementation();
+    const previews: { settings?: Record<string, unknown>; expectedRevision?: string }[] = [];
+    const applies: { settings?: Record<string, unknown>; expectedRevision?: string; confirm?: boolean; proposalRevision?: string }[] = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      if (url === '/api/settings/routes/preview') {
+        previews.push(body);
+        const payload = {
+          ok: true, routeRevision: 'a'.repeat(64), proposalRevision: 'd'.repeat(64),
+          beforeCount: 2, afterCount: 2, repairInvalidList: false, losesLastModel: false,
+          decisionEffect: 'unchanged', decisionMissing: false, ...overrides.preview,
+        };
+        return Response.json(payload, payload.ok === false ? { status: 409 } : undefined);
+      }
+      if (url === '/api/settings/routes/apply') {
+        applies.push(body);
+        const payload = {
+          ok: true, proposalRevision: 'd'.repeat(64),
+          applied: [{ setting: 'harness.routes', changed: true, revision: 2 }],
+          ...overrides.apply,
+        };
+        return Response.json(payload, payload.ok === false ? { status: 409 } : undefined);
+      }
+      return backend!(input, init);
+    }));
+    return { previews, applies };
+  }
+
+  function expectReordered(
+    previews: { settings?: Record<string, unknown>; expectedRevision?: string }[],
+    applies: { settings?: Record<string, unknown>; expectedRevision?: string; confirm?: boolean; proposalRevision?: string }[],
+    routes: unknown,
+    applyCount = 1,
+  ) {
+    expect(previews).toHaveLength(1);
+    expect(previews[0]?.settings).toEqual({ 'harness.routes': routes });
+    expect(previews[0]?.expectedRevision).toBe('a'.repeat(64));
+    expect(applies).toHaveLength(applyCount);
+    if (!applyCount) return;
+    expect(applies[0]?.settings).toEqual({ 'harness.routes': routes });
+    expect(applies[0]?.expectedRevision).toBe('a'.repeat(64));
+    expect(applies[0]?.confirm).toBe(true);
+    expect(applies[0]?.proposalRevision).toBe('d'.repeat(64));
+  }
+
+  it('uses IconButton tooltips for route reordering and applies the exact swapped list', async () => {
+    await renderRoutes({ routes: reorderRoutes });
+    const { previews, applies } = stubReorderWrites();
+    const moveDownPrimary = screen.getByRole('button', { name: '下移 primary' });
+    const moveUpBackup = screen.getByRole('button', { name: '上移 backup' });
+    expect(moveDownPrimary).toHaveAttribute('title', '下移 primary');
+    expect(moveUpBackup).toHaveAttribute('title', '上移 backup');
+    await act(async () => {
+      fireEvent.click(moveDownPrimary);
+    });
+    await vi.waitFor(() => expectReordered(previews, applies, [reorderBackup, reorderPrimary]));
+  });
+  it.each(['preview', 'apply'] as const)('refuses stale reorder at %s without replay', async (phase) => {
+    await renderRoutes({ routes: reorderRoutes });
+    const { previews, applies } = stubReorderWrites({
+      [phase]: { ok: false, code: 'settingsRevisionConflict', error: 'stale' },
+    });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '下移 primary' })); });
+    await screen.findByText(/设置已在别处更改/);
+    expectReordered(previews, applies, [reorderBackup, reorderPrimary], phase === 'apply' ? 1 : 0);
+  });
+
+  it.each([
+    { name: 'masked', setup: { routes: [reorderPrimary, { ...reorderBackup, model: '[REDACTED]' }] } },
+    { name: 'mismatched', setup: { modelsRoutes: reorderMismatch } },
+    { name: 'implicit', setup: { implicit: true } },
+  ])('withholds reorder for $name route data', async ({ setup }) => {
+    const writes = await renderRoutes({ routes: reorderRoutes, ...setup });
+    expect(screen.queryByRole('button', { name: '下移 primary' })).not.toBeInTheDocument();
+    expect(writes).toEqual([]);
+  });
 });
 
 describe('ModelRoutesTab secret setting labels and inline validation', () => {
@@ -735,106 +821,6 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
     expect(url).toHaveValue(afterEndpoint ? currentEndpoint : reset ? '' : replacement);
     expect(key).toHaveValue('synthetic-test-secret');
     expect(screen.queryByText(/synthetic-test-secret/)).toBeNull();
-  });
-
-  it('uses IconButton tooltips for route reordering and role="note" for static route notices', async () => {
-    const savedCalls: Array<{ setting: string; value: unknown }> = [];
-    vi.stubGlobal(
-      'fetch',
-      vi.fn<typeof fetch>(async (input, init) => {
-        const url = typeof input === 'string' ? input : input.toString();
-        let payload: Record<string, unknown> = { ok: true };
-        if (url === '/api/auth/status') {
-          payload = { ok: true, passwordSet: true, authenticated: true, authKind: 'browser' };
-        } else if (url === '/api/settings') {
-          payload = {
-            ok: true,
-            settings: [
-              {
-                scope: 'global', key: 'harness.routes',
-                label: '模型路由链',
-                hint: '路由链',
-                group: 'model and cost',
-                applies: 'live',
-                value: [
-                  { id: 'primary', model: 'gpt-5', reasoningEffort: null, maxOutputTokens: null, retry429: false },
-                  { id: 'backup', model: 'gpt-4.1', reasoningEffort: null, maxOutputTokens: null, retry429: true },
-                ],
-                kind: { type: 'route list' },
-              },
-              {
-                scope: 'global', key: 'harness.apiKey',
-                label: '对话模型接口 API 密钥',
-                hint: '仅写凭据',
-                group: 'endpoint credentials',
-                applies: 'live',
-                isSet: false,
-                kind: { type: 'password' },
-              },
-              {
-                scope: 'global', key: 'webSearch.apiKeys.tavily',
-                label: 'Tavily 检索密钥池',
-                hint: '密钥池',
-                group: 'endpoint credentials',
-                applies: 'live',
-                isSet: false,
-                kind: { type: 'password list', minItems: 1, maxItems: 32, minBytes: 8, maxBytes: 4096 },
-              },
-            ],
-          };
-        } else if (url === '/api/settings/models') {
-          payload = {
-            ok: true,
-            firstRoute: 'primary',
-            chainState: 'ready', decisionState: 'off', firstRouteIndex: 0,
-            routes: [
-              { id: 'primary', model: 'gpt-5', reasoningEffort: null, maxOutputTokens: null, retry429: false },
-              { id: 'backup', model: 'gpt-4.1', reasoningEffort: null, maxOutputTokens: null, retry429: true },
-            ],
-            conversations: [],
-          };
-        } else if (url === '/api/settings/set') {
-          savedCalls.push(JSON.parse(String(init?.body ?? '{}')) as { setting: string; value: unknown });
-          payload = { ok: true };
-        } else if (url === '/api/socialV2/states') {
-          payload = { ok: true, conversations: [] };
-        } else if (url === '/api/pending') {
-          payload = { ok: true, pending: [] };
-        } else if (url === '/api/qq/login') {
-          payload = { ok: true, state: 'ready' };
-        }
-        return new Response(JSON.stringify(payload), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      }),
-    );
-
-    await act(async () => {
-      render(
-        <ConsoleProvider>
-          <ModelRoutesTab />
-        </ConsoleProvider>,
-      );
-    });
-
-    const moveDownPrimary = await screen.findByRole('button', { name: '下移 primary' });
-    const moveUpBackup = screen.getByRole('button', { name: '上移 backup' });
-    expect(moveDownPrimary).toHaveAttribute('title', '下移 primary');
-    expect(moveUpBackup).toHaveAttribute('title', '上移 backup');
-
-    await act(async () => {
-      fireEvent.click(moveDownPrimary);
-    });
-    expect(savedCalls).toEqual([
-      {
-        setting: 'harness.routes',
-        value: [
-          { id: 'backup', model: 'gpt-4.1', reasoningEffort: null, maxOutputTokens: null, retry429: true },
-          { id: 'primary', model: 'gpt-5', reasoningEffort: null, maxOutputTokens: null, retry429: false },
-        ],
-      },
-    ]);
   });
 
   it('distinguishes storedNone from unset global firstRoute and shows route source in the conversation table', async () => {
