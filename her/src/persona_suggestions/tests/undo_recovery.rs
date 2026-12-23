@@ -28,6 +28,29 @@ fn never_switches_if_reservation_fails() {
 }
 
 #[test]
+fn prepared_decisions_never_wait_or_replay_a_busy_transaction() {
+    let fix = approved_manual("undo-busy");
+    let mut store = crate::evolution_store::ManualDecisions::open(&fix.context).unwrap();
+    let timeout: i64 = store
+        .commit(|tx| {
+            Ok(tx
+                .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(timeout, 0);
+
+    let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let err = store
+        .commit::<()>(|_| panic!("busy writer admitted the decision"))
+        .unwrap_err();
+    assert_eq!(err.0, 503);
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(manual_outcomes(&fix.context).len(), 1);
+}
+
+#[test]
 fn joins_overlapping_requests_and_keeps_one_reversal() {
     let fix = approved_manual("undo-race");
     let barrier = std::sync::Barrier::new(2);

@@ -2221,7 +2221,9 @@ impl ManualDecisions {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-        conn.busy_timeout(Duration::ZERO)
+        // The first PRAGMA can race a WAL last-close checkpoint. Wait only here,
+        // before acquiring fresh authority or the persona library writer.
+        conn.busy_timeout(BUSY_TIMEOUT)
             .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -2233,6 +2235,8 @@ impl ManualDecisions {
             return Err(fail(503, STORAGE_ERROR));
         }
         conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        conn.busy_timeout(Duration::ZERO)
             .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
         Ok(Self(conn))
     }
