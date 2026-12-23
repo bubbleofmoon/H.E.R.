@@ -134,11 +134,16 @@ pub(crate) fn pending_view(context: &RuntimeContext) -> Result<Option<Value>, St
     if entry.expires_at <= crate::parity_clock::now_ms() as i64 || !entry.verified_current(context)? {
         return Ok(None);
     }
-    let display = entry.display;
+    let mut display = entry.display;
     if display["key"] != entry.key || display["sessionId"] != entry.session_id
         || !matches!(display["kind"].as_str(), Some("approval" | "question"))
     {
         return Err("owner interaction display is invalid".into());
+    }
+    if display["kind"] == "question" {
+        // The mailbox lease owns the identity, even for repeated identical questions.
+        display["requestId"] = json!(entry.id);
+        display["expiresAt"] = json!(entry.expires_at);
     }
     Ok(Some(display))
 }
@@ -595,6 +600,40 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[tokio::test]
+    async fn pending_question_projection_uses_source_identity_and_expiry() {
+        let fixture = Fixture::new();
+        let (_owner, _lease, _reply) = fixture.publish(false).await;
+        let snapshot_path = fixture.root.join("data").join(SNAPSHOT);
+        let read = || crate::closed_agent::pending_view(&fixture.mailbox.context).unwrap();
+        let stored: Value =
+            serde_json::from_str(&fs::read_to_string(&snapshot_path).unwrap()).unwrap();
+        let expires_at = stored["expiresAt"].as_i64().unwrap();
+
+        let first = read();
+        let pending = &first["pending"][0];
+        assert_eq!(pending["requestId"], json!(REQUEST));
+        assert_eq!(pending["expiresAt"], json!(expires_at));
+        assert_eq!(pending["questions"], stored["display"]["questions"]);
+        assert!(pending.get("turn").is_none());
+        assert!(pending.get("epoch").is_none());
+
+        let mut replacement = stored;
+        replacement["id"] = json!("request-replacement");
+        replacement["display"]["requestId"] = json!(REQUEST);
+        replacement["display"]["expiresAt"] = json!(0);
+        fs::write(&snapshot_path, replacement.to_string()).unwrap();
+        let next = read();
+        let pending = &next["pending"][0];
+        assert_eq!(pending["requestId"], json!("request-replacement"));
+        assert_eq!(pending["expiresAt"], json!(expires_at));
+        assert_eq!(pending["questions"], first["pending"][0]["questions"]);
+
+        replacement["expiresAt"] = json!(crate::parity_clock::now_ms() as i64 - 1);
+        fs::write(&snapshot_path, replacement.to_string()).unwrap();
+        assert_eq!(read()["pending"], json!([]));
     }
 
     #[tokio::test]
