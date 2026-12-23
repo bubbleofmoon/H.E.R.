@@ -38,7 +38,7 @@ function installFetchMock(quotaBackoff: Record<string, unknown>, mode = 'mimic',
           quotaBackoff,
         };
       } else if (url === '/api/pending') {
-        payload = { ok: true, pending: [] };
+        payload = { ok: true, pending: [], sources: ALL_SOURCES };
       } else if (url.startsWith('/api/tokens/series')) {
         payload = { ok: true, currency: 'CNY', symbol: '¥', totals: { cost: 0, tokens: 0, turns: 0, steps: 0 } };
       } else if (url.startsWith('/api/tokens/summary')) {
@@ -188,6 +188,83 @@ describe('participation mode controls', () => {
         expect(Array.from(select.options, (option) => option.value)).toEqual(['mimic', 'chatonly', 'closed-agent']);
       }
     });
+  });
+});
+
+const EMPTY_PENDING = '暂无待处理审批或提问';
+const CONFIRMED_PENDING = {
+  kind: 'approval',
+  key: 'group:42',
+  requestId: 'remapp-a',
+  toolName: 'reminder_create',
+  target: 'group:42',
+  message: 'fixture-apple',
+} as const;
+const ALL_SOURCES = { interactions: true, reminders: true };
+
+function QueueProbe() {
+  const { pendingCount, refreshLiveData } = useConsole();
+  return (
+    <div>
+      <output data-testid="queue-count">{pendingCount === null ? 'unknown' : pendingCount}</output>
+      <button type="button" onClick={() => void refreshLiveData()}>reload queue</button>
+    </div>
+  );
+}
+
+describe('pending queue source health', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('publishes one verified queue and no raw errors across partial, failed and recovered reads', async () => {
+    installFetchMock({ active: false });
+    const base = globalThis.fetch;
+    const reads: Array<(response: Response) => void> = [];
+    const writes: string[] = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input) === '/api/pending') return new Promise<Response>(resolve => reads.push(resolve));
+      if (init?.method === 'POST') writes.push(String(input));
+      return base(input, init);
+    }));
+    render(<ConsoleProvider><OverviewPage /><QueueProbe /></ConsoleProvider>);
+    const count = screen.getByTestId('queue-count');
+    const reload = () => fireEvent.click(screen.getByText('reload queue'));
+    const answer = (index: number, response: Response) => act(async () => reads[index](response));
+    const verified = (pending: unknown[], sources = ALL_SOURCES) => Response.json({ ok: true, pending, sources });
+    await waitFor(() => expect(reads.length).toBeGreaterThan(0));
+    expect(reads).toHaveLength(1);
+    expect(screen.queryByText(EMPTY_PENDING)).toBeNull();
+    await answer(0, verified([CONFIRMED_PENDING], { interactions: false, reminders: true }));
+    expect(count).toHaveTextContent('unknown');
+    expect(screen.getByText(CONFIRMED_PENDING.message)).toBeVisible();
+    expect(screen.getByText(/管理员交互暂不可用/)).toBeVisible();
+    reload();
+    reload();
+    await answer(2, Response.json({ ok: false, error: 'private details' }, { status: 503 }));
+    await answer(1, verified([CONFIRMED_PENDING]));
+    expect(count).toHaveTextContent('unknown');
+    expect(screen.queryByText(/fixture-apple|private details/)).toBeNull();
+    expect(screen.queryByText(EMPTY_PENDING)).toBeNull();
+    reload();
+    await answer(3, verified([], { reminders: false, interactions: true }));
+    expect(screen.getByText(/提醒审批暂不可用/)).toBeVisible();
+    expect(screen.queryByText(EMPTY_PENDING)).toBeNull();
+    reload();
+    await answer(4, verified([CONFIRMED_PENDING]));
+    expect(count).toHaveTextContent('1');
+    reload();
+    reload();
+    await answer(6, verified([]));
+    await answer(5, verified([CONFIRMED_PENDING]));
+    expect(count).toHaveTextContent('0');
+    expect(screen.getByText(EMPTY_PENDING)).toBeVisible();
+    expect(screen.queryByText(CONFIRMED_PENDING.message)).toBeNull();
+    reload();
+    act(() => markSessionChanged());
+    await answer(7, verified([CONFIRMED_PENDING]));
+    expect(count).toHaveTextContent('unknown');
+    expect(screen.queryByText(CONFIRMED_PENDING.message)).toBeNull();
+    expect(reads).toHaveLength(8);
+    expect(writes).toEqual([]);
   });
 });
 

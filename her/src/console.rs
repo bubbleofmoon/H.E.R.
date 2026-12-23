@@ -19785,14 +19785,11 @@ pub(super) mod tests {
             "selected A's model-seen write must not touch B"
         );
 
-        assert_eq!(
-            crate::closed_agent::pending_view(&context_a).unwrap(),
-            json!({ "pending": [] })
-        );
-        assert_eq!(
-            crate::closed_agent::pending_view(&context_b).unwrap(),
-            json!({ "pending": [] })
-        );
+        for context in [&context_a, &context_b] {
+            let empty = crate::closed_agent::pending_view(context).unwrap();
+            assert_eq!(empty["pending"], json!([]));
+            assert_eq!(empty["sources"], json!({"interactions":true,"reminders":true}));
+        }
         drop((root_a, root_b));
     }
 
@@ -20636,6 +20633,10 @@ pub(super) mod tests {
             .unwrap();
 
         let pending = crate::closed_agent::pending_view(&context).unwrap();
+        context.write_atomic(RuntimeArea::Data, "pending-owner-interaction.json", b"not-json").unwrap();
+        let partial = crate::closed_agent::pending_view(&context).unwrap();
+        assert_eq!(partial["sources"], json!({"interactions":false,"reminders":true}));
+        assert_eq!(partial["pending"], pending["pending"]);
         let pending_list = pending["pending"].as_array().unwrap();
         assert!(
             pending_list.iter().any(|item| item["requestId"] == req_approve.id && item["target"] == "group:420042"),
