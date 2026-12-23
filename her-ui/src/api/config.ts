@@ -119,6 +119,10 @@ export interface DetailedModelsResponse {
   workCoverage?: WorkCoverage | null;
   setting?: string;
   firstRoute?: string | null;
+  chainState?: 'ready' | 'invalid-list' | 'missing-model' | 'unavailable';
+  decisionState?: 'matched' | 'missing' | 'off' | 'unavailable';
+  decisionRouteIndex?: number | null;
+  firstRouteIndex?: number | null;
   decisionRoute?: string | null;
   decisionRouteInChain?: boolean;
   decisionRouteWarning?: string | null;
