@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ApiRequestError,
+  sessionRevisionNow,
   AuthStatusResponse,
   ConversationStateSummary,
   SettingItemView,
@@ -1034,7 +1035,31 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const resetSetting = useCallback(
     async (setting: string, confirm = false, expectedRevision?: string) => {
-      const res = await resetSettingValue(setting, confirm, expectedRevision);
+      const session = sessionRevisionNow();
+      const routes = setting === 'harness.routes';
+      const unknown = '无法确认重置结果。草稿已保留，请先刷新并核对路由列表。';
+      let res;
+      try {
+        res = await resetSettingValue(setting, confirm, expectedRevision);
+      } catch (err) {
+        if (routes && (!(err instanceof ApiRequestError) || err.status === 408 || err.status < 400)) {
+          throw new Error(unknown);
+        }
+        throw err;
+      }
+      if (routes) {
+        if (res?.ok !== true || res.setting !== setting || res.value !== null ||
+          !Number.isSafeInteger(res.revision) || typeof res.changed !== 'boolean') throw new Error(unknown);
+        if (session !== sessionRevisionNow()) return;
+        const previous = liveSeqRef.current;
+        await refreshLiveData();
+        if (session !== sessionRevisionNow() || signingOutRef.current) return;
+        setSettingsMutationSeq(s => s + 1);
+        const result = res.changed ? '已重置路由列表' : '路由列表已是默认值';
+        const refreshed = settingsRef.current && settingsRef.current.seq > previous;
+        pushToast(refreshed ? result : result + '，但设置列表刷新失败，请手动刷新。', refreshed ? 'success' : 'warn');
+        return;
+      }
       await refreshLiveData();
       setSettingsMutationSeq((s) => s + 1);
       if (typeof res.wakeRefreshError === 'string' && res.wakeRefreshError) {

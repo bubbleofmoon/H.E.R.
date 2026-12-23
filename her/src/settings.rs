@@ -156,7 +156,7 @@ pub(crate) use store::{
     overlay_checked, overlay_checked_now, overlay_checked_within, overlay_policy_checked, wake_voice_enabled, persist_snowluma_settings, place_changes, preview, read_archive_scrubbed_hashes,
     read_archive_secrets, read_archive_values, read_store, read_store_snapshot_until,
     record_setting_change,
-    redact_route_array_with_hashes, registry_free, registry_free_for, reset, reset_checked, resolve_config, resolve_live_batch, resolve_model_endpoint_and_key, resolve_model_endpoint_and_key_now,
+    redact_route_array_with_hashes, preview_route_reset, registry_free, registry_free_for, reset, reset_checked, resolve_config, resolve_live_batch, resolve_model_endpoint_and_key, resolve_model_endpoint_and_key_now,
     restore_gate, route_redaction_material, route_redaction_material_within,
     schema_version_checked, scrub_archived_config_endpoint,
     scrub_restored_settings_db,

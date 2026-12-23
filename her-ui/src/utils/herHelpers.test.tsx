@@ -334,6 +334,66 @@ describe('useSettingsDrafts validation & Ctrl+S guard', () => {
     });
   });
 
+  it.each(['committed', 'malformed', 'empty receipt'] as const)('confirms a checked route reset (%s)', async outcome => {
+    const key = 'harness.routes';
+    const proof = 'a'.repeat(64);
+    const calls: unknown[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/api/auth/status') return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
+      if (input === '/api/settings/routes/reset-preview') {
+        calls.push(JSON.parse(String(init?.body)));
+        return Response.json({
+          ok: true, setting: key, routeRevision: outcome === 'malformed' ? '' : proof,
+          beforeCount: 2, afterCount: 0, repairInvalidList: false, losesLastModel: true, decisionEffect: 'lost',
+        });
+      }
+      if (input === '/api/settings/reset') {
+        calls.push(JSON.parse(String(init?.body)));
+        return outcome === 'empty receipt' ? new Response('') :
+          Response.json({ ok: true, setting: key, value: null, revision: 2, changed: true });
+      }
+      return Response.json({ ok: true, settings: [] });
+    });
+    const items = [makeSetting({ key, kind: { type: 'route list' }, value: [{ id: 'primary', model: 'a' }] })];
+    const ResetProbe: React.FC = () => {
+      const { handleReset } = useSettingsDrafts(items, '测试');
+      return (
+        <div>
+          <button type="button" onClick={() => handleReset('harness.routes')}>
+            reset-routes
+          </button>
+          <ConfirmModal />
+          <ToastHost />
+        </div>
+      );
+    };
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ResetProbe />
+        </ConsoleProvider>,
+      );
+    });
+    expect(calls).toEqual([]);
+    await act(async () => screen.getByRole('button', { name: 'reset-routes' }).click());
+    expect(calls).toEqual([{}]);
+    if (outcome === 'malformed') {
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(await screen.findByText(/预览返回无效数据/)).toBeInTheDocument();
+      return;
+    }
+    expect(screen.getByRole('dialog')).toHaveTextContent('没有可用的对话模型');
+    expect(screen.getByRole('dialog')).toHaveTextContent('决策调用会暂停');
+    await act(async () => screen.getByRole('button', { name: '确认恢复' }).click());
+    expect(calls).toEqual([{}, { setting: key, confirm: true, expectedRevision: proof }]);
+    if (outcome === 'empty receipt') {
+      expect(screen.getByRole('alert')).toHaveTextContent('无法确认重置结果');
+    } else {
+      expect(await screen.findByText(/已重置路由列表/)).toBeInTheDocument();
+    }
+  });
+
   it('propagates handleReset HTTP failures to ConfirmModal so inline role="alert" stays visible', async () => {
     vi.stubGlobal(
       'fetch',

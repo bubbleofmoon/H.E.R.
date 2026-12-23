@@ -35,6 +35,7 @@ pub fn route(
         ("GET", "/api/settings/history") => history(context, query),
         ("POST", "/api/settings/set") => set(caller, body),
         ("POST", "/api/settings/schedule") => schedule(caller, body),
+        ("POST", "/api/settings/routes/reset-preview") => reset_preview(caller, body),
         ("POST", "/api/settings/reset") => reset(caller, body),
         ("POST", "/api/settings/undo") => undo(caller, body),
         ("POST", "/api/settings/conversation/set") => conversation::set(caller, body),
@@ -260,12 +261,30 @@ fn schedule(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)>
     })
 }
 
+fn reset_preview(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
+    body_fields(body, &[])?;
+    let context = caller.context();
+    caller.with_authority(|authority| {
+        crate::config_tx::commit_setting_write(context, authority, || {
+            crate::settings::preview_route_reset(context)
+        })
+    })
+}
+
 /// `{"setting": <registry key>}`, plus `"confirm": true` for a security setting: stores the setting's default.
 fn reset(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let context = caller.context();
     let fields = body_fields(body, &["setting", "confirm", "expectedRevision"])?;
     let setting = setting_field(&fields)?;
     let revision = expected_revision(&fields)?;
+    if setting == crate::settings::HARNESS_ROUTES.key {
+        if fields.get("confirm").and_then(Value::as_bool) != Some(true) {
+            return Err((400, "confirm must be true for a route reset".to_string()));
+        }
+        if revision.is_none() {
+            return Err((400, "expectedRevision is required for a route reset".to_string()));
+        }
+    }
     let found = crate::settings::find(setting);
     confirmed(&fields, found)?;
     let removed_decision_route = std::cell::RefCell::new(None);
@@ -405,12 +424,19 @@ mod tests {
 
         let context = RuntimeContext::from_root(&root).unwrap();
         // Resetting harness.routes while harness.decision.route == "fast" must warn without nested store reads.
+        let preview = crate::settings::preview_route_reset(&context).unwrap();
+        let revision = preview["routeRevision"].as_str().unwrap();
         let (status, _, body, _) = route(
             AdminCaller::new(&context),
             "POST",
             "/api/settings/reset",
             &HashMap::new(),
-            &json!({"setting": "harness.routes"}).to_string(),
+            &json!({
+                "setting": "harness.routes",
+                "confirm": true,
+                "expectedRevision": revision,
+            })
+            .to_string(),
         );
         assert_eq!(status, 200, "{body}");
         let reset_reply: Value = serde_json::from_str(&body).unwrap();

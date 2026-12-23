@@ -22,6 +22,134 @@ fn model_fixture(label: &str) -> (FixtureRoot, RuntimeContext) {
     (root, context)
 }
 
+fn confirmed_route_reset(context: &RuntimeContext) -> (Value, u16, Value) {
+    let (status, preview) = admin_request(context, "POST", "/api/settings/routes/reset-preview", Some(&json!({})));
+    assert_eq!(status, 200, "{preview}");
+    let (status, reply) = admin_request(
+        context,
+        "POST",
+        "/api/settings/reset",
+        Some(&json!({"setting": ROUTES_KEY, "confirm": true, "expectedRevision": preview["routeRevision"].clone()})),
+    );
+    (preview, status, reply)
+}
+
+#[test]
+fn route_reset_preview_compares_effective_chains_and_repairs_invalid_list() {
+    let secret = "fixture-route-reset-secret-746";
+    let cases = [
+        ("invalid", Some(json!([{"id":"main","model":format!("m-{secret}"),"retry429":"bad","extra":secret}])), Some("fallback"), true, 1, "restored", false),
+        ("absent", None, Some("fallback"), false, 1, "unchanged", false),
+        ("changed", Some(json!([{"id":"fallback","model":"explicit"}])), Some("fallback"), false, 1, "changed-model", false),
+        ("lost", Some(json!([{"id":"fallback","model":"explicit"}])), None, false, 0, "lost", true),
+    ];
+    for (label, routes, model, repair, after_count, effect, loses_last) in cases {
+        let (root, context) = model_fixture(&format!("route reset {label}"));
+        write_config(&root, |config| {
+            let mut harness = json!({"decision":{"route":"fallback"}});
+            if let Some(routes) = &routes { harness["routes"] = routes.clone(); }
+            if let Some(model) = model { harness["model"] = json!(model); }
+            config["harness"] = harness;
+        });
+        let model_view = setting_view(&context, "harness.model")["value"].clone();
+        let decision_view = setting_view(&context, "harness.decision.route")["value"].clone();
+        let (preview, status, reply) = confirmed_route_reset(&context);
+        assert_eq!(status, 200, "{label}: {reply}");
+        assert_eq!((preview["ok"].as_bool(), preview["setting"].as_str()), (Some(true), Some(ROUTES_KEY)), "{label}: {preview}");
+        let rev = preview["routeRevision"].as_str().unwrap();
+        assert!(rev.len() == 64 && rev.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{label}: {rev}");
+        assert!(preview["beforeCount"].is_u64() && preview["afterCount"] == json!(after_count), "{label}: {preview}");
+        assert_eq!(preview["repairInvalidList"], json!(repair), "{label}: {preview}");
+        assert_eq!(preview["decisionEffect"].as_str(), Some(effect), "{label}: {preview}");
+        assert_eq!(preview["losesLastModel"], json!(loses_last), "{label}: {preview}");
+        assert!(!preview.to_string().contains(secret), "{label}: leaked secret: {preview}");
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        assert_eq!(setting_view(&context, ROUTES_KEY)["stored"], Value::Null, "{label}: list not cleared");
+        assert_eq!((setting_view(&context, "harness.model")["value"].clone(), setting_view(&context, "harness.decision.route")["value"].clone()), (model_view, decision_view), "{label}: reset changed other members");
+        if let Some(model) = model { assert_eq!(next_turn_model(&context).as_deref(), Ok(model), "{label}"); }
+    }
+}
+
+#[test]
+fn route_reset_preview_is_admin_only_and_confirm_requires_proof() {
+    let (root, context) = model_fixture("route reset proof");
+    write_config(&root, |config| { config["harness"] = json!({"model":"fallback","routes":[{"id":"main","model":"first"}]}); });
+    let view = setting_view(&context, ROUTES_KEY);
+    let history = history_page(&context, "?setting=harness.routes").0.len();
+    let (status, reply) = agent_request(&context, "POST", "/api/settings/routes/reset-preview", Some(&json!({})), "fixture-agent-token");
+    assert_eq!(status, 403, "{reply}");
+    let (status, preview) = admin_request(&context, "POST", "/api/settings/routes/reset-preview", Some(&json!({})));
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!((setting_view(&context, ROUTES_KEY), history_page(&context, "?setting=harness.routes").0.len()), (view.clone(), history), "preview must not mutate or audit");
+    let rev = preview["routeRevision"].as_str().unwrap();
+    let (status, reply) = agent_request(&context, "POST", "/api/settings/reset", Some(&json!({"setting":ROUTES_KEY,"confirm":true,"expectedRevision":rev})), "fixture-agent-token");
+    assert_eq!(status, 403, "{reply}");
+    for body in [json!({"setting": ROUTES_KEY}), json!({"setting": ROUTES_KEY, "confirm": true}), json!({"setting": ROUTES_KEY, "confirm": false, "expectedRevision": rev}), json!({"setting": ROUTES_KEY, "expectedRevision": rev})] {
+        let (status, reply) = admin_request(&context, "POST", "/api/settings/reset", Some(&body));
+        assert_eq!(status, 400, "{body}: {reply}");
+    }
+    assert_eq!((setting_view(&context, ROUTES_KEY), history_page(&context, "?setting=harness.routes").0.len()), (view, history), "rejected resets must not mutate or audit");
+}
+
+#[test]
+fn route_reset_rejects_stale_revisions_for_every_route_member() {
+    let cases: Vec<(&str, Vec<(&str, Option<Value>)>)> = vec![
+        ("routes", vec![(ROUTES_KEY, Some(json!([{"id":"other","model":"other"}])))]),
+        ("model", vec![("harness.model", Some(json!("other-fallback")))]),
+        ("decision", vec![("harness.decision.route", Some(json!("main")))]),
+        ("null-aba", vec![("harness.decision.route", Some(json!("main"))), ("harness.decision.route", None)]),
+        ("aba", vec![("harness.model", Some(json!("other-fallback"))), ("harness.model", Some(json!("fallback")))]),
+    ];
+    for (index, (label, writes)) in cases.into_iter().enumerate() {
+        let (root, context) = model_fixture(&format!("route stale {index}"));
+        write_config(&root, |config| { config["harness"] = json!({"model":"fallback","routes":[{"id":"main","model":"first"}]}); });
+        let (status, preview) = admin_request(&context, "POST", "/api/settings/routes/reset-preview", Some(&json!({})));
+        assert_eq!(status, 200, "{label}: {preview}");
+        for (key, value) in writes {
+            let (status, reply) = match value {
+                Some(value) => set_setting(&context, key, value),
+                None => {
+                    let revision = setting_view(&context, key)["editRevision"].clone();
+                    admin_request(&context, "POST", "/api/settings/reset", Some(&json!({"setting": key, "expectedRevision": revision})))
+                }
+            };
+            assert_eq!(status, 200, "{label}: {key}: {reply}");
+        }
+        let view = setting_view(&context, ROUTES_KEY);
+        let history = history_page(&context, "?setting=harness.routes").0.len();
+        let (status, reply) = admin_request(&context, "POST", "/api/settings/reset", Some(&json!({"setting": ROUTES_KEY, "confirm": true, "expectedRevision": preview["routeRevision"].clone()})));
+        assert_eq!(status, 409, "{label}: {reply}");
+        assert_eq!(setting_view(&context, ROUTES_KEY), view, "{label}: stale reset mutated state");
+        assert_eq!(history_page(&context, "?setting=harness.routes").0.len(), history, "{label}: stale reset audited");
+    }
+}
+
+#[test]
+fn route_reset_rejects_stale_revision_before_store_creation() {
+    let (root, context) = model_fixture("route stale config");
+    write_config(&root, |config| { config["harness"] = json!({"model":"fallback","routes":[{"id":"main","model":"first"}]}); });
+    let (status, preview) = admin_request(&context, "POST", "/api/settings/routes/reset-preview", Some(&json!({})));
+    assert_eq!(status, 200, "{preview}");
+    write_config(&root, |config| config["harness"]["routes"][0]["model"] = json!("raw-edited"));
+    let (status, reply) = admin_request(&context, "POST", "/api/settings/reset", Some(&json!({"setting": ROUTES_KEY, "confirm": true, "expectedRevision": preview["routeRevision"].clone()})));
+    assert_eq!(status, 409, "{reply}");
+    assert_eq!(stored_config(&root)["harness"]["routes"][0]["model"], "raw-edited");
+    let context = RuntimeContext::from_root(&root.0).unwrap();
+    assert_eq!(next_turn_model(&context).as_deref(), Ok("raw-edited"));
+}
+
+#[test]
+fn route_reset_fails_closed_on_corrupted_store() {
+    let (root, context) = model_fixture("route corrupt store");
+    write_config(&root, |config| { config["harness"] = json!({"model":"fallback","routes":[{"id":"main","model":"first"}]}); });
+    std::fs::write(settings_db(&root), b"unreadable store").unwrap();
+    let (status, reply) = admin_request(&context, "POST", "/api/settings/routes/reset-preview", Some(&json!({})));
+    assert_eq!(status, 503, "{reply}");
+    let (status, reply) = admin_request(&context, "POST", "/api/settings/reset", Some(&json!({"setting": ROUTES_KEY, "confirm": true, "expectedRevision": "0".repeat(64)})));
+    assert_eq!(status, 503, "{reply}");
+    assert_eq!(stored_config(&root)["harness"]["routes"][0]["model"], "first");
+}
+
 #[test]
 fn search_policy_settings_expose_presence_and_validity_without_raw_values() {
     let (root, context) = model_fixture("search policy settings");
@@ -718,7 +846,7 @@ fn harness_route_list_uses_store_on_next_read_and_keeps_ordered_history() {
     assert!(models["turnLimits"].is_object());
     assert!(models["workCoverage"].is_object());
 
-    let (status, reply) = post(&context, "/api/settings/reset", json!({"setting": ROUTES_KEY}));
+    let (_, status, reply) = confirmed_route_reset(&context);
     assert_eq!((status, &reply["value"]), (200, &Value::Null), "{reply}");
     assert!(reply.get("mirrorError").is_none());
     assert_eq!(stored_config(&root)["harness"]["routes"][0]["id"], "first", "the file still holds the old list");
@@ -1097,7 +1225,7 @@ fn harness_route_list_undo_preserves_fail_closed_over_unseeded_invalid_file_valu
     assert_eq!(stored_config(&root)["harness"]["routes"], invalid);
 
     // Explicit reset intentionally clears routes to fall back to harness.model.
-    let (status, reply) = post(&context, "/api/settings/reset", json!({"setting": ROUTES_KEY}));
+    let (_, status, reply) = confirmed_route_reset(&context);
     assert_eq!((status, &reply["value"]), (200, &Value::Null), "{reply}");
     assert_eq!(next_turn_model(&context).as_deref(), Ok("fallback"));
 
@@ -1422,7 +1550,7 @@ fn decision_route_settings_and_route_deletion_warnings() {
         json!([{"id": "fast", "model": "openai/gpt-4o-mini"}]),
     );
     assert_eq!(st, 200);
-    let (st, reset_reply) = post(&context, "/api/settings/reset", json!({"setting": ROUTES_KEY}));
+    let (_, st, reset_reply) = confirmed_route_reset(&context);
     assert_eq!(st, 200, "{reset_reply}");
     assert!(
         reset_reply["warnings"]

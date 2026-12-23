@@ -8,6 +8,9 @@ mod conversation;
 mod edit_revision;
 mod migration;
 mod policy;
+mod route_group;
+
+pub(crate) use route_group::preview_route_reset;
 
 pub(crate) use edit_revision::REVISION_CONFLICT;
 pub(crate) use migration::{migrate_settings_under_config_gate, migration_needed, original_settings_config, verify_archive_store, POLICY_BINDING};
@@ -2891,6 +2894,11 @@ fn upsert_scrub_cleanup_pending(conn: &Connection) -> Result<(), String> {
     .map_err(|_| STORAGE_ERROR.to_string())
 }
 
+enum EditGuard<'a> {
+    Setting(&'a str, &'a str),
+    RouteReset(&'a str),
+}
+
 /// The caller holds the configuration gate. Publish policy under transport authority, then
 /// the settings gate. Scoped revocation and audit rows share the immediate transaction.
 /// Any config scrub uses the held authority or runs after the store gate is released.
@@ -2900,7 +2908,7 @@ fn write_store<T>(
     written: &[&'static str],
     conversations: bool,
     authority: Option<&crate::runtime::AuthorityGuard<'_>>,
-    expected_revision: Option<(&str, &str)>,
+    expected_revision: Option<EditGuard<'_>>,
     write: impl FnOnce(&Connection, &mut Value, Option<&str>) -> Result<(T, bool), (u16, String)>,
 ) -> Result<Committed<T>, (u16, String)> {
     let unavailable = |error: String| -> (u16, String) { (503, error) };
@@ -2932,8 +2940,10 @@ fn write_store<T>(
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| unavailable(STORAGE_ERROR.to_string()))?;
-        if let Some((key, expected)) = expected_revision {
-            edit_revision::check(&tx, key, expected)?;
+        match expected_revision {
+            Some(EditGuard::Setting(key, expected)) => edit_revision::check(&tx, key, expected)?,
+            Some(EditGuard::RouteReset(expected)) => route_group::check(&document, &tx, expected)?,
+            None => {}
         }
         if conversations {
             migrate(&tx).map_err(unavailable)?;
@@ -3955,7 +3965,13 @@ fn store(
             [(setting, Some(value.clone()))],
         )?;
     }
-    let expected = checks.revision.map(|version| (setting.key, version));
+    let expected = checks.revision.map(|version| {
+        if setting.key == HARNESS_ROUTES.key && source == "reset" {
+            EditGuard::RouteReset(version)
+        } else {
+            EditGuard::Setting(setting.key, version)
+        }
+    });
     let applied = write_store(context, false, &[setting.key], false, None, expected, |conn, document, harness_key| {
         let old = stored_row(conn, setting.key)?;
         let raw_secrets: Vec<String> = if setting.secret {
