@@ -360,8 +360,11 @@ pub(crate) fn evaluate(
 }
 
 #[cfg(test)]
+type PersonaEvaluationHook = Box<dyn FnOnce() -> Option<GateOutcome>>;
+
+#[cfg(test)]
 thread_local! {
-    pub(crate) static PERSONA_EVALUATE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+    pub(crate) static PERSONA_EVALUATE_TEST_HOOK: std::cell::RefCell<Option<PersonaEvaluationHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -371,8 +374,10 @@ fn evaluate_persona(
     p: &PersonaCandidate<'_>,
 ) -> Result<GateOutcome, String> {
     #[cfg(test)]
-    if let Some(mut hook) = PERSONA_EVALUATE_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-        hook();
+    if let Some(outcome) = PERSONA_EVALUATE_TEST_HOOK.with(|slot| slot.borrow_mut().take())
+        .and_then(|hook| hook())
+    {
+        return Ok(outcome);
     }
     if !p.edit_fingerprint.trim().is_empty()
         && crate::evolution_ledger::is_recently_rejected(context, p.persona_id, p.edit_fingerprint)

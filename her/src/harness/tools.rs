@@ -17,6 +17,15 @@ pub(super) fn repeatable_read(name: &str) -> bool {
         super::reminders::LIST)
 }
 
+// Providers may reuse a call ID on the next turn within the same conversation generation.
+fn persona_edit_request_key(
+    generation: &str, conversation: &str, turn: &str, call: &str, args: &Value,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let identity = json!([generation, conversation, turn, call, args]);
+    format!("{:x}", Sha256::digest(identity.to_string()))
+}
+
 pub(crate) fn persona_suggest_edit_definition() -> Value {
     json!({
         "name": PERSONA_SUGGEST_EDIT,
@@ -460,8 +469,13 @@ impl Tools {
         Ok(args)
     }
 
-    /// Recheck after scheduling the blocking worker; QQ effects also reauthorize in the console.
+    #[cfg(test)]
     pub(super) fn dispatch(&self, call: &ToolCall, args: &Value) -> Value {
+        self.dispatch_for_turn("fixture-turn", call, args)
+    }
+
+    /// Recheck after scheduling the blocking worker. QQ effects also reauthorize in the console.
+    pub(super) fn dispatch_for_turn(&self, turn: &str, call: &ToolCall, args: &Value) -> Value {
         let Some(authority) = &self.authority else {
             return error("tool authority is unavailable");
         };
@@ -541,12 +555,17 @@ impl Tools {
         }
         if call.fn_name == PERSONA_SUGGEST_EDIT {
             let active = self.active_route();
+            let request_key = persona_edit_request_key(
+                &authority.generation, &authority.conversation, turn, &call.call_id, args,
+            );
             return match crate::persona_suggestions::submit_from_tool_with_route(
                 &authority.context,
                 &cfg,
                 &authority.conversation,
                 args,
                 active.as_ref().map(|(r, m)| (r.as_str(), m.as_str())),
+                Some(&request_key),
+                &|| authority.persona_permission(),
             ) {
                 Ok(payload) => text(&payload.to_string(), false),
                 Err(msg) => error(&msg),
@@ -701,6 +720,20 @@ pub(super) fn read_authority(
 }
 
 impl Authority {
+    fn persona_permission(&self) -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
+        let context = self.context.without_read_retries();
+        let gate = crate::conversation_state::acquire_config_gate(&context)?;
+        let (cfg, mode) = crate::persona::authority_config_now(&context)?;
+        self.check_with(&context, &cfg, mode).map_err(|error| match error {
+            CheckError::Revoked(_) => (403, "tool authority changed".to_owned()),
+            CheckError::Unavailable(_) => (503, "tool authority unavailable".to_owned()),
+        })?;
+        if !self.profile.allows_configured_tool(None, &cfg, Some(&self.conversation), PERSONA_SUGGEST_EDIT) {
+            return Err((403, "tool is no longer enabled".to_owned()));
+        }
+        Ok(gate)
+    }
+
     fn definitions(&self, cfg: &Value) -> Vec<Value> {
         definitions_for_menu(Some(&self.context), cfg, self.profile, &self.conversation, || {
             match self.write_learning {
@@ -981,6 +1014,16 @@ mod tests {
     fn refusal_text(outcome: &Value) -> String {
         assert_eq!(outcome["isError"], true, "{outcome}");
         outcome["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn persona_edit_request_reuses_only_the_same_turn_and_call() {
+        let args = json!({"part":"core","proposedText":"fixture"});
+        let key = |turn, call| persona_edit_request_key("epoch", "private:fixture", turn, call, &args);
+        let first = key("turn-a", "call-1");
+        assert_eq!(first, key("turn-a", "call-1"));
+        assert_ne!(first, key("turn-b", "call-1"));
+        assert_ne!(first, key("turn-a", "call-2"));
     }
 
     fn reminder_call(tools: &Tools, name: &str, args: Value) -> Value {
@@ -1534,6 +1577,46 @@ mod tests {
             tools.prepare(&call("qq_status", json!({}))).is_ok(),
             "the menu's own tools still pass"
         );
+    }
+
+    #[test]
+    fn persona_publication_rechecks_the_admitted_profile_and_token() {
+        use crate::config::Mode;
+        let fixture = Fixture::new("persona-authority", "chat");
+        let tools = fixture.capture(Mode::ChatOnly, OWNER_KEY).unwrap();
+        let admitted = tools.authority.as_ref().unwrap();
+        drop(admitted.persona_permission().unwrap());
+        fixture.set_mode("closed-agent");
+        assert!(matches!(admitted.persona_permission(), Err((403, _))));
+        fixture.set_mode("chat");
+        crate::social_state::ensure_or_rotate(&fixture.context, OWNER_KEY, true).unwrap();
+        assert!(matches!(admitted.persona_permission(), Err((403, _))));
+    }
+
+    #[test]
+    fn persona_publication_never_waits_for_a_busy_settings_snapshot() {
+        let fixture = Fixture::new("persona-no-wait", "chat");
+        let ctx = &fixture.context;
+        crate::settings::apply_conversation(
+            ctx, GROUP_KEY, "conversation.voiceTts", &json!(true), "fixture", "console",
+        ).unwrap();
+        let tools = fixture.capture(crate::config::Mode::ChatOnly, OWNER_KEY).unwrap();
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = reads.clone();
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |tx| {
+                count.set(count.get() + 1);
+                let wait: i64 = tx.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+                assert_eq!(wait, 0);
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None,
+                ))
+            }));
+        });
+        let result = tools.authority.as_ref().unwrap().persona_permission();
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert!(matches!(result, Err((503, _))));
+        assert!((1..=2).contains(&reads.get()));
     }
 
     #[test]
