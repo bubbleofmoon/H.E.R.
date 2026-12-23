@@ -468,6 +468,13 @@ pub(crate) fn try_open_read_only_if_migrated(
     open_read_only_if_migrated_with_wait(context, TRY_READ_WAIT)
 }
 
+/// A revocation already owns the restore gate and can retain the work for retry.
+pub(crate) fn open_revocation_ledger(
+    context: &RuntimeContext,
+) -> Result<Option<Connection>, String> {
+    open_read_only_if_migrated_with_wait(context, Duration::ZERO)
+}
+
 fn open_read_only_if_migrated_with_wait(
     context: &RuntimeContext,
     wait: Duration,
@@ -714,6 +721,13 @@ impl Store {
         generations: std::collections::BTreeMap<String, String>,
     ) -> Result<std::collections::BTreeMap<String, String>, String> {
         Self::read_sessions(context, generations, TRY_READ_WAIT)
+    }
+
+    pub(crate) fn revocation_sessions(
+        context: &RuntimeContext,
+        generations: std::collections::BTreeMap<String, String>,
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        Self::read_sessions(context, generations, Duration::ZERO)
     }
 
     fn read_sessions(

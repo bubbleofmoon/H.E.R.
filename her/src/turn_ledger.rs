@@ -601,15 +601,13 @@ enum ReadSource {
 /// If `open_read_only_if_migrated` returns `Ok(None)` and `turn-ledger.jsonl` is absent,
 /// re-check `open_read_only_if_migrated` once in case migration just committed and retired it.
 fn open_read_source(context: &RuntimeContext) -> Result<ReadSource, String> {
-    open_read_source_with_wait(context, true)
+    read_source_with(context, open_read_only_migrated)
 }
 
-fn open_read_source_with_wait(context: &RuntimeContext, wait: bool) -> Result<ReadSource, String> {
-    let open_migrated = if wait {
-        open_read_only_migrated
-    } else {
-        try_open_read_only_migrated
-    };
+fn read_source_with(
+    context: &RuntimeContext,
+    open_migrated: fn(&RuntimeContext) -> Result<Option<Connection>, String>,
+) -> Result<ReadSource, String> {
     if let Some(conn) = open_migrated(context)? {
         return Ok(ReadSource::Sqlite(conn));
     }
@@ -842,15 +840,15 @@ fn load_replacements_from_conn(conn: &Connection) -> Result<Vec<Replacement>, St
 }
 
 pub(crate) fn read_turns(context: &RuntimeContext) -> Result<Vec<Turn>, String> {
-    read_turns_with_wait(context, true)
+    load_turns(open_read_source(context)?)
 }
 
-pub(crate) fn try_read_turns(context: &RuntimeContext) -> Result<Vec<Turn>, String> {
-    read_turns_with_wait(context, false)
+pub(crate) fn read_turns_for_revocation(context: &RuntimeContext) -> Result<Vec<Turn>, String> {
+    load_turns(read_source_with(context, crate::harness::store::open_revocation_ledger)?)
 }
 
-fn read_turns_with_wait(context: &RuntimeContext, wait: bool) -> Result<Vec<Turn>, String> {
-    match open_read_source_with_wait(context, wait)? {
+fn load_turns(source: ReadSource) -> Result<Vec<Turn>, String> {
+    match source {
         ReadSource::Sqlite(conn) => load_turns_from_conn(&conn, None),
         ReadSource::LegacyJsonl(records) => Ok(fold(&records).0),
     }
@@ -1403,15 +1401,15 @@ pub(crate) fn reset_count_in_tx(conn: &Connection, key: &str) -> Result<usize, S
 }
 
 pub fn reset_count(context: &RuntimeContext, key: &str) -> Result<usize, String> {
-    reset_count_with(context, key, true)
+    reset_count_with(open_read_source(context)?, key)
 }
 
 pub(crate) fn try_reset_count(context: &RuntimeContext, key: &str) -> Result<usize, String> {
-    reset_count_with(context, key, false)
+    reset_count_with(read_source_with(context, try_open_read_only_migrated)?, key)
 }
 
-fn reset_count_with(context: &RuntimeContext, key: &str, wait: bool) -> Result<usize, String> {
-    let records = match open_read_source_with_wait(context, wait)? {
+fn reset_count_with(source: ReadSource, key: &str) -> Result<usize, String> {
+    let records = match source {
         ReadSource::Sqlite(conn) => return reset_count_in_tx(&conn, key),
         ReadSource::LegacyJsonl(records) => records,
     };
