@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, KeyRound, RefreshCw, Star } from 'lucide-react';
-import { sessionRevisionNow, SettingItemView, subscribeSession } from '../../api/client';
+import { isSettingWriteLocked, sessionRevisionNow, SettingItemView, subscribeSession } from '../../api/client';
 import {
   DetailedModelRoute,
   DetailedModelsResponse,
   fetchDetailedModelRoutes,
 } from '../../api/config';
+import {
+  applyRouteEdits,
+  isRouteKey,
+  previewRouteEdits,
+} from '../../api/routeEdits';
 import { EmptyState, SkeletonLines } from '../../components/ConsoleWidgets';
 import {
   Badge,
@@ -78,9 +83,11 @@ export const ModelRoutesTab: React.FC = () => {
     openConfirm,
     pushToast,
   } = useConsole();
+  const routeRevision = settings.find((s) => s.key === 'harness.routes')?.routeRevision ?? null;
+  const modelsVersion = `${settingsMutationSeq}:${routeRevision ?? ''}`;
 
   const [modelsData, setModelsData] = useState<DetailedModelsResponse | null>(null);
-  const [modelsSyncedSeq, setModelsSyncedSeq] = useState(0);
+  const [modelsSyncedVersion, setModelsSyncedVersion] = useState<string | null>(null);
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const loading = loadState === 'loading';
   const [reordering, setReordering] = useState(false);
@@ -94,19 +101,17 @@ export const ModelRoutesTab: React.FC = () => {
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
-  const settingsMutationSeqRef = useRef(settingsMutationSeq);
-  const lastObservedMutationSeqRef = useRef(settingsMutationSeq);
+  const modelsVersionRef = useRef(modelsVersion);
   const secretDraftsRef = useRef(secretDrafts);
 
   useEffect(() => {
-    settingsMutationSeqRef.current = settingsMutationSeq;
     secretDraftsRef.current = secretDrafts;
-  }, [settingsMutationSeq, secretDrafts]);
+  }, [secretDrafts]);
 
   const loadModels = useCallback(
     async (opts?: { syncSettings?: boolean }): Promise<DetailedModelsResponse | null> => {
       const seq = ++loadSeqRef.current;
-      const capturedMutationSeq = settingsMutationSeqRef.current;
+      const capturedVersion = modelsVersionRef.current;
       const capturedSession = sessionRevisionNow();
       setLoadState('loading');
       let fetchedModels: DetailedModelsResponse | null = null;
@@ -116,12 +121,12 @@ export const ModelRoutesTab: React.FC = () => {
           ...(opts?.syncSettings ? [refreshLiveData()] : []),
         ]);
         if (!mountedRef.current || seq !== loadSeqRef.current) return null;
-        if (capturedSession !== sessionRevisionNow() || capturedMutationSeq !== settingsMutationSeqRef.current) {
+        if (capturedSession !== sessionRevisionNow() || capturedVersion !== modelsVersionRef.current) {
           return null;
         }
         if (modelsRes.status === 'fulfilled') {
           setModelsData(modelsRes.value);
-          setModelsSyncedSeq(capturedMutationSeq);
+          setModelsSyncedVersion(capturedVersion);
           fetchedModels = modelsRes.value;
         } else {
           pushToast(formatErrorMessage(modelsRes.reason, '加载模型路由详情失败'), 'danger');
@@ -154,17 +159,16 @@ export const ModelRoutesTab: React.FC = () => {
     return subscribeSession(() => {
       loadSeqRef.current += 1;
       setModelsData(null);
-      setModelsSyncedSeq(0);
+      setModelsSyncedVersion(null);
       setLoadState('error');
     });
   }, []);
 
   useEffect(() => {
-    if (settingsMutationSeq > lastObservedMutationSeqRef.current) {
-      lastObservedMutationSeqRef.current = settingsMutationSeq;
-      void loadModels();
-    }
-  }, [settingsMutationSeq, loadModels]);
+    if (modelsVersion === modelsVersionRef.current) return;
+    modelsVersionRef.current = modelsVersion;
+    void loadModels();
+  }, [modelsVersion, loadModels]);
 
   const harnessRoutesItem = useMemo(
     () => settings.find((s) => s.key === 'harness.routes') ?? null,
@@ -206,7 +210,7 @@ export const ModelRoutesTab: React.FC = () => {
   );
 
   const activeEndpointInfo = useMemo(() => {
-    const staleModelsEndpoint = modelsSyncedSeq < settingsMutationSeq;
+    const staleModelsEndpoint = modelsSyncedVersion !== modelsVersion;
     if (!staleModelsEndpoint && modelsData && 'effectiveModelEndpoint' in modelsData) {
       if (typeof modelsData.effectiveModelEndpoint === 'string' && modelsData.effectiveModelEndpoint) {
         return {
@@ -238,7 +242,7 @@ export const ModelRoutesTab: React.FC = () => {
       endpoint: null,
       source: null,
     };
-  }, [settings, apiBaseUrlItem, modelsData, modelsSyncedSeq, settingsMutationSeq]);
+  }, [settings, apiBaseUrlItem, modelsData, modelsSyncedVersion, modelsVersion]);
 
   const setSecretDraft = (item: SettingItemView, value: string) => {
     if (!value) delete secretDraftRevisions.current[item.key];
@@ -385,27 +389,20 @@ export const ModelRoutesTab: React.FC = () => {
 
   const onModelSettingSettled = useCallback(
     async (keys: string[]) => {
-      if (
-        keys.includes(MODEL_ENDPOINT_KEY) ||
-        keys.includes('harness.firstRoute') ||
-        keys.includes('harness.decision.route') ||
-        keys.includes('harness.routes')
-      ) {
+      if (keys.includes(MODEL_ENDPOINT_KEY) || keys.includes('harness.firstRoute') || keys.some(isRouteKey)) {
         await loadModels();
       }
     },
     [loadModels],
   );
 
-  const currentModels = settingsAvailable && loadState === 'ready' && modelsSyncedSeq === settingsMutationSeq &&
+  const currentModels = settingsAvailable && loadState === 'ready' && modelsSyncedVersion === modelsVersion &&
     modelsData && modelsData.ok !== false && !modelsData.storeError ? modelsData : null;
   const routeWritable = currentModels && (
     currentModels.chainState === 'ready' || currentModels.chainState === 'invalid-list' ||
     currentModels.chainState === 'missing-model'
   );
-  const routeBlocked = (key: string) => !routeWritable && [
-    'harness.routes', 'harness.firstRoute', 'harness.decision.route', 'harness.model',
-  ].includes(key);
+  const routeBlocked = (key: string) => !routeWritable && (isRouteKey(key) || key === 'harness.firstRoute');
 
   const { drafts, dirtyKeys, saving, setDraft, clearDraft, getDraftBaseline, handleReset } = useSettingsDrafts(
     curatedModelSettings,
@@ -544,6 +541,7 @@ export const ModelRoutesTab: React.FC = () => {
     return modelsData.routes.every((route, idx) => {
       const storedItem = rawRoutesStored[idx];
       if (!storedItem || typeof storedItem !== 'object') return false;
+      if (Object.values(storedItem).some(value => typeof value === 'string' && value.includes('[REDACTED]'))) return false;
       const storedEffort =
         typeof storedItem.reasoningEffort === 'string' ? storedItem.reasoningEffort : null;
       const liveEffort = route.reasoningEffort ?? null;
@@ -569,7 +567,7 @@ export const ModelRoutesTab: React.FC = () => {
   const authoritativeDecisionRouteIndex = readyChain && checkedModels.decisionState === 'matched'
     ? checkedModels.decisionRouteIndex : null;
   const canReorderStoredRoutes = Boolean(
-    readyChain && routesAlignedWithStored && checkedModels.routes.length > 1 &&
+    routeRevision && readyChain && routesAlignedWithStored && checkedModels.routes.length > 1 &&
     !dirtyKeys.includes('harness.routes') && !saving,
   );
   const canPin = readyChain && !reordering && !saving && firstRouteItem && !firstRouteItem.redacted &&
@@ -577,7 +575,10 @@ export const ModelRoutesTab: React.FC = () => {
     !dirtyKeys.includes('harness.routes');
 
   const handleMoveRoute = async (index: number, delta: -1 | 1) => {
-    if (!canReorderStoredRoutes || !rawRoutesStored || !modelsData || !harnessRoutesItem || reordering) return;
+    if (
+      !canReorderStoredRoutes || !rawRoutesStored || !modelsData || !harnessRoutesItem ||
+      reordering || isSettingWriteLocked('harness.routes')
+    ) return;
     const nextIdx = index + delta;
     if (nextIdx < 0 || nextIdx >= rawRoutesStored.length) return;
     const nextArr = [...rawRoutesStored];
@@ -585,20 +586,19 @@ export const ModelRoutesTab: React.FC = () => {
     nextArr.splice(nextIdx, 0, moved);
     setReordering(true);
     try {
-      if (!await haveCurrentSettings([harnessRoutesItem])) {
-        throw new Error('设置已在别处更改或暂不可读取。请刷新路由。');
+      const plan = await previewRouteEdits([
+        { key: 'harness.routes', value: nextArr, baseline: harnessRoutesItem },
+      ]);
+      if (plan.decisionEffect !== 'unchanged' || plan.repairInvalidList || plan.losesLastModel) {
+        throw new Error('路由顺序以外的配置会改变，请刷新设置后核对。');
       }
-      await saveSetting('harness.routes', nextArr, false, undefined, harnessRoutesItem.editRevision);
-      if (!mountedRef.current) return;
-      await loadModels();
+      const result = await applyRouteEdits(plan);
+      if (result === 'verified' && mountedRef.current) pushToast('已回读确认路由顺序。', 'success');
     } catch (err) {
-      if (mountedRef.current) {
-        pushToast(formatErrorMessage(err, '更新路由顺序失败'), 'danger');
-      }
+      if (mountedRef.current) pushToast(formatErrorMessage(err, '更新路由顺序失败'), 'danger');
     } finally {
-      if (mountedRef.current) {
-        setReordering(false);
-      }
+      await refreshLiveData();
+      if (mountedRef.current) setReordering(false);
     }
   };
 
