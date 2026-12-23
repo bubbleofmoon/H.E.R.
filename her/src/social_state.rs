@@ -1074,9 +1074,9 @@ fn set_mode_isolated_locked(
         .load_config()
         .map_err(|e| SocialError::Unavailable(e.to_string()))?;
     // An inactive preset edit also publishes mode.json and must recheck authority.
-    let config_gate = acquire_config_gate(context)?;
+    let config_gate = acquire_gate(context)?;
     let affinity_sync = if changed {
-        let sync = crate::config_tx::AffinityScopeSync::prepare_for_modes(
+        crate::config_tx::AffinityScopeSync::prepare_for_modes(
             context,
             &cfg,
             existing_mode.unwrap_or(Mode::Mimic),
@@ -1085,61 +1085,47 @@ fn set_mode_isolated_locked(
             &cfg,
             &[],
         )
-        .map_err(SocialError::Unavailable)?;
-        if let Some(sync) = &sync {
-            sync.mark_revoking_before_publish()
-                .map_err(SocialError::Unavailable)?;
-        }
-        sync
+        .map_err(SocialError::Unavailable)?
     } else {
         None
     };
+    // Never surrender transport authority between retiring the old generation
+    // and publishing its replacement. Contention must leave the inbox intact.
+    let authority = context.try_authority_gate().map_err(SocialError::Unavailable)?;
+    if let Some(sync) = &affinity_sync {
+        sync.mark_revoking_before_publish().map_err(SocialError::Unavailable)?;
+    }
     let mut retired = BTreeMap::new();
-    let pre_publish: Result<(), SocialError> = if changed {
-        (|| {
-            let state = ConversationState::for_runtime(context);
-            let rotate = |doc: &mut SocialDocument| {
-                let sessions = sessions_for(context, doc).map_err(|error| (503, error))?;
-                doc.rotate_all_tokens();
-                Ok(sessions)
-            };
-            retired = match config_gate.as_ref() {
-                Some(gate) => state.update_document_locked(gate, rotate),
-                None => state.update_document(rotate),
-            }
-            .map_err(SocialError::from_http)?;
-            let journal =
-                crate::inbound::Journal::open(context).map_err(SocialError::Unavailable)?;
+    let published = (|| {
+        if changed {
+            let mut doc = read_console_document(context)
+                .and_then(SocialDocument::from_value)
+                .map_err(SocialError::from_http)?;
+            retired = sessions_for(context, &doc).map_err(SocialError::Unavailable)?;
+            doc.rotate_all_tokens();
+            let bytes = crate::conversation_state::console_document_bytes(&doc.into_value())
+                .map_err(SocialError::Storage)?;
+            let journal = crate::inbound::Journal::open(context).map_err(SocialError::Unavailable)?;
             let keys: Vec<String> = journal
                 .replayable()
                 .map_err(SocialError::Unavailable)?
                 .into_iter()
                 .map(|e| e.event_key)
                 .collect();
-            journal
-                .mark_handled(&keys, now_ms())
-                .map_err(SocialError::Unavailable)?;
-            Ok(())
-        })()
-    } else {
-        Ok(())
-    };
-    if let Err(err) = pre_publish {
+            authority.write_social_once(&config_gate, &bytes).map_err(SocialError::Unavailable)?;
+            journal.mark_handled(&keys, now_ms()).map_err(SocialError::Unavailable)?;
+        }
+        authority.write_mode_once(&contents)
+            .map_err(|_| SocialError::Unavailable("runtime mode is unavailable".to_string()))
+    })();
+    drop(authority);
+    if let Err(err) = published {
         if let Some(sync) = &affinity_sync {
             if let Err(rb_err) = sync.rollback_revoking() {
                 return Err(err.with_suffix(&format!(" ({rb_err})")));
             }
         }
         return Err(err);
-    }
-    if context.write_mode_once(&contents).is_err() {
-        let mut msg = "runtime mode is unavailable".to_string();
-        if let Some(sync) = &affinity_sync {
-            if let Err(rb_err) = sync.rollback_revoking() {
-                msg.push_str(&format!(" ({rb_err})"));
-            }
-        }
-        return Err(SocialError::Unavailable(msg));
     }
     if let Some(sync) = &affinity_sync {
         sync.mark_readmitted_after_publish()
@@ -4738,6 +4724,37 @@ mod tests {
         for invalid in [r#"{"mode":"chat","revision":false}"#, r#"{"mode":"reserved"}"#, "{"] {
             assert!(snapshot(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn mode_change_busy_transport_preserves_tokens_and_queued_input_until_retry() {
+        let root = TestDir::new("mode-authority-busy");
+        let context = test_context(&root, json!({"ownerQQ":7001,"allow":{"groups":[42]}}));
+        let stopper = FakeStopper::new(true);
+        set_mode_with(&context, "mimic", None, None, &*stopper).unwrap();
+        let key = "group:42";
+        let original = ensure_or_rotate(&context, key, false).unwrap();
+        let admission = capture_admission(&context, key).unwrap();
+        let journal = crate::inbound::Journal::open(&context).unwrap();
+        let event = "group:42|message:1";
+        journal.record_received_with_admission_sync(event, key, "{}", now_ms(), Some(&admission)).unwrap();
+        drop(journal);
+        let queued = || crate::inbound::Journal::open(&context).unwrap().replayable().unwrap();
+        assert_eq!(queued().len(), 1);
+        let change = || set_mode_with(&context, "closed-agent", None, None, &*stopper);
+        let guard = context.authority_gate().unwrap();
+        let err = change().unwrap_err();
+        drop(guard);
+        assert_eq!(err.http_status(), 503);
+        assert_eq!(mode_checked(&context).unwrap(), Mode::Mimic);
+        assert_eq!(token(&context, key).unwrap().as_deref(), Some(original.as_str()));
+        assert_eq!(queued()[0].event_key, event);
+        assert!(stopper.recorded_stops().is_empty());
+
+        change().unwrap();
+        assert_eq!(mode_checked(&context).unwrap(), Mode::ClosedAgent);
+        assert_ne!(token(&context, key).unwrap().as_deref(), Some(original.as_str()));
+        assert!(queued().is_empty());
     }
 
     #[test]

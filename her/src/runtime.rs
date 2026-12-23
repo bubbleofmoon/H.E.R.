@@ -118,6 +118,20 @@ pub(crate) struct AuthorityGuard<'a> {
     context: &'a RuntimeContext,
 }
 
+impl AuthorityGuard<'_> {
+    pub(crate) fn write_social_once(
+        &self,
+        _social: &crate::conversation_state::Gate,
+        contents: &[u8],
+    ) -> Result<(), String> {
+        self.context.write_data_once(crate::conversation_state::FILE, contents)
+    }
+
+    pub(crate) fn write_mode_once(&self, contents: &[u8]) -> Result<(), String> {
+        self.context.write_data_once("mode.json", contents)
+    }
+}
+
 // Thread-local and compiled only for unit tests: each fixture controls its own append.
 #[cfg(test)]
 thread_local! {
@@ -1010,7 +1024,7 @@ impl RuntimeContext {
     }
 
 
-    fn try_authority_gate(&self) -> Result<AuthorityGuard<'_>, String> {
+    pub(crate) fn try_authority_gate(&self) -> Result<AuthorityGuard<'_>, String> {
         let file = self.open_locked_file(RuntimeArea::Data, "locks/authority.lock")?;
         Ok(AuthorityGuard {
             _lock: file,
@@ -1096,11 +1110,10 @@ impl RuntimeContext {
     /// whole cleanup so neither gate spans a wait for transport authority.
     pub(crate) fn write_social_once(
         &self,
-        _social: &crate::conversation_state::Gate,
+        social: &crate::conversation_state::Gate,
         contents: &[u8],
     ) -> Result<(), String> {
-        let _authority = self.try_authority_gate()?;
-        self.write_data_once(crate::conversation_state::FILE, contents)
+        self.try_authority_gate()?.write_social_once(social, contents)
     }
 
     /// Mode and role writers already hold social authority.
@@ -1108,11 +1121,6 @@ impl RuntimeContext {
     pub(crate) fn write_role_once(&self, contents: &[u8]) -> Result<(), String> {
         let _authority = self.try_authority_gate()?;
         self.write_data_once("current-role.json", contents)
-    }
-
-    pub(crate) fn write_mode_once(&self, contents: &[u8]) -> Result<(), String> {
-        let _authority = self.try_authority_gate()?;
-        self.write_data_once("mode.json", contents)
     }
 
     fn write_data_once(&self, file: &str, contents: &[u8]) -> Result<(), String> {

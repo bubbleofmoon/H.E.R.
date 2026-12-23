@@ -1768,10 +1768,13 @@ pub(crate) fn write_console_document(
     context: &RuntimeContext,
     state: &Value,
 ) -> Result<(), String> {
+    context.write_atomic(RuntimeArea::Data, FILE, &console_document_bytes(state)?)
+}
+
+pub(crate) fn console_document_bytes(state: &Value) -> Result<Vec<u8>, String> {
     let mut state = state.clone();
     strip_receipts(&mut state);
-    let text = serde_json::to_string_pretty(&state).map_err(|e| format!("序列化失败：{e}"))?;
-    context.write_atomic(RuntimeArea::Data, FILE, text.as_bytes())
+    serde_json::to_vec_pretty(&state).map_err(|e| format!("序列化失败：{e}"))
 }
 
 /// Social gate guard for one runtime root (`locks/social-v2.lock`).

@@ -252,7 +252,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     : statusPhase === 'stale' ? '状态已过期'
     : socialPaused === true ? '已暂停'
     : socialPaused === false ? '运行中' : '调度状态未知';
-  const [queue, setQueue] = useState<PendingQueue | null | undefined>(undefined);
+  const [modeSaving, setModeSaving] = useState(false);
+  const [lastQueue, setQueue] = useState<PendingQueue | null | undefined>(undefined);
+  // A mode switch can retire the entire conversation while earlier polls are in flight.
+  const queue = modeSaving ? undefined : lastQueue;
   const pendingSeq = useRef(0);
   const pendingCount = queue?.sources.interactions && queue.sources.reminders ? queue.pending.length : null;
   useEffect(() => {
@@ -639,7 +642,6 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [refreshLiveData]);
   const modeInFlight = useRef(false);
-  const [modeSaving, setModeSaving] = useState(false);
   const commitMode = useCallback(async (next: ModeSelection, expected: ModeSelection | 'retired') => {
     if (modeInFlight.current || signingOutRef.current) return false;
     const repair = expected === 'retired';
@@ -660,6 +662,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
       if (!current()) return false;
+      setQueue(undefined);
       const observed = (await readLiveData())?.status;
       if (!current()) return false;
       if (rejection) {

@@ -277,6 +277,58 @@ describe('participation mode controls', () => {
     return { state, posts, mount };
   }
 
+  it.each([false, true])('hides stale questions while verifying a saved preset (replacement %s)', async replace => {
+    const { state, posts, mount } = installModeMock({ mode: 'closed-agent', closedAgentPreset: 'saved' });
+    const item = question();
+    const modeFetch = globalThis.fetch;
+    const heldPending: Array<(response: Response) => void> = [];
+    let pendingReads = 0;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input) !== '/api/pending') return modeFetch(input, init);
+      if (++pendingReads === 1) return Response.json({ ok: true, pending: [item], sources: ALL_SOURCES });
+      return new Promise<Response>(resolve => heldPending.push(resolve));
+    }));
+    const ui = mount();
+    await waitFor(() => {
+      expect(ui.overviewMode).toHaveValue('closed-agent');
+      expect(ui.behavior()).toHaveValue('saved');
+      expect(screen.getByLabelText(REPLY_LABEL)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(REPLY_LABEL), { target: { value: 'keep my draft' } });
+    fireEvent.change(ui.behavior(), { target: { value: 'next' } });
+    expect(ui.saveBehavior()).toBeEnabled();
+    ui.submitBehavior();
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toEqual({
+      mode: 'closed-agent',
+      closedAgentPreset: 'next',
+      expected: { mode: 'closed-agent', closedAgentPreset: 'saved' },
+    });
+
+    state.closedAgentPreset = 'next';
+    const before = ui.reads();
+    await act(async () => {
+      posts[0].resolve(Response.json({ ok: true, ...state }));
+    });
+    await waitFor(() => {
+      expect(ui.reads()).toBeGreaterThan(before);
+      expect(heldPending).toHaveLength(1);
+    });
+
+    expect(screen.queryByLabelText(REPLY_LABEL)).toBeNull();
+    const fresh = replace ? question({ requestId: 'new-lease' }) : item;
+    await act(async () => {
+      heldPending[0](Response.json({ ok: true, pending: [fresh], sources: ALL_SOURCES }));
+    });
+
+    await waitFor(() => {
+      const restored = screen.getByLabelText(REPLY_LABEL) as HTMLInputElement;
+      expect(restored).toBeEnabled();
+      expect(restored).toHaveValue(replace ? '' : 'keep my draft');
+    });
+  });
+
   it('serializes saves and preserves newer drafts', async () => {
     const { state, posts, mount } = installModeMock({ mode: 'closed-agent', closedAgentPreset: 'saved' });
     const ui = mount();
@@ -521,6 +573,12 @@ const CONFIRMED_PENDING = {
   message: 'fixture-apple',
 } as const;
 const ALL_SOURCES = { interactions: true, reminders: true };
+const REPLY_LABEL = '输入要回复给 QQ 的自定义文本';
+const question = (over: Record<string, unknown> = {}) => ({
+  kind: 'question', key: 'group:42', sessionId: 'sess-a', requestId: 'req-a',
+  expiresAt: Date.now() + 60_000,
+  questions: [{ id: 'q1', question: '今天吃什么？', options: [{ label: '面' }] }], ...over,
+});
 
 function QueueProbe() {
   const { pendingCount, refreshLiveData, toasts } = useConsole();
@@ -738,12 +796,6 @@ describe('pending queue source health', () => {
 });
 
 describe('pending question reply drafts', () => {
-  const REPLY_LABEL = '输入要回复给 QQ 的自定义文本';
-  const question = (over: Record<string, unknown> = {}) => ({
-    kind: 'question', key: 'group:42', sessionId: 'sess-a', requestId: 'req-a',
-    expiresAt: Date.now() + 60_000,
-    questions: [{ id: 'q1', question: '今天吃什么？', options: [{ label: '面' }] }], ...over,
-  });
   const openQueue = async () => {
     installFetchMock({ active: false });
     const base = globalThis.fetch;
