@@ -617,7 +617,7 @@ if (isWindows) {
           await verifyBehaviorLinks(page, () => openPage(page, fixture.origin, '/behavior', pages.behavior, session));
           report.faults.push({ id: 'behavior-links-webview', label: 'Behavior keyboard navigation and draft retention', status: 'pass' });
           await openPage(page, fixture.origin, '/conversations', pages.conversations, session);
-          await verifyRetainedList(page);
+          await verifyRetainedList(page, fixture);
           report.faults.push({ id: 'retained-list-webview', label: 'Read retained turns with keyboard and restore the drawer draft', status: 'pass' });
           await openPage(page, fixture.origin, '/settings', pages.settings, session);
           await verifyPalette(page, fixture, allowHttpErrors);

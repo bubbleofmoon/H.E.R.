@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { GROUP_KEY } from './fixture.mjs';
 
 export async function verifyBehaviorLinks(page, openBehavior) {
@@ -46,17 +48,86 @@ export async function verifyBehaviorLinks(page, openBehavior) {
   }
 }
 
-export async function verifyRetainedList(page) {
+async function verifyLiveTimeline(page, fixture, trigger, list) {
+  const turnId = 'fixture-live-turn';
+  const db = new DatabaseSync(path.join(fixture.root, 'data', 'conversations.db'));
+  const cursors = [];
+  const track = request => {
+    const url = new URL(request.url());
+    if (url.pathname === '/api/inspector/turn') {
+      cursors.push(Object.fromEntries(url.searchParams));
+    }
+  };
+  page.on('request', track);
+  try {
+    db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE');
+    const session = 'fixture-session';
+    const now = Date.now();
+    db.prepare(`INSERT INTO turns(id, session_id, conversation, profile, state, begun_ms)
+      VALUES(?, ?, ?, 'harness', 'running', ?)`).run(turnId, session, GROUP_KEY, now);
+    db.prepare(`INSERT INTO turn_ledger_turns(id, begun_order, key, backend, session_id, begun_at, state)
+      SELECT ?, COALESCE(MAX(begun_order), 0) + 1, ?, 'harness', ?, ?, 'running' FROM turn_ledger_turns`)
+      .run(turnId, GROUP_KEY, session, now);
+    const append = db.prepare('INSERT INTO events(session_id, turn_id, kind, payload, created_ms) VALUES(?, ?, ?, ?, ?)');
+    const first = append.run(session, turnId, 'turn_started', '{}', now).lastInsertRowid;
+    db.exec('COMMIT');
+    try {
+      await trigger.press('Enter');
+      const row = list.getByRole('button', { name: turnId, exact: true });
+      await row.press('Enter');
+      const timeline = page.getByRole('dialog', { name: '轮次时间线' });
+      await timeline.getByText('实时更新中').waitFor({ state: 'visible' });
+      const summary = timeline.getByText(`事件 #${first}`, { exact: true });
+      await summary.press('Enter');
+      const opened = await summary.elementHandle();
+      await page.waitForFunction(el => el.parentElement.open && document.activeElement === el, opened);
+      assert.deepEqual(cursors[0], { turnId, conversation: GROUP_KEY, after: '0' });
+
+      db.exec('BEGIN IMMEDIATE');
+      const ended = Date.now();
+      const last = append.run(session, turnId, 'turn_ended', '{"state":"completed"}', ended).lastInsertRowid;
+      db.prepare("UPDATE turns SET state='completed', ended_ms=? WHERE id=?").run(ended, turnId);
+      db.prepare("UPDATE turn_ledger_turns SET state='completed', ended_at=? WHERE id=?").run(ended, turnId);
+      db.exec('COMMIT');
+
+      await timeline.getByText('已读取全部已提交证据').waitFor({ state: 'visible' });
+      assert.deepEqual(await timeline.locator('details > summary').allTextContents(), [`事件 #${first}`, `事件 #${last}`]);
+      assert.deepEqual(cursors.at(-1), { turnId, conversation: GROUP_KEY, after: String(first) });
+      assert.ok(await opened.evaluate(el => el.parentElement.open && document.activeElement === el));
+      await page.keyboard.press('Escape');
+      await list.waitFor({ state: 'visible' });
+      assert.ok(await row.evaluate(el => document.activeElement === el));
+      await page.keyboard.press('Escape');
+      await list.waitFor({ state: 'hidden' });
+      await page.waitForFunction(el => document.activeElement === el, await trigger.elementHandle());
+    } finally {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      db.exec('BEGIN IMMEDIATE');
+      db.prepare('DELETE FROM events WHERE turn_id=?').run(turnId);
+      db.prepare('DELETE FROM turn_ledger_turns WHERE id=?').run(turnId);
+      db.prepare('DELETE FROM turns WHERE id=?').run(turnId);
+      db.exec('COMMIT');
+    }
+  } finally {
+    page.off('request', track);
+    db.close();
+  }
+}
+
+export async function verifyRetainedList(page, fixture) {
   const search = page.getByLabel('搜索会话名、ID、人设、路由');
   const query = GROUP_KEY.split(':')[1];
   await search.fill(query);
   await page.locator('table tbody tr').filter({ hasText: GROUP_KEY }).first().press('Enter');
   const drawer = page.getByRole('complementary', { name: '右侧详情检视抽屉' });
   const prompt = drawer.getByLabel('首轮初始提示词');
+  await prompt.waitFor({ state: 'visible' });
+  await drawer.getByText('读取会话详情中…').waitFor({ state: 'hidden' });
   const draft = 'unsaved inspector draft';
   const original = await prompt.inputValue();
   await prompt.fill(draft);
   await drawer.getByRole('tab', { name: '恢复与队列' }).press('Enter');
+  await drawer.getByText('Fixture paused turn', { exact: true }).waitFor({ state: 'visible' });
   const trigger = drawer.getByRole('button', { name: '检视保留轮次' });
   const dialog = page.getByRole('dialog', { name: '已保留轮次' });
   const writes = [];
@@ -90,6 +161,7 @@ export async function verifyRetainedList(page) {
     await page.keyboard.press('Escape');
     await dialog.waitFor({ state: 'hidden' });
     await page.waitForFunction(el => document.activeElement === el, await trigger.elementHandle());
+    await verifyLiveTimeline(page, fixture, trigger, dialog);
     assert.equal(await search.inputValue(), query);
     assert.ok(Math.abs(await trigger.evaluate(node => node.getBoundingClientRect().top) - top) < 2);
     await drawer.getByRole('tab', { name: '互动与状态' }).press('Enter');

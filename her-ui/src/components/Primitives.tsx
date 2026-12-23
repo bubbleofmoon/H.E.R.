@@ -861,9 +861,9 @@ export const ToastHost: React.FC = () => {
 
 export function containTab(event: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'preventDefault'>, panel: HTMLElement) {
   if (event.key !== 'Tab') return;
-  const targets = panel.querySelectorAll<HTMLElement>(
+  const targets = Array.from(panel.querySelectorAll<HTMLElement>(
     'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"]):not(:disabled)',
-  );
+  )).filter(element => !element.closest('[hidden]'));
   const first = targets[0];
   const last = targets[targets.length - 1];
   const active = document.activeElement;
