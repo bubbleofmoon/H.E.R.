@@ -4314,6 +4314,64 @@ pub(crate) fn undo(
 /// Maximum number of settings audit entries returned at once.
 pub(crate) const HISTORY_PAGE: usize = 100;
 
+#[derive(Default)]
+pub(crate) struct RuleHistory {
+    pub(crate) latest: std::collections::HashMap<String, Value>,
+    pub(crate) recent: Vec<Value>,
+}
+
+/// The newest twenty global rule edits and the latest edit for every rule
+/// come from one ordered snapshot. A newer unrelated setting never displaces a rule.
+pub(crate) fn rule_history(context: &RuntimeContext) -> Result<RuleHistory, String> {
+    const LIMIT: usize = 20;
+    fn recorded(text: Option<String>) -> Result<(Value, bool), InspectError> {
+        let Some(text) = text else { return Ok((Value::Null, false)) };
+        let value: Option<bool> = serde_json::from_str(&text)
+            .map_err(|_| InspectError::Fatal("invalid rule history value".into()))?;
+        Ok((json!(value), value.is_none()))
+    }
+
+    let catalog = crate::rules::CATALOG;
+    let marks = std::iter::repeat_n("?", catalog.len()).collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT key, id, at_ms, actor, source, old_value, new_value
+         FROM settings_audit WHERE scope = 'global' AND key IN ({marks}) ORDER BY id DESC"
+    );
+    read_store(context, |conn| {
+        let Some(conn) = conn else { return Ok(RuleHistory::default()) };
+        read_snapshot_tx(conn, |tx| {
+            let mut history = RuleHistory::default();
+            let mut stmt = tx.prepare(&sql).map_err(InspectError::from_sqlite)?;
+            let keys = rusqlite::params_from_iter(catalog.iter().map(|rule| rule.setting.key));
+            let mut rows = stmt.query(keys).map_err(InspectError::from_sqlite)?;
+            while let Some(row) = rows.next().map_err(InspectError::from_sqlite)? {
+                let key: String = row.get(0).map_err(InspectError::from_sqlite)?;
+                if history.recent.len() == LIMIT && history.latest.contains_key(&key) {
+                    continue;
+                }
+                let (old, old_none) = recorded(row.get(5).map_err(InspectError::from_sqlite)?)?;
+                let (new, new_none) = recorded(row.get(6).map_err(InspectError::from_sqlite)?)?;
+                let entry = json!({
+                    "entry": row.get::<_, i64>(1).map_err(InspectError::from_sqlite)?,
+                    "atMs": row.get::<_, i64>(2).map_err(InspectError::from_sqlite)?,
+                    "actor": row.get::<_, String>(3).map_err(InspectError::from_sqlite)?,
+                    "source": row.get::<_, String>(4).map_err(InspectError::from_sqlite)?,
+                    "scope": "global", "setting": key,
+                    "old": old, "oldStoredNone": old_none, "new": new, "newStoredNone": new_none,
+                });
+                if history.recent.len() < LIMIT {
+                    history.recent.push(entry.clone());
+                }
+                history.latest.entry(key).or_insert(entry);
+                if history.latest.len() == catalog.len() && history.recent.len() == LIMIT {
+                    break;
+                }
+            }
+            Ok(history)
+        })
+    })
+}
+
 /// The change history (`settings_audit`), newest first: at most `HISTORY_PAGE` entries with an id below `before` (from
 /// the newest when `None`), only `setting`'s when given (a key of either scope; an unknown setting is 400), and only
 /// `conversation`'s when given (#218: a canonical conversation key, the audit `scope` of its values; anything else is

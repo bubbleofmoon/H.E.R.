@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConfirmModal } from '../components/Primitives';
 import { ConsoleProvider } from '../stores/consoleStore';
@@ -12,6 +12,80 @@ describe('RulesPage', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  function auditFixture() {
+    const setting = 'rules.boundary.pushBack';
+    const changes = Array.from({ length: 20 }, (_, i) => ({
+      entry: 43 - i, setting, scope: 'global', atMs: Date.UTC(2025, 1, 1),
+      actor: i === 0 ? 'fixture editor' : 'operator', source: i === 0 ? 'undo' : 'reset',
+      old: i === 1 ? null : true, new: i === 0 ? null : false,
+      oldStoredNone: i === 1, newStoredNone: false,
+    }));
+    const rule = {
+      id: setting, category: 'boundary', label: '示例规则', description: 'Fixture rule', default: true,
+      requiresConfirm: false, enabled: true, lastAudit: changes[0],
+    };
+    const reply = { ok: true, rules: [rule], historyAvailable: true, recentAudit: changes };
+    const posts: unknown[] = [];
+    let failed = false;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      if (path === '/api/auth/status') return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
+      if (path === '/api/rules') {
+        if (failed) return Response.json({ ok: false, error: 'refresh offline' }, { status: 503 });
+        return Response.json(reply);
+      }
+      if (path === '/api/rules/toggle') {
+        const body = JSON.parse(String(init?.body));
+        posts.push(body);
+        rule.enabled = body.enabled;
+        failed = true;
+        return Response.json({ ok: true, rule: { ...rule, lastAudit: null }, historyAvailable: false, changed: true });
+      }
+      return Response.json({ ok: true, settings: [], conversations: [], pending: [] });
+    }));
+    return { reply, posts, restore: () => { failed = false; } };
+  }
+
+  it('displays every counted entry with recorded identity, attribution and before/after values', async () => {
+    auditFixture();
+    render(<ConsoleProvider><RulesPage /></ConsoleProvider>);
+    const history = await screen.findByRole('list', { name: '最近规则变更' });
+    const entries = within(history).getAllByRole('listitem');
+    expect(entries).toHaveLength(20);
+    expect(screen.getByText('20 条')).toBeVisible();
+    expect(entries[0]).toHaveTextContent('#43');
+    expect(entries[0]).toHaveTextContent('fixture editor');
+    expect(entries[0]).toHaveTextContent('undo');
+    expect(entries[0]).toHaveTextContent('开启 → 未设置');
+    expect(entries[1]).toHaveTextContent('空值 → 关闭');
+    expect(entries[19]).toHaveTextContent('#24');
+    expect(screen.getAllByText(/fixture editor/)).toHaveLength(2);
+    expect(screen.queryByText(/administrator/)).toBeNull();
+  });
+
+  it.each([true, false])('distinguishes verified empty from unreadable history (%s)', async available => {
+    const { reply } = auditFixture();
+    Object.assign(reply, { historyAvailable: available, recentAudit: [], rules: [{ ...reply.rules[0], lastAudit: null }] });
+    render(<ConsoleProvider><RulesPage /></ConsoleProvider>);
+    expect(await screen.findByRole('switch')).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByText(available ? '暂无规则变更记录。' : /规则变更历史暂不可用/)).toBeVisible();
+  });
+
+  it('retains the confirmed switch and retries only the read after a failed refresh', async () => {
+    const { posts, restore } = auditFixture();
+    render(<ConsoleProvider><RulesPage /></ConsoleProvider>);
+    fireEvent.click(await screen.findByRole('switch'));
+    expect(await screen.findByText(/refresh offline/)).toBeVisible();
+    expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
+    expect(screen.queryByText(/fixture editor/)).toBeNull();
+    expect(posts).toHaveLength(1);
+    restore();
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByRole('list', { name: '最近规则变更' })).toBeVisible();
+    expect(posts).toHaveLength(1);
+    expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
   });
 
   it('lists rules by category, toggles non-red-line directly, and requires ConfirmModal to disable red lines', async () => {

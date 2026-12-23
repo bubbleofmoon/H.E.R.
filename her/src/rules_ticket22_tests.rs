@@ -1,6 +1,113 @@
 use super::*;
 
 #[test]
+fn rule_history_matches_real_settings_reset_and_undo_receipts() {
+    let (_root, context) = fixture_runtime("rule history", "fixture-rules-token");
+    let key = "rules.boundary.pushBack";
+    let read = || {
+        let (status, result) = admin_request(&context, "GET", "/api/rules", None);
+        assert_eq!(status, 200, "{result}");
+        result
+    };
+    let empty = read();
+    assert_eq!(empty["historyAvailable"], true);
+    assert_eq!(empty["recentAudit"], json!([]));
+
+    crate::settings::apply(&context, key, &json!(false), "fixture editor", "console").unwrap();
+    crate::settings::reset(&context, key, "fixture reset").unwrap();
+    let history = crate::settings::history(&context, Some(key), None, None).unwrap();
+    let reset = history["entries"][0]["entry"].as_i64().unwrap();
+    crate::settings::undo(&context, reset, "fixture undo", &|_| Ok(())).unwrap();
+
+    let history = crate::settings::history(&context, Some(key), None, None).unwrap();
+    let result = read();
+    assert_eq!(result["recentAudit"], history["entries"]);
+    let entries = result["recentAudit"].as_array().unwrap();
+    assert_eq!(entries[0]["actor"], "fixture undo");
+    assert_eq!(entries[0]["source"], "undo");
+    assert_eq!(entries[0]["old"], true);
+    assert_eq!(entries[0]["new"], false);
+    assert_eq!(entries[1]["source"], "reset");
+    assert_eq!(entries[2]["actor"], "fixture editor");
+    let row = result["rules"].as_array().unwrap().iter().find(|r| r["id"] == key).unwrap();
+    assert_eq!(row["lastAudit"], entries[0]);
+    assert_eq!(row["enabled"], false);
+}
+
+#[test]
+fn rule_history_filters_before_limiting_and_preserves_each_latest_global_entry() {
+    let (_root, context) = fixture_runtime("rule history order", "fixture-rules-token");
+    let old_key = "rules.triggered.admitAi";
+    let key = "rules.boundary.pushBack";
+    crate::settings::apply(&context, old_key, &json!(false), "first", "console").unwrap();
+    let old = crate::settings::history(&context, Some(old_key), None, None).unwrap();
+    let mut db = rusqlite::Connection::open(context.data_dir().join("settings.db")).unwrap();
+    let tx = db.transaction().unwrap();
+    let insert = |scope: &str, setting: &str, actor: &str| {
+        tx.execute(
+            "INSERT INTO settings_audit(at_ms,actor,source,scope,key,old_value,new_value,request_id)
+             VALUES(11, ?1, 'console', ?2, ?3, 'true', 'false', 'fixture')",
+            rusqlite::params![actor, scope, setting],
+        ).unwrap();
+        tx.last_insert_rowid()
+    };
+    let ids: Vec<_> = (0..25).map(|_| insert("global", key, "retained")).collect();
+    for _ in 0..120 {
+        insert("global", "memory.temporary", "unrelated");
+        insert("group:42", key, "scoped");
+    }
+    tx.commit().unwrap();
+    drop(db);
+
+    let (status, listed) = admin_request(&context, "GET", "/api/rules", None);
+    assert_eq!(status, 200);
+    let recent = listed["recentAudit"].as_array().unwrap();
+    assert_eq!(recent.len(), 20);
+    for (expected, row) in ids.iter().rev().zip(recent) {
+        assert_eq!(row["entry"], *expected);
+        assert_eq!(row["atMs"], 11);
+        assert_eq!(row["scope"], "global");
+        assert_eq!(row["actor"], "retained");
+    }
+    let rules = listed["rules"].as_array().unwrap();
+    assert_eq!(rules.iter().find(|r| r["id"] == old_key).unwrap()["lastAudit"], old["entries"][0]);
+    assert_eq!(rules.iter().find(|r| r["id"] == key).unwrap()["lastAudit"], recent[0]);
+}
+
+#[test]
+fn rule_history_failure_does_not_hide_or_repeat_a_committed_toggle() {
+    let (_root, context) = fixture_runtime("rule history unavailable", "fixture-rules-token");
+    let key = "rules.boundary.pushBack";
+    crate::settings::apply(&context, key, &json!(false), "fixture", "console").unwrap();
+    let db = rusqlite::Connection::open(context.data_dir().join("settings.db")).unwrap();
+    db.execute(
+        "INSERT INTO settings_audit(at_ms,actor,source,scope,key,old_value,new_value,request_id)
+         VALUES(12, 'fixture', 'console', 'global', ?1, 'not-a-boolean', 'false', 'fixture')", [key],
+    ).unwrap();
+    let before = db.last_insert_rowid();
+    let (status, changed) = admin_request(&context, "POST", "/api/rules/toggle",
+        Some(&json!({"id":key, "enabled":true})));
+    assert_eq!(status, 200, "{changed}");
+    assert_eq!(changed["changed"], true);
+    assert_eq!(changed["historyAvailable"], false);
+    assert_eq!(changed["rule"]["enabled"], true);
+    assert!(changed["rule"]["lastAudit"].is_null());
+    let (status, listed) = admin_request(&context, "GET", "/api/rules", None);
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(listed["historyAvailable"], false);
+    assert_eq!(listed["recentAudit"], json!([]));
+    let row = listed["rules"].as_array().unwrap().iter().find(|r| r["id"] == key).unwrap();
+    assert_eq!(row["enabled"], true);
+    assert!(row["lastAudit"].is_null());
+    assert!(!listed.to_string().contains("not-a-boolean"));
+    let changes: i64 = db.query_row(
+        "SELECT count(*) FROM settings_audit WHERE id > ?1 AND key = ?2",
+        rusqlite::params![before, key], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(changes, 1);
+}
+
+#[test]
 fn seam4_rules_api_lists_entries_and_audits_toggles_with_red_line_confirm() {
     let (root, context) = fixture_runtime("rules seam4", "fixture-rules-token-22");
 

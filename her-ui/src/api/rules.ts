@@ -3,13 +3,16 @@ import { apiRequest } from './client';
 export type RuleCategory = 'redLine' | 'triggered' | 'boundary';
 
 export interface RuleAuditSummary {
-  id?: number;
-  ts?: number;
-  setting?: string;
-  actor?: string;
-  source?: string;
-  oldValue?: unknown;
-  newValue?: unknown;
+  entry: number;
+  atMs: number;
+  scope: 'global';
+  setting: string;
+  actor: string;
+  source: string;
+  old: boolean | null;
+  oldStoredNone: boolean;
+  new: boolean | null;
+  newStoredNone: boolean;
 }
 
 export interface RuleEntryView {
@@ -28,6 +31,7 @@ export interface RuleEntryView {
 export interface RulesListResponse {
   ok: boolean;
   rules: RuleEntryView[];
+  historyAvailable: boolean;
   recentAudit: RuleAuditSummary[];
 }
 
@@ -37,6 +41,7 @@ export interface RuleToggleResponse {
   enabled: boolean;
   changed: boolean;
   revision?: number;
+  historyAvailable: boolean;
   rule: RuleEntryView;
 }
 
