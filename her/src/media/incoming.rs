@@ -15,7 +15,16 @@ pub(crate) async fn model_parts(
     turn_end: Instant,
     cancel: watch::Receiver<bool>,
 ) -> Result<Vec<Value>, tokio::task::JoinError> {
-    let deadline = turn_end.min(Instant::now() + PREPARATION_LIMIT);
+    let started = Instant::now();
+    let deadline = turn_end.min(started + PREPARATION_LIMIT);
+
+    // Only the isolated parity build compares policies. Normal turns remain serial.
+    #[cfg(feature = "parity-clock")]
+    let trial = std::env::var("HER_TEST_MEDIA_WINDOW").ok();
+    #[cfg(feature = "parity-clock")]
+    let paired = trial.as_deref() == Some("2");
+    #[cfg(not(feature = "parity-clock"))]
+    let paired = false;
     let limits = Limits::from_config(cfg);
     let ob = crate::console::media_onebot(&context, cfg).ok();
     let cfg = cfg.clone();
@@ -24,17 +33,36 @@ pub(crate) async fn model_parts(
         .enumerate()
         .map(|(i, m)| Item::new(i, m, limits))
         .collect();
-    prepare(
+    let result = prepare(
         items,
         limits,
         deadline,
         cancel,
-        admit_source,
+        |extra| match (extra, paired) {
+            (false, _) => admit_source(),
+            (true, true) => borrow_source(&super::SOURCE_GATE),
+            (true, false) => None,
+        },
         move |index, item, budget| {
             item.prepare(&context, &cfg, ob.as_ref(), &media[index], limits, budget)
         },
     )
-    .await
+    .await;
+    #[cfg(feature = "parity-clock")]
+    if matches!(trial.as_deref(), Some("1" | "2")) {
+        eprintln!("[media-fixture] prep_us={}", started.elapsed().as_micros());
+    }
+    result
+}
+
+// Reserve an extra slot only if a foreground slot can be returned immediately.
+// This uses the same gate as the console and every other conversation.
+fn borrow_source(gate: &tokio::sync::Semaphore) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    gate.try_acquire_many(2).ok()?.split(1)
+}
+
+fn stopped(cancel: &watch::Receiver<bool>) -> bool {
+    *cancel.borrow() || cancel.has_changed().is_err()
 }
 
 async fn prepare<P: Send + 'static>(
@@ -42,7 +70,7 @@ async fn prepare<P: Send + 'static>(
     limits: Limits,
     deadline: Instant,
     mut cancel: watch::Receiver<bool>,
-    admit: impl Fn() -> Option<P>,
+    admit: impl Fn(bool) -> Option<P>,
     load: impl Fn(usize, &Item, &Budget<'_>) -> Prepared + Send + Sync + 'static,
 ) -> Result<Vec<Value>, tokio::task::JoinError> {
     let items = Arc::new(items);
@@ -51,56 +79,85 @@ async fn prepare<P: Send + 'static>(
     let (_owner, lifetime) = watch::channel(());
     let mut parts = Vec::new();
     let mut total = 0;
-    for (index, item) in items.iter().enumerate() {
-        if *cancel.borrow() || cancel.has_changed().is_err() {
-            // The caller checks the durable turn cancellation before dispatch.
+    let mut index = 0;
+    while index < items.len() {
+        if stopped(&cancel) {
             return Ok(Vec::new());
         }
         if index >= limits.count {
-            parts.extend(parts_for(vec![item.base.clone()]));
+            parts.extend(parts_for(vec![items[index].base.clone()]));
+            index += 1;
             continue;
         }
         if Instant::now() >= deadline {
-            parts.extend(parts_for(item.failure("preparation_timeout").entries));
+            parts.extend(parts_for(
+                items[index].failure("preparation_timeout").entries,
+            ));
+            index += 1;
             continue;
         }
-        let Some(permit) = admit() else {
-            parts.extend(parts_for(item.failure("source_gate_busy").entries));
+        let Some(permit) = admit(false) else {
+            parts.extend(parts_for(items[index].failure("source_gate_busy").entries));
+            index += 1;
             continue;
         };
-        let worker = {
+        // Reserve before scheduling either item. A busy extra slot leaves the next
+        // item for a new primary attempt, without starting another source for this one.
+        let extra = if index + 1 < items.len().min(limits.count)
+            && Instant::now() < deadline
+            && !stopped(&cancel)
+        {
+            admit(true)
+        } else {
+            None
+        };
+        let mut pending = tokio::task::JoinSet::new();
+        for (slot, permit) in std::iter::once(permit).chain(extra).enumerate() {
+            let source = index + slot;
             let (items, load) = (items.clone(), load.clone());
             let (stop, lifetime) = (cancel.clone(), lifetime.clone());
-            tokio::task::spawn_blocking(move || {
+            pending.spawn_blocking(move || {
+                let _permit = permit;
                 let budget = Budget {
                     deadline: Some(deadline),
-                    cancelled: &|| {
-                        *stop.borrow()
-                            || stop.has_changed().is_err()
-                            || lifetime.has_changed().is_err()
-                    },
+                    cancelled: &|| stopped(&stop) || lifetime.has_changed().is_err(),
                     reduced: std::cell::Cell::new(false),
                 };
                 budget.check().ok()?;
-                let prepared = load(index, &items[index], &budget);
+                let prepared = load(source, &items[source], &budget);
                 budget.check().ok()?;
-                Some((prepared, permit))
-            })
-        };
-        let ready = tokio::select! {
-            biased;
-            _ = cancel.wait_for(|stopped| *stopped) => return Ok(Vec::new()),
-            _ = tokio::time::sleep_until(deadline.into()) => None,
-            result = worker => result?,
-        };
-        if let Some((prepared, _permit)) = ready {
-            let output = parts_for(item.accept(prepared, &mut total, limits));
-            if Instant::now() < deadline {
-                parts.extend(output);
-                continue;
+                let output = parts_for(prepared.entries);
+                budget.check().ok()?;
+                Some((slot, prepared.raw, output))
+            });
+        }
+        let width = pending.len();
+        let mut ready = [None, None];
+        while !pending.is_empty() {
+            tokio::select! {
+                biased;
+                _ = cancel.wait_for(|stopped| *stopped) => return Ok(Vec::new()),
+                Some(result) = pending.join_next() => {
+                    if let Some((slot, raw, output)) = result? {
+                        ready[slot] = Some((raw, output));
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline.into()) => break,
             }
         }
-        parts.extend(parts_for(item.failure("preparation_timeout").entries));
+        // The worker has built all frame parts before the cutoff. Charge raw bytes
+        // once per source in original order, even when the later item finished first.
+        for outcome in ready.into_iter().take(width) {
+            let item = &items[index];
+            match outcome {
+                Some((raw, output)) => match item.charge(raw, &mut total, limits) {
+                    Ok(()) => parts.extend(output),
+                    Err(label) => parts.extend(parts_for(vec![label])),
+                },
+                None => parts.extend(parts_for(item.failure("preparation_timeout").entries)),
+            }
+            index += 1;
+        }
     }
     Ok(parts)
 }
@@ -145,6 +202,182 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordered_window_charges_multiframe_sources_in_input_order() {
+        let mut serial = Vec::new();
+        for paired in [false, true] {
+            let (_control, rx) = watch::channel(false);
+            let (sent, wait) = mpsc::channel();
+            let wait = Mutex::new(wait);
+            let done = Arc::new(Mutex::new(Vec::new()));
+            let order = done.clone();
+            let parts = prepare(
+                items(),
+                LIMITS,
+                Instant::now() + Duration::from_secs(12),
+                rx,
+                move |extra| (!extra || paired).then_some(()),
+                move |i, item, _| {
+                    if i == 0 && paired {
+                        wait.lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(3))
+                            .unwrap();
+                    }
+                    order.lock().unwrap().push(i);
+                    if i == 1 && paired {
+                        sent.send(()).unwrap();
+                    }
+                    let mut prepared = image(item, [70, 31, 30, 1, 80][i]);
+                    if i == 0 {
+                        let mut second = prepared.entries[0].clone();
+                        second["data"] = json!("AQ==");
+                        prepared.entries.push(second);
+                    }
+                    prepared
+                },
+            )
+            .await
+            .unwrap();
+            if !paired {
+                serial = parts;
+                assert_eq!(serial[1]["data"], "AA==");
+                assert_eq!(serial[3]["data"], "AQ==");
+                assert_eq!(serial[4]["text"], "[图片2]（表情体积超过上限，已略过）");
+                assert_eq!(serial[6]["name"], "qq-image-3.jpeg");
+                assert_eq!(serial[9]["text"], "[图片6]（超过单条上限 5，已跳过）");
+            } else {
+                assert_eq!(parts, serial);
+                assert_eq!(done.lock().unwrap()[0], 1);
+            }
+            let mut started = done.lock().unwrap().clone();
+            started.sort_unstable();
+            assert_eq!(started, [0, 1, 2, 3, 4]);
+        }
+    }
+
+    #[tokio::test]
+    async fn ordered_window_keeps_a_ready_second_image_when_the_first_misses_cutoff() {
+        let sem = Arc::new(Semaphore::new(4));
+        let slots = sem.clone();
+        let (_control, rx) = watch::channel(false);
+        let (release, hold) = mpsc::channel();
+        let hold = Mutex::new(hold);
+        let parts = prepare(
+            items(),
+            LIMITS,
+            Instant::now() + Duration::from_secs(1),
+            rx,
+            move |_| slots.clone().try_acquire_owned().ok(),
+            move |i, item, _| {
+                if i == 0 {
+                    hold.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+                assert!(i < 2, "a stalled first slot accumulated unbounded work");
+                image(item, 75)
+            },
+        )
+        .await
+        .unwrap();
+        let available = sem.available_permits();
+        release.send(()).unwrap();
+        let _all = tokio::time::timeout(Duration::from_secs(2), sem.acquire_many(4))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(available, 3);
+        assert_eq!(parts[0]["text"], "[图片1]（图片获取失败）");
+        assert_eq!(parts[1]["text"], "[图片2]");
+        assert_eq!(parts[2]["name"], "qq-image-2.jpeg");
+        assert_eq!(parts[3]["text"], "[表情3][表情#3]");
+        assert_eq!(parts.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn borrowed_workers_preserve_foreground_admission_until_they_really_exit() {
+        // Same capacity and admission rules, isolated from unrelated parallel tests.
+        static GATE: Semaphore = Semaphore::const_new(4);
+        let admit = |extra| {
+            if extra {
+                borrow_source(&GATE)
+            } else {
+                GATE.try_acquire().ok()
+            }
+        };
+        let (cancel, rx) = watch::channel(false);
+        let (began, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let (first, wait_first) = mpsc::channel();
+        let (second, wait_second) = mpsc::channel();
+        let holds = [Mutex::new(wait_first), Mutex::new(wait_second)];
+        let end = Instant::now() + Duration::from_secs(20);
+        let background = tokio::spawn(prepare(
+            items(),
+            LIMITS,
+            end,
+            rx,
+            admit,
+            move |i, item, _| {
+                began.send(i).unwrap();
+                holds[i]
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+                image(item, 1)
+            },
+        ));
+        let mut running = vec![];
+        for _ in 0..2 {
+            running.push(
+                tokio::time::timeout(Duration::from_secs(4), started.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        running.sort_unstable();
+        assert_eq!(running, [0, 1]);
+        assert_eq!(GATE.available_permits(), 2);
+
+        // A competing turn obtains its primary slot. Its second item may not
+        // borrow the last permit, which remains usable by a fourth foreground call.
+        let (_live, rx) = watch::channel(false);
+        let foreground = prepare(
+            items().into_iter().take(2).collect(),
+            LIMITS,
+            end,
+            rx,
+            admit,
+            |i, item, _| {
+                let _last = GATE.try_acquire().unwrap();
+                assert!(GATE.try_acquire().is_err());
+                image(item, if i == 0 { 70 } else { usize::MAX })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(foreground[1]["name"], "qq-image-1.jpeg");
+        assert_eq!(foreground[2]["text"], "[图片2]（表情体积超过上限，已略过）");
+        cancel.send(true).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(2), background)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        assert_eq!(GATE.available_permits(), 2);
+        first.send(()).unwrap();
+        second.send(()).unwrap();
+        let _all = tokio::time::timeout(Duration::from_secs(2), GATE.acquire_many(4))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(started.recv().await, None);
+    }
+
+    #[tokio::test]
     async fn expired_or_busy_sources_preserve_positions_without_starting_io() {
         for end in [Instant::now(), Instant::now() + Duration::from_secs(30)] {
             let (_control, rx) = watch::channel(false);
@@ -153,7 +386,7 @@ mod tests {
                 LIMITS,
                 end,
                 rx,
-                || None::<()>,
+                |_| None::<()>,
                 |_, _, _| panic!("unadmitted work started"),
             )
             .await
@@ -183,7 +416,7 @@ mod tests {
                 LIMITS,
                 Instant::now() + Duration::from_secs(30),
                 rx,
-                move || slots.clone().try_acquire_owned().ok(),
+                move |_| slots.clone().try_acquire_owned().ok(),
                 move |i, item, budget| {
                     assert_eq!(i, 0);
                     worker.notify_one();
@@ -239,7 +472,7 @@ mod tests {
             LIMITS,
             end,
             rx,
-            move || slots.clone().try_acquire_owned().ok(),
+            move |_| slots.clone().try_acquire_owned().ok(),
             move |index, item, budget| {
                 assert_eq!(budget.deadline, Some(end));
                 match index {

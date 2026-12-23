@@ -869,6 +869,10 @@ impl Rig {
     }
 
     fn start_with_clock(&mut self, advance_file: Option<&Path>) {
+        self.start_candidate(advance_file, None);
+    }
+
+    fn start_candidate(&mut self, advance_file: Option<&Path>, media_window: Option<usize>) {
         let log = |name: &str| fs::OpenOptions::new().create(true).append(true).open(self.root.join(name)).unwrap();
         let ambient = self.root.join("ambient");
         let mut command = Command::new(env!("CARGO_BIN_EXE_her"));
@@ -882,6 +886,10 @@ impl Rig {
             .env("APPDATA", ambient.join("Roaming")).env("LOCALAPPDATA", ambient.join("Local"))
             .stdout(Stdio::from(log("candidate-out.log")))
             .stderr(Stdio::from(log("candidate-err.log")));
+        command.env_remove("HER_TEST_MEDIA_WINDOW");
+        if let Some(width) = media_window {
+            command.env("HER_TEST_MEDIA_WINDOW", width.to_string());
+        }
         seed_reserved_fixture(&mut command, &self.root);
         if let Some(path) = advance_file {
             command.env("HER_PARITY_EPOCH_MS", now_ms().to_string()).env("HER_PARITY_ADVANCE_FILE", path);
