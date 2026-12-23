@@ -87,9 +87,10 @@ interface Observation {
   statusDetail: StatusDetail | null;
   statusPhase: 'loading' | 'ready' | 'stale' | 'unavailable';
   statusAt: number | null;
+  retiredMode: boolean;
 }
 
-const initialObservation: Observation = { statusDetail: null, statusPhase: 'loading', statusAt: null };
+const initialObservation: Observation = { statusDetail: null, statusPhase: 'loading', statusAt: null, retiredMode: false };
 
 interface ConsoleContextValue extends Observation {
   page: PageId;
@@ -106,7 +107,7 @@ interface ConsoleContextValue extends Observation {
   refreshAuthAndShell: () => Promise<void>;
   refreshLiveData: () => Promise<void>;
   modeSaving: boolean;
-  commitMode: (next: ModeSelection, expected: ModeSelection) => Promise<boolean>;
+  commitMode: (next: ModeSelection, expected: ModeSelection | 'retired') => Promise<boolean>;
   liveDisconnected: boolean;
   signOut: () => Promise<void>;
   theme: ThemeMode;
@@ -512,13 +513,16 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     let fallbackUpdate: string | null = null;
     if (statusRes.status === 'fulfilled') {
       const s = statusRes.value;
-      setObservation({ statusDetail: s, statusPhase: 'ready', statusAt: Date.now() });
+      setObservation({ statusDetail: s, statusPhase: 'ready', statusAt: Date.now(), retiredMode: false });
       if (typeof s.updateAvailable === 'string' && s.updateAvailable) {
         fallbackUpdate = s.updateAvailable;
       }
     } else {
+      const error = statusRes.reason;
+      const retiredMode = error instanceof ApiRequestError && error.status === 500 &&
+        error.payload.ok === false && error.payload.retiredMode === true;
       setObservation(previous => ({
-        ...previous, statusPhase: previous.statusDetail ? 'stale' : 'unavailable',
+        ...previous, retiredMode, statusPhase: previous.statusDetail ? 'stale' : 'unavailable',
       }));
     }
 
@@ -578,8 +582,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const refreshLiveData = useCallback(async () => { await readLiveData(); }, [readLiveData]);
   const modeInFlight = useRef(false);
   const [modeSaving, setModeSaving] = useState(false);
-  const commitMode = useCallback(async (next: ModeSelection, expected: ModeSelection) => {
+  const commitMode = useCallback(async (next: ModeSelection, expected: ModeSelection | 'retired') => {
     if (modeInFlight.current || signingOutRef.current) return false;
+    const repair = expected === 'retired';
+    const matches = (actual: ModeSelection) => repair ? actual.mode === next.mode : sameSelection(actual, next);
     const session = sessionRevisionNow();
     const current = () => session === sessionRevisionNow() && !signingOutRef.current;
     modeInFlight.current = true;
@@ -588,7 +594,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       let acknowledged = false;
       let rejection: ApiRequestError | undefined;
       try {
-        acknowledged = sameSelection(await saveMode(next, expected), next);
+        acknowledged = matches(await saveMode(next, expected));
       } catch (error) {
         // A lost reply may follow a successful commit. Verify by reading, never replaying.
         if (error instanceof ApiRequestError && error.status !== 408 && error.status < 500) {
@@ -599,11 +605,13 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const observed = await readLiveData();
       if (!current()) return false;
       if (rejection) {
-        pushToast(rejection.status === 409 ? '参与模式或预设已在别处变更，已保留草稿。' : rejection.message, 'danger');
+        const conflict = repair ? '修复条件已变更，请核对当前模式。' : '参与模式或预设已在别处变更，已保留草稿。';
+        pushToast(rejection.status === 409 ? conflict : rejection.message, 'danger');
         return false;
       }
-      if (!observed || !sameSelection(selectionOf(observed), next)) {
-        pushToast(acknowledged ? '模式已提交，当前状态未能核实。请刷新后检查。' : '未确认参与模式，已保留草稿。请先刷新检查。', 'warn');
+      if (!observed || !matches(selectionOf(observed))) {
+        const uncertain = repair ? '未确认修复结果，请刷新后检查。' : '未确认参与模式，已保留草稿。请先刷新检查。';
+        pushToast(acknowledged ? '模式已提交，当前状态未能核实。请刷新后检查。' : uncertain, 'warn');
         return false;
       }
       pushToast(acknowledged ? '参与模式已保存。' : '已重新读取并确认参与模式。', 'success');

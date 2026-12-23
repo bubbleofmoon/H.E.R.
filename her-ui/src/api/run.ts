@@ -365,9 +365,12 @@ export function sameSelection(a: ModeSelection, b: ModeSelection): boolean {
   return a.mode === b.mode && a.closedAgentPreset === b.closedAgentPreset;
 }
 
-export async function saveMode(next: ModeSelection, expected: ModeSelection): Promise<ModeSelection> {
+export async function saveMode(next: ModeSelection, expected: ModeSelection | 'retired'): Promise<ModeSelection> {
   const mode = canonicalMode(next.mode);
   if (!MODE_OPTIONS.some(option => option.value === mode)) throw new Error('请选择支持的参与模式');
+  if (expected === 'retired') {
+    return apiRequest('/api/mode', { method: 'POST', body: { mode, expected: { retired: true } } });
+  }
   return apiRequest('/api/mode', {
     method: 'POST',
     body: mode === 'closed-agent'

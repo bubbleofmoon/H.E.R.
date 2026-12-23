@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronRight, RefreshCw, Sliders } from 'lucide-react';
-import { SettingItemView } from '../../api/client';
+import { sessionRevisionNow, SettingItemView } from '../../api/client';
 import {
   resetSocialV2,
   saveRoleMode,
@@ -38,10 +38,43 @@ function isKnownMode(mode: string): boolean {
   return MODE_OPTIONS.some((opt) => opt.value === mode);
 }
 
+function RetiredModeRepair() {
+  const { openConfirm, commitMode, modeSaving } = useConsole();
+  const [mode, setMode] = useState('');
+  const selected = MODE_OPTIONS.find(option => option.value === mode);
+
+  const confirm = () => {
+    if (!selected || modeSaving) return;
+    const session = sessionRevisionNow();
+    openConfirm({
+      title: '确认修复参与模式？',
+      description: `将已停用的全局模式替换为“${selected.label}”，保留已保存的预设。切换模式可能结束当前会话并调整提醒。`,
+      confirmLabel: '确认修复',
+      danger: true,
+      onConfirm: async () => {
+        if (session === sessionRevisionNow()) await commitMode({ mode, closedAgentPreset: '' }, 'retired');
+      },
+    });
+  };
+
+  return (
+    <div className="space-y-3 rounded-md border border-hairline bg-subtle/30 p-3">
+      <Callout tone="warn" compact>全局参与模式已停用。请选择替代模式并确认修复。</Callout>
+      <Select aria-label="替代参与模式" value={mode} disabled={modeSaving} onChange={e => setMode(e.target.value)}>
+        <option value="">请选择替代模式</option>
+        {MODE_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+      </Select>
+      <Button variant="primary" size="sm" disabled={!selected || modeSaving} onClick={confirm}>
+        修复参与模式
+      </Button>
+    </div>
+  );
+}
+
 export const BehaviorParamsTab: React.FC = () => {
   const {
     settings, settingsAvailable, authLoading, navigate, jumpToSetting,
-    statusDetail, statusPhase, refreshLiveData, openConfirm, pushToast,
+    statusDetail, statusPhase, retiredMode, refreshLiveData, openConfirm, pushToast,
   } = useConsole();
 
   const runtimeReady = statusPhase === 'ready' && statusDetail !== null;
@@ -269,81 +302,83 @@ export const BehaviorParamsTab: React.FC = () => {
           }
         />
 
-        {runtimeError && (
+        {runtimeError && !retiredMode && (
           <Callout tone="danger" role="alert" compact className="mb-3">
             {runtimeError}
           </Callout>
         )}
 
         <div className="grid gap-4 md:grid-cols-2">
-          <div className="space-y-3 rounded-md border border-hairline bg-subtle/30 p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-compact font-semibold text-fg">运行模式</span>
-              <div className="flex items-center gap-1.5">
-                <Badge tone="accent">
-                  {statusPhase === 'stale' ? '上次确认' : '已保存'} {savedMode || '—'}
-                  {savedMode === 'closed-agent' && ` · 预设 ${savedPreset || '默认'}`}
-                  {runtimeReady && !savedModeSupported && '（暂不支持）'}
-                </Badge>
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <Select
-                aria-label="选择运行模式"
-                value={modeValue}
-                disabled={!canEditMode}
-                onChange={e => change(e.target.value, presetValue)}
-              >
-                {!isKnownMode(modeValue) && (
-                  <option value={modeValue}>{modeValue || '—'}</option>
-                )}
-                {MODE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </Select>
-
-              {modeValue === 'closed-agent' && (
-                <div>
-                  <label
-                    htmlFor="behavior-closed-agent-preset"
-                    className="mb-1 block text-micro text-fg-muted"
-                  >
-                    closed-agent 预设
-                  </label>
-                  <TextInput
-                    id="behavior-closed-agent-preset"
-                    type="text"
-                    value={presetValue}
-                    disabled={!canEditMode}
-                    onChange={e => change(modeValue, e.target.value)}
-                    placeholder="输入预设 ID（可选）"
-                  />
+          {retiredMode ? <RetiredModeRepair /> : (
+            <div className="space-y-3 rounded-md border border-hairline bg-subtle/30 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-compact font-semibold text-fg">运行模式</span>
+                <div className="flex items-center gap-1.5">
+                  <Badge tone="accent">
+                    {statusPhase === 'stale' ? '上次确认' : '已保存'} {savedMode || '—'}
+                    {savedMode === 'closed-agent' && ` · 预设 ${savedPreset || '默认'}`}
+                    {runtimeReady && !savedModeSupported && '（暂不支持）'}
+                  </Badge>
                 </div>
-              )}
+              </div>
 
-              {conflict && (
-                <p className="text-caption text-warn-fg" role="status">
-                  模式或预设已在别处变更。请核对已保存的值，放弃旧草稿后重新编辑。
-                </p>
-              )}
-              <div className="flex items-center justify-between gap-2 pt-1">
-                <span className="text-micro text-fg-muted">
-                  应用后立即生效。
-                </span>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  disabled={!canSave}
-                  onClick={() => void save()}
+              <div className="space-y-2">
+                <Select
+                  aria-label="选择运行模式"
+                  value={modeValue}
+                  disabled={!canEditMode}
+                  onChange={e => change(e.target.value, presetValue)}
                 >
-                  {savingMode ? '应用中…' : '应用运行模式'}
-                </Button>
+                  {!isKnownMode(modeValue) && (
+                    <option value={modeValue}>{modeValue || '—'}</option>
+                  )}
+                  {MODE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </Select>
+
+                {modeValue === 'closed-agent' && (
+                  <div>
+                    <label
+                      htmlFor="behavior-closed-agent-preset"
+                      className="mb-1 block text-micro text-fg-muted"
+                    >
+                      closed-agent 预设
+                    </label>
+                    <TextInput
+                      id="behavior-closed-agent-preset"
+                      type="text"
+                      value={presetValue}
+                      disabled={!canEditMode}
+                      onChange={e => change(modeValue, e.target.value)}
+                      placeholder="输入预设 ID（可选）"
+                    />
+                  </div>
+                )}
+
+                {conflict && (
+                  <p className="text-caption text-warn-fg" role="status">
+                    模式或预设已在别处变更。请核对已保存的值，放弃旧草稿后重新编辑。
+                  </p>
+                )}
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-micro text-fg-muted">
+                    应用后立即生效。
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={!canSave}
+                    onClick={() => void save()}
+                  >
+                    {savingMode ? '应用中…' : '应用运行模式'}
+                  </Button>
+                </div>
               </div>
             </div>
-          </div>
+          )}
 
           <div className="space-y-3 rounded-md border border-hairline bg-subtle/30 p-3">
             <div className="space-y-1.5">

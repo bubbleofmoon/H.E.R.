@@ -331,6 +331,76 @@ function QueueProbe() {
   );
 }
 
+describe('retired participation mode repair', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const retired = { ok: false, error: 'reserved retired', retiredMode: true };
+
+  function RepairProbe() {
+    const { statusPhase, globalMode, confirmRequest, closeConfirm, toasts } = useConsole();
+    return <>
+      <output data-testid="repair-status">{statusPhase} {globalMode} {toasts.at(-1)?.message}</output>
+      {confirmRequest && <>
+        <button onClick={() => { void confirmRequest.onConfirm(); closeConfirm(); }}>确认修复</button>
+        <button onClick={closeConfirm}>取消修复</button>
+      </>}
+    </>;
+  }
+
+  function mount(status: number, body: unknown, result?: 'lost' | 'stale' | 'success') {
+    installFetchMock({ active: false });
+    const base = globalThis.fetch;
+    const posts: unknown[] = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input) === '/api/status') {
+        if (posts.length) return Response.json({ mode: result === 'stale' ? 'chatonly' : 'mimic', closedAgentPreset: 'kept' });
+        if (!status) throw new TypeError('status unavailable');
+        return Response.json(body, { status });
+      }
+      if (String(input) === '/api/mode' && init?.method === 'POST') {
+        posts.push(JSON.parse(String(init.body)));
+        if (result === 'lost') throw new TypeError('connection lost');
+        if (result === 'stale') return Response.json({ ok: false }, { status: 409 });
+        return Response.json({ ok: true, mode: 'mimic', closedAgentPreset: 'kept' });
+      }
+      return base(input, init);
+    }));
+    render(<ConsoleProvider><RepairProbe /><BehaviorParamsTab /></ConsoleProvider>);
+    return posts;
+  }
+
+  it.each([
+    [500, { ok: false, error: 'reserved retired' }],
+    [500, { ok: false, details: { retiredMode: true } }],
+    [500, { ...retired, ok: true }],
+    [503, retired],
+    [200, { mode: 'mimic', retiredMode: true }],
+    [0, null],
+  ] as const)('never offers repair without a verified condition (%s)', async (status, body) => {
+    mount(status, body);
+    await waitFor(() => expect(screen.getByTestId('repair-status')).not.toHaveTextContent('loading'));
+    expect(screen.queryByLabelText('替代参与模式')).toBeNull();
+  });
+
+  it.each(['lost', 'stale', 'success'] as const)('requires confirmation and reads back once without replay after %s', async result => {
+    const posts = mount(500, retired, result);
+    const select = await screen.findByLabelText('替代参与模式') as HTMLSelectElement;
+    const repair = screen.getByRole('button', { name: '修复参与模式' });
+    expect(repair).toBeDisabled();
+    expect(Array.from(select.options, item => item.value).sort()).toEqual(['', 'chatonly', 'closed-agent', 'mimic']);
+    fireEvent.change(select, { target: { value: 'mimic' } });
+    fireEvent.click(repair);
+    fireEvent.click(await screen.findByText('取消修复'));
+    expect(posts).toHaveLength(0);
+    fireEvent.click(repair);
+    fireEvent.click(await screen.findByText('确认修复'));
+    await waitFor(() => expect(screen.getByTestId('repair-status')).toHaveTextContent(
+      result === 'stale' ? /ready chatonly.*变更/ : /ready mimic.*(?:保存|修复|确认)/,
+    ));
+    expect(posts).toEqual([{ mode: 'mimic', expected: { retired: true } }]);
+    expect(screen.queryByLabelText('替代参与模式')).toBeNull();
+  });
+});
+
 describe('pending queue source health', () => {
   afterEach(() => vi.unstubAllGlobals());
 
