@@ -4346,7 +4346,7 @@ pub(crate) fn rule_snapshot(context: &RuntimeContext) -> Result<(Value, Option<R
     Ok((context.normalized_config(&raw)?, history))
 }
 
-/// Enrich a committed reply outside the writer gate. Never attach another writer's audit.
+/// After releasing the writer gate, include only the audit row for this commit.
 pub(crate) fn rule_receipt(context: &RuntimeContext, key: &str, revision: i64) -> Result<Value, String> {
     let deadline = std::time::Instant::now() + WAL_SWITCH_WAIT;
     read_store_now(context, deadline, |conn| {
