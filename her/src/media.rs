@@ -43,8 +43,9 @@ fn source_slot(
     gate: &tokio::sync::Semaphore,
     extra: bool,
 ) -> Option<tokio::sync::SemaphorePermit<'_>> {
-    // Serialize admission only. No worker holds this lock during I/O. Releases
-    // can only increase the count between this check and acquiring one slot.
+    // ADMISSION is innermost, after any held turn gates and primary permit.
+    // Release before I/O or decoding. Releases can only increase the count
+    // between this check and acquiring one slot.
     static ADMISSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = ADMISSION.lock().unwrap_or_else(|p| p.into_inner());
     if extra && gate.available_permits() < 2 {

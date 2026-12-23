@@ -489,6 +489,11 @@ impl TurnOutcome {
 
 pub(crate) type ChatCheck = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
+fn media_token_snapshot(context: &RuntimeContext, key: &str) -> Result<Option<String>, crate::conversation_state::Failure> {
+    let doc = ConversationState::for_runtime(context).read_optional_document()?;
+    Ok(doc.conversation(key).and_then(|conv| conv.token().map(str::to_owned)))
+}
+
 // Resets and grant changes may come from another process. Reuse the queue's epoch
 // check while an image is stuck, then check again at the admission boundary.
 async fn stale_during_preparation(check: Option<ChatCheck>) -> String {
@@ -1171,10 +1176,10 @@ impl TurnEngine {
             // replacement too. Check under the state lock again at ledger admission.
             let key = active.key.clone();
             let context = self.context.clone();
-            let original = match crate::social_state::token(&context, &key) {
+            let original = match media_token_snapshot(&context, &key) {
                 Ok(token) => token,
-                Err(error) => return TurnOutcome::bridge_failure(
-                    "harness", None, None, true, error.to_string(),
+                Err(_) => return TurnOutcome::admission_failed(
+                    "harness", FailureAttribution::AdmissionDeferred("会话检查未完成".into()),
                 ),
             };
             active.media_generation = Some(original.clone());
@@ -1183,9 +1188,9 @@ impl TurnEngine {
                 if let Some(reason) = grant.as_ref().and_then(|check| check()) {
                     return Some(reason);
                 }
-                match crate::social_state::token(&context, &key) {
+                match media_token_snapshot(&context, &key) {
                     Ok(token) if token == original => None,
-                    Ok(_) => Some("会话已替换，丢弃旧附件".into()),
+                    Ok(_) => Some("会话令牌已变化，丢弃旧附件".into()),
                     Err(_) => Some(format!("{ADMISSION_DEFERRED_PREFIX}会话检查未完成")),
                 }
             }));
@@ -1241,20 +1246,12 @@ impl TurnEngine {
                 FailureAttribution::AdmissionChanged
             } else if let Some(msg) = reason.strip_prefix(ADMISSION_DEFERRED_PREFIX) {
                 FailureAttribution::AdmissionDeferred(msg.to_string())
+            } else if active.chat_deadline.is_some() && crate::pipeline::is_cancellation_error(&reason) {
+                return TurnOutcome::cancelled(adapter_id, None, None, reason);
             } else {
                 FailureAttribution::BridgeFailure { message: reason }
             };
-            return TurnOutcome {
-                disposition: TurnDisposition::Failed {
-                    attribution,
-                    unsubmitted: true,
-                    owner_interaction_closed: false,
-                },
-                adapter: adapter_id,
-                turn_id: None,
-                admitted_token: None,
-                end_kind: None,
-            };
+            return TurnOutcome::admission_failed(adapter_id, attribution);
         }
         if let Err(reason) = active.media_remaining() {
             return TurnOutcome::cancelled(adapter_id, None, None, reason);
@@ -1274,17 +1271,9 @@ impl TurnEngine {
                 return TurnOutcome::cancelled(adapter_id, None, None, reason);
             }
             Err(LedgerAdmissionError::Deferred(message)) => {
-                return TurnOutcome {
-                    disposition: TurnDisposition::Failed {
-                        attribution: FailureAttribution::AdmissionDeferred(message),
-                        unsubmitted: true,
-                        owner_interaction_closed: false,
-                    },
-                    adapter: adapter_id,
-                    turn_id: None,
-                    admitted_token: None,
-                    end_kind: None,
-                };
+                return TurnOutcome::admission_failed(
+                    adapter_id, FailureAttribution::AdmissionDeferred(message),
+                );
             }
             Err(LedgerAdmissionError::Failed(message)) => {
                 return TurnOutcome::bridge_failure(adapter_id, None, None, true, message);
@@ -1996,14 +1985,14 @@ impl TurnEngine {
                 text,
                 crate::chat::send_delay_ms(&cfg),
                 &|| {
-                    if purpose == "ack" && probe.media_stop.as_ref().is_some_and(|(end, stop)| {
+                    self.check_authority_probe(probe)
+                        .map_err(AuthorityCheckError::into_message)?;
+                    if probe.media_stop.as_ref().is_some_and(|(end, stop)| {
                         *stop.borrow() || std::time::Instant::now() >= *end
                     }) {
                         return Err("会话已停止或超时".to_string());
                     }
-                    self.check_authority_probe(probe)
-                        .map(|_| ())
-                        .map_err(AuthorityCheckError::into_message)
+                    Ok(())
                 },
             ),
             Err(error) => crate::chat::SendReport {
@@ -2154,13 +2143,7 @@ impl TurnEngine {
             crate::chat::Reply::Stopped => {
                 println!("[chat] {key} 回合被中止");
                 let report = self.send_chat_text(active, "stopped", "⏹️ 已停止").await;
-                if report.unknown {
-                    self.pause_unknown(active, "send-unresolved", "reply delivery is unverified");
-                    return DeliveryOutcome::PausedUnknown("reply delivery is unverified".into());
-                }
-                if let Some(error) = report.error {
-                    return DeliveryOutcome::Failed(error);
-                }
+                return self.chat_delivery_outcome(active, report);
             }
             crate::chat::Reply::Send(plain) => {
                 if silent_for_members {
@@ -2177,23 +2160,31 @@ impl TurnEngine {
                         "reply"
                     };
                     let report = self.send_chat_text(active, purpose, &plain).await;
-                    if report.unknown {
-                        self.pause_unknown(
-                            active,
-                            "send-unresolved",
-                            "reply delivery is unverified",
-                        );
-                        return DeliveryOutcome::PausedUnknown(
-                            "reply delivery is unverified".into(),
-                        );
-                    }
-                    if let Some(error) = report.error {
-                        return DeliveryOutcome::Failed(error);
-                    }
+                    return self.chat_delivery_outcome(active, report);
                 }
             }
         }
         DeliveryOutcome::Ok
+    }
+
+    fn chat_delivery_outcome(&self, active: &mut ActiveTurn, report: crate::chat::SendReport) -> DeliveryOutcome {
+        if report.unknown {
+            let detail = "reply delivery is unverified";
+            self.pause_unknown(active, "send-unresolved", detail);
+            return DeliveryOutcome::PausedUnknown(detail.into());
+        }
+        if report.guard_stopped {
+            if let Err(reason) = active.media_remaining() {
+                return DeliveryOutcome::Cancelled(reason);
+            }
+        }
+        report.error.map_or(DeliveryOutcome::Ok, DeliveryOutcome::Failed)
+    }
+
+    fn finish_media_stop(&self, active: &mut ActiveTurn, adapter: &'static str, id: String, reason: String) -> TurnOutcome {
+        self.revoke_admitted_turn(active);
+        self.finish_turn(active, "cancelled", &reason);
+        TurnOutcome::cancelled(adapter, Some(id), Some(active.turn_token.clone()), reason)
     }
 
     async fn deliver_reply_outcome(
@@ -2216,6 +2207,9 @@ impl TurnEngine {
                 recorder_id.to_string(),
                 active.turn_token.clone(),
                 detail,
+            )),
+            DeliveryOutcome::Cancelled(reason) => Some(self.finish_media_stop(
+                active, adapter, recorder_id.to_string(), reason,
             )),
             DeliveryOutcome::Failed(error) => {
                 self.finish_turn(active, "failed", &error);
@@ -2685,13 +2679,7 @@ impl TurnEngine {
         let deadline = match active.media_remaining() {
             Ok(Some(remaining)) => remaining,
             Ok(None) => deadline,
-            Err(reason) => {
-                self.revoke_admitted_turn(active);
-                self.finish_turn(active, "cancelled", &reason);
-                return TurnOutcome::cancelled(
-                    "harness", Some(recorder.id), Some(active.turn_token.clone()), reason,
-                );
-            }
+            Err(reason) => return self.finish_media_stop(active, "harness", recorder.id, reason),
         };
         let mut turn = match harness.admit_with_delivery(
             HarnessRequest {
@@ -2768,7 +2756,7 @@ impl TurnEngine {
                     detail,
                 );
             }
-            if let Some(error) = report.error.filter(|_| active.media_remaining().is_ok()) {
+            if let Some(error) = report.error {
                 let detail = format!("ack send failed: {error}");
                 turn.cancel();
                 let _ = turn.wait().await;
@@ -2780,6 +2768,13 @@ impl TurnEngine {
                         active.turn_token.clone(),
                         detail,
                     );
+                }
+                if let Err(reason) = active.media_remaining() {
+                    if report.guard_stopped {
+                        return self.finish_media_stop(active, "harness", recorder.id, reason);
+                    }
+                    // A definite gateway rejection stays a failure even if Stop raced its receipt.
+                    self.revoke_admitted_turn(active);
                 }
                 self.finish_turn(active, "failed", &detail);
                 return TurnOutcome::bridge_failure(
@@ -3038,6 +3033,11 @@ impl TurnEngine {
             }
         };
 
+        // A completed model cannot be cancelled retroactively. Stop during the ACK
+        // still fences delivery of its answer, without changing the ACK receipt.
+        if let Err(reason) = active.media_remaining() {
+            return self.finish_media_stop(active, "harness", recorder.id, reason);
+        }
         if !capped {
             match self.check_authority_status_blocking(active).await {
                 Ok(_) => {}
@@ -3593,6 +3593,7 @@ impl AuthorityCheckError {
 enum DeliveryOutcome {
     Ok,
     PausedUnknown(String),
+    Cancelled(String),
     Failed(String),
 }
 
@@ -3729,6 +3730,20 @@ impl ActiveTurn {
 }
 
 impl TurnOutcome {
+    fn admission_failed(adapter: &'static str, attribution: FailureAttribution) -> Self {
+        Self {
+            disposition: TurnDisposition::Failed {
+                attribution,
+                unsubmitted: true,
+                owner_interaction_closed: false,
+            },
+            adapter,
+            turn_id: None,
+            admitted_token: None,
+            end_kind: None,
+        }
+    }
+
     pub(crate) fn cancelled(
         adapter: &'static str,
         turn_id: Option<String>,
@@ -4207,6 +4222,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_deadline_unreadable_generation_defers_instead_of_settling() {
+        let fix = EngineFixture::new(
+            "media-stop-before-ledger",
+            "chat",
+            json!({"consoleToken":"fixture-token","ownerQQ":8808,"allow":{"groups":[42]}}),
+        );
+        let script = Script::answering("must not run");
+        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true)
+            .unwrap()
+            .with_scripted(script.clone());
+        let control = TurnControl::default_harness();
+        std::fs::write(fix.root.join("data/social-v2.json"), b"{corrupt").unwrap();
+        let outcome = engine.run(TurnRequest {
+            key: "group:42".into(),
+            reason: "chat".into(),
+            inbound: vec!["group:42|message:2".into()],
+            prompt_refs: vec![],
+            cfg: fix.cfg(),
+            control,
+            payload: TurnPayload::Chat {
+                prompt: "held".into(),
+                mode: Mode::ChatOnly,
+                media: vec![json!({"kind":"face","faceId":"unknown"})],
+                ack: None,
+                before_turn: None,
+            },
+        }).await;
+        assert!(matches!(&outcome.disposition, TurnDisposition::Failed {
+            attribution: FailureAttribution::AdmissionDeferred(_), unsubmitted: true, ..
+        }), "{outcome:?}");
+        assert!(script.seen().is_empty());
+        assert!(fix.turns().is_empty());
+    }
+
+    #[tokio::test]
     async fn media_deadline_stop_before_begin_discards_even_a_prepared_label() {
         let fix = EngineFixture::new(
             "media-stop-before-ledger",
@@ -4315,11 +4365,10 @@ mod tests {
         assert!(matches!(outcome.disposition, TurnDisposition::Cancelled { .. }), "{outcome:?}");
     }
 
-    #[tokio::test]
-    async fn media_deadline_stop_after_storage_admission_prevents_provider_and_ack() {
+    async fn media_peers() -> (EngineFixture, tokio::net::TcpListener, tokio::net::TcpListener) {
         let model = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let fix = EngineFixture::new(
+        let mut fix = EngineFixture::new(
             "media-stop-at-store", "chat",
             json!({"consoleToken":"fixture-token","ownerQQ":8808,
                    "allow":{"groups":[42]},"harness":{"model":"fake-chat"}}),
@@ -4330,24 +4379,104 @@ mod tests {
             json!({"model":format!("http://{}", model.local_addr().unwrap()),
                    "onebot":format!("http://{}", gateway.local_addr().unwrap())}).to_string(),
         ).unwrap();
-        let ctx = RuntimeContext::from_root(&fix.root).unwrap();
-        let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true).unwrap();
-        let control = TurnControl::default_harness();
-        let stop = control.clone();
-        crate::harness::AFTER_STORE_ADMIT.with(|hook| {
-            hook.set(Some(Box::new(move || stop.cancel("stop"))));
-        });
-        let key = "group:42";
-        let turn = engine.run(TurnRequest {
-            key: key.into(), reason: "atMention".into(),
+        fix.context = RuntimeContext::from_root(&fix.root).unwrap();
+        (fix, model, gateway)
+    }
+
+    fn media_request(fix: &EngineFixture, control: &TurnControl) -> TurnRequest {
+        TurnRequest {
+            key: "group:42".into(), reason: "atMention".into(),
             inbound: vec![], prompt_refs: vec![],
-            cfg: ctx.load_config().unwrap(), control: control.clone(),
+            cfg: fix.cfg(), control: control.clone(),
             payload: TurnPayload::Chat {
                 prompt: "stop before dispatch".into(), mode: Mode::ChatOnly,
                 media: vec![json!({"kind":"face","faceId":"unknown"})],
                 ack: Some("ack".into()), before_turn: None,
             },
+        }
+    }
+
+    #[tokio::test]
+    async fn media_deadline_stop_during_ack_keeps_its_receipt_without_sending_the_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for rejected in [false, true] {
+            let (fix, model, gateway) = media_peers().await;
+            let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
+            let control = TurnControl::default_harness();
+            let turn = engine.run(media_request(&fix, &control));
+            let peers = async {
+                let serve_model = async {
+                    let (mut stream, _) = model.accept().await.unwrap();
+                    let mut buf = vec![0u8; 65536];
+                    assert!(stream.read(&mut buf).await.unwrap() > 0);
+                    let c1 = json!({"id":"fake","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,"delta":{"role":"assistant","content":"response withheld"},"finish_reason":null}]}).to_string();
+                    let c2 = json!({"id":"fake","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}).to_string();
+                    let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len());
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                };
+                let hold_ack = async {
+                    let (mut ack, _) = gateway.accept().await.unwrap();
+                    let mut buf = [0u8; 8192];
+                    assert!(ack.read(&mut buf).await.unwrap() > 0);
+                    let id = fix.turns()[0].id.clone();
+                    let reader = crate::harness::Harness::open(&fix.context).unwrap();
+                    loop {
+                        match reader.status(&id).unwrap() {
+                            Some(crate::harness::Status::Completed(_)) => break,
+                            Some(crate::harness::Status::Running) => tokio::time::sleep(Duration::from_millis(10)).await,
+                            state => panic!("expected completed assistant before Stop: {state:?}"),
+                        }
+                    }
+                    control.cancel("stop");
+                    let body = if rejected {
+                        json!({"status":"failed","retcode":1400,"wording":"rejected"})
+                    } else {
+                        json!({"status":"ok","retcode":0,"data":{"message_id":4321}})
+                    }.to_string();
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    ack.write_all(response.as_bytes()).await.unwrap();
+                };
+                tokio::join!(serve_model, hold_ack);
+            };
+            let outcome = tokio::time::timeout(Duration::from_secs(12), async {
+                tokio::pin!(turn);
+                tokio::select! {
+                    _ = peers => {}
+                    result = &mut turn => panic!("missed held acknowledgement {result:?}"),
+                }
+                tokio::select! {
+                    biased;
+                    _ = gateway.accept() => panic!("extra gateway request after Stop"),
+                    _ = model.accept() => panic!("extra model request after Stop"),
+                    result = &mut turn => result,
+                }
+            }).await.unwrap();
+            let records = crate::send_outbox::read_records(&fix.context).unwrap();
+            assert_eq!(records.len(), 3);
+            assert_eq!(records[0]["purpose"], "ack");
+            assert_eq!(records[1]["k"], "attempt");
+            if rejected {
+                assert_eq!(records[2]["k"], "not_committed");
+                assert!(matches!(outcome.disposition, TurnDisposition::Failed { .. }), "{outcome:?}");
+            } else {
+                assert_eq!(records[2]["k"], "confirmed");
+                assert!(matches!(outcome.disposition, TurnDisposition::Cancelled { .. }), "{outcome:?}");
+            }
+            assert!(!crate::social_state::holds_token(&fix.context, "group:42", &control.admitted_token("")).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn media_deadline_stop_after_storage_admission_prevents_provider_and_ack() {
+        let (fix, model, gateway) = media_peers().await;
+        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
+        let control = TurnControl::default_harness();
+        let stop = control.clone();
+        crate::harness::AFTER_STORE_ADMIT.with(|hook| {
+            hook.set(Some(Box::new(move || stop.cancel("stop"))));
         });
+        let turn = engine.run(media_request(&fix, &control));
         let outcome = tokio::select! {
             biased;
             _ = gateway.accept() => panic!("ack dispatched after cancellation"),
@@ -4358,7 +4487,7 @@ mod tests {
         assert!(matches!(outcome.disposition, TurnDisposition::Cancelled { .. }), "{outcome:?}");
         let original = control.admitted_token("");
         assert!(!original.is_empty());
-        assert!(!crate::social_state::holds_token(&ctx, key, &original).unwrap());
+        assert!(!crate::social_state::holds_token(&fix.context, "group:42", &original).unwrap());
         for peer in [gateway, model] {
             assert_eq!(peer.into_std().unwrap().accept().unwrap_err().kind(),
                 std::io::ErrorKind::WouldBlock);
@@ -4427,7 +4556,7 @@ mod tests {
             let outcome = result.expect("the turn waited for the blocked gateway");
             if reason == "rotate" {
                 assert!(matches!(outcome.disposition,
-                    TurnDisposition::Failed { unsubmitted: true, .. }), "{outcome:?}");
+                    TurnDisposition::Cancelled { .. }), "{outcome:?}");
                 assert!(!crate::social_state::holds_token(&fix.context, "group:42", &old).unwrap());
             } else {
                 assert!(matches!(

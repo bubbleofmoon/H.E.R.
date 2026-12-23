@@ -827,6 +827,18 @@ pub struct SendReport {
     pub delivery_unknown: bool,
     /// Recovery lacks durable proof of at least one outcome.
     pub unknown: bool,
+    /// The first failure was a local guard refusal, before the wire call.
+    pub guard_stopped: bool,
+}
+
+impl SendReport {
+    fn record_cancellation(&mut self, recorded: &crate::recorded_send::Recorded<'_>, idx: usize, why: &str) {
+        self.error.get_or_insert_with(|| why.to_owned());
+        if let Err(error) = recorded.cancelled(idx, Some(why)) {
+            self.unknown = true;
+            self.error = Some(format!("{why}；取消结果未能持久记录：{error}"));
+        }
+    }
 }
 
 fn target_of(key: &str) -> Option<Target> {
@@ -906,6 +918,24 @@ fn send_recorded_inline<Locks>(
             return report;
         }
     };
+    let prepare = |recorded: &Recorded<'_>, idx: usize, report: &mut SendReport| {
+        let mut check = || guard().map_err(|why| {
+            report.guard_stopped = report.error.is_none();
+            format!("发送已取消：{why}")
+        });
+        check()?;
+        if let Some(mute) = crate::group_mute::active(context, key) {
+            let cfg = context.load_config().unwrap_or_default();
+            return Err(mute.refusal_text(crate::parity_clock::now_ms(), &cfg));
+        }
+        let at = recorded.attempt(idx, None)
+            .map_err(|error| format!("发送意图未能持久记录，未发送：{error}"))?;
+        // Stop or revocation may have arrived while the attempt was syncing.
+        if matches!(purpose, "ack" | "reply" | "closed-agent" | "stopped") {
+            check()?;
+        }
+        Ok(at)
+    };
     let fresh_cfg = (!literal && purpose == "reply")
         .then(|| context.load_config().ok())
         .flatten();
@@ -968,28 +998,13 @@ fn send_recorded_inline<Locks>(
             }
         };
         report.parts = 1;
-        let mut stop: Option<String> = None;
-        if let Err(why) = guard() {
-            stop = Some(format!("发送已取消：{why}"));
-        }
-        if stop.is_none() {
-            if let Some(mute) = crate::group_mute::active(context, key) {
-                let cfg = context.load_config().unwrap_or_default();
-                stop = Some(mute.refusal_text(crate::parity_clock::now_ms(), &cfg));
+        let attempt_ms = match prepare(&recorded, 0, &mut report) {
+            Ok(at) => at,
+            Err(why) => {
+                report.record_cancellation(&recorded, 0, &why);
+                return report;
             }
-        }
-        let mut attempt_ms = 0;
-        if stop.is_none() {
-            match recorded.attempt(0, None) {
-                Ok(at) => attempt_ms = at,
-                Err(error) => stop = Some(format!("发送意图未能持久记录，未发送：{error}")),
-            }
-        }
-        if let Some(why) = stop {
-            let _ = recorded.cancelled(0, Some(&why));
-            report.error = Some(why);
-            return report;
-        }
+        };
         let history = History { ob, kind, id_s };
         let (outcome, format_rejection) = ob.send_forward_outcome(&target, &nodes);
         let settled = recorded.settle(
@@ -1084,29 +1099,18 @@ fn send_recorded_inline<Locks>(
         if idx > 0 && delay_ms > 0 {
             std::thread::sleep(Duration::from_millis(delay_ms));
         }
-        if stop.is_none() {
-            if let Err(why) = guard() {
-                stop = Some(format!("发送已取消：{why}"));
-            }
-        }
-        if stop.is_none() {
-            if let Some(mute) = crate::group_mute::active(context, key) {
-                let cfg = context.load_config().unwrap_or_default();
-                stop = Some(mute.refusal_text(crate::parity_clock::now_ms(), &cfg));
-            }
-        }
-        let mut attempt_ms = 0;
-        if stop.is_none() {
-            match recorded.attempt(idx, None) {
-                Ok(at) => attempt_ms = at,
-                Err(error) => stop = Some(format!("发送意图未能持久记录，未发送：{error}")),
-            }
-        }
         if let Some(why) = &stop {
-            let _ = recorded.cancelled(idx, Some(why));
-            report.error.get_or_insert(why.clone());
+            report.record_cancellation(&recorded, idx, why);
             continue;
         }
+        let attempt_ms = match prepare(&recorded, idx, &mut report) {
+            Ok(at) => at,
+            Err(why) => {
+                report.record_cancellation(&recorded, idx, &why);
+                stop = Some(why);
+                continue;
+            }
+        };
         let (outcome, proof) = if literal {
             (ob.send_payload_outcome(target.action(), &OneBot::literal_payload(&target, part)), Proof::LiteralText(part))
         } else {
@@ -2482,6 +2486,35 @@ mod tests {
         std::fs::write(root.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
         (root, context)
+    }
+
+    #[test]
+    fn media_deadline_stop_during_durable_attempt_never_reaches_the_peer() {
+        for purpose in ["ack", "reply", "closed-agent"] {
+            let (root, context) = issue70_root("cancel-attempt");
+            let (ob, peer) = issue70_gateway(json!([]));
+            let stop = std::rc::Rc::new(std::cell::Cell::new(false));
+            let worker = stop.clone();
+            crate::runtime::APPEND_TEST_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |stage, bytes| {
+                    if stage == "sync" && serde_json::from_slice::<Value>(bytes).unwrap()["k"] == "attempt" {
+                        worker.set(true);
+                    }
+                    Ok(())
+                }));
+            });
+            let report = send_recorded(&context, &ob, "group:42", "chat", purpose, "one", 0,
+                &|| if stop.get() { Err("stopped".into()) } else { Ok(()) });
+            crate::runtime::APPEND_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+            let rows = crate::send_outbox::read_records(&context).unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(stop.get());
+            assert!(peer.calls().is_empty(), "{purpose} was submitted after Stop");
+            assert_eq!(report.confirmed, 0);
+            assert!(report.error.is_some() && report.guard_stopped && !report.unknown);
+            let kinds: Vec<_> = rows.iter().map(|row| row["k"].as_str().unwrap()).collect();
+            assert_eq!(kinds, ["intent", "attempt", "cancelled"]);
+        }
     }
 
     #[test]
