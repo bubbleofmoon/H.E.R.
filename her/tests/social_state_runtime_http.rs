@@ -651,7 +651,12 @@ fn social_state_routes_use_each_selected_runtime_root() {
     // No live bridge has created a request in either selected runtime.
     for (port, token) in [(port_a, token_a), (port_b, token_b)] {
         let pending = get_json(port, "/api/pending", Some(token), None, 200);
-        assert_eq!(pending, json!({"pending":[]}));
+        assert_eq!(
+            pending,
+            json!({
+                "ok": true, "pending": [], "sources": {"interactions": true, "reminders": true}
+            })
+        );
     }
 
     let console_unread_a = get_json(

@@ -6,6 +6,7 @@ import { verifyPalette } from './palette.mjs';
 
 const LIVE_POLL_PATHS = new Set([
   '/api/status',
+  '/api/socialV2/activity',
   '/api/pending',
   '/api/settings',
   '/api/socialV2/states',

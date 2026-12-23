@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConsoleProvider, useConsole } from '../stores/consoleStore';
 import { OverviewPage } from './OverviewPage';
+import { SchedulePage } from './SchedulePage';
 import { BehaviorParamsTab } from './behavior/BehaviorParamsTab';
 
 import { markSessionChanged } from '../api/client';
@@ -262,7 +263,7 @@ describe('participation mode controls', () => {
       return base(input, init);
     }));
     const mount = () => {
-      render(<ConsoleProvider><Probe /><OverviewPage /><BehaviorParamsTab /></ConsoleProvider>);
+      render(<ConsoleProvider><Probe /><QueueProbe /><OverviewPage /><BehaviorParamsTab /></ConsoleProvider>);
       const overview = () => screen.getByLabelText('管理员代理预设') as HTMLInputElement;
       const behavior = () => screen.getByLabelText('closed-agent 预设') as HTMLInputElement;
       const saveBehavior = () => screen.getByRole('button', { name: /应用运行模式|应用中/ }) as HTMLButtonElement;
@@ -307,7 +308,7 @@ describe('participation mode controls', () => {
     await act(async () => { posts[1].resolve(Response.json({ ok: true, ...state })); });
   });
 
-  it('resolves lost reply via exact readback without duplicate POST', async () => {
+  it.each(['lost', 'truncated'])('resolves a %s reply via exact readback without duplicate POST', async kind => {
     const { state, posts, mount } = installModeMock({ mode: 'closed-agent', closedAgentPreset: '' });
     const ui = mount();
     await waitFor(() => expect(ui.overviewMode).toHaveValue('closed-agent'));
@@ -317,8 +318,12 @@ describe('participation mode controls', () => {
     expect(posts[0].body).toEqual({ mode: 'closed-agent', closedAgentPreset: 'applied', expected: { mode: 'closed-agent', closedAgentPreset: '' } });
     const before = ui.reads();
     state.closedAgentPreset = 'applied';
-    await act(async () => { posts[0].reject(new TypeError('network lost')); });
+    await act(async () => {
+      if (kind === 'lost') posts[0].reject(new TypeError('network lost'));
+      else posts[0].resolve(new Response('{', { status: 200 }));
+    });
     await waitFor(() => expect(ui.reads()).toBeGreaterThan(before));
+    await screen.findByText('已重新读取并确认参与模式。');
     expect(ui.saveBehavior()).toBeDisabled();
     expect(ui.behavior()).toHaveValue('applied');
     expect(posts).toHaveLength(1);
@@ -358,6 +363,35 @@ describe('participation mode controls', () => {
     state.mode = 'chatonly';
     await act(async () => { posts[0].resolve(Response.json({ ok: true, ...state })); });
     expect(posts).toHaveLength(1);
+  });
+
+  it('uses a newer poll that overtakes verification without losing later typing', async () => {
+    const { state, posts, mount } = installModeMock({ mode: 'closed-agent', closedAgentPreset: 'before' });
+    const ui = mount();
+    await waitFor(() => expect(ui.overview()).toHaveValue('before'));
+    fireEvent.change(ui.overview(), { target: { value: 'submitted' } });
+    ui.submitOverview();
+    await waitFor(() => expect(posts).toHaveLength(1));
+    fireEvent.change(ui.overview(), { target: { value: 'keep typing' } });
+    const fetchMode = globalThis.fetch;
+    let finish!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>((input, init) => {
+      if (String(input) === '/api/status' && !finish) return new Promise<Response>(resolve => { finish = resolve; });
+      return fetchMode(input, init);
+    }));
+    state.closedAgentPreset = 'submitted';
+    await act(async () => posts[0].resolve(Response.json({ ok: true, ...state })));
+    await waitFor(() => expect(finish).toBeDefined());
+    fireEvent.click(screen.getByText('reload queue'));
+    await waitFor(() => expect(ui.behavior()).toHaveValue('submitted'));
+    await act(async () => finish(Response.json({ mode: 'mimic', closedAgentPreset: '' })));
+    await screen.findByText('参与模式已保存。');
+    expect(ui.overview()).toHaveValue('keep typing');
+    ui.submitOverview();
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts[1].body).toEqual({ mode: 'closed-agent', closedAgentPreset: 'keep typing', expected: { ...state } });
+    state.closedAgentPreset = 'keep typing';
+    await act(async () => posts[1].resolve(Response.json({ ok: true, ...state })));
   });
 
 
@@ -572,6 +606,84 @@ describe('retired participation mode repair', () => {
 describe('pending queue source health', () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  it('keeps a submitted approval disabled and settled across a stale Schedule remount', async () => {
+    let releasePost!: () => void;
+    const postGate = new Promise<void>(resolve => { releasePost = resolve; });
+    let approved = false;
+    const posts: string[] = [];
+    let scheduleReads = 0;
+    const approval = { id: 'approval:remapp-a', kind: 'reminderApproval', creator: 'her', conversation: 'group:42',
+      nextRunAt: Date.UTC(2026, 5, 1, 10, 0), repeat: '一次', action: '群内待审批提醒', status: 'pending',
+      createdAt: Date.UTC(2026, 5, 1, 8, 5), lastResult: null, actions: ['approve', 'deny'] };
+
+    installFetchMock({ active: false });
+    const base = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'POST') { posts.push(url); await postGate; return Response.json({ ok: true }); }
+      if (url === '/api/schedule/tasks') return Response.json({ ok: true, tasks: [], legacy: [] });
+      if (url === '/api/schedule') {
+        scheduleReads += 1;
+        if (scheduleReads >= 3) return new Response('refresh failed', { status: 500 });
+        return Response.json({ ok: true, entries: [approval], timeZone: { name: 'UTC', offsetSeconds: 0, label: 'UTC' } });
+      }
+      if (url.startsWith('/api/pending')) return Response.json({ ok: true, pending: approved ? [] : [CONFIRMED_PENDING], sources: ALL_SOURCES });
+      return base(input, init);
+    }));
+
+    function Harness() {
+      const [shown, setShown] = React.useState(true);
+      return <>
+        <button type="button" onClick={() => setShown(shownNow => !shownNow)}>toggle schedule</button>
+        {shown && <SchedulePage />}
+      </>;
+    }
+
+    const approveName = '批准';
+    render(<ConsoleProvider><Harness /><QueueProbe /></ConsoleProvider>);
+    fireEvent.click(await screen.findByRole('button', { name: approveName }));
+    await waitFor(() => expect(posts).toEqual(['/api/schedule/approval:remapp-a/approve']));
+
+    fireEvent.click(screen.getByRole('button', { name: 'toggle schedule' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: approveName })).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'toggle schedule' }));
+    expect(await screen.findByRole('button', { name: approveName })).toBeDisabled();
+
+    approved = true;
+    await act(async () => releasePost());
+    await waitFor(() => expect(screen.queryByRole('button', { name: approveName })).not.toBeInTheDocument());
+    await waitFor(() => expect(scheduleReads).toBe(3));
+    await waitFor(() => expect(screen.getByTestId('queue-count')).toHaveTextContent('0'));
+    expect(posts).toEqual(['/api/schedule/approval:remapp-a/approve']);
+  });
+
+  it('publishes status and clears a settled row despite unrelated stalled reads', async () => {
+    installFetchMock({ active: false });
+    const base = globalThis.fetch;
+    const held = new Promise<Response>(() => {});
+    let changed = false;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url === '/api/pending') {
+        return Response.json({ ok: true, pending: changed ? [] : [CONFIRMED_PENDING], sources: ALL_SOURCES });
+      }
+      if (changed && url === '/api/status') throw new TypeError('status unavailable');
+      if (changed && (url === '/api/releases' || url === '/api/socialV2/activity')) return held;
+      return base(input, init);
+    }));
+    render(<ConsoleProvider><Probe /><QueueProbe /></ConsoleProvider>);
+    const count = screen.getByTestId('queue-count');
+    const status = screen.getByTestId('accepted');
+    await waitFor(() => expect(count).toHaveTextContent('1'));
+    expect(status).toHaveTextContent('ready');
+    changed = true;
+    fireEvent.click(screen.getByText('reload queue'));
+    fireEvent.click(screen.getByText('reload queue'));
+    await waitFor(() => expect(count).toHaveTextContent('0'));
+    expect(status).toHaveTextContent('stale');
+  });
+
   it('publishes one verified queue and no raw errors across partial, failed and recovered reads', async () => {
     installFetchMock({ active: false });
     const base = globalThis.fetch;
@@ -755,6 +867,21 @@ describe('pending question reply drafts', () => {
     const bad = [question({ requestId: undefined }), question({ key: 'group:2', requestId: '  ' }), question({ key: 'group:3', requestId: 42 })];
     await h.answer(0, bad);
     expect(h.values()).toEqual([]);
+  });
+  it('does not suggest sending a reply when the question changes during clipboard access', async () => {
+    let finish!: () => void;
+    const writeText = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    vi.stubGlobal('navigator', Object.create(window.navigator, { clipboard: { value: { writeText } } }));
+    const h = await openQueue();
+    await h.answer(0, [question()]);
+    fireEvent.click(screen.getByRole('button', { name: '复制答复「面」' }));
+    expect(writeText).toHaveBeenCalledWith('面');
+    h.reload();
+    await h.answer(1, [question({ requestId: 'new' })]);
+    await act(async () => finish());
+    expect(screen.queryByText('已复制答复，请在 QQ 私聊中发送。')).toBeNull();
+    expect(screen.getByText('待办已变化，请勿发送刚复制的内容。')).toBeVisible();
+    expect(h.writes).toEqual([]);
   });
   it('reports clipboard success and rejection without POSTing actions', async () => {
     const writeText = vi.fn<Clipboard['writeText']>().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('denied'));

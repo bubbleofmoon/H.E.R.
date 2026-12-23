@@ -7027,18 +7027,17 @@ fn rand01() -> f64 {
 /// `POST /api/role-mode`：静默 / 活跃（只动 `mode`，`role` 原样保留）。
 fn handle_role_mode_post(context: &RuntimeContext, body: &str) -> Result<Value, (u16, String)> {
     let req = parse_role_management_body(context, body)?;
-    let expected_raw = req.get("expected");
-    let mode = match req.get("mode").and_then(Value::as_str) {
-        Some(mode @ ("active" | "silent")) => mode,
-        None if expected_raw.is_none() && req.get("mode").is_none() => "active",
-        _ => return Err((400, "静默状态无效".to_string())),
-    };
-    let expected = match expected_raw {
+    let expected = match req.get("expected") {
         None => None,
         Some(Value::String(value)) if matches!(value.as_str(), "active" | "silent") => {
             Some(value.as_str())
         }
         Some(_) => return Err((400, "原静默状态无效".to_string())),
+    };
+    let mode = match (req.get("mode").and_then(Value::as_str), expected) {
+        (Some(mode @ ("active" | "silent")), _) => mode,
+        (_, None) => "active",
+        _ => return Err((400, "静默状态无效".to_string())),
     };
     social_state::set_role_mode(context, mode, expected)
         .map_err(SocialError::into_http)?;
@@ -20951,6 +20950,11 @@ pub(super) mod tests {
             pending_list.iter().any(|item| item["requestId"] == req_approve.id && item["target"] == "group:420042"),
             "/api/pending must include pending group reminder approval: {pending}"
         );
+
+        crate::social_state::set_paused(&context, true, None).unwrap();
+        let paused = crate::closed_agent::pending_view(&context).unwrap();
+        assert_eq!(paused["pending"], pending["pending"], "temporary pause preserves pending approvals");
+        crate::social_state::set_paused(&context, false, None).unwrap();
 
         let cfg = context.load_config().unwrap();
         let mut admitted = context.clone();

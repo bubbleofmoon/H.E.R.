@@ -15,6 +15,7 @@ import {
   fetchInboundGaps,
   fetchTokenSeries24h,
   fetchTokenSummary,
+  type PendingItem,
   pendingIdentity,
   fetchTurns,
 } from '../api/run';
@@ -205,18 +206,33 @@ export const OverviewPage: React.FC = () => {
   const gateway = ready ? status?.snowluma : undefined;
   const gatewayReady = gateway?.ready === true;
 
-  const copyCommand = useCallback(async (text: string, expiresAt?: number) => {
-    if (expiresAt !== undefined && expiresAt <= Date.now()) return;
+  const currentQueue = useRef(queue);
+  useLayoutEffect(() => {
+    currentQueue.current = queue;
+    return () => { currentQueue.current = null; };
+  }, [queue]);
+
+  const copyCommand = useCallback(async (text: string, origin: PendingItem) => {
     const session = sessionRevisionNow();
+    const key = pendingIdentity(origin);
+    const current = () => currentQueue.current?.pending.some(item =>
+      pendingIdentity(item) === key && item.expiresAt === origin.expiresAt &&
+      item.status !== 'outcome-unknown' && (item.expiresAt === undefined || item.expiresAt > Date.now()));
+    if (!current()) return;
+    const reply = origin.kind === 'question';
     try {
       await navigator.clipboard.writeText(text);
-      if (session === sessionRevisionNow()) {
-        pushToast(expiresAt === undefined ? `已复制指令：${text}` : '已复制答复，请在 QQ 私聊中发送。', 'success');
-      }
     } catch {
-      if (session === sessionRevisionNow()) {
-        pushToast(expiresAt === undefined ? `请手动复制：${text}` : '无法访问剪贴板，请手动复制答复。', 'info');
+      if (session === sessionRevisionNow() && current()) {
+        pushToast(reply ? '无法访问剪贴板，请手动复制答复。' : `请手动复制：${text}`, 'info');
       }
+      return;
+    }
+    if (session !== sessionRevisionNow()) return;
+    if (!current()) {
+      pushToast('待办已变化，请勿发送刚复制的内容。', 'warn');
+    } else {
+      pushToast(reply ? '已复制答复，请在 QQ 私聊中发送。' : `已复制指令：${text}`, 'success');
     }
   }, [pushToast]);
 
@@ -483,7 +499,7 @@ export const OverviewPage: React.FC = () => {
                                       key={opt.label}
                                       size="sm"
                                       variant="secondary"
-                                      onClick={() => void copyCommand(opt.label, item.expiresAt)}
+                                      onClick={() => void copyCommand(opt.label, item)}
                                     >
                                       <Copy className="h-3 w-3" aria-hidden={true} />
                                       复制答复「{opt.label}」
@@ -524,7 +540,7 @@ export const OverviewPage: React.FC = () => {
                                   size="sm"
                                   variant="secondary"
                                   disabled={!customReply.trim()}
-                                  onClick={() => void copyCommand(customReply.trim(), item.expiresAt)}
+                                  onClick={() => void copyCommand(customReply.trim(), item)}
                                 >
                                   <Copy className="h-3 w-3" aria-hidden={true} />
                                   {isMulti ? '复制统一回复' : '复制回复'}
@@ -542,7 +558,7 @@ export const OverviewPage: React.FC = () => {
                               <Button
                                 size="sm"
                                 variant="primary"
-                                onClick={() => void copyCommand(`/approve ${item.requestId}`)}
+                                onClick={() => void copyCommand(`/approve ${item.requestId}`, item)}
                               >
                                 <Copy className="h-3 w-3" aria-hidden={true} />
                                 复制批准指令
@@ -550,7 +566,7 @@ export const OverviewPage: React.FC = () => {
                               <Button
                                 size="sm"
                                 variant="danger"
-                                onClick={() => void copyCommand(`/deny ${item.requestId}`)}
+                                onClick={() => void copyCommand(`/deny ${item.requestId}`, item)}
                               >
                                 <Copy className="h-3 w-3" aria-hidden={true} />
                                 复制拒绝指令
@@ -558,11 +574,11 @@ export const OverviewPage: React.FC = () => {
                             </>
                           ) : (
                             <>
-                              <Button size="sm" variant="primary" onClick={() => void copyCommand('通过')}>
+                              <Button size="sm" variant="primary" onClick={() => void copyCommand('通过', item)}>
                                 <Copy className="h-3 w-3" aria-hidden={true} />
                                 复制「通过」
                               </Button>
-                              <Button size="sm" variant="danger" onClick={() => void copyCommand('拒绝')}>
+                              <Button size="sm" variant="danger" onClick={() => void copyCommand('拒绝', item)}>
                                 <Copy className="h-3 w-3" aria-hidden={true} />
                                 复制「拒绝」
                               </Button>

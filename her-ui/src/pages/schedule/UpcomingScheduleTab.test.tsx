@@ -8,11 +8,16 @@ const runScheduleActionMock = vi.fn().mockResolvedValue({ ok: true });
 const openConfirmMock = vi.fn();
 const pushToastMock = vi.fn();
 const refreshAfterDecision = vi.fn().mockResolvedValue(undefined);
+const runScheduleDecision = vi.fn(async (_id: string, submit: () => Promise<unknown>) => {
+  await submit();
+  return true;
+});
 
 vi.mock('../../stores/consoleStore', () => ({
   usePageEditor: vi.fn(),
   useConsole: () => ({
     refreshAfterDecision,
+    runScheduleDecision,
     openConfirm: openConfirmMock,
     pushToast: pushToastMock,
   }),
@@ -93,7 +98,7 @@ describe('UpcomingScheduleTab HER attribution and group approvals', () => {
     if (action === 'deny') await openConfirmMock.mock.calls[0][0].onConfirm();
     expect(runScheduleActionMock).toHaveBeenCalledWith('approval:remapp-1', action, {});
     expect(refreshAfterDecision).toHaveBeenCalledTimes(1);
-    expect(onRefreshUpcoming).toHaveBeenCalledTimes(1);
-    expect(onRefreshUpcoming).toHaveBeenCalledWith('approval:remapp-1');
+    expect(runScheduleDecision).toHaveBeenCalledWith('approval:remapp-1', expect.any(Function));
+    expect(onRefreshUpcoming).not.toHaveBeenCalled();
   });
 });

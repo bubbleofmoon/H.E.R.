@@ -92,6 +92,7 @@ export const SchedulePage: React.FC = () => {
     conversations,
     refreshLiveData,
     openConfirm,
+    decisionSaving, settledDecision,
     pushToast,
     setDirtyEntry,
   } = useConsole();
@@ -205,9 +206,9 @@ export const SchedulePage: React.FC = () => {
     [dirtyDrafts, dirtySettings],
   );
 
-  const loadUpcoming = useCallback(async (settledId?: string) => {
-    // A confirmed approval must not become actionable again when the next read fails.
-    if (settledId) setEntries(previous => previous.filter(entry => entry.id !== settledId));
+  const loadUpcoming = useCallback(async () => {
+    // A confirmed decision belongs to the session even if Schedule was remounted during the POST.
+    if (settledDecision) setEntries(previous => previous.filter(entry => entry.id !== settledDecision));
     const seq = ++loadSeqRef.current;
     const readGen = getSettingsWriteGen();
     activeLoadsRef.current += 1;
@@ -226,7 +227,7 @@ export const SchedulePage: React.FC = () => {
 
       const warnings: string[] = [];
       if (schedRes.status === 'fulfilled') {
-        setEntries(schedRes.value.entries || []);
+        setEntries((schedRes.value.entries || []).filter(entry => entry.id !== settledDecision));
         setTimeZone(schedRes.value.timeZone ?? null);
       } else {
         warnings.push(`日程列表 (${formatErrorMessage(schedRes.reason, '读取失败')})`);
@@ -250,7 +251,7 @@ export const SchedulePage: React.FC = () => {
       activeLoadsRef.current = Math.max(0, activeLoadsRef.current - 1);
       if (mountedRef.current) setLoading(activeLoadsRef.current > 0);
     }
-  }, []);
+  }, [settledDecision]);
 
   const loadRuns = useCallback(
     async (opts?: { task?: string; before?: number | null; append?: boolean }) => {
@@ -854,9 +855,9 @@ export const SchedulePage: React.FC = () => {
       {tab === 'upcoming' ? (
         <UpcomingScheduleTab
           loading={loading}
-          busy={busy}
+          busy={busy || decisionSaving}
           setBusy={setBusy}
-          entries={entries}
+          entries={settledDecision ? entries.filter(entry => entry.id !== settledDecision) : entries}
           history={history}
           timeZone={timeZone}
           conversations={conversations}

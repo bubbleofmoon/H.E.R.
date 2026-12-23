@@ -138,6 +138,9 @@ interface ConsoleContextValue extends Observation {
   pendingLoading: boolean;
   pendingCount: number | null;
   refreshAfterDecision: () => Promise<void>;
+  decisionSaving: boolean;
+  settledDecision: string | null;
+  runScheduleDecision: (id: string, submit: () => Promise<unknown>) => Promise<boolean>;
   updateAvailable: string | null;
   qqLoginState: string;
   triggerQqLoginWindow: () => void;
@@ -461,7 +464,31 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setActiveTabs((prev) => ({ ...prev, [pageId]: tabId }));
   }, []);
 
+  const decisionInFlight = useRef(false);
+  const [decisionSaving, setDecisionSaving] = useState(false);
+  const [settledDecision, setSettledDecision] = useState<string | null>(null);
+  const runScheduleDecision = useCallback(async (id: string, submit: () => Promise<unknown>) => {
+    if (decisionInFlight.current || signingOutRef.current) return false;
+    const session = sessionRevisionNow();
+    decisionInFlight.current = true;
+    setDecisionSaving(true);
+    try {
+      await submit();
+      if (session !== sessionRevisionNow() || signingOutRef.current) return false;
+      setSettledDecision(id);
+      return true;
+    } finally {
+      if (session === sessionRevisionNow()) {
+        decisionInFlight.current = false;
+        setDecisionSaving(false);
+      }
+    }
+  }, []);
+
   useEffect(() => subscribeSession(() => {
+    decisionInFlight.current = false;
+    setDecisionSaving(false);
+    setSettledDecision(null);
     liveSeqRef.current++;
     pendingSeq.current++;
     setQueue(undefined);
@@ -478,42 +505,62 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (!next?.sources.reminders || !next.sources.interactions) pushToast('审批已处理，待办未能完整刷新，请刷新总览。', 'warn');
   }, [pushToast]);
 
-  const readLiveData = useCallback(async () => {
+  const latestObservation = useRef<Promise<{ status: StatusDetail | undefined; paused: boolean | null } | undefined> | null>(null);
+
+  const refreshLiveData = useCallback(async () => {
     if (signingOutRef.current) return;
     const seq = ++liveSeqRef.current;
     const session = sessionRevisionNow();
     const queueRequest = ++pendingSeq.current;
     const qqEpoch = qqEventSeqRef.current;
-    const results = await Promise.allSettled([
-      fetchStatusDetail(),
-      fetchPendingDetailed(),
-      fetchSettingsList(),
-      fetchConversationStates(),
-      fetchQqLoginState(),
-      fetchReleaseStatus(),
-    ]);
-    const [statusRes, pendingRes, settingsRes, statesRes, qqRes, releasesRes] = results;
-
-    if (seq !== liveSeqRef.current || signingOutRef.current || session !== sessionRevisionNow()) return;
-
-    let hasUnauthorized = results.some(
-      (res) =>
-        res.status === 'rejected' &&
-        res.reason instanceof ApiRequestError &&
-        res.reason.status === 401,
-    );
-    const status = statusRes.status === 'fulfilled' ? statusRes.value : undefined;
-    let paused = typeof status?.socialV2Paused === 'boolean' ? status.socialV2Paused : null;
-    if (!hasUnauthorized && paused === null) {
-      const [activity] = await Promise.allSettled([fetchSocialV2Activity()]);
-      if (seq !== liveSeqRef.current || signingOutRef.current || session !== sessionRevisionNow()) return;
-      if (activity.status === 'fulfilled') {
-        if (activity.value?.ok !== false && typeof activity.value?.paused === 'boolean') paused = activity.value.paused;
-      } else if (activity.reason instanceof ApiRequestError && activity.reason.status === 401) {
-        hasUnauthorized = true;
+    const current = () => seq === liveSeqRef.current && !signingOutRef.current && session === sessionRevisionNow();
+    const statusRead = fetchStatusDetail();
+    const pendingRead = fetchPendingDetailed();
+    // Do not leave settled questions or stale mode controls usable while another source is slow.
+    const observe = async () => {
+      const [result] = await Promise.allSettled([statusRead]);
+      if (!current()) return;
+      const status = result.status === 'fulfilled' ? result.value : undefined;
+      const paused = typeof status?.socialV2Paused === 'boolean' ? status.socialV2Paused : null;
+      if (status) {
+        setObservation({ statusDetail: status, socialPaused: paused, statusPhase: 'ready', statusAt: Date.now(), retiredMode: false });
+      } else {
+        const error = result.status === 'rejected' ? result.reason : undefined;
+        if (error instanceof ApiRequestError && error.status === 401) return;
+        const retiredMode = error instanceof ApiRequestError && error.status === 500 &&
+          error.payload.ok === false && error.payload.retiredMode === true;
+        setObservation(previous => ({
+          ...previous, retiredMode, socialPaused: null, statusPhase: previous.statusDetail ? 'stale' : 'unavailable',
+        }));
       }
-    }
-    const anyFulfilled = paused !== null || results.some((res) => res.status === 'fulfilled');
+      if (paused !== null) return { status, paused };
+      const [activity] = await Promise.allSettled([fetchSocialV2Activity()]);
+      if (!current()) return;
+      if (activity.status === 'fulfilled' && activity.value?.ok !== false && typeof activity.value?.paused === 'boolean') {
+        const verified = activity.value.paused;
+        setObservation(previous => ({ ...previous, socialPaused: verified }));
+        return { status, paused: verified };
+      }
+      return { status, paused: null };
+    };
+    const observationRead = observe();
+    latestObservation.current = observationRead;
+    const publishPending = async () => {
+      const [result] = await Promise.allSettled([pendingRead]);
+      if (current() && queueRequest === pendingSeq.current) {
+        setQueue(result.status === 'fulfilled' ? withoutExpiredQuestions(result.value) : null);
+      }
+    };
+    const pendingUpdate = publishPending();
+    const results = await Promise.allSettled([
+      statusRead, pendingRead, fetchSettingsList(), fetchConversationStates(), fetchQqLoginState(), fetchReleaseStatus(),
+    ]);
+    const [statusRes, , settingsRes, statesRes, qqRes, releasesRes] = results;
+    const [observed] = await Promise.all([observationRead, pendingUpdate]);
+    if (!current()) return;
+    const hasUnauthorized = results.some(result => result.status === 'rejected' &&
+      result.reason instanceof ApiRequestError && result.reason.status === 401);
+    const anyFulfilled = typeof observed?.paused === 'boolean' || results.some(result => result.status === 'fulfilled');
 
     if (hasUnauthorized) {
       consecutiveLiveFailuresRef.current = 0;
@@ -531,31 +578,13 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     }
 
-    let fallbackUpdate: string | null = null;
-    if (statusRes.status === 'fulfilled') {
-      const s = statusRes.value;
-      setObservation({ statusDetail: s, socialPaused: paused, statusPhase: 'ready', statusAt: Date.now(), retiredMode: false });
-      if (typeof s.updateAvailable === 'string' && s.updateAvailable) {
-        fallbackUpdate = s.updateAvailable;
-      }
-    } else {
-      const error = statusRes.reason;
-      const retiredMode = error instanceof ApiRequestError && error.status === 500 &&
-        error.payload.ok === false && error.payload.retiredMode === true;
-      setObservation(previous => ({
-        ...previous, retiredMode, socialPaused: paused, statusPhase: previous.statusDetail ? 'stale' : 'unavailable',
-      }));
-    }
-
+    const fallbackUpdate = statusRes.status === 'fulfilled' && typeof statusRes.value.updateAvailable === 'string'
+      ? statusRes.value.updateAvailable || null : null;
     if (releasesRes.status === 'fulfilled') {
       const tag = releasesRes.value.available?.tag;
       setUpdateAvailable(typeof tag === 'string' && tag ? tag : fallbackUpdate);
     } else if (statusRes.status === 'fulfilled') {
       setUpdateAvailable(fallbackUpdate);
-    }
-
-    if (queueRequest === pendingSeq.current) {
-      setQueue(pendingRes.status === 'fulfilled' ? withoutExpiredQuestions(pendingRes.value) : null);
     }
 
     const checkedSettings = settingsRes.status === 'fulfilled' && settingsRes.value.ok
@@ -597,10 +626,18 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ) {
       setQqLoginState(qqRes.value.state);
     }
-    return { status, paused };
   }, []);
 
-  const refreshLiveData = useCallback(async () => { await readLiveData(); }, [readLiveData]);
+  const readLiveData = useCallback(async () => {
+    const session = sessionRevisionNow();
+    void refreshLiveData();
+    // If another poll wins, verify the write against that newer read in this session.
+    while (!signingOutRef.current && session === sessionRevisionNow()) {
+      const request = latestObservation.current;
+      const accepted = await request;
+      if (request === latestObservation.current) return accepted;
+    }
+  }, [refreshLiveData]);
   const modeInFlight = useRef(false);
   const [modeSaving, setModeSaving] = useState(false);
   const commitMode = useCallback(async (next: ModeSelection, expected: ModeSelection | 'retired') => {
@@ -618,7 +655,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         acknowledged = matches(await saveMode(next, expected));
       } catch (error) {
         // A lost reply may follow a successful commit. Verify by reading, never replaying.
-        if (error instanceof ApiRequestError && error.status !== 408 && error.status < 500) {
+        if (error instanceof ApiRequestError && error.status >= 400 && error.status !== 408 && error.status < 500) {
           rejection = error;
         }
       }
@@ -803,9 +840,11 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   useEffect(() => {
     if (!isAuthenticated || isAuthRoute) return undefined;
+    let polling = false;
     const timer = window.setInterval(() => {
-      if (!document.hidden && !signingOutRef.current) {
-        void refreshLiveData();
+      if (!polling && !document.hidden && !signingOutRef.current) {
+        polling = true;
+        void refreshLiveData().finally(() => { polling = false; });
       }
     }, 15_000);
     const onVisibility = () => {
@@ -1267,6 +1306,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         pendingLoading: queue === undefined,
         pendingCount,
         refreshAfterDecision,
+        decisionSaving, settledDecision, runScheduleDecision,
         updateAvailable,
         qqLoginState,
         triggerQqLoginWindow,

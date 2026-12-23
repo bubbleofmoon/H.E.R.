@@ -1103,6 +1103,18 @@ impl RuntimeContext {
         self.write_data_once(crate::conversation_state::FILE, contents)
     }
 
+    /// Mode and role writers already hold social authority.
+    /// Contention on transport authority must return without sleeping.
+    pub(crate) fn write_role_once(&self, contents: &[u8]) -> Result<(), String> {
+        let _authority = self.try_authority_gate()?;
+        self.write_data_once("current-role.json", contents)
+    }
+
+    pub(crate) fn write_mode_once(&self, contents: &[u8]) -> Result<(), String> {
+        let _authority = self.try_authority_gate()?;
+        self.write_data_once("mode.json", contents)
+    }
+
     fn write_data_once(&self, file: &str, contents: &[u8]) -> Result<(), String> {
         let area = RuntimeArea::Data;
         let resolve = || self.resolve_path_detailed(area, file, PathIntent::WriteFile);

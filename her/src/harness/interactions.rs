@@ -99,7 +99,7 @@ struct Snapshot {
 
 impl Snapshot {
     fn verified_current(&self, context: &RuntimeContext) -> Result<bool, String> {
-        if self.session_id.is_empty() || self.turn.is_empty() || self.id.is_empty() {
+        if self.session_id.trim().is_empty() || self.turn.is_empty() || self.id.trim().is_empty() {
             return Err("owner interaction identity is invalid".into());
         }
         Ok(owner_verified(context, &self.key, &self.epoch)? && super::turn_is_live(context, &self.turn)?)
@@ -140,12 +140,26 @@ pub(crate) fn pending_view(context: &RuntimeContext) -> Result<Option<Value>, St
     {
         return Err("owner interaction display is invalid".into());
     }
+    if display["kind"] == "question" && !valid_question_display(&display) {
+        return Err("owner interaction display is invalid".into());
+    }
+    // The mailbox lease owns the identity, even for repeated identical questions.
+    display["requestId"] = json!(entry.id);
     if display["kind"] == "question" {
-        // The mailbox lease owns the identity, even for repeated identical questions.
-        display["requestId"] = json!(entry.id);
         display["expiresAt"] = json!(entry.expires_at);
     }
     Ok(Some(display))
+}
+
+fn valid_question_display(display: &Value) -> bool {
+    let Some(questions) = display["questions"].as_array() else { return false; };
+    !questions.is_empty()
+        && questions.iter().all(|question| {
+            question["question"].as_str().is_some_and(|text| !text.trim().is_empty())
+                && question.get("options").is_none_or(|options| {
+                    options.as_array().is_some_and(|options| options.iter().all(|option| option["label"].is_string()))
+                })
+        })
 }
 
 struct Pending {
@@ -662,6 +676,47 @@ mod tests {
         let recovered = read().unwrap();
         assert_eq!(recovered["sources"], healthy["sources"]);
         assert_eq!(recovered["pending"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn corrupted_question_display_disables_only_interaction_source() {
+        let fixture = Fixture::new();
+        let (_owner, _lease, _reply) = fixture.publish(false).await;
+        let snapshot_path = fixture.root.join("data").join(SNAPSHOT);
+        let read = || crate::closed_agent::pending_view(&fixture.mailbox.context).unwrap();
+        let healthy = read();
+        assert_eq!(healthy["sources"], json!({"interactions": true, "reminders": true}));
+        let mut stored: Value =
+            serde_json::from_str(&fs::read_to_string(&snapshot_path).unwrap()).unwrap();
+
+        let schedule = json!({
+            "version": 1, "pendingApprovals": [{
+                "kind": "create", "id": "remapp-only", "conversation": "group:77",
+                "text": "reminder", "at": 123456, "createdAt": 100,
+            }],
+        });
+        fs::write(fixture.root.join("data/schedule.json"), schedule.to_string()).unwrap();
+        for invalid in [
+            json!([]),
+            json!([{"question": ""}]),
+            json!([{"question": "Q", "options": null}]),
+            json!([{"question": "Q", "options": [{"label": 1}]}]),
+        ] {
+            stored["display"]["questions"] = invalid;
+            fs::write(&snapshot_path, stored.to_string()).unwrap();
+            let degraded = read();
+            assert_eq!(degraded["sources"], json!({"interactions": false, "reminders": true}));
+            assert_eq!(degraded["pending"].as_array().unwrap().len(), 1);
+            assert_eq!(degraded["pending"][0]["requestId"], "remapp-only");
+        }
+        stored["display"] = json!({
+            "kind": "approval", "key": OWNER_KEY, "sessionId": "session-fixture",
+            "requestId": "wrong-request", "toolName": "owner_tool",
+        });
+        fs::write(&snapshot_path, stored.to_string()).unwrap();
+        let next = read();
+        assert_eq!(next["pending"][0]["kind"], "approval");
+        assert_eq!(next["pending"][0]["requestId"], REQUEST);
     }
 
     #[tokio::test]

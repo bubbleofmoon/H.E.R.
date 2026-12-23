@@ -2338,7 +2338,7 @@ mod tests {
         crate::social_state::write_role_state(&context, None, "silent").unwrap();
         let out = say_voice(&context, &cfg, &say_req("group:9100", token, "hello"), Some(&synth), &delivery);
         assert_eq!(out.status, 403);
-        crate::social_state::write_role_state(&context, None, "normal").unwrap();
+        crate::social_state::write_role_state(&context, None, "active").unwrap();
 
         // Active group mute -> 403, zero fallback, zero OneBot calls
         crate::group_mute::record(

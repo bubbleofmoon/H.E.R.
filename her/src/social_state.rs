@@ -1063,6 +1063,13 @@ fn set_mode_isolated_locked(
     if changed {
         revision = crate::turn_ledger::mint_id("mode-");
     }
+    let next = json!({
+        "mode": mode,
+        "closedAgentPreset": preset_str,
+        "revision": revision,
+    });
+    let contents = serde_json::to_vec_pretty(&next)
+        .map_err(|e| SocialError::Storage(format!("序列化失败：{e}")))?;
     let cfg = context
         .load_config()
         .map_err(|e| SocialError::Unavailable(e.to_string()))?;
@@ -1125,21 +1132,7 @@ fn set_mode_isolated_locked(
         }
         return Err(err);
     }
-    let next = json!({
-        "mode": mode,
-        "closedAgentPreset": preset_str,
-        "revision": revision,
-    });
-    if context
-        .write_atomic(
-            RuntimeArea::Data,
-            "mode.json",
-            serde_json::to_string_pretty(&next)
-                .unwrap_or_default()
-                .as_bytes(),
-        )
-        .is_err()
-    {
+    if context.write_mode_once(&contents).is_err() {
         let mut msg = "runtime mode is unavailable".to_string();
         if let Some(sync) = &affinity_sync {
             if let Err(rb_err) = sync.rollback_revoking() {
@@ -1192,15 +1185,12 @@ fn default_role_state() -> Value {
     json!({ "role": null, "mode": "active" })
 }
 
-pub(crate) fn role_state(context: &RuntimeContext) -> Result<Value, SocialError> {
-    let Some(text) = context
-        .read_optional_text(RuntimeArea::Data, "current-role.json")
-        .map_err(|_| SocialError::Unavailable("runtime role state is unavailable".to_string()))?
-    else {
+fn parse_role_state(text: Option<&str>) -> Result<Value, SocialError> {
+    let Some(text) = text else {
         return Ok(default_role_state());
     };
     let invalid = || SocialError::Unavailable("runtime role state is invalid".to_string());
-    let state: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
+    let state: Value = serde_json::from_str(text).map_err(|_| invalid())?;
     if !matches!(
         state.get("mode").and_then(Value::as_str),
         Some("active" | "silent")
@@ -1211,13 +1201,32 @@ pub(crate) fn role_state(context: &RuntimeContext) -> Result<Value, SocialError>
     Ok(state)
 }
 
+pub(crate) fn role_state(context: &RuntimeContext) -> Result<Value, SocialError> {
+    let text = context
+        .read_optional_text(RuntimeArea::Data, "current-role.json")
+        .map_err(|_| SocialError::Unavailable("runtime role state is unavailable".to_string()))?;
+    parse_role_state(text.as_deref())
+}
+
+fn role_state_once(context: &RuntimeContext) -> Result<Value, SocialError> {
+    let text = context
+        .read_optional_text_for_wait(
+            RuntimeArea::Data,
+            "current-role.json",
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        )
+        .map_err(|_| SocialError::Unavailable("runtime role state is unavailable".to_string()))?;
+    parse_role_state(text.as_deref())
+}
+
 pub(crate) fn set_role_mode(
     context: &RuntimeContext,
     mode: &str,
     expected: Option<&str>,
 ) -> Result<(), SocialError> {
     let _gate = acquire_gate(context)?;
-    let state = role_state(context)?;
+    let state = role_state_once(context)?;
     let current = state.get("mode").and_then(Value::as_str);
     if expected.is_some_and(|prior| Some(prior) != current) {
         return Err(SocialError::Conflict(
@@ -1233,6 +1242,9 @@ pub(crate) fn set_paused(
     paused: bool,
     expected: Option<bool>,
 ) -> Result<(), SocialError> {
+    // Mode switches also reconcile reminders. Keep their outer lock through
+    // that work, but release the social writer before opening the schedule.
+    let _interaction = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
     ConversationState::for_runtime(context)
         .update_document(|doc| {
             let current = doc.verified_pause()?;
@@ -1265,9 +1277,7 @@ pub(crate) fn write_role_state(
     let value = json!({ "role": role, "mode": role_mode });
     let text = serde_json::to_string_pretty(&value)
         .map_err(|e| SocialError::Storage(format!("序列化失败：{e}")))?;
-    context
-        .write_atomic(RuntimeArea::Data, "current-role.json", text.as_bytes())
-        .map_err(SocialError::Storage)
+    context.write_role_once(text.as_bytes()).map_err(SocialError::Unavailable)
 }
 
 /// Silent mode blocks every non-owner send (`shouldBlockSilentReply`).
@@ -4366,6 +4376,35 @@ mod tests {
         ));
         set_paused(&context, false, Some(true)).unwrap();
         assert_eq!(role_state(&context).unwrap()["mode"], "silent");
+    }
+
+    #[test]
+    fn pause_serializes_with_mode_until_reminder_maintenance_finishes() {
+        let root = TestDir::new("participation-schedule");
+        let context = test_context(&root, json!({}));
+        // The store skips locking entirely when the schedule file is absent.
+        std::fs::write(root.0.join("data/schedule.json"), r#"{"version":1,"items":[]}"#).unwrap();
+        let schedule = context.open_locked_file(RuntimeArea::Data, "locks/schedule.lock").unwrap();
+        std::thread::scope(|threads| {
+            let writer = threads.spawn(|| set_paused(&context, true, Some(false)));
+            let path = root.0.join("data/social-v2.json");
+            let published = loop {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+                    if doc["paused"] == true {
+                        break true;
+                    }
+                }
+                if writer.is_finished() {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            let locked = crate::closed_agent::try_lock(&context).unwrap().is_none();
+            drop(schedule);
+            writer.join().unwrap().unwrap();
+            assert!(published && locked, "another mode writer could overtake the paused flag");
+        });
     }
 
     #[test]
