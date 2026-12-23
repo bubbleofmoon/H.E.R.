@@ -396,6 +396,8 @@ impl RenderedProjection {
 /// Reserved2 keeps the current wake's full form available if replay loses its base briefing.
 #[derive(Default)]
 pub(crate) struct TurnDelivery {
+    /// An attachment turn can stop during synchronous admission, before its task exists.
+    pub media_cancel: Option<watch::Sender<bool>>,
     /// Original journal grant. A delayed dispatch cannot re-authorize a denied reply.
     pub inbound_learning_revision: Option<i64>,
     pub recorder: Option<crate::turn_ledger::Recorder>,
@@ -1654,8 +1656,15 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.cancel();
+        if matches!(*self.status.borrow(), Status::Running) {
+            self.cancel();
+        }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_STORE_ADMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 pub struct Harness {
@@ -1801,6 +1810,10 @@ impl Harness {
         let mut history = self.store.admit_with_briefing(
             &request, &mut user, delivery.briefing.clone(), Some(&delivery),
         )?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_STORE_ADMIT.take() {
+            hook();
+        }
         let instruction = request.tools.instruction();
         let memory_store = delivery
             .memory_store
@@ -1810,7 +1823,13 @@ impl Harness {
         filter_replay_material(&self.context, &request, &memory_store, &mut history);
         let store = self.store.clone();
         let (status_tx, status) = watch::channel(Status::Running);
-        let (cancel, cancelled) = watch::channel(false);
+        let (cancel, cancelled) = match delivery.media_cancel.take() {
+            Some(cancel) => {
+                let receiver = cancel.subscribe();
+                (cancel, receiver)
+            }
+            None => watch::channel(false),
+        };
         let client = self.client.clone();
         let context = self.context.clone();
         let sent = Arc::new(AtomicBool::new(false));
@@ -1964,7 +1983,7 @@ async fn settle_turn<T>(
 ) -> (Result<T, Failure>, Option<Status>) {
     tokio::pin!(execution);
     let interrupted = tokio::select! { biased;
-        _ = cancelled.changed() => Status::Cancelled,
+        _ = async { cancelled.wait_for(|stop| *stop).await.is_ok() } => Status::Cancelled,
         _ = async {
             match deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,

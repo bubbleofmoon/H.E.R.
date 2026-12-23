@@ -160,10 +160,8 @@ where
     }
 }
 
-#[cfg(test)]
 pub(crate) struct FnBoundedResolver<F>(pub F);
 
-#[cfg(test)]
 impl<F> DnsResolver for FnBoundedResolver<F>
 where
     F: Fn(&str, u16, Duration) -> Result<Vec<IpAddr>, String>,
@@ -363,6 +361,29 @@ fn resolve_with_timeout(
     }
 }
 
+// Incoming image resolution already owns a bounded blocking worker. The caller
+// races its deadline independently. An OS lookup that cannot be cancelled must
+// keep this slot until it returns, even when its answer is too late to use.
+pub(crate) fn media_lookup_within(
+    host: &str,
+    max_wait: Duration,
+    lookup: impl FnOnce() -> Result<Vec<IpAddr>, String>,
+) -> Result<Vec<IpAddr>, String> {
+    let wait = max_wait.min(DNS_TIMEOUT);
+    let start = Instant::now();
+    if !wait.is_zero() {
+        let result = lookup();
+        if start.elapsed() < wait {
+            return result;
+        }
+    }
+    Err(format!("操作超时({}ms)：DNS 解析 {host}", wait.as_millis()))
+}
+
+pub(crate) fn resolve_media(host: &str, port: u16, wait: Duration) -> Result<Vec<IpAddr>, String> {
+    media_lookup_within(host, wait, || system_lookup(host, port))
+}
+
 pub(crate) fn system_resolve(host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
     system_resolve_within(host, port, DNS_TIMEOUT)
 }
@@ -375,19 +396,21 @@ pub(crate) fn system_resolve_within(
     if max_wait.is_zero() {
         return Err(format!("操作超时(0ms)：DNS 解析 {host}"));
     }
+    let lookup_host = host.to_string();
+    resolve_with_timeout(host, max_wait, move || system_lookup(&lookup_host, port))
+}
+
+fn system_lookup(host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
     if block_public_hosts() && !is_loopback_host_str(&normalize_host(host)) {
         if fake_curl_program().is_some() {
             return Ok(vec![IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1))]);
         }
         return Err(format!("public host blocked in tests: {host}"));
     }
-    let lookup_host = host.to_string();
-    resolve_with_timeout(host, max_wait, move || {
-        (lookup_host.as_str(), port)
-            .to_socket_addrs()
-            .map(|addrs| addrs.map(|a| a.ip()).collect::<Vec<_>>())
-            .map_err(|e| e.to_string())
-    })
+    (host, port)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|a| a.ip()).collect())
+        .map_err(|e| e.to_string())
 }
 
 fn normalize_host(hostname: &str) -> String {

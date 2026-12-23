@@ -40,7 +40,7 @@ pub(crate) async fn model_parts(
         cancel,
         |extra| match (extra, paired) {
             (false, _) => admit_source(),
-            (true, true) => borrow_source(&super::SOURCE_GATE),
+            (true, true) => super::source_slot(&super::SOURCE_GATE, true),
             (true, false) => None,
         },
         move |index, item, budget| {
@@ -53,12 +53,6 @@ pub(crate) async fn model_parts(
         eprintln!("[media-fixture] prep_us={}", started.elapsed().as_micros());
     }
     result
-}
-
-// Reserve an extra slot only if a foreground slot can be returned immediately.
-// This uses the same gate as the console and every other conversation.
-fn borrow_source(gate: &tokio::sync::Semaphore) -> Option<tokio::sync::SemaphorePermit<'_>> {
-    gate.try_acquire_many(2).ok()?.split(1)
 }
 
 fn stopped(cancel: &watch::Receiver<bool>) -> bool {
@@ -299,13 +293,7 @@ mod tests {
     async fn borrowed_workers_preserve_foreground_admission_until_they_really_exit() {
         // Same capacity and admission rules, isolated from unrelated parallel tests.
         static GATE: Semaphore = Semaphore::const_new(4);
-        let admit = |extra| {
-            if extra {
-                borrow_source(&GATE)
-            } else {
-                GATE.try_acquire().ok()
-            }
-        };
+        let admit = |extra| super::super::source_slot(&GATE, extra);
         let (cancel, rx) = watch::channel(false);
         let (began, mut started) = tokio::sync::mpsc::unbounded_channel();
         let (first, wait_first) = mpsc::channel();
@@ -351,8 +339,8 @@ mod tests {
             rx,
             admit,
             |i, item, _| {
-                let _last = GATE.try_acquire().unwrap();
-                assert!(GATE.try_acquire().is_err());
+                let _last = super::super::source_slot(&GATE, false).unwrap();
+                assert!(super::super::source_slot(&GATE, false).is_none());
                 image(item, if i == 0 { 70 } else { usize::MAX })
             },
         )
@@ -378,25 +366,200 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_lookup_keeps_all_four_permits_until_physical_dns_release() {
+        static SLOTS: Semaphore = Semaphore::const_new(4);
+        let (began, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let latch = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let alternates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (_live, rx) = watch::channel(false);
+        let mut turns = Vec::new();
+        for _ in 0..2 {
+            let (latch, began, alternates) = (latch.clone(), began.clone(), alternates.clone());
+            turns.push(tokio::spawn(prepare(
+                items().into_iter().take(2).collect(),
+                LIMITS,
+                Instant::now() + Duration::from_secs(2),
+                rx.clone(),
+                |_| SLOTS.try_acquire().ok(),
+                move |_, item, budget| {
+                    let (hold, began) = (latch.clone(), began.clone());
+                    let result = crate::guarded_fetch::media_lookup_within(
+                        "held.example.test",
+                        Duration::from_millis(100),
+                        move || {
+                            began.send(()).unwrap();
+                            let lock = hold.0.lock().unwrap();
+                            let (_released, timeout) = hold
+                                .1
+                                .wait_timeout_while(lock, Duration::from_secs(10), |released| {
+                                    !*released
+                                })
+                                .unwrap();
+                            assert!(!timeout.timed_out());
+                            Ok(Vec::new())
+                        },
+                    );
+                    assert!(result.is_err());
+                    if budget.check().is_ok() {
+                        alternates.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    item.failure("fetch_timeout")
+                },
+            )));
+        }
+        for _ in 0..4 {
+            tokio::time::timeout(Duration::from_secs(3), observed.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        for turn in turns {
+            let parts = tokio::time::timeout(Duration::from_secs(4), turn)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(parts.len(), 2);
+        }
+        let free = SLOTS.available_permits();
+        *latch.0.lock().unwrap() = true;
+        latch.1.notify_all();
+        let _all = tokio::time::timeout(Duration::from_secs(2), SLOTS.acquire_many(4))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(free, 0);
+        assert_eq!(alternates.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn expired_or_busy_sources_preserve_positions_without_starting_io() {
-        for end in [Instant::now(), Instant::now() + Duration::from_secs(30)] {
+        for (end, expected) in [
+            (Instant::now(), 0),
+            (Instant::now() + Duration::from_secs(30), LIMITS.count),
+        ] {
+            let calls = std::cell::Cell::new(0);
             let (_control, rx) = watch::channel(false);
             let parts = prepare(
                 items(),
                 LIMITS,
                 end,
                 rx,
-                |_| None::<()>,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    None::<()>
+                },
                 |_, _, _| panic!("unadmitted work started"),
             )
             .await
             .unwrap();
+            assert_eq!(calls.get(), expected);
             assert_eq!(parts.len(), 6);
             assert_eq!(parts[0]["text"], "[图片1]（图片获取失败）");
             assert_eq!(parts[1]["text"], "[图片2]（表情获取失败）");
             assert_eq!(parts[2]["text"], "[表情3][表情#3]");
             assert_eq!(parts[5]["text"], "[图片6]（超过单条上限 5，已跳过）");
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiters_keep_source_slots_and_skip_the_real_decoder() {
+        use crate::media_normalize::{normalize_while, NormalizeError};
+        static SLOTS: Semaphore = Semaphore::const_new(4);
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(16, 16)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let limits = Limits {
+            bytes: png.len(),
+            ..LIMITS
+        };
+        let bound = Duration::from_secs(5);
+        let (entered, held) = tokio::sync::oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        let gate = tokio::task::spawn_blocking(move || {
+            normalize_while(&[], 256, || {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(15)).unwrap();
+                false
+            })
+        });
+        tokio::time::timeout(bound, held).await.unwrap().unwrap();
+
+        let (ready, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+        let (observed, mut decoded) = tokio::sync::mpsc::unbounded_channel();
+        let run = |count, rx| {
+            let (source, ready, observed) = (png.clone(), ready.clone(), observed.clone());
+            tokio::spawn(prepare(
+                items().into_iter().take(count).collect(),
+                limits,
+                Instant::now() + Duration::from_secs(30),
+                rx,
+                |extra| super::super::source_slot(&SLOTS, extra),
+                move |_, item, budget| {
+                    let raw = source.clone();
+                    ready.send(raw.len()).unwrap();
+                    match normalize_while(&raw, limits.pixels, || budget.check().is_ok()) {
+                        Ok(img) => {
+                            observed.send((count, true)).unwrap();
+                            Prepared {
+                                entries: item.success_entries(&img, ""),
+                                raw: raw.len(),
+                            }
+                        }
+                        Err(NormalizeError::Stopped) => {
+                            observed.send((count, false)).unwrap();
+                            item.failure("preparation_stopped")
+                        }
+                        Err(e) => panic!("unexpected decoder result {e:?}"),
+                    }
+                },
+            ))
+        };
+        let (cancel, bg_rx) = watch::channel(false);
+        let (_live, fg_rx) = watch::channel(false);
+        let background = run(2, bg_rx);
+        for _ in 0..2 {
+            assert_eq!(
+                tokio::time::timeout(bound, waiting.recv()).await.unwrap(),
+                Some(png.len())
+            );
+        }
+        let foreground = run(1, fg_rx);
+        assert_eq!(
+            tokio::time::timeout(bound, waiting.recv()).await.unwrap(),
+            Some(png.len())
+        );
+        assert_eq!(SLOTS.available_permits(), 1);
+        cancel.send(true).unwrap();
+        assert!(tokio::time::timeout(bound, background)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        assert_eq!(SLOTS.available_permits(), 1);
+        assert!(decoded.try_recv().is_err());
+        assert!(!foreground.is_finished());
+        release.send(()).unwrap();
+        assert_eq!(gate.await.unwrap().unwrap_err(), NormalizeError::Stopped);
+        let output = tokio::time::timeout(bound, foreground)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(output[1]["data"].as_str().is_some_and(|b| !b.is_empty()));
+        let _all = tokio::time::timeout(bound, SLOTS.acquire_many(4))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut outcomes = Vec::new();
+        while let Ok(outcome) = decoded.try_recv() {
+            outcomes.push(outcome);
+        }
+        outcomes.sort_unstable();
+        assert_eq!(outcomes, [(1, true), (2, false), (2, false)]);
+        println!("held source bytes {}", png.len() * 3);
     }
 
     #[tokio::test]

@@ -1225,7 +1225,7 @@ pub(crate) fn ensure_or_rotate(
     key: &str,
     rotate: bool,
 ) -> Result<String, SocialError> {
-    ensure_or_rotate_admitted(context, key, rotate, None)
+    ensure_or_rotate_admitted(context, key, rotate, None, None)
 }
 
 /// Ensure or rotate `key`'s agent token atomically under `locks/social-v2.lock`. When `admission`
@@ -1236,23 +1236,32 @@ pub(crate) fn ensure_or_rotate_admitted(
     key: &str,
     rotate: bool,
     admission: Option<&Admission>,
+    expected_token: Option<&Option<String>>,
 ) -> Result<String, SocialError> {
-    let Some(adm) = admission else {
+    if admission.is_none() && expected_token.is_none() {
         return ensure_or_rotate_agent_token(context, key, rotate).map_err(SocialError::Storage);
-    };
+    }
     ConversationState::for_runtime(context)
         .update_document(|doc| {
-            let current_mode = mode_stamp_now(context).map_err(|e| (503, e.to_string()))?;
-            if current_mode != adm.mode {
-                return Err((409, "模式已切换".to_string()));
+            if let Some(adm) = admission {
+                let current_mode = mode_stamp_now(context).map_err(|e| (503, e.to_string()))?;
+                if current_mode != adm.mode {
+                    return Err((409, "模式已切换".to_string()));
+                }
+                if doc.reset_epoch().as_str().unwrap_or("") != adm.reset_epoch {
+                    return Err((409, "会话已全局重置".to_string()));
+                }
+                let reset_count = crate::turn_ledger::try_reset_count(context, key)
+                    .map_err(|e| (503, e))? as u64;
+                if reset_count != adm.reset_count {
+                    return Err((409, "会话已被重置或授权变更".to_string()));
+                }
             }
-            if doc.reset_epoch().as_str().unwrap_or("") != adm.reset_epoch {
-                return Err((409, "会话已全局重置".to_string()));
-            }
-            let reset_count = crate::turn_ledger::try_reset_count(context, key)
-                .map_err(|e| (503, e))? as u64;
-            if reset_count != adm.reset_count {
-                return Err((409, "会话已被重置或授权变更".to_string()));
+            if let Some(expected) = expected_token {
+                let current = doc.conversation(key).and_then(|c| c.token().map(str::to_owned));
+                if current != *expected {
+                    return Err((409, "会话已被替换".to_string()));
+                }
             }
             let mut conv = doc.conversation_or_new_default(context, key)?;
             let token = if rotate {
@@ -6198,7 +6207,7 @@ mod tests {
             reset_epoch: "stale-epoch".to_string(),
             ..post_adm.clone()
         };
-        let rejected = ensure_or_rotate_admitted(&context, "group:99", false, Some(&stale_adm));
+        let rejected = ensure_or_rotate_admitted(&context, "group:99", false, Some(&stale_adm), None);
         assert!(matches!(rejected, Err(SocialError::Conflict(_))), "{rejected:?}");
         assert!(
             ConversationState::for_runtime(&context)

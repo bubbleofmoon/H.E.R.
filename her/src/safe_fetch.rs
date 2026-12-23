@@ -101,10 +101,14 @@ pub(crate) fn fetch_image_until(
         #[cfg(test)]
         false,
     );
+    let incoming = crate::guarded_fetch::FnBoundedResolver(crate::guarded_fetch::resolve_media);
     let out = crate::guarded_fetch::fetch_bytes_with_clock(
         raw_url,
         &options,
-        &SystemDnsResolver,
+        match deadline {
+            Some(_) => &incoming,
+            None => &SystemDnsResolver,
+        },
         &CurlTransfer,
         &crate::guarded_fetch::SystemClock,
         cancelled,

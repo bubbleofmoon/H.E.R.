@@ -39,8 +39,22 @@ impl Budget<'_> {
 // source bytes: four permits cap decoded source buffers at 4 * 20 MiB/process.
 static SOURCE_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
+fn source_slot(
+    gate: &tokio::sync::Semaphore,
+    extra: bool,
+) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    // Serialize admission only. No worker holds this lock during I/O. Releases
+    // can only increase the count between this check and acquiring one slot.
+    static ADMISSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ADMISSION.lock().unwrap_or_else(|p| p.into_inner());
+    if extra && gate.available_permits() < 2 {
+        return None;
+    }
+    gate.try_acquire().ok()
+}
+
 pub fn admit_source() -> Option<tokio::sync::SemaphorePermit<'static>> {
-    SOURCE_GATE.try_acquire().ok()
+    source_slot(&SOURCE_GATE, false)
 }
 
 fn read_image_path_diagnosed(
