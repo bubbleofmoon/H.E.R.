@@ -1842,7 +1842,7 @@ impl Hub {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum JobCheck {
+pub(crate) enum JobCheck {
     Valid,
     Stale(&'static str),
     Defer(&'static str),
@@ -2025,27 +2025,11 @@ async fn worker_with_defer_counter(
         let before_turn: crate::turn_engine::ChatCheck = std::sync::Arc::new(move || {
             let cfg = match check_context.load_config() {
                 Ok(cfg) => cfg,
-                Err(_) => {
-                    return Some(format!(
-                        "{}读取配置失败，稍后重试",
-                        crate::turn_engine::ADMISSION_DEFERRED_PREFIX
-                    ))
-                }
+                Err(_) => return JobCheck::Defer("读取配置失败，稍后重试"),
             };
             match stale_job(&check_context, &cfg, &check_key, &epoch) {
-                JobCheck::Valid => None,
-                JobCheck::Stale(reason) => Some(
-                    if reason.is_empty() {
-                        "模式或权限已变化，丢弃排队的指令"
-                    } else {
-                        reason
-                    }
-                    .to_string(),
-                ),
-                JobCheck::Defer(reason) => Some(format!(
-                    "{}{reason}",
-                    crate::turn_engine::ADMISSION_DEFERRED_PREFIX
-                )),
+                JobCheck::Stale("") => JobCheck::Stale("模式或权限已变化，丢弃排队的指令"),
+                check => check,
             }
         });
         let outcome = engine
@@ -2122,10 +2106,7 @@ async fn worker_with_defer_counter(
                 }
                 // Model errors, refusals and confirmed interaction closures already told the owner.
                 if let FailureAttribution::BridgeFailure { message } = &attribution {
-                    if !owner_interaction_closed
-                        && !message.contains(" 被拒：")
-                        && !crate::pipeline::is_cancellation_error(message)
-                    {
+                    if !owner_interaction_closed {
                         crate::admin_alert::notify_notice(
                             &context,
                             &cfg,
@@ -4442,6 +4423,71 @@ mod tests {
         drop(hub);
         drop(journal);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn delayed_admission_revoked_during_held_image_settles_without_send() {
+        for mode in ["chat", "closed-agent", "mimic"] {
+            let model = t249_start_fake_model();
+            let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (root, _, journal) = t249_setup_runtime("delayed-admission", mode, json!({}), &model.url);
+            std::fs::write(root.join("dependencies.json"), json!({
+                "model": model.url,
+                "onebot": format!("http://{}", gateway.local_addr().unwrap()),
+            }).to_string()).unwrap();
+            let context = RuntimeContext::from_root(&root).unwrap();
+            let cfg = context.load_config().unwrap();
+            let stamp = crate::social_state::mode_stamp(&context).unwrap();
+            let closed = mode == "closed-agent";
+            let (key, event, owner) = if closed {
+                ("private:8808", "private:8808|message:held", true)
+            } else {
+                ("group:420042", "group:420042|message:held", false)
+            };
+            crate::social_state::ensure_or_rotate(&context, key, false).unwrap();
+            journal.record_received(event.into(), key.into(), "{}".into(), now_ms()).await.unwrap();
+            let job = Job {
+                prompt: "inspect one image".into(),
+                media: vec![json!({"file":"held.gif"})],
+                ack: None, inbound: vec![event.into()], owner, resets: Some(0),
+                mode_stamp: stamp.clone(), admission: None, admission_retries: 0,
+                control: None, pending: None,
+            };
+            let workers = Workers::default();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let running = tokio::spawn(worker(context.clone(), journal.clone(), key.into(), rx, None));
+            workers.0.lock().unwrap().senders.insert(key.into(), tx);
+            let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap().with_workers(workers.clone());
+            hub.dispatch(key, job);
+            let peer = tokio::time::timeout(Duration::from_secs(5), gateway.accept()).await.unwrap().unwrap();
+            let mut changed = cfg.clone();
+            if closed {
+                changed["ownerQQ"] = json!(9999);
+            } else {
+                changed["allow"]["groups"] = json!([420043]);
+            }
+            std::fs::write(root.join("config/config.json"), changed.to_string()).unwrap();
+            let handled = tokio::time::timeout(Duration::from_secs(10), async {
+                while journal.run(|j| j.stage_of(event)).await.unwrap().as_deref() != Some("handled") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            tokio::select! {
+                biased;
+                _ = gateway.accept() => panic!("unexpected gateway send after {mode} access loss"),
+                result = handled => result.unwrap(),
+            }
+            assert_eq!(model.prompts.lock().unwrap().len(), 0, "provider called after {mode} access loss");
+            assert!(crate::turn_ledger::read_turns(&context).unwrap().is_empty());
+            assert!(!root.join("data/logs/model-refusals.jsonl").exists());
+            drop(peer);
+            drop(hub);
+            drop(workers);
+            tokio::time::timeout(Duration::from_secs(5), running).await.unwrap().unwrap();
+            journal.drain().await;
+            drop(journal);
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[tokio::test]
