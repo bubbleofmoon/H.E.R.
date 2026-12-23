@@ -195,7 +195,7 @@ mod tests {
         let pid = created["id"].as_str().unwrap().to_string();
         crate::persona::approve(&context, &serde_json::json!({"id": pid, "version": 1}), open).unwrap();
         crate::persona::update(&context, &serde_json::json!({"id": pid, "notes": "自动笔记。"}), open).unwrap();
-        crate::evolution_store::mutate_persona_suggestions(&context, |tx| {
+        crate::persona_suggestions::mutate_persona_suggestions(&context, |tx| {
             crate::evolution_store::insert_new_suggestion_tx(
                 tx,
                 serde_json::json!({

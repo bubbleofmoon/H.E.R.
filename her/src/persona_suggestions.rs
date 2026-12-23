@@ -4,8 +4,6 @@
 
 mod automatic;
 pub(crate) use automatic::recover_automatic;
-#[cfg(test)]
-use crate::evolution_store::mutate_persona_suggestions;
 mod manual;
 mod undo;
 
@@ -13,11 +11,11 @@ use crate::conversation_state::ConversationState;
 use crate::evolution_store::{
     clear_persona_auto_paused_tx, find_persona_suggestion, insert_ledger_entry_in_tx,
     insert_new_suggestion_tx, is_persona_auto_paused_tx, load_persona_suggestions_doc,
-    load_suggestion_tx, mutate_suggestion_queue, save_suggestion_tx,
+    load_suggestion_tx, prune_suggestions_in_tx, ManualDecisions, save_suggestion_tx,
     set_persona_auto_paused_tx, weekly_auto_applied_count_tx,
 };
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Transaction};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -29,6 +27,31 @@ const MONTHLY_DRIFT_CAP: f64 = 0.15;
 const CHECKER_TIMEOUT: Duration = Duration::from_secs(60);
 
 type Failure = (u16, String);
+
+/// Prepare the database before taking any application lock. Only a pinned
+/// library can distinguish a live Undo from a deleted or superseded Persona.
+fn mutate_suggestion_queue<T>(
+    context: &RuntimeContext,
+    authority: crate::persona::Authority<'_>,
+    change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let mut store = ManualDecisions::prepare_queue(context)?;
+    crate::persona::with_library_writer(context, authority, |writer| {
+        store.commit(|tx| {
+            let result = change(tx)?;
+            prune_suggestions_in_tx(tx, Some(&writer.doc))?;
+            Ok(result)
+        })
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn mutate_persona_suggestions<T>(
+    context: &RuntimeContext,
+    f: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    mutate_suggestion_queue(context, &crate::persona::no_authority, f)
+}
 
 fn fail(status: u16, message: &str) -> Failure {
     (status, message.to_string())

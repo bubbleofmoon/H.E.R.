@@ -1331,7 +1331,9 @@ fn activation_proof<'a>(
     }
     let predecessor = approved_version(entry, previous, "previous version is missing, unapproved or damaged")?;
     let name = predecessor["name"].as_str().ok_or_else(|| fail(409, "previous name is unavailable"))?;
-    let proof = crate::console::sha256_hex(&json!([entry["id"], application, target, predecessor]).to_string());
+    use sha2::{Digest, Sha256};
+    let identity = json!([entry["id"], application, target, predecessor]);
+    let proof = format!("{:x}", Sha256::digest(identity.to_string()));
     Ok((proof, name))
 }
 

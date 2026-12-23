@@ -17,6 +17,15 @@ pub(super) fn repeatable_read(name: &str) -> bool {
         super::reminders::LIST)
 }
 
+// Providers may reuse a call ID on the next turn within the same conversation generation.
+fn persona_edit_request_key(
+    generation: &str, conversation: &str, turn: &str, call: &str, args: &Value,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let identity = json!([generation, conversation, turn, call, args]);
+    format!("{:x}", Sha256::digest(identity.to_string()))
+}
+
 pub(crate) fn persona_suggest_edit_definition() -> Value {
     json!({
         "name": PERSONA_SUGGEST_EDIT,
@@ -448,8 +457,13 @@ impl Tools {
         Ok(args)
     }
 
-    /// Recheck after scheduling the blocking worker; QQ effects also reauthorize in the console.
+    #[cfg(test)]
     pub(super) fn dispatch(&self, call: &ToolCall, args: &Value) -> Value {
+        self.dispatch_for_turn("fixture-turn", call, args)
+    }
+
+    /// Recheck after scheduling the blocking worker. QQ effects also reauthorize in the console.
+    pub(super) fn dispatch_for_turn(&self, turn: &str, call: &ToolCall, args: &Value) -> Value {
         let Some(authority) = &self.authority else {
             return error("tool authority is unavailable");
         };
@@ -529,8 +543,8 @@ impl Tools {
         }
         if call.fn_name == PERSONA_SUGGEST_EDIT {
             let active = self.active_route();
-            let request_key = crate::console::sha256_hex(
-                &json!([authority.generation, authority.conversation, call.call_id, args]).to_string(),
+            let request_key = persona_edit_request_key(
+                &authority.generation, &authority.conversation, turn, &call.call_id, args,
             );
             return match crate::persona_suggestions::submit_from_tool_with_route(
                 &authority.context,
@@ -988,6 +1002,16 @@ mod tests {
     fn refusal_text(outcome: &Value) -> String {
         assert_eq!(outcome["isError"], true, "{outcome}");
         outcome["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn persona_edit_request_reuses_only_the_same_turn_and_call() {
+        let args = json!({"part":"core","proposedText":"fixture"});
+        let key = |turn, call| persona_edit_request_key("epoch", "private:fixture", turn, call, &args);
+        let first = key("turn-a", "call-1");
+        assert_eq!(first, key("turn-a", "call-1"));
+        assert_ne!(first, key("turn-b", "call-1"));
+        assert_ne!(first, key("turn-a", "call-2"));
     }
 
     fn reminder_call(tools: &Tools, name: &str, args: Value) -> Value {

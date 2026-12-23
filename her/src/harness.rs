@@ -2256,6 +2256,7 @@ async fn tool_loop(
                     let search_route = route.spec.clone();
                     let search_wake = delivery.wake_reason.clone();
                     let invocation = call.clone();
+                    let turn = request.id.clone();
                     let cancel = cancelled.clone();
                     let budget = delivery.reserved2_budget;
                     #[cfg(test)]
@@ -2282,7 +2283,7 @@ async fn tool_loop(
                                     && check_delivery.check_deadline(&context, &key).is_ok()
                             })
                         } else {
-                            tools.dispatch(&invocation, &args)
+                            tools.dispatch_for_turn(&turn, &invocation, &args)
                         };
                         (outcome, None)
                     })

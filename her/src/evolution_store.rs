@@ -2002,7 +2002,7 @@ fn upsert_suggestion_value_in_tx(
     }
 }
 
-fn prune_suggestions_in_tx(tx: &Transaction<'_>, library: Option<&Value>) -> Result<(), Failure> {
+pub(crate) fn prune_suggestions_in_tx(tx: &Transaction<'_>, library: Option<&Value>) -> Result<(), Failure> {
     let count: i64 = tx
         .query_row("SELECT COUNT(*) FROM persona_suggestions", [], |r| r.get(0))
         .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
@@ -2214,6 +2214,18 @@ fn has_publication(db: &Connection) -> rusqlite::Result<bool> {
 }
 
 impl ManualDecisions {
+    /// Queue changes may initialize a new store. Finish that work before taking authority.
+    pub(crate) fn prepare_queue(context: &RuntimeContext) -> Result<Self, Failure> {
+        ensure_imported_at_root(context.runtime_root())?;
+        Self::without_wait(open_write_raw(context.runtime_root())?)
+    }
+
+    fn without_wait(conn: Connection) -> Result<Self, Failure> {
+        conn.busy_timeout(Duration::ZERO)
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        Ok(Self(conn))
+    }
+
     pub(crate) fn open(context: &RuntimeContext) -> Result<Self, Failure> {
         let path = validate_db_and_sidecars(context.runtime_root(), PathIntent::WriteFile)?;
         let conn = Connection::open_with_flags(
@@ -2236,9 +2248,7 @@ impl ManualDecisions {
         }
         conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
             .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-        conn.busy_timeout(Duration::ZERO)
-            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-        Ok(Self(conn))
+        Self::without_wait(conn)
     }
 
     pub(crate) fn has_publication(&self) -> Result<bool, Failure> {
@@ -2262,7 +2272,8 @@ impl ManualDecisions {
 pub(crate) fn decision_digest(item: &Value) -> Result<String, Failure> {
     let serialized = serde_json::to_string(item)
         .map_err(|_| fail(503, DAMAGED_ERROR))?;
-    Ok(crate::console::sha256_hex(&serialized))
+    use sha2::{Digest, Sha256};
+    Ok(format!("{:x}", Sha256::digest(serialized)))
 }
 
 pub(crate) fn bind_decision(
@@ -2366,35 +2377,6 @@ pub(crate) fn publishing_suggestion_tx(tx: &Transaction<'_>) -> Result<Option<Va
         return Err(fail(503, DAMAGED_ERROR));
     }
     Ok(Some(item))
-}
-
-/// Prepare the database before taking any application lock. Only a pinned
-/// library can distinguish a live Undo from a deleted or superseded Persona.
-pub(crate) fn mutate_suggestion_queue<T>(
-    context: &RuntimeContext,
-    authority: crate::persona::Authority<'_>,
-    change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    ensure_imported_at_root(context.runtime_root())?;
-    let conn = open_write_raw(context.runtime_root())?;
-    conn.busy_timeout(Duration::ZERO)
-        .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-    let mut store = ManualDecisions(conn);
-    crate::persona::with_library_writer(context, authority, |writer| {
-        store.commit(|tx| {
-            let result = change(tx)?;
-            prune_suggestions_in_tx(tx, Some(&writer.doc))?;
-            Ok(result)
-        })
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn mutate_persona_suggestions<T>(
-    context: &RuntimeContext,
-    f: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    mutate_suggestion_queue(context, &crate::persona::no_authority, f)
 }
 
 pub(crate) fn require_new_application_tx(tx: &Transaction<'_>, key: &str) -> Result<(), Failure> {
@@ -3413,7 +3395,7 @@ mod tests {
         let ps_doc = load_persona_suggestions_doc(&fix.context).unwrap();
         assert_eq!(ps_doc["autoPaused"]["p1"]["paused"], true);
         assert_eq!(ps_doc["suggestions"].as_array().unwrap().len(), 2);
-        let next = mutate_persona_suggestions(&fix.context, |tx| {
+        let next = crate::persona_suggestions::mutate_persona_suggestions(&fix.context, |tx| {
             insert_new_suggestion_tx(
                 tx,
                 json!({
