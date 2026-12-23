@@ -113,20 +113,37 @@ fn open_no_follow_readonly(path: &Path) -> std::io::Result<File> {
 }
 
 fn check_plain_one_link_if_exists(path: &Path, label: &str) -> Result<bool, Failure> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if is_link(&meta) || !meta.is_file() {
-                return Err(fail(503, format!("{label} is redirected or invalid")));
-            }
-            let file = open_no_follow_readonly(path)
-                .map_err(|_| fail(503, format!("{label} is unavailable")))?;
-            if file_link_count(&file).ok() != Some(1) {
-                return Err(fail(503, format!("{label} is redirected or invalid")));
-            }
-            Ok(true)
+    check_plain_with(path, label, open_no_follow_readonly)
+}
+
+fn check_plain_with(
+    path: &Path,
+    label: &str,
+    mut open: impl FnMut(&Path) -> std::io::Result<File>,
+) -> Result<bool, Failure> {
+    // SQLite can remove the WAL and shared-memory files as the last connection
+    // closes. Reinspect once, including all checks on any replacement.
+    let mut recheck = matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("evolution.db-wal" | "evolution.db-shm")
+    );
+    loop {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(fail(503, format!("{label} is unavailable"))),
+        };
+        if is_link(&meta) || !meta.is_file() {
+            return Err(fail(503, format!("{label} is redirected or invalid")));
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(fail(503, format!("{label} is unavailable"))),
+        match open(path).and_then(|file| file_link_count(&file)) {
+            Ok(1) => return Ok(true),
+            Ok(0) if recheck => {}
+            Err(err) if recheck && err.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(fail(503, format!("{label} is redirected or invalid"))),
+            Err(_) => return Err(fail(503, format!("{label} is unavailable"))),
+        }
+        recheck = false;
     }
 }
 
@@ -2856,6 +2873,83 @@ mod tests {
             let context = RuntimeContext::from_root(&root).unwrap();
             Self { root, context }
         }
+    }
+
+    #[test]
+    fn sidecar_disappearance_between_inspection_and_open_is_rechecked() {
+        let fix = Fixture::new("sidecar-race");
+        for name in [
+            "evolution.db-wal",
+            "evolution.db-shm",
+            "evolution.db-journal",
+            DB_FILE,
+            "legacy.json",
+        ] {
+            let path = fix.root.join("data").join(name);
+            fs::write(&path, b"fixture").unwrap();
+            let result = check_plain_with(&path, "fixture", |p| {
+                fs::remove_file(p).unwrap();
+                open_no_follow_readonly(p)
+            });
+            if matches!(name, "evolution.db-wal" | "evolution.db-shm") {
+                assert!(!result.unwrap());
+            } else {
+                assert_eq!(result.unwrap_err().0, 503, "{name}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_unlinked_after_open_is_absent() {
+        let fix = Fixture::new("sidecar-unlink");
+        let path = fix.root.join("data/evolution.db-shm");
+        fs::write(&path, b"fixture").unwrap();
+        let result = check_plain_with(&path, "fixture", |p| {
+            let file = open_no_follow_readonly(p)?;
+            fs::remove_file(p)?;
+            Ok(file)
+        });
+        assert!(!result.unwrap());
+    }
+
+    #[test]
+    fn sidecar_recheck_is_bounded_and_revalidates_the_replacement() {
+        let fix = Fixture::new("sidecar-replace");
+        let path = fix.root.join("data/evolution.db-wal");
+        fs::write(&path, b"fixture").unwrap();
+        assert!(check_plain_one_link_if_exists(&path, "fixture").unwrap());
+        for (kind, expected_calls) in [
+            (std::io::ErrorKind::PermissionDenied, 1),
+            (std::io::ErrorKind::NotFound, 2),
+        ] {
+            let mut calls = 0;
+            let result = check_plain_with(&path, "fixture", |_| {
+                calls += 1;
+                Err(kind.into())
+            });
+            assert_eq!(result.unwrap_err().0, 503);
+            assert_eq!(calls, expected_calls);
+        }
+        let alias = fix.root.join("data/alias");
+        let mut calls = 0;
+        let result = check_plain_with(&path, "fixture", |p| {
+            calls += 1;
+            if calls == 1 {
+                fs::rename(p, &alias)?;
+                fs::hard_link(&alias, p)?;
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            open_no_follow_readonly(p)
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(result.unwrap_err().0, 503);
+        assert_eq!(
+            validate_db_and_sidecars(&fix.root, PathIntent::ReadOptionalFile)
+                .unwrap_err()
+                .0,
+            503
+        );
     }
 
     #[test]
