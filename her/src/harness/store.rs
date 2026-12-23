@@ -420,6 +420,12 @@ fn open_write_with_wait(context: &RuntimeContext, wait: Duration) -> Result<Conn
         conn.execute_batch("PRAGMA journal_mode=WAL;")
             .map_err(|_| STORAGE_ERROR)?;
     }
+    #[cfg(test)]
+    AFTER_WAL_BEFORE_SCHEMA.with(|hook| {
+        if let Some(run) = hook.take() {
+            run();
+        }
+    });
     conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
         .map_err(|_| STORAGE_ERROR)?;
     let tx = conn
@@ -472,6 +478,10 @@ fn open_read_only_if_migrated_with_wait(
 
 #[cfg(test)]
 std::thread_local! {
+    static AFTER_WAL_BEFORE_SCHEMA: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_EMPTY_VERSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     pub(crate) static INSPECT_BUSY_TIMEOUT_OBSERVER: std::cell::RefCell<Option<Box<dyn FnMut(i64)>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -624,6 +634,14 @@ impl Store {
                 .map_err(|_| STORAGE_ERROR.to_string())?;
             if !(0..=SCHEMA_VERSION).contains(&version) {
                 return Err(UNSUPPORTED_VERSION_ERROR.into());
+            }
+            #[cfg(test)]
+            if version == 0 {
+                AFTER_EMPTY_VERSION.with(|hook| {
+                    if let Some(run) = hook.take() {
+                        run();
+                    }
+                });
             }
             if deadline.is_some() && version == 0 {
                 let empty: bool = conn
@@ -3300,6 +3318,58 @@ mod tests {
         drop(conn);
         assert!(assistant_texts(&context, "group:1", (0, 0)).is_err(), "assistant_texts must fail closed on unsupported user_version");
         assert!(last_call(&context, "group:1", "g1").is_err(), "last_call must fail closed on unsupported user_version");
+    }
+
+    #[test]
+    fn cold_start_writer_and_reader_share_one_schema_snapshot() {
+        let root = runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-cold-concurrent-")),
+            &json!({"consoleToken":"fixture-console"}),
+            &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let writer_context = context.clone();
+        let (wal_ready_tx, wal_ready_rx) = std::sync::mpsc::channel();
+        let (reader_paused_tx, reader_paused_rx) = std::sync::mpsc::channel();
+        let (writer_done_tx, writer_done_rx) = std::sync::mpsc::channel();
+
+        let writer = std::thread::spawn(move || {
+            AFTER_WAL_BEFORE_SCHEMA.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    wal_ready_tx.send(()).unwrap();
+                    reader_paused_rx.recv().unwrap();
+                }));
+            });
+            let opened = open_write_connection(&writer_context);
+            writer_done_tx.send(()).unwrap();
+            opened
+        });
+        wal_ready_rx.recv().unwrap();
+
+        let reader_context = context.clone();
+        let reader = std::thread::spawn(move || {
+            AFTER_EMPTY_VERSION.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    reader_paused_tx.send(()).unwrap();
+                    writer_done_rx.recv().unwrap();
+                }));
+            });
+            Store::open_read_only(&reader_context, BUSY_WAIT)
+        });
+
+        let writer = writer.join().unwrap().unwrap();
+        let reader = reader.join().unwrap();
+        assert!(
+            reader.is_ok(),
+            "an in-flight schema commit must not turn an empty cold-start database into an unsupported version: {reader:?}"
+        );
+        assert!(reader.unwrap().is_none());
+        drop(writer);
+
+        let conn = open_read_only_if_migrated(&context).unwrap().unwrap();
+        assert!(conn.is_readonly(rusqlite::MAIN_DB).unwrap());
+        assert!(conn.is_autocommit());
+        drop(conn);
     }
 
     #[test]
