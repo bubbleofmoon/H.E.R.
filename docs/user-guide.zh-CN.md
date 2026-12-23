@@ -34,6 +34,17 @@ $HerCli = Join-Path $Install 'current\her-cli.exe'
 - **模型中继（如果已配置）**。按私有运维手册安装并维护锁定版本。变更后查看健康检查中的 `relay` 项。
 - **依赖异常**。先看健康检查和管理员私聊通知。监督进程会按退避间隔恢复已确认归属的依赖。如果提示端口被占用或无法核实归属，先按私有手册核实再继续操作。
 
+### 手动核验 Windows 下载文件
+
+发布工作流保留原始构建文件，Windows 可能提示“未知发布者”。请遵守系统策略，不要关闭 SmartScreen。在 PowerShell 中进入下载目录，使用支持发布验证的 GitHub CLI 核对版本和文件。下面以 `v0.1.0` 为例，使用时请替换为实际下载的标签。
+
+```powershell
+gh release verify v0.1.0 --repo bubbleofmoon/H.E.R.
+gh release verify-asset v0.1.0 .\her.exe --repo bubbleofmoon/H.E.R.
+```
+
+对每个下载的文件重复第二条命令，替换文件名。任何一步无法验证时先停止使用。自动更新仍会用内置公钥验证签名和文件摘要。
+
 ## 设置与恢复
 
 在控制台的“设置”页修改参数。HER 启动时会把可迁移的设置转入 `data/settings.db`，把启动所需的配置保留在 `config/config.json`。迁移前的原件保存在同目录的 `config.json.before-settings-<摘要>.bak`，可能含有密钥，请勿分享。
