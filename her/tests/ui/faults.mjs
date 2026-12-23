@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
 import { verifyPalette } from './palette.mjs';
+import { verifyBehaviorLinks } from './inspection.mjs';
 
 const LIVE_POLL_PATHS = new Set([
   '/api/status',
@@ -815,6 +816,10 @@ export async function runFaultSuite({
           await saveBar.getByRole('button', { name: '放弃', exact: true }).click();
           await saveBar.waitFor({ state: 'hidden', timeout: 5000 });
         });
+
+      await runCheck(results, page, watcher, 'behavior-rule-links',
+        'Navigate from Behavior with one keyboard discard decision', () =>
+          verifyBehaviorLinks(page, () => openPage(page, canonical, '/behavior', pages.behavior)));
 
       await runCheck(results, page, watcher, 'palette-setting-keyboard',
         'Keyboard traversal, composition and expiry in the settings palette', async () => {
