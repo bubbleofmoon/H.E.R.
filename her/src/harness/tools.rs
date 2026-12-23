@@ -243,6 +243,18 @@ impl Tools {
             .unwrap_or(Ok(()))
     }
 
+    /// Capacity checks can cross a reset. Reuse the verified configuration
+    /// and read the live mode and generation without waiting on a writer.
+    pub(super) fn check_dispatch_authority(
+        &self, context: &RuntimeContext, cfg: &Value,
+    ) -> Result<(), CheckError> {
+        let Some(authority) = &self.authority else { return Ok(()) };
+        let context = context.without_read_retries();
+        let mode = crate::social_state::mode_stamp_now(&context)
+            .map_err(|_| CheckError::Unavailable("mode unavailable at dispatch".into()))?.mode;
+        authority.check_with(&context, cfg, mode)
+    }
+
     /// One final authority and policy snapshot. Waiting on a settings writer
     /// here could outlive the Material and Relationship checks just performed.
     pub(super) fn submission_view(

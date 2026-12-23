@@ -396,6 +396,8 @@ impl RenderedProjection {
 /// Reserved2 keeps the current wake's full form available if replay loses its base briefing.
 #[derive(Default)]
 pub(crate) struct TurnDelivery {
+    /// An attachment turn can stop during synchronous admission, before its task exists.
+    pub media_cancel: Option<watch::Sender<bool>>,
     /// Original journal grant. A delayed dispatch cannot re-authorize a denied reply.
     pub inbound_learning_revision: Option<i64>,
     pub recorder: Option<crate::turn_ledger::Recorder>,
@@ -1654,8 +1656,15 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.cancel();
+        if matches!(*self.status.borrow(), Status::Running) {
+            self.cancel();
+        }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_STORE_ADMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 pub struct Harness {
@@ -1801,6 +1810,10 @@ impl Harness {
         let mut history = self.store.admit_with_briefing(
             &request, &mut user, delivery.briefing.clone(), Some(&delivery),
         )?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_STORE_ADMIT.take() {
+            hook();
+        }
         let instruction = request.tools.instruction();
         let memory_store = delivery
             .memory_store
@@ -1810,7 +1823,13 @@ impl Harness {
         filter_replay_material(&self.context, &request, &memory_store, &mut history);
         let store = self.store.clone();
         let (status_tx, status) = watch::channel(Status::Running);
-        let (cancel, cancelled) = watch::channel(false);
+        let (cancel, cancelled) = match delivery.media_cancel.take() {
+            Some(cancel) => {
+                let receiver = cancel.subscribe();
+                (cancel, receiver)
+            }
+            None => watch::channel(false),
+        };
         let client = self.client.clone();
         let context = self.context.clone();
         let sent = Arc::new(AtomicBool::new(false));
@@ -1964,7 +1983,7 @@ async fn settle_turn<T>(
 ) -> (Result<T, Failure>, Option<Status>) {
     tokio::pin!(execution);
     let interrupted = tokio::select! { biased;
-        _ = cancelled.changed() => Status::Cancelled,
+        _ = async { cancelled.wait_for(|stop| *stop).await.is_ok() } => Status::Cancelled,
         _ = async {
             match deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -2503,7 +2522,8 @@ fn audit_request_identity(
 #[cfg(test)]
 std::thread_local! {
     static AFTER_ATTEMPT_RESERVED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
-    static BEFORE_FINAL_CAPACITY: std::cell::Cell<Option<Box<dyn FnOnce(std::time::Instant)>>> = const { std::cell::Cell::new(None) };
+    pub(crate) static BEFORE_FINAL_CAPACITY: std::cell::Cell<Option<Box<dyn FnOnce(std::time::Instant)>>> = const { std::cell::Cell::new(None) };
+    pub(crate) static AFTER_MEDIA_CAPTURE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static BEFORE_MODEL_RECEIPT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static BEFORE_MODEL_SUBMISSION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
@@ -3013,7 +3033,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     Ok(ctx.route.input_capacity(fresh, &live, max_tokens))
                 };
             let mut can_refit = true;
-            let (attempt, prefix, submitted_material) = loop {
+            let (attempt, prefix, submitted_material, capture) = loop {
                 if let Err(failure) = check_time(self.cancelled, self.deadline) {
                     return abort(failure);
                 }
@@ -3065,6 +3085,19 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 if let Err(failure) = check_time(self.cancelled, self.deadline) {
                     return withdraw(failure);
                 }
+                // Snapshotting can block. Revalidate material and policy after
+                // it, and discard the candidate on any refit or withdrawal.
+                let capture = crate::upstream_capture::snapshot(self.context, || {
+                    ctx.capture_request(&fitted.chat, max_tokens)
+                });
+                #[cfg(test)]
+                if let Some(change) = AFTER_MEDIA_CAPTURE.take() {
+                    change();
+                }
+                let policy_failure = |error| match error {
+                    tools::CheckError::Revoked(_) => Failure::Cancelled,
+                    tools::CheckError::Unavailable(reason) => Failure::Failed(reason),
+                };
                 let validation = project(
                     &mut fitted,
                     &mut material_start,
@@ -3083,10 +3116,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         self.context,
                         &authority_menu,
                         view_deadline,
-                    ).map_err(|error| match error {
-                        tools::CheckError::Revoked(_) => Failure::Cancelled,
-                        tools::CheckError::Unavailable(reason) => Failure::Failed(reason),
-                    })?;
+                    ).map_err(policy_failure)?;
                     #[cfg(test)]
                     if let Some(change) = BEFORE_FINAL_CAPACITY.take() {
                         change(view_deadline);
@@ -3100,7 +3130,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     {
                         return Err(Failure::Failed("model view changed before submission".into()));
                     }
-                    Ok(projected)
+                    Ok((projected, fresh))
                 });
 
                 // Any synchronous policy read can cross a turn boundary. Preserve
@@ -3120,7 +3150,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 if let Err(failure) = check_time(self.cancelled, self.deadline) {
                     return withdraw(failure);
                 }
-                let (reserve_again, submitted_material) = match (validation, live_cap) {
+                let ((reserve_again, submitted_material), fresh) = match (validation, live_cap) {
                     (_, Err(reason)) if reason == DEADLINE_EXCEEDED => {
                         return withdraw(Failure::Failed(reason));
                     }
@@ -3140,7 +3170,15 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     can_refit = false;
                     continue;
                 }
-                break (attempt, prefix, submitted_material);
+                if !self.request.media.is_empty() {
+                    let current = self.request.tools.check_dispatch_authority(self.context, &fresh)
+                        .map_err(policy_failure)
+                        .and_then(|_| check_time(self.cancelled, self.deadline));
+                    if let Err(failure) = current {
+                        return withdraw(failure);
+                    }
+                }
+                break (attempt, prefix, submitted_material, capture);
             };
             let budget::Request {
                 kept,
@@ -3150,11 +3188,9 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 ..
             } = fitted;
             let request_bytes = size.bytes;
-            crate::upstream_capture::offer(
-                self.context,
-                crate::upstream_capture::Route::Harness,
-                || ctx.capture_request(&chat, max_tokens),
-            );
+            if let Some(snapshot) = capture {
+                snapshot.offer(self.context, crate::upstream_capture::Route::Harness);
+            }
             ctx.submit(attempt.clone(), prefix);
             self.progress
                 .lock()

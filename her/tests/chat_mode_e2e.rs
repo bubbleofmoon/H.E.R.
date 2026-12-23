@@ -1090,6 +1090,10 @@ fn status_reports_the_stored_role_and_role_mode() {
 #[path = "fixtures/media.rs"]
 mod media_fixtures;
 
+#[cfg(feature = "parity-clock")]
+#[path = "fixtures/media_window.rs"]
+mod media_window;
+
 #[test]
 fn review_chat_market_sticker_reaches_model_as_images() {
     let mut rig = Rig::new("review-market-chat", Seed::default());
@@ -1148,6 +1152,119 @@ fn media_chat_delivers_composed_sampled_images_in_order() {
         assert!(img.get_pixel(0, 0)[0].abs_diff(expected) <= 4);
     }
     rig.wait_texts(GROUP_KEY, 2);
+}
+
+#[test]
+fn mixed_images_share_a_deadline_and_reopen_as_the_submitted_parts() {
+    let mut rig = Rig::new("mixed-image-shared-budget", Seed::default());
+    rig.start();
+    lock(&rig.gateway).hold_images = true;
+    let mixed_segments = || {
+        vec![
+            text_seg("查看混合图片"),
+            json!({"type": "image", "data": {"file": "ticket19.gif"}}),
+            json!({"type": "image", "data": {"file": "ticket24-hold.gif"}}),
+            json!({"type": "image", "data": {"file": "ticket19.gif"}}),
+        ]
+    };
+    for i in 0..2 {
+        rig.push(group_event(
+            73601 + i as i64,
+            1001,
+            "tester",
+            "",
+            mixed_segments(),
+        ));
+        assert!(wait_for(LONG, || rig.gateway_calls("get_image") >= 2 * i + 2));
+        let held = Instant::now();
+        let prompts = rig.wait_prompts(i + 1);
+        assert!(
+            held.elapsed() < Duration::from_secs(14),
+            "waited for the full gateway timeout"
+        );
+        let prompt = &prompts[i];
+        assert_eq!(prompt.images.len(), 8);
+        assert!(prompt.text.contains("动图，共 37 帧，已均匀抽取 8 帧"));
+        assert_eq!(prompt.text.matches("[图片1]").count(), 8);
+        assert!(prompt.text.find("[图片1]").unwrap() < prompt.text.find("[图片2]").unwrap());
+        assert!(prompt.text.find("[图片2]").unwrap() < prompt.text.find("[图片3]").unwrap());
+        for index in [2, 3] {
+            let label = format!("[图片{index}]（图片获取失败）");
+            assert_eq!(prompt.text.matches(&label).count(), 1);
+        }
+        rig.wait_texts(GROUP_KEY, 2 * i + 2);
+    }
+    lock(&rig.gateway).hold_images = false;
+    let texts = rig.sentinel(GROUP_KEY, 4);
+    assert_eq!(texts, [ACK, "synthetic reply"].repeat(3));
+    assert!(wait_for(LONG, || rig
+        .ledger()
+        .iter()
+        .filter(|r| { r["k"] == "ended" && r["outcome"] == "completed" })
+        .count()
+        == 3));
+    let prompts = rig.model.prompts();
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[2].images.is_empty() && prompts[2].text.contains("sentinel"));
+    assert_eq!(rig.gateway_calls("get_image"), 4);
+    let outbox = rig.data_lines("send-outbox.jsonl");
+    for phase in ["intent", "confirmed"] {
+        assert_eq!(
+            outbox.iter().filter(|r| r["k"] == phase).count(),
+            texts.len()
+        );
+    }
+    let (code, view) = rig.console("GET", "/api/turns", None);
+    assert_eq!(code, 200);
+    assert_eq!(view["pausedCount"], 0);
+    let turns = view["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), prompts.len());
+    let db = rusqlite::Connection::open_with_flags(
+        rig.root.join("data/conversations.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    for (turn, prompt) in turns.iter().zip(&prompts) {
+        let confirmed: u64 = turn["sends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|batch| batch["sent"].as_u64().unwrap())
+            .sum();
+        assert_eq!(confirmed, 2);
+        let id = turn["turnId"].as_str().unwrap();
+        let payload: String = db
+            .query_row(
+                "SELECT payload FROM events WHERE kind='user' AND turn_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let user: Value = serde_json::from_str(&payload).unwrap();
+        let parts = user["message"]["content"].as_array().unwrap();
+        let saved: Vec<_> = parts
+            .iter()
+            .filter_map(|p| p.get("Binary"))
+            .map(|image| {
+                let mime = image["content_type"].as_str().unwrap();
+                let bytes = image["source"]["Base64"].as_str().unwrap();
+                format!("data:{mime};base64,{bytes}")
+            })
+            .collect();
+        assert!(
+            saved == prompt.images,
+            "stored frames differ from the submitted frames"
+        );
+        let labels: Vec<_> = parts
+            .iter()
+            .filter_map(|p| p["Text"].as_str())
+            .skip(1)
+            .collect();
+        assert_eq!(labels.len(), if saved.is_empty() { 0 } else { 10 });
+        for label in labels {
+            assert!(prompt.text.contains(label));
+        }
+    }
 }
 
 #[test]
@@ -1392,21 +1509,27 @@ fn ticket24_social_v2_reset_drops_queued_chat_jobs() {
 /// a revocation and undo that happened during the download.
 #[test]
 fn ticket24_fix2_a_chat_job_waiting_for_its_image_does_not_run_after_revoke_and_undo() {
+    revoke_during_image_download(None);
+}
+
+#[cfg(feature = "parity-clock")]
+#[test]
+fn ordered_media_window_discards_both_obsolete_items_after_revoke_and_undo() {
+    revoke_during_image_download(Some(2));
+}
+
+fn revoke_during_image_download(media_window: Option<usize>) {
     let mut rig = Rig::new("t24-chat-media-epoch", Seed::default());
     lock(&rig.gateway).hold_images = true;
-    rig.start();
-    rig.push(group_event(
-        24101,
-        1001,
-        "tester",
-        "",
-        vec![
-            text_seg("image-before-revoke"),
-            json!({"type":"image","data":{"file":"ticket24-hold.gif"}}),
-        ],
-    ));
+    rig.start_candidate(None, media_window);
+    let count = media_window.unwrap_or(1);
+    let mut segments = vec![text_seg("image-before-revoke")];
+    for _ in 0..count {
+        segments.push(json!({"type":"image","data":{"file":"ticket24-hold.gif"}}));
+    }
+    rig.push(group_event(24101, 1001, "tester", "", segments));
     assert!(
-        wait_for(LONG, || rig.gateway_calls("get_image") > 0),
+        wait_for(LONG, || rig.gateway_calls("get_image") == count),
         "the image download never started"
     );
     let (status, reply) = rig.console(
@@ -1422,23 +1545,22 @@ fn ticket24_fix2_a_chat_job_waiting_for_its_image_does_not_run_after_revoke_and_
         Some(&json!({"id": id, "confirm": true})),
     );
     assert_eq!(status, 200, "{reply}");
-    lock(&rig.gateway).hold_images = false;
-    thread::sleep(Duration::from_secs(3));
-    assert!(
-        no_prompt_contains(&rig, "image-before-revoke"),
-        "the job of the revoked epoch reached DSH after the undo: {:?}",
-        rig.model.prompts()
-    );
+    // Keep the obsolete download blocked until the fresh job has reached the peer.
     says(&rig, GROUP_KEY, 1001, "tester", "after-undo");
     assert!(
-        wait_for(LONG, || rig
+        wait_for(Duration::from_secs(6), || rig
             .model
             .prompts()
             .iter()
             .any(|p| p.text.contains("after-undo"))),
-        "the re-granted conversation does not answer"
+        "the new grant waited for the obsolete download"
     );
+    lock(&rig.gateway).hold_images = false;
+    rig.wait_texts(GROUP_KEY, 2);
     assert!(no_prompt_contains(&rig, "image-before-revoke"));
+    assert_eq!(rig.model.prompts().len(), 1);
+    assert_eq!(rig.gateway_calls("get_image"), count);
+    assert_eq!(rig.ledger().iter().filter(|r| r["k"] == "begun").count(), 1);
 }
 
 /// S2 through the product path: a whole reset while a reserved2 turn runs stops that turn in DSH,

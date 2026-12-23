@@ -145,6 +145,24 @@ fn offer_at(
     request: impl FnOnce() -> Value,
     persist: Persist,
 ) -> Option<std::thread::JoinHandle<bool>> {
+    let snapshot = snapshot(context, request)?;
+    start_writer(context, route, now, snapshot, persist)
+}
+
+/// Dropping a candidate before final authorization releases the capture slot
+/// without consuming an arming or writing an unsubmitted payload.
+pub(crate) struct Snapshot {
+    flight: Flight,
+    request: Value,
+}
+
+impl Snapshot {
+    pub(crate) fn offer(self, context: &RuntimeContext, route: Route) {
+        let _ = start_writer(context, route, crate::turn_ledger::now_ms(), self, writer(context));
+    }
+}
+
+pub(crate) fn snapshot(context: &RuntimeContext, request: impl FnOnce() -> Value) -> Option<Snapshot> {
     if !matches!(present(context, ARMED_FILE), Ok(true)) {
         return None;
     }
@@ -159,8 +177,16 @@ fn offer_at(
             return None;
         }
     }
-    let flight = Flight(key);
-    let snapshot = request();
+    Some(Snapshot { flight: Flight(key), request: request() })
+}
+
+fn start_writer(
+    context: &RuntimeContext,
+    route: Route,
+    now: i64,
+    Snapshot { flight, request: snapshot }: Snapshot,
+    persist: Persist,
+) -> Option<std::thread::JoinHandle<bool>> {
     let context = context.clone();
     let spawned = std::thread::Builder::new()
         .name("upstream-capture".to_string())
