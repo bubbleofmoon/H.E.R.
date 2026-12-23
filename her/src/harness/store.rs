@@ -3434,29 +3434,43 @@ mod tests {
         let (wal_ready_tx, wal_ready_rx) = std::sync::mpsc::channel();
         let (reader_paused_tx, reader_paused_rx) = std::sync::mpsc::channel();
         let (writer_done_tx, writer_done_rx) = std::sync::mpsc::channel();
+        let reader_paused_seen =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_saw_reader = reader_paused_seen.clone();
 
         let writer = std::thread::spawn(move || {
             AFTER_WAL_BEFORE_SCHEMA.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
-                    wal_ready_tx.send(()).unwrap();
-                    reader_paused_rx.recv().unwrap();
+                    let _ = wal_ready_tx.send(());
+                    writer_saw_reader.store(
+                        reader_paused_rx.recv().is_ok(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
                 }));
             });
             let opened = open_write_connection(&writer_context);
-            writer_done_tx.send(()).unwrap();
+            let _ = writer_done_tx.send(());
             opened
         });
         if wal_ready_rx.recv().is_err() {
             let writer = writer.join();
-            panic!("writer failed before signaling WAL readiness: {writer:?}");
+            match writer {
+                Ok(result) => panic!("writer returned before signaling WAL readiness: {result:?}"),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
         }
 
         let reader_context = context.clone();
+        let reader_reached_writer = writer_done_seen.clone();
         let reader = std::thread::spawn(move || {
             AFTER_EMPTY_VERSION.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
-                    reader_paused_tx.send(()).unwrap();
-                    writer_done_rx.recv().unwrap();
+                    let _ = reader_paused_tx.send(());
+                    reader_reached_writer.store(
+                        writer_done_rx.recv().is_ok(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
                 }));
             });
             Store::open_read_only(&reader_context, BUSY_WAIT)
@@ -3464,15 +3478,28 @@ mod tests {
 
         let writer = writer.join();
         let reader = reader.join();
-        let reader = reader.expect("reader thread panicked");
-        let writer = writer
-            .expect("writer thread panicked")
-            .expect("writer failed");
+        let (writer, reader) = match (writer, reader) {
+            (Err(payload), _) => std::panic::resume_unwind(payload),
+            (_, Err(payload)) => std::panic::resume_unwind(payload),
+            (Ok(writer), Ok(reader)) => (writer, reader),
+        };
+        let writer_failure = writer.as_ref().err();
+        let reader_failure = reader.as_ref().err();
         assert!(
-            reader.is_ok(),
-            "an in-flight schema commit must not turn an empty cold-start database into an unsupported version: {reader:?}"
+            writer_failure.is_none() && reader_failure.is_none(),
+            "concurrent cold-start open failed: writer={writer_failure:?}, reader={reader_failure:?}"
         );
-        assert!(reader.unwrap().is_none());
+        assert!(
+            reader_paused_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "reader did not pause after reading the empty schema version"
+        );
+        assert!(
+            writer_done_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "writer did not finish its schema commit before the reader resumed"
+        );
+        let writer = writer.expect("writer succeeded after its result was checked");
+        let reader = reader.expect("reader succeeded after its result was checked");
+        assert!(reader.is_none());
         drop(writer);
 
         let conn = open_read_only_if_migrated(&context).unwrap().unwrap();
