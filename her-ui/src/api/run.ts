@@ -68,6 +68,7 @@ export interface PendingItem {
   target?: string;
   message?: string;
   requestId?: string;
+  expiresAt?: number;
   status?: string;
   questions?: PendingQuestionItem[];
 }
@@ -386,9 +387,50 @@ export async function saveSocialV2Activity(
   });
 }
 
-export async function fetchPendingDetailed(): Promise<{ pending: PendingItem[] }> {
-  const res = await apiRequest<{ pending?: PendingItem[] }>('/api/pending', { method: 'GET' });
-  return { pending: Array.isArray(res.pending) ? res.pending : [] };
+export interface PendingQueue {
+  pending: PendingItem[];
+  sources: { interactions: boolean; reminders: boolean };
+}
+
+export function pendingIdentity(item: PendingItem): string {
+  return JSON.stringify([item.kind, item.key, item.sessionId, item.requestId]);
+}
+
+export function withoutExpiredQuestions(queue: PendingQueue): PendingQueue {
+  const now = Date.now();
+  const pending = queue.pending.filter(item => item.kind !== 'question' || (item.expiresAt ?? 0) > now);
+  return pending.length === queue.pending.length ? queue : { ...queue, pending };
+}
+
+export async function fetchPendingDetailed(): Promise<PendingQueue> {
+  const { pending, sources } = await apiRequest<PendingQueue>('/api/pending', { method: 'GET' });
+  if (!Array.isArray(pending) || typeof sources?.interactions !== 'boolean' ||
+      typeof sources.reminders !== 'boolean' || !(sources.interactions || sources.reminders)) {
+    throw new Error('待处理队列不可用');
+  }
+  const identities = new Set<string>();
+  for (const item of pending) {
+    const reminder = item?.kind === 'reminderApproval' || (item?.kind === 'approval' &&
+      (item.toolName === 'reminder_create' || item.toolName === 'reminder_change'));
+    if (typeof item?.key !== 'string' || !item.key.trim() ||
+        !['approval', 'reminderApproval', 'question'].includes(item.kind) ||
+        !(reminder ? sources.reminders : sources.interactions)) {
+      throw new Error('待处理项来源未确认');
+    }
+    if (item.kind === 'question') {
+      const id = pendingIdentity(item);
+      if (typeof item.requestId !== 'string' || !item.requestId.trim() ||
+          typeof item.sessionId !== 'string' || !item.sessionId.trim() ||
+          !Number.isSafeInteger(item.expiresAt) || identities.has(id) ||
+          !Array.isArray(item.questions) || !item.questions.length || item.questions.some(q =>
+            typeof q?.question !== 'string' || !q.question.trim() ||
+            (q.options !== undefined && (!Array.isArray(q.options) || q.options.some(o => typeof o?.label !== 'string'))))) {
+        throw new Error('待答问题信息不完整');
+      }
+      identities.add(id);
+    }
+  }
+  return { pending, sources };
 }
 
 export async function fetchTokenSeries24h(): Promise<TokenSeriesResponse> {

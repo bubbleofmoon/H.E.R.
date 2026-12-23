@@ -98,18 +98,30 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    fn verified_current(&self, context: &RuntimeContext) -> Result<bool, String> {
+        if self.session_id.is_empty() || self.turn.is_empty() || self.id.is_empty() {
+            return Err("owner interaction identity is invalid".into());
+        }
+        Ok(owner_verified(context, &self.key, &self.epoch)? && super::turn_is_live(context, &self.turn)?)
+    }
+
     fn current(&self, context: &RuntimeContext) -> bool {
-        owner_current(context, &self.key, &self.epoch) && !self.session_id.is_empty()
-            && super::turn_is_live(context, &self.turn)
+        // Action paths fail closed. The console must also distinguish an unreadable source.
+        self.verified_current(context).unwrap_or(false)
     }
 }
 
+fn owner_verified(context: &RuntimeContext, key: &str, epoch: &str) -> Result<bool, String> {
+    let mode = crate::social_state::mode_checked(context).map_err(|_| "owner mode is unavailable")?;
+    if mode != crate::config::Mode::ClosedAgent || !crate::chat::is_owner_key(&context.load_config()?, key) {
+        return Ok(false);
+    }
+    let token = crate::social_state::token(context, key).map_err(|_| "owner session is unavailable")?;
+    Ok(token.is_some_and(|token| crate::social_state::generation(&token) == epoch))
+}
+
 fn owner_current(context: &RuntimeContext, key: &str, epoch: &str) -> bool {
-    crate::social_state::mode_checked(context) == Ok(crate::config::Mode::ClosedAgent)
-        && context.load_config().is_ok_and(|cfg| crate::chat::is_owner_key(&cfg, key))
-        && crate::social_state::token(context, key).is_ok_and(|token| {
-            token.is_some_and(|token| crate::social_state::generation(&token) == epoch)
-        })
+    owner_verified(context, key, epoch).unwrap_or(false)
 }
 
 pub(crate) fn pending_view(context: &RuntimeContext) -> Result<Option<Value>, String> {
@@ -118,9 +130,22 @@ pub(crate) fn pending_view(context: &RuntimeContext) -> Result<Option<Value>, St
     };
     let snapshot: Option<Snapshot> = serde_json::from_str(&text)
         .map_err(|_| "owner interaction snapshot is invalid")?;
-    Ok(snapshot.filter(|entry| {
-        entry.expires_at > crate::parity_clock::now_ms() as i64 && entry.current(context)
-    }).map(|entry| entry.display))
+    let Some(entry) = snapshot else { return Ok(None) };
+    if entry.expires_at <= crate::parity_clock::now_ms() as i64 || !entry.verified_current(context)? {
+        return Ok(None);
+    }
+    let mut display = entry.display;
+    if display["key"] != entry.key || display["sessionId"] != entry.session_id
+        || !matches!(display["kind"].as_str(), Some("approval" | "question"))
+    {
+        return Err("owner interaction display is invalid".into());
+    }
+    if display["kind"] == "question" {
+        // The mailbox lease owns the identity, even for repeated identical questions.
+        display["requestId"] = json!(entry.id);
+        display["expiresAt"] = json!(entry.expires_at);
+    }
+    Ok(Some(display))
 }
 
 struct Pending {
@@ -561,7 +586,10 @@ mod tests {
                 epoch: crate::social_state::generation(TOKEN),
                 expires_at: crate::parity_clock::now_ms() as i64
                     + expires.saturating_duration_since(Instant::now()).as_millis() as i64,
-                display: Value::Null,
+                display: json!({
+                    "key":OWNER_KEY, "sessionId":"session-fixture", "kind":"question",
+                    "questions":[{"id":"question","question":"Which color?","options":[]}],
+                }),
             };
             let (lease, reply) = self.mailbox.reserve(snapshot, expires, approval).await.unwrap();
             (owner, lease, reply)
@@ -572,6 +600,89 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[tokio::test]
+    async fn pending_question_projection_uses_source_identity_and_expiry() {
+        let fixture = Fixture::new();
+        let (_owner, _lease, _reply) = fixture.publish(false).await;
+        let snapshot_path = fixture.root.join("data").join(SNAPSHOT);
+        let read = || crate::closed_agent::pending_view(&fixture.mailbox.context).unwrap();
+        let stored: Value =
+            serde_json::from_str(&fs::read_to_string(&snapshot_path).unwrap()).unwrap();
+        let expires_at = stored["expiresAt"].as_i64().unwrap();
+
+        let first = read();
+        let pending = &first["pending"][0];
+        assert_eq!(pending["requestId"], json!(REQUEST));
+        assert_eq!(pending["expiresAt"], json!(expires_at));
+        assert_eq!(pending["questions"], stored["display"]["questions"]);
+        assert!(pending.get("turn").is_none());
+        assert!(pending.get("epoch").is_none());
+
+        let mut replacement = stored;
+        replacement["id"] = json!("request-replacement");
+        replacement["display"]["requestId"] = json!(REQUEST);
+        replacement["display"]["expiresAt"] = json!(0);
+        fs::write(&snapshot_path, replacement.to_string()).unwrap();
+        let next = read();
+        let pending = &next["pending"][0];
+        assert_eq!(pending["requestId"], json!("request-replacement"));
+        assert_eq!(pending["expiresAt"], json!(expires_at));
+        assert_eq!(pending["questions"], first["pending"][0]["questions"]);
+
+        replacement["expiresAt"] = json!(crate::parity_clock::now_ms() as i64 - 1);
+        fs::write(&snapshot_path, replacement.to_string()).unwrap();
+        assert_eq!(read()["pending"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn pending_view_reports_independent_interaction_and_reminder_sources() {
+        let fixture = Fixture::new();
+        let (_owner, _lease, _reply) = fixture.publish(false).await;
+        let read = || crate::closed_agent::pending_view(&fixture.mailbox.context);
+        let schedule = fixture.root.join("data/schedule.json");
+        let snapshot = fixture.root.join("data").join(SNAPSHOT);
+        let healthy = read().unwrap();
+        assert_eq!(healthy["sources"], json!({"interactions": true, "reminders": true}));
+        assert_eq!(healthy["pending"][0]["kind"], "question");
+
+        fs::write(&schedule, b"{").unwrap();
+        let degraded = read().unwrap();
+        assert_eq!(degraded["sources"], json!({"interactions": true, "reminders": false}));
+        assert_eq!(degraded["pending"], healthy["pending"]);
+        fs::write(&snapshot, b"bad snapshot").unwrap();
+        assert_eq!(read(), Err("pending work is unavailable".into()));
+
+        fs::remove_file(schedule).unwrap();
+        let reminders_only = read().unwrap();
+        assert_eq!(reminders_only["sources"], json!({"interactions": false, "reminders": true}));
+        assert_eq!(reminders_only["pending"], json!([]));
+        fs::remove_file(snapshot).unwrap();
+        let recovered = read().unwrap();
+        assert_eq!(recovered["sources"], healthy["sources"]);
+        assert_eq!(recovered["pending"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn pending_view_distinguishes_lost_authority_from_unreadable_authority() {
+        let fixture = Fixture::new();
+        let (_owner, _lease, _reply) = fixture.publish(false).await;
+        let read = || crate::closed_agent::pending_view(&fixture.mailbox.context).unwrap();
+        let mode = fixture.root.join("data/mode.json");
+        fs::write(&mode, b"{").unwrap();
+        assert_eq!(read()["sources"]["interactions"], false);
+        assert_eq!(read()["pending"], json!([]));
+        fs::write(&mode, r#"{"mode":"chatonly"}"#).unwrap();
+        assert_eq!(read()["sources"]["interactions"], true);
+        assert_eq!(read()["pending"], json!([]));
+        fs::write(mode, r#"{"mode":"closed-agent"}"#).unwrap();
+        assert_eq!(read()["pending"][0]["kind"], "question");
+        fs::write(fixture.root.join("data/social-v2.json"), b"{").unwrap();
+        assert_eq!(read()["sources"]["interactions"], false);
+        fixture.set_token("replacement");
+        assert_eq!(read()["sources"]["interactions"], true);
+        assert_eq!(read()["pending"], json!([]));
     }
 
     #[tokio::test]

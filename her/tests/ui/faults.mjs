@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile, unlink } from 'node:fs/promises';
+import path from 'node:path';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
 import { verifyPalette } from './palette.mjs';
 
@@ -99,6 +100,160 @@ async function runCheck(results, page, watcher, id, label, fn) {
   }
 }
 
+export async function verifyPendingSources(page, fixture, allowHttpErrors) {
+  const dataDir = path.join(fixture.root, 'data');
+  const interactions = path.join(dataDir, 'pending-owner-interaction.json');
+  const reminders = path.join(dataDir, 'schedule.json');
+  const schedule = await readFile(reminders);
+  const original = await readFile(interactions).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  const restore = () => original === null ? unlink(interactions) : writeFile(interactions, original);
+  const injected = 'invalid-fixture-input';
+  const refresh = page.getByRole('button', { name: '立即刷新' });
+  const unknown = page.getByRole('button', { name: '待处理队列总数未知' });
+  const approval = page.getByText('Fixture group approval approve', { exact: false }).first();
+  const waitReady = async () => {
+    await page.waitForFunction(button => button && !button.disabled, await refresh.elementHandle());
+  };
+  const isPendingGet = response =>
+    response.request().method() === 'GET' && new URL(response.url()).pathname === '/api/pending';
+
+  let pendingGets = 0;
+  const writes = [];
+  const onRequest = request => {
+    const pathname = new URL(request.url()).pathname;
+    if (request.method() === 'GET' && pathname === '/api/pending') pendingGets++;
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method())) writes.push(pathname);
+  };
+
+  const refreshPending = async () => {
+    await waitReady();
+    const before = pendingGets;
+    const [response] = await Promise.all([
+      page.waitForResponse(isPendingGet),
+      refresh.click(),
+    ]);
+    assert.equal(pendingGets, before + 1, 'one GET per refresh');
+    return response;
+  };
+  async function check(interactionOk, reminderOk, label) {
+    const response = await refreshPending();
+    assert.equal(response.status(), interactionOk || reminderOk ? 200 : 503);
+    const body = await response.json();
+    if (interactionOk || reminderOk) {
+      assert.deepEqual(body.sources, { interactions: interactionOk, reminders: reminderOk });
+      assert.equal(body.pending.length, reminderOk ? 2 : 0);
+    } else {
+      assert.equal(body.ok, false);
+    }
+    assert.equal(JSON.stringify(body).includes(injected), false);
+    await page.getByText(label).first().waitFor({ state: 'visible' });
+    await unknown.waitFor({ state: interactionOk && reminderOk ? 'hidden' : 'visible' });
+    await approval.waitFor({ state: reminderOk ? 'visible' : 'hidden' });
+    assert.equal(await page.getByText(injected).count(), 0);
+  }
+
+  await approval.waitFor({ state: 'visible' });
+  page.on('request', onRequest);
+  async function breakSources() {
+    try {
+      await writeFile(interactions, injected);
+      await check(false, true, '管理员交互暂不可用');
+      await writeFile(reminders, injected);
+      await allowHttpErrors(page, [503], () => check(false, false, '待处理队列暂不可用'), '/api/pending');
+    } finally {
+      await restore();
+    }
+    await check(true, false, '提醒审批暂不可用');
+  }
+
+  try {
+    try {
+      await breakSources();
+    } finally {
+      await writeFile(reminders, schedule);
+    }
+    await check(true, true, '需管理员在 QQ 私聊确认/答复');
+  } finally {
+    page.off('request', onRequest);
+  }
+  assert.deepEqual(writes, []);
+}
+
+export async function verifyReplyIdentity(page) {
+  const label = '输入要回复给 QQ 的自定义文本';
+  const fields = page.getByLabel(label, { exact: true });
+  const refresh = page.getByRole('button', { name: '立即刷新' });
+  const first = { kind: 'question', key: 'private:42', sessionId: 'owner-a', requestId: 'ask-a',
+    expiresAt: Date.now() + 60_000, questions: [{ id: 'q', question: '选个颜色', options: [{ label: '蓝' }] }] };
+  const second = { ...first, requestId: 'ask-b' };
+  let response = { ok: true, pending: [], sources: { reminders: true, interactions: true } };
+  const writes = [];
+  const onRequest = request => {
+    if (request.method() !== 'GET') writes.push(new URL(request.url()).pathname);
+  };
+  const handler = route => route.fulfill({ json: response });
+  const reload = async (pending, interactions = true) => {
+    response = { ok: true, pending, sources: { reminders: true, interactions } };
+    await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === '/api/pending' && r.request().method() === 'GET'),
+      refresh.click(),
+    ]);
+  };
+  const expectDrafts = async values => {
+    await page.waitForFunction(({ label, values }) => {
+      const fields = Array.from(document.querySelectorAll('input')).filter(el => el.getAttribute('aria-label') === label);
+      return fields.length === values.length && fields.every((el, i) => el.value === values[i]);
+    }, { label, values });
+  };
+
+  // Use an isolated clipboard for synthetic replies, including denied access.
+  await page.evaluate(() => {
+    window.fixtureCopies = [];
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      writeText: async text => {
+        if (window.fixtureCopies.length) throw new Error('fixture access denied');
+        window.fixtureCopies.push(text);
+      },
+    } });
+  });
+  await page.route('**/api/pending', handler);
+  page.on('request', onRequest);
+  try {
+    await reload([first, second]);
+    await expectDrafts(['', '']);
+    await fields.nth(0).fill('甲的答复');
+    await fields.nth(1).fill('乙的答复');
+    await reload([second, first]);
+    await expectDrafts(['乙的答复', '甲的答复']);
+    const copy = page.getByRole('button', { name: '复制回复', exact: true });
+    await copy.nth(0).click();
+    await page.getByText('已复制答复，请在 QQ 私聊中发送。', { exact: true }).waitFor();
+    await copy.nth(1).click();
+    await page.getByText('无法访问剪贴板，请手动复制答复。', { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.fixtureCopies), ['乙的答复']);
+    await reload([], false);
+    await expectDrafts([]);
+    await page.getByText(/管理员交互暂不可用/).first().waitFor();
+    await reload([first]);
+    await expectDrafts(['甲的答复']);
+    await reload([second]);
+    await expectDrafts(['']);
+    await reload([]);
+    await expectDrafts([]);
+    assert.deepEqual(writes, []);
+  } finally {
+    page.off('request', onRequest);
+    await page.unroute('**/api/pending', handler);
+    await page.evaluate(() => {
+      delete navigator.clipboard;
+      delete window.fixtureCopies;
+    });
+  }
+}
+
 export async function runFaultSuite({
   browser,
   viewport,
@@ -137,6 +292,14 @@ export async function runFaultSuite({
       await runCheck(results, page, watcher, 'delayed-out-of-order',
         'Share status across the header and Overview, recover by keyboard and drop older replies',
         () => verifySharedStatus(page, allowHttpErrors));
+
+      await runCheck(results, page, watcher, 'pending-sources',
+        'Verify partial pending sources, total outage and recovery without writes',
+        () => verifyPendingSources(page, fixture, allowHttpErrors));
+
+      await runCheck(results, page, watcher, 'reply-identity',
+        'Preserve verified question drafts and copy without sending or settling',
+        () => verifyReplyIdentity(page));
 
       await runCheck(results, page, watcher, 'partial-500-malformed-json',
         'Partial HTTP 500 + malformed JSON render graceful error notices without pageerror/CSP', async () => {

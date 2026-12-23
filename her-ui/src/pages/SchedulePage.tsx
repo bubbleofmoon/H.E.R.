@@ -205,7 +205,9 @@ export const SchedulePage: React.FC = () => {
     [dirtyDrafts, dirtySettings],
   );
 
-  const loadUpcoming = useCallback(async () => {
+  const loadUpcoming = useCallback(async (settledId?: string) => {
+    // A confirmed approval must not become actionable again when the next read fails.
+    if (settledId) setEntries(previous => previous.filter(entry => entry.id !== settledId));
     const seq = ++loadSeqRef.current;
     const readGen = getSettingsWriteGen();
     activeLoadsRef.current += 1;

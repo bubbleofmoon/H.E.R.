@@ -38,7 +38,7 @@ function installFetchMock(quotaBackoff: Record<string, unknown>, mode = 'mimic',
           quotaBackoff,
         };
       } else if (url === '/api/pending') {
-        payload = { ok: true, pending: [] };
+        payload = { ok: true, pending: [], sources: ALL_SOURCES };
       } else if (url.startsWith('/api/tokens/series')) {
         payload = { ok: true, currency: 'CNY', symbol: '¥', totals: { cost: 0, tokens: 0, turns: 0, steps: 0 } };
       } else if (url.startsWith('/api/tokens/summary')) {
@@ -188,6 +188,232 @@ describe('participation mode controls', () => {
         expect(Array.from(select.options, (option) => option.value)).toEqual(['mimic', 'chatonly', 'closed-agent']);
       }
     });
+  });
+});
+
+const EMPTY_PENDING = '暂无待处理审批或提问';
+const CONFIRMED_PENDING = {
+  kind: 'approval',
+  key: 'group:42',
+  requestId: 'remapp-a',
+  toolName: 'reminder_create',
+  target: 'group:42',
+  message: 'fixture-apple',
+} as const;
+const ALL_SOURCES = { interactions: true, reminders: true };
+
+function QueueProbe() {
+  const { pendingCount, refreshLiveData, toasts } = useConsole();
+  return (
+    <div>
+      <output data-testid="queue-count">{pendingCount === null ? 'unknown' : pendingCount}</output>
+      <button type="button" onClick={() => void refreshLiveData()}>reload queue</button>
+      {toasts.map(toast => <span key={toast.id}>{toast.message}</span>)}
+    </div>
+  );
+}
+
+describe('pending queue source health', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('publishes one verified queue and no raw errors across partial, failed and recovered reads', async () => {
+    installFetchMock({ active: false });
+    const base = globalThis.fetch;
+    const reads: Array<(response: Response) => void> = [];
+    const writes: string[] = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input) === '/api/pending') return new Promise<Response>(resolve => reads.push(resolve));
+      if (init?.method === 'POST') writes.push(String(input));
+      return base(input, init);
+    }));
+    render(<ConsoleProvider><OverviewPage /><QueueProbe /></ConsoleProvider>);
+    const count = screen.getByTestId('queue-count');
+    const reload = () => fireEvent.click(screen.getByText('reload queue'));
+    const answer = (index: number, response: Response) => act(async () => reads[index](response));
+    const verified = (pending: unknown[], sources = ALL_SOURCES) => Response.json({ ok: true, pending, sources });
+    await waitFor(() => expect(reads.length).toBeGreaterThan(0));
+    expect(reads).toHaveLength(1);
+    expect(screen.queryByText(EMPTY_PENDING)).toBeNull();
+    await answer(0, verified([CONFIRMED_PENDING], { interactions: false, reminders: true }));
+    expect(count).toHaveTextContent('unknown');
+    expect(screen.getByText(CONFIRMED_PENDING.message)).toBeVisible();
+    expect(screen.getByText(/管理员交互暂不可用/)).toBeVisible();
+    reload();
+    reload();
+    await answer(2, Response.json({ ok: false, error: 'private details' }, { status: 503 }));
+    await answer(1, verified([CONFIRMED_PENDING]));
+    expect(count).toHaveTextContent('unknown');
+    expect(screen.queryByText(/fixture-apple|private details/)).toBeNull();
+    expect(screen.queryByText(EMPTY_PENDING)).toBeNull();
+    reload();
+    await answer(3, verified([], { reminders: false, interactions: true }));
+    expect(screen.getByText(/提醒审批暂不可用/)).toBeVisible();
+    expect(screen.queryByText(EMPTY_PENDING)).toBeNull();
+    reload();
+    await answer(4, verified([CONFIRMED_PENDING]));
+    expect(count).toHaveTextContent('1');
+    reload();
+    reload();
+    await answer(6, verified([]));
+    await answer(5, verified([CONFIRMED_PENDING]));
+    expect(count).toHaveTextContent('0');
+    expect(screen.getByText(EMPTY_PENDING)).toBeVisible();
+    expect(screen.queryByText(CONFIRMED_PENDING.message)).toBeNull();
+    reload();
+    act(() => markSessionChanged());
+    await answer(7, verified([CONFIRMED_PENDING]));
+    expect(count).toHaveTextContent('unknown');
+    expect(screen.queryByText(CONFIRMED_PENDING.message)).toBeNull();
+    expect(reads).toHaveLength(8);
+    expect(writes).toEqual([]);
+  });
+});
+
+describe('pending question reply drafts', () => {
+  const REPLY_LABEL = '输入要回复给 QQ 的自定义文本';
+  const question = (over: Record<string, unknown> = {}) => ({
+    kind: 'question', key: 'group:42', sessionId: 'sess-a', requestId: 'req-a',
+    expiresAt: Date.now() + 60_000,
+    questions: [{ id: 'q1', question: '今天吃什么？', options: [{ label: '面' }] }], ...over,
+  });
+  const openQueue = async () => {
+    installFetchMock({ active: false });
+    const base = globalThis.fetch;
+    const reads: Array<(response: Response) => void> = [], writes: string[] = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url === '/api/pending') return new Promise<Response>(resolve => reads.push(resolve));
+      if ((init?.method ?? 'GET') !== 'GET') writes.push(`${init?.method} ${url}`);
+      return base(input, init);
+    }));
+    const view = render(<ConsoleProvider><OverviewPage /><QueueProbe /></ConsoleProvider>);
+    await waitFor(() => expect(reads).toHaveLength(1));
+    const answer = (index: number, pending: unknown[], sources = ALL_SOURCES) =>
+      act(async () => { reads[index](Response.json({ ok: true, pending, sources })); });
+    const reload = () => fireEvent.click(screen.getByText('reload queue'));
+    const type = (value: string, index = 0) => fireEvent.change(screen.getAllByLabelText(REPLY_LABEL)[index], { target: { value } });
+    const values = () => screen.queryAllByLabelText(REPLY_LABEL).map(box => (box as HTMLInputElement).value);
+    return { reads, writes, answer, reload, type, values, view };
+  };
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+  it('scopes identical-question drafts by key, session and requestId through reorder', async () => {
+    const h = await openQueue();
+    const scoped = (key: string, sessionId: string) => question({ key, sessionId, requestId: 'req-shared' });
+    const a = scoped('group:1', 's1'), b = scoped('group:1', 's2'), c = scoped('group:2', 's1');
+    await h.answer(0, [a, b, c]);
+    h.type('A'); h.type('B', 1); h.type('C', 2);
+    h.reload();
+    await h.answer(1, [c, a, b]);
+    expect(h.values()).toEqual(['C', 'A', 'B']);
+  });
+  it('keeps drafts through unverified interactions and deletes them on settlement', async () => {
+    const h = await openQueue();
+    const item = question();
+    await h.answer(0, [item]);
+    h.type('keep');
+    h.reload();
+    await h.answer(1, [], { interactions: false, reminders: true });
+    expect(h.values()).toEqual([]);
+    h.reload();
+    await h.answer(2, [item]);
+    expect(h.values()).toEqual(['keep']);
+    h.reload();
+    await h.answer(3, [], { interactions: true, reminders: false });
+    expect(h.values()).toEqual([]);
+    h.reload();
+    await h.answer(4, [item]);
+    expect(h.values()).toEqual(['']);
+  });
+  it('deletes drafts on replacement and expiry without resurrecting them', async () => {
+    const h = await openQueue();
+    const first = question({ requestId: 'req-1' });
+    await h.answer(0, [first]);
+    h.type('old');
+    h.reload();
+    await h.answer(1, [question({ requestId: 'req-2' })]);
+    expect(h.values()).toEqual(['']);
+    h.reload();
+    await h.answer(2, [first]);
+    expect(h.values()).toEqual(['']);
+    vi.useFakeTimers();
+    const expiring = question({ requestId: 'req-exp', expiresAt: Date.now() + 4_000 });
+    h.reload();
+    await h.answer(3, [expiring]);
+    h.type('short-lived');
+    act(() => { vi.advanceTimersByTime(4_001); });
+    expect(h.values()).toEqual([]);
+    expect(screen.queryByText('复制答复「面」')).toBeNull();
+    expect(screen.getByTestId('queue-count')).toHaveTextContent('0');
+    h.reload();
+    await h.answer(4, [question({ requestId: 'req-exp', expiresAt: Date.now() + 60_000 })]);
+    expect(h.values()).toEqual(['']);
+  });
+  it('clears drafts on session change, unmount and out-of-order refreshes', async () => {
+    const h = await openQueue();
+    const item = question({ requestId: 'req-live' });
+    await h.answer(0, [item]);
+    h.type('live');
+    h.reload(); h.reload();
+    await h.answer(2, [], { interactions: true, reminders: false });
+    await h.answer(1, [item]);
+    expect(h.values()).toEqual([]);
+    h.reload();
+    await h.answer(3, [item]);
+    expect(h.values()).toEqual(['']);
+    h.type('again');
+    h.reload();
+    act(() => markSessionChanged());
+    await h.answer(4, [item]);
+    expect(h.values()).toEqual([]);
+    h.reload();
+    await h.answer(5, [item]);
+    expect(h.values()).toEqual(['']);
+    h.type('mounted');
+    h.view.unmount();
+    render(<ConsoleProvider><OverviewPage /><QueueProbe /></ConsoleProvider>);
+    await waitFor(() => expect(h.reads).toHaveLength(7));
+    await h.answer(6, [item]);
+    expect(h.values()).toEqual(['']);
+  });
+  it('never accepts a question from an unavailable interaction source', async () => {
+    const h = await openQueue();
+    await h.answer(0, [question({ toolName: 'reminder_create' })], { interactions: false, reminders: true });
+    expect(h.values()).toEqual([]);
+    expect(screen.queryByText('复制答复「面」')).toBeNull();
+  });
+  it('retires hidden drafts even when the interaction source is down at expiry', async () => {
+    const h = await openQueue();
+    vi.useFakeTimers();
+    const item = question({ expiresAt: Date.now() + 4_000 });
+    await h.answer(0, [item]);
+    h.type('temporary');
+    h.reload();
+    await h.answer(1, [], { interactions: false, reminders: true });
+    act(() => { vi.advanceTimersByTime(4_001); });
+    h.reload();
+    await h.answer(2, [question()]);
+    expect(h.values()).toEqual(['']);
+  });
+  it('does not key or retain drafts for missing or malformed requestIds', async () => {
+    const h = await openQueue();
+    const bad = [question({ requestId: undefined }), question({ key: 'group:2', requestId: '  ' }), question({ key: 'group:3', requestId: 42 })];
+    await h.answer(0, bad);
+    expect(h.values()).toEqual([]);
+  });
+  it('reports clipboard success and rejection without POSTing actions', async () => {
+    const writeText = vi.fn<Clipboard['writeText']>().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('denied'));
+    vi.stubGlobal('navigator', Object.create(window.navigator, { clipboard: { value: { writeText } } }));
+    const h = await openQueue();
+    await h.answer(0, [question()]);
+    h.type('reply');
+    fireEvent.click(screen.getByRole('button', { name: '复制回复' }));
+    await waitFor(() => expect(screen.getByText('已复制答复，请在 QQ 私聊中发送。')).toBeVisible());
+    fireEvent.click(screen.getByRole('button', { name: '复制回复' }));
+    await waitFor(() => expect(screen.getByText('无法访问剪贴板，请手动复制答复。')).toBeVisible());
+    expect(writeText).toHaveBeenCalledTimes(2);
+    expect(writeText).toHaveBeenCalledWith('reply');
+    expect(h.values()).toEqual(['reply']);
+    expect(h.writes).toEqual([]);
   });
 });
 

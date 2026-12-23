@@ -3,6 +3,7 @@ import { CalendarClock, History, Pause, Play, Search, Trash2 } from 'lucide-reac
 import {
   ConversationStateSummary,
   SettingItemView,
+  sessionRevisionNow,
 } from '../../api/client';
 import {
   ScheduleActionName,
@@ -48,7 +49,7 @@ interface UpcomingScheduleTabProps {
   setCreateOpen: React.Dispatch<React.SetStateAction<boolean>>;
   createGenRef: React.MutableRefObject<number>;
   mountedRef: React.MutableRefObject<boolean>;
-  onRefreshUpcoming: () => Promise<void>;
+  onRefreshUpcoming: (settledId?: string) => Promise<void>;
 }
 
 export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
@@ -69,7 +70,7 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
   mountedRef,
   onRefreshUpcoming,
 }) => {
-  const { openConfirm, pushToast } = useConsole();
+  const { openConfirm, pushToast, refreshAfterDecision } = useConsole();
   const fieldIdPrefix = useId();
 
   const [kindFilter, setKindFilter] = useState<string>('all');
@@ -137,7 +138,17 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
           }
           body.at = entry.nextRunAt;
         }
+        const session = sessionRevisionNow();
         await runScheduleAction(entry.id, action, body);
+        if (session !== sessionRevisionNow()) return;
+        if (action === 'approve' || action === 'deny') {
+          pushToast(action === 'approve' ? '已批准提醒' : '已拒绝提醒', 'success');
+          const results = await Promise.allSettled([refreshAfterDecision(), onRefreshUpcoming(entry.id)]);
+          if (session === sessionRevisionNow() && results.some(result => result.status === 'rejected')) {
+            pushToast('审批已处理，列表刷新失败，请重新读取。', 'warn');
+          }
+          return;
+        }
         pushToast(`已提交操作：${entry.id} -> ${action}`, 'success');
         await onRefreshUpcoming();
       } catch (err) {
