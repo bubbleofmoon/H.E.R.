@@ -1176,14 +1176,62 @@ pub(crate) fn role_state(context: &RuntimeContext) -> Result<Value, SocialError>
     else {
         return Ok(default_role_state());
     };
-    let state: Value = serde_json::from_str(&text)
-        .map_err(|_| SocialError::Unavailable("runtime role state is invalid".to_string()))?;
-    if !state.is_object() {
-        return Err(SocialError::Unavailable(
-            "runtime role state is invalid".to_string(),
-        ));
+    let invalid = || SocialError::Unavailable("runtime role state is invalid".to_string());
+    let state: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
+    if !matches!(
+        state.get("mode").and_then(Value::as_str),
+        Some("active" | "silent")
+    ) || !matches!(state.get("role"), None | Some(Value::Null | Value::String(_)))
+    {
+        return Err(invalid());
     }
     Ok(state)
+}
+
+pub(crate) fn set_role_mode(
+    context: &RuntimeContext,
+    mode: &str,
+    expected: Option<&str>,
+) -> Result<(), SocialError> {
+    let _gate = acquire_gate(context)?;
+    let state = role_state(context)?;
+    let current = state.get("mode").and_then(Value::as_str);
+    if expected.is_some_and(|prior| Some(prior) != current) {
+        return Err(SocialError::Conflict(
+            "静默状态已变更，请刷新后再操作".to_string(),
+        ));
+    }
+    let role = state.get("role").and_then(Value::as_str);
+    write_role_state(context, role, mode)
+}
+
+pub(crate) fn set_paused(
+    context: &RuntimeContext,
+    paused: bool,
+    expected: Option<bool>,
+) -> Result<(), SocialError> {
+    ConversationState::for_runtime(context)
+        .update_document(|doc| {
+            let current = doc.verified_pause()?;
+            if expected.is_some_and(|prior| prior != current) {
+                return Err((409, "暂停状态已变更，请刷新后再操作".to_string()));
+            }
+            doc.set_paused(paused);
+            Ok(())
+        })
+        .map_err(SocialError::from_http)?;
+
+    let schedule = crate::schedule::ScheduleStore::new(context);
+    if paused {
+        schedule
+            .pause_active_by_mode()
+            .map_err(|e| SocialError::from_http((e.status(), e.message())))?;
+    } else if mode_checked(context)?.supports_reminders() {
+        schedule
+            .resume_mode_paused()
+            .map_err(|e| SocialError::from_http((e.status(), e.message())))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_role_state(
@@ -4254,6 +4302,29 @@ mod tests {
         )
         .unwrap();
         RuntimeContext::from_root(&root.0).unwrap()
+    }
+
+    #[test]
+    fn participation_compares_only_the_current_target() {
+        let root = TestDir::new("participation-target");
+        let context = test_context(&root, json!({}));
+        write_role_state(&context, Some("alice"), "active").unwrap();
+        set_paused(&context, true, Some(false)).unwrap();
+        set_role_mode(&context, "silent", Some("active")).unwrap();
+        assert_eq!(
+            role_state(&context).unwrap(),
+            json!({"role": "alice", "mode": "silent"})
+        );
+        assert!(matches!(
+            set_role_mode(&context, "active", Some("active")),
+            Err(SocialError::Conflict(_))
+        ));
+        assert!(matches!(
+            set_paused(&context, true, Some(false)),
+            Err(SocialError::Conflict(_))
+        ));
+        set_paused(&context, false, Some(true)).unwrap();
+        assert_eq!(role_state(&context).unwrap()["mode"], "silent");
     }
 
     #[test]

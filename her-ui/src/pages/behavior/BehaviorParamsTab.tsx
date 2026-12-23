@@ -3,8 +3,6 @@ import { AlertTriangle, ChevronDown, ChevronRight, RefreshCw, Sliders } from 'lu
 import { SettingItemView } from '../../api/client';
 import {
   resetSocialV2,
-  saveRoleMode,
-  setSocialV2Activity,
 } from '../../api/config';
 import { EmptyState, SearchInput, SegmentedControl } from '../../components/ConsoleWidgets';
 import {
@@ -42,16 +40,13 @@ export const BehaviorParamsTab: React.FC = () => {
   const {
     settings, settingsAvailable, authLoading, navigate, jumpToSetting,
     statusDetail, statusPhase, refreshLiveData, openConfirm, pushToast,
+    roleMode: currentRoleMode, socialPaused, switchSaving, commitSwitch,
   } = useConsole();
 
   const runtimeReady = statusPhase === 'ready' && statusDetail !== null;
   const loadingRuntime = statusPhase === 'loading';
   const savedMode = statusDetail?.mode ?? '';
   const savedPreset = statusDetail?.closedAgentPreset ?? '';
-  const socialPaused =
-    runtimeReady && typeof statusDetail.socialV2Paused === 'boolean'
-      ? statusDetail.socialV2Paused
-      : null;
   const runtimeError =
     statusPhase === 'unavailable'
       ? '运行状态不可用，请点击“刷新状态”重试。'
@@ -63,9 +58,7 @@ export const BehaviorParamsTab: React.FC = () => {
     mode: modeValue, preset: presetValue, draft, change, supported: savedModeSupported,
     available: canEditMode, saving: savingMode, conflict, canSave, save, discard,
   } = useModeEditor();
-  const [togglingRoleMode, setTogglingRoleMode] = useState(false);
-  const [togglingActivity, setTogglingActivity] = useState(false);
-  usePageEditor(savingMode || togglingRoleMode || togglingActivity);
+  usePageEditor(savingMode || switchSaving);
 
   const [toolSearch, setToolSearch] = useState('');
   const [toolFilter, setToolFilter] = useState<'all' | 'on' | 'off' | 'modified'>('all');
@@ -80,8 +73,6 @@ export const BehaviorParamsTab: React.FC = () => {
     };
   }, []);
 
-  const currentRoleMode = runtimeReady && (statusDetail.roleMode === 'active' || statusDetail.roleMode === 'silent')
-    ? statusDetail.roleMode : null;
   const extraModeDirty = useMemo<ExtraDirtySource | null>(() => draft && ({
     count: 1,
     editIdentity: draft,
@@ -156,44 +147,6 @@ export const BehaviorParamsTab: React.FC = () => {
     () => behaviorSettings.filter((s) => isAdvancedBehaviorSetting(s)),
     [behaviorSettings],
   );
-
-  const handleRoleModeChange = async (next: 'silent' | 'active') => {
-    if (togglingRoleMode || !currentRoleMode || currentRoleMode === next) return;
-    setTogglingRoleMode(true);
-    try {
-      const res = await saveRoleMode(next);
-      if (!mountedRef.current) return;
-      pushToast(`角色参与度已切换为 ${res.roleMode ?? next}`, 'success');
-      await refreshLiveData();
-    } catch (err) {
-      if (mountedRef.current) {
-        pushToast(formatErrorMessage(err, '切换角色参与度失败'), 'danger');
-      }
-    } finally {
-      if (mountedRef.current) {
-        setTogglingRoleMode(false);
-      }
-    }
-  };
-
-  const handleToggleActivity = async (nextPaused: boolean) => {
-    if (togglingActivity || !runtimeReady || socialPaused === null) return;
-    setTogglingActivity(true);
-    try {
-      const res = await setSocialV2Activity(nextPaused);
-      if (!mountedRef.current) return;
-      pushToast(res.paused ? '已暂停社交运行时调度' : '已恢复社交运行时调度', 'success');
-      await refreshLiveData();
-    } catch (err) {
-      if (mountedRef.current) {
-        pushToast(formatErrorMessage(err, '更新暂停状态失败'), 'danger');
-      }
-    } finally {
-      if (mountedRef.current) {
-        setTogglingActivity(false);
-      }
-    }
-  };
 
   const handleResetSocialV2 = () => {
     openConfirm({
@@ -358,8 +311,8 @@ export const BehaviorParamsTab: React.FC = () => {
               {currentRoleMode && (
                 <SegmentedControl
                   value={currentRoleMode}
-                  disabled={togglingRoleMode}
-                  onChange={(next) => void handleRoleModeChange(next)}
+                  disabled={switchSaving}
+                  onChange={(next) => void commitSwitch(next)}
                   options={[
                     { value: 'active', label: 'active · 主动发言' },
                     { value: 'silent', label: 'silent · 静默观察' },
@@ -383,8 +336,8 @@ export const BehaviorParamsTab: React.FC = () => {
               </div>
               <Switch
                 checked={socialPaused === true}
-                disabled={togglingActivity || !runtimeReady || socialPaused === null}
-                onChange={(next) => void handleToggleActivity(next)}
+                disabled={switchSaving || socialPaused === null}
+                onChange={(next) => void commitSwitch(next)}
                 label="暂停社交调度"
               />
             </div>
