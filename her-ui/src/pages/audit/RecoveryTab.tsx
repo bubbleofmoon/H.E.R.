@@ -1,4 +1,5 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
+import { InspectTurnButton, RetainedTurnDialog, type TurnInspection } from '../../components/RetainedTurnList';
 import { Activity, AlertTriangle, ArrowUpRight, CheckCircle2, RotateCcw } from 'lucide-react';
 import {
   InboundGapRow,
@@ -77,6 +78,8 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
   onLoadMore,
 }) => {
   const { navigate, setInspector, openConfirm, pushToast, refreshLiveData } = useConsole();
+  const [inspection, setInspection] = useState<TurnInspection | null>(null);
+  const turnSection = useRef<HTMLDivElement>(null);
 
   const mergedTurns = useMemo(() => {
     const pausedMap = new Map((turnsData?.paused ?? []).map((p) => [p.turnId, p]));
@@ -164,13 +167,16 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
 
   return (
     <div className="space-y-4">
+      {inspection && (
+        <RetainedTurnDialog {...inspection} fallback={turnSection} onReturn={() => setInspection(null)} />
+      )}
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader
             title={`全局回合账本与暂停处置 (${turnsData?.pausedCount ?? 0} 个暂停)`}
             subtitle="跨会话展示活跃或等待管理员决策的回合"
           />
-          <div className="p-4">
+          <div className="p-4" ref={turnSection} role="region" aria-label="全局回合账本" tabIndex={-1}>
             {turnsError ? (
               <EmptyState
                 icon={<AlertTriangle className="h-6 w-6 text-danger-fg" />}
@@ -196,7 +202,7 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
                   const reasonText = turn.pauseReason || turn.pausedSummary?.reason || turn.reason;
                   return (
                     <div
-                      key={turn.turnId}
+                      key={JSON.stringify([turn.key, turn.turnId])}
                       className="rounded-md border border-hairline bg-subtle p-3 text-compact"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -206,6 +212,7 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
                             {turn.key}
                           </span>
                         </div>
+                        <InspectTurnButton turn={turn} onOpen={setInspection} />
                         <Button
                           size="sm"
                           variant="ghost"
