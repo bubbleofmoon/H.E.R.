@@ -6695,6 +6695,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn t702_harness_cancel_closes_dispatch_while_authority_poll_blocked() {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let model = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let (_root, mut hub, console) = harness_cap_fixture(
+                "harness-cancel-authority-poll",
+                Some(model.local_addr().unwrap()),
+            ).await;
+
+            let (before_check, cap_poll) = tokio::sync::oneshot::channel();
+            let _task = start_harness_cap_wake(&mut hub, |pipe| {
+                pipe.set_harness_cap_poll_hook(before_check);
+            }).await;
+
+            let (snapshot, _) = harness_cap_request(&console, "/api/socialV2/wake-snapshot").await;
+            harness_cap_response(snapshot, "application/json", "null").await;
+            let (request, _) = harness_cap_request(&model, "/v1/chat/completions").await;
+            let release_check = cap_poll.await.unwrap();
+
+            let turn_id = {
+                let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
+                turns
+                    .iter()
+                    .find(|t| t.key == HARNESS_CAP_KEY)
+                    .unwrap()
+                    .id
+                    .clone()
+            };
+
+            hub.active[HARNESS_CAP_KEY].control.cancel("owner stopped");
+
+            let harness = crate::harness::Harness::open(&hub.context).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    match harness.status(&turn_id).unwrap() {
+                        Some(crate::harness::Status::Cancelled) => break,
+                        Some(crate::harness::Status::Running) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        status => {
+                            panic!(
+                                "the harness must cancel while the cap poll is held: {status:?}"
+                            );
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the harness must cancel before the cap poll fence is released");
+
+            // The cancelled harness may have already closed its provider request.
+            drop(request);
+            set_harness_cap_engagement(&hub.context, Value::Null);
+            release_check.send(()).unwrap();
+            wait_for_harness_cap_wake(&hub).await;
+            let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
+            let closed = turns.iter().find(|t| t.id == turn_id).unwrap();
+            assert!(!closed.state.is_open(), "the bridge must settle the cancelled turn");
+        })
+        .await
+        .expect("the harness cancel fixture must settle");
+    }
+
+    #[tokio::test]
     async fn ticket159_reserved2_harness_cap_during_render_does_not_retry() {
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             let (_root, mut hub, console) = harness_cap_fixture("harness-cap-render", None).await;

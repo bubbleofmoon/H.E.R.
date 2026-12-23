@@ -396,8 +396,8 @@ impl RenderedProjection {
 /// Reserved2 keeps the current wake's full form available if replay loses its base briefing.
 #[derive(Default)]
 pub(crate) struct TurnDelivery {
-    /// An attachment turn can stop during synchronous admission, before its task exists.
-    pub media_cancel: Option<watch::Sender<bool>>,
+    /// Shared by the admitted bridge turn and its dispatch, including blocked authority checks.
+    pub turn_cancel: Option<watch::Sender<bool>>,
     /// Original journal grant. A delayed dispatch cannot re-authorize a denied reply.
     pub inbound_learning_revision: Option<i64>,
     pub recorder: Option<crate::turn_ledger::Recorder>,
@@ -1813,7 +1813,7 @@ impl Harness {
         filter_replay_material(&self.context, &request, &memory_store, &mut history);
         let store = self.store.clone();
         let (status_tx, status) = watch::channel(Status::Running);
-        let (cancel, cancelled) = match delivery.media_cancel.take() {
+        let (cancel, cancelled) = match delivery.turn_cancel.take() {
             Some(cancel) => {
                 let receiver = cancel.subscribe();
                 (cancel, receiver)
