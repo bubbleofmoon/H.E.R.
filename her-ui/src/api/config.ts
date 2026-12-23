@@ -480,6 +480,7 @@ export async function fetchGlobalSettingsHistory(params: {
 export async function undoGlobalSetting(
   entry: number,
   confirm = false,
+  expectedRevision?: string,
 ): Promise<{
   ok?: boolean;
   entry?: number;
@@ -490,6 +491,6 @@ export async function undoGlobalSetting(
 }> {
   return apiRequest('/api/settings/undo', {
     method: 'POST',
-    body: { entry, confirm },
+    body: { entry, confirm, expectedRevision },
   });
 }

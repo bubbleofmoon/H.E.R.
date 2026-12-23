@@ -275,7 +275,7 @@ fn settings_undo_to_absence_removes_legacy_alias_and_canonical_pointer_atomicall
             Ok(())
         }
     })));
-    let result = crate::settings::undo(&context, entry, "administrator", &|_| Ok(()));
+    let result = crate::settings::undo(&context, entry, "administrator", None, &|_| Ok(()));
     crate::guarded_file::STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
     assert_eq!(result.err().unwrap().0, 503);
     assert_eq!(stored_config(&root), before);
@@ -440,13 +440,13 @@ fn settings_ordinary_undo_never_binds_a_store_without_policy() {
     // A legacy list added after this write belongs to startup migration, never to an undo.
     write_config(&root, |doc| doc["rollout"] = json!({"rustGroups":[]}));
     let before = std::fs::read(settings_db(&root)).unwrap();
-    let refused = crate::settings::undo(&context, 99, "administrator", &|_| Ok(()));
+    let refused = crate::settings::undo(&context, 99, "administrator", None, &|_| Ok(()));
     assert_eq!(refused.err().unwrap().0, 404);
     let marker = root.0.join("data").join(crate::settings::POLICY_BINDING);
     assert!(!marker.exists(), "a refused undo created a binding");
     assert_eq!(std::fs::read(settings_db(&root)).unwrap(), before);
     let entry = history_page(&context, "").0[0]["entry"].as_i64().unwrap();
-    crate::settings::undo(&context, entry, "administrator", &|_| Ok(())).unwrap();
+    crate::settings::undo(&context, entry, "administrator", None, &|_| Ok(())).unwrap();
     assert!(!marker.exists());
     assert_eq!(audit_rows(&root).len(), 2, "an undo must not seed unrelated settings");
 }

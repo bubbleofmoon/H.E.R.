@@ -211,11 +211,11 @@ fn route_list_undo_preview_guards_absent_and_explicit_null() {
     let routes = json!([{"id": "alpha", "model": "m-alpha"}]);
     for (label, had_null) in [("absent", false), ("null", true)] {
         let (root, context) = model_fixture(&format!("undo list {label}"));
-        write_config(&root, |config| {
-            let mut harness = json!({"model": "fallback"});
-            if had_null { harness["routes"] = Value::Null; }
-            config["harness"] = harness;
-        });
+        write_config(&root, |config| config["harness"] = json!({"model":"fallback"}));
+        if had_null {
+            set_ok(&context, ROUTES_KEY, json!([{"id":"seed","model":"before-reset"}]));
+            assert_eq!(confirmed_route_reset(&context).1, 200);
+        }
         set_ok(&context, ROUTES_KEY, routes.clone());
         let entry = latest_entry(&context, ROUTES_KEY);
         let preview = route_preview_ok(&context, &entry);
@@ -240,11 +240,13 @@ fn route_list_undo_preview_guards_absent_and_explicit_null() {
 fn route_model_undo_preview_guards_absent_and_explicit_null() {
     for (label, had_null) in [("absent", false), ("null", true)] {
         let (root, context) = model_fixture(&format!("undo model {label}"));
-        write_config(&root, |config| {
-            let mut harness = json!({"routes": [{"id": "alpha", "model": "m-alpha"}], "decision": {"route": "alpha"}});
-            if had_null { harness["model"] = Value::Null; }
-            config["harness"] = harness;
-        });
+        write_config(&root, |config| config["harness"] = json!({
+            "routes": [{"id":"alpha", "model":"m-alpha"}], "decision":{"route":"alpha"}
+        }));
+        if had_null {
+            set_ok(&context, "harness.model", json!("before-reset"));
+            assert_eq!(post(&context, "/api/settings/reset", json!({"setting":"harness.model"})).0, 200);
+        }
         set_ok(&context, "harness.model", json!("replacement"));
         let entry = latest_entry(&context, "harness.model");
         let preview = route_preview_ok(&context, &entry);
@@ -307,7 +309,7 @@ fn route_undo_refuses_stale_changed_missing_and_ineligible_actions() {
         assert!((400..500).contains(&status), "invalid entry: {reply}");
     }
     let before = setting_view(&context, "harness.contextTokens")["value"].clone();
-    set_ok(&context, "harness.contextTokens", json!(12345));
+    set_ok(&context, "harness.contextTokens", json!({"third":12345}));
     let other = latest_entry(&context, "harness.contextTokens");
     let (status, reply) = admin_request(&context, "POST", "/api/settings/routes/undo-preview", Some(&json!({"entry": other})));
     assert!((400..500).contains(&status), "ineligible preview: {reply}");
@@ -784,16 +786,8 @@ fn model_settings_revision_tracks_undo_without_a_stored_row() {
         .find(|entry| entry["setting"] == key)
         .unwrap()["entry"]
         .clone();
-    assert_eq!(
-        admin_request(
-            &context,
-            "POST",
-            "/api/settings/undo",
-            Some(&json!({"entry":id}))
-        )
-        .0,
-        200
-    );
+    let preview = route_preview_ok(&context, &id);
+    assert_eq!(route_undo(&context, &id, preview["routeRevision"].clone()).0, 200);
     let after = read();
     assert!(after["stored"].is_null());
     assert_ne!(after["editRevision"], before);
@@ -1529,11 +1523,9 @@ fn harness_route_list_undo_preserves_fail_closed_over_unseeded_invalid_file_valu
     let (status, reply) = set_setting(&ctx_clean, ROUTES_KEY, valid);
     assert_eq!(status, 200, "{reply}");
     let (entries_clean, _) = history_page(&ctx_clean, "?setting=harness.routes");
-    let (status, reply) = post(
-        &ctx_clean,
-        "/api/settings/undo",
-        json!({"entry": entries_clean[0]["entry"]}),
-    );
+    let entry = &entries_clean[0]["entry"];
+    let preview = route_preview_ok(&ctx_clean, entry);
+    let (status, reply) = route_undo(&ctx_clean, entry, preview["routeRevision"].clone());
     assert_eq!(status, 200, "undo over absent routes must still restore fallback: {reply}");
     assert_eq!(next_turn_model(&ctx_clean).as_deref(), Ok("fallback"));
     assert!(stored_config(&root_clean)["harness"].get("routes").is_none());
@@ -1593,11 +1585,10 @@ fn harness_route_list_history_redacts_rotated_credentials() {
         !json!(entries_removed).to_string().contains(old_disk),
         "history must still redact removed disk key: {entries_removed:?}"
     );
-    let (undo_st, undo_reply) = post(
-        &disk_ctx,
-        "/api/settings/undo",
-        json!({"entry": entries_removed[0]["entry"]}),
-    );
+    let entry = &entries_removed[0]["entry"];
+    let preview = route_preview_ok(&disk_ctx, entry);
+    assert!(!preview.to_string().contains(old_disk));
+    let (undo_st, undo_reply) = route_undo(&disk_ctx, entry, preview["routeRevision"].clone());
     assert_eq!(undo_st, 200, "{undo_reply}");
     assert!(
         !undo_reply.to_string().contains(old_disk),

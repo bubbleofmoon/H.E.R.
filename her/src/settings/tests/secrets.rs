@@ -1376,7 +1376,7 @@ fn ticket443_r12_remove_from_config_always_scrubs_leaked_endpoint() {
     // Abort right after remove_from_config runs (before commit) to verify remove_from_config itself scrubbed config.json.
     crate::settings::PANIC_BEFORE_COMMIT.with(|p| p.set(true));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::settings::undo(&context, entry, "fixture-admin", &|_| Ok(()))
+        crate::settings::undo(&context, entry, "fixture-admin", None, &|_| Ok(()))
     }));
     crate::settings::PANIC_BEFORE_COMMIT.with(|p| p.set(false));
     assert!(res.is_err(), "expected PANIC_BEFORE_COMMIT after remove_from_config");

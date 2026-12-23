@@ -1553,7 +1553,7 @@ pub(crate) mod tests {
         let batch = vec![(&crate::settings::ADMINISTRATOR_PASSWORD, Value::Null)];
         let result = crate::settings::apply_changes(&context, batch, "administrator", "console");
         assert!(matches!(result, Err((409, _))));
-        let result = crate::settings::undo(&context, 1, "administrator", &|_| Ok(()));
+        let result = crate::settings::undo(&context, 1, "administrator", None, &|_| Ok(()));
         assert!(matches!(result, Err((409, _))));
         assert_eq!(probe.audit_count(), 1);
         assert!(

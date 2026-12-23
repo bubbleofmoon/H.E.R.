@@ -23,7 +23,7 @@ const isDecisionEffect = (value: unknown): value is RoutePlan['decisionEffect'] 
   value === 'unchanged' || value === 'lost' || value === 'restored' || value === 'changed-model';
 const checkSession = (session: number): void => { if (sessionRevisionNow() !== session) throw new Error(SESSION_CHANGED); };
 
-function sameValue(a: unknown, b: unknown): boolean {
+export function sameValue(a: unknown, b: unknown): boolean {
   if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, i) => sameValue(v, b[i]));
   if (!isRecord(a) || !isRecord(b)) return a === b;
   const keys = Object.keys(a);

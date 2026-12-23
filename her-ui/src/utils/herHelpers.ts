@@ -259,15 +259,16 @@ export function formatSettingWriteError(item: SettingItemView | undefined, error
     : formatErrorMessage(error, fallback);
 }
 
-export async function previewRouteReset(): Promise<{ description: string; revision: string }> {
-  const raw = await apiRequest<unknown>('/api/settings/routes/reset-preview', {
+export async function previewRouteReset(undo?: { entry: number; setting: string }): Promise<{ description: string; revision: string }> {
+  const raw = await apiRequest<unknown>(undo ? '/api/settings/routes/undo-preview' : '/api/settings/routes/reset-preview', {
     method: 'POST',
-    body: {},
+    body: undo ? { entry: undo.entry } : {},
   });
-  const invalid = () => new Error('路由重置预览返回无效数据，未执行重置。');
+  const invalid = () => new Error('路由预览返回无效数据，未应用更改。');
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw invalid();
   const record = raw as Record<string, unknown>;
-  if (record.ok !== true || record.setting !== 'harness.routes') throw invalid();
+  if (record.ok !== true || record.setting !== (undo?.setting ?? 'harness.routes') ||
+      (undo && (record.entry !== undo.entry || typeof record.decisionMissing !== 'boolean'))) throw invalid();
   const { routeRevision, beforeCount, afterCount, repairInvalidList, losesLastModel, decisionEffect } = record;
   const isCount = (value: unknown): value is number =>
     typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -275,7 +276,7 @@ export async function previewRouteReset(): Promise<{ description: string; revisi
     typeof routeRevision !== 'string' ||
     !/^[0-9a-f]{64}$/.test(routeRevision) ||
     !isCount(beforeCount) ||
-    !isCount(afterCount) || afterCount > 1 ||
+    !isCount(afterCount) || (!undo && afterCount > 1) ||
     typeof repairInvalidList !== 'boolean' ||
     losesLastModel !== (beforeCount > 0 && afterCount === 0) ||
     (decisionEffect !== 'unchanged' &&
@@ -291,12 +292,16 @@ export async function previewRouteReset(): Promise<{ description: string; revisi
     restored: '已保存的决策路由将恢复匹配。',
     'changed-model': '决策路由仍然匹配，但将调用不同的模型或协议。',
   };
-  const parts = [
+  const parts = undo ? [
+    `只撤销 ${undo.setting} 的第 ${undo.entry} 条变更。可用对话路由从 ${beforeCount} 条变为 ${afterCount} 条。`,
+    repairInvalidList ? '撤销会修复无效的路由列表。' : '',
+    record.decisionMissing ? '撤销后决策路由无法匹配，决策调用会暂停。' : effects[decisionEffect],
+  ] : [
     repairInvalidList ? '当前列表无效，重置将清除无效列表。' : '将清除全局路由列表。',
     `可用对话路由从 ${beforeCount} 条变为 ${afterCount} 条。回退模型和已保存的决策路由 ID 均保留。`,
     effects[decisionEffect],
   ];
-  if (losesLastModel) parts.push('重置后将没有可用的对话模型。');
+  if (losesLastModel) parts.push(undo ? '撤销后将没有可用的对话模型。' : '重置后将没有可用的对话模型。');
   return { description: parts.join(''), revision: routeRevision };
 }
 
