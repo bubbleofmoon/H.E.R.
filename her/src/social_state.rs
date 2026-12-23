@@ -1141,7 +1141,7 @@ fn set_mode_isolated_locked(
         }
     }
     drop(config_gate);
-    if changed {
+    if changed && mode_published {
         let schedule = crate::schedule::ScheduleStore::new(context);
         if !mode.supports_reminders() {
             if let Err(error) = schedule.pause_active_by_mode() {
@@ -1164,9 +1164,9 @@ fn set_mode_isolated_locked(
                 }
             }
         }
-    }
-    for (key, session) in retired {
-        let _ = stopper.stop_and_archive(context, &cfg, &key, &session);
+        for (key, session) in retired {
+            let _ = stopper.stop_and_archive(context, &cfg, &key, &session);
+        }
     }
     published?;
     crate::safe_println!("[console] 选定运行环境的模式已设置为 {mode}");
@@ -4738,12 +4738,45 @@ mod tests {
 
     #[test]
     fn mode_change_busy_transport_or_inbox_preserves_tokens_and_queued_input_until_retry() {
+        use crate::schedule::{Creator, ItemStatus, NewItem, PendingApprovalRequest, Repeat, ScheduleStore};
+
         let root = TestDir::new("mode-authority-busy");
-        let context = test_context(&root, json!({"ownerQQ":7001,"allow":{"groups":[42]}}));
+        let context = test_context(&root, json!({"ownerQQ":7001,"allow":{"groups":[42],"private":[7001]}}));
         let stopper = FakeStopper::new(true);
         set_mode_with(&context, "mimic", None, None, &*stopper).unwrap();
         let key = "group:42";
         let original = ensure_or_rotate(&context, key, false).unwrap();
+        crate::harness::store::seed_session(&context, key, "mode-session", &original);
+        let store = ScheduleStore::new(&context);
+        let now = crate::parity_clock::now_ms();
+        let active = store
+            .create(
+                NewItem {
+                    creator: Creator::Her,
+                    conversation: "private:7001".into(),
+                    text: "喝水".into(),
+                    at: now + 60_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: key.into(),
+                    text: "待审批提醒".into(),
+                    at: now + 120_000,
+                    repeat: Repeat::Once,
+                    target_user_id: Some("1001".into()),
+                    target_name: Some("审批对象".into()),
+                }),
+                now,
+            )
+            .unwrap();
         let admission = capture_admission(&context, key).unwrap();
         let journal = crate::inbound::Journal::open(&context).unwrap();
         let event = "group:42|message:1";
@@ -4768,16 +4801,27 @@ mod tests {
         let queued = || crate::inbound::Journal::open(&context).unwrap().replayable().unwrap();
         assert_eq!(queued().len(), 1);
 
+        let side_effects = || {
+            (
+                stopper.recorded_stops().len(),
+                store.item(&active.id).unwrap().unwrap().status,
+                store.pending_approvals().unwrap().len(),
+            )
+        };
         let assert_preserved = || {
             assert_eq!(mode_checked(&context).unwrap(), Mode::Mimic);
             assert_eq!(token(&context, key).unwrap().as_deref(), Some(original.as_str()));
+            assert_eq!(
+                live_sessions(&context).unwrap().get(key).map(String::as_str),
+                Some("mode-session")
+            );
             let replayable = queued();
             assert_eq!(replayable.len(), 1);
             assert_eq!(replayable[0].event_key, event);
             assert_eq!(state(event), ("received".to_string(), "live".to_string()));
             assert_eq!(state(processing), ("processing".to_string(), "live".to_string()));
             assert_eq!(state(backfilled), ("backfilled".to_string(), "backfill".to_string()));
-            assert!(stopper.recorded_stops().is_empty());
+            assert_eq!(side_effects(), (0, ItemStatus::Active, 1));
         };
         let change = || set_mode_with(&context, "closed-agent", None, None, &*stopper);
 
@@ -4809,6 +4853,8 @@ mod tests {
         assert_eq!(mode_checked(&context).unwrap(), Mode::ClosedAgent);
         assert_ne!(token(&context, key).unwrap().as_deref(), Some(original.as_str()));
         assert!(queued().is_empty());
+        assert_eq!(side_effects(), (1, ItemStatus::Paused, 0));
+        assert_eq!(stopper.recorded_stops(), [(key.to_owned(), "mode-session".to_owned())]);
         assert_eq!(state(processing), ("processing".to_string(), "live".to_string()));
         assert_eq!(state(backfilled), ("backfilled".to_string(), "backfill".to_string()));
     }
