@@ -1597,7 +1597,7 @@ pub(crate) fn record_held(
     key: &str,
     inbound: &[String],
 ) -> Result<(), String> {
-    record_held_checked(context, key, inbound, None, None).map(|_| ())
+    record_held_checked(&mut open_write(context)?, key, inbound, None, None).map(|_| ())
 }
 
 pub(crate) enum HeldPublication {
@@ -1607,7 +1607,7 @@ pub(crate) enum HeldPublication {
 }
 
 pub(crate) fn record_held_checked(
-    context: &RuntimeContext,
+    conn: &mut Connection,
     key: &str,
     inbound: &[String],
     expected_resets: Option<usize>,
@@ -1615,14 +1615,6 @@ pub(crate) fn record_held_checked(
 ) -> Result<HeldPublication, String> {
     // A guarded publication holds the social gate. It must never queue behind
     // a writer, and any Stop observed before commit must roll the event back.
-    let mut conn = if stopped.is_some() {
-        match crate::harness::store::try_open_write_connection(context) {
-            Ok(conn) => conn,
-            Err(err) => return Ok(HeldPublication::Deferred(err)),
-        }
-    } else {
-        open_write(context)?
-    };
     let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(tx) => tx,
         Err(err) if stopped.is_some() && matches!(

@@ -2521,7 +2521,7 @@ fn audit_request_identity(
 #[cfg(test)]
 std::thread_local! {
     static AFTER_ATTEMPT_RESERVED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
-    static BEFORE_FINAL_CAPACITY: std::cell::Cell<Option<Box<dyn FnOnce(std::time::Instant)>>> = const { std::cell::Cell::new(None) };
+    pub(crate) static BEFORE_FINAL_CAPACITY: std::cell::Cell<Option<Box<dyn FnOnce(std::time::Instant)>>> = const { std::cell::Cell::new(None) };
     pub(crate) static AFTER_MEDIA_CAPTURE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static BEFORE_MODEL_RECEIPT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static BEFORE_MODEL_SUBMISSION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
@@ -3084,6 +3084,19 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 if let Err(failure) = check_time(self.cancelled, self.deadline) {
                     return withdraw(failure);
                 }
+                // Snapshotting can block. Revalidate material and policy after
+                // it, and discard the candidate on any refit or withdrawal.
+                let capture = crate::upstream_capture::snapshot(self.context, || {
+                    ctx.capture_request(&fitted.chat, max_tokens)
+                });
+                #[cfg(test)]
+                if let Some(change) = AFTER_MEDIA_CAPTURE.take() {
+                    change();
+                }
+                let policy_failure = |error| match error {
+                    tools::CheckError::Revoked(_) => Failure::Cancelled,
+                    tools::CheckError::Unavailable(reason) => Failure::Failed(reason),
+                };
                 let validation = project(
                     &mut fitted,
                     &mut material_start,
@@ -3094,19 +3107,6 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 )
                 .map_err(Failure::Failed)
                 .and_then(|projected| {
-                    // Capture can block on the filesystem. Authorize the actual
-                    // fitted request after that work and publish only on submit.
-                    let capture = if projected.0 {
-                        None
-                    } else {
-                        crate::upstream_capture::snapshot(self.context, || {
-                            ctx.capture_request(&fitted.chat, max_tokens)
-                        })
-                    };
-                    #[cfg(test)]
-                    if let Some(change) = AFTER_MEDIA_CAPTURE.take() {
-                        change();
-                    }
                     let view_deadline = self
                         .deadline
                         .into_std()
@@ -3115,10 +3115,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         self.context,
                         &authority_menu,
                         view_deadline,
-                    ).map_err(|error| match error {
-                        tools::CheckError::Revoked(_) => Failure::Cancelled,
-                        tools::CheckError::Unavailable(reason) => Failure::Failed(reason),
-                    })?;
+                    ).map_err(policy_failure)?;
                     #[cfg(test)]
                     if let Some(change) = BEFORE_FINAL_CAPACITY.take() {
                         change(view_deadline);
@@ -3132,7 +3129,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     {
                         return Err(Failure::Failed("model view changed before submission".into()));
                     }
-                    Ok((projected, capture))
+                    Ok((projected, fresh))
                 });
 
                 // Any synchronous policy read can cross a turn boundary. Preserve
@@ -3152,7 +3149,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 if let Err(failure) = check_time(self.cancelled, self.deadline) {
                     return withdraw(failure);
                 }
-                let ((reserve_again, submitted_material), capture) = match (validation, live_cap) {
+                let ((reserve_again, submitted_material), fresh) = match (validation, live_cap) {
                     (_, Err(reason)) if reason == DEADLINE_EXCEEDED => {
                         return withdraw(Failure::Failed(reason));
                     }
@@ -3171,6 +3168,14 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     }
                     can_refit = false;
                     continue;
+                }
+                if !self.request.media.is_empty() {
+                    let current = self.request.tools.check_dispatch_authority(self.context, &fresh)
+                        .map_err(policy_failure)
+                        .and_then(|_| check_time(self.cancelled, self.deadline));
+                    if let Err(failure) = current {
+                        return withdraw(failure);
+                    }
                 }
                 break (attempt, prefix, submitted_material, capture);
             };

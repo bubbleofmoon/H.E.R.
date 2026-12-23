@@ -1324,6 +1324,8 @@ pub enum Outcome {
 
 // One bridge owns its conversation workers across gateway reconnects. A queued
 // job retains the original turn control until settlement or explicit eviction.
+// Leaf lock. Release it before journal I/O, sends, or dropping a job,
+// since Pending::drop reacquires it to remove the owned events.
 #[derive(Clone, Default)]
 pub(crate) struct Workers(std::sync::Arc<std::sync::Mutex<Queues>>);
 
@@ -1383,6 +1385,17 @@ struct Job {
     admission_retries: u8,
     control: Option<crate::turn_engine::TurnControl>,
     pending: Option<Pending>,
+}
+
+impl Job {
+    async fn settle(mut self, journal: &SharedJournal, processing: bool) -> Result<(), String> {
+        // Processing events cannot replay. Release ownership before recovery
+        // sees the commit and emits its one notification for a returned hold.
+        if processing {
+            drop(self.pending.take());
+        }
+        journal.mark_handled(self.inbound, now_ms()).await
+    }
 }
 
 pub struct Hub {
@@ -1967,9 +1980,13 @@ async fn worker_with_defer_counter(
                 None => break,
             }
         };
-        if let Err(error) = journal.mark_processing(job.inbound.clone(), now_ms()).await {
-            println!("[chat] ❌ {key} 事件状态写入失败：{error}");
-        }
+        let processing = match journal.mark_processing(job.inbound.clone(), now_ms()).await {
+            Ok(()) => true,
+            Err(error) => {
+                println!("[chat] ❌ {key} 事件状态写入失败：{error}");
+                false
+            }
+        };
         let cfg = match context.load_config() {
             Ok(cfg) => cfg,
             Err(error) => {
@@ -1981,7 +1998,7 @@ async fn worker_with_defer_counter(
             JobCheck::Valid => {}
             JobCheck::Stale(reason) => {
                 println!("[chat] {key} {}", if reason.is_empty() { "模式或权限已变化，丢弃排队的指令" } else { reason });
-                let _ = journal.mark_handled(job.inbound, now_ms()).await;
+                let _ = job.settle(&journal, processing).await;
                 continue;
             }
             JobCheck::Defer(reason) => {
@@ -1995,7 +2012,7 @@ async fn worker_with_defer_counter(
             Ok(e) => e.with_owner_interactions(mailbox.clone()),
             Err(error) => {
                 println!("[chat] ❌ {key} 无法初始化回合引擎：{error}");
-                let _ = journal.mark_handled(job.inbound, now_ms()).await;
+                let _ = job.settle(&journal, processing).await;
                 continue;
             }
         };
@@ -2122,7 +2139,7 @@ async fn worker_with_defer_counter(
                 }
             }
         }
-        if let Err(error) = journal.mark_handled(job.inbound, now_ms()).await {
+        if let Err(error) = job.settle(&journal, processing).await {
             println!("[chat] ❌ {key} 事件状态写入失败：{error}");
         }
     }
@@ -4307,6 +4324,58 @@ mod tests {
             "changing self_id must not reuse another bot identity's cached quote"
         );
         assert_eq!(mem.count("get_msg"), 2);
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn media_deadline_handed_back_event_is_visible_before_worker_resumes() {
+        let (root, context, journal) = t249_setup_runtime("handoff", "chat", json!({}), "http://127.0.0.1:1");
+        let key = "group:420042";
+        let event = "group:420042|message:recovered";
+        let keys = vec![event.to_string()];
+        journal.record_received(event.into(), key.into(), "{}".into(), now_ms()).await.unwrap();
+        let workers = Workers::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        workers.0.lock().unwrap().senders.insert(key.into(), tx);
+        let mut hub = Hub::new(&context, journal.clone(), &context.load_config().unwrap(), None)
+            .unwrap().with_workers(workers.clone());
+        hub.dispatch(key, Job {
+            prompt: Prompt::default(), media: vec![], ack: None, inbound: keys.clone(), owner: false,
+            resets: Some(0), mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
+            admission: None, admission_retries: 0, control: None, pending: None,
+        });
+        let job = rx.recv().await.unwrap();
+        assert!(workers.replayable(&journal).await.unwrap().is_empty());
+        journal.mark_processing(keys.clone(), now_ms()).await.unwrap();
+        // Start settlement behind a known journal reader. Do not poll the
+        // worker again until recovery observes and returns the committed row.
+        let reader = journal.clone();
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let paused = tokio::spawn(async move {
+            reader.run(move |_| {
+                entered.send(()).unwrap();
+                hold.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            }).await.unwrap();
+        });
+        wait.await.unwrap();
+        let mut settling = Box::pin(job.settle(&journal, true));
+        assert!(futures_util::poll!(settling.as_mut()).is_pending());
+        release.send(()).unwrap();
+        paused.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while journal.run(|j| j.stage_of(event)).await.unwrap().as_deref() != Some("handled") {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        journal.settle_events(keys, "received".into(), now_ms()).await.unwrap();
+        let saved = workers.replayable(&journal).await.unwrap();
+        settling.await.unwrap();
+        assert_eq!(saved.len(), 1, "recovery has only one notification");
+        assert_eq!(saved[0].1.item.event_key, event);
+        drop(hub);
         drop(journal);
         std::fs::remove_dir_all(root).unwrap();
     }

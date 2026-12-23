@@ -1382,11 +1382,21 @@ impl TurnEngine {
             use crate::turn_ledger::HeldPublication;
             let stop = active.control.subscribe_cancel();
             let stopped = || *stop.borrow() || active.chat_deadline.is_some_and(|end| std::time::Instant::now() >= end);
-            let _media_gate = if let Some(expected) = active.media_generation.as_ref() {
+            // File and sidecar validation may retry on Windows. Finish it
+            // before taking the shared gate and release the gate before close.
+            let mut conn = if active.media_generation.is_some() {
+                active.media_remaining().map_err(LedgerAdmissionError::Cancelled)?;
+                crate::harness::store::try_open_write_connection(&self.context)
+                    .map_err(LedgerAdmissionError::Deferred)?
+            } else {
+                crate::harness::store::open_write_connection(&self.context)?
+            };
+            let media_gate = if let Some(expected) = active.media_generation.as_ref() {
                 active.media_remaining().map_err(LedgerAdmissionError::Cancelled)?;
                 let unavailable = |_| LedgerAdmissionError::Deferred("会话检查未完成".into());
                 let gate = crate::conversation_state::try_acquire(&self.context).map_err(unavailable)?;
-                let current = media_token_snapshot(&self.context, &active.key).map_err(unavailable)?;
+                let current = media_token_snapshot(&self.context.without_read_retries(), &active.key)
+                    .map_err(unavailable)?;
                 if &current != expected {
                     return Err(LedgerAdmissionError::Cancelled("会话令牌已变化，丢弃旧附件".into()));
                 }
@@ -1398,11 +1408,11 @@ impl TurnEngine {
                 None
             };
             let publication = crate::turn_ledger::record_held_checked(
-                &self.context,
+                &mut conn,
                 &active.key,
                 &inbound,
                 expected_resets,
-                _media_gate.as_ref().map(|_| &stopped as &dyn Fn() -> bool),
+                media_gate.as_ref().map(|_| &stopped as &dyn Fn() -> bool),
             )
             .map_err(|err| {
                 if err == crate::turn_ledger::ADMISSION_RESET_STALE_ERR {
@@ -4777,26 +4787,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn media_deadline_provider_skips_generation_replaced_after_capture() {
-        let (fix, model, _) = media_peers().await;
-        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
-        let mut request = media_request(&fix, &TurnControl::default_harness());
-        let TurnPayload::Chat { ack, .. } = &mut request.payload else { unreachable!() };
-        *ack = None;
-        let ctx = fix.context.clone();
-        let (changed, observed) = tokio::sync::oneshot::channel();
-        crate::harness::AFTER_MEDIA_CAPTURE.set(Some(Box::new(move || {
-            crate::social_state::ensure_or_rotate(&ctx, "group:42", true).unwrap();
-            changed.send(()).unwrap();
-        })));
-        let outcome = tokio::select! {
-            biased;
-            _ = model.accept() => panic!("stale attachment submitted after capture"),
-            result = tokio::time::timeout(Duration::from_secs(5), engine.run(request)) => result.unwrap(),
-        };
-        observed.await.unwrap();
-        assert!(matches!(outcome.disposition, TurnDisposition::Cancelled { .. }), "{outcome:?}");
-        assert!(!fix.turns()[0].state.is_open());
+    async fn media_deadline_provider_skips_generation_replaced_before_dispatch() {
+        for after_capacity_snapshot in [false, true] {
+            let (fix, model, _) = media_peers().await;
+            let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
+            let mut request = media_request(&fix, &TurnControl::default_harness());
+            let TurnPayload::Chat { ack, .. } = &mut request.payload else { unreachable!() };
+            *ack = None;
+            let ctx = fix.context.clone();
+            let (changed, observed) = tokio::sync::oneshot::channel();
+            let rotate = move || {
+                crate::social_state::ensure_or_rotate(&ctx, "group:42", true).unwrap();
+                changed.send(()).unwrap();
+            };
+            if after_capacity_snapshot {
+                crate::harness::BEFORE_FINAL_CAPACITY.set(Some(Box::new(move |_| rotate())));
+            } else {
+                crate::harness::AFTER_MEDIA_CAPTURE.set(Some(Box::new(rotate)));
+            }
+            let outcome = tokio::select! {
+                biased;
+                _ = model.accept() => panic!("stale attachment submitted after final checks"),
+                result = tokio::time::timeout(Duration::from_secs(5), engine.run(request)) => result.unwrap(),
+            };
+            observed.await.unwrap();
+            assert!(matches!(outcome.disposition, TurnDisposition::Cancelled { .. }), "{outcome:?}");
+            assert!(!fix.turns()[0].state.is_open());
+        }
     }
 
     #[tokio::test]
