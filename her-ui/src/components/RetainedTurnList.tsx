@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { ApiRequestError, apiRequest, sessionRevisionNow, subscribeSession } from '../api/client';
 import { Button, containTab } from './Primitives';
+import { RetainedTimeline } from './RetainedTimeline';
 
 interface TurnRow {
   turnId: string;
@@ -37,7 +38,10 @@ function readPage(body: unknown, conversation: string, before: string | null, pr
 
 const empty: TurnPage = { turns: [], nextBefore: null };
 
-function RetainedTurnList({ conversation }: { conversation: string }) {
+function RetainedTurnList({ conversation, onOpenTurn }: {
+  conversation: string;
+  onOpenTurn: (turnId: string, button: HTMLButtonElement) => void;
+}) {
   const [page, setPage] = useState<TurnPage>(empty);
   const [phase, setPhase] = useState<Phase>('loading');
   const [request, setRequest] = useState({ previous: empty });
@@ -72,7 +76,13 @@ function RetainedTurnList({ conversation }: { conversation: string }) {
         <ul className="space-y-2">
           {page.turns.map(turn => (
             <li key={turn.turnId} data-turn-id={turn.turnId} className="border-b border-hairline pb-2">
-              <div className="break-all font-mono">{turn.turnId}</div>
+              <button
+                type="button"
+                className="block w-full break-all text-left font-mono underline underline-offset-2"
+                onClick={event => onOpenTurn(turn.turnId, event.currentTarget)}
+              >
+                {turn.turnId}
+              </button>
               <div className="text-caption text-fg-muted">{turn.code} · {turn.engine} · {turn.state}</div>
             </li>
           ))}
@@ -95,7 +105,23 @@ export function RetainedTurnDialog({ conversation, origin, onReturn }: {
   const ref = useRef<HTMLDialogElement>(null);
   const [session] = useState(sessionRevisionNow);
   const current = useSyncExternalStore(subscribeSession, sessionRevisionNow);
+  const [turnId, setTurnId] = useState<string | null>(null);
+  const turnButton = useRef<HTMLButtonElement | null>(null);
+  const listScroll = useRef(0);
   const title = useId();
+
+  function back() {
+    if (turnId !== null && session === current) setTurnId(null);
+    else onReturn();
+  }
+
+  function openTimeline(nextTurnId: string, button: HTMLButtonElement) {
+    const dialog = ref.current;
+    if (dialog) listScroll.current = dialog.scrollTop;
+    turnButton.current = button;
+    setTurnId(nextTurnId);
+  }
+
   useLayoutEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
@@ -105,32 +131,55 @@ export function RetainedTurnDialog({ conversation, origin, onReturn }: {
       origin.focus({ preventScroll: true });
     };
   }, [origin]);
+
+  useLayoutEffect(() => {
+    const dialog = ref.current!;
+    if (turnId !== null) {
+      dialog.scrollTop = 0;
+      dialog.querySelector('button')?.focus({ preventScroll: true });
+      return;
+    }
+    const button = turnButton.current;
+    if (!button?.isConnected) return;
+    dialog.scrollTop = listScroll.current;
+    button.focus({ preventScroll: true });
+  }, [turnId]);
+
   return (
     <dialog
       ref={ref}
       aria-labelledby={title}
       className="m-auto max-h-4/5 w-full max-w-2xl overflow-y-auto overscroll-contain rounded-xl border border-strong bg-overlay p-4 text-fg shadow-overlay"
-      onCancel={event => { event.preventDefault(); onReturn(); }}
+      onCancel={event => { event.preventDefault(); back(); }}
       onKeyDown={event => {
         event.stopPropagation();
         containTab(event, event.currentTarget);
         if ((event.ctrlKey || event.metaKey) && ['s', 'k'].includes(event.key.toLowerCase())) event.preventDefault();
         if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
           event.preventDefault();
-          onReturn();
+          back();
         }
       }}
     >
       <div className="mb-3 flex items-center justify-between gap-2">
         <div>
-          <h2 id={title} className="font-semibold">已保留轮次</h2>
-          <p className="break-all text-caption text-fg-muted">{conversation} · 只读 · 从新到旧</p>
+          <h2 id={title} className="font-semibold">{turnId !== null ? '轮次时间线' : '已保留轮次'}</h2>
+          <p className="break-all text-caption text-fg-muted">{conversation} · 只读{turnId === null && ' · 从新到旧'}</p>
         </div>
-        <Button onClick={onReturn}>返回</Button>
+        <Button onClick={back}>{turnId !== null ? '返回列表' : '返回'}</Button>
       </div>
       {session !== current
         ? <p role="alert">浏览器会话已变化，请返回后重新打开。</p>
-        : <RetainedTurnList key={conversation} conversation={conversation} />}
+        : (
+          <>
+            <div hidden={turnId !== null}>
+              <RetainedTurnList key={conversation} conversation={conversation} onOpenTurn={openTimeline} />
+            </div>
+            {turnId !== null && (
+              <RetainedTimeline conversation={conversation} turnId={turnId} />
+            )}
+          </>
+        )}
     </dialog>
   );
 }

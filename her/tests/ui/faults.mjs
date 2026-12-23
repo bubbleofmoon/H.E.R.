@@ -278,7 +278,7 @@ export async function runFaultSuite({
           await drawer.waitFor({ state: 'hidden', timeout: 8000 });
         });
       await runCheck(results, page, watcher, 'retained-list-keyboard',
-        'Read retained turns and restore focus, filters and draft without a save', () => verifyRetainedList(page));
+        'Read retained turns and restore focus, filters and draft without a save', () => verifyRetainedList(page, fixture));
 
       await openPage(page, canonical, '/settings', pages.settings);
 

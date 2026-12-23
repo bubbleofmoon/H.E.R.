@@ -69,7 +69,41 @@ fn timeline(context: &RuntimeContext, turn: &Recorder, after: i64) -> Value {
     let path = format!("{TURN}?turnId={}&after={after}", turn.id);
     let (status, reply) = admin_request(context, "GET", &path, None);
     assert_eq!(status, 200, "read timeline: {reply}");
+    assert_eq!(reply["after"], after);
+    assert_eq!(reply["turn"]["turnId"], turn.id);
     reply
+}
+
+#[test]
+fn inspector_requires_the_expected_conversation_before_exposing_evidence() {
+    let (_fixture, context, _) = fixture();
+    let first = Recorder::begin(&context, "group:42", "dsh", "message", "", &[], None).unwrap();
+    first.attempt("fixture-legacy", "fixture-session").unwrap();
+    for conversation in ["", "private:42", "group:420"] {
+        let (status, reply) = admin_request(
+            &context,
+            "GET",
+            &format!("{TURN}?turnId={}&conversation={conversation}", first.id),
+            None,
+        );
+        assert_eq!(status, 404);
+        assert!(reply.get("turn").is_none() && reply.get("events").is_none());
+        assert!(!reply.to_string().contains("fixture-legacy"));
+    }
+    let (status, reply) = admin_request(
+        &context,
+        "GET",
+        &format!("{TURN}?turnId={}&conversation=group:42&after=17", first.id),
+        None,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(reply["turn"]["turnId"], first.id);
+    assert_eq!(reply["conversation"], "group:42");
+    assert_eq!(reply["after"], 17);
+    assert_eq!(reply["nextAfter"], 17);
+    assert_eq!(reply["ledger"]["attempts"][0]["rpcId"], "fixture-legacy");
+    // The standalone inspector does not supply a conversation.
+    assert_eq!(timeline(&context, &first, 0)["conversation"], "group:42");
 }
 
 #[test]
