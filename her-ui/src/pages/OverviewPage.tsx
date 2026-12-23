@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -17,7 +17,6 @@ import {
   fetchTokenSummary,
   pendingIdentity,
   fetchTurns,
-  saveMode,
   saveRoleMode,
   saveSocialV2Activity,
 } from '../api/run';
@@ -35,6 +34,7 @@ import {
 } from '../components/Primitives';
 import { sessionRevisionNow, subscribeSession } from '../api/client';
 import { useConsole, usePageEditor } from '../stores/consoleStore';
+import { useModeEditor } from '../stores/useModeEditor';
 import { MODE_OPTIONS } from '../utils/participationMode';
 
 function formatCost(symbol: string | undefined, cost: number | undefined): string {
@@ -50,6 +50,7 @@ export const OverviewPage: React.FC = () => {
     conversations,
     pushToast,
     refreshLiveData,
+    setDirtyEntry,
     statusDetail: status,
     statusPhase,
     statusAt,
@@ -73,9 +74,10 @@ export const OverviewPage: React.FC = () => {
   const [pausedTurnCount, setPausedTurnCount] = useState(0);
   const [unresolvedGapCount, setUnresolvedGapCount] = useState(0);
 
-  const [modeEdit, setModeEdit] = useState<{ mode: string; preset: string } | null>(null);
-  const modeDraft = modeEdit?.mode ?? status?.mode ?? '';
-  const presetDraft = modeEdit?.preset ?? status?.closedAgentPreset ?? '';
+  const {
+    mode: modeDraft, preset: presetDraft, draft, change, available: modeAvailable,
+    saving: savingMode, conflict, canSave, save, discard,
+  } = useModeEditor();
   const [busyAction, setBusyAction] = useState(false);
   const [customReplies, setCustomReplies] = useState<Record<string, { text: string; expiresAt: number }>>({});
   useEffect(() => subscribeSession(() => setCustomReplies({})), []);
@@ -99,10 +101,17 @@ export const OverviewPage: React.FC = () => {
     }, Math.max(0, next - Date.now()));
     return () => window.clearTimeout(timer);
   }, [queue, customReplies]);
-  usePageEditor(busyAction, React.useMemo(() => {
-    const changed = modeDraft !== (status?.mode ?? '') || presetDraft !== (status?.closedAgentPreset ?? '');
-    return changed || Object.values(customReplies).some(reply => reply.text) ? { label: '总览中的未保存内容' } : null;
-  }, [modeDraft, presetDraft, status?.mode, status?.closedAgentPreset, customReplies]));
+  usePageEditor(busyAction || savingMode, React.useMemo(() =>
+    Object.values(customReplies).some(reply => reply.text) ? { label: '总览中的答复草稿' } : null,
+  [customReplies]));
+  useLayoutEffect(() => {
+    if (!draft) return;
+    setDirtyEntry({
+      revision: draft, count: 1, label: '未应用的参与模式变更',
+      hasValidationErrors: busyAction || !canSave, onSave: save, onDiscard: discard,
+    });
+    return () => setDirtyEntry(null);
+  }, [draft, setDirtyEntry, busyAction, canSave, save, discard]);
 
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
@@ -193,26 +202,10 @@ export const OverviewPage: React.FC = () => {
 
   const selectedMode = MODE_OPTIONS.find((option) => option.value === modeDraft);
   const ready = statusPhase === 'ready';
-  const modeAvailable = ready && MODE_OPTIONS.some(option => option.value === status?.mode);
   const roleAvailable = ready && (status?.roleMode === 'active' || status?.roleMode === 'silent');
   const pauseAvailable = ready && typeof status?.socialV2Paused === 'boolean';
   const gateway = ready ? status?.snowluma : undefined;
   const gatewayReady = gateway?.ready === true;
-
-  const handleSaveMode = async () => {
-    if (busyAction || !modeAvailable || !selectedMode) return;
-    setBusyAction(true);
-    try {
-      await saveMode(modeDraft, modeDraft === 'closed-agent' ? presetDraft : undefined);
-      setModeEdit(null);
-      pushToast(`参与模式已切换为 ${selectedMode.label}`, 'success');
-      await refreshAll(true);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : '切换参与模式失败', 'danger');
-    } finally {
-      if (mountedRef.current) setBusyAction(false);
-    }
-  };
 
   const handleToggleSilent = async (nextSilent: boolean) => {
     if (busyAction || !roleAvailable) return;
@@ -634,7 +627,7 @@ export const OverviewPage: React.FC = () => {
                   id="overview-global-mode"
                   value={modeDraft}
                   disabled={busyAction || !modeAvailable}
-                  onChange={e => setModeEdit({ mode: e.target.value, preset: presetDraft })}
+                  onChange={e => change(e.target.value, presetDraft)}
                 >
                   {!selectedMode && (
                     <option value={modeDraft}>{modeDraft || '—'}</option>
@@ -657,17 +650,22 @@ export const OverviewPage: React.FC = () => {
                     type="text"
                     value={presetDraft}
                     disabled={busyAction || !modeAvailable}
-                    onChange={e => setModeEdit({ mode: modeDraft, preset: e.target.value })}
+                    onChange={e => change(modeDraft, e.target.value)}
                     placeholder="可选预设 ID"
                   />
                 </div>
               )}
 
+              {conflict && (
+                <p className="text-caption text-warn-fg" role="status">
+                  模式或预设已在别处变更。请核对已保存的值，放弃旧草稿后重新编辑。
+                </p>
+              )}
               <Button
                 size="sm"
                 variant="primary"
-                disabled={busyAction || !modeAvailable || !selectedMode}
-                onClick={() => void handleSaveMode()}
+                disabled={busyAction || !canSave}
+                onClick={() => void save()}
                 className="w-full"
               >
                 切换参与模式

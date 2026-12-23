@@ -23,7 +23,10 @@ import {
   setUnauthorizedHandler,
   submitLogout,
 } from '../api/client';
-import { fetchPendingDetailed, fetchStatusDetail, withoutExpiredQuestions, type PendingQueue, type StatusDetail } from '../api/run';
+import {
+  fetchPendingDetailed, fetchStatusDetail, sameSelection, saveMode, selectionOf, withoutExpiredQuestions,
+  type ModeSelection, type PendingQueue, type StatusDetail,
+} from '../api/run';
 import {
   InspectorTarget,
   LEGACY_REDIRECTS,
@@ -102,6 +105,8 @@ interface ConsoleContextValue extends Observation {
   authenticate: (submit: () => Promise<void>, destination: string) => Promise<void>;
   refreshAuthAndShell: () => Promise<void>;
   refreshLiveData: () => Promise<void>;
+  modeSaving: boolean;
+  commitMode: (next: ModeSelection, expected: ModeSelection) => Promise<boolean>;
   liveDisconnected: boolean;
   signOut: () => Promise<void>;
   theme: ThemeMode;
@@ -462,7 +467,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (!next?.sources.reminders || !next.sources.interactions) pushToast('审批已处理，待办未能完整刷新，请刷新总览。', 'warn');
   }, [pushToast]);
 
-  const refreshLiveData = useCallback(async () => {
+  const readLiveData = useCallback(async () => {
     if (signingOutRef.current) return;
     const seq = ++liveSeqRef.current;
     const session = sessionRevisionNow();
@@ -567,7 +572,47 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ) {
       setQqLoginState(qqRes.value.state);
     }
+    return statusRes.status === 'fulfilled' ? statusRes.value : undefined;
   }, []);
+
+  const refreshLiveData = useCallback(async () => { await readLiveData(); }, [readLiveData]);
+  const modeInFlight = useRef(false);
+  const [modeSaving, setModeSaving] = useState(false);
+  const commitMode = useCallback(async (next: ModeSelection, expected: ModeSelection) => {
+    if (modeInFlight.current || signingOutRef.current) return false;
+    const session = sessionRevisionNow();
+    const current = () => session === sessionRevisionNow() && !signingOutRef.current;
+    modeInFlight.current = true;
+    setModeSaving(true);
+    try {
+      let acknowledged = false;
+      let rejection: ApiRequestError | undefined;
+      try {
+        acknowledged = sameSelection(await saveMode(next, expected), next);
+      } catch (error) {
+        // A lost reply may follow a successful commit. Verify by reading, never replaying.
+        if (error instanceof ApiRequestError && error.status !== 408 && error.status < 500) {
+          rejection = error;
+        }
+      }
+      if (!current()) return false;
+      const observed = await readLiveData();
+      if (!current()) return false;
+      if (rejection) {
+        pushToast(rejection.status === 409 ? '参与模式或预设已在别处变更，已保留草稿。' : rejection.message, 'danger');
+        return false;
+      }
+      if (!observed || !sameSelection(selectionOf(observed), next)) {
+        pushToast(acknowledged ? '模式已提交，当前状态未能核实。请刷新后检查。' : '未确认参与模式，已保留草稿。请先刷新检查。', 'warn');
+        return false;
+      }
+      pushToast(acknowledged ? '参与模式已保存。' : '已重新读取并确认参与模式。', 'success');
+      return true;
+    } finally {
+      modeInFlight.current = false;
+      setModeSaving(false);
+    }
+  }, [pushToast, readLiveData]);
 
   const cancelRefresh = useCallback(() => {
     authSeqRef.current++;
@@ -1119,6 +1164,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         authenticate,
         refreshAuthAndShell,
         refreshLiveData,
+        modeSaving,
+        commitMode,
         liveDisconnected,
         signOut,
         theme,

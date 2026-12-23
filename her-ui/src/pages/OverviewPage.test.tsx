@@ -75,6 +75,124 @@ function Probe() {
 describe('participation mode controls', () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  function installModeMock(initial: { mode: string; closedAgentPreset: string }) {
+    installFetchMock({ active: false }, initial.mode);
+    const base = globalThis.fetch;
+    const state = { ...initial };
+    let reads = 0;
+    const posts: { body: Record<string, unknown>; resolve: (r: Response) => void; reject: (e: unknown) => void }[] = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url === '/api/status') {
+        reads += 1;
+        return Response.json({ ...(await (await base(input, init)).json()), ...state });
+      }
+      if (url === '/api/mode' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}'));
+        return new Promise<Response>((resolve, reject) => posts.push({ body, resolve, reject }));
+      }
+      return base(input, init);
+    }));
+    const mount = () => {
+      render(<ConsoleProvider><Probe /><OverviewPage /><BehaviorParamsTab /></ConsoleProvider>);
+      const overview = () => screen.getByLabelText('管理员代理预设') as HTMLInputElement;
+      const behavior = () => screen.getByLabelText('closed-agent 预设') as HTMLInputElement;
+      const saveBehavior = () => screen.getByRole('button', { name: /应用运行模式|应用中/ }) as HTMLButtonElement;
+      return {
+        overview, behavior, saveBehavior, reads: () => reads,
+        overviewMode: screen.getByLabelText('全局参与模式'),
+        submitOverview: () => fireEvent.click(screen.getByRole('button', { name: '切换参与模式' })),
+        submitBehavior: () => fireEvent.click(saveBehavior()),
+      };
+    };
+    return { state, posts, mount };
+  }
+
+  it('serializes saves and preserves newer drafts', async () => {
+    const { state, posts, mount } = installModeMock({ mode: 'closed-agent', closedAgentPreset: 'saved' });
+    const ui = mount();
+    await waitFor(() => expect(ui.overviewMode).toHaveValue('closed-agent'));
+    expect(ui.overview()).toHaveValue('saved');
+    expect(ui.behavior()).toHaveValue('saved');
+    fireEvent.change(ui.overview(), { target: { value: '' } });
+    expect(ui.behavior()).toHaveValue('saved');
+    fireEvent.change(ui.behavior(), { target: { value: 'unsaved' } });
+    expect(ui.saveBehavior()).toBeEnabled();
+    const before = ui.reads();
+    ui.submitOverview();
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toEqual({ mode: 'closed-agent', closedAgentPreset: '', expected: { mode: 'closed-agent', closedAgentPreset: 'saved' } });
+    expect(ui.saveBehavior()).toBeDisabled();
+    expect(ui.overview()).toBeEnabled();
+    fireEvent.change(ui.overview(), { target: { value: 'newer' } });
+    expect(ui.overview()).toHaveValue('newer');
+    state.closedAgentPreset = '';
+    await act(async () => { posts[0].resolve(Response.json({ ok: true, ...state })); });
+    await waitFor(() => expect(ui.reads()).toBeGreaterThan(before));
+    expect(ui.overview()).toHaveValue('newer');
+    expect(ui.behavior()).toHaveValue('unsaved');
+    expect(ui.saveBehavior()).toBeDisabled();
+    ui.submitOverview();
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts[1].body).toEqual({ mode: 'closed-agent', closedAgentPreset: 'newer', expected: { ...state } });
+    state.closedAgentPreset = 'newer';
+    await act(async () => { posts[1].resolve(Response.json({ ok: true, ...state })); });
+  });
+
+  it('resolves lost reply via exact readback without duplicate POST', async () => {
+    const { state, posts, mount } = installModeMock({ mode: 'closed-agent', closedAgentPreset: '' });
+    const ui = mount();
+    await waitFor(() => expect(ui.overviewMode).toHaveValue('closed-agent'));
+    fireEvent.change(ui.behavior(), { target: { value: 'applied' } });
+    ui.submitBehavior();
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toEqual({ mode: 'closed-agent', closedAgentPreset: 'applied', expected: { mode: 'closed-agent', closedAgentPreset: '' } });
+    const before = ui.reads();
+    state.closedAgentPreset = 'applied';
+    await act(async () => { posts[0].reject(new TypeError('network lost')); });
+    await waitFor(() => expect(ui.reads()).toBeGreaterThan(before));
+    expect(ui.saveBehavior()).toBeDisabled();
+    expect(ui.behavior()).toHaveValue('applied');
+    expect(posts).toHaveLength(1);
+  });
+
+  it('keeps draft and refuses auto-retry on 409 conflict', async () => {
+    const { state, posts, mount } = installModeMock({ mode: 'closed-agent', closedAgentPreset: 'saved' });
+    const ui = mount();
+    await waitFor(() => expect(ui.overviewMode).toHaveValue('closed-agent'));
+    fireEvent.change(ui.behavior(), { target: { value: 'mine' } });
+    ui.submitBehavior();
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const before = ui.reads();
+    state.closedAgentPreset = 'theirs';
+    await act(async () => { posts[0].resolve(Response.json({ ok: false }, { status: 409 })); });
+    await waitFor(() => expect(ui.reads()).toBeGreaterThan(before));
+    await waitFor(() => expect(ui.saveBehavior()).toBeDisabled());
+    expect(ui.behavior()).toHaveValue('mine');
+    expect(posts).toHaveLength(1);
+  });
+
+  it('keeps keyboard priority and submits the original alias pair only once', async () => {
+    const { state, posts, mount } = installModeMock({ mode: 'simulation', closedAgentPreset: 'hidden' });
+    const ui = mount();
+    await waitFor(() => expect(ui.overviewMode).toHaveValue('mimic'));
+    fireEvent.change(ui.overviewMode, { target: { value: 'chatonly' } });
+    const save = () => fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    save();
+    expect(posts).toHaveLength(0);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(ui.overviewMode).toHaveValue('chatonly');
+    save();
+    save();
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toEqual({ mode: 'chatonly', expected: { mode: 'mimic', closedAgentPreset: 'hidden' } });
+    state.mode = 'chatonly';
+    await act(async () => { posts[0].resolve(Response.json({ ok: true, ...state })); });
+    expect(posts).toHaveLength(1);
+  });
+
+
   it('does not revive a status observation after the session is replaced', async () => {
     installFetchMock({ active: false });
     const base = globalThis.fetch;
