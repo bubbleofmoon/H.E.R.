@@ -1490,10 +1490,10 @@ impl Failure {
 enum ModelFailure {
     Cancelled(Option<Usage>),
     InputLength(Option<crate::quota_backoff::QuotaSignal>),
-    Dropped(String),
+    Dropped(crate::model_failure::Failure),
     /// HTTP 429, with the wait the response asked for (`rate_limit_wait`).
     RateLimited {
-        reason: String,
+        reason: crate::model_failure::Failure,
         wait: Option<Duration>,
         rejected: bool,
         quota_signal: Option<crate::quota_backoff::QuotaSignal>,
@@ -1501,24 +1501,14 @@ enum ModelFailure {
     /// A response that ended on a stop no answer may use (a content filter, or a stop other than completion or a
     /// tool call). Its usage is charged before the miss is decided, so a failover asks the next route for what is left.
     Stopped {
-        reason: String,
+        reason: crate::model_failure::Failure,
         end: Box<StreamEnd>,
         quota_signal: Option<crate::quota_backoff::QuotaSignal>,
     },
     Terminal {
-        reason: String,
+        reason: crate::model_failure::Failure,
         quota_signal: Option<crate::quota_backoff::QuotaSignal>,
     },
-}
-
-
-impl From<String> for ModelFailure {
-    fn from(reason: String) -> Self {
-        Self::Terminal {
-            reason,
-            quota_signal: None,
-        }
-    }
 }
 
 /// The routes a turn has used so far.
@@ -2356,13 +2346,13 @@ struct TurnStepOutput {
 }
 
 fn missed_step(
-    class: &'static str,
-    summary: String,
+    failure: crate::model_failure::Failure,
     kept: &[ChatMessage],
     response_usage: Option<Option<Usage>>,
     request_bytes: usize,
     quota_signal: Option<crate::quota_backoff::QuotaSignal>,
 ) -> routes::StepResult<TurnStepOutput> {
+    let class = failure.class;
     let miss = if class == "empty-response" {
         routes::Miss::Empty
     } else {
@@ -2375,7 +2365,7 @@ fn missed_step(
     };
     routes::StepResult::Missed {
         miss,
-        summary,
+        failure,
         response_usage,
         request_bytes,
         message_refs,
@@ -3337,12 +3327,12 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 Err(ModelFailure::RateLimited { .. }) => ("quota", observed.as_ref(), false),
                 Err(ModelFailure::Cancelled(usage)) => ("cancelled", usage.as_ref(), false),
                 Err(ModelFailure::Stopped { reason, end, .. }) => (
-                    crate::model_failure::Failure::classify("", reason).class,
+                    reason.class,
                     end.captured_usage.as_ref(),
                     false,
                 ),
                 Err(ModelFailure::Terminal { reason, .. }) => {
-                    let class = crate::model_failure::Failure::classify("", reason).class;
+                    let class = reason.class;
                     (
                         if matches!(class, "network" | "timeout") {
                             "unconfirmed"
@@ -3373,7 +3363,10 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 Err(ModelFailure::InputLength(quota_signal)) => {
                     return routes::StepResult::Missed {
                         miss: routes::Miss::InputLength(size),
-                        summary: budget::length_rejected(),
+                        failure: crate::model_failure::Failure::new(
+                            "input-length",
+                            "CONTEXT_LENGTH_EXCEEDED",
+                        ),
                         response_usage: None,
                         request_bytes,
                         message_refs: Vec::new(),
@@ -3393,9 +3386,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     quota_signal,
                 }) => {
                     let response_usage = Some(end.captured_usage.clone());
-                    let class = crate::model_failure::Failure::classify("", &reason).class;
                     return missed_step(
-                        class,
                         reason,
                         &kept,
                         response_usage,
@@ -3406,7 +3397,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 Err(ModelFailure::Dropped(reason)) => {
                     return routes::StepResult::Missed {
                         miss: routes::Miss::Dropped,
-                        summary: reason,
+                        failure: reason,
                         response_usage: observed.map(Some),
                         request_bytes,
                         message_refs: Vec::new(),
@@ -3422,7 +3413,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 }) => {
                     return routes::StepResult::Missed {
                         miss: routes::Miss::RateLimited { wait },
-                        summary: reason,
+                        failure: reason,
                         response_usage: observed.map(Some),
                         request_bytes,
                         message_refs: Vec::new(),
@@ -3434,9 +3425,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     reason,
                     quota_signal,
                 }) => {
-                    let class = crate::model_failure::Failure::classify("", &reason).class;
                     return missed_step(
-                        class,
                         reason,
                         &kept,
                         observed.map(Some),
@@ -3496,17 +3485,14 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 };
             }
             let text = content.joined_texts().unwrap_or_default();
-            if calls.is_empty() {
-                if let Some(failure) = crate::model_failure::plain_output_failure(&text) {
-                    return missed_step(
-                        failure.class,
-                        failure.summary(),
-                        &kept,
-                        response_usage,
-                        request_bytes,
-                        quota_signal,
-                    );
-                }
+            if calls.is_empty() && text.trim().is_empty() {
+                return missed_step(
+                    crate::model_failure::Failure::new("empty-response", "EMPTY_ANSWER"),
+                    &kept,
+                    response_usage,
+                    request_bytes,
+                    quota_signal,
+                );
             }
             let message = ChatMessage::assistant(content)
                 .with_reasoning_content(end.captured_reasoning_content);
@@ -3662,7 +3648,7 @@ async fn model_step(
             }
             None => {
                 break Err(ModelFailure::Dropped(
-                    crate::model_failure::Failure::new("network", "INCOMPLETE_STREAM").summary(),
+                    crate::model_failure::Failure::new("network", "INCOMPLETE_STREAM"),
                 ))
             }
         }
@@ -3678,12 +3664,12 @@ async fn model_step(
     let end_quota_signal = take_stream_quota(&mut end);
     end.captured_usage = facts.usage.clone();
     if let Err(failure) = facts.finish(protocol, &mut end) {
-        let reason = routes::redact_credentials(&failure.summary(), credentials);
+        let failure = routes::redacted_failure(failure, credentials);
         if failure.code == "INCOMPLETE_STREAM" {
-            return Err(ModelFailure::Dropped(reason));
+            return Err(ModelFailure::Dropped(failure));
         }
         return Err(ModelFailure::Stopped {
-            reason,
+            reason: failure,
             end: Box::new(end),
             quota_signal: end_quota_signal,
         });
@@ -3692,7 +3678,8 @@ async fn model_step(
 }
 
 fn model_error(error: genai::Error, credentials: &[String], opening: bool) -> ModelFailure {
-    let (miss, reason, quota_signal) = routes::classify_genai_error_with_quota(&error, credentials);
+    let (miss, failure, quota_signal) =
+        routes::classify_genai_error_with_quota(&error, credentials);
     match miss {
         // An accepted stream may already have performed a hosted action.
         // Only a definitive rejection while opening can authorize a smaller retry.
@@ -3704,21 +3691,20 @@ fn model_error(error: genai::Error, credentials: &[String], opening: bool) -> Mo
                 ModelFailure::InputLength(quota_signal)
             } else {
                 ModelFailure::Terminal {
-                    reason: crate::model_failure::Failure::new("backend", "INCOMPLETE_STREAM")
-                        .summary(),
+                    reason: crate::model_failure::Failure::new("backend", "INCOMPLETE_STREAM"),
                     quota_signal,
                 }
             }
         }
-        routes::Miss::Dropped => ModelFailure::Dropped(reason),
+        routes::Miss::Dropped => ModelFailure::Dropped(failure),
         routes::Miss::RateLimited { wait } => ModelFailure::RateLimited {
-            reason,
+            reason: failure,
             wait,
             quota_signal,
             rejected: opening && routes::http_status(&error) == Some(429),
         },
         routes::Miss::Empty | routes::Miss::Failed { .. } => ModelFailure::Terminal {
-            reason,
+            reason: failure,
             quota_signal,
         },
     }

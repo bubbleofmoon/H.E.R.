@@ -2971,7 +2971,38 @@ impl TurnEngine {
         facts.segments = turn.timing(begun, capacity_wait);
         self.record_facts(&key, Some(&recorder.id), &facts);
 
-        let result = if let Some(reason) = settled_cap {
+        // Persist earlier failures even when the final route reached a cap or paused.
+        let failures = turn.route_failures();
+        for failure in &failures {
+            if self.context.shadow.is_none() {
+                println!(
+                    "[failover] {key} harness route {} failed ({})",
+                    failure.route, failure.failure.summary()
+                );
+            }
+            let call = crate::model_failure::RefusalCall {
+                turn_id: &recorder.id,
+                route: Some(&failure.route),
+                index: Some(failure.model_call),
+                rpc_id: None,
+            };
+            self.alert_backend_failure(
+                active,
+                cfg,
+                "harness",
+                "openai",
+                &failure.model,
+                &failure.failure,
+                &failure.message_refs,
+                Some(call),
+                failure.terminal && !capped && !invalidated && matches!(status, Status::Failed(_)),
+            );
+        }
+        if !failures.is_empty() {
+            crate::harness::route_health::alert_if_owed(&self.context, cfg, &key);
+        }
+
+        if let Some(reason) = settled_cap {
             let observation = reason == "observationSleep";
             let outcome = if observation {
                 "completed"
@@ -2997,9 +3028,7 @@ impl TurnEngine {
                 Some(active.turn_token.clone()),
                 crate::harness::DEADLINE_EXCEEDED.to_owned(),
             );
-        } else {
-            result
-        };
+        }
 
         match &status {
             Status::Paused { reason, detail } => {
@@ -3017,38 +3046,6 @@ impl TurnEngine {
                 self.finish_turn(active, "cancelled", "harness turn cancelled");
             }
             _ => {}
-        }
-
-        let model_end = matches!(&result, Err(error) if error.starts_with("model/backend "));
-        let failures = turn.route_failures();
-        let count = failures.len();
-        for (index, failure) in failures.iter().enumerate() {
-            if self.context.shadow.is_none() {
-                println!(
-                    "[failover] {key} harness route {} failed ({})",
-                    failure.route, failure.summary
-                );
-            }
-            let classified = crate::model_failure::Failure::classify("", &failure.summary);
-            let call = crate::model_failure::RefusalCall {
-                turn_id: &recorder.id,
-                index: Some(failure.model_call),
-                rpc_id: None,
-            };
-            self.alert_backend_failure(
-                active,
-                cfg,
-                "harness",
-                "openai",
-                &failure.model,
-                &classified,
-                &failure.message_refs,
-                Some(call),
-                model_end && index + 1 == count,
-            );
-        }
-        if count > 0 {
-            crate::harness::route_health::alert_if_owed(&self.context, cfg, &key);
         }
         if matches!(&status, Status::Failed(_))
             && turn.route_chain_exhausted()
@@ -3071,7 +3068,7 @@ impl TurnEngine {
             Err(error) => {
                 active.owner_interaction_closed = turn.owner_interaction_closed();
                 if error == crate::harness::DEADLINE_EXCEEDED && !active.owner_interaction_closed {
-                    let classified = crate::model_failure::Failure::classify("", &error);
+                    let classified = crate::model_failure::Failure::new("timeout", "TIMEOUT");
                     self.alert_backend_failure(
                         active,
                         cfg,
@@ -3354,26 +3351,22 @@ impl TurnEngine {
         }
 
         let count = turn.route_failures.len();
-        let is_fail = matches!(turn.result, ScriptResult::Fail { .. });
+        let is_fail = !capped && !invalidated && !cancelled_externally
+            && matches!(&turn.result, ScriptResult::Fail { message, .. } if message != ADMISSION_CHANGED);
         for (index, failure) in turn.route_failures.iter().enumerate() {
-            let classified = crate::model_failure::Failure::classify("", &failure.summary);
             let call = crate::model_failure::RefusalCall {
                 turn_id: &recorder.id,
+                route: Some(&failure.route),
                 index: Some(failure.model_call),
                 rpc_id: failure.rpc_id.as_deref(),
-            };
-            let backend = if failure.route.is_empty() {
-                "scripted"
-            } else {
-                failure.route.as_str()
             };
             self.alert_backend_failure(
                 active,
                 cfg,
-                backend,
+                "scripted",
                 &failure.provider,
                 &failure.model,
-                &classified,
+                &failure.failure,
                 &failure.message_refs,
                 Some(call),
                 is_fail && index + 1 == count,
@@ -3554,6 +3547,7 @@ impl TurnEngine {
                             &[],
                             Some(crate::model_failure::RefusalCall {
                                 turn_id: &recorder.id,
+                                route: None,
                                 index: Some(1),
                                 rpc_id: None,
                             }),
@@ -4027,7 +4021,7 @@ pub(crate) struct ScriptRouteFailure {
     pub route: String,
     pub model: String,
     pub provider: String,
-    pub summary: String,
+    pub failure: crate::model_failure::Failure,
     pub model_call: usize,
     pub message_refs: Vec<Value>,
     pub rpc_id: Option<String>,
@@ -5270,7 +5264,7 @@ mod tests {
                 route: "primary".into(),
                 model: "model-a".into(),
                 provider: "openai".into(),
-                summary: "model/backend refusal (SAFETY)".into(),
+                failure: crate::model_failure::Failure::new("refusal", "SAFETY"),
                 model_call: 2,
                 message_refs: vec![json!({"messageId": "tool-9", "seq": 9})],
                 rpc_id: None,
@@ -5314,6 +5308,7 @@ mod tests {
         assert_eq!(refusals.len(), 1);
         assert_eq!(refusals[0]["errorClass"], "refusal");
         assert_eq!(refusals[0]["errorCode"], "SAFETY");
+        assert_eq!(refusals[0]["route"], "primary");
         assert_eq!(refusals[0]["modelCall"], 2);
         assert_eq!(
             refusals[0]["messages"],
@@ -6906,7 +6901,7 @@ mod tests {
                         route: "primary".into(),
                         model: "model-a".into(),
                         provider: "openai".into(),
-                        summary: "model/backend refusal (SAFETY)".into(),
+                        failure: crate::model_failure::Failure::new("refusal", "SAFETY"),
                         model_call: 1,
                         message_refs: vec![],
                         rpc_id: None,

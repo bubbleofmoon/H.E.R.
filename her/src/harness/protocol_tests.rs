@@ -463,7 +463,7 @@ async fn protocol_only_matching_complete_streams_authorize_calls() {
         assert!(turn
             .route_failures()
             .iter()
-            .all(|f| !f.summary.contains("hidden refusal")));
+            .all(|f| !f.failure.summary().contains("hidden refusal")));
         rig.no_more_requests().await;
     }
     let console = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());

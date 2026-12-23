@@ -2,7 +2,7 @@
 use crate::runtime::RuntimeContext;
 use serde_json::Value;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     pub class: &'static str,
     pub code: String,
@@ -57,58 +57,7 @@ impl Failure {
     /// Provider text can resemble an internal failure summary. Only the
     /// trusted local parser above may decode that format into a retry class.
     fn provider(code: &str, message: &str) -> Self {
-        let lower_code = code.to_ascii_lowercase();
-        let explicit = if matches!(
-            lower_code.as_str(),
-            "429"
-                | "quota_exceeded"
-                | "resource_exhausted"
-                | "rate_limit_exceeded"
-                | "rate_limited"
-                | "insufficient_quota"
-                | "rate_limit_error"
-        ) {
-            Some("quota")
-        } else if ["timeout", "timedout", "time_out"]
-            .iter()
-            .any(|s| lower_code.contains(s))
-        {
-            Some("timeout")
-        } else if matches!(
-            lower_code.as_str(),
-            "empty_response"
-                | "safety"
-                | "policy_violation"
-                | "policy_denied"
-                | "content_filter"
-                | "content_blocked"
-                | "blocked_prompt"
-                | "prompt_blocked"
-                | "prohibited_content"
-                | "refusal"
-                | "model_refusal"
-                | "recitation"
-        ) {
-            Some("refusal")
-        } else if [
-            "econn",
-            "network",
-            "connection",
-            "ehost",
-            "enet",
-            "dns",
-            "enotfound",
-        ]
-        .iter()
-        .any(|s| lower_code.contains(s))
-        {
-            Some("network")
-        } else if lower_code == "empty_answer" {
-            Some("empty-response")
-        } else {
-            None
-        };
-        if let Some(class) = explicit {
+        if let Some(class) = explicit_code_class(code) {
             return Self::new(class, code);
         }
         let text = format!("{code} {message}").to_ascii_lowercase();
@@ -212,7 +161,7 @@ pub(crate) fn json_output_failure(value: &Value) -> Option<Failure> {
         .as_u64()
         .filter(|status| (400..600).contains(status));
     if let Some(status @ (408 | 429 | 500..=599)) = status {
-        return Some(classify_json_error(&status.to_string(), ""));
+        return Some(classify_json_error(&status.to_string()));
     }
     if value["type"] == "refusal" {
         return Some(Failure::new("refusal", "MODEL_REFUSAL"));
@@ -241,12 +190,7 @@ pub(crate) fn json_output_failure(value: &Value) -> Option<Failure> {
             .or_else(|| error_code(&value["code"]))
             .or_else(|| status.map(|status| status.to_string()))
             .unwrap_or_default();
-        let message = error
-            .and_then(|error| error["message"].as_str().or_else(|| error.as_str()))
-            .or_else(|| value["errorMessage"].as_str())
-            .or_else(|| value["message"].as_str())
-            .unwrap_or_default();
-        return Some(classify_json_error(&code, message));
+        return Some(classify_json_error(&code));
     }
     let choice = &value["choices"][0];
     let candidates = value["candidates"].as_array();
@@ -281,12 +225,25 @@ fn is_refusal_field(value: &Value) -> bool {
     *value == true || value.as_str().is_some_and(|text| !text.trim().is_empty())
 }
 
-fn classify_json_error(code: &str, message: &str) -> Failure {
-    match code.parse::<u16>() {
-        Ok(408) => Failure::new("timeout", code),
-        Ok(500..=599) => Failure::new("backend", code),
-        _ => Failure::provider(code, message),
+fn explicit_code_class(code: &str) -> Option<&'static str> {
+    match code.to_ascii_lowercase().as_str() {
+        "429" | "quota_exceeded" | "resource_exhausted" | "rate_limit_exceeded" | "rate_limited"
+        | "insufficient_quota" | "rate_limit_error" => Some("quota"),
+        "408" | "timeout" | "timedout" | "time_out" | "etimedout" | "request_timeout" => Some("timeout"),
+        "empty_response" | "safety" | "policy_violation" | "policy_denied" | "content_filter"
+        | "content_blocked" | "blocked_prompt" | "prompt_blocked" | "prohibited_content"
+        | "refusal" | "model_refusal" | "recitation" => Some("refusal"),
+        "econnreset" | "econnrefused" | "econnaborted" | "network" | "connection"
+        | "connection_error" | "ehostunreach" | "enetunreach" | "dns" | "enotfound"
+        | "stream_error" | "stream_failed" | "incomplete_stream" => Some("network"),
+        "empty_answer" => Some("empty-response"),
+        _ => None,
     }
+}
+
+// A structured error's message is provider prose, not a routing signal.
+fn classify_json_error(code: &str) -> Failure {
+    Failure::new(explicit_code_class(code).unwrap_or("backend"), code)
 }
 
 /// Detect empty answers or leading diagnostic/refusal banners in plain model text output.
@@ -384,6 +341,7 @@ pub fn merge_refs(into: &mut Vec<Value>, refs: Vec<Value>) {
 
 pub(crate) struct RefusalCall<'a> {
     pub turn_id: &'a str,
+    pub route: Option<&'a str>,
     pub index: Option<usize>,
     pub rpc_id: Option<&'a str>,
 }
@@ -412,6 +370,9 @@ pub(crate) fn record_refusal(
         "errorCode":failure.code, "messages":messages});
     if let Some(call) = input.call {
         record["turnId"] = Value::from(call.turn_id);
+        if let Some(route) = call.route {
+            record["route"] = Value::from(route);
+        }
         if let Some(index) = call.index {
             record["modelCall"] = Value::from(index);
         }
@@ -437,6 +398,55 @@ pub(crate) fn record_refusal(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn structured_provider_failures_use_explicit_codes_without_message_classification() {
+        let unknown = json_output_failure(&json!({
+            "error": {"code": "UPSTREAM_ERROR", "message": "I cannot assist with that. timeout"}
+        }))
+        .unwrap();
+        assert_eq!(unknown.class, "backend");
+        assert_eq!(unknown.code, "UPSTREAM_ERROR");
+
+        let refusal = json_output_failure(&json!({
+            "error": {"code": "SAFETY", "message": "connection reset"}
+        }))
+        .unwrap();
+        assert_eq!(refusal.class, "refusal");
+        assert_eq!(refusal.code, "SAFETY");
+
+        let stream = json_output_failure(&json!({
+            "error": {"type": "stream_error", "message": "provider text"}
+        }))
+        .unwrap();
+        assert_eq!(stream.class, "network");
+        assert_eq!(stream.code, "stream_error");
+
+
+        for (code, class) in [("CUSTOM_TIMEOUT", "backend"), ("ECONNRESET", "network"), ("429", "quota"), ("408", "timeout")] {
+            let value = json!({"error": {"code": code, "message": "safety service timeout"}});
+            let failure = json_output_failure(&value).unwrap();
+            assert_eq!(failure.class, class, "{code}");
+            assert_eq!(failure.code, code);
+        }
+        let unsafe_code = json_output_failure(&json!({
+            "error": {"code": "bad code\nI cannot assist", "message": "refusal"}
+        })).unwrap();
+        assert_eq!((unsafe_code.class, unsafe_code.code.as_str()), ("backend", "BACKEND_ERROR"));
+    }
+
+    #[test]
+    fn structured_provider_explicit_empty_candidates_and_successful_text_are_distinct() {
+        let empty = json_output_failure(&json!({"candidates": []})).unwrap();
+        assert_eq!((empty.class, empty.code.as_str()), ("refusal", "MODEL_REFUSAL"));
+        let filtered = json_output_failure(&json!({
+            "candidates": [], "promptFeedback": {"blockReason": "SAFETY"}
+        })).unwrap();
+        assert_eq!(filtered.class, "refusal");
+        assert!(json_output_failure(&json!({
+            "choices": [{"message": {"content": "I cannot assist with that."}}]
+        })).is_none());
+    }
 
     #[test]
     fn hotfix128_refusal_records_mask_tokens_in_metadata_and_ids() {

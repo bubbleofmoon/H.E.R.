@@ -264,7 +264,7 @@ impl Activity {
             Search::Native => match failure {
                 None => "unused",
                 Some(ModelFailure::Stopped { reason, .. })
-                    if Failure::classify("", reason).class == "refusal" =>
+                    if reason.class == "refusal" =>
                 {
                     "refused"
                 }
