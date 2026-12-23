@@ -14,7 +14,7 @@ Read, in order: `AGENTS.md`, the `AGENTS.md` nearest your code (such as `her/AGE
 ## Workspace and checks
 
 - Work only in the assigned worktree (`C:/her-wt/<ticket>`) on branch `her/<n>-<slug>` based on `origin/main` for ordinary tickets or the coordinator's integration branch for staged tracks. Never commit to `main` or force-push. Keep temporary scripts/files in `C:/her-orch/<ticket>/tmp`, never inside the checkout.
-- Run validation locally. Use the affected Rust targets from `scripts/ci/affected-targets.py`, `scripts/ci/run-tests.py` and the host-specific `scripts/cargo-slot.ps1` flow in `docs/agents/rust-validation.md`; run formatting, clippy, repository/script scans and the public scan required by that document. Put tool output under `C:/her-orch/<ticket>/`.
+- Run validation locally. Use the affected Rust targets from `scripts/ci/affected-targets.py`, `scripts/ci/run-tests.py` on Windows or `scripts/cargo-slot.sh` on Linux, the host slot commands in `docs/agents/rust-validation.md`, root-level `cargo audit`, formatting, clippy, repository/script scans and the public scan. Put tool output under `C:/her-orch/<ticket>/`.
 - Wait for background `cargo-slot.ps1` runs to finish without polling.
 - Do not start, dispatch or wait for hosted CI. Never poll GitHub (`gh run watch`, `--watch`, loops or repeated `gh run view`) or run `scripts/ci-wait.py` from a worker.
 

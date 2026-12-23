@@ -9,7 +9,7 @@ Binding for the single Windows coordinator (`C:/her`, 48 GB, 10 cores / 20 threa
 3. Apply the review and planning gates below.
 4. Run the local gate in `docs/agents/rust-validation.md`: repository, dependency and public scans, formatting, clippy, affected Rust targets through `scripts/cargo-slot.ps1` / `scripts/ci/run-tests.py`, applicable console checks for `her-ui/` changes, and required Windows native/elevated/scheduler/ACL/release/move proofs. Keep the commands, exits and logs under `C:/her-orch/<ticket>/`.
 5. Merge `origin/main` (`python -I scripts/merge-check.py` with no flags during an active `MERGE_HEAD` merge; `--ours`/`--theirs`/`--base` only post-merge), push cleanly, and open the PR via `scripts/gh-public.ps1` from the branch worktree (no `--base`/`--head`). Do not start, dispatch or wait for hosted CI.
-6. Merge only after the head contains current `origin/main`, the local gate passes on that head, and every required Neon review accepts the result. For ordinary tickets, remove the finished worktree and local branch, then close the resolved issue. For staged tracks, follow the cleanup and closure order below.
+6. Merge only after the head contains current `origin/main`, the local gate passes on that head, Codex self-review accepts the result, and every required Neon or high-risk independent review accepts the result. For ordinary tickets, remove the finished worktree and local branch, then close the resolved issue. For staged tracks, follow the cleanup and closure order below.
 
 For ordinary and staged work, leave disposable `C:/her-targets/<ticket>` directories to the [low-disk cleanup](rust-validation.md) in `scripts/cargo-slot.ps1`. Keep run evidence under `C:/her-orch/<ticket>/`.
 

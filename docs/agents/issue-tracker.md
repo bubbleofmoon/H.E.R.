@@ -12,7 +12,7 @@ Coordinator only:
 1. Use the branch base in `docs/agents/coordinator.md`. Before opening the PR, fetch and merge `origin/main` and run `python -I scripts/merge-check.py` per that guide.
 2. Push via hooks only if remote branch lacks exact head; create PR via `scripts/gh-public.ps1 --body-file <body.md> pr create --repo bubbleofmoon/H.E.R. --title "<n>: <summary>"` (body uses `Refs #<n>`, not `Closes`, and lists plan/report paths).
 3. Gate on Codex self-review, fresh `agy` `gemini-4-neon-high` Standards and Spec reviews, and the complete local validation evidence on the head commit. Verify and recheck every blocking finding as `docs/agents/coordinator.md` requires.
-4. Merge only when the head contains current `origin/main`, the local gate passes, and the required Neon reviews accept the final head. Do not read hosted status checks, wait for workflows or dispatch a quick run.
+4. Merge only when the head contains current `origin/main`, the local gate passes, Codex self-review accepts the final head, and every required Neon or high-risk independent review accepts it. Do not read hosted status checks, wait for workflows or dispatch a quick run.
 5. From `C:/her`: `gh pr merge <pr> -R bubbleofmoon/H.E.R. --merge --delete-branch --match-head-commit <reviewed head sha>` (never `--subject`, `--body`, `--admin`, `--auto`), then `git pull --ff-only`, `git worktree remove <worktree>`, `git branch -d her/<n>-<slug>`.
 6. If a merge introduces a local regression, fix it from a fresh ticket branch before the next merge; close the resolved issue as above.
 
