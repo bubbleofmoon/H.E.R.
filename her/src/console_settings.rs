@@ -35,6 +35,8 @@ pub fn route(
         ("GET", "/api/settings/history") => history(context, query),
         ("POST", "/api/settings/set") => set(caller, body),
         ("POST", "/api/settings/schedule") => schedule(caller, body),
+        ("POST", "/api/settings/routes/preview") => route_change(caller, body, false),
+        ("POST", "/api/settings/routes/apply") => route_change(caller, body, true),
         ("POST", "/api/settings/routes/reset-preview") => reset_preview(caller, body),
         ("POST", "/api/settings/reset") => reset(caller, body),
         ("POST", "/api/settings/undo") => undo(caller, body),
@@ -152,7 +154,11 @@ fn access_change(
 
 /// A revision is an opaque identifier from the checked settings view.
 fn expected_revision(fields: &Map<String, Value>) -> Result<Option<&str>, (u16, String)> {
-    match fields.get("expectedRevision") {
+    revision_field(fields, "expectedRevision")
+}
+
+fn revision_field<'a>(fields: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, (u16, String)> {
+    match fields.get(key) {
         None => Ok(None),
         Some(Value::String(value))
             if value.len() == 64
@@ -164,7 +170,7 @@ fn expected_revision(fields: &Map<String, Value>) -> Result<Option<&str>, (u16, 
         }
         Some(_) => Err((
             400,
-            "expectedRevision must be a settings edit revision".to_string(),
+            format!("{key} must be a settings edit revision"),
         )),
     }
 }
@@ -226,6 +232,35 @@ fn set(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
         attach_removed_decision_route_warning(context, &removed_id, &mut reply);
     }
     Ok(reply)
+}
+
+fn route_change(caller: AdminCaller<'_>, body: &str, apply: bool) -> Result<Value, (u16, String)> {
+    let keys: &[&str] = if apply {
+        &["settings", "expectedRevision", "confirm", "proposalRevision"]
+    } else {
+        &["settings", "expectedRevision"]
+    };
+    let fields = body_fields(body, keys)?;
+    let settings = fields.get("settings").and_then(Value::as_object)
+        .ok_or((400, "settings must be a JSON object".to_string()))?;
+    let expected = expected_revision(&fields)?
+        .ok_or((400, "expectedRevision is required".to_string()))?;
+    let proof = if apply {
+        if fields.get("confirm").and_then(Value::as_bool) != Some(true) {
+            return Err((400, "confirm must be true for a route apply".to_string()));
+        }
+        Some(revision_field(&fields, "proposalRevision")?
+            .ok_or((400, "proposalRevision is required".to_string()))?)
+    } else {
+        None
+    };
+    let context = caller.context();
+    caller.with_authority(|authority| {
+        crate::config_tx::commit_setting_write(context, authority, || match proof {
+            Some(proof) => crate::settings::apply_route_changes(context, settings, expected, proof),
+            None => crate::settings::preview_route_changes(context, settings, expected),
+        })
+    })
 }
 
 /// `{"settings": {"memory.digest.time": ..., "backup.time": ..., "memory.digest.checkMinute": ...}}`:

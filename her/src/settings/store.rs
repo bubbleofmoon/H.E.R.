@@ -10,7 +10,7 @@ mod migration;
 mod policy;
 mod route_group;
 
-pub(crate) use route_group::preview_route_reset;
+pub(crate) use route_group::{apply_route_changes, preview_route_changes, preview_route_reset};
 
 pub(crate) use edit_revision::REVISION_CONFLICT;
 pub(crate) use migration::{migrate_settings_under_config_gate, migration_needed, original_settings_config, verify_archive_store, POLICY_BINDING};
@@ -2896,7 +2896,7 @@ fn upsert_scrub_cleanup_pending(conn: &Connection) -> Result<(), String> {
 
 enum EditGuard<'a> {
     Setting(&'a str, &'a str),
-    RouteReset(&'a str),
+    RouteGroup(&'a str),
 }
 
 /// The caller holds the configuration gate. Publish policy under transport authority, then
@@ -2942,7 +2942,7 @@ fn write_store<T>(
             .map_err(|_| unavailable(STORAGE_ERROR.to_string()))?;
         match expected_revision {
             Some(EditGuard::Setting(key, expected)) => edit_revision::check(&tx, key, expected)?,
-            Some(EditGuard::RouteReset(expected)) => route_group::check(&document, &tx, expected)?,
+            Some(EditGuard::RouteGroup(expected)) => route_group::check(&document, &tx, expected)?,
             None => {}
         }
         if conversations {
@@ -3967,7 +3967,7 @@ fn store(
     }
     let expected = checks.revision.map(|version| {
         if setting.key == HARNESS_ROUTES.key && source == "reset" {
-            EditGuard::RouteReset(version)
+            EditGuard::RouteGroup(version)
         } else {
             EditGuard::Setting(setting.key, version)
         }
@@ -4546,7 +4546,7 @@ pub(crate) fn apply_changes(
     actor: &str,
     source: &str,
 ) -> Result<(), (u16, String)> {
-    store_batch(context, &changes, actor, source).map(drop)
+    store_batch(context, &changes, actor, source, None).map(drop)
 }
 
 /// Validates and applies multiple schedule timing settings (`memory.digest.time`, `backup.time`,
@@ -4575,7 +4575,7 @@ pub(crate) fn apply_schedule(
             .ok_or_else(|| (400, setting.refusal(raw_value)))?;
         changes.push((setting, value));
     }
-    let applied = store_batch(context, &changes, actor, source)?;
+    let applied = store_batch(context, &changes, actor, source, None)?;
     let results = applied
         .into_iter()
         .map(|(setting, item)| (setting.key, item))
@@ -4588,6 +4588,7 @@ fn store_batch(
     changes: &[(&'static Setting, Value)],
     actor: &str,
     source: &str,
+    guard: Option<EditGuard<'_>>,
 ) -> Result<Vec<(&'static Setting, Applied)>, (u16, String)> {
     if changes.iter().any(|(setting, _)| setting.key == ADMINISTRATOR_PASSWORD.key) {
         return Err((409, MANAGED_PASSWORD_ERROR.to_string()));
@@ -4607,7 +4608,7 @@ fn store_batch(
         )?;
     }
     let written: Vec<&'static str> = changes.iter().map(|(setting, _)| setting.key).collect();
-    write_store(context, false, &written, false, None, None, |conn, document, harness_key| {
+    write_store(context, false, &written, false, None, guard, |conn, document, harness_key| {
         validate_rollout_change(conn, document, changes.iter().map(|(setting, value)| (*setting, Some(value))))?;
         validate_voice_emotion_refs_change(context, document, changes.iter().map(|(setting, value)| (*setting, Some(value))))?;
         let mut scrubbed = false;
@@ -4833,6 +4834,11 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
         .map(|snap| snap.known_secret_hashes.as_slice()).unwrap_or_default();
     let mut document = raw_doc;
     let store_error = store_error.or_else(|| overlay_policy_checked(&mut document, &stored).err());
+    let route_revision = if store_error.is_none() {
+        Some(route_group::revision(&document, &versions)?)
+    } else {
+        None
+    };
     complete_timing(&mut document);
     let effective_owner = context.normalized_config(&document).ok().map(|effective| OWNER.read(&effective));
     let search_endpoint = crate::aux_search::settings_endpoint(&document);
@@ -4868,6 +4874,9 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
             }
             if store_error.is_none() {
                 entry["editRevision"] = json!(versions.revision(setting.key));
+                if route_group::contains(setting.key) {
+                    entry["routeRevision"] = json!(route_revision);
+                }
             }
             if setting.secret {
                 if setting.key == HARNESS_API_KEY.key {

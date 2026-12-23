@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { sessionRevisionNow, type SettingItemView } from '../api/client';
+import { applyRouteEdits, isRouteKey, previewRouteEdits, type RoutePlan } from '../api/routeEdits';
 import { useConsole } from '../stores/consoleStore';
 import { formatAppliesLabel } from '../utils/format';
 import {
@@ -28,6 +29,7 @@ export const InspectorDrawer: React.FC = () => {
     inspector,
     setInspector,
     navigate,
+    refreshLiveData,
     settings,
     settingsAvailable,
     conversations,
@@ -105,6 +107,20 @@ export const InspectorDrawer: React.FC = () => {
     }
     const saveRev = draftRevRef.current;
     const baseline = draftBaselineRef.current ?? settingItem;
+    const session = sessionRevisionNow();
+    let routePlan: RoutePlan | undefined;
+    if (isRouteKey(settingItem.key)) {
+      setBusy(true);
+      try {
+        routePlan = await previewRouteEdits([{ key: settingItem.key, value: parsedValue, baseline }]);
+        if (draftRevRef.current !== saveRev) return;
+      } catch (err) {
+        if (session === sessionRevisionNow()) pushToast(formatSettingWriteError(settingItem, err, '预览路由更改失败'), 'danger');
+        return;
+      } finally {
+        setBusy(false);
+      }
+    }
     let expectedEndpoint: string | undefined;
     if (MODEL_CREDENTIAL_KEYS.has(settingItem.key)) {
       const resolvedEndpoint = draftEndpointRef.current;
@@ -120,9 +136,14 @@ export const InspectorDrawer: React.FC = () => {
     const executeSave = async (confirm: boolean) => {
       setBusy(true);
       try {
-        await requireCurrentSetting(baseline);
-        if (draftRevRef.current !== saveRev) return;
-        if (isClearedEndpoint) {
+        if (!routePlan) await requireCurrentSetting(baseline);
+        if (session !== sessionRevisionNow() || draftRevRef.current !== saveRev) return;
+        if (routePlan) {
+          const result = await applyRouteEdits(routePlan);
+          await refreshLiveData();
+          if (session !== sessionRevisionNow()) return;
+          pushToast(result === 'verified' ? '路由已保存，已重新读取核对。' : '路由已保存。', 'success');
+        } else if (isClearedEndpoint) {
           await resetSetting(settingItem.key, confirm, baseline.editRevision);
         } else {
           await saveSetting(settingItem.key, parsedValue, confirm, expectedEndpoint, baseline.editRevision);
@@ -133,6 +154,7 @@ export const InspectorDrawer: React.FC = () => {
           setDraft(undefined);
         }
       } catch (err) {
+        if (session !== sessionRevisionNow()) return;
         if (confirm) {
           throw new Error(formatSettingWriteError(settingItem, err, '保存设置失败'));
         }
@@ -142,10 +164,10 @@ export const InspectorDrawer: React.FC = () => {
       }
     };
 
-    if (settingItem.confirm) {
+    if (settingItem.confirm || routePlan?.description) {
       openConfirm({
-        title: `确认修改安全设置 ${settingItem.key}`,
-        description:
+        title: routePlan ? '确认保存路由设置更改？' : `确认修改安全设置 ${settingItem.key}`,
+        description: routePlan?.description ??
           '修改安全允许/拒绝列表、所有者或安全开关前需要显式确认，并在必要时立即吊销失去权限的会话。',
         confirmLabel: '确认保存',
         danger: true,

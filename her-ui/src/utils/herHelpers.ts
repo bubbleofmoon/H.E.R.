@@ -1,5 +1,6 @@
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest, ApiRequestError, sessionRevisionNow, fetchSettingsList, isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
+import { applyRouteEdits, isRouteKey, previewRouteEdits, type RoutePlan } from '../api/routeEdits';
 import { useConsole, usePageEditor } from '../stores/consoleStore';
 import { formatErrorMessage } from './format';
 import {
@@ -383,7 +384,7 @@ export function useSettingsDrafts(
 
   const setDraft = useCallback((key: string, value: unknown) => {
     const item = itemsRef.current.find((setting) => setting.key === key);
-    if (checkLiveBaseline && item) {
+    if ((checkLiveBaseline || isRouteKey(key)) && item) {
       if (!isSettingDraftDirty(item, value)) delete draftBaseRef.current[key];
       else if (!draftBaseRef.current[key]) {
         draftBaseRef.current[key] = item;
@@ -434,6 +435,7 @@ export function useSettingsDrafts(
         initialEndpoint: string | null;
         defaultEndpoint: string | null;
         suppressErrorToast?: boolean;
+        routePlan?: RoutePlan | null;
       },
     ): Promise<{ saved: number; failed: string[]; resolvedEndpoint?: string | null }> => {
       if (snapshots.length === 0) {
@@ -442,6 +444,11 @@ export function useSettingsDrafts(
 
       const stillCurrentDraft = ({ key, rev }: { key: string; rev: number }) =>
         (draftRevRef.current[key] ?? 0) === rev;
+      const routeSnapshots = snapshots.filter(({ key }) => isRouteKey(key));
+      const routePlan = captured?.routePlan;
+      if (routeSnapshots.some((item) => !stillCurrentDraft(item))) {
+        return { saved: 0, failed: ['路由草稿已更新，请重新保存。'] };
+      }
       let active = snapshots.filter(stillCurrentDraft);
       if (active.length === 0) return { saved: 0, failed: [] };
 
@@ -462,6 +469,11 @@ export function useSettingsDrafts(
           return { saved: 0, failed: [reason] };
         }
         active = active.filter(stillCurrentDraft);
+        if (routeSnapshots.some((snapshot) => !stillCurrentDraft(snapshot))) {
+          const reason = '路由草稿已更新，请重新保存。';
+          if (!captured?.suppressErrorToast) pushToast(reason, 'warn');
+          return { saved: 0, failed: [reason] };
+        }
         if (active.length === 0) return { saved: 0, failed: [] };
       }
 
@@ -514,8 +526,10 @@ export function useSettingsDrafts(
         }
       };
 
-      const endpointEntry = active.find((entry) => entry.key === MODEL_ENDPOINT_KEY);
-      const otherEntries = active.filter((entry) => entry.key !== MODEL_ENDPOINT_KEY);
+      const routeEntries = active.filter((entry) => isRouteKey(entry.key));
+      const writableEntries = active.filter((entry) => !isRouteKey(entry.key));
+      const endpointEntry = writableEntries.find((entry) => entry.key === MODEL_ENDPOINT_KEY);
+      const otherEntries = writableEntries.filter((entry) => entry.key !== MODEL_ENDPOINT_KEY);
       const outcomes: Awaited<ReturnType<typeof saveOne>>[] = [];
       const fallbackEndpoint: string | null = captured
         ? captured.defaultEndpoint
@@ -525,26 +539,42 @@ export function useSettingsDrafts(
         : (activeEndpointRef.current !== undefined
             ? activeEndpointRef.current
             : (resolveActiveModelEndpoint(itemsRef.current) ?? null));
-
+      if (routeEntries.length > 0 && routePlan) {
+        try {
+          await applyRouteEdits(routePlan);
+          for (const entry of routeEntries) {
+            outcomes.push({
+              key: entry.key,
+              rev: entry.rev,
+              ok: true as const,
+              warn: null,
+              value: undefined,
+            });
+          }
+        } catch (err) {
+          const error = formatSettingWriteError(routeEntries[0].item, err, '路由设置保存失败');
+          if (!captured?.suppressErrorToast) pushToast(error, 'danger');
+          return { saved: 0, failed: [error], resolvedEndpoint };
+        }
+      }
+      let skipRest = false;
       if (endpointEntry) {
         const epOutcome = await saveOne(endpointEntry);
         outcomes.push(epOutcome);
         if (!epOutcome.ok) {
-          if (!captured?.suppressErrorToast) {
-            pushToast(`部分${labelPrefix}保存失败：${epOutcome.error}`, 'danger');
-          }
-          return { saved: 0, failed: [epOutcome.error], resolvedEndpoint };
+          skipRest = true;
+        } else {
+          resolvedEndpoint =
+            epOutcome.value === null || epOutcome.value === undefined
+              ? fallbackEndpoint
+              : typeof epOutcome.value === 'string'
+                ? canonicalModelEndpoint(epOutcome.value) ?? epOutcome.value
+                : fallbackEndpoint;
         }
-        resolvedEndpoint =
-          epOutcome.value === null || epOutcome.value === undefined
-            ? fallbackEndpoint
-            : typeof epOutcome.value === 'string'
-              ? canonicalModelEndpoint(epOutcome.value) ?? epOutcome.value
-              : fallbackEndpoint;
       }
 
       // Reserve every remaining key's per-key write lock in api/client.ts synchronously on tick 0.
-      const restOutcomes = await Promise.all(otherEntries.filter(stillCurrentDraft).map((entry) => {
+      const restOutcomes: Awaited<ReturnType<typeof saveOne>>[] = skipRest ? [] : await Promise.all(otherEntries.filter(stillCurrentDraft).map((entry) => {
         if (!MODEL_CREDENTIAL_KEYS.has(entry.key)) return saveOne(entry);
         const endpoint = endpointEntry || entry.credentialEndpoint === undefined
           ? resolvedEndpoint : entry.credentialEndpoint;
@@ -644,7 +674,8 @@ export function useSettingsDrafts(
       const capturedDefaultEndpoint: string | null =
         resolveActiveModelEndpoint(itemsRef.current, null) ?? null;
       const snapshots = dirtyKeys.map((key) => {
-        const item = itemsRef.current.find((s) => s.key === key);
+        const item = itemsRef.current.find((s) => s.key === key) ??
+          (isRouteKey(key) ? draftBaseRef.current[key] : undefined);
         return {
           key,
           value: drafts[key],
@@ -656,49 +687,49 @@ export function useSettingsDrafts(
         };
       });
       const confirmKeys = snapshots.filter((s) => s.confirm).map((s) => s.key);
-      const decisionRouteItem = itemsRef.current.find((s) => s.key === 'harness.decision.route');
-      const decisionRouteDraft = snapshots.find((s) => s.key === 'harness.decision.route')?.value;
-      const activeDecisionRoute =
-        typeof decisionRouteDraft === 'string' && decisionRouteDraft.trim()
-          ? decisionRouteDraft.trim()
-          : typeof decisionRouteItem?.value === 'string' && decisionRouteItem.value.trim()
-            ? decisionRouteItem.value.trim()
-            : null;
-      const routesSnapshot = snapshots.find((s) => s.key === 'harness.routes');
-      let removedDecisionRoute: string | null = null;
-      if (activeDecisionRoute && routesSnapshot) {
-        let nextRoutes: unknown = routesSnapshot.value;
-        if (typeof nextRoutes === 'string') {
-          try {
-            nextRoutes = JSON.parse(nextRoutes);
-          } catch {
-            nextRoutes = null;
+      const routeSnapshots = snapshots.filter((snapshot) => isRouteKey(snapshot.key));
+      let routePlan: RoutePlan | null = null;
+      if (routeSnapshots.length > 0) {
+        try {
+          const edits = routeSnapshots.map(({ key, value, item }) => {
+            if (!item) throw new Error('设置暂不可用，草稿已保留。');
+            if (writeBlocked(key)) throw new Error('设置暂不可核实，草稿已保留。');
+            return {
+              key,
+              value: parseSettingDraftForSave(item, value),
+              baseline: draftBaseRef.current[key] ?? item,
+            };
+          });
+          routePlan = await previewRouteEdits(edits);
+          if (
+            routeSnapshots.some(
+              (snapshot) => (draftRevRef.current[snapshot.key] ?? 0) !== snapshot.rev,
+            )
+          ) {
+            const reason = '路由草稿已更新，请重新保存。';
+            pushToast(reason, 'warn');
+            return { saved: 0, failed: [reason] };
           }
-        }
-        if (Array.isArray(nextRoutes)) {
-          const keepsDecision = nextRoutes.some(
-            (r) => r && typeof r === 'object' && (r as Record<string, unknown>).id === activeDecisionRoute,
-          );
-          if (!keepsDecision) {
-            removedDecisionRoute = activeDecisionRoute;
-          }
+        } catch (err) {
+          const reason = formatSettingWriteError(routeSnapshots[0].item, err, '路由设置预览失败');
+          pushToast(reason, 'warn');
+          return { saved: 0, failed: [reason] };
         }
       }
-      if (confirmKeys.length > 0 || removedDecisionRoute) {
+      const routeDescription = routePlan?.description ?? null;
+      if (confirmKeys.length > 0 || routeDescription !== null) {
         const title =
           confirmKeys.length > 0
             ? `确认修改 ${confirmKeys.length} 项安全设置？`
-            : `确认从路由链中移除决策路由 ${removedDecisionRoute}？`;
+            : '确认保存路由设置更改？';
         const descParts: string[] = [];
         if (confirmKeys.length > 0) {
           descParts.push(
             `待保存的受保护设置：${confirmKeys.join('、')}。\n确认后将立即生效，并在必要时重新评估访问权限。`,
           );
         }
-        if (removedDecisionRoute) {
-          descParts.push(
-            `当前决策路由 harness.decision.route 引用了 "${removedDecisionRoute}"。移除后 Decision call 将处于失效状态，直到恢复该路由或更新决策路由设置。`,
-          );
+        if (routeDescription !== null) {
+          descParts.push(routeDescription);
         }
         openConfirm({
           title,
@@ -712,6 +743,7 @@ export function useSettingsDrafts(
                 initialEndpoint: capturedEndpoint,
                 defaultEndpoint: capturedDefaultEndpoint,
                 suppressErrorToast: true,
+                routePlan,
               });
               if (batch.failed.length > 0) {
                 throw new Error(batch.failed.join('；'));
@@ -729,9 +761,10 @@ export function useSettingsDrafts(
       return executeSaveBatch(snapshots, {
         initialEndpoint: capturedEndpoint,
         defaultEndpoint: capturedDefaultEndpoint,
+        routePlan,
       });
     },
-    [checkLiveBaseline, dirtyKeys, drafts, executeSaveBatch, openConfirm, pushToast],
+    [checkLiveBaseline, dirtyKeys, drafts, executeSaveBatch, openConfirm, pushToast, writeBlocked],
   );
 
   useEffect(() => {

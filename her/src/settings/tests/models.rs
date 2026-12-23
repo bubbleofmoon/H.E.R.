@@ -11,6 +11,160 @@ const MODEL_KEYS: [&str; 6] = [
 ];
 const ROUTES_KEY: &str = "harness.routes";
 
+#[test]
+fn route_proposal_three_key_save_rereads() {
+    let (root, c) = model_fixture("proposal save");
+    write_config(&root, |cfg| cfg["harness"] = json!({"model":"fallback","decision":{"route":"main"},"routes":[{"id":"main","model":"first"},{"id":"fallback","model":"fallback"}]}));
+    let keys = [ROUTES_KEY, "harness.model", "harness.decision.route"];
+    let rev = setting_view(&c, ROUTES_KEY)["routeRevision"].as_str().unwrap().to_string();
+    assert!(rev.len() == 64 && rev.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{rev}");
+    assert!(keys.iter().all(|k| setting_view(&c, k)["routeRevision"] == json!(rev)), "{rev}");
+    let model_marker = "fixture-proposal-model";
+    let settings = json!({"harness.routes":[{"id":"main","model":"first","maxOutputTokens":1222,"retry429":false},{"id":"fallback","model":model_marker}],"harness.model":model_marker,"harness.decision.route":"fallback"});
+    let (st, pv) = admin_request(&c, "POST", "/api/settings/routes/preview", Some(&json!({"settings": settings.clone(), "expectedRevision": rev})));
+    assert_eq!(st, 200, "{pv}");
+    assert_eq!((pv["ok"].as_bool(), pv["routeRevision"].as_str(), pv["beforeCount"].as_u64(), pv["afterCount"].as_u64()), (Some(true), Some(rev.as_str()), Some(2), Some(2)), "{pv}");
+    assert_eq!((pv["repairInvalidList"].as_bool(), pv["losesLastModel"].as_bool(), pv["decisionMissing"].as_bool(), pv["decisionEffect"].as_str()), (Some(false), Some(false), Some(false), Some("changed-model")), "{pv}");
+    assert!(!pv.to_string().contains(model_marker), "{pv}");
+    let proof = pv["proposalRevision"].as_str().unwrap().to_string();
+    assert!(proof.len() == 64 && proof.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{proof}");
+    let before: Vec<_> = keys.iter().map(|k| history_page(&c, &format!("?setting={k}")).0.len()).collect();
+    let (st, rp) = admin_request(&c, "POST", "/api/settings/routes/apply", Some(&json!({"settings": settings, "expectedRevision": rev, "proposalRevision": proof, "confirm": true})));
+    assert_eq!(st, 200, "{rp}");
+    assert_eq!((rp["ok"].as_bool(), rp["proposalRevision"].as_str()), (Some(true), Some(proof.as_str())), "{rp}");
+    let ap = rp["applied"].as_array().unwrap();
+    assert_eq!(ap.len(), 3, "{rp}");
+    for (i, k) in keys.iter().enumerate() {
+        let hit: Vec<_> = ap.iter().filter(|e| e["setting"] == *k).collect();
+        assert_eq!(hit.len(), 1, "{k}: {rp}");
+        assert_eq!((hit[0]["changed"].as_bool(), hit[0]["revision"].is_number()), (Some(true), true), "{k}: {rp}");
+        let entries = history_page(&c, &format!("?setting={k}")).0;
+        assert_eq!(entries.len(), before[i] + 2, "{k}");
+        assert_eq!((&entries[0]["source"], &entries[1]["source"]), (&json!("console"), &json!("migration")));
+    }
+    assert_eq!(setting_view(&c, "harness.model")["value"], json!(model_marker));
+    assert_eq!(setting_view(&c, "harness.decision.route")["value"], json!("fallback"));
+    let routes = setting_view(&c, ROUTES_KEY)["value"].clone();
+    assert_eq!((routes[0]["id"].clone(), routes[1]["id"].clone(), routes[1]["model"].clone()), (json!("main"), json!("fallback"), json!(model_marker)));
+    assert_eq!(next_turn_model(&c).as_deref(), Ok("first"));
+    assert_eq!(routes[0]["maxOutputTokens"], 1222);
+    assert_eq!(routes[0]["retry429"], false);
+    let reopened = RuntimeContext::from_root(&root.0).unwrap();
+    for k in keys {
+        assert_eq!(setting_view(&reopened, k)["value"], setting_view(&c, k)["value"], "{k}");
+        assert_ne!(setting_view(&reopened, k)["routeRevision"], json!(rev), "{k}");
+    }
+}
+
+#[test]
+fn route_proposal_rejects_stale_untouched_members_and_tampered_proof() {
+    let (root, c) = model_fixture("proposal stale");
+    write_config(&root, |cfg| cfg["harness"] = json!({"model":"fallback","decision":{"route":"main"},"routes":[{"id":"main","model":"first"},{"id":"fallback","model":"fallback"}]}));
+    let keys = [ROUTES_KEY, "harness.model", "harness.decision.route"];
+    let settings = json!({"harness.routes":[{"id":"main","model":"second"},{"id":"fallback","model":"fallback"}]});
+    for (member, value) in [("harness.model", json!("later")), ("harness.decision.route", json!("fallback"))] {
+        let rev = setting_view(&c, ROUTES_KEY)["routeRevision"].as_str().unwrap().to_string();
+        let (st, pv) = admin_request(&c, "POST", "/api/settings/routes/preview", Some(&json!({"settings": settings.clone(), "expectedRevision": rev})));
+        assert_eq!(st, 200, "{member}: {pv}");
+        let proof = pv["proposalRevision"].as_str().unwrap().to_string();
+        let (st, reply) = set_setting(&c, member, value);
+        assert_eq!(st, 200, "{member}: {reply}");
+        let routes = setting_view(&c, ROUTES_KEY);
+        let hist: Vec<_> = keys.iter().map(|k| history_page(&c, &format!("?setting={k}")).0.len()).collect();
+        let (st, reply) = admin_request(&c, "POST", "/api/settings/routes/apply", Some(&json!({"settings": settings.clone(), "expectedRevision": rev, "proposalRevision": proof, "confirm": true})));
+        assert_eq!(st, 409, "{member}: {reply}");
+        assert_eq!(setting_view(&c, ROUTES_KEY), routes, "{member}");
+        assert_eq!(keys.iter().map(|k| history_page(&c, &format!("?setting={k}")).0.len()).collect::<Vec<_>>(), hist, "{member}");
+    }
+    let rev = setting_view(&c, ROUTES_KEY)["routeRevision"].as_str().unwrap().to_string();
+    let (st, pv) = admin_request(&c, "POST", "/api/settings/routes/preview", Some(&json!({"settings": settings.clone(), "expectedRevision": rev})));
+    assert_eq!(st, 200, "{pv}");
+    let proof = pv["proposalRevision"].as_str().unwrap();
+    let mut bad: Vec<char> = proof.chars().collect();
+    bad[63] = if bad[63] == '0' { '1' } else { '0' };
+    let bad: String = bad.into_iter().collect();
+    let routes = setting_view(&c, ROUTES_KEY);
+    let hist: Vec<_> = keys.iter().map(|k| history_page(&c, &format!("?setting={k}")).0.len()).collect();
+    let (st, reply) = admin_request(&c, "POST", "/api/settings/routes/apply", Some(&json!({"settings": settings, "expectedRevision": rev, "proposalRevision": bad, "confirm": true})));
+    assert_eq!(st, 409, "{reply}");
+    assert_eq!(setting_view(&c, ROUTES_KEY), routes);
+    assert_eq!(keys.iter().map(|k| history_page(&c, &format!("?setting={k}")).0.len()).collect::<Vec<_>>(), hist);
+}
+
+#[test]
+fn route_proposal_rejects_unauthorized_uneditable_empty_and_malformed() {
+    let (root, c) = model_fixture("proposal auth");
+    write_config(&root, |cfg| cfg["harness"] = json!({"model":"fallback","decision":{"route":"main"},"routes":[{"id":"main","model":"first"}]}));
+    let rev = setting_view(&c, ROUTES_KEY)["routeRevision"].as_str().unwrap().to_string();
+    let settings = json!({"harness.routes":[{"id":"main","model":"second"}]});
+    let before = setting_view(&c, ROUTES_KEY);
+    let hist = history_page(&c, "?setting=harness.routes").0.len();
+    let (st, reply) = agent_request(&c, "POST", "/api/settings/routes/preview", Some(&json!({"settings": settings.clone(), "expectedRevision": rev})), "fixture-agent-token");
+    assert_eq!(st, 403, "{reply}");
+    for body in [json!({}), json!({"settings": {}, "expectedRevision": rev}), json!({"settings": [], "expectedRevision": rev}), json!({"settings": {"harness.routes": "bad"}, "expectedRevision": rev}), json!({"settings": {"harness.contextTokens": 100}, "expectedRevision": rev}), json!({"settings": {"harness.unknown": "x"}, "expectedRevision": rev})] {
+        let (st, reply) = admin_request(&c, "POST", "/api/settings/routes/preview", Some(&body));
+        assert_eq!(st, 400, "{body}: {reply}");
+    }
+    let (st, pv) = admin_request(&c, "POST", "/api/settings/routes/preview", Some(&json!({"settings": settings.clone(), "expectedRevision": rev})));
+    assert_eq!(st, 200, "{pv}");
+    let proof = pv["proposalRevision"].as_str().unwrap();
+    let (st, reply) = agent_request(&c, "POST", "/api/settings/routes/apply", Some(&json!({"settings": settings, "expectedRevision": rev, "proposalRevision": proof, "confirm": true})), "fixture-agent-token");
+    assert_eq!(st, 403, "{reply}");
+    assert_eq!(setting_view(&c, ROUTES_KEY), before);
+    assert_eq!(history_page(&c, "?setting=harness.routes").0.len(), hist);
+}
+
+#[test]
+fn route_proposal_preserves_inherited_values_and_skips_noop_audits() {
+    let (root, c) = model_fixture("proposal inherited");
+    write_config(&root, |cfg| cfg["harness"] = json!({"model":"config-model","decision":{"route":"main"},"routes":[{"id":"main","model":"first"}]}));
+    let keys = [ROUTES_KEY, "harness.model", "harness.decision.route"];
+    let inherited: Vec<_> = keys.iter().map(|k| setting_view(&c, k)).collect();
+    assert!(inherited.iter().all(|v| v["stored"] == Value::Null));
+    let (st, reply) = set_setting(&c, "harness.decision.route", json!("main"));
+    assert_eq!(st, 200, "{reply}");
+    let before: Vec<_> = keys.iter().map(|k| setting_view(&c, k)).collect();
+    assert_eq!(before.iter().map(|v| v["value"].clone()).collect::<Vec<_>>(), inherited.iter().map(|v| v["value"].clone()).collect::<Vec<_>>(), "warming changed effective route values");
+    assert_eq!(before[1]["stored"], json!("config-model"), "{:?}", before[1]);
+    let rev = before[0]["routeRevision"].as_str().unwrap().to_string();
+    let settings = json!({"harness.model":"config-model"});
+    let hist = history_page(&c, "?setting=harness.model").0.len();
+    assert!(hist > 0, "migration audit should already exist");
+    let (st, pv) = admin_request(&c, "POST", "/api/settings/routes/preview", Some(&json!({"settings": settings.clone(), "expectedRevision": rev})));
+    assert_eq!(st, 200, "{pv}");
+    assert_eq!((pv["decisionMissing"].as_bool(), pv["decisionEffect"].as_str()), (Some(false), Some("unchanged")), "{pv}");
+    let proof = pv["proposalRevision"].as_str().unwrap();
+    let (st, rp) = admin_request(&c, "POST", "/api/settings/routes/apply", Some(&json!({"settings": settings, "expectedRevision": rev, "proposalRevision": proof, "confirm": true})));
+    assert_eq!(st, 200, "{rp}");
+    assert_eq!(rp["applied"].as_array().unwrap().len(), 1, "{rp}");
+    assert_eq!((rp["applied"][0]["setting"].as_str(), rp["applied"][0]["changed"].as_bool()), (Some("harness.model"), Some(false)), "{rp}");
+    assert_eq!(history_page(&c, "?setting=harness.model").0.len(), hist);
+    assert_eq!(keys.iter().map(|k| setting_view(&c, k)).collect::<Vec<_>>(), before);
+}
+
+#[test]
+fn route_proposal_rolls_back_failed_transaction() {
+    let (root, c) = model_fixture("proposal rollback");
+    write_config(&root, |cfg| cfg["harness"] = json!({"model":"fallback","decision":{"route":"fallback"},"routes":[{"id":"main","model":"first"},{"id":"fallback","model":"fallback"}]}));
+    assert_eq!(set_setting(&c, "harness.model", json!("seed")).0, 200);
+    let keys = [ROUTES_KEY, "harness.model", "harness.decision.route"];
+    let rev = setting_view(&c, ROUTES_KEY)["routeRevision"].as_str().unwrap().to_string();
+    let settings = json!({"harness.routes":[{"id":"main","model":"second"},{"id":"fallback","model":"fallback"}],"harness.model":"second","harness.decision.route":"main"});
+    let (st, pv) = admin_request(&c, "POST", "/api/settings/routes/preview", Some(&json!({"settings": settings.clone(), "expectedRevision": rev})));
+    assert_eq!(st, 200, "{pv}");
+    let proof = pv["proposalRevision"].as_str().unwrap();
+    let before: Vec<_> = keys.iter().map(|k| setting_view(&c, k)).collect();
+    let hist: Vec<_> = keys.iter().map(|k| history_page(&c, &format!("?setting={k}")).0.len()).collect();
+    crate::settings::FAIL_BEFORE_AUDIT.with(|fail| fail.set(true));
+    let (st, reply) = admin_request(&c, "POST", "/api/settings/routes/apply", Some(&json!({"settings": settings, "expectedRevision": rev, "proposalRevision": proof, "confirm": true})));
+    crate::settings::FAIL_BEFORE_AUDIT.with(|fail| fail.set(false));
+    assert!((500..600).contains(&st), "{st}: {reply}");
+    assert_eq!(keys.iter().map(|k| setting_view(&c, k)).collect::<Vec<_>>(), before, "{reply}");
+    assert_eq!(keys.iter().map(|k| history_page(&c, &format!("?setting={k}")).0.len()).collect::<Vec<_>>(), hist, "{reply}");
+    let reopened = RuntimeContext::from_root(&root.0).unwrap();
+    assert_eq!(keys.iter().map(|k| setting_view(&reopened, k)).collect::<Vec<_>>(), before);
+}
+
 fn set_setting(context: &RuntimeContext, key: &str, value: Value) -> (u16, Value) {
     admin_request(context, "POST", "/api/settings/set", Some(&json!({"setting": key, "value": value})))
 }
