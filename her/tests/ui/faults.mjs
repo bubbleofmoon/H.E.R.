@@ -20,6 +20,67 @@ function deferred() {
   return { promise, resolve };
 }
 
+export async function verifySharedStatus(page, allowHttpErrors) {
+  const modeSelect = page.getByLabel('全局参与模式');
+  const refresh = page.getByRole('button', { name: '立即刷新' });
+  const header = page.locator('header');
+  const staleBadge = header.getByText('状态已过期', { exact: true });
+  const writes = [];
+  const track = request => {
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method())) writes.push(new URL(request.url()).pathname);
+  };
+  const waitMode = async mode => {
+    await page.waitForFunction(([el, value]) => el.value === value && !el.disabled, [await modeSelect.elementHandle(), mode]);
+    await header.getByText(mode, { exact: true }).waitFor({ state: 'visible' });
+  };
+  const pressRefresh = async () => {
+    await page.waitForFunction(button => !button.disabled, await refresh.elementHandle());
+    await refresh.focus();
+    await page.keyboard.press('Enter');
+  };
+  await waitMode('mimic');
+  const gate = deferred();
+  let count = 0;
+  const handler = async route => {
+    const call = ++count;
+    if (call === 1) return route.fulfill({ status: 503, json: { ok: false } });
+    if (call === 3) await gate.promise;
+    const mode = call === 2 ? 'chatonly' : call === 3 ? 'mimic' : 'closed-agent';
+    await route.fulfill({ json: { mode, roleMode: 'silent', socialV2Paused: call === 4, activity: '' } });
+  };
+  page.on('request', track);
+  await page.route('**/api/status', handler);
+  try {
+    await allowHttpErrors(page, [503], async () => {
+      await pressRefresh();
+      await staleBadge.waitFor({ state: 'visible' });
+      assert.equal(await modeSelect.isDisabled(), true);
+      assert.equal(await modeSelect.inputValue(), 'mimic');
+      assert.equal(count, 1);
+    }, '/api/status');
+    await pressRefresh();
+    await waitMode('chatonly');
+    assert.equal(count, 2);
+    const [older] = await Promise.all([page.waitForRequest('**/api/status'), pressRefresh()]);
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await waitMode('closed-agent');
+    const delayed = page.waitForResponse(response => response.request() === older);
+    gate.resolve();
+    await delayed;
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    assert.equal(await modeSelect.inputValue(), 'closed-agent');
+    assert.equal(await header.getByText('已暂停', { exact: true }).isVisible(), true);
+    assert.equal(count, 4);
+    assert.deepEqual(writes, []);
+  } finally {
+    gate.resolve();
+    await page.unroute('**/api/status', handler);
+    page.off('request', track);
+  }
+  await pressRefresh();
+  await waitMode('mimic');
+}
+
 function errorMessage(error) {
   const msg = error instanceof Error ? error.message : String(error);
   return msg.replace(/([?&]token=)[^\s&"'#]+/g, '$1[redacted]');
@@ -74,85 +135,8 @@ export async function runFaultSuite({
       await openPage(page, canonical, '/', pages.overview);
 
       await runCheck(results, page, watcher, 'delayed-out-of-order',
-        'Delayed earlier /api/status response is discarded when newer response arrives first', async () => {
-          const modeSelect = page.getByLabel('全局参与模式');
-          await page.waitForFunction(el => el.value === 'mimic', await modeSelect.elementHandle());
-
-          let reqCount = 0;
-          const wave1Gate = deferred();
-          const wave1Captured = [];
-          const wave1Ready = deferred();
-          let wave1ResSeen = 0;
-          const wave1ResponsesDone = deferred();
-          const onWave1Response = res => {
-            if (new URL(res.url()).pathname === '/api/status') {
-              wave1ResSeen += 1;
-              if (wave1ResSeen >= 4) {
-                wave1ResponsesDone.resolve();
-              }
-            }
-          };
-          const handler = async route => {
-            reqCount += 1;
-            const seq = reqCount;
-            if (seq <= 2) {
-              wave1Captured.push(seq);
-              if (wave1Captured.length === 2) wave1Ready.resolve();
-              await wave1Gate.promise;
-              await route.fulfill({
-                status: 200,
-                contentType: 'application/json',
-                body: JSON.stringify({
-                  ok: true,
-                  mode: 'closed-agent',
-                  role: null,
-                  roleMode: 'active',
-                  socialV2Paused: true,
-                  activity: '',
-                }),
-              });
-              return;
-            }
-            if (seq <= 4) {
-              await route.fulfill({
-                status: 200,
-                contentType: 'application/json',
-                body: JSON.stringify({
-                  ok: true,
-                  mode: 'chatonly',
-                  role: null,
-                  roleMode: 'active',
-                  socialV2Paused: false,
-                  activity: '',
-                }),
-              });
-              return;
-            }
-            await route.continue();
-          };
-          page.on('response', onWave1Response);
-          await page.route('**/api/status', handler);
-          try {
-            await page.getByRole('button', { name: '立即刷新' }).click();
-            await wave1Ready.promise;
-            await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-            await page.waitForFunction(el => el.value === 'chatonly', await modeSelect.elementHandle(), { timeout: 8000 });
-            await page.locator('header').getByText('chatonly', { exact: true }).waitFor({ state: 'visible', timeout: 8000 });
-
-            wave1Gate.resolve();
-            await wave1ResponsesDone.promise;
-            await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
-
-            assert.equal(await modeSelect.inputValue(), 'chatonly', 'Stale delayed /api/status overwrote newer modeDraft');
-            assert.equal(await page.locator('header').getByText('chatonly', { exact: true }).isVisible(), true);
-            assert.equal(await page.locator('header').getByText('已暂停').count(), 0);
-          } finally {
-            page.off('response', onWave1Response);
-            await page.unroute('**/api/status', handler);
-          }
-          await page.getByRole('button', { name: '立即刷新' }).click();
-          await page.waitForFunction(el => el.value === 'mimic', await modeSelect.elementHandle(), { timeout: 8000 });
-        });
+        'Share status across the header and Overview, recover by keyboard and drop older replies',
+        () => verifySharedStatus(page, allowHttpErrors));
 
       await runCheck(results, page, watcher, 'partial-500-malformed-json',
         'Partial HTTP 500 + malformed JSON render graceful error notices without pageerror/CSP', async () => {
@@ -834,16 +818,34 @@ export async function runFaultSuite({
             contentType: 'application/json',
             body: JSON.stringify({ ok: false, error: 'unauthorized' }),
           });
+          const held = deferred();
+          const pendingStatus = async route => {
+            await held.promise;
+            await route.fulfill({ json: { mode: 'closed-agent', socialV2Paused: true } });
+          };
+          await page.route('**/api/status', pendingStatus);
           await page.route('**/api/settings/set', unauthHandler);
           try {
             await allowHttpErrors(page, [401], async () => {
+              const [older] = await Promise.all([
+                page.waitForRequest('**/api/status'),
+                page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))),
+              ]);
               await saveBtn.click();
               await page.waitForURL(url => url.pathname === '/login', { timeout: 8000 });
               const current = new URL(page.url());
               assert.equal(current.searchParams.get('next'), '/settings');
               await page.getByText('会话已过期，请重新登录').waitFor({ state: 'visible', timeout: 8000 });
+              const delayed = page.waitForResponse(response => response.request() === older);
+              held.resolve();
+              await delayed;
+              await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+              assert.equal(new URL(page.url()).pathname, '/login');
+              assert.equal(await page.getByText('closed-agent', { exact: true }).count(), 0);
             }, '/api/settings/set');
           } finally {
+            held.resolve();
+            await page.unroute('**/api/status', pendingStatus);
             await page.unroute('**/api/settings/set', unauthHandler);
           }
         });

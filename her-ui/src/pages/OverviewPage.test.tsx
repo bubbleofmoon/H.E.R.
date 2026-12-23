@@ -1,11 +1,12 @@
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ConsoleProvider } from '../stores/consoleStore';
+import { ConsoleProvider, useConsole } from '../stores/consoleStore';
 import { OverviewPage } from './OverviewPage';
 import { BehaviorParamsTab } from './behavior/BehaviorParamsTab';
 
-function installFetchMock(quotaBackoff: Record<string, unknown>, mode = 'mimic') {
+import { markSessionChanged } from '../api/client';
+function installFetchMock(quotaBackoff: Record<string, unknown>, mode = 'mimic', gatewayReady = true) {
   vi.stubGlobal(
     'fetch',
     vi.fn<typeof fetch>(async (input) => {
@@ -23,6 +24,7 @@ function installFetchMock(quotaBackoff: Record<string, unknown>, mode = 'mimic')
           activity: '',
           snowluma: {
             connected: true,
+            ready: gatewayReady,
             accountOnline: true,
             good: true,
             goodSource: 'ws',
@@ -65,8 +67,105 @@ function installFetchMock(quotaBackoff: Record<string, unknown>, mode = 'mimic')
   );
 }
 
+function Probe() {
+  const { statusPhase, globalMode } = useConsole();
+  return <output data-testid="accepted">{statusPhase} {globalMode}</output>;
+}
+
 describe('participation mode controls', () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it('does not revive a status observation after the session is replaced', async () => {
+    installFetchMock({ active: false });
+    const base = globalThis.fetch;
+    let release!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input) === '/api/status') return new Promise<Response>(resolve => { release = resolve; });
+      return base(input, init);
+    }));
+    render(<ConsoleProvider><Probe /></ConsoleProvider>);
+    await waitFor(() => expect(release).toBeDefined());
+    act(() => markSessionChanged());
+    await act(async () => release(Response.json({ mode: 'closed-agent', socialV2Paused: true })));
+    expect(screen.getByTestId('accepted')).toHaveTextContent('loading —');
+  });
+
+  it('keeps the published gateway verdict independent from connection, quota and simulation pause', async () => {
+    installFetchMock({ active: false }, 'chatonly', false);
+    render(<ConsoleProvider><OverviewPage /></ConsoleProvider>);
+    expect(await screen.findByText('QQ 网关已连接，尚未就绪')).toBeVisible();
+    expect(screen.getByText('配额正常')).toBeVisible();
+    expect(screen.getByText('运行中')).toBeVisible();
+    expect(screen.getByLabelText('全局参与模式')).toHaveValue('chatonly');
+  });
+
+  it('shares one accepted observation across both views and drops superseded replies', async () => {
+    installFetchMock({ active: false });
+    const base = globalThis.fetch;
+    const results: Array<(response: Response) => void> = [];
+    const writes: string[] = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      if (init?.method === 'POST') writes.push(String(input));
+      if (String(input) === '/api/status') return new Promise<Response>(resolve => results.push(resolve));
+      return base(input, init);
+    }));
+    render(
+      <ConsoleProvider>
+        <Probe />
+        <OverviewPage />
+        <BehaviorParamsTab />
+      </ConsoleProvider>,
+    );
+    const respond = async (call: number, mode: string, code = 200) => {
+      await act(async () => {
+        results[call](Response.json({
+          ok: code === 200, mode, roleMode: 'silent', socialV2Paused: false, activity: '',
+        }, { status: code }));
+      });
+    };
+    await waitFor(() => expect(results.length).toBeGreaterThan(0));
+    expect(results).toHaveLength(1);
+    const overview = screen.getByLabelText('全局参与模式');
+    const behavior = screen.getByLabelText('选择运行模式');
+    expect(overview).toBeDisabled();
+    expect(behavior).toBeDisabled();
+    await respond(0, 'chat');
+    expect(screen.getByTestId('accepted')).toHaveTextContent('ready chatonly');
+    expect(overview).toHaveValue('chatonly');
+    expect(behavior).toHaveValue('chatonly');
+    fireEvent.click(screen.getByText('立即刷新'));
+    fireEvent.click(screen.getByText('刷新状态'));
+    await waitFor(() => expect(results).toHaveLength(3));
+    await respond(2, 'closed-agent');
+    await respond(1, 'mimic');
+    expect(screen.getByTestId('accepted')).toHaveTextContent('ready closed-agent');
+    expect(overview).toHaveValue('closed-agent');
+    expect(behavior).toHaveValue('closed-agent');
+    fireEvent.click(screen.getByText('立即刷新'));
+    await waitFor(() => expect(results).toHaveLength(4));
+    await respond(3, 'mimic', 503);
+    expect(screen.getByTestId('accepted')).toHaveTextContent('stale closed-agent');
+    expect(screen.getByText('切换参与模式')).toBeDisabled();
+    expect(screen.getByText('应用运行模式')).toBeDisabled();
+    fireEvent.click(screen.getByText('刷新状态'));
+    await waitFor(() => expect(results).toHaveLength(5));
+    await respond(4, 'chatonly');
+    expect(screen.getByTestId('accepted')).toHaveTextContent('ready chatonly');
+    expect(writes).toEqual([]);
+  });
+
+  it.each([
+    ['', 'unavailable', '—'],
+    ['future-mode', 'ready', 'future-mode'],
+  ])('never submits an unverified or unsupported mode %s', async (incoming, phase, mode) => {
+    installFetchMock({ active: false }, incoming);
+    render(<ConsoleProvider><Probe /><OverviewPage /><BehaviorParamsTab /></ConsoleProvider>);
+    await waitFor(() => expect(screen.getByTestId('accepted')).toHaveTextContent(phase + ' ' + mode));
+    expect(screen.getByLabelText('全局参与模式')).toBeDisabled();
+    expect(screen.getByLabelText('选择运行模式')).toBeDisabled();
+    expect(screen.getByText('切换参与模式')).toBeDisabled();
+    expect(screen.getByText('应用运行模式')).toBeDisabled();
+  });
 
   it.each([
     ['chat', 'chatonly'],

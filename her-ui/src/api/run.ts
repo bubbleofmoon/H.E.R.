@@ -1,9 +1,10 @@
 import { apiRequest } from './client';
 import type { DetailedModelRoute } from './config';
-import { canonicalMode } from '../utils/participationMode';
+import { canonicalMode, MODE_OPTIONS } from '../utils/participationMode';
 
 export interface SnowlumaHealth {
   connected: boolean;
+  ready: boolean;
   accountOnline: boolean | null;
   good: boolean | null;
   goodSource: string | null;
@@ -36,6 +37,7 @@ export interface QuotaBackoffStatus {
 
 export interface StatusDetail {
   mode: string;
+  updateAvailable?: string;
   closedAgentPreset?: string;
   role: string | null;
   roleMode: 'silent' | 'active';
@@ -342,7 +344,10 @@ export interface ModelRoutesResponse {
 
 export async function fetchStatusDetail(): Promise<StatusDetail> {
   const status = await apiRequest<StatusDetail>('/api/status', { method: 'GET' });
-  return { ...status, mode: canonicalMode(status.mode || 'mimic') };
+  if (typeof status?.mode !== 'string' || !status.mode.trim()) {
+    throw new Error('参与状态不可用');
+  }
+  return { ...status, mode: canonicalMode(status.mode) };
 }
 
 export async function saveMode(
@@ -350,6 +355,7 @@ export async function saveMode(
   closedAgentPreset?: string,
 ): Promise<{ ok: boolean; mode: string; closedAgentPreset?: string }> {
   const mode = canonicalMode(selected);
+  if (!MODE_OPTIONS.some(option => option.value === mode)) throw new Error('请选择支持的参与模式');
   const body =
     mode === 'closed-agent'
       ? { mode, closedAgentPreset: closedAgentPreset ?? '' }
