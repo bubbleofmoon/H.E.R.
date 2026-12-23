@@ -249,10 +249,12 @@ fn reserved2_turn_timeout(cfg: &serde_json::Value) -> std::time::Duration {
 
 /// Prefix of the error when a turn refuses to start because the conversation has a
 /// paused or unreconciled turn. The wake is recorded (`held`) and handed back once nothing blocks.
+#[cfg(test)]
 pub const HELD_ERROR_PREFIX: &str = "暂缓唤醒：";
 
 /// An error that only says the turn was cancelled or held because its conversation changed (reset, revoked, mode switch,
 /// a paused turn): not a dependency failure, so it raises no administrator alert.
+#[cfg(test)]
 pub fn is_cancellation_error(error: &str) -> bool {
     // The bridge's own wording only (`chat::stale_job` reasons, the turn validity checks): a model or error that
     // happens to contain one of these words is a failure and still raises its alert.

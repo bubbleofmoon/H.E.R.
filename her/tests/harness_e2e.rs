@@ -2117,16 +2117,18 @@ fn deadline_during_quote_lookup_revokes_authority_and_settles_the_dispatched_too
                 .contains("deadline exceeded")));
     let texts = rig.wait_texts(OWNER_KEY, 2);
     assert_eq!(texts.iter().filter(|s| s.as_str() == ACK).count(), 1);
+    let bridge_timeout = |s: &str| {
+        s.contains("] 回合失败") && s.contains("deadline exceeded") && !s.contains("class=")
+    };
     assert_eq!(
-        texts
-            .iter()
-            .filter(|s| s.contains("backend=harness") && s.contains("class=timeout"))
-            .count(),
-        1
+        texts.iter().filter(|s| bridge_timeout(s)).count(),
+        1,
+        "{texts:?}"
     );
-    assert!(texts
-        .iter()
-        .all(|s| s == ACK || (s.contains("backend=harness") && s.contains("class=timeout"))));
+    assert!(
+        texts.iter().all(|s| s == ACK || bridge_timeout(s)),
+        "{texts:?}"
+    );
     assert_eq!(lock(&model.requests).len(), 1);
 }
 
@@ -3996,6 +3998,144 @@ fn t48_harness_persona(rig: &Rig) {
             {"version": 1, "approved": true, "name": "Fixture", "core": "Speak plainly.", "failureLine": "I need a moment."}
         ]}}
     }).to_string()).unwrap();
+}
+
+fn t701_check_attempts(rig: &Rig, model: &FakeModel, refusal_route: &str) {
+    let records = rig.data_lines("logs/model-refusals.jsonl");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["route"], refusal_route);
+    assert_eq!(records[0]["errorClass"], "refusal");
+    assert_eq!(records[0]["errorCode"], "MODEL_REFUSAL");
+
+    let facts = conversation_facts(rig);
+    assert_eq!(facts["turns"][0]["state"], "failed");
+    let attempts = facts["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{attempts:?}");
+    assert_eq!(attempts[1]["state"], "failed", "{attempts:?}");
+    assert!(!facts["events"].to_string().contains("I need a moment."));
+    let requests = lock(&model.requests);
+    assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|r| !r.to_string().contains("I need a moment.")));
+}
+
+#[test]
+fn t701_refusal_then_bridge_turn_deadline_keeps_separate_notices_and_omits_persona_line() {
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let model = FakeModel::script(vec![
+        ModelReply::Refusal,
+        ModelReply::Active {
+            text: "stuck route must not send after the deadline".into(),
+            started: started.clone(),
+            release: release.clone(),
+        },
+    ]);
+    let mut rig = harness_rig("t701-refusal-bridge-deadline", &model);
+    t48_harness_persona(&rig);
+    set_harness_config(
+        &rig,
+        json!({"routes": [{"id": "a", "model": "model-a"}, {"id": "b", "model": "model-b"}]}),
+        3,
+    );
+    rig.start();
+    says(
+        &rig,
+        GROUP_KEY,
+        1001,
+        "tester",
+        "refuse on a then hang on b",
+    );
+
+    let started_seen = wait_for(Duration::from_secs(8), || {
+        started.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    let ended = started_seen
+        && wait_for(Duration::from_secs(8), || {
+            rig.ledger()
+                .iter()
+                .any(|record| record["k"] == "ended" && record["outcome"] == "failed")
+        });
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(started_seen, "route b never started");
+    assert!(ended, "harness turn deadline did not end the turn");
+
+    t701_check_attempts(&rig, &model, "a");
+    assert_eq!(rig.texts_to(GROUP_KEY), [ACK]);
+    let alerts = rig.wait_texts(OWNER_KEY, 2);
+    assert_eq!(
+        alerts
+            .iter()
+            .filter(|s| s.contains("class=refusal"))
+            .count(),
+        1,
+        "{alerts:?}"
+    );
+    assert!(
+        alerts
+            .iter()
+            .any(|s| s.contains("] 回合失败") && !s.contains("class=")),
+        "{alerts:?}"
+    );
+    assert!(
+        alerts.iter().all(|s| !s.contains("class=timeout")),
+        "{alerts:?}"
+    );
+}
+
+#[test]
+fn t701_only_technical_exhaustion_sends_the_persona_line() {
+    for technical_last in [true, false] {
+        let mut replies = vec![
+            ModelReply::Refusal,
+            ModelReply::Error {
+                status: 503,
+                message: "refusal and timeout are example words".into(),
+            },
+        ];
+        if !technical_last {
+            replies.reverse();
+        }
+        let model = FakeModel::script(replies);
+        let mut rig = harness_rig("t701-switch-terminal-route", &model);
+        t48_harness_persona(&rig);
+        set_harness_config(
+            &rig,
+            json!({"routes": [{"id": "a", "model": "model-a"}, {"id": "b", "model": "model-b"}]}),
+            10,
+        );
+        rig.start();
+        says(&rig, GROUP_KEY, 1001, "tester", "try both routes");
+        assert!(wait_for(LONG, || rig
+            .ledger()
+            .iter()
+            .any(|r| r["k"] == "ended" && r["outcome"] == "failed")));
+        t701_check_attempts(&rig, &model, if technical_last { "a" } else { "b" });
+        let alerts = rig.wait_texts(OWNER_KEY, 2);
+        assert_eq!(
+            alerts
+                .iter()
+                .filter(|s| s.contains("class=refusal"))
+                .count(),
+            1,
+            "{alerts:?}"
+        );
+        assert_eq!(
+            alerts
+                .iter()
+                .filter(|s| s.contains("class=backend"))
+                .count(),
+            1,
+            "{alerts:?}"
+        );
+        if technical_last {
+            assert_eq!(rig.texts_to(GROUP_KEY), [ACK, "I need a moment."]);
+        } else {
+            assert_eq!(rig.texts_to(GROUP_KEY), [ACK]);
+        }
+    }
 }
 
 #[test]
