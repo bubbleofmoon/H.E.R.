@@ -102,10 +102,21 @@ type UnauthorizedHandler = () => void;
 
 let onUnauthorized: UnauthorizedHandler | null = null;
 let sessionRevision = 0;
+const sessionListeners = new Set<() => void>();
+
+export function subscribeSession(listener: () => void): () => void {
+  sessionListeners.add(listener);
+  return () => { sessionListeners.delete(listener); };
+}
+
+export function sessionRevisionNow(): number {
+  return sessionRevision;
+}
 
 // Requests from a prior browser session still reject, but cannot redirect its replacement.
 export function markSessionChanged(): void {
   sessionRevision++;
+  sessionListeners.forEach(listener => listener());
 }
 
 export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {

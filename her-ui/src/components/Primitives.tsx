@@ -859,6 +859,20 @@ export const ToastHost: React.FC = () => {
   );
 };
 
+export function containTab(event: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'preventDefault'>, panel: HTMLElement) {
+  if (event.key !== 'Tab') return;
+  const targets = panel.querySelectorAll<HTMLElement>(
+    'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"]):not(:disabled)',
+  );
+  const first = targets[0];
+  const last = targets[targets.length - 1];
+  const active = document.activeElement;
+  if (!first || !panel.contains(active) || active === (event.shiftKey ? first : last)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first)?.focus();
+  }
+}
+
 export const ConfirmModal: React.FC = () => {
   const { confirmRequest, closeConfirm, setConfirmBusy } = useConsole();
   const [busy, setBusy] = useState(false);
@@ -878,28 +892,7 @@ export const ConfirmModal: React.FC = () => {
     const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     cancelBtnRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Tab' || !panelRef.current) return;
-      const focusables = Array.from(
-        panelRef.current.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"]):not(:disabled)',
-        ),
-      );
-      if (focusables.length === 0) {
-        event.preventDefault();
-        return;
-      }
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement;
-      if (event.shiftKey) {
-        if (active === first || !panelRef.current.contains(active)) {
-          event.preventDefault();
-          last.focus();
-        }
-      } else if (active === last || !panelRef.current.contains(active)) {
-        event.preventDefault();
-        first.focus();
-      }
+      if (panelRef.current) containTab(event, panelRef.current);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {

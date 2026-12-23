@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
 import { verifyPalette } from './palette.mjs';
-import { verifyBehaviorLinks } from './inspection.mjs';
+import { verifyBehaviorLinks, verifyRetainedList } from './inspection.mjs';
 
 const LIVE_POLL_PATHS = new Set([
   '/api/status',
@@ -276,6 +276,8 @@ export async function runFaultSuite({
           await drawer.getByRole('button', { name: '关闭抽屉' }).click();
           await drawer.waitFor({ state: 'hidden', timeout: 8000 });
         });
+      await runCheck(results, page, watcher, 'retained-list-keyboard',
+        'Read retained turns and restore focus, filters and draft without a save', () => verifyRetainedList(page));
 
       await openPage(page, canonical, '/settings', pages.settings);
 

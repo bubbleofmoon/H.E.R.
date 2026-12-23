@@ -42,6 +42,7 @@ import {
   Textarea,
 } from './Primitives';
 import { useConsole } from '../stores/consoleStore';
+import { RetainedTurnDialog } from './RetainedTurnList';
 import { useLatestCallback } from '../utils/herHelpers';
 import {
   ConversationPolicyFields,
@@ -168,6 +169,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const forwardSelectId = useId();
 
   const [tab, setTab] = useState<'interact' | 'recovery' | 'settings'>('interact');
+  const [inspectionOrigin, setInspectionOrigin] = useState<HTMLElement | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadNotice, setLoadNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1113,14 +1115,18 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
               )}
             </Card>
 
-            <Card className="border-dashed p-3">
-              <div className="flex items-center gap-2 font-medium text-fg">
-                <Eye className="h-3.5 w-3.5 text-accent-fg" />
-                <span>会话检视 (#9 预留槽位)</span>
-              </div>
-              <p className="mt-1 text-micro text-fg-muted">
-                单回合上下文裁剪快照与工具思考链检视面板将在 #9 接入此位置。
-              </p>
+            <Card className="p-3">
+              <Button onClick={event => setInspectionOrigin(event.currentTarget)}>
+                <Eye aria-hidden className="h-3.5 w-3.5" />
+                检视保留轮次
+              </Button>
+              {inspectionOrigin && (
+                <RetainedTurnDialog
+                  conversation={conversationKey}
+                  origin={inspectionOrigin}
+                  onReturn={() => setInspectionOrigin(null)}
+                />
+              )}
             </Card>
           </>
         )}

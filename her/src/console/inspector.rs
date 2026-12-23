@@ -74,6 +74,8 @@ fn conversations(context: &RuntimeContext, req: &Request) -> Result<Value, (u16,
     };
     Ok(json!({
         "ok": true,
+        "conversation": req.query.get("conversation"),
+        "before": req.query.get("before"),
         "conversations": keys,
         "turns": rows,
         "nextBefore": next_before,
