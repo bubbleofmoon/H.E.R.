@@ -23,7 +23,9 @@ import {
   setUnauthorizedHandler,
   submitLogout,
 } from '../api/client';
+import { fetchSocialV2Activity } from '../api/config';
 import {
+  saveRoleMode, saveSocialV2Activity,
   fetchPendingDetailed, fetchStatusDetail, sameSelection, saveMode, selectionOf, withoutExpiredQuestions,
   type ModeSelection, type PendingQueue, type StatusDetail,
 } from '../api/run';
@@ -83,14 +85,17 @@ export interface DirtyEntry {
   onDiscard: () => void;
 }
 
+type SwitchValue = 'active' | 'silent' | boolean;
+
 interface Observation {
+  socialPaused: boolean | null;
   statusDetail: StatusDetail | null;
   statusPhase: 'loading' | 'ready' | 'stale' | 'unavailable';
   statusAt: number | null;
   retiredMode: boolean;
 }
 
-const initialObservation: Observation = { statusDetail: null, statusPhase: 'loading', statusAt: null, retiredMode: false };
+const initialObservation: Observation = { socialPaused: null, statusDetail: null, statusPhase: 'loading', statusAt: null, retiredMode: false };
 
 interface ConsoleContextValue extends Observation {
   page: PageId;
@@ -108,6 +113,9 @@ interface ConsoleContextValue extends Observation {
   refreshLiveData: () => Promise<void>;
   modeSaving: boolean;
   commitMode: (next: ModeSelection, expected: ModeSelection | 'retired') => Promise<boolean>;
+  roleMode: StatusDetail['roleMode'];
+  commitSwitch: (next: SwitchValue) => Promise<void>;
+  switchSaving: boolean;
   liveDisconnected: boolean;
   signOut: () => Promise<void>;
   theme: ThemeMode;
@@ -232,13 +240,15 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [authLoading, setAuthLoading] = useState(true);
   const [expiredNotice, setExpiredNotice] = useState<string | null>(null);
   const [observation, setObservation] = useState(initialObservation);
-  const { statusDetail, statusPhase } = observation;
+  const { statusDetail, statusPhase, socialPaused } = observation;
+  const roleMode = statusPhase === 'ready' && (statusDetail?.roleMode === 'active' || statusDetail?.roleMode === 'silent')
+    ? statusDetail.roleMode : null;
   const globalMode = statusDetail?.mode ?? '—';
   const runState = statusPhase === 'loading' ? '检查中'
     : statusPhase === 'unavailable' ? '状态不可用'
     : statusPhase === 'stale' ? '状态已过期'
-    : statusDetail?.socialV2Paused === true ? '已暂停'
-    : statusDetail?.socialV2Paused === false ? '运行中' : '调度状态未知';
+    : socialPaused === true ? '已暂停'
+    : socialPaused === false ? '运行中' : '调度状态未知';
   const [queue, setQueue] = useState<PendingQueue | null | undefined>(undefined);
   const pendingSeq = useRef(0);
   const pendingCount = queue?.sources.interactions && queue.sources.reminders ? queue.pending.length : null;
@@ -486,13 +496,24 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     if (seq !== liveSeqRef.current || signingOutRef.current || session !== sessionRevisionNow()) return;
 
-    const hasUnauthorized = results.some(
+    let hasUnauthorized = results.some(
       (res) =>
         res.status === 'rejected' &&
         res.reason instanceof ApiRequestError &&
         res.reason.status === 401,
     );
-    const anyFulfilled = results.some((res) => res.status === 'fulfilled');
+    const status = statusRes.status === 'fulfilled' ? statusRes.value : undefined;
+    let paused = typeof status?.socialV2Paused === 'boolean' ? status.socialV2Paused : null;
+    if (!hasUnauthorized && paused === null) {
+      const [activity] = await Promise.allSettled([fetchSocialV2Activity()]);
+      if (seq !== liveSeqRef.current || signingOutRef.current || session !== sessionRevisionNow()) return;
+      if (activity.status === 'fulfilled') {
+        if (activity.value?.ok !== false && typeof activity.value?.paused === 'boolean') paused = activity.value.paused;
+      } else if (activity.reason instanceof ApiRequestError && activity.reason.status === 401) {
+        hasUnauthorized = true;
+      }
+    }
+    const anyFulfilled = paused !== null || results.some((res) => res.status === 'fulfilled');
 
     if (hasUnauthorized) {
       consecutiveLiveFailuresRef.current = 0;
@@ -513,7 +534,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     let fallbackUpdate: string | null = null;
     if (statusRes.status === 'fulfilled') {
       const s = statusRes.value;
-      setObservation({ statusDetail: s, statusPhase: 'ready', statusAt: Date.now(), retiredMode: false });
+      setObservation({ statusDetail: s, socialPaused: paused, statusPhase: 'ready', statusAt: Date.now(), retiredMode: false });
       if (typeof s.updateAvailable === 'string' && s.updateAvailable) {
         fallbackUpdate = s.updateAvailable;
       }
@@ -522,7 +543,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const retiredMode = error instanceof ApiRequestError && error.status === 500 &&
         error.payload.ok === false && error.payload.retiredMode === true;
       setObservation(previous => ({
-        ...previous, retiredMode, statusPhase: previous.statusDetail ? 'stale' : 'unavailable',
+        ...previous, retiredMode, socialPaused: paused, statusPhase: previous.statusDetail ? 'stale' : 'unavailable',
       }));
     }
 
@@ -576,7 +597,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ) {
       setQqLoginState(qqRes.value.state);
     }
-    return statusRes.status === 'fulfilled' ? statusRes.value : undefined;
+    return { status, paused };
   }, []);
 
   const refreshLiveData = useCallback(async () => { await readLiveData(); }, [readLiveData]);
@@ -602,7 +623,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
       if (!current()) return false;
-      const observed = await readLiveData();
+      const observed = (await readLiveData())?.status;
       if (!current()) return false;
       if (rejection) {
         const conflict = repair ? '修复条件已变更，请核对当前模式。' : '参与模式或预设已在别处变更，已保留草稿。';
@@ -621,6 +642,57 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setModeSaving(false);
     }
   }, [pushToast, readLiveData]);
+
+  const switchInFlight = useRef(false);
+  const [switchSaving, setSwitchSaving] = useState(false);
+  const commitSwitch = useCallback(async (next: SwitchValue) => {
+    if (switchInFlight.current || signingOutRef.current) return;
+    let write: () => Promise<unknown>;
+    if (typeof next === 'boolean') {
+      if (socialPaused === null || socialPaused === next) return;
+      write = () => saveSocialV2Activity(next, socialPaused);
+    } else {
+      if (roleMode === null || roleMode === next) return;
+      write = () => saveRoleMode(next, roleMode);
+    }
+    const session = sessionRevisionNow();
+    const current = () => session === sessionRevisionNow() && !signingOutRef.current;
+    switchInFlight.current = true;
+    setSwitchSaving(true);
+    try {
+      let failed = false;
+      let failure: unknown;
+      try {
+        await write();
+      } catch (error) {
+        failed = true;
+        failure = error;
+      }
+      if (!current()) return;
+      // Even a failed request can have committed the pause before reminder maintenance failed.
+      const observed = await readLiveData();
+      if (!current()) return;
+      const actual = typeof next === 'boolean' ? observed?.paused : observed?.status?.roleMode;
+      if (failure instanceof ApiRequestError && failure.status === 409) {
+        pushToast('状态已在别处变更，请核对后再操作。', 'danger');
+      } else if (actual !== next) {
+        pushToast('未能核实开关状态，请刷新后检查。', 'warn');
+      } else if (failed && failure instanceof ApiRequestError) {
+        pushToast(typeof next === 'boolean'
+          ? '暂停状态已核实，但操作报错。请检查提醒处理是否失败。'
+          : '操作报错，已重新读取并核实静默状态。', 'danger');
+      } else if (failed) {
+        pushToast('未收到确认，已重新读取并核实开关状态。', 'warn');
+      } else {
+        pushToast(typeof next === 'boolean'
+          ? next ? '已暂停二代仿真调度' : '已恢复二代仿真调度'
+          : next === 'silent' ? '已开启全局静默模式' : '已恢复全局活跃响应', 'success');
+      }
+    } finally {
+      switchInFlight.current = false;
+      setSwitchSaving(false);
+    }
+  }, [socialPaused, roleMode, pushToast, readLiveData]);
 
   const cancelRefresh = useCallback(() => {
     authSeqRef.current++;
@@ -1174,6 +1246,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         refreshLiveData,
         modeSaving,
         commitMode,
+        roleMode, commitSwitch, switchSaving,
         liveDisconnected,
         signOut,
         theme,

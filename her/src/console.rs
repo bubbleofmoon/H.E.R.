@@ -893,11 +893,11 @@ fn handle_status_with_state(cfg: &Value, state: Value) -> Value {
         "mode": crate::config::Mode::default(),
         "closedAgentPreset": "",
         "role": Value::Null,
-        "roleMode": "active",
+        "roleMode": Value::Null,
         "ownerQQ": owner,
         "allowGroups": allow_groups,
         "allowPrivate": allow_private,
-        "socialV2Paused": state.get("paused").and_then(|p| p.as_bool()).unwrap_or(false),
+        "socialV2Paused": state.as_object().and_then(|obj| SocialDocument::pause_from_raw(obj.get("paused"))),
     })
 }
 /// `/api/whitelist`：白名单与黑名单。
@@ -2146,7 +2146,7 @@ fn handle_activity(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     let doc = ConversationState::for_runtime(context).read_document()?;
     Ok(json!({
         "ok": true,
-        "paused": doc.paused(),
+        "paused": doc.verified_pause()?,
     }))
 }
 
@@ -4593,22 +4593,19 @@ fn handle_stickers_note(context: &RuntimeContext, body: &str) -> Result<Value, (
 ///
 /// 只落盘 `paused` 字段。JS 还会在这里清/重排定时器，Rust 由调度器每回合读这个标志。
 fn handle_activity_post(context: &RuntimeContext, body: &str) -> Result<Value, (u16, String)> {
-    let req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
-    let paused = req.get("paused").and_then(|v| v.as_bool()) == Some(true);
-    ConversationState::for_runtime(context).update_document(|doc| {
-        doc.set_paused(paused);
-        Ok(())
-    })?;
-    let schedule = crate::schedule::ScheduleStore::new(context);
-    if paused {
-        schedule
-            .pause_active_by_mode()
-            .map_err(|e| (e.status(), e.message()))?;
-    } else if crate::social_state::mode_checked(context).is_ok_and(|mode| mode.supports_reminders()) {
-        schedule
-            .resume_mode_paused()
-            .map_err(|e| (e.status(), e.message()))?;
-    }
+    let req = parse_object_body(body)?;
+    let paused = match req.get("paused") {
+        Some(Value::Bool(flag)) => *flag,
+        None if req.get("expected").is_none() => false,
+        _ => return Err((400, "暂停状态必须为布尔值".to_string())),
+    };
+    let expected = match req.get("expected") {
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(_) => return Err((400, "原暂停状态必须为布尔值".to_string())),
+        None => None,
+    };
+    social_state::set_paused(context, paused, expected)
+        .map_err(SocialError::into_http)?;
     Ok(json!({ "ok": true, "paused": paused }))
 }
 /// `POST /api/socialV2/sticker-note` / `sticker-remark`：`/api/stickers/*` 的**带会话校验**版本。
@@ -4706,7 +4703,7 @@ fn overlay_runtime_status(context: &RuntimeContext, payload: &mut Value) -> Resu
     payload["closedAgentPreset"] = json!(snapshot.closed_agent_preset);
     if let Ok(state) = read_role_state(context) {
         payload["role"] = state.get("role").cloned().unwrap_or(Value::Null);
-        payload["roleMode"] = json!(state.get("mode").and_then(|m| m.as_str()).unwrap_or("active"));
+        payload["roleMode"] = state["mode"].clone();
     }
     Ok(())
 }
@@ -7030,14 +7027,21 @@ fn rand01() -> f64 {
 /// `POST /api/role-mode`：静默 / 活跃（只动 `mode`，`role` 原样保留）。
 fn handle_role_mode_post(context: &RuntimeContext, body: &str) -> Result<Value, (u16, String)> {
     let req = parse_role_management_body(context, body)?;
-    let rs = read_role_state(context).map_err(|e| (503, e.to_string()))?;
-    let role = rs.get("role").and_then(Value::as_str);
-    let mode = if req.get("mode").and_then(|v| v.as_str()) == Some("silent") {
-        "silent"
-    } else {
-        "active"
+    let expected_raw = req.get("expected");
+    let mode = match req.get("mode").and_then(Value::as_str) {
+        Some(mode @ ("active" | "silent")) => mode,
+        None if expected_raw.is_none() && req.get("mode").is_none() => "active",
+        _ => return Err((400, "静默状态无效".to_string())),
     };
-    social_state::write_role_state(context, role, mode).map_err(|e| (500, e.to_string()))?;
+    let expected = match expected_raw {
+        None => None,
+        Some(Value::String(value)) if matches!(value.as_str(), "active" | "silent") => {
+            Some(value.as_str())
+        }
+        Some(_) => return Err((400, "原静默状态无效".to_string())),
+    };
+    social_state::set_role_mode(context, mode, expected)
+        .map_err(SocialError::into_http)?;
     Ok(json!({ "ok": true, "roleMode": mode }))
 }
 
@@ -9745,6 +9749,8 @@ pub(super) mod tests {
             ("/api/console/token", json!({"token":"fixture-chosen-console-token"})),
             ("/api/memory/acl", json!({"action":"grant","readerId":"private:7001"})),
             ("/api/schedule/system:backup/pause", json!({"confirm":true})),
+            ("/api/role-mode", json!({"mode":"silent","expected":"active"})),
+            ("/api/socialV2/activity", json!({"paused":true,"expected":false})),
         ];
         for (path, body) in writes {
             let (root, context, cookie, _, _) = browser_fixture("browser revoked at gate");
@@ -13422,6 +13428,91 @@ pub(super) mod tests {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
+    }
+
+    #[test]
+    fn role_mode_and_pause_compare_only_their_own_prior_values() {
+        let (root, ctx) = fixture_runtime("participation guards", "fixture-guards");
+        let post = |path, body: Value| admin_request(&ctx, "POST", path, Some(&body)).0;
+        let role = "/api/role-mode";
+        let activity = "/api/socialV2/activity";
+        let (_, status) = admin_request(&ctx, "GET", "/api/status", None);
+        assert_eq!(status["roleMode"], "active");
+        assert_eq!(status["socialV2Paused"], false);
+        for bad in [Value::Null, json!("other"), json!(1)] {
+            assert_eq!(post(role, json!({"mode":"silent","expected":bad})), 400);
+            assert_eq!(post(activity, json!({"paused":true,"expected":bad})), 400);
+        }
+        assert_eq!(post(role, json!({"mode":"silent","expected":"silent"})), 409);
+        for bad in [Value::Null, json!("other"), json!(1)] {
+            assert_eq!(post(role, json!({"mode":bad,"expected":"active"})), 400);
+            assert_eq!(post(activity, json!({"paused":bad,"expected":false})), 400);
+        }
+        assert_eq!(post(activity, json!({"paused":true,"expected":true})), 409);
+        assert!(!root.0.join("data/current-role.json").exists());
+
+        assert_eq!(post(activity, json!({"paused":true,"expected":false})), 200);
+        assert_eq!(post(role, json!({"mode":"silent","expected":"active"})), 200);
+        assert_eq!(post(activity, json!({"paused":false,"expected":true})), 200);
+        assert_eq!(post(role, json!({"mode":"active","expected":"active"})), 409);
+        assert_eq!(post(activity, json!({"paused":true,"expected":true})), 409);
+        let (_, status) = admin_request(&ctx, "GET", "/api/status", None);
+        assert_eq!(status["roleMode"], "silent");
+        assert_eq!(status["socialV2Paused"], false);
+        assert_eq!(post(role, json!({"mode":"active"})), 200);
+        assert_eq!(post(activity, json!({"paused":true})), 200);
+    }
+
+    #[test]
+    fn role_read_error_never_fabricates_active_or_hides_mode_and_pause() {
+        let (root, ctx) = fixture_runtime("partial status", "fixture-role-state");
+        let file = root.0.join("data/current-role.json");
+        let req = json!({"mode":"active", "expected":"silent"});
+        for invalid in ["{", "{}", r#"{"mode":false}"#, r#"{"mode":"other"}"#, r#"{"mode":"silent","role":7}"#] {
+            std::fs::write(&file, invalid).unwrap();
+            let (code, status) = admin_request(&ctx, "GET", "/api/status", None);
+            assert_eq!(code, 200);
+            assert!(status["roleMode"].is_null(), "{invalid}");
+            assert_eq!(status["socialV2Paused"], false);
+            assert!(status["mode"].as_str().is_some());
+            assert_eq!(admin_request(&ctx, "POST", "/api/role-mode", Some(&req)).0, 503);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
+        }
+    }
+
+    #[test]
+    fn invalid_pause_is_not_the_default_and_does_not_hide_silence() {
+        let (root, ctx) = fixture_runtime("partial pause", "fixture-activity");
+        let file = root.0.join("data/social-v2.json");
+        let activity = "/api/socialV2/activity";
+        let req = json!({"paused": true, "expected": false});
+        for invalid in [r#"{"paused":"true"}"#, r#"{"paused":null}"#, r#"{"paused":1}"#] {
+            std::fs::write(&file, invalid).unwrap();
+            let (code, status) = admin_request(&ctx, "GET", "/api/status", None);
+            assert_eq!(code, 200);
+            assert!(status["socialV2Paused"].is_null(), "{invalid}");
+            assert_eq!(status["roleMode"], "active");
+            assert_eq!(admin_request(&ctx, "GET", activity, None).0, 503);
+            assert_eq!(admin_request(&ctx, "POST", activity, Some(&req)).0, 503);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
+        }
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(admin_request(&ctx, "GET", activity, None).1["paused"], false);
+    }
+
+    #[test]
+    fn pause_is_stored_before_downstream_schedule_failure_and_stays_verified() {
+        let (root, ctx) = fixture_runtime("pause schedule error", "fixture-pause");
+        std::fs::write(root.0.join("data/schedule.json"), "{").unwrap();
+        let path = "/api/socialV2/activity";
+        let req = json!({"paused":true,"expected":false});
+        let (code, _) = admin_request(&ctx, "POST", path, Some(&req));
+        assert!(code >= 500, "corrupt reminders must report an error, got {code}");
+        let (code, activity) = admin_request(&ctx, "GET", path, None);
+        assert_eq!(code, 200);
+        assert_eq!(activity["paused"], true);
+        assert_eq!(admin_request(&ctx, "GET", "/api/status", None).1["socialV2Paused"], true);
+        assert_eq!(admin_request(&ctx, "POST", path, Some(&req)).0, 409);
     }
 
     #[test]

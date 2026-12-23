@@ -72,6 +72,174 @@ function Probe() {
   return <output data-testid="accepted">{statusPhase} {globalMode}</output>;
 }
 
+describe('independent pause and silent controls', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  function SwitchFeedback() {
+    const { toasts } = useConsole();
+    return <output data-testid="switch-feedback">{toasts.map(t => t.message).join(' ')}</output>;
+  }
+
+  function install(override: (url: string, init: RequestInit | undefined, base: typeof fetch) => Response | Promise<Response>) {
+    installFetchMock({ active: false });
+    const base = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      return override(url, init, base);
+    }));
+  }
+  const renderConsole = () => render(<ConsoleProvider><OverviewPage /><BehaviorParamsTab /><SwitchFeedback /></ConsoleProvider>);
+
+  it('uses a verified activity read for pause when status is unavailable', async () => {
+    install(async (url, init, base) => {
+      if (url === '/api/status') {
+        return Response.json({ ok: false, error: 'status unavailable' }, { status: 503 });
+      }
+      if (url === '/api/socialV2/activity') {
+        return Response.json({ ok: true, paused: true });
+      }
+      return base(url, init);
+    });
+    renderConsole();
+    const silent = screen.getByRole('switch', { name: '全局静默模式' });
+    const pause = screen.getByRole('switch', { name: '暂停二代仿真调度' });
+
+    await waitFor(() => expect(pause).toHaveAttribute('aria-checked', 'true'));
+    expect(pause).toBeEnabled();
+    expect(silent).toBeDisabled();
+    expect(screen.getByRole('switch', { name: '暂停社交调度' })).toBeEnabled();
+    expect(screen.getByRole('switch', { name: '暂停社交调度' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByLabelText('全局参与模式')).toBeDisabled();
+  });
+
+  it('keeps pause usable with a null role mode and verifies a stored 503 failure without replay', async () => {
+    let stored = false;
+    let reads = 0;
+    const posts: Record<string, unknown>[] = [];
+
+    install(async (url, init, base) => {
+      if (url === '/api/status') {
+        const response = await base(url, init);
+        return Response.json({ ...(await response.json()), roleMode: null, socialV2Paused: null });
+      }
+      if (url === '/api/socialV2/activity') {
+        if (init?.method === 'POST') {
+          const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+          posts.push(body);
+          stored = body.paused === true;
+          return Response.json({ ok: false, error: '下游提醒失败' }, { status: 503 });
+        }
+        reads += 1;
+        return Response.json({ ok: true, paused: stored });
+      }
+      return base(url, init);
+    });
+    renderConsole();
+    const pause = screen.getByRole('switch', { name: '暂停二代仿真调度' });
+
+    await waitFor(() => expect(pause).toBeEnabled());
+    expect(pause).toHaveAttribute('aria-checked', 'false');
+    const before = reads;
+
+    fireEvent.click(pause);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toEqual({ paused: true, expected: false });
+
+    await waitFor(() => expect(reads).toBeGreaterThan(before));
+    await waitFor(() => expect(pause).toHaveAttribute('aria-checked', 'true'));
+    await waitFor(() =>
+      expect(screen.getByTestId('switch-feedback')).toHaveTextContent(/下游提醒失败|提醒.*失败/),
+    );
+    expect(posts).toHaveLength(1);
+  });
+
+  it('guards silent mode with the current expected value and reads back on a stale 409', async () => {
+    let roleMode: 'active' | 'silent' = 'active';
+    let reads = 0;
+    const posts: Record<string, unknown>[] = [];
+
+    install(async (url, init, base) => {
+      if (url === '/api/status') {
+        reads += 1;
+        const response = await base(url, init);
+        return Response.json({ ...(await response.json()), roleMode });
+      }
+      if (url === '/api/role-mode') {
+        if (init?.method === 'POST') {
+          const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+          posts.push(body);
+          roleMode = 'silent';
+          return Response.json({ ok: false, error: '角色模式已变更' }, { status: 409 });
+        }
+        reads += 1;
+        return Response.json({ ok: true, roleMode });
+      }
+      if (url === '/api/socialV2/activity') {
+        return Response.json({ ok: true, paused: false });
+      }
+      return base(url, init);
+    });
+    renderConsole();
+    const silent = screen.getByRole('switch', { name: '全局静默模式' });
+
+    await waitFor(() => expect(silent).toBeEnabled());
+    expect(silent).toHaveAttribute('aria-checked', 'false');
+    const before = reads;
+
+    fireEvent.click(silent);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toEqual({ mode: 'silent', expected: 'active' });
+
+    await waitFor(() => expect(reads).toBeGreaterThan(before));
+    await waitFor(() => expect(silent).toHaveAttribute('aria-checked', 'true'));
+    await waitFor(() =>
+      expect(screen.getByTestId('switch-feedback')).toHaveTextContent(/已.*变更/),
+    );
+    expect(posts).toHaveLength(1);
+  });
+
+  it('shares one in-flight write across pages and drops its result after a session change', async () => {
+    const pending: ((response: Response) => void)[] = [];
+    install((url, init, base) => {
+      if (url === '/api/socialV2/activity' && init?.method === 'POST') {
+        return new Promise<Response>(resolve => pending.push(resolve));
+      }
+      return base(url, init);
+    });
+    renderConsole();
+    const overview = screen.getByRole('switch', { name: '暂停二代仿真调度' });
+    await waitFor(() => expect(overview).toBeEnabled());
+    fireEvent.click(overview);
+    await waitFor(() => expect(pending).toHaveLength(1));
+    const behavior = screen.getByRole('switch', { name: '暂停社交调度' });
+    expect(behavior).toBeDisabled();
+    fireEvent.click(behavior);
+    await act(async () => {
+      markSessionChanged();
+      pending[0](Response.json({ ok: true, paused: true }));
+    });
+    expect(pending).toHaveLength(1);
+    expect(screen.getByTestId('switch-feedback')).toBeEmptyDOMElement();
+    expect(overview).not.toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('discards a delayed pause fallback from a previous session', async () => {
+    let finish!: (response: Response) => void;
+    install((url, init, base) => {
+      if (url === '/api/status') return Response.json({ ok: false }, { status: 503 });
+      if (url === '/api/socialV2/activity') return new Promise<Response>(resolve => { finish = resolve; });
+      return base(url, init);
+    });
+    renderConsole();
+    await waitFor(() => expect(finish).toBeDefined());
+    await act(async () => {
+      markSessionChanged();
+      finish(Response.json({ ok: true, paused: true }));
+    });
+    expect(screen.getByRole('switch', { name: '暂停社交调度' })).toBeDisabled();
+  });
+});
+
 describe('participation mode controls', () => {
   afterEach(() => vi.unstubAllGlobals());
 

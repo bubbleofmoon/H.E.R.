@@ -1360,6 +1360,18 @@ impl SocialDocument {
         Value::Object(reorder_map(&self.key_order, out))
     }
 
+    pub(crate) fn pause_from_raw(raw: Option<&Value>) -> Option<bool> {
+        match raw {
+            None => Some(false),
+            Some(value) => value.as_bool(),
+        }
+    }
+
+    pub(crate) fn verified_pause(&self) -> Result<bool, Failure> {
+        Self::pause_from_raw(self.paused_raw.as_ref())
+            .ok_or_else(|| (503, "暂停状态无效".to_string()))
+    }
+
     pub(crate) fn paused(&self) -> bool {
         self.paused_raw.as_ref().and_then(Value::as_bool) == Some(true)
     }

@@ -17,8 +17,6 @@ import {
   fetchTokenSummary,
   pendingIdentity,
   fetchTurns,
-  saveRoleMode,
-  saveSocialV2Activity,
 } from '../api/run';
 import { EmptyState, SkeletonLines } from '../components/ConsoleWidgets';
 import {
@@ -53,6 +51,7 @@ export const OverviewPage: React.FC = () => {
     setDirtyEntry,
     statusDetail: status,
     statusPhase,
+    roleMode, socialPaused, commitSwitch, switchSaving: busyAction,
     statusAt,
     runState,
     queue,
@@ -78,7 +77,6 @@ export const OverviewPage: React.FC = () => {
     mode: modeDraft, preset: presetDraft, draft, change, available: modeAvailable,
     saving: savingMode, conflict, canSave, save, discard,
   } = useModeEditor();
-  const [busyAction, setBusyAction] = useState(false);
   const [customReplies, setCustomReplies] = useState<Record<string, { text: string; expiresAt: number }>>({});
   useEffect(() => subscribeSession(() => setCustomReplies({})), []);
   const [checkedQueue, setCheckedQueue] = useState(queue);
@@ -202,39 +200,10 @@ export const OverviewPage: React.FC = () => {
 
   const selectedMode = MODE_OPTIONS.find((option) => option.value === modeDraft);
   const ready = statusPhase === 'ready';
-  const roleAvailable = ready && (status?.roleMode === 'active' || status?.roleMode === 'silent');
-  const pauseAvailable = ready && typeof status?.socialV2Paused === 'boolean';
+  const roleAvailable = roleMode !== null;
+  const pauseAvailable = socialPaused !== null;
   const gateway = ready ? status?.snowluma : undefined;
   const gatewayReady = gateway?.ready === true;
-
-  const handleToggleSilent = async (nextSilent: boolean) => {
-    if (busyAction || !roleAvailable) return;
-    setBusyAction(true);
-    try {
-      const target = nextSilent ? 'silent' : 'active';
-      await saveRoleMode(target);
-      pushToast(nextSilent ? '已开启全局静默模式' : '已恢复全局活跃响应', 'success');
-      await refreshAll(true);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : '切换静默状态失败', 'danger');
-    } finally {
-      if (mountedRef.current) setBusyAction(false);
-    }
-  };
-
-  const handleTogglePaused = async (nextPaused: boolean) => {
-    if (busyAction || !pauseAvailable) return;
-    setBusyAction(true);
-    try {
-      await saveSocialV2Activity(nextPaused);
-      pushToast(nextPaused ? '已暂停二代仿真调度' : '已恢复二代仿真调度', 'success');
-      await refreshAll(true);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : '切换暂停状态失败', 'danger');
-    } finally {
-      if (mountedRef.current) setBusyAction(false);
-    }
-  };
 
   const copyCommand = useCallback(async (text: string, expiresAt?: number) => {
     if (expiresAt !== undefined && expiresAt <= Date.now()) return;
@@ -676,32 +645,32 @@ export const OverviewPage: React.FC = () => {
               <div className="flex items-center justify-between">
                 <div>
                   <div className="font-medium text-fg">全局静默模式</div>
-                  <div className="text-micro text-fg-muted">关闭主动及被动发送（工具例外除外）</div>
+                  <div className="text-micro text-fg-muted">{roleAvailable ? '关闭主动及被动发送（工具例外除外）' : '静默状态未知'}</div>
                 </div>
                 <Switch
-                  checked={status?.roleMode === 'silent'}
+                  checked={roleMode === 'silent'}
                   disabled={busyAction || !roleAvailable}
-                  onChange={(next) => void handleToggleSilent(next)}
+                  onChange={(next) => void commitSwitch(next ? 'silent' : 'active')}
                   label="全局静默模式"
                 />
               </div>
 
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5">
-                  {pauseAvailable && (status?.socialV2Paused ? (
+                  {pauseAvailable && (socialPaused ? (
                     <PauseCircle className="h-3.5 w-3.5 text-warn-fg" aria-hidden={true} />
                   ) : (
                     <PlayCircle className="h-3.5 w-3.5 text-success-fg" aria-hidden={true} />
                   ))}
                   <div>
                     <div className="font-medium text-fg">暂停二代仿真调度</div>
-                    <div className="text-micro text-fg-muted">仅冻结 mimic 唤醒与代理派发</div>
+                    <div className="text-micro text-fg-muted">{pauseAvailable ? '仅冻结 mimic 唤醒与代理派发' : '暂停状态未知'}</div>
                   </div>
                 </div>
                 <Switch
-                  checked={status?.socialV2Paused === true}
+                  checked={socialPaused === true}
                   disabled={busyAction || !pauseAvailable}
-                  onChange={(next) => void handleTogglePaused(next)}
+                  onChange={(next) => void commitSwitch(next)}
                   label="暂停二代仿真调度"
                 />
               </div>

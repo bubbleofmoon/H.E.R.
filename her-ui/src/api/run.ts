@@ -40,11 +40,11 @@ export interface StatusDetail {
   updateAvailable?: string;
   closedAgentPreset?: string;
   role: string | null;
-  roleMode: 'silent' | 'active';
+  roleMode: 'silent' | 'active' | null;
   ownerQQ?: number;
   allowGroups?: string[];
   allowPrivate?: string[];
-  socialV2Paused: boolean;
+  socialV2Paused: boolean | null;
   activity: string;
   snowluma?: SnowlumaHealth;
   quotaBackoff?: QuotaBackoffStatus;
@@ -381,19 +381,21 @@ export async function saveMode(next: ModeSelection, expected: ModeSelection | 'r
 
 export async function saveRoleMode(
   mode: 'silent' | 'active',
+  expected: 'silent' | 'active',
 ): Promise<{ ok: boolean; roleMode: 'silent' | 'active' }> {
   return apiRequest('/api/role-mode', {
     method: 'POST',
-    body: { mode },
+    body: { mode, expected },
   });
 }
 
 export async function saveSocialV2Activity(
   paused: boolean,
+  expected: boolean,
 ): Promise<{ ok: boolean; paused: boolean }> {
   return apiRequest('/api/socialV2/activity', {
     method: 'POST',
-    body: { paused },
+    body: { paused, expected },
   });
 }
 
