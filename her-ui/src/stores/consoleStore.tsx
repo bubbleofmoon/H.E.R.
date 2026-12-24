@@ -1,4 +1,9 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { readTiming } from '../api/timingValues';
+import {
+  commitSharedSettingsRead, getSettingsWriteGen, hasActiveScheduleWrites, markSharedSettingsReadFailed,
+  subscribeSettingsRead,
+} from '../api/system';
 import {
   ApiRequestError,
   AuthStatusResponse,
@@ -14,7 +19,9 @@ import {
   fetchQqLoginState,
   fetchReleaseStatus,
   fetchSettingsList,
+  getSessionRevision,
   isDesktopOrigin,
+  isSettingWriteLocked,
   readDesktopBearer,
   resetSettingValue,
   saveSettingValue,
@@ -52,7 +59,25 @@ export interface ConfirmRequest {
   onConfirm: () => Promise<void> | void;
 }
 
+interface InspectorEdits {
+  busy?: boolean;
+  hasValidationErrors?: boolean;
+  onSave?: () => Promise<void> | void;
+}
+
+interface SettingJump {
+  id: number;
+  key: string;
+  openDrawer: boolean;
+}
+
+interface PageEditor {
+  busy: boolean;
+  label?: string;
+}
+
 export interface DirtyEntry {
+  revision?: number | object;
   count: number;
   label: string;
   hasValidationErrors?: boolean;
@@ -73,7 +98,7 @@ interface ConsoleContextValue {
   clearExpiredNotice: () => void;
   authenticate: (submit: () => Promise<void>, destination: string) => Promise<void>;
   refreshAuthAndShell: () => Promise<void>;
-  refreshLiveData: () => Promise<void>;
+  refreshLiveData: () => Promise<SettingItemView[] | null>;
   liveDisconnected: boolean;
   signOut: () => Promise<void>;
   theme: ThemeMode;
@@ -86,9 +111,9 @@ interface ConsoleContextValue {
   setInspector: (target: InspectorTarget) => void;
   setInspectorDirty: (
     dirty: boolean,
-    opts?: { hasValidationErrors?: boolean; onSave?: () => Promise<void> | void },
+    opts?: InspectorEdits,
   ) => void;
-  highlightedKey: string | null;
+  settingJump: SettingJump | null;
   jumpToSetting: (key: string, openDrawer?: boolean) => void;
   runState: string;
   globalMode: string;
@@ -108,7 +133,7 @@ interface ConsoleContextValue {
     expectedEndpoint?: string,
     expectedRevision?: string,
   ) => Promise<void>;
-  resetSetting: (setting: string, confirm?: boolean, expectedRevision?: string) => Promise<void>;
+  resetSetting: (setting: string, confirm?: boolean, expectedRevision?: string) => Promise<SettingItemView[] | null>;
   toasts: ToastItem[];
   pushToast: (message: string, tone?: ToastTone, undo?: { label: string; run: () => void }) => void;
   dismissToast: (id: string) => void;
@@ -118,6 +143,9 @@ interface ConsoleContextValue {
   openConfirm: (req: ConfirmRequest) => void;
   closeConfirm: () => void;
   dirtyEntry: DirtyEntry | null;
+  registerEditor: (editor: PageEditor) => () => void;
+  savingPage: boolean;
+  saveDirtyPage: () => Promise<void>;
   setDirtyEntry: (entry: DirtyEntry | null) => void;
 }
 
@@ -174,9 +202,18 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const inspectorDirtyRef = useRef(false);
   const inspectorHasErrorsRef = useRef(false);
   const inspectorSaveRef = useRef<(() => Promise<void> | void) | null>(null);
-  const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
+  const inspectorRevisionRef = useRef(0);
+  const inspectorBusyRef = useRef(false);
+  const jumpIntentRef = useRef(0);
+  const [settingJump, setSettingJump] = useState<SettingJump | null>(null);
 
   useEffect(() => {
+    if (!settingJump) return;
+    const timer = window.setTimeout(() => setSettingJump(null), 2400);
+    return () => window.clearTimeout(timer);
+  }, [settingJump]);
+
+  useLayoutEffect(() => {
     inspectorRef.current = inspector;
   }, [inspector]);
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
@@ -189,7 +226,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [qqLoginState, setQqLoginState] = useState('unknown');
   const [liveDisconnected, setLiveDisconnected] = useState(false);
   const [settings, setSettings] = useState<SettingItemView[]>([]);
+  const settingsRef = useRef<{ generation: string; items: SettingItemView[] } | null>(null);
   const [settingsAvailable, setSettingsAvailable] = useState(false);
+  const hadTimingBaseline = useRef(false);
   const [settingsSearchPolicy, setSettingsSearchPolicy] = useState<SettingsSearchPolicy | null>(null);
   const [settingsMutationSeq, setSettingsMutationSeq] = useState(0);
   const [conversations, setConversations] = useState<ConversationStateSummary[]>([]);
@@ -198,12 +237,40 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [confirmBusy, setConfirmBusyState] = useState(false);
   const confirmBusyRef = useRef(false);
+  const confirmRef = useRef<ConfirmRequest | null>(null);
+  useLayoutEffect(() => {
+    confirmRef.current = confirmRequest;
+  }, [confirmRequest]);
   const setConfirmBusy = useCallback((busy: boolean) => {
     confirmBusyRef.current = busy;
     setConfirmBusyState(busy);
   }, []);
   const [dirtyEntry, setDirtyEntry] = useState<DirtyEntry | null>(null);
   const dirtyEntryRef = useRef<DirtyEntry | null>(null);
+  const editorsRef = useRef(new Set<PageEditor>());
+  const editorEpoch = useRef(0);
+  const registerEditor = useCallback((editor: PageEditor) => {
+    editorsRef.current.add(editor);
+    editorEpoch.current++;
+    return () => {
+      editorsRef.current.delete(editor);
+      editorEpoch.current++;
+    };
+  }, []);
+  const savingPageRef = useRef(false);
+  const [savingPage, setSavingPage] = useState(false);
+  const saveDirtyPage = useCallback(async () => {
+    const entry = dirtyEntryRef.current;
+    if (!entry || entry.hasValidationErrors || savingPageRef.current) return;
+    savingPageRef.current = true;
+    setSavingPage(true);
+    try {
+      await entry.onSave();
+    } finally {
+      savingPageRef.current = false;
+      setSavingPage(false);
+    }
+  }, []);
   const pageRef = useRef<PageId>(initialPage);
   const activeTabsRef = useRef<Record<string, string>>({});
   const lastPathRef = useRef<string>(
@@ -223,17 +290,11 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const qqEventSeqRef = useRef(0);
   const signingOutRef = useRef(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     pageRef.current = page;
-  }, [page]);
-
-  useEffect(() => {
     activeTabsRef.current = activeTabs;
-  }, [activeTabs]);
-
-  useEffect(() => {
     dirtyEntryRef.current = dirtyEntry;
-  }, [dirtyEntry]);
+  }, [page, activeTabs, dirtyEntry]);
 
   useEffect(() => {
     const hasUnsavedEdits = Boolean((dirtyEntry && dirtyEntry.count > 0) || inspectorDirty);
@@ -272,6 +333,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const applyNavigation = useCallback((fullPath: string, tabId?: string, replace = false) => {
+    setSettingJump(null);
     const url = new URL(fullPath, window.location.origin);
     const redirected = LEGACY_REDIRECTS[url.pathname];
     const targetPathname = redirected ?? url.pathname;
@@ -356,13 +418,30 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const setActiveTab = useCallback((pageId: string, tabId: string) => {
+    setSettingJump(null);
     activeTabsRef.current = { ...activeTabsRef.current, [pageId]: tabId };
     setActiveTabs((prev) => ({ ...prev, [pageId]: tabId }));
   }, []);
 
+  useLayoutEffect(() => {
+    return subscribeSettingsRead((rows, writing) => {
+      if (!writing || signingOutRef.current) return;
+      settingsRef.current = rows ? { generation: getSettingsWriteGen(), items: rows } : null;
+      setSettingsAvailable(rows !== null);
+      if (!rows) return;
+      // Keep the verified post-write snapshot even if the dashboard refresh fails.
+      hadTimingBaseline.current = true;
+      setSettings(rows);
+    });
+  }, []);
+
   const refreshLiveData = useCallback(async () => {
-    if (signingOutRef.current) return;
+    if (signingOutRef.current) return null;
+    const session = getSessionRevision();
     const seq = ++liveSeqRef.current;
+    const generation = hasActiveScheduleWrites() ? null : getSettingsWriteGen();
+    // A poll during publication cannot replace or invalidate its verified receipt.
+    if (generation !== null) settingsRef.current = null;
     const qqEpoch = qqEventSeqRef.current;
     const results = await Promise.allSettled([
       fetchConsoleStatus(),
@@ -374,7 +453,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ]);
     const [statusRes, pendingRes, settingsRes, statesRes, qqRes, releasesRes] = results;
 
-    if (seq !== liveSeqRef.current || signingOutRef.current) return;
+    if (seq !== liveSeqRef.current || signingOutRef.current || session !== getSessionRevision()) {
+      return null;
+    }
 
     const hasUnauthorized = results.some(
       (res) =>
@@ -424,11 +505,27 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setPendingCount(Array.isArray(items) ? items.length : 0);
     }
 
-    const checkedSettings = settingsRes.status === 'fulfilled' && settingsRes.value.ok && !settingsRes.value.storeError;
-    setSettingsAvailable(checkedSettings);
-    setSettingsSearchPolicy(checkedSettings ? settingsRes.value.searchPolicy ?? null : null);
-    if (settingsRes.status === 'fulfilled') {
-      setSettings(Array.isArray(settingsRes.value.settings) ? settingsRes.value.settings : []);
+    let verifiedRows: SettingItemView[] | null = null;
+    if (generation !== null && generation === getSettingsWriteGen() && !hasActiveScheduleWrites()) {
+      const response = settingsRes.status === 'fulfilled' ? settingsRes.value : null;
+      const rows = response?.settings;
+      const checked = Boolean(response?.ok && !response.storeError && Array.isArray(rows));
+      const complete = checked && Boolean(readTiming(rows ?? null));
+      // A fallback value after a store error must never make a pending draft look saved.
+      const usable = checked && (complete || !hadTimingBaseline.current);
+      settingsRef.current = usable && rows ? { generation, items: rows } : null;
+      setSettingsAvailable(usable);
+      setSettingsSearchPolicy(usable ? response?.searchPolicy ?? null : null);
+      if (complete && response) {
+        hadTimingBaseline.current = true;
+        commitSharedSettingsRead(response, generation);
+      } else {
+        markSharedSettingsReadFailed(generation);
+      }
+      if (usable && rows) {
+        verifiedRows = rows;
+        setSettings(rows);
+      }
     }
 
     if (statesRes.status === 'fulfilled') {
@@ -463,14 +560,24 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ) {
       setQqLoginState(qqRes.value.state);
     }
+    return verifiedRows;
   }, []);
 
   const cancelRefresh = useCallback(() => {
     authSeqRef.current++;
     liveSeqRef.current++;
+    settingsRef.current = null;
   }, []);
 
   const clearSession = useCallback(() => {
+    hadTimingBaseline.current = false;
+    settingsRef.current = null;
+    setSettingJump(null);
+    setConfirmRequest(null);
+    setPaletteOpen(false);
+    setSettingsAvailable(false);
+    setSettingsSearchPolicy(null);
+    setSettings([]);
     setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, authKind: null } : prev));
     consecutiveLiveFailuresRef.current = 0;
     setLiveDisconnected(false);
@@ -487,7 +594,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const onAuthPage = pathname === '/login' || pathname === '/setup';
       if (onAuthPage && entry !== navigationSeqRef.current) return;
       setAuthStatus(status);
-      if (!status.authenticated) liveSeqRef.current++;
+      if (!status.authenticated) {
+        liveSeqRef.current++;
+        settingsRef.current = null;
+      }
       if (!status.passwordSet && !isDesktopOrigin()) {
         if (pathname !== '/setup') navigate('setup');
         return;
@@ -711,8 +821,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const setInspectorDirty = useCallback(
     (
       dirty: boolean,
-      opts?: { hasValidationErrors?: boolean; onSave?: () => Promise<void> | void },
+      opts?: InspectorEdits,
     ) => {
+      inspectorRevisionRef.current++;
+      inspectorBusyRef.current = Boolean(opts?.busy);
       inspectorDirtyRef.current = dirty;
       setInspectorDirtyState(dirty);
       inspectorHasErrorsRef.current = Boolean(opts?.hasValidationErrors);
@@ -757,9 +869,25 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setInspectorState(target);
   }, [openConfirm]);
 
+  const composingTarget = useRef<EventTarget | null>(null);
+  useEffect(() => {
+    const start = (event: CompositionEvent) => { composingTarget.current = event.target; };
+    const end = (event: Event) => {
+      if (composingTarget.current === event.target) composingTarget.current = null;
+    };
+    window.addEventListener('compositionstart', start, true);
+    window.addEventListener('compositionend', end, true);
+    window.addEventListener('blur', end, true);
+    return () => {
+      window.removeEventListener('compositionstart', start, true);
+      window.removeEventListener('compositionend', end, true);
+      window.removeEventListener('blur', end, true);
+    };
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing) return;
+      if (event.isComposing || event.keyCode === 229 || composingTarget.current === event.target) return;
       const key = event.key.toLowerCase();
       if ((event.ctrlKey || event.metaKey) && key === 'k') {
         if (pageRef.current === 'login' || pageRef.current === 'setup') {
@@ -783,17 +911,13 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
         const curDirty = dirtyEntryRef.current;
         if (curDirty && curDirty.count > 0 && !curDirty.hasValidationErrors) {
-          void curDirty.onSave();
+          void saveDirtyPage();
         }
       } else if (event.key === 'Escape') {
         if (paletteOpen) {
           setPaletteOpen(false);
         } else if (confirmRequest) {
-          if (!confirmBusy) {
-            if (!confirmBusyRef.current) {
-        setConfirmRequest(null);
-      }
-          }
+          if (!confirmBusy && !confirmBusyRef.current) setConfirmRequest(null);
         } else if (inspector) {
           setInspector(null);
         } else if (navDrawerOpen) {
@@ -803,7 +927,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirmBusy, confirmRequest, inspector, navDrawerOpen, paletteOpen, setInspector]);
+  }, [confirmBusy, confirmRequest, inspector, navDrawerOpen, paletteOpen, saveDirtyPage, setInspector]);
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => {
@@ -861,17 +985,79 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const jumpToSetting = useCallback(
     (key: string, openDrawer = true) => {
-      setPaletteOpen(false);
-      navigate('settings', 'registry');
-      setHighlightedKey(key);
-      if (openDrawer) {
-        setInspector({ kind: 'setting', key });
+      const intent = ++jumpIntentRef.current;
+      const unavailable = () => pushToast('设置或编辑状态已变化，请刷新后重新定位。', 'warn');
+      const currentTarget = () => {
+        const snapshot = settingsRef.current;
+        if (!snapshot || signingOutRef.current || hasActiveScheduleWrites() ||
+            snapshot.generation !== getSettingsWriteGen() ||
+            savingPageRef.current || inspectorBusyRef.current || isSettingWriteLocked(key) ||
+            Array.from(editorsRef.current).some(editor => editor.busy)) return;
+        // fetchSettingsList has already excluded retired and non-global entries.
+        const matches = snapshot.items.filter(item => item.key === key);
+        return matches.length === 1 ? matches[0] : undefined;
+      };
+      const target = currentTarget();
+      if (!target || !isAuthenticated || confirmRef.current || confirmBusyRef.current) {
+        unavailable();
+        return;
       }
-      window.setTimeout(() => {
-        setHighlightedKey((curr) => (curr === key ? null : curr));
-      }, 2400);
+
+      const auth = authSeqRef.current;
+      const nav = navigationSeqRef.current;
+      const page = pageRef.current;
+      const tab = activeTabsRef.current[page];
+      const dirty = dirtyEntryRef.current;
+      const epoch = editorEpoch.current;
+      const localDrafts = Array.from(editorsRef.current, editor => editor.label).filter(Boolean);
+      const drawer = inspectorRef.current;
+      const revision = inspectorRevisionRef.current;
+      const keepDrawer = openDrawer && drawer?.kind === 'setting' && drawer.key === key;
+      const discardDrawer = !keepDrawer && inspectorDirtyRef.current;
+      const discardPage = dirty && dirty.count > 0 && !(page === 'settings' && tab === 'registry');
+
+      const locate = () => {
+        if (discardPage) {
+          dirty.onDiscard();
+          setDirtyEntry(null);
+        }
+        if (!keepDrawer) {
+          setInspectorDirty(false);
+          setInspectorState(openDrawer ? { kind: 'setting', key } : null);
+        }
+        applyNavigation(pathForPage('settings'), 'registry');
+        setSettingJump({ key, openDrawer, id: intent });
+        setPaletteOpen(false);
+      };
+      if (!discardPage && !discardDrawer && !localDrafts.length) return locate();
+
+      const editors = [...localDrafts, discardPage && (dirty.label || '页面草稿'), discardDrawer && '抽屉草稿'];
+      const request: ConfirmRequest = {
+        title: '放弃未保存的更改？',
+        description: `定位到 ${key} 将放弃${editors.filter(Boolean).join('和')}。`,
+        confirmLabel: '放弃并定位',
+        danger: true,
+        onConfirm: () => {
+          if (confirmRef.current !== request || jumpIntentRef.current !== intent) return;
+          jumpIntentRef.current++;
+          const latest = currentTarget();
+          if (!latest || latest.editRevision !== target.editRevision ||
+              latest.kind.type !== target.kind.type || latest.managedBy !== target.managedBy ||
+              authSeqRef.current !== auth || navigationSeqRef.current !== nav ||
+              pageRef.current !== page || activeTabsRef.current[page] !== tab ||
+              editorEpoch.current !== epoch || inspectorRef.current !== drawer ||
+              (dirtyEntryRef.current?.revision ?? dirtyEntryRef.current) !== (dirty?.revision ?? dirty) ||
+              dirtyEntryRef.current?.count !== dirty?.count ||
+              inspectorRevisionRef.current !== revision) {
+            unavailable();
+            return;
+          }
+          locate();
+        },
+      };
+      openConfirm(request);
     },
-    [navigate, setInspector],
+    [applyNavigation, isAuthenticated, openConfirm, pushToast, setInspectorDirty],
   );
 
   const saveSetting = useCallback(
@@ -882,8 +1068,11 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       expectedEndpoint?: string,
       expectedRevision?: string,
     ) => {
+      const session = getSessionRevision();
       const res = await saveSettingValue(setting, value, confirm, expectedEndpoint, expectedRevision);
+      if (session !== getSessionRevision()) return;
       await refreshLiveData();
+      if (session !== getSessionRevision()) return;
       setSettingsMutationSeq((s) => s + 1);
       if (typeof res.wakeRefreshError === 'string' && res.wakeRefreshError) {
         pushToast(`已保存设置 ${setting}（唤醒计划刷新失败：${res.wakeRefreshError}）`, 'warn');
@@ -896,14 +1085,18 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const resetSetting = useCallback(
     async (setting: string, confirm = false, expectedRevision?: string) => {
+      const session = getSessionRevision();
       const res = await resetSettingValue(setting, confirm, expectedRevision);
-      await refreshLiveData();
+      if (session !== getSessionRevision()) return null;
+      const verified = await refreshLiveData();
+      if (session !== getSessionRevision()) return null;
       setSettingsMutationSeq((s) => s + 1);
       if (typeof res.wakeRefreshError === 'string' && res.wakeRefreshError) {
         pushToast(`已恢复默认设置 ${setting}（唤醒计划刷新失败：${res.wakeRefreshError}）`, 'warn');
       } else {
         pushToast(`已恢复默认设置 ${setting}`, 'success');
       }
+      return verified;
     },
     [pushToast, refreshLiveData],
   );
@@ -935,7 +1128,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         inspector,
         setInspector,
         setInspectorDirty,
-        highlightedKey,
+        settingJump,
         jumpToSetting,
         runState,
         globalMode,
@@ -944,7 +1137,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         qqLoginState,
         triggerQqLoginWindow,
         settings,
-        settingsAvailable,
+        settingsAvailable: settingsAvailable && isAuthenticated,
         settingsSearchPolicy,
         settingsMutationSeq,
         conversations,
@@ -959,7 +1152,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         openConfirm,
         closeConfirm,
         dirtyEntry,
+        savingPage,
+        saveDirtyPage,
         setDirtyEntry,
+        registerEditor,
       }}
     >
       {children}
@@ -973,4 +1169,12 @@ export function useConsole(): ConsoleContextValue {
     throw new Error('useConsole must be used inside ConsoleProvider');
   }
   return ctx;
+}
+
+// Page-local forms can have drafts or in-flight work even without a sticky save bar.
+export function usePageEditor(busy: boolean, draft: { label: string } | null = null) {
+  const { registerEditor } = useConsole();
+  useLayoutEffect(() => {
+    if (busy || draft) return registerEditor({ busy, label: draft?.label });
+  }, [busy, draft, registerEditor]);
 }

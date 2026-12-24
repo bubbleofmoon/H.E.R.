@@ -31,7 +31,7 @@ import {
   TextInput,
   Textarea,
 } from '../../components/Primitives';
-import { useConsole } from '../../stores/consoleStore';
+import { useConsole, usePageEditor } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 import { useSettingsDrafts } from '../../utils/herHelpers';
 import { MemoryMigrationCard } from './MemoryMigrationCard';
@@ -59,6 +59,10 @@ export const MemoryLibraryTab: React.FC = () => {
   const [writeScope, setWriteScope] = useState('');
   const [writeSubject, setWriteSubject] = useState('');
   const [writeTags, setWriteTags] = useState('');
+  usePageEditor(longTermBusy, React.useMemo(() =>
+    writeContent || (writeOpen && (writeKind !== 'fact' || writeScope || writeSubject || writeTags))
+      ? { label: '记忆草稿' } : null,
+  [writeContent, writeOpen, writeKind, writeScope, writeSubject, writeTags]));
 
   // Archive by ID & danger-zone forget by ID
   const [archiveIdInput, setArchiveIdInput] = useState('');
@@ -702,6 +706,10 @@ export const MemoryLibraryTab: React.FC = () => {
           title="记忆召回、分层预算与整理参数 (/api/settings)"
           subtitle="所有参数均直连设置注册表；修改后通过底部保存栏提交。"
         />
+        <Callout tone="neutral" compact>
+          每日摘要和备份至少相隔 30 分钟。每半小时的检查分钟不能与任一任务同时开始。
+          如需一起调整备份时间，请到日程页修改后一次保存。
+        </Callout>
         <div className="grid grid-cols-1 gap-4 p-4 md:grid-cols-2 xl:grid-cols-3">
           {memorySettings.map((setting) => {
             const currentDraft =
@@ -709,6 +717,7 @@ export const MemoryLibraryTab: React.FC = () => {
             return (
               <div
                 key={setting.key}
+                data-setting-key={setting.key}
                 className="rounded-md border border-hairline p-3"
               >
                 <SettingField

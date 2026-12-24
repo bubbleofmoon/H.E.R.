@@ -1225,7 +1225,7 @@ pub(crate) fn ensure_or_rotate(
     key: &str,
     rotate: bool,
 ) -> Result<String, SocialError> {
-    ensure_or_rotate_admitted(context, key, rotate, None)
+    ensure_or_rotate_admitted(context, key, rotate, None, None)
 }
 
 /// Ensure or rotate `key`'s agent token atomically under `locks/social-v2.lock`. When `admission`
@@ -1236,23 +1236,34 @@ pub(crate) fn ensure_or_rotate_admitted(
     key: &str,
     rotate: bool,
     admission: Option<&Admission>,
+    expected_token: Option<&Option<String>>,
 ) -> Result<String, SocialError> {
-    let Some(adm) = admission else {
+    if admission.is_none() && expected_token.is_none() {
         return ensure_or_rotate_agent_token(context, key, rotate).map_err(SocialError::Storage);
-    };
+    }
+    let mut entered = false;
     ConversationState::for_runtime(context)
         .update_document(|doc| {
-            let current_mode = mode_stamp_now(context).map_err(|e| (503, e.to_string()))?;
-            if current_mode != adm.mode {
-                return Err((409, "模式已切换".to_string()));
+            entered = true;
+            if let Some(adm) = admission {
+                let current_mode = mode_stamp_now(context).map_err(|e| (503, e.to_string()))?;
+                if current_mode != adm.mode {
+                    return Err((409, "模式已切换".to_string()));
+                }
+                if doc.reset_epoch().as_str().unwrap_or("") != adm.reset_epoch {
+                    return Err((409, "会话已全局重置".to_string()));
+                }
+                let reset_count = crate::turn_ledger::try_reset_count(context, key)
+                    .map_err(|e| (503, e))? as u64;
+                if reset_count != adm.reset_count {
+                    return Err((409, "会话已被重置或授权变更".to_string()));
+                }
             }
-            if doc.reset_epoch().as_str().unwrap_or("") != adm.reset_epoch {
-                return Err((409, "会话已全局重置".to_string()));
-            }
-            let reset_count = crate::turn_ledger::try_reset_count(context, key)
-                .map_err(|e| (503, e))? as u64;
-            if reset_count != adm.reset_count {
-                return Err((409, "会话已被重置或授权变更".to_string()));
+            if let Some(expected) = expected_token {
+                let current = doc.conversation(key).and_then(|c| c.token().map(str::to_owned));
+                if current != *expected {
+                    return Err((409, "会话已被替换".to_string()));
+                }
             }
             let mut conv = doc.conversation_or_new_default(context, key)?;
             let token = if rotate {
@@ -1263,7 +1274,14 @@ pub(crate) fn ensure_or_rotate_admitted(
             doc.set_conversation(key, conv);
             Ok(token)
         })
-        .map_err(SocialError::from_http)
+        .map_err(|error| {
+            if expected_token.is_some() && !entered {
+                // No mutation ran. A later retry must still use the original generation.
+                SocialError::Unavailable("会话检查未完成".into())
+            } else {
+                SocialError::from_http(error)
+            }
+        })
 }
 
 /// Atomically rotate `key`'s token under the conversation-state write lock only when its current
@@ -3265,7 +3283,7 @@ fn candidate_keys(
             match doc.session_generations() {
                 Ok(generations) => {
                     inventory.owner_bound.extend(generations.keys().cloned());
-                    match crate::harness::store::Store::live_sessions(context, generations) {
+                    match crate::harness::store::Store::revocation_sessions(context, generations) {
                         Ok(sessions) => inventory.live = sessions,
                         Err(error) => failures.push(format!("读取会话失败：{error}")),
                     }
@@ -3282,7 +3300,7 @@ fn candidate_keys(
         }
         Err((_, error)) => failures.push(format!("读取会话状态失败：{error}")),
     }
-    match crate::turn_ledger::read_turns(context) {
+    match crate::turn_ledger::read_turns_for_revocation(context) {
         Ok(turns) => {
             keys.extend(
                 turns
@@ -3355,7 +3373,7 @@ fn cancel_ledger_turns_with_filter(
     why: &str,
 ) -> Result<(), String> {
     let turns =
-        crate::turn_ledger::read_turns(context).map_err(|e| format!("读取回合账本失败：{e}"))?;
+        crate::turn_ledger::read_turns_for_revocation(context).map_err(|e| format!("读取回合账本失败：{e}"))?;
     let mut failures = Vec::new();
     for turn in turns.iter().filter(|t| {
         key.is_none_or(|k| t.key == k)
@@ -3363,7 +3381,7 @@ fn cancel_ledger_turns_with_filter(
             && (t.state.is_open() || t.state == crate::turn_ledger::State::Paused)
     }) {
         if let Err(error) =
-            crate::turn_ledger::Recorder::attach(context, &turn.id, &turn.key).end("cancelled", why)
+            crate::turn_ledger::Recorder::attach(context, &turn.id, &turn.key).try_cancel_revoked(why)
         {
             failures.push(format!("{}：取消回合 {} 失败：{error}", turn.key, turn.id));
         }
@@ -4818,6 +4836,74 @@ mod tests {
     }
 
     #[test]
+    fn cold_start_revocation_keeps_pending_work_on_a_busy_ledger() {
+        use crate::harness::store::INSPECT_BUSY_TIMEOUT_OBSERVER;
+        use std::time::{Duration, Instant};
+
+        let root = TestDir::new("cold-start-revocation-busy-ledger");
+        let cfg = json!({
+            "ownerQQ": 7001,
+            "allow": { "groups": [], "private": [7001] },
+        });
+        let context = test_context(&root, cfg.clone());
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        assert!(store.current_admission_generation("group:42").unwrap().is_some());
+        drop(store);
+
+        let before = json!({ "allow": { "groups": [42], "private": [7001] } });
+        let after = json!({ "allow": { "groups": [], "private": [7001] } });
+        let pending_id = begin_access_change(&context, &before, &after, "access-revoked")
+            .unwrap()
+            .unwrap();
+
+        let key = "group:42";
+        let turn_id = crate::turn_ledger::Recorder::begin(
+            &context, key, "harness", "mention", "epoch", &[], None,
+        ).unwrap().id;
+
+        let busy = rusqlite::Connection::open(root.0.join("data/conversations.db")).unwrap();
+        let mode: String = busy
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        for begin in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+            busy.execute_batch(begin).unwrap();
+            let observed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let record = observed.clone();
+            INSPECT_BUSY_TIMEOUT_OBSERVER.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |ms| record.borrow_mut().push(ms)));
+            });
+            let started = Instant::now();
+            let (_, failures) = finish_pending_revocations(&context).unwrap();
+            let elapsed = started.elapsed();
+            INSPECT_BUSY_TIMEOUT_OBSERVER.with(|cell| cell.borrow_mut().take());
+            busy.execute_batch("ROLLBACK").unwrap();
+            assert!(!failures.is_empty(), "busy ledger must leave revocation pending");
+            assert!(
+                elapsed < Duration::from_secs(4),
+                "revocation waited for a WAL upgrade under {begin}, took {elapsed:?}"
+            );
+            let waits = observed.borrow();
+            assert!(!waits.is_empty() && waits.iter().all(|ms| *ms == 0), "{begin}: {waits:?}");
+            let pending = pending_revocations(&context).unwrap();
+            assert!(pending.iter().any(|entry| entry["id"] == pending_id));
+        }
+        drop(busy);
+
+        let (revoked, failures) = finish_pending_revocations(&context).unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(revoked, vec!["group:42".to_string()]);
+
+        let turn = crate::turn_ledger::read_turn(&context, &turn_id)
+            .unwrap()
+            .expect("seeded turn must remain readable");
+        assert_eq!(turn.state, crate::turn_ledger::State::Cancelled);
+        assert_eq!(turn.outcome_reason, "access-revoked");
+        assert_eq!(crate::turn_ledger::reset_count(&context, key).unwrap(), 1);
+        assert!(pending_revocations(&context).unwrap().is_empty());
+    }
+
+    #[test]
     fn finish_pending_revocations_marks_memory_scope_revoking() {
         let root = TestDir::new("pending-affinity-revoke");
         let cfg = json!({
@@ -6198,7 +6284,7 @@ mod tests {
             reset_epoch: "stale-epoch".to_string(),
             ..post_adm.clone()
         };
-        let rejected = ensure_or_rotate_admitted(&context, "group:99", false, Some(&stale_adm));
+        let rejected = ensure_or_rotate_admitted(&context, "group:99", false, Some(&stale_adm), None);
         assert!(matches!(rejected, Err(SocialError::Conflict(_))), "{rejected:?}");
         assert!(
             ConversationState::for_runtime(&context)

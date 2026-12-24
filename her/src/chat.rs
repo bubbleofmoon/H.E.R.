@@ -818,6 +818,12 @@ pub fn session_title(key: &str, group_name: &str) -> String {
 
 // ───────────────────────── recorded sending ─────────────────────────
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardFailure {
+    Refused,
+    Revoked,
+}
+
 #[derive(Debug, Default)]
 pub struct SendReport {
     pub parts: usize,
@@ -827,6 +833,18 @@ pub struct SendReport {
     pub delivery_unknown: bool,
     /// Recovery lacks durable proof of at least one outcome.
     pub unknown: bool,
+    /// The first failure was a local guard refusal, before the wire call.
+    pub guard_failure: Option<GuardFailure>,
+}
+
+impl SendReport {
+    fn record_cancellation(&mut self, recorded: &crate::recorded_send::Recorded<'_>, idx: usize, why: &str) {
+        self.error.get_or_insert_with(|| why.to_owned());
+        if let Err(error) = recorded.cancelled(idx, Some(why)) {
+            self.unknown = true;
+            self.error = Some(format!("{why}；取消结果未能持久记录：{error}"));
+        }
+    }
 }
 
 fn target_of(key: &str) -> Option<Target> {
@@ -835,6 +853,12 @@ fn target_of(key: &str) -> Option<Target> {
         ("private", id) => id.parse().ok().map(Target::Private),
         _ => None,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendCheck {
+    BeforeAttempt,
+    Dispatch,
 }
 
 /// `sendToQQ`: split to the QQ limit, send part by part with the configured delay, check the
@@ -852,7 +876,7 @@ pub fn send_recorded(
     delay_ms: u64,
     guard: &dyn Fn() -> Result<(), String>,
 ) -> SendReport {
-    send_recorded_with_chain(context, ob, key, epoch, purpose, text, delay_ms, guard, || {
+    send_recorded_with_chain(context, ob, key, epoch, purpose, text, delay_ms, &|_| guard(), || {
         Ok(crate::recorded_send::send_chain())
     })
 }
@@ -866,7 +890,7 @@ pub(crate) fn send_recorded_with_chain<Locks>(
     purpose: &str,
     text: &str,
     delay_ms: u64,
-    guard: &dyn Fn() -> Result<(), String>,
+    guard: &dyn Fn(SendCheck) -> Result<(), String>,
     acquire_chain: impl FnOnce() -> Result<Locks, String>,
 ) -> SendReport {
     crate::recorded_send::off_worker(|| {
@@ -882,7 +906,7 @@ fn send_recorded_inline<Locks>(
     purpose: &str,
     text: &str,
     delay_ms: u64,
-    guard: &dyn Fn() -> Result<(), String>,
+    guard: &dyn Fn(SendCheck) -> Result<(), String>,
     acquire_chain: impl FnOnce() -> Result<Locks, String>,
 ) -> SendReport {
     use crate::recorded_send::{BeginError, History, Proof, Recorded, BATCH_BUSY};
@@ -905,6 +929,26 @@ fn send_recorded_inline<Locks>(
             report.error = Some(error);
             return report;
         }
+    };
+    let prepare = |recorded: &Recorded<'_>, idx: usize, report: &mut SendReport| {
+        let mut check = |stage| guard(stage).map_err(|why| {
+            if report.error.is_none() {
+                report.guard_failure = Some(GuardFailure::Refused);
+            }
+            format!("发送已取消：{why}")
+        });
+        check(SendCheck::BeforeAttempt)?;
+        if let Some(mute) = crate::group_mute::active(context, key) {
+            let cfg = context.load_config().unwrap_or_default();
+            return Err(mute.refusal_text(crate::parity_clock::now_ms(), &cfg));
+        }
+        let at = recorded.attempt(idx, None)
+            .map_err(|error| format!("发送意图未能持久记录，未发送：{error}"))?;
+        // Stop or revocation may have arrived while the attempt was syncing.
+        if literal || matches!(purpose, "ack" | "reply" | "closed-agent" | "stopped") {
+            check(SendCheck::Dispatch)?;
+        }
+        Ok(at)
     };
     let fresh_cfg = (!literal && purpose == "reply")
         .then(|| context.load_config().ok())
@@ -968,28 +1012,13 @@ fn send_recorded_inline<Locks>(
             }
         };
         report.parts = 1;
-        let mut stop: Option<String> = None;
-        if let Err(why) = guard() {
-            stop = Some(format!("发送已取消：{why}"));
-        }
-        if stop.is_none() {
-            if let Some(mute) = crate::group_mute::active(context, key) {
-                let cfg = context.load_config().unwrap_or_default();
-                stop = Some(mute.refusal_text(crate::parity_clock::now_ms(), &cfg));
+        let attempt_ms = match prepare(&recorded, 0, &mut report) {
+            Ok(at) => at,
+            Err(why) => {
+                report.record_cancellation(&recorded, 0, &why);
+                return report;
             }
-        }
-        let mut attempt_ms = 0;
-        if stop.is_none() {
-            match recorded.attempt(0, None) {
-                Ok(at) => attempt_ms = at,
-                Err(error) => stop = Some(format!("发送意图未能持久记录，未发送：{error}")),
-            }
-        }
-        if let Some(why) = stop {
-            let _ = recorded.cancelled(0, Some(&why));
-            report.error = Some(why);
-            return report;
-        }
+        };
         let history = History { ob, kind, id_s };
         let (outcome, format_rejection) = ob.send_forward_outcome(&target, &nodes);
         let settled = recorded.settle(
@@ -1049,7 +1078,7 @@ fn send_recorded_inline<Locks>(
         return report;
     }
     if literal {
-        if let Err(why) = guard() {
+        if let Err(why) = guard(SendCheck::BeforeAttempt) {
             report.error = Some(why);
             return report;
         }
@@ -1084,29 +1113,18 @@ fn send_recorded_inline<Locks>(
         if idx > 0 && delay_ms > 0 {
             std::thread::sleep(Duration::from_millis(delay_ms));
         }
-        if stop.is_none() {
-            if let Err(why) = guard() {
-                stop = Some(format!("发送已取消：{why}"));
-            }
-        }
-        if stop.is_none() {
-            if let Some(mute) = crate::group_mute::active(context, key) {
-                let cfg = context.load_config().unwrap_or_default();
-                stop = Some(mute.refusal_text(crate::parity_clock::now_ms(), &cfg));
-            }
-        }
-        let mut attempt_ms = 0;
-        if stop.is_none() {
-            match recorded.attempt(idx, None) {
-                Ok(at) => attempt_ms = at,
-                Err(error) => stop = Some(format!("发送意图未能持久记录，未发送：{error}")),
-            }
-        }
         if let Some(why) = &stop {
-            let _ = recorded.cancelled(idx, Some(why));
-            report.error.get_or_insert(why.clone());
+            report.record_cancellation(&recorded, idx, why);
             continue;
         }
+        let attempt_ms = match prepare(&recorded, idx, &mut report) {
+            Ok(at) => at,
+            Err(why) => {
+                report.record_cancellation(&recorded, idx, &why);
+                stop = Some(why);
+                continue;
+            }
+        };
         let (outcome, proof) = if literal {
             (ob.send_payload_outcome(target.action(), &OneBot::literal_payload(&target, part)), Proof::LiteralText(part))
         } else {
@@ -1304,6 +1322,54 @@ pub enum Outcome {
     Dispatched { plain: String, sender: String },
 }
 
+// One bridge owns its conversation workers across gateway reconnects. A queued
+// job retains the original turn control until settlement or explicit eviction.
+// Leaf lock. Release it before journal I/O, sends, or dropping a job,
+// since Pending::drop reacquires it to remove the owned events.
+#[derive(Clone, Default)]
+pub(crate) struct Workers(std::sync::Arc<std::sync::Mutex<Queues>>);
+
+#[derive(Default)]
+struct Queues {
+    senders: HashMap<String, tokio::sync::mpsc::UnboundedSender<Job>>,
+    pending: HashMap<String, String>,
+}
+
+struct Pending {
+    queues: std::sync::Weak<std::sync::Mutex<Queues>>,
+    events: Vec<String>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(queues) = self.queues.upgrade() {
+            let mut state = queues.lock().unwrap_or_else(|p| p.into_inner());
+            for key in &self.events {
+                state.pending.remove(key);
+            }
+        }
+    }
+}
+
+impl Workers {
+    pub(crate) async fn replayable(
+        &self, journal: &SharedJournal,
+    ) -> Result<Vec<(i64, crate::inbound::AdmittedReplayable)>, String> {
+        // Snapshot before reading SQLite. A finishing job cannot be handed to
+        // the new connection between the durable read and this exclusion.
+        let owned = {
+            let mut queues = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            let Queues { senders, pending } = &mut *queues;
+            let active: std::collections::HashSet<_> = pending.values().collect();
+            senders.retain(|key, sender| active.contains(key) && !sender.is_closed());
+            pending.keys().cloned().collect::<std::collections::HashSet<_>>()
+        };
+        let mut saved = journal.admitted_replayable_with_seq().await?;
+        saved.retain(|(_, row)| !owned.contains(&row.item.event_key));
+        Ok(saved)
+    }
+}
+
 struct Job {
     prompt: Prompt,
     media: Vec<Value>,
@@ -1317,6 +1383,17 @@ struct Job {
     mode_stamp: crate::social_state::ModeStamp,
     admission: Option<crate::social_state::Admission>,
     admission_retries: u8,
+    control: Option<crate::turn_engine::TurnControl>,
+    pending: Option<Pending>,
+}
+
+impl Job {
+    async fn settle(mut self, journal: &SharedJournal) -> Result<(), String> {
+        // Processing events cannot replay. Release ownership before recovery
+        // sees the commit and emits its one notification for a returned hold.
+        drop(self.pending.take());
+        journal.mark_handled(self.inbound, now_ms()).await
+    }
 }
 
 pub struct Hub {
@@ -1325,7 +1402,7 @@ pub struct Hub {
     ob: OneBot,
     lookups: Lookups,
     voice_stt: crate::voice_stt::VoiceTranscriber,
-    workers: HashMap<String, tokio::sync::mpsc::UnboundedSender<Job>>,
+    workers: Workers,
     interactions: Option<std::sync::Arc<crate::closed_agent::Hub>>,
 }
 
@@ -1343,7 +1420,7 @@ impl Hub {
             ob: onebot_of(context, cfg)?,
             lookups: Lookups::new(context, onebot_of(context, cfg)?),
             voice_stt: crate::voice_stt::VoiceTranscriber::new(context.clone(), journal),
-            workers: HashMap::new(),
+            workers: Workers::default(),
             interactions,
         })
     }
@@ -1723,15 +1800,32 @@ impl Hub {
                     mode_stamp: inb.mode_stamp.clone(),
                     admission,
                     admission_retries: 0,
+                    control: None,
+                    pending: None,
                 });
                 Ok(Outcome::Dispatched { plain, sender })
             }
         }
     }
 
-    fn dispatch(&mut self, key: &str, job: Job) {
-        let sender = self
-            .workers
+    pub(crate) fn with_workers(mut self, workers: Workers) -> Self {
+        self.workers = workers;
+        self
+    }
+
+    fn dispatch(&mut self, key: &str, mut job: Job) {
+        let mut state = self.workers.0.lock().unwrap_or_else(|p| p.into_inner());
+        if job.inbound.iter().any(|event| state.pending.contains_key(event)) {
+            return;
+        }
+        for event in &job.inbound {
+            state.pending.insert(event.clone(), key.to_string());
+        }
+        job.pending = Some(Pending {
+            queues: std::sync::Arc::downgrade(&self.workers.0),
+            events: job.inbound.clone(),
+        });
+        let sender = state.senders
             .entry(key.to_string())
             .or_insert_with(|| {
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1740,6 +1834,7 @@ impl Hub {
                 tx
             })
             .clone();
+        drop(state);
         if sender.send(job).is_err() {
             println!("[chat] {key} 的回合队列已关闭");
         }
@@ -1825,7 +1920,6 @@ async fn worker_with_defer_counter(
     };
     const ADMISSION_RETRY_MS: i64 = 100;
     const ADMISSION_RETRY_CAP: u8 = 3;
-    let mut engine: Option<TurnEngine> = None;
     let mut waiting: BoundedQueue<Job> = BoundedQueue::new(QUEUE_MAX);
     // Keep the job that hit a switch failure ahead of later jobs, even if the waiting queue fills.
     let mut switch_retry: Option<(i64, Job)> = None;
@@ -1885,7 +1979,10 @@ async fn worker_with_defer_counter(
             }
         };
         if let Err(error) = journal.mark_processing(job.inbound.clone(), now_ms()).await {
-            println!("[chat] ❌ {key} 事件状态写入失败：{error}");
+            // Do not submit from a replayable receipt. Keep the original
+            // queued job and its ownership while the journal recovers.
+            defer_retry!(job, format!("❌ 事件状态写入失败，稍后重试：{error}"));
+            continue;
         }
         let cfg = match context.load_config() {
             Ok(cfg) => cfg,
@@ -1898,7 +1995,7 @@ async fn worker_with_defer_counter(
             JobCheck::Valid => {}
             JobCheck::Stale(reason) => {
                 println!("[chat] {key} {}", if reason.is_empty() { "模式或权限已变化，丢弃排队的指令" } else { reason });
-                let _ = journal.mark_handled(job.inbound, now_ms()).await;
+                let _ = job.settle(&journal).await;
                 continue;
             }
             JobCheck::Defer(reason) => {
@@ -1906,27 +2003,26 @@ async fn worker_with_defer_counter(
                 continue;
             }
         }
-        if engine.is_none() {
-            match TurnEngine::new(&context, &cfg, true) {
-                Ok(e) => {
-                    engine = Some(e.with_owner_interactions(mailbox.clone()));
-                }
-                Err(error) => {
-                    println!("[chat] ❌ {key} 无法初始化回合引擎：{error}");
-                    let _ = journal.mark_handled(job.inbound, now_ms()).await;
-                    continue;
-                }
+        // Workers can outlive a socket. Bind OneBot from this attempt's
+        // current settings instead of retaining a disconnected gateway.
+        let engine = match TurnEngine::new(&context, &cfg, true) {
+            Ok(e) => e.with_owner_interactions(mailbox.clone()),
+            Err(error) => {
+                println!("[chat] ❌ {key} 无法初始化回合引擎：{error}");
+                let _ = job.settle(&journal).await;
+                continue;
             }
-        }
-        let engine = engine.as_ref().expect("engine set above");
+        };
         // The same epoch check runs again right before the turn begins (after media downloads).
         let (check_context, check_key) = (context.clone(), key.clone());
         let epoch = Job {
             prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(),
             owner: job.owner, resets: job.resets, mode_stamp: job.mode_stamp.clone(),
             admission: job.admission.clone(), admission_retries: 0,
+            control: None,
+            pending: None,
         };
-        let before_turn: Box<dyn FnOnce() -> Option<String> + Send> = Box::new(move || {
+        let before_turn: crate::turn_engine::ChatCheck = std::sync::Arc::new(move || {
             let cfg = match check_context.load_config() {
                 Ok(cfg) => cfg,
                 Err(_) => {
@@ -1960,7 +2056,7 @@ async fn worker_with_defer_counter(
                     inbound: job.inbound.clone(),
                     prompt_refs: Vec::new(),
                     cfg: cfg.clone(),
-                    control: TurnControl::default_harness(),
+                    control: job.control.get_or_insert_with(TurnControl::default_harness).clone(),
                     payload: TurnPayload::Chat {
                         prompt: job.prompt.clone(),
                         mode: job.mode_stamp.mode,
@@ -2040,7 +2136,7 @@ async fn worker_with_defer_counter(
                 }
             }
         }
-        if let Err(error) = journal.mark_handled(job.inbound, now_ms()).await {
+        if let Err(error) = job.settle(&journal).await {
             println!("[chat] ❌ {key} 事件状态写入失败：{error}");
         }
     }
@@ -2110,6 +2206,8 @@ mod tests {
         let job = |resets: Option<usize>, mode_stamp| Job {
             prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), owner: false, resets, mode_stamp,
             admission: None, admission_retries: 0,
+            control: None,
+            pending: None,
         };
         let stamp = crate::social_state::mode_stamp(&context).unwrap();
         assert_eq!(stale_job(&context, &cfg, key, &job(Some(0), stamp.clone())), JobCheck::Valid, "a current job runs");
@@ -2169,6 +2267,8 @@ mod tests {
             resets: crate::turn_ledger::reset_count(&context, key).ok(),
             mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
             admission: None, admission_retries: 0,
+            control: None,
+            pending: None,
         };
         let (status, reply) = crate::console::admin_request(&context, "POST", "/api/whitelist", Some(&serde_json::json!({"allow": {"groups": [42]}, "confirm": true})));
         assert_eq!(status, 200, "{reply}");
@@ -2482,6 +2582,35 @@ mod tests {
         std::fs::write(root.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
         (root, context)
+    }
+
+    #[test]
+    fn media_deadline_stop_during_durable_attempt_never_reaches_the_peer() {
+        for purpose in ["ack", "reply", "closed-agent"] {
+            let (root, context) = issue70_root("cancel-attempt");
+            let (ob, peer) = issue70_gateway(json!([]));
+            let stop = std::rc::Rc::new(std::cell::Cell::new(false));
+            let worker = stop.clone();
+            crate::runtime::APPEND_TEST_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |stage, bytes| {
+                    if stage == "sync" && serde_json::from_slice::<Value>(bytes).unwrap()["k"] == "attempt" {
+                        worker.set(true);
+                    }
+                    Ok(())
+                }));
+            });
+            let report = send_recorded(&context, &ob, "group:42", "chat", purpose, "one", 0,
+                &|| if stop.get() { Err("stopped".into()) } else { Ok(()) });
+            crate::runtime::APPEND_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+            let rows = crate::send_outbox::read_records(&context).unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(stop.get());
+            assert!(peer.calls().is_empty(), "{purpose} was submitted after Stop");
+            assert_eq!(report.confirmed, 0);
+            assert!(report.error.is_some() && report.guard_failure == Some(GuardFailure::Refused) && !report.unknown);
+            let kinds: Vec<_> = rows.iter().map(|row| row["k"].as_str().unwrap()).collect();
+            assert_eq!(kinds, ["intent", "attempt", "cancelled"]);
+        }
     }
 
     #[test]
@@ -3046,7 +3175,7 @@ mod tests {
                 ));
             }
         }
-        assert!(hub.workers.is_empty());
+        assert!(hub.workers.0.lock().unwrap().senders.is_empty());
         let window = Reader::open(&context, key, &cfg)
             .unwrap()
             .range(39, 40, 20)
@@ -3316,7 +3445,7 @@ mod tests {
             std::fs::write(&path, json!({"mode":next,"revision":"new"}).to_string()).unwrap();
             let outcome = hub.handle(&cfg, &inb, &key).await.unwrap();
             assert!(matches!(outcome, Outcome::Done), "a stale message entered {next}");
-            assert!(hub.workers.is_empty());
+            assert!(hub.workers.0.lock().unwrap().senders.is_empty());
             assert!(journal.run(|j| j.replayable()).await.unwrap().is_empty());
         }
         drop(hub);
@@ -3894,6 +4023,8 @@ mod tests {
             mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
             admission: None,
             admission_retries: 0,
+            control: None,
+            pending: None,
         };
         assert_eq!(stale_job(&context, &cfg, key, &job), JobCheck::Valid);
         let now = crate::parity_clock::now_ms();
@@ -4195,6 +4326,194 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_deadline_processing_failure_keeps_the_job_until_durable() {
+        let model = t249_start_fake_model();
+        let (root, context, journal) = t249_setup_runtime("journal-claim", "chat", json!({}), &model.url);
+        let key = "group:420042";
+        let event = "group:420042|message:plain";
+        let cfg = context.load_config().unwrap();
+        let stamp = crate::social_state::mode_stamp(&context).unwrap();
+        crate::social_state::ensure_or_rotate(&context, key, false).unwrap();
+        journal.record_received(event.into(), key.into(), "{}".into(), now_ms()).await.unwrap();
+
+        let conn = rusqlite::Connection::open(root.join("data/inbound.db")).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER media_deadline_block_processing
+             BEFORE UPDATE OF stage ON inbound_events
+             WHEN NEW.stage = 'processing'
+             BEGIN SELECT RAISE(ABORT, 'test'); END;",
+        )
+        .unwrap();
+
+        let defers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker_with_defer_counter(
+            context.clone(), journal.clone(), key.into(), rx, None, Some(defers.clone()),
+        ));
+        let workers = Workers::default();
+        workers.0.lock().unwrap().senders.insert(key.into(), tx);
+        let mut hub = Hub::new(&context, journal.clone(), &cfg, None)
+            .unwrap()
+            .with_workers(workers.clone());
+        hub.dispatch(key, Job {
+            prompt: "plain message".into(), media: vec![], ack: None, inbound: vec![event.into()],
+            owner: false, resets: Some(0), mode_stamp: stamp, admission: None,
+            admission_retries: 0, control: None, pending: None,
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let stage = journal.run(|j| j.stage_of(event)).await.unwrap();
+                assert!(model.prompts.lock().unwrap().is_empty(), "job submitted without a durable claim");
+                assert_eq!(stage.as_deref(), Some("received"), "the receipt must remain unprocessed");
+                if defers.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(workers.replayable(&journal).await.unwrap().is_empty());
+        conn.execute_batch("DROP TRIGGER media_deadline_block_processing;").unwrap();
+        drop(conn);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while journal.run(|j| j.stage_of(event)).await.unwrap().as_deref() != Some("handled") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(model.prompts.lock().unwrap().len(), 1);
+
+        drop(hub);
+        drop(workers);
+        tokio::time::timeout(Duration::from_secs(5), worker_handle).await.unwrap().unwrap();
+        journal.drain().await;
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn media_deadline_handed_back_event_is_visible_before_worker_resumes() {
+        let (root, context, journal) = t249_setup_runtime("handoff", "chat", json!({}), "http://127.0.0.1:1");
+        let key = "group:420042";
+        let event = "group:420042|message:recovered";
+        let keys = vec![event.to_string()];
+        journal.record_received(event.into(), key.into(), "{}".into(), now_ms()).await.unwrap();
+        let workers = Workers::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        workers.0.lock().unwrap().senders.insert(key.into(), tx);
+        let mut hub = Hub::new(&context, journal.clone(), &context.load_config().unwrap(), None)
+            .unwrap().with_workers(workers.clone());
+        hub.dispatch(key, Job {
+            prompt: Prompt::default(), media: vec![], ack: None, inbound: keys.clone(), owner: false,
+            resets: Some(0), mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
+            admission: None, admission_retries: 0, control: None, pending: None,
+        });
+        let job = rx.recv().await.unwrap();
+        assert!(workers.replayable(&journal).await.unwrap().is_empty());
+        journal.mark_processing(keys.clone(), now_ms()).await.unwrap();
+        // Start settlement behind a known journal reader. Do not poll the
+        // worker again until recovery observes and returns the committed row.
+        let reader = journal.clone();
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let paused = tokio::spawn(async move {
+            reader.run(move |_| {
+                entered.send(()).unwrap();
+                hold.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            }).await.unwrap();
+        });
+        wait.await.unwrap();
+        let mut settling = Box::pin(job.settle(&journal));
+        assert!(futures_util::poll!(settling.as_mut()).is_pending());
+        release.send(()).unwrap();
+        paused.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while journal.run(|j| j.stage_of(event)).await.unwrap().as_deref() != Some("handled") {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        journal.settle_events(keys, "received".into(), now_ms()).await.unwrap();
+        let saved = workers.replayable(&journal).await.unwrap();
+        settling.await.unwrap();
+        assert_eq!(saved.len(), 1, "recovery has only one notification");
+        assert_eq!(saved[0].1.item.event_key, event);
+        drop(hub);
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn media_deadline_reconnect_during_backoff_keeps_one_acquisition_and_generation() {
+        for rotate in [true, false] {
+            let model = t249_start_fake_model();
+            let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (root, _, journal) = t249_setup_runtime("media-reconnect", "chat", json!({}), &model.url);
+            std::fs::write(root.join("dependencies.json"), json!({
+                "model":model.url, "onebot":format!("http://{}", gateway.local_addr().unwrap()),
+            }).to_string()).unwrap();
+            let context = RuntimeContext::from_root(&root).unwrap();
+            let key = "group:420042";
+            let event = "group:420042|message:held";
+            let cfg = context.load_config().unwrap();
+            let stamp = crate::social_state::mode_stamp(&context).unwrap();
+            let token = crate::social_state::ensure_or_rotate(&context, key, false).unwrap();
+            journal.record_received(event.into(), key.into(), "{}".into(), now_ms()).await.unwrap();
+            let job = || Job {
+                prompt: "inspect one image".into(), media: vec![json!({"file":"held.gif"})],
+                ack: None, inbound: vec![event.into()], owner: false, resets: Some(0),
+                mode_stamp: stamp.clone(), admission: None, admission_retries: 0, control: None,
+                pending: None,
+            };
+            let workers = Workers::default();
+            // Retain the actual worker handle to release its Windows journal
+            // before removing the disposable directory.
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let running = tokio::spawn(worker(context.clone(), journal.clone(), key.into(), rx, None));
+            workers.0.lock().unwrap().senders.insert(key.into(), tx);
+            let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap().with_workers(workers.clone());
+            hub.dispatch(key, job());
+            let _peer = tokio::time::timeout(Duration::from_secs(5), gateway.accept()).await.unwrap().unwrap();
+            let path = root.join("data/mode.json");
+            std::fs::write(&path, "{broken").unwrap();
+            let wait_stage = |expected| {
+                let journal = journal.clone();
+                async move {
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while journal.run(|j| j.stage_of(event)).await.unwrap().as_deref() != Some(expected) {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }).await.unwrap();
+                }
+            };
+            wait_stage("received").await;
+            drop(hub);
+            let mut next = Hub::new(&context, journal.clone(), &cfg, None).unwrap().with_workers(workers.clone());
+            let saved = workers.replayable(&journal).await.unwrap();
+            assert!(saved.is_empty(), "the existing worker still owns this event");
+            if rotate {
+                crate::social_state::rotate_if_epoch(&context, key, &[crate::social_state::generation(&token)]).unwrap();
+            }
+            // Even a replay already in a queue cannot claim the live event twice.
+            next.dispatch(key, job());
+            std::fs::write(&path, json!({"mode":"chat"}).to_string()).unwrap();
+            tokio::select! {
+                biased;
+                _ = gateway.accept() => panic!("attachment fetched again after reconnect"),
+                _ = wait_stage("handled") => {}
+            }
+            assert_eq!(model.prompts.lock().unwrap().len(), usize::from(!rotate));
+            drop(next);
+            drop(workers);
+            tokio::time::timeout(Duration::from_secs(5), running).await.unwrap().unwrap();
+            journal.drain().await;
+            drop(journal);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn s3_transient_deferrals_stay_open_and_recover_without_settling() {
         let model = t249_start_fake_model();
         let (root, context, journal) =
@@ -4278,6 +4597,8 @@ mod tests {
             mode_stamp,
             admission: None,
             admission_retries: 0,
+            control: None,
+            pending: None,
         })
         .unwrap();
 

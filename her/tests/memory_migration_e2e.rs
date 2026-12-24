@@ -336,6 +336,64 @@ fn run_cli(args: &[&str]) -> std::process::Output {
         .expect("run her-cli")
 }
 
+fn assert_legacy_search(rig: &ConsoleRig) {
+    let (search_code, search_body) = rig.http(
+        "POST",
+        "/api/memory/search",
+        Some(CONSOLE_TOKEN),
+        Some(GROUP_AGENT_TOKEN),
+        Some(json!({"key": "group:7002", "query": "爬山看日出", "limit": 5})),
+    );
+    assert_eq!(
+        search_code, 200,
+        "concurrent search must stay healthy: {search_body}"
+    );
+    assert!(
+        !search_body["memories"].as_array().unwrap().is_empty(),
+        "concurrent search must return existing rows: {search_body}"
+    );
+}
+
+fn preview_legacy(rig: &ConsoleRig) -> (u16, Value) {
+    rig.http(
+        "POST",
+        "/api/memory/preview",
+        Some(CONSOLE_TOKEN),
+        Some(GROUP_AGENT_TOKEN),
+        Some(json!({
+            "key": "group:7002",
+            "unread": [{"text": "周末一起去爬山看日出吗"}],
+            "recentMessages": []
+        })),
+    )
+}
+
+#[test]
+fn legacy_search_works_before_migration_but_untagged_preview_does_not_publish() {
+    let mut rig = ConsoleRig::new("migration-e2e-untagged");
+    seed_legacy_v1_db(&rig.db_path());
+    let before = snapshot_db(&rig.db_path());
+    assert!(!before.tables.iter().any(|t| t == "memory_runtime_meta"));
+
+    // The background pass skips a held migration lock. Exercise an exact
+    // pre-initialization interval independent of how fast the backup runs.
+    let path = rig.root.join("data/locks/memory-migration.lock");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let lock = fs::File::create_new(path).unwrap();
+    lock.try_lock().unwrap();
+    rig.start();
+    assert_legacy_search(&rig);
+    let (status, body) = preview_legacy(&rig);
+    assert_eq!(
+        status, 503,
+        "preview must refuse an untagged source: {body}"
+    );
+    assert_eq!(body["ok"], false);
+    assert!(body.get("block").is_none());
+    rig.stop();
+    assert_eq!(snapshot_db(&rig.db_path()), before);
+}
+
 #[test]
 fn legacy_database_migrates_in_background_while_concurrent_recall_works_and_restores_exact_state() {
     let mut rig = ConsoleRig::new("migration-e2e");
@@ -368,37 +426,7 @@ fn legacy_database_migrates_in_background_while_concurrent_recall_works_and_rest
     let migration_status: Value;
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let (search_code, search_body) = rig.http(
-            "POST",
-            "/api/memory/search",
-            Some(CONSOLE_TOKEN),
-            Some(GROUP_AGENT_TOKEN),
-            Some(json!({"key": "group:7002", "query": "爬山看日出", "limit": 5})),
-        );
-        assert_eq!(
-            search_code, 200,
-            "concurrent search must stay healthy: {search_body}"
-        );
-        assert!(
-            !search_body["memories"].as_array().unwrap().is_empty(),
-            "concurrent search must return existing rows: {search_body}"
-        );
-
-        let (preview_code, preview_body) = rig.http(
-            "POST",
-            "/api/memory/preview",
-            Some(CONSOLE_TOKEN),
-            Some(GROUP_AGENT_TOKEN),
-            Some(json!({
-                "key": "group:7002",
-                "unread": [{"text": "周末一起去爬山看日出吗"}],
-                "recentMessages": []
-            })),
-        );
-        assert_eq!(
-            preview_code, 200,
-            "concurrent recall preview must succeed: {preview_body}"
-        );
+        assert_legacy_search(&rig);
 
         let (mig_code, mig_body) = rig.http(
             "GET",
@@ -411,6 +439,14 @@ fn legacy_database_migrates_in_background_while_concurrent_recall_works_and_rest
             mig_code, 200,
             "GET /api/memory/migration must succeed: {mig_body}"
         );
+        // Recording the backup requires a tagged store. Before that point
+        // the read-only preview cannot prove which database it is publishing.
+        if mig_body["status"]["backupPath"].is_string() || mig_body["status"]["complete"] == true {
+            let (status, body) = preview_legacy(&rig);
+            assert_eq!(status, 200, "tagged recall preview must succeed: {body}");
+            assert_eq!(body["ok"], true);
+            assert!(body["block"].is_string());
+        }
         if mig_body["status"]["complete"] == true {
             migration_status = mig_body["status"].clone();
             break;
@@ -654,7 +690,10 @@ fn startup_imports_only_identified_traits_and_retries_an_older_social_snapshot()
             Some(GROUP_AGENT_TOKEN),
             Some(json!({"key":"group:7002","query":"hazelnut"})),
         );
-        assert_eq!(status, 200);
+        assert_eq!(
+            status, 200,
+            "concurrent search after social import failed: {body}"
+        );
         assert!(!body.to_string().contains("hazelnut"));
         rig.stop();
         let db = Connection::open(rig.db_path()).unwrap();

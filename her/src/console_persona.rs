@@ -26,16 +26,38 @@ pub fn is_route_for(method: &str, path: &str) -> bool {
             | ("POST", "/api/personas/suggestions/approve")
             | ("POST", "/api/personas/suggestions/reject")
             | ("POST", "/api/personas/suggestions/undo")
+            | ("POST", "/api/personas/suggestions/recover")
             | ("POST", "/api/personas/auto-rules")
             | ("GET", "/api/personas/wake-words")
             | ("POST", "/api/personas/wake-words/undo")
     )
 }
 
+// Settings and browser session reads may contend. Finish them before
+// acquiring the social gate, then validate the same snapshot at commitment.
+fn decision_authority(
+    context: &crate::runtime::RuntimeContext,
+) -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
+    use crate::conversation_state::{PolicyRead, SOCIAL_STATE_GATE_WAIT};
+    let deadline = std::time::Instant::now() + SOCIAL_STATE_GATE_WAIT;
+    loop {
+        let (policy, _) = PolicyRead::begin(context, deadline, || {
+            context.load_console_proof_config().map_err(|e| (503, e.to_owned()))
+        })?;
+        if let Some(gate) = policy.try_finish(&context.without_read_retries())? {
+            return Ok(Some(gate));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err((503, "console authority changed, retry the request".to_owned()));
+        }
+    }
+}
+
 pub fn route(
     caller: AdminCaller<'_>, method: &str, path: &str, query: &HashMap<String, String>, body: &str,
 ) -> (u16, &'static str, String) {
     let context = caller.context();
+    let authority = || decision_authority(context);
     let object = || -> Result<Value, (u16, String)> {
         match serde_json::from_str::<Value>(body) {
             Ok(value) if value.is_object() => Ok(value),
@@ -57,16 +79,19 @@ pub fn route(
             query.get("status").map(String::as_str),
         ),
         ("POST", "/api/personas/suggestions/approve") => object().and_then(|b| {
-            caller.with_authority(|a| crate::persona_suggestions::approve(context, &b, a))
+            crate::persona_suggestions::approve(context, &b, &authority)
         }),
         ("POST", "/api/personas/suggestions/reject") => object().and_then(|b| {
-            caller.with_authority(|a| crate::persona_suggestions::reject(context, &b, a))
+            crate::persona_suggestions::reject(context, &b, &authority)
         }),
         ("POST", "/api/personas/suggestions/undo") => object().and_then(|b| {
-            caller.with_authority(|a| crate::persona_suggestions::undo_from_body(context, &b, a))
+            crate::persona_suggestions::undo_from_body(context, &b, &authority)
+        }),
+        ("POST", "/api/personas/suggestions/recover") => object().and_then(|b| {
+            crate::persona_suggestions::recover_automatic(context, &b, &authority)
         }),
         ("POST", "/api/personas/auto-rules") => object().and_then(|b| {
-            caller.with_authority(|a| crate::persona_suggestions::update_auto_rules(context, &b, a))
+            crate::persona_suggestions::update_auto_rules(context, &b, &authority)
         }),
         ("GET", "/api/personas/wake-words") => crate::wake_words::view(context, query.get("conversation").map(String::as_str).unwrap_or("")),
         ("POST", "/api/personas/wake-words/undo") => object().and_then(|b| {

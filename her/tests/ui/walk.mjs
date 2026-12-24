@@ -39,7 +39,10 @@ function responseMatches(response, method, route) {
 export async function observe(page, method, route, action, status = 200, ok = status < 400, checkRequest) {
   const statuses = Array.isArray(status) ? status : [status];
   const [response] = await Promise.all([
-    page.waitForResponse(res => responseMatches(res, method, route))
+    // Approval runs the full local faithfulness suite. Match its client budget
+    // without changing the normal action, Undo or other response timeouts.
+    page.waitForResponse(res => responseMatches(res, method, route),
+      method === 'POST' && route === '/api/personas/suggestions/approve' ? { timeout: 15_000 } : undefined)
       .catch(error => { throw Error(`Waiting for ${method} ${route}: ${error.message}`); }),
     action(),
   ]);

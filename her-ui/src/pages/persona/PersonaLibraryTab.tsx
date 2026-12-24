@@ -35,7 +35,7 @@ import {
   TextInput,
   Textarea,
 } from '../../components/Primitives';
-import { useConsole } from '../../stores/consoleStore';
+import { useConsole, usePageEditor } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 import { handleInteractiveRowKeyDown, isSingleLineWithin, utf16Length } from '../../utils/herHelpers';
 
@@ -63,6 +63,12 @@ export const PersonaLibraryTab: React.FC = () => {
   // Duplicate inline target
   const [dupTarget, setDupTarget] = useState<{ id: string; sourceName: string } | null>(null);
   const [dupName, setDupName] = useState('');
+  usePageEditor(busy, React.useMemo(() => {
+    const creating = newName || newAliases.length || newAliasDraft || newCore || newCompact || newNotes ||
+      newFailureLine || newNeediness !== 1;
+    const duplicating = dupTarget && dupName !== `${dupTarget.sourceName} 副本`;
+    return creating || duplicating ? { label: '人设草稿' } : null;
+  }, [newName, newAliases, newAliasDraft, newCore, newCompact, newNotes, newFailureLine, newNeediness, dupTarget, dupName]));
 
   // Wake words
   const [manualWakeConv, setManualWakeConv] = useState('');
@@ -246,6 +252,7 @@ export const PersonaLibraryTab: React.FC = () => {
       pushToast(`已创建人设「${trimmedName}」(待在右侧抽屉批准激活)`, 'success');
       setCreateOpen(false);
       setNewName('');
+      setNewNeediness(1);
       setNewAliases([]);
       setNewAliasDraft('');
       setNewCore('');

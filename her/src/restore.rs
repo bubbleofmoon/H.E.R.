@@ -2035,7 +2035,7 @@ fn queue_inner(
 }
 
 #[cfg(test)]
-pub(crate) use tests::restore_fixture;
+pub(crate) use tests::{restore_fixture, rollback_restore_fixture};
 
 #[cfg(test)]
 mod tests {
@@ -2100,6 +2100,20 @@ mod tests {
             &mut FakeControl::default(),
         )
         .unwrap();
+    }
+
+    pub(crate) fn rollback_restore_fixture(context: &RuntimeContext, archive: &Path) {
+        let plan = preview(context, archive, false).unwrap();
+        let mut control = FakeControl { unhealthy: true, ..Default::default() };
+        let error = execute_with(
+            context,
+            archive,
+            false,
+            plan["confirmation"].as_str().unwrap(),
+            "fixture-admin",
+            &mut control,
+        ).unwrap_err();
+        assert!(error.contains("pre-restore backup restored"), "{error}");
     }
 
     #[test]

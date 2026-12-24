@@ -1,3 +1,5 @@
+import type { Timing } from './scheduleTiming';
+
 export interface AuthStatusResponse {
   ok: boolean;
   passwordSet: boolean;
@@ -34,6 +36,7 @@ export class ApiRequestError extends Error {
 
 export interface SettingItemView {
   key: string;
+  scope?: string;
   label: string;
   hint: string;
   group: string;
@@ -101,6 +104,10 @@ type UnauthorizedHandler = () => void;
 
 let onUnauthorized: UnauthorizedHandler | null = null;
 let sessionRevision = 0;
+
+export function getSessionRevision(): number {
+  return sessionRevision;
+}
 
 // Requests from a prior browser session still reject, but cannot redirect its replacement.
 export function markSessionChanged(): void {
@@ -309,7 +316,12 @@ export function isRetiredModelSetting(key: string): boolean {
 export async function fetchSettingsList(): Promise<SettingsResponse> {
   const result = await apiRequest<SettingsResponse>('/api/settings', { method: 'GET' });
   if (!Array.isArray(result.settings)) return result;
-  return { ...result, settings: result.settings.filter(({ key }) => !isRetiredModelSetting(key)) };
+  return {
+    ...result,
+    settings: result.settings.filter(({ key, scope }) =>
+      scope === 'global' && !isRetiredModelSetting(key),
+    ),
+  };
 }
 
 const settingWriteChains = new Map<string, Promise<unknown>>();
@@ -371,9 +383,11 @@ export async function resetSettingValue(
   setting: string,
   confirm = false,
   expectedRevision?: string,
+  expectedTiming?: Timing,
 ): Promise<Record<string, unknown>> {
   const body: Record<string, unknown> = confirm ? { setting, confirm: true } : { setting };
   if (expectedRevision !== undefined) body.expectedRevision = expectedRevision;
+  if (expectedTiming !== undefined) body.expectedTiming = expectedTiming;
   return runWithSettingWriteLock(setting, () =>
     apiRequest('/api/settings/reset', {
       method: 'POST',

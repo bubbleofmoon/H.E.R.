@@ -1810,6 +1810,7 @@ pub(crate) async fn run(
         initial_startup.0.clone(),
     );
     let mut interaction_hub = None;
+    let chat_workers = chat::Workers::default();
     // DSH probe, health snapshot for the console and the SnowLuma status poll: once per process, not per connection.
     tokio::spawn(dependency_watch::run(runtime_context.clone()));
     let _migration = crate::memory::spawn_live_migration(
@@ -2065,7 +2066,7 @@ pub(crate) async fn run(
         if let Err(error) = &replay_cfg {
             println!("[her] ❌ 读取配置失败，已保存的入站事件留待下次连接重放：{error}");
         }
-        let saved = journal.admitted_replayable_with_seq().await?;
+        let saved = chat_workers.replayable(&journal).await?;
         let settle = hold_state.reconnect_admitted(
             runtime_context,
             &mut replay_queue,
@@ -2096,7 +2097,7 @@ pub(crate) async fn run(
                 &cfg_raw,
                 interaction_hub.clone(),
             ) {
-                Ok(hub) => Some(hub),
+                Ok(hub) => Some(hub.with_workers(chat_workers.clone())),
                 Err(error) => {
                     println!("[her] ❌ chat 模式不可用：{error}");
                     None
@@ -2259,7 +2260,7 @@ pub(crate) async fn run(
                             &mut replay_queue,
                             selection.as_ref().ok(),
                             Some(&now_cfg),
-                            journal.admitted_replayable_with_seq().await?,
+                            chat_workers.replayable(&journal).await?,
                         );
                         if !settle.is_empty() {
                             journal.mark_handled(settle, now_ms() as i64).await?;
@@ -2282,7 +2283,7 @@ pub(crate) async fn run(
                             mode,
                             &now_cfg,
                             &live_groups,
-                            journal.admitted_replayable_with_seq().await?,
+                            chat_workers.replayable(&journal).await?,
                         );
                         if !settle.is_empty() {
                             journal.mark_handled(settle, now_ms() as i64).await?;
@@ -3110,6 +3111,7 @@ pub(crate) async fn run(
         tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
     }
 
+    drop(chat_workers);
     drop(gateway_tx);
     let _ = heartbeat_task.await;
     journal.drain().await;
