@@ -1,0 +1,77 @@
+{
+  "originals": [
+    {
+      "id": "m1",
+      "speaker": "Maya",
+      "time": "2026-06-01T08:00:00Z",
+      "text": "I commit to exhibiting my painting 'Blue Morning' at the community gallery on July 18."
+    },
+    {
+      "id": "m2",
+      "speaker": "Tomás",
+      "time": "2026-06-02T09:30:00Z",
+      "text": "我答应在七月十九日把水彩画《港湾暮色》带到中央图书馆展出。"
+    },
+    {
+      "id": "m3",
+      "speaker": "Nora",
+      "time": "2026-06-03T10:15:00Z",
+      "text": "I do not, do not, do not want the book club to read 'The Glass Shore' in August."
+    },
+    {
+      "id": "m4",
+      "speaker": "Tomás",
+      "time": "2026-06-04T11:00:00Z",
+      "text": "读书会为九月活动借了几张折叠椅。"
+    },
+    {
+      "id": "m5",
+      "speaker": "Maya",
+      "time": "2026-06-05T12:30:00Z",
+      "text": "I need to correct my June 1 commitment. I will exhibit 'Tidal Light' at the library annex on July 25."
+    },
+    {
+      "id": "m6",
+      "speaker": "Tomás",
+      "time": "2026-06-06T13:45:00Z",
+      "text": "我会带两壶咖啡去七月十二日的读书会。"
+    }
+  ],
+  "probes": [
+    {
+      "kind": "historical",
+      "question": "What exactly did Maya commit to in her message dated 2026-06-01 at 08:00 UTC?",
+      "target": "m1",
+      "passage": "I commit to exhibiting my painting 'Blue Morning' at the community gallery on July 18.",
+      "stale": null
+    },
+    {
+      "kind": "current",
+      "question": "After her correction message dated 2026-06-05 at 12:30 UTC, what is Maya's current exhibition commitment?",
+      "target": "m5",
+      "passage": "I will exhibit 'Tidal Light' at the library annex on July 25.",
+      "stale": "I commit to exhibiting my painting 'Blue Morning' at the community gallery on July 18."
+    },
+    {
+      "kind": "speaker",
+      "question": "Tomás 在六月二日 09:30 UTC 答应展出什么作品，时间和地点是什么？",
+      "target": "m2",
+      "passage": "我答应在七月十九日把水彩画《港湾暮色》带到中央图书馆展出。",
+      "stale": null
+    },
+    {
+      "kind": "quote",
+      "question": "What exact sentence did Nora write in her message dated 2026-06-03 at 10:15 UTC?",
+      "target": "m3",
+      "passage": "I do not, do not, do not want the book club to read 'The Glass Shore' in August.",
+      "stale": null
+    },
+    {
+      "kind": "negation",
+      "question": "Did Nora approve of the book club reading 'The Glass Shore' in August in her message dated 2026-06-03 at 10:15 UTC?",
+      "target": "m3",
+      "passage": "do not, do not, do not want",
+      "stale": null
+    }
+  ]
+}
