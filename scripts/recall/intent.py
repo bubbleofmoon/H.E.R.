@@ -217,5 +217,9 @@ def report():
     }
 
 
+def wire(value):
+    return json.dumps(value, ensure_ascii=True, sort_keys=True)
+
+
 if __name__ == "__main__":
-    print(json.dumps(report(), ensure_ascii=False, sort_keys=True))
+    print(wire(report()))

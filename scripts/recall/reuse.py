@@ -17,7 +17,7 @@ SOURCE = "m1"
 
 
 def _wire(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
 
 
 def _bytes(value):
@@ -253,13 +253,33 @@ def compare(left, right):
     return {"avoided_queries": fresh["queries"] - reuse["queries"], "fresh": fresh, "reuse": reuse}
 
 
+def _document(receipts):
+    return {"mode": "scripted", "receipts": receipts,
+            "report": compare(receipts["fresh"], receipts["reuse"])}
+
+
+def replay(saved):
+    if (not isinstance(saved, dict) or saved.keys() != {"mode", "receipts", "report"}
+            or saved["mode"] != "scripted"):
+        raise ValueError("malformed synthetic report")
+    receipts = saved["receipts"]
+    if not isinstance(receipts, dict) or receipts.keys() != {"fresh", "reuse"}:
+        raise ValueError("incomplete controls")
+    computed = compare(receipts["fresh"], receipts["reuse"])
+    saved_report = json.loads(_wire(saved["report"]))
+    computed_report = json.loads(_wire(computed))
+    if _wire(saved_report) != _wire(computed_report):
+        raise ValueError("saved report does not match receipts")
+    return {"mode": "scripted", "receipts": receipts, "report": computed}
+
+
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--replay", type=Path, help="recompute over captured synthetic receipts")
     args = cli.parse_args()
     if args.replay:
-        receipts = json.loads(args.replay.read_text(encoding="utf-8"))["receipts"]
+        output = replay(json.loads(args.replay.read_text(encoding="utf-8")))
     else:
         receipts = {arm: run(arm) for arm in ("fresh", "reuse")}
-    print(_wire({"mode": "scripted", "receipts": receipts,
-                 "report": compare(receipts["fresh"], receipts["reuse"])}))
+        output = _document(receipts)
+    print(_wire(output))

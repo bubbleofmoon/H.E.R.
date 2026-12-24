@@ -159,6 +159,12 @@ class RecallIntentTests(unittest.TestCase):
         self.assertEqual(result["rates"]["unavailable"], {"hits": 0, "total": 16})
         self.assertEqual(result["rates"]["unsupported_claims"], {"hits": 0, "total": 0})
 
+    def test_cli_json_is_ascii_safe_for_redirected_windows_output(self):
+        report = intent.report()
+        encoded = intent.wire(report)
+        self.assertTrue(encoded.isascii())
+        self.assertEqual(json.loads(encoded), report)
+
 
 if __name__ == "__main__":
     unittest.main()

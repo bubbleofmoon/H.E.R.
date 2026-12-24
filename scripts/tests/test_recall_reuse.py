@@ -1,11 +1,16 @@
 import copy
+import subprocess
 import sys
+import tempfile
 import unittest
 from dataclasses import asdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from recall import reuse as r
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "recall" / "reuse.py"
 
 CASES = "repeat shift correction expiry generation clear restore revoked regrant scope purpose held timeout unavailable".split()
 FIELDS = {"case", "answer", "evidence", "memory", "held", "hits", "rejected", "queries",
@@ -55,6 +60,8 @@ class CacheResolveTests(unittest.TestCase):
         self.assertGreater(sizes[0], 0)
         self.assertLess(sizes[0], sizes[1])
         self.assertLess(sizes[0], sizes[2])
+        with self.assertRaises(ValueError):
+            r._wire({"value": float("nan")})
 
     def test_resolve_validation_boundaries(self):
         ref, st = make_ref(), make_state()
@@ -151,6 +158,45 @@ class RunCompareTests(unittest.TestCase):
         self.assertFalse(rows["held"]["memory"])
         self.assertNotEqual(rows["correction"]["answer"], rows["repeat"]["answer"])
         self.assertGreater(rows["repeat"]["hits"], 0)
+
+    def test_replay_rejects_changed_metadata_or_report(self):
+        receipts = {"fresh": r.run("fresh"), "reuse": r.run("reuse")}
+        saved = {"mode": "scripted", "receipts": receipts,
+                 "report": r.compare(receipts["fresh"], receipts["reuse"])}
+        self.assertEqual(r.replay(copy.deepcopy(saved)), saved)
+        for mutate in (
+            lambda value: value.update(mode="live"),
+            lambda value: value.update(extra=True),
+            lambda value: value["receipts"].update(extra=[]),
+            lambda value: value["receipts"].pop("reuse"),
+            lambda value: value["report"].update(avoided_queries=-1),
+            lambda value: value.update(receipts=[]),
+            lambda value: value.update(report={}),
+        ):
+            changed = copy.deepcopy(saved)
+            mutate(changed)
+            with self.assertRaises(ValueError):
+                r.replay(changed)
+        with self.assertRaises(ValueError):
+            r.replay([])
+
+    def test_replay_cli_round_trips_and_rejects_tampering(self):
+        receipts = {"fresh": r.run("fresh"), "reuse": r.run("reuse")}
+        saved = {"mode": "scripted", "receipts": receipts,
+                 "report": r.compare(receipts["fresh"], receipts["reuse"])}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reuse.json"
+            path.write_text(r._wire(saved), encoding="utf-8")
+            passed = subprocess.run([sys.executable, "-I", str(SCRIPT), "--replay", str(path)],
+                                    capture_output=True, text=True, encoding="utf-8", check=False)
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            self.assertEqual(passed.stdout.strip(), r._wire(saved))
+            changed = copy.deepcopy(saved)
+            changed["report"]["avoided_queries"] += 1
+            path.write_text(r._wire(changed), encoding="utf-8")
+            failed = subprocess.run([sys.executable, "-I", str(SCRIPT), "--replay", str(path)],
+                                    capture_output=True, text=True, encoding="utf-8", check=False)
+            self.assertNotEqual(failed.returncode, 0)
 
 
 if __name__ == "__main__":

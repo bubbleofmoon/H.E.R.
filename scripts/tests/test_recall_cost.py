@@ -1,10 +1,15 @@
 import copy
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from recall import cost as c
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "recall" / "cost.py"
 
 PRICES = (2.0, 5.0, 3.0)
 COUNTS = ("turns", "attempts", "completed", "timeouts", "supported")
@@ -28,6 +33,8 @@ class RecallCostTest(unittest.TestCase):
     def test_price_hand_calculated_examples(self):
         self.assertEqual(c.price({"input": 100, "cached_input": 20, "output": 10}, PRICES), 290)
         self.assertEqual(c.price({"input": 100, "cached_input": 100, "output": 0}, PRICES), 500)
+        with self.assertRaises(ValueError):
+            c.price({"input": 100, "cached_tokens": 20, "output": 10}, PRICES)
 
     def test_budget_unknowns(self):
         for usage in (None, {"input": 100, "output": 10},
@@ -150,6 +157,44 @@ class RecallCostTest(unittest.TestCase):
                 changed.pop()
             with self.assertRaises(ValueError, msg=edit):
                 c.compare(self.rows, changed)
+
+    def test_replay_rejects_changed_metadata_or_report(self):
+        receipts = {"baseline": self.rows, "repeated": c.run("repeated")}
+        saved = {"mode": "scripted", "receipts": receipts,
+                 "report": c.compare(receipts["baseline"], receipts["repeated"])}
+        self.assertEqual(c.replay(copy.deepcopy(saved)), saved)
+        for mutate in (
+            lambda value: value.update(mode="live"),
+            lambda value: value.update(extra=True),
+            lambda value: value["receipts"].update(extra=[]),
+            lambda value: value["report"]["baseline"][100]["cumulative"].update(bytes=0),
+            lambda value: value.update(receipts=[]),
+            lambda value: value.update(report={}),
+        ):
+            changed = copy.deepcopy(saved)
+            mutate(changed)
+            with self.assertRaises(ValueError):
+                c.replay(changed)
+        with self.assertRaises(ValueError):
+            c.replay([])
+
+    def test_replay_cli_round_trips_and_rejects_tampering(self):
+        receipts = {"baseline": self.rows, "repeated": c.run("repeated")}
+        saved = {"mode": "scripted", "receipts": receipts,
+                 "report": c.compare(receipts["baseline"], receipts["repeated"])}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cost.json"
+            path.write_text(c._wire(saved), encoding="utf-8")
+            passed = subprocess.run([sys.executable, "-I", str(SCRIPT), "--replay", str(path)],
+                                    capture_output=True, text=True, encoding="utf-8", check=False)
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            self.assertEqual(passed.stdout.strip(), c._wire(saved))
+            changed = copy.deepcopy(saved)
+            changed["report"]["baseline"][100]["cumulative"]["bytes"] += 1
+            path.write_text(c._wire(changed), encoding="utf-8")
+            failed = subprocess.run([sys.executable, "-I", str(SCRIPT), "--replay", str(path)],
+                                    capture_output=True, text=True, encoding="utf-8", check=False)
+            self.assertNotEqual(failed.returncode, 0)
 
 
 if __name__ == "__main__":

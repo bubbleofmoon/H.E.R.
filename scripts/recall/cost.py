@@ -46,7 +46,7 @@ def plan():
 
 
 def _wire(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
 
 
 def _request(p, turns, mode):
@@ -118,6 +118,8 @@ def price(usage, prices):
         return None
     if not isinstance(usage, dict):
         raise ValueError("malformed usage")
+    if not usage.keys() <= {"input", "cached_input", "output"}:
+        raise ValueError("unknown usage field")
     inp, cached, out = (_count(usage.get(k)) for k in ("input", "cached_input", "output"))
     if inp is not None and cached is not None and cached > inp:
         raise ValueError("cached input exceeds total input")
@@ -234,10 +236,24 @@ def compare(left, right):
     return {"baseline": report(left, mode="baseline"), "repeated": report(right, mode="repeated")}
 
 
-def replay(receipts):
+def _document(receipts):
+    return {"mode": "scripted", "receipts": receipts,
+            "report": compare(receipts["baseline"], receipts["repeated"])}
+
+
+def replay(saved):
+    if (not isinstance(saved, dict) or saved.keys() != {"mode", "receipts", "report"}
+            or saved["mode"] != "scripted"):
+        raise ValueError("malformed synthetic report")
+    receipts = saved["receipts"]
     if not isinstance(receipts, dict) or receipts.keys() != {"baseline", "repeated"}:
         raise ValueError("incomplete controls")
-    return compare(receipts["baseline"], receipts["repeated"])
+    computed = compare(receipts["baseline"], receipts["repeated"])
+    saved_report = json.loads(_wire(saved["report"]))
+    computed_report = json.loads(_wire(computed))
+    if _wire(saved_report) != _wire(computed_report):
+        raise ValueError("saved report does not match receipts")
+    return {"mode": "scripted", "receipts": receipts, "report": computed}
 
 
 if __name__ == "__main__":
@@ -245,7 +261,8 @@ if __name__ == "__main__":
     cli.add_argument("--replay", type=Path, help="recompute from a previous synthetic report")
     args = cli.parse_args()
     if args.replay:
-        receipts = json.loads(args.replay.read_text(encoding="utf-8"))["receipts"]
+        output = replay(json.loads(args.replay.read_text(encoding="utf-8")))
     else:
         receipts = {mode: run(mode) for mode in ("baseline", "repeated")}
-    print(_wire({"mode": "scripted", "receipts": receipts, "report": replay(receipts)}))
+        output = _document(receipts)
+    print(_wire(output))
