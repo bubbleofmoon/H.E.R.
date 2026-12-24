@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
-import type { SettingItemView } from '../api/client';
+import { getSessionRevision, type SettingItemView } from '../api/client';
 import { Timing, isTimingKey, publishTiming, readTiming, sameTiming, timingNotice, timingReview } from '../api/scheduleTiming';
 import { getSettingsWriteGen, subscribeSettingsRead } from '../api/system';
 import { useConsole } from '../stores/consoleStore';
@@ -128,17 +128,20 @@ export const InspectorDrawer: React.FC = () => {
     const saveRev = draftRevRef.current;
     const baseline = draftBaselineRef.current ?? settingItem;
     const key = settingItem.key;
+    const session = getSessionRevision();
     if (isTimingKey(key)) {
       const original = timingBase.current;
       const expected = settingsAvailable ? readTiming(settings) : null;
       if (!original || !expected) {
         await refreshLiveData();
+        if (session !== getSessionRevision()) return;
         pushToast('请核对刷新后的日程时间再保存', 'warn');
         return;
       }
       const changes = { [key]: parsedValue };
       const generation = getSettingsWriteGen();
       const submit = async () => {
+        if (session !== getSessionRevision()) return;
         if (draftRevRef.current !== saveRev || generation !== getSettingsWriteGen()) {
           pushToast('草稿或日程已变化，请重新核对', 'warn');
           return;
@@ -147,8 +150,10 @@ export const InspectorDrawer: React.FC = () => {
         try {
           const result = await publishTiming(changes, expected);
           if (result.state === 'superseded') return;
-          const notice = timingNotice(result);
+          if (session !== getSessionRevision()) return;
           if (result.state !== 'busy') await refreshLiveData();
+          if (session !== getSessionRevision()) return;
+          const notice = timingNotice(result);
           const matched = result.state === 'uncertain' && result.current?.[key] === parsedValue;
           if (draftRevRef.current === saveRev && (result.state === 'committed' || matched)) {
             draftBaselineRef.current = null;
@@ -181,21 +186,25 @@ export const InspectorDrawer: React.FC = () => {
       (settingItem.kind.type === 'model endpoint' || settingItem.key === MODEL_ENDPOINT_KEY) &&
       parsedValue === null;
     const executeSave = async (confirm: boolean) => {
+      if (session !== getSessionRevision()) return;
       setBusy(true);
       try {
         await requireCurrentSetting(baseline);
+        if (session !== getSessionRevision()) return;
         if (draftRevRef.current !== saveRev) return;
         if (isClearedEndpoint) {
           await resetSetting(settingItem.key, confirm, baseline.editRevision);
         } else {
           await saveSetting(settingItem.key, parsedValue, confirm, expectedEndpoint, baseline.editRevision);
         }
+        if (session !== getSessionRevision()) return;
         if (draftRevRef.current === saveRev) {
           draftBaselineRef.current = null;
           draftEndpointRef.current = undefined;
           setDraft(undefined);
         }
       } catch (err) {
+        if (session !== getSessionRevision()) return;
         if (confirm) {
           throw new Error(formatSettingWriteError(settingItem, err, '保存设置失败'));
         }
@@ -254,6 +263,7 @@ export const InspectorDrawer: React.FC = () => {
 
   const handleResetSetting = async () => {
     if (!settingItem) return;
+    const session = getSessionRevision();
     const resetRev = draftRevRef.current;
     if (isTimingKey(settingItem.key)) {
       confirmTimingRestore({
@@ -269,17 +279,21 @@ export const InspectorDrawer: React.FC = () => {
     }
     const baseline = draftBaselineRef.current ?? settingItem;
     const executeReset = async (confirm: boolean) => {
+      if (session !== getSessionRevision()) return;
       setBusy(true);
       try {
         await requireCurrentSetting(baseline);
+        if (session !== getSessionRevision()) return;
         if (draftRevRef.current !== resetRev) return;
         await resetSetting(settingItem.key, confirm, baseline.editRevision);
+        if (session !== getSessionRevision()) return;
         if (draftRevRef.current === resetRev) {
           draftBaselineRef.current = null;
           draftEndpointRef.current = undefined;
           setDraft(undefined);
         }
       } catch (err) {
+        if (session !== getSessionRevision()) return;
         if (confirm) {
           throw new Error(formatSettingWriteError(settingItem, err, '恢复默认值失败'));
         }
@@ -307,6 +321,7 @@ export const InspectorDrawer: React.FC = () => {
       ref={panel}
       tabIndex={-1}
       aria-label="右侧详情检视抽屉"
+      aria-busy={busy}
       className="fixed inset-y-0 right-0 z-drawer flex w-full max-w-[440px] flex-col border-l border-hairline bg-overlay shadow-overlay"
     >
       <div className="flex items-start justify-between gap-2 border-b border-hairline px-4 py-3">

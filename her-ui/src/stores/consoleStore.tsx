@@ -19,6 +19,7 @@ import {
   fetchQqLoginState,
   fetchReleaseStatus,
   fetchSettingsList,
+  getSessionRevision,
   isDesktopOrigin,
   isSettingWriteLocked,
   readDesktopBearer,
@@ -97,7 +98,7 @@ interface ConsoleContextValue {
   clearExpiredNotice: () => void;
   authenticate: (submit: () => Promise<void>, destination: string) => Promise<void>;
   refreshAuthAndShell: () => Promise<void>;
-  refreshLiveData: () => Promise<void>;
+  refreshLiveData: () => Promise<SettingItemView[] | null>;
   liveDisconnected: boolean;
   signOut: () => Promise<void>;
   theme: ThemeMode;
@@ -132,7 +133,7 @@ interface ConsoleContextValue {
     expectedEndpoint?: string,
     expectedRevision?: string,
   ) => Promise<void>;
-  resetSetting: (setting: string, confirm?: boolean, expectedRevision?: string) => Promise<void>;
+  resetSetting: (setting: string, confirm?: boolean, expectedRevision?: string) => Promise<SettingItemView[] | null>;
   toasts: ToastItem[];
   pushToast: (message: string, tone?: ToastTone, undo?: { label: string; run: () => void }) => void;
   dismissToast: (id: string) => void;
@@ -435,7 +436,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const refreshLiveData = useCallback(async () => {
-    if (signingOutRef.current) return;
+    if (signingOutRef.current) return null;
+    const session = getSessionRevision();
     const seq = ++liveSeqRef.current;
     const generation = hasActiveScheduleWrites() ? null : getSettingsWriteGen();
     // A poll during publication cannot replace or invalidate its verified receipt.
@@ -451,7 +453,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ]);
     const [statusRes, pendingRes, settingsRes, statesRes, qqRes, releasesRes] = results;
 
-    if (seq !== liveSeqRef.current || signingOutRef.current) return;
+    if (seq !== liveSeqRef.current || signingOutRef.current || session !== getSessionRevision()) {
+      return null;
+    }
 
     const hasUnauthorized = results.some(
       (res) =>
@@ -501,6 +505,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setPendingCount(Array.isArray(items) ? items.length : 0);
     }
 
+    let verifiedRows: SettingItemView[] | null = null;
     if (generation !== null && generation === getSettingsWriteGen() && !hasActiveScheduleWrites()) {
       const response = settingsRes.status === 'fulfilled' ? settingsRes.value : null;
       const rows = response?.settings;
@@ -517,7 +522,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       } else {
         markSharedSettingsReadFailed(generation);
       }
-      if (usable && rows) setSettings(rows);
+      if (usable && rows) {
+        verifiedRows = rows;
+        setSettings(rows);
+      }
     }
 
     if (statesRes.status === 'fulfilled') {
@@ -552,6 +560,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ) {
       setQqLoginState(qqRes.value.state);
     }
+    return verifiedRows;
   }, []);
 
   const cancelRefresh = useCallback(() => {
@@ -1059,8 +1068,11 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       expectedEndpoint?: string,
       expectedRevision?: string,
     ) => {
+      const session = getSessionRevision();
       const res = await saveSettingValue(setting, value, confirm, expectedEndpoint, expectedRevision);
+      if (session !== getSessionRevision()) return;
       await refreshLiveData();
+      if (session !== getSessionRevision()) return;
       setSettingsMutationSeq((s) => s + 1);
       if (typeof res.wakeRefreshError === 'string' && res.wakeRefreshError) {
         pushToast(`已保存设置 ${setting}（唤醒计划刷新失败：${res.wakeRefreshError}）`, 'warn');
@@ -1073,14 +1085,18 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const resetSetting = useCallback(
     async (setting: string, confirm = false, expectedRevision?: string) => {
+      const session = getSessionRevision();
       const res = await resetSettingValue(setting, confirm, expectedRevision);
-      await refreshLiveData();
+      if (session !== getSessionRevision()) return null;
+      const verified = await refreshLiveData();
+      if (session !== getSessionRevision()) return null;
       setSettingsMutationSeq((s) => s + 1);
       if (typeof res.wakeRefreshError === 'string' && res.wakeRefreshError) {
         pushToast(`已恢复默认设置 ${setting}（唤醒计划刷新失败：${res.wakeRefreshError}）`, 'warn');
       } else {
         pushToast(`已恢复默认设置 ${setting}`, 'success');
       }
+      return verified;
     },
     [pushToast, refreshLiveData],
   );

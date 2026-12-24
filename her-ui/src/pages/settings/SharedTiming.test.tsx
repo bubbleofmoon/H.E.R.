@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
+import { markSessionChanged } from '../../api/client';
 import { hasActiveScheduleWrites } from '../../api/system';
 import { InspectorDrawer } from '../../components/InspectorDrawer';
 import { ConfirmModal, StickySaveBar, ToastHost } from '../../components/Primitives';
@@ -50,7 +51,7 @@ async function fixture(surface: 'settings' | 'memory' | 'models' = 'settings') {
     });
   }
 
-  const reads = vi.fn(() => read());
+  const reads = vi.fn<() => Response | Promise<Response>>(() => read());
   vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
     const path = String(input);
     if (path === '/api/auth/status') return Response.json({ ok: true, authenticated: true, passwordSet: true });
@@ -146,6 +147,91 @@ it('aborts a stale confirmation without writing any key and keeps the later draf
   expect(saved).not.toHaveProperty(PROTECTED, true);
   expect(field(DIGEST)).toHaveValue('02:17');
   expect(field(CHECK)).toHaveDisplayValue('20');
+});
+
+it('does not announce an old-session timing save after the session changes', async () => {
+  const { write } = await fixture('settings');
+  let begin!: () => void;
+  let finish!: () => void;
+  const started = new Promise<void>(resolve => { begin = resolve; });
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  write.mockImplementationOnce(async settings => {
+    begin();
+    await pending;
+    return Response.json(receipt(settings));
+  });
+  edit({ [DIGEST]: '02:17' });
+  const saveButton = screen.getByRole('button', { name: '保存' });
+  save();
+  await act(async () => {
+    await started;
+    expect(saveButton).toBeDisabled();
+    markSessionChanged();
+    finish();
+    await pending;
+  });
+  await waitFor(() => expect(saveButton).not.toBeDisabled());
+  expect(write).toHaveBeenCalledOnce();
+  expect(screen.queryByText(/草稿或日程已变化/)).toBeNull();
+  expect(screen.queryByText(/已保存 1 项/)).toBeNull();
+});
+
+it('does not report a changed-session preflight failure', async () => {
+  const { reads, requests } = await fixture();
+  edit({ [CAP]: 30 });
+  const saveButton = screen.getByRole('button', { name: '保存' });
+  let begin!: () => void;
+  let finish!: () => void;
+  const started = new Promise<void>(resolve => { begin = resolve; });
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  reads.mockImplementationOnce(async () => {
+    begin();
+    await pending;
+    return Response.json({ ok: false }, { status: 503 });
+  });
+
+  save();
+  await act(async () => {
+    await started;
+    expect(saveButton).toBeDisabled();
+    markSessionChanged();
+    finish();
+    await pending;
+  });
+  await waitFor(() => expect(saveButton).not.toBeDisabled());
+  expect(requests).toEqual([]);
+  expect(screen.queryByText(/无法验证当前设置/)).toBeNull();
+  expect(screen.queryByText(/草稿或日程已变化/)).toBeNull();
+});
+
+it('keeps a drawer timing draft silent when the session changes during refresh', async () => {
+  const { reads, read } = await fixture();
+  fireEvent.click(within(card(BACKUP)!).getByRole('button', { name: /详情抽屉/ }));
+  const drawer = await screen.findByRole('complementary');
+  const input = drawer.querySelector('input')!;
+  fireEvent.change(input, { target: { value: '06:10' } });
+  let begin!: () => void;
+  let finish!: () => void;
+  const started = new Promise<void>(resolve => { begin = resolve; });
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  reads.mockImplementationOnce(() => read());
+  reads.mockImplementationOnce(async () => {
+    begin();
+    await pending;
+    return read();
+  });
+
+  save();
+  await act(async () => {
+    await started;
+    expect(drawer).toHaveAttribute('aria-busy', 'true');
+    markSessionChanged();
+    finish();
+    await pending;
+  });
+  await waitFor(() => expect(drawer).toHaveAttribute('aria-busy', 'false'));
+  expect(input).toHaveValue('06:10');
+  expect(screen.queryByText(/已保存日程时间/)).toBeNull();
 });
 
 it('sends exact timing, warns on a lost response, and never replays', async () => {
