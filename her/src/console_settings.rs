@@ -336,15 +336,19 @@ fn undo(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     };
     confirmed(&fields, target)?;
     let commit = || -> Result<Value, (u16, String)> {
-        let restore_target = entry_setting(context, entry)?;
-        check_restore_timing(context, Some(restore_target), fields.get("expectedTiming"))?;
         let permit = |setting: &crate::settings::Setting| -> Result<(), (u16, String)> {
             if target.is_none() && !access && setting.confirmed() {
                 return Err((409, format!("{} is a security setting: send the undo again", setting.key)));
             }
             Ok(())
         };
-        let undone = crate::settings::undo(context, entry, "administrator", &permit)?;
+        let undone = crate::settings::undo_with_timing(
+            context,
+            entry,
+            "administrator",
+            fields.get("expectedTiming"),
+            &permit,
+        )?;
         let mut reply = json!({"ok": true, "entry": entry, "setting": undone.key, "stored": undone.stored});
         if let Some(conversation) = undone.conversation {
             reply["conversation"] = json!(conversation);

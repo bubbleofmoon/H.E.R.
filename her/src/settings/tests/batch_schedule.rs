@@ -132,6 +132,28 @@ fn timing_undo_resolves_its_target_after_the_first_look_under_the_commit_gate() 
 }
 
 #[test]
+fn timing_undo_refuses_a_non_schedule_entry_without_mutating() {
+    let (root, context) = settings_fixture("undo-non-schedule");
+    assert_eq!(set_quiet(&context, json!(4500)).0, 200);
+    let entry = history_page(&context, &format!("?setting={QUIET_KEY}")).0[0]["entry"].clone();
+    let before = audit_rows(&root);
+
+    let (status, body) = post(
+        &context,
+        "/api/settings/undo",
+        json!({"entry": entry, "expectedTiming": timing("03:00", "04:00")}),
+    );
+
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "expectedTiming requires a schedule time");
+    assert_eq!(quiet_view(&context)["stored"], 4500);
+    assert_eq!(audit_rows(&root), before);
+
+    let (status, body) = post(&context, "/api/settings/undo", json!({"entry": entry}));
+    assert_eq!(status, 200, "{body}");
+}
+
+#[test]
 fn schedule_rejects_bad_expected_timing_and_stale_untouched_baseline() {
     let (root, context) = settings_fixture("schedule-conflict");
     let invalid = [

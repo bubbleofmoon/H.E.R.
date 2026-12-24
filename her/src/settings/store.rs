@@ -3495,6 +3495,14 @@ pub(crate) fn check_expected_timing(
     expected: Option<&Value>,
 ) -> Result<(), (u16, String)> {
     let Some(expected) = expected else { return Ok(()) };
+    let normalized = normalize_expected_timing(expected)?;
+
+    let document = raw_config(context).map_err(|error| (503, error))?;
+    let stored = stored_values(context).map_err(|error| (503, error))?;
+    check_effective_timing(&document, &stored, &normalized)
+}
+
+fn normalize_expected_timing(expected: &Value) -> Result<serde_json::Map<String, Value>, (u16, String)> {
     let keys = [&super::DIGEST_TIME, &super::BACKUP_TIME, &super::DIGEST_CHECK_MINUTE];
     if expected.as_object().map(|values| values.len()) != Some(keys.len()) {
         return Err((400, "expectedTiming must contain all three valid schedule times".to_string()));
@@ -3506,14 +3514,31 @@ pub(crate) fn check_expected_timing(
             .ok_or_else(|| (400, "expectedTiming must contain all three valid schedule times".to_string()))?;
         normalized.insert(key.key.to_string(), value);
     }
+    Ok(normalized)
+}
 
-    let mut document = raw_config(context).map_err(|error| (503, error))?;
-    let stored = stored_values(context).map_err(|error| (503, error))?;
-    overlay_values(&mut document, &stored);
-    if keys.iter().any(|key| key.read(&document) != normalized[key.key]) {
+fn check_effective_timing(
+    document: &Value,
+    stored: &[(&'static Setting, Value)],
+    normalized: &serde_json::Map<String, Value>,
+) -> Result<(), (u16, String)> {
+    let keys = [&super::DIGEST_TIME, &super::BACKUP_TIME, &super::DIGEST_CHECK_MINUTE];
+    let mut effective = document.clone();
+    overlay_values(&mut effective, stored);
+    if keys.iter().any(|key| key.read(&effective) != normalized[key.key]) {
         return Err((409, TIMING_CONFLICT.to_string()));
     }
     Ok(())
+}
+
+fn check_expected_timing_in_transaction(
+    conn: &Connection,
+    document: &Value,
+    expected: &Value,
+) -> Result<(), (u16, String)> {
+    let normalized = normalize_expected_timing(expected)?;
+    let stored = read_stored_values(conn).map_err(|error| (503, error))?;
+    check_effective_timing(document, &stored, &normalized)
 }
 
 /// Tests the effective schedule after applying all writes in this request. Callers hold the configuration gate.
@@ -4221,10 +4246,12 @@ pub(crate) struct Undone {
 /// plain path, which looked at the entry before it existed or before it was known, refuses a security setting here).
 /// An entry whose scope is not `global` is a conversation's (#218, `conversation::undo_entry`, the same rules for that
 /// conversation; `permit` is not asked, no conversation setting being a security setting). An undo never migrates.
-pub(crate) fn undo(
+/// `expected_timing` is the console's optional schedule guard, checked from the transaction's own store snapshot.
+pub(crate) fn undo_with_timing(
     context: &RuntimeContext,
     entry: i64,
     actor: &str,
+    expected_timing: Option<&Value>,
     permit: &dyn Fn(&Setting) -> Result<(), (u16, String)>,
 ) -> Result<Undone, (u16, String)> {
     // An undone setting has audit rows, which the seed skips, so an undo names no key to seed.
@@ -4243,14 +4270,21 @@ pub(crate) fn undo(
             .map_err(failed)?;
         let (scope, key, source, old_text, new_text) = row.ok_or((404, UNKNOWN_ENTRY_ERROR.to_string()))?;
         if scope != "global" {
+            if expected_timing.is_some() {
+                return Err((400, "expectedTiming requires a schedule time".to_string()));
+            }
             return conversation::undo_entry(conn, context, document, entry, (scope, key, source, old_text, new_text), actor)
                 .map(|undone| (undone, false));
+        }
+        let candidate = find(&key);
+        if expected_timing.is_some() && !candidate.is_some_and(|setting| super::checks_schedule(setting.key)) {
+            return Err((400, "expectedTiming requires a schedule time".to_string()));
         }
         let raw_old = old_text
             .as_deref()
             .and_then(|text| serde_json::from_str::<Value>(text).ok());
         if key == HARNESS_API_BASE_URL.key {
-            if let Some(setting) = find(&key) {
+            if let Some(setting) = candidate {
                 permit(setting)?;
             }
             let scrubbed_hashes =
@@ -4274,9 +4308,12 @@ pub(crate) fn undo(
                 return Err((400, "setting text contains a credential".to_string()));
             }
         }
-        let setting = find(&key)
+        let setting = candidate
             .filter(|setting| !setting.secret && scope == "global" && source != "migration")
             .ok_or((409, NOT_UNDOABLE_ERROR.to_string()))?;
+        if let Some(expected) = expected_timing {
+            check_expected_timing_in_transaction(conn, document, expected)?;
+        }
         permit(setting)?;
         let later: i64 = conn
             .query_row(
@@ -4339,6 +4376,16 @@ pub(crate) fn undo(
         }
         Ok((Undone { key: setting.key, conversation: None, stored: restored }, false))
     })?.finish()
+}
+
+#[cfg(test)]
+pub(crate) fn undo(
+    context: &RuntimeContext,
+    entry: i64,
+    actor: &str,
+    permit: &dyn Fn(&Setting) -> Result<(), (u16, String)>,
+) -> Result<Undone, (u16, String)> {
+    undo_with_timing(context, entry, actor, None, permit)
 }
 
 /// Maximum number of settings audit entries returned at once.

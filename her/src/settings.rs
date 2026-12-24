@@ -162,12 +162,15 @@ pub(crate) use store::{
     scrub_restored_settings_db,
     secret_row_with_revision_checked, security_restore, snowluma_overrides, store_mark,
     store_path, store_schema_version,
-    stored_secrets, stored_setting_row, stored_setting_row_checked, undo, view,
+    stored_secrets, stored_setting_row, stored_setting_row_checked, undo_with_timing, view,
     apply_policy_changes, apply_policy_undo, policy_undo_changes, PolicyChange, PolicyReceipt,
     original_settings_config, scrub_config_endpoint, verify_archive_store, POLICY_BINDING,
     Applied, Change, InspectError, ModelEndpointSource, StoreInspection, WriteChecks,
     StoredEndpointOverride, CONVERSATION_ERROR, STORAGE_ERROR, STORE_SIDECARS, TIMING_CONFLICT, WAL_SWITCH_WAIT, REVISION_CONFLICT,
 };
+
+#[cfg(test)]
+pub(crate) use store::undo;
 
 /// #154: a request's `confirm` member: missing is false, a boolean is itself, anything else is 400.
 pub(crate) fn confirm_field(body: &Value) -> Result<bool, (u16, String)> {
