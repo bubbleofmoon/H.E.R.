@@ -1,9 +1,15 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
+import { markSessionChanged } from '../api/client';
 import { ConfirmModal, ToastHost } from '../components/Primitives';
 import { ConsoleProvider } from '../stores/consoleStore';
 import { SystemPage } from './SystemPage';
-import { beginScheduleWrite, finishScheduleWrite, hasActiveScheduleWrites } from '../api/system';
+import {
+  beginScheduleWrite,
+  finishScheduleWrite,
+  getSharedScheduleState,
+  hasActiveScheduleWrites,
+} from '../api/system';
 
 const DIGEST = 'memory.digest.time';
 const BACKUP = 'backup.time';
@@ -130,6 +136,28 @@ it('reads back a lost response without replaying and disables save when verified
   expect(posts).toEqual([{ time: '05:00', expectedTiming: INITIAL }]);
 });
 
+it('clears a stale shared timing read after the final backup refresh', async () => {
+  const { timing } = await mount();
+  const baseFetch = vi.mocked(fetch).getMockImplementation();
+  expect(baseFetch).toBeDefined();
+  let failSettings = true;
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+    if (String(input) === '/api/settings' && failSettings) {
+      failSettings = false;
+      throw new TypeError('settings unavailable');
+    }
+    return baseFetch!(input, init);
+  }));
+
+  editTime();
+  await clickSave();
+  await screen.findByText(/已保存备份策略设置/);
+
+  expect(failSettings).toBe(false);
+  expect(timing[BACKUP]).toBe('05:00');
+  expect(getSharedScheduleState().stale).toBe(false);
+});
+
 it('keeps later typing across a partial commit, including an edit made while saving', async () => {
   const { posts, write, backup, timing } = await mount();
   let reply!: () => void;
@@ -220,6 +248,53 @@ it('requires an explicit choice to drop an unverifiable time while preserving po
   await clickSave();
   await screen.findByText(/已保存备份策略设置/);
   expect(posts.slice(1)).toEqual([{ keepDays: 8 }]);
+});
+
+it('keeps a timing refresh warning out of a newer session', async () => {
+  const { posts, timing } = await mount();
+  editTime();
+  const baseFetch = vi.mocked(fetch).getMockImplementation();
+  expect(baseFetch).toBeDefined();
+
+  let incomplete = true;
+  let holdSettings = false;
+  let releaseSettings!: () => void;
+  let settingsStarted!: () => void;
+  const settingsGate = new Promise<void>(resolve => { releaseSettings = resolve; });
+  const started = new Promise<void>(resolve => { settingsStarted = resolve; });
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+    if (String(input) === '/api/settings') {
+      if (holdSettings) {
+        settingsStarted();
+        await settingsGate;
+      }
+      if (incomplete) {
+        return Response.json({
+          ok: true,
+          settings: Object.entries(timing)
+            .filter(([key]) => key !== DIGEST)
+            .map(([key, value]) => ({ key, value, scope: 'global', default: value })),
+        });
+      }
+    }
+    return baseFetch!(input, init);
+  }));
+
+  const refreshButton = () => screen.getByRole('button', { name: '刷新' });
+  fireEvent.click(refreshButton());
+  await waitFor(() => expect(timeInput()).toBeDisabled());
+
+  incomplete = false;
+  holdSettings = true;
+  await clickSave();
+  await started;
+  await waitFor(() => expect(refreshButton()).toBeDisabled());
+  markSessionChanged();
+  releaseSettings();
+  await waitFor(() => expect(refreshButton()).toBeEnabled());
+
+  expect(posts).toEqual([]);
+  expect(screen.queryByText('请核对刷新后的日程时间再保存')).toBeNull();
 });
 
 it('guards unsaved backup policy on a tab switch', async () => {

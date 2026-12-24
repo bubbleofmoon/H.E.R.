@@ -180,6 +180,8 @@ export async function verifySharedEditors(page, peer, api) {
   [body, res] = await post(peer, () => peerConfirm.click());
   assert.deepEqual(body, { settings: { [DIGEST]: '07:14' }, expectedTiming: latest });
   assert.equal(res.status(), 200);
+  await peerConfirm.waitFor({ state: 'hidden' });
+  await peer.getByRole('button', { name: '保存', exact: true }).waitFor({ state: 'hidden' });
 
   latest = triple(await load());
   assert.deepEqual(latest, { ...base, [DIGEST]: '07:14', [BACKUP]: '06:15' });

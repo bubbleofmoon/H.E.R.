@@ -120,7 +120,7 @@ it('groups times hidden by registry filtering', async () => {
   expect(requests).toEqual([{ path: BATCH, body: { settings, expectedTiming: INITIAL } }]);
 });
 
-it('saves the drawer before a page draft and requires review of the changed time', async () => {
+it('saves the drawer before a page draft and keeps the page draft', async () => {
   const { requests, saved } = await fixture();
   edit({ [DIGEST]: '02:18' });
   fireEvent.click(within(card(BACKUP)!).getByRole('button', { name: /详情抽屉/ }));
@@ -317,6 +317,38 @@ it('keeps a newer edit and serializes writes when the drawer and page compete', 
   expect(field(DIGEST)).toHaveValue('02:19');
   expect(drawer.querySelector('input')).toHaveValue('06:10');
   expect(saved).toMatchObject({ ...INITIAL, [DIGEST]: '02:18' });
+});
+
+it('advances the drawer baseline after a commit that preserves a later edit', async () => {
+  const { requests, saved, write } = await fixture();
+  let reply!: () => void;
+  const pending = new Promise<void>(resolve => { reply = resolve; });
+  write.mockImplementationOnce(async settings => {
+    await pending;
+    Object.assign(saved, settings);
+    return Response.json(receipt(settings));
+  });
+  fireEvent.click(within(card(DIGEST)!).getByRole('button', { name: /详情抽屉/ }));
+  const drawer = await screen.findByRole('complementary');
+  const input = drawer.querySelector('input')!;
+  fireEvent.change(input, { target: { value: '02:17' } });
+  save();
+  await waitFor(() => expect(requests).toHaveLength(1));
+  fireEvent.change(input, { target: { value: '02:18' } });
+  reply();
+  await waitFor(() => expect(drawer).toHaveAttribute('aria-busy', 'false'));
+  expect(saved[DIGEST]).toBe('02:17');
+
+  save();
+  await waitFor(() => expect(requests).toHaveLength(2));
+  expect(screen.queryByRole('button', { name: '确认并保存' })).toBeNull();
+  expect(requests[1]).toEqual({
+    path: BATCH,
+    body: {
+      settings: { [DIGEST]: '02:18' },
+      expectedTiming: { ...INITIAL, [DIGEST]: '02:17' },
+    },
+  });
 });
 
 it.each(['settings', 'memory', 'drawer'] as const)('resets just the selected setting in %s', async surface => {

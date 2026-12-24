@@ -170,6 +170,34 @@ it('reads back an interrupted response without replaying a write', async () => {
   expect(screen.getByLabelText(DIGEST)).toHaveValue('02:17');
 });
 
+it('keeps the original timing baseline after a lost response with a later draft edit', async () => {
+  const { saved, write, requests } = await fixture();
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  write.mockImplementationOnce(async settings => {
+    await pending;
+    Object.assign(saved, settings, { [BACKUP]: '08:00' });
+    throw new Error('interrupted');
+  });
+  edit({ [DIGEST]: '02:17' });
+  save();
+  await waitFor(() => expect(write).toHaveBeenCalledOnce());
+  edit({ [DIGEST]: '02:18' });
+  await act(async () => finish());
+  await screen.findByText(/结果未确认/);
+  await waitFor(() => expect(hasActiveScheduleWrites()).toBe(false));
+
+  write.mockResolvedValueOnce(conflict());
+  save();
+  const review = await screen.findByText(/日程时间冲突。原值/);
+  expect(review).toHaveTextContent('08:00');
+  expect(requests).toHaveLength(2);
+  expect(requests[1].body).toEqual({
+    settings: { [DIGEST]: '02:18' },
+    expectedTiming: INITIAL,
+  });
+});
+
 it('retires a lost timing draft after verified readback before an external revert', async () => {
   const { saved, write, requests, failReads, enableReads } = await fixture();
   write.mockImplementationOnce(async settings => {

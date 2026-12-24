@@ -532,7 +532,6 @@ export const SchedulePage: React.FC = () => {
           : [];
         if (matched.length) {
           settledTiming.push(...matched);
-          if (current) setTimingBase(current);
         }
       }
       if (saved.length || settledTiming.length) {

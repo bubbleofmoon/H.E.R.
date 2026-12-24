@@ -151,6 +151,7 @@ export const InspectorDrawer: React.FC = () => {
           const result = await publishTiming(changes, expected);
           if (result.state === 'superseded') return;
           if (session !== getSessionRevision()) return;
+          if (result.state === 'committed') timingBase.current = { ...expected, ...changes };
           if (result.state !== 'busy') await refreshLiveData();
           if (session !== getSessionRevision()) return;
           const notice = timingNotice(result);

@@ -143,6 +143,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
   const handleSaveBackupSettings = async () => {
     if (busy || hasActiveBackupSaves() || !settingsReady || !hasDirtyFields) return;
     const payload: Parameters<typeof saveBackupSettings>[0] = {};
+    const session = getSessionRevision();
 
     const submittedGens: Partial<Record<keyof BackupSettingsDirtyPatch, number>> = {};
 
@@ -162,6 +163,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
     if (backupDirty.time !== undefined) {
       if (!currentTiming) {
         await onRefreshAll();
+        if (session !== getSessionRevision()) return;
         pushToast('请核对刷新后的日程时间再保存', 'warn');
         return;
       }
@@ -179,7 +181,6 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
     const requestedTime = backupDirty.time?.resolved;
     const generation = getSettingsWriteGen();
     const versions = { ...backupFieldGenRef.current };
-    const session = getSessionRevision();
     const submit = async () => {
       if (!mountedRef.current || session !== getSessionRevision()) return;
       if (hasActiveBackupSaves() || (hasTimeChange && hasActiveScheduleWrites())) {
@@ -201,6 +202,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
       setBusy(true);
       let message: string;
       let success = false;
+      let scheduleReleased = false;
       const clearSubmitted = (onlyTime: boolean) => {
         setBackupDirty(prev => {
           const next = { ...prev };
@@ -264,6 +266,8 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
           bumpSettingsWriteGen();
           await refreshSharedScheduleSettings();
           if (session !== getSessionRevision()) return;
+          finishScheduleWrite();
+          scheduleReleased = true;
         }
         // A missing response can mean a successful commit. Reconcile by reading, never replay here.
         savingBackupRef.current = false;
@@ -271,7 +275,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
         if (session === getSessionRevision()) pushToast(message, success ? 'success' : 'warn');
       } finally {
         savingBackupRef.current = false;
-        if (hasTimeChange) finishScheduleWrite();
+        if (hasTimeChange && !scheduleReleased) finishScheduleWrite();
         if (mountedRef.current) setBusy(false);
       }
     };

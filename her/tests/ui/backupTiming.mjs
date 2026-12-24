@@ -55,6 +55,11 @@ export async function verifyBackupRace(page, peer, api) {
   const [advanced] = await Promise.all([backupPost(), saveButton.click()]);
   assert.equal(advanced.status(), 200);
   assert.deepEqual(advanced.request().postDataJSON(), { time: '11:20', expectedTiming: timing('09:12', '08:13') });
+  await page.waitForFunction(() => {
+    const button = [...document.querySelectorAll('button')]
+      .find(candidate => candidate.textContent?.trim() === '保存备份设置');
+    return button instanceof HTMLButtonElement && button.disabled;
+  });
 
   const [stale] = await Promise.all([post(peer, '/api/settings/schedule'), peer.keyboard.press('Control+s')]);
   assert.equal(stale.status(), 409);
