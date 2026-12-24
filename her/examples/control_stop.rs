@@ -6,6 +6,8 @@ mod evidence;
 mod logical;
 #[path = "control_stop/pilot.rs"]
 mod pilot;
+#[path = "control_stop/visual.rs"]
+pub mod visual;
 #[cfg(windows)]
 #[path = "control_stop/windows.rs"]
 mod windows;
