@@ -571,6 +571,34 @@ fn conversation_settings_undo_and_history_are_kept_per_conversation() {
 }
 
 #[test]
+fn conversation_undo_refuses_expected_timing_without_mutating() {
+    let (root, context) = settings_fixture("conversation undo timing guard");
+    admit_groups(&root, json!([101]));
+    let (status, body) = set_route(&context, OWNER_CHAT, json!("primary"));
+    assert_eq!(status, 200, "{body}");
+    let entry = history_page(&context, &format!("?conversation={OWNER_CHAT}")).0[0]["entry"].clone();
+    let before = audit_rows(&root);
+
+    let (status, body) = post(
+        &context,
+        "/api/settings/undo",
+        json!({
+            "entry": entry,
+            "expectedTiming": {"memory.digest.time":"03:00","backup.time":"04:00","memory.digest.checkMinute":21}
+        }),
+    );
+
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "expectedTiming requires a schedule time");
+    assert_eq!(conversation_entry(&context, OWNER_CHAT).unwrap()["settings"][ROUTE]["stored"], "primary");
+    assert_eq!(audit_rows(&root), before);
+
+    let (status, body) = post(&context, "/api/settings/undo", json!({"entry": entry}));
+    assert_eq!(status, 200, "{body}");
+    assert!(stored_conversations(&root).is_empty());
+}
+
+#[test]
 fn conversation_settings_change_cut_off_before_its_audit_row_changes_nothing() {
     let (root, context) = settings_fixture("conversation settings cut off");
     let (status, body) = set_route(&context, OWNER_CHAT, json!("primary"));
