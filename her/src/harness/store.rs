@@ -412,6 +412,12 @@ fn open_write_with_wait(context: &RuntimeContext, wait: Duration) -> Result<Conn
     )
     .map_err(|_| STORAGE_ERROR)?;
     enable_wal(&conn, wait)?;
+    #[cfg(test)]
+    AFTER_WAL_BEFORE_SCHEMA.with(|hook| {
+        if let Some(run) = hook.take() {
+            run();
+        }
+    });
     conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
         .map_err(|_| STORAGE_ERROR)?;
     let tx = conn
@@ -503,6 +509,8 @@ fn open_read_only_if_migrated_with_wait(
 
 #[cfg(test)]
 std::thread_local! {
+    static AFTER_WAL_BEFORE_SCHEMA: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     static AFTER_EMPTY_VERSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     pub(crate) static INSPECT_BUSY_TIMEOUT_OBSERVER: std::cell::RefCell<Option<Box<dyn FnMut(i64)>>> =
@@ -3412,6 +3420,92 @@ mod tests {
         assert!(conn.is_readonly(rusqlite::MAIN_DB).unwrap());
         assert!(conn.is_autocommit());
         drop(writer);
+    }
+
+    #[test]
+    fn cold_start_writer_and_reader_share_one_schema_snapshot() {
+        let root = runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-cold-concurrent-")),
+            &json!({"consoleToken":"fixture-console"}),
+            &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let writer_context = context.clone();
+        let (wal_ready_tx, wal_ready_rx) = std::sync::mpsc::channel();
+        let (reader_paused_tx, reader_paused_rx) = std::sync::mpsc::channel();
+        let (writer_done_tx, writer_done_rx) = std::sync::mpsc::channel();
+        let reader_paused_seen =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_saw_reader = reader_paused_seen.clone();
+
+        let writer = std::thread::spawn(move || {
+            AFTER_WAL_BEFORE_SCHEMA.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let _ = wal_ready_tx.send(());
+                    writer_saw_reader.store(
+                        reader_paused_rx.recv().is_ok(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }));
+            });
+            let opened = open_write_connection(&writer_context);
+            let _ = writer_done_tx.send(());
+            opened
+        });
+        if wal_ready_rx.recv().is_err() {
+            let writer = writer.join();
+            match writer {
+                Ok(result) => panic!("writer returned before signaling WAL readiness: {result:?}"),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+
+        let reader_context = context.clone();
+        let reader_reached_writer = writer_done_seen.clone();
+        let reader = std::thread::spawn(move || {
+            AFTER_EMPTY_VERSION.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let _ = reader_paused_tx.send(());
+                    reader_reached_writer.store(
+                        writer_done_rx.recv().is_ok(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }));
+            });
+            Store::open_read_only(&reader_context, BUSY_WAIT)
+        });
+
+        let writer = writer.join();
+        let reader = reader.join();
+        let (writer, reader) = match (writer, reader) {
+            (Err(payload), _) => std::panic::resume_unwind(payload),
+            (_, Err(payload)) => std::panic::resume_unwind(payload),
+            (Ok(writer), Ok(reader)) => (writer, reader),
+        };
+        let writer_failure = writer.as_ref().err();
+        let reader_failure = reader.as_ref().err();
+        assert!(
+            writer_failure.is_none() && reader_failure.is_none(),
+            "concurrent cold-start open failed: writer={writer_failure:?}, reader={reader_failure:?}"
+        );
+        assert!(
+            reader_paused_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "reader did not pause after reading the empty schema version"
+        );
+        assert!(
+            writer_done_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "writer did not finish its schema commit before the reader resumed"
+        );
+        let writer = writer.expect("writer succeeded after its result was checked");
+        let reader = reader.expect("reader succeeded after its result was checked");
+        assert!(reader.is_none());
+        drop(writer);
+
+        let conn = open_read_only_if_migrated(&context).unwrap().unwrap();
+        assert!(conn.is_readonly(rusqlite::MAIN_DB).unwrap());
+        assert!(conn.is_autocommit());
+        drop(conn);
     }
 
     #[test]
