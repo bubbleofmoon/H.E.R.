@@ -1349,6 +1349,10 @@ fn assert_face_reply_parts(rig: &Rig, expected: Vec<String>) {
 
 /// The newest audit entry's id (the console lists newest first).
 fn latest_audit_id(rig: &Rig, path: &str) -> Value {
+    latest_audit_entry(rig, path)["id"].clone()
+}
+
+fn latest_audit_entry(rig: &Rig, path: &str) -> Value {
     let (status, recent) = rig.console("GET", "/api/audit/recent?limit=20", None);
     assert_eq!(status, 200, "{recent}");
     recent["entries"]
@@ -1356,8 +1360,40 @@ fn latest_audit_id(rig: &Rig, path: &str) -> Value {
         .unwrap()
         .iter()
         .find(|e| e["path"] == path)
-        .unwrap_or_else(|| panic!("no audit entry for {path}: {recent}"))["id"]
+        .unwrap_or_else(|| panic!("no audit entry for {path}: {recent}"))
         .clone()
+}
+
+fn conversation_ledger_reset_count(rig: &Rig, key: &str) -> Result<usize, rusqlite::Error> {
+    let db = rusqlite::Connection::open_with_flags(
+        rig.root.join("data/conversations.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    db.busy_timeout(Duration::from_millis(250))?;
+    db.query_row(
+        "SELECT COUNT(*) FROM turn_ledger_resets WHERE key=?1 OR key='*' OR key='*policy'",
+        [key],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count as usize)
+}
+
+fn wait_for_ledger_reset(rig: &Rig, key: &str, before: usize, context: &str) {
+    assert!(
+        wait_for(LONG, || match conversation_ledger_reset_count(rig, key) {
+            Ok(count) => count > before,
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                false
+            }
+            Err(error) => panic!("reading the revocation reset failed: {error}"),
+        }),
+        "{context} did not commit a conversation ledger reset"
+    );
 }
 
 fn no_prompt_contains(rig: &Rig, marker: &str) -> bool {
@@ -1388,6 +1424,28 @@ fn queue_behind_slow_turn(rig: &Rig, text: &str) {
     );
 }
 
+fn finish_revocation_or_wait_for_retry(rig: &Rig, status: u16, reply: &Value) -> bool {
+    match status {
+        200 => true,
+        500 => {
+            let error = reply["error"].as_str().unwrap_or_default();
+            assert!(
+                error.contains("立即撤销未完成"),
+                "expected a saved configuration with pending revocation, got {reply}"
+            );
+            assert!(
+                wait_for(LONG, || {
+                    let pending = rig.data_json("access-revocations-pending.json");
+                    pending["pending"].as_array().is_some_and(Vec::is_empty)
+                }),
+                "background maintenance did not drain the pending revocation"
+            );
+            false
+        }
+        _ => panic!("access change returned unexpected status {status}: {reply}"),
+    }
+}
+
 #[test]
 fn ticket24_chat_revoke_and_undo_drop_the_queued_job_and_the_late_reply() {
     let mut rig = Rig::new("t24-chat-revoke-undo", Seed::default());
@@ -1396,19 +1454,46 @@ fn ticket24_chat_revoke_and_undo_drop_the_queued_job_and_the_late_reply() {
     rig.wait_texts(GROUP_KEY, 1);
     rig.wait_prompts(1);
     queue_behind_slow_turn(&rig, "queued-under-old-authority");
+    let revoke_resets_before = conversation_ledger_reset_count(&rig, GROUP_KEY).unwrap();
+    let ledger = rusqlite::Connection::open(rig.root.join("data/conversations.db")).unwrap();
+    ledger.busy_timeout(Duration::from_secs(5)).unwrap();
+    ledger.execute_batch("BEGIN IMMEDIATE").unwrap();
     let (status, reply) = rig.console(
         "POST",
         "/api/whitelist",
         Some(&json!({"allow": {"groups": []}, "confirm": true})),
     );
-    assert_eq!(status, 200, "{reply}");
-    let id = latest_audit_id(&rig, "/api/whitelist");
+    ledger.execute_batch("ROLLBACK").unwrap();
+    drop(ledger);
+    let revoke_completed_synchronously = finish_revocation_or_wait_for_retry(&rig, status, &reply);
+    assert!(
+        !revoke_completed_synchronously,
+        "held ledger must defer revocation: {reply}"
+    );
+    wait_for_ledger_reset(
+        &rig,
+        GROUP_KEY,
+        revoke_resets_before,
+        "whitelist revocation",
+    );
+    assert_eq!(
+        rig.console("GET", "/api/whitelist", None).1["allow"]["groups"],
+        json!([]),
+        "the whitelist removal must be saved before undo"
+    );
+    let revoke_audit = latest_audit_entry(&rig, "/api/whitelist");
+    assert_eq!(revoke_audit["ok"], revoke_completed_synchronously);
+    let id = revoke_audit["id"].clone();
+    let undo_resets_before = conversation_ledger_reset_count(&rig, GROUP_KEY).unwrap();
     let (status, reply) = rig.console(
         "POST",
         "/api/audit/undo",
         Some(&json!({"id": id, "confirm": true})),
     );
-    assert_eq!(status, 200, "{reply}");
+    let undo_completed_synchronously = finish_revocation_or_wait_for_retry(&rig, status, &reply);
+    if !undo_completed_synchronously {
+        wait_for_ledger_reset(&rig, GROUP_KEY, undo_resets_before, "audit undo revocation");
+    }
     // `/api/whitelist` reloads and canonicalizes access lists as strings (`whitelist_shape_matches_js`).
     assert_eq!(
         rig.console("GET", "/api/whitelist", None).1["allow"]["groups"],
@@ -1436,7 +1521,7 @@ fn ticket24_chat_revoke_and_undo_drop_the_queued_job_and_the_late_reply() {
     );
     let entries = rig.console("GET", "/api/audit/recent?limit=20", None).1["entries"].clone();
     assert_eq!(entries[0]["path"], "/api/audit/undo");
-    assert_eq!(entries[0]["ok"], true);
+    assert_eq!(entries[0]["ok"], undo_completed_synchronously);
 }
 
 #[test]
