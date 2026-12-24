@@ -24,7 +24,7 @@ Vite, React, TypeScript and Tailwind CSS v4 SPA embedded into `her` via `her/bui
   - `npm --prefix her/tests/ui test -- --validate-catalogue`
   - `python scripts/check-repo.py`
   - `python scripts/scan-public.py --root .`
-- **Playwright E2E gate (`her/tests/ui`):** `quick.yml` `target=console_ui` runs the Playwright walk, WCAG 2.1 AA `@axe-core/playwright` scans, `faults.mjs` fault-injection/ergonomics checks, and Windows WebView2 CDP verification; see `docs/agents/rust-validation.md` ("Console UI evidence").
+- **Local Playwright E2E gate (`her/tests/ui`):** after the `her-ui` build, set `HER_REQUIRE_UI_DIST=1` and build `her-cli` (plus `her` on Windows) through the host slot with `--locked --features release-test-keys`. In a fresh worktree install the browser fixture with `npm --prefix her/tests/ui ci --offline --ignore-scripts`; on Linux install Chromium from `her/tests/ui`. Set `HER_TEST_CLI`, `HER_UI_COMMIT` and `HER_UI_OUTPUT` exactly as described in `docs/agents/rust-validation.md` ("Console UI evidence") and run `npm --prefix her/tests/ui test`. Linux Chromium and Windows WebView2 cover different suites; report only the platform actually run. Hosted workflows may run later but do not gate the change.
 
 ## Layout
 
