@@ -38,6 +38,7 @@ pub enum SocialError {
     NotFound(String),
     Conflict(String),
     Storage(String),
+    RetiredMode(String),
     Unavailable(String),
 }
 
@@ -49,7 +50,7 @@ impl SocialError {
             Self::Forbidden(_) => 403,
             Self::NotFound(_) => 404,
             Self::Conflict(_) => 409,
-            Self::Storage(_) => 500,
+            Self::Storage(_) | Self::RetiredMode(_) => 500,
             Self::Unavailable(_) => 503,
         }
     }
@@ -62,6 +63,7 @@ impl SocialError {
             | Self::NotFound(msg)
             | Self::Conflict(msg)
             | Self::Storage(msg)
+            | Self::RetiredMode(msg)
             | Self::Unavailable(msg) => msg,
         }
     }
@@ -74,6 +76,7 @@ impl SocialError {
             Self::NotFound(m) => Self::NotFound(format!("{m}{suffix}")),
             Self::Conflict(m) => Self::Conflict(format!("{m}{suffix}")),
             Self::Storage(m) => Self::Storage(format!("{m}{suffix}")),
+            Self::RetiredMode(m) => Self::RetiredMode(format!("{m}{suffix}")),
             Self::Unavailable(m) => Self::Unavailable(format!("{m}{suffix}")),
         }
     }
@@ -87,6 +90,7 @@ impl SocialError {
             | Self::NotFound(msg)
             | Self::Conflict(msg)
             | Self::Unavailable(msg)
+            | Self::RetiredMode(msg)
             | Self::Storage(msg) => msg,
         };
         (status, message)
@@ -898,7 +902,7 @@ impl Eq for ModeStamp {}
 
 fn validate_mode_text(raw: Option<&str>) -> Result<ModeStamp, SocialError> {
     let (mode, closed_agent_preset, revision) = stored_selection(raw)?;
-    let mode = mode.ok_or_else(|| SocialError::Storage(crate::mode::RETIRED_RESERVED_MESSAGE.to_string()))?;
+    let mode = mode.ok_or_else(|| SocialError::RetiredMode(crate::mode::RETIRED_RESERVED_MESSAGE.to_string()))?;
     Ok(ModeStamp { mode, closed_agent_preset, revision })
 }
 
@@ -966,18 +970,41 @@ pub(crate) fn mode_checked(context: &RuntimeContext) -> Result<Mode, SocialError
     Ok(mode_stamp(context)?.mode)
 }
 
+enum ExpectedSelection<'a> {
+    Active(Mode, &'a str),
+    Retired,
+}
+
+fn expected_selection(value: &Value) -> Result<ExpectedSelection<'_>, SocialError> {
+    let invalid = || SocialError::BadInput("原模式必须包含有效模式与预设，或明确指定修复已停用的模式".into());
+    let Some(fields) = value.as_object() else {
+        return Err(invalid());
+    };
+    if fields.len() == 1 && matches!(fields.get("retired"), Some(Value::Bool(true))) {
+        return Ok(ExpectedSelection::Retired);
+    }
+    if fields.len() != 2 {
+        return Err(invalid());
+    }
+    let mode = fields.get("mode").and_then(Value::as_str).and_then(Mode::parse).ok_or_else(invalid)?;
+    let preset = fields.get("closedAgentPreset").and_then(Value::as_str).ok_or_else(invalid)?;
+    Ok(ExpectedSelection::Active(mode, preset))
+}
+
 pub(crate) fn set_mode(
     context: &RuntimeContext,
     raw_mode: &str,
     preset: Option<&Value>,
+    expected: Option<&Value>,
 ) -> Result<Value, SocialError> {
-    set_mode_with(context, raw_mode, preset, default_stopper().as_ref())
+    set_mode_with(context, raw_mode, preset, expected, default_stopper().as_ref())
 }
 
 pub(crate) fn set_mode_with(
     context: &RuntimeContext,
     raw_mode: &str,
     preset: Option<&Value>,
+    expected: Option<&Value>,
     stopper: &dyn SessionStopper,
 ) -> Result<Value, SocialError> {
     if crate::mode::is_retired_reserved(raw_mode) {
@@ -992,22 +1019,35 @@ pub(crate) fn set_mode_with(
                 .to_string(),
         ));
     };
+    let expected = expected.map(expected_selection).transpose()?;
+    if preset.is_some() && matches!(expected, Some(ExpectedSelection::Retired)) {
+        return Err(SocialError::BadInput("修复时不能同时修改预设".into()));
+    }
     let _restore_gate =
         crate::restore::writer_gate_shared(context).map_err(SocialError::Unavailable)?;
     let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
-    set_mode_isolated_locked(context, mode, preset, stopper)
+    set_mode_isolated_locked(context, mode, preset, expected, stopper)
 }
 
 fn set_mode_isolated_locked(
     context: &RuntimeContext,
     mode: Mode,
     preset: Option<&Value>,
+    expected: Option<ExpectedSelection<'_>>,
     stopper: &dyn SessionStopper,
 ) -> Result<Value, SocialError> {
     let existing = context
         .read_optional_text(RuntimeArea::Data, "mode.json")
         .map_err(|_| SocialError::Unavailable("runtime mode is unavailable".to_string()))?;
     let (existing_mode, existing_preset, mut revision) = stored_selection(existing.as_deref())?;
+    // The interaction lock serializes mode writers. Compare the stored preset even
+    // while inactive, before rotating tokens, retiring sessions or pausing reminders.
+    if expected.is_some_and(|prior| match prior {
+        ExpectedSelection::Active(original, preset) => existing_mode != Some(original) || existing_preset != preset,
+        ExpectedSelection::Retired => existing_mode.is_some(),
+    }) {
+        return Err(SocialError::Conflict("运行模式或预设已变更，请刷新后重试".into()));
+    }
     let preset_str = match preset {
         Some(v) => match v {
             Value::Null => String::new(),
@@ -1023,16 +1063,20 @@ fn set_mode_isolated_locked(
     if changed {
         revision = crate::turn_ledger::mint_id("mode-");
     }
+    let next = json!({
+        "mode": mode,
+        "closedAgentPreset": preset_str,
+        "revision": revision,
+    });
+    let contents = serde_json::to_vec_pretty(&next)
+        .map_err(|e| SocialError::Storage(format!("序列化失败：{e}")))?;
     let cfg = context
         .load_config()
         .map_err(|e| SocialError::Unavailable(e.to_string()))?;
-    let config_gate = if changed {
-        acquire_config_gate(context)?
-    } else {
-        None
-    };
+    // An inactive preset edit also publishes mode.json and must recheck authority.
+    let config_gate = acquire_gate(context)?;
     let affinity_sync = if changed {
-        let sync = crate::config_tx::AffinityScopeSync::prepare_for_modes(
+        crate::config_tx::AffinityScopeSync::prepare_for_modes(
             context,
             &cfg,
             existing_mode.unwrap_or(Mode::Mimic),
@@ -1041,82 +1085,63 @@ fn set_mode_isolated_locked(
             &cfg,
             &[],
         )
-        .map_err(SocialError::Unavailable)?;
-        if let Some(sync) = &sync {
-            sync.mark_revoking_before_publish()
-                .map_err(SocialError::Unavailable)?;
-        }
-        sync
+        .map_err(SocialError::Unavailable)?
     } else {
         None
     };
     let mut retired = BTreeMap::new();
-    let pre_publish: Result<(), SocialError> = if changed {
-        (|| {
-            let state = ConversationState::for_runtime(context);
-            let rotate = |doc: &mut SocialDocument| {
-                let sessions = sessions_for(context, doc).map_err(|error| (503, error))?;
-                doc.rotate_all_tokens();
-                Ok(sessions)
-            };
-            retired = match config_gate.as_ref() {
-                Some(gate) => state.update_document_locked(gate, rotate),
-                None => state.update_document(rotate),
-            }
+    let social_bytes = if changed {
+        let mut doc = read_console_document(context)
+            .and_then(SocialDocument::from_value)
             .map_err(SocialError::from_http)?;
-            let journal =
-                crate::inbound::Journal::open(context).map_err(SocialError::Unavailable)?;
-            let keys: Vec<String> = journal
-                .replayable()
-                .map_err(SocialError::Unavailable)?
-                .into_iter()
-                .map(|e| e.event_key)
-                .collect();
-            journal
-                .mark_handled(&keys, now_ms())
-                .map_err(SocialError::Unavailable)?;
-            Ok(())
-        })()
+        retired = sessions_for(context, &doc).map_err(SocialError::Unavailable)?;
+        doc.rotate_all_tokens();
+        Some(
+            crate::conversation_state::console_document_bytes(&doc.into_value())
+                .map_err(SocialError::Storage)?,
+        )
     } else {
+        None
+    };
+    // Never surrender transport authority between retiring the old generation
+    // and publishing its replacement. Contention must leave the inbox intact.
+    let authority = context.try_authority_gate().map_err(SocialError::Unavailable)?;
+    if let Some(sync) = &affinity_sync {
+        sync.mark_revoking_before_publish().map_err(SocialError::Unavailable)?;
+    }
+    let mut mode_published = false;
+    let mut write_mode = || {
+        authority.write_mode_once(&contents)
+            .map_err(|_| "runtime mode is unavailable".to_string())?;
+        mode_published = true;
         Ok(())
     };
-    if let Err(err) = pre_publish {
-        if let Some(sync) = &affinity_sync {
-            if let Err(rb_err) = sync.rollback_revoking() {
-                return Err(err.with_suffix(&format!(" ({rb_err})")));
-            }
-        }
-        return Err(err);
-    }
-    let next = json!({
-        "mode": mode,
-        "closedAgentPreset": preset_str,
-        "revision": revision,
-    });
-    if context
-        .write_atomic(
-            RuntimeArea::Data,
-            "mode.json",
-            serde_json::to_string_pretty(&next)
-                .unwrap_or_default()
-                .as_bytes(),
-        )
-        .is_err()
-    {
-        let mut msg = "runtime mode is unavailable".to_string();
-        if let Some(sync) = &affinity_sync {
-            if let Err(rb_err) = sync.rollback_revoking() {
-                msg.push_str(&format!(" ({rb_err})"));
-            }
-        }
-        return Err(SocialError::Unavailable(msg));
-    }
+    let published = if let Some(bytes) = social_bytes {
+        crate::inbound::Journal::publish_mode_change(context, now_ms(), || {
+            authority.write_social_once(&config_gate, &bytes)?;
+            write_mode()
+        })
+    } else {
+        write_mode()
+    }.map_err(SocialError::Unavailable);
+    drop(authority);
+
+    // A late inbox commit error cannot undo a mode already visible to readers.
     if let Some(sync) = &affinity_sync {
-        sync.mark_readmitted_after_publish()
-            .map_err(SocialError::Unavailable)?;
+        let result = if mode_published {
+            sync.mark_readmitted_after_publish()
+        } else {
+            sync.rollback_revoking()
+        };
+        if let Err(sync_err) = result {
+            return Err(match published {
+                Err(err) => err.with_suffix(&format!(" ({sync_err})")),
+                Ok(()) => SocialError::Unavailable(sync_err),
+            });
+        }
     }
     drop(config_gate);
-    if changed {
+    if changed && mode_published {
         let schedule = crate::schedule::ScheduleStore::new(context);
         if !mode.supports_reminders() {
             if let Err(error) = schedule.pause_active_by_mode() {
@@ -1139,10 +1164,11 @@ fn set_mode_isolated_locked(
                 }
             }
         }
+        for (key, session) in retired {
+            let _ = stopper.stop_and_archive(context, &cfg, &key, &session);
+        }
     }
-    for (key, session) in retired {
-        let _ = stopper.stop_and_archive(context, &cfg, &key, &session);
-    }
+    published?;
     crate::safe_println!("[console] 选定运行环境的模式已设置为 {mode}");
     Ok(json!({
         "ok": true,
@@ -1155,21 +1181,90 @@ fn default_role_state() -> Value {
     json!({ "role": null, "mode": "active" })
 }
 
-pub(crate) fn role_state(context: &RuntimeContext) -> Result<Value, SocialError> {
-    let Some(text) = context
-        .read_optional_text(RuntimeArea::Data, "current-role.json")
-        .map_err(|_| SocialError::Unavailable("runtime role state is unavailable".to_string()))?
-    else {
+fn parse_role_state(text: Option<&str>) -> Result<Value, SocialError> {
+    let Some(text) = text else {
         return Ok(default_role_state());
     };
-    let state: Value = serde_json::from_str(&text)
-        .map_err(|_| SocialError::Unavailable("runtime role state is invalid".to_string()))?;
-    if !state.is_object() {
-        return Err(SocialError::Unavailable(
-            "runtime role state is invalid".to_string(),
-        ));
+    let invalid = || SocialError::Unavailable("runtime role state is invalid".to_string());
+    let state: Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    if !matches!(
+        state.get("mode").and_then(Value::as_str),
+        Some("active" | "silent")
+    ) || !matches!(state.get("role"), None | Some(Value::Null | Value::String(_)))
+    {
+        return Err(invalid());
     }
     Ok(state)
+}
+
+pub(crate) fn role_state(context: &RuntimeContext) -> Result<Value, SocialError> {
+    let text = context
+        .read_optional_text(RuntimeArea::Data, "current-role.json")
+        .map_err(|_| SocialError::Unavailable("runtime role state is unavailable".to_string()))?;
+    parse_role_state(text.as_deref())
+}
+
+fn role_state_once(context: &RuntimeContext) -> Result<Value, SocialError> {
+    let text = context
+        .read_optional_text_for_wait(
+            RuntimeArea::Data,
+            "current-role.json",
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        )
+        .map_err(|_| SocialError::Unavailable("runtime role state is unavailable".to_string()))?;
+    parse_role_state(text.as_deref())
+}
+
+pub(crate) fn set_role_mode(
+    context: &RuntimeContext,
+    mode: &str,
+    expected: Option<&str>,
+) -> Result<(), SocialError> {
+    let _gate = acquire_gate(context)?;
+    let state = role_state_once(context)?;
+    let current = state.get("mode").and_then(Value::as_str);
+    if expected.is_some_and(|prior| Some(prior) != current) {
+        return Err(SocialError::Conflict(
+            "静默状态已变更，请刷新后再操作".to_string(),
+        ));
+    }
+    let role = state.get("role").and_then(Value::as_str);
+    write_role_state(context, role, mode)
+}
+
+pub(crate) fn set_paused(
+    context: &RuntimeContext,
+    paused: bool,
+    expected: Option<bool>,
+) -> Result<(), SocialError> {
+    // Mode switches also reconcile reminders. Keep their outer lock through
+    // that work, but release the social writer before opening the schedule.
+    let _restore_gate = crate::restore::writer_gate_shared(context)
+        .map_err(SocialError::Unavailable)?;
+    let _interaction = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
+    ConversationState::for_runtime(context)
+        .update_document(|doc| {
+            let current = doc.verified_pause()?;
+            if expected.is_some_and(|prior| prior != current) {
+                return Err((409, "暂停状态已变更，请刷新后再操作".to_string()));
+            }
+            doc.set_paused(paused);
+            Ok(())
+        })
+        .map_err(SocialError::from_http)?;
+
+    let schedule = crate::schedule::ScheduleStore::new(context);
+    if paused {
+        schedule
+            .pause_active_by_mode()
+            .map_err(|e| SocialError::from_http((e.status(), e.message())))?;
+    } else if mode_checked(context)?.supports_reminders() {
+        schedule
+            .resume_mode_paused()
+            .map_err(|e| SocialError::from_http((e.status(), e.message())))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_role_state(
@@ -1180,9 +1275,7 @@ pub(crate) fn write_role_state(
     let value = json!({ "role": role, "mode": role_mode });
     let text = serde_json::to_string_pretty(&value)
         .map_err(|e| SocialError::Storage(format!("序列化失败：{e}")))?;
-    context
-        .write_atomic(RuntimeArea::Data, "current-role.json", text.as_bytes())
-        .map_err(SocialError::Storage)
+    context.write_role_once(text.as_bytes()).map_err(SocialError::Unavailable)
 }
 
 /// Silent mode blocks every non-owner send (`shouldBlockSilentReply`).
@@ -4261,6 +4354,82 @@ mod tests {
     }
 
     #[test]
+    fn participation_compares_only_the_current_target() {
+        let root = TestDir::new("participation-target");
+        let context = test_context(&root, json!({}));
+        write_role_state(&context, Some("alice"), "active").unwrap();
+        set_paused(&context, true, Some(false)).unwrap();
+        set_role_mode(&context, "silent", Some("active")).unwrap();
+        assert_eq!(
+            role_state(&context).unwrap(),
+            json!({"role": "alice", "mode": "silent"})
+        );
+        assert!(matches!(
+            set_role_mode(&context, "active", Some("active")),
+            Err(SocialError::Conflict(_))
+        ));
+        assert!(matches!(
+            set_paused(&context, true, Some(false)),
+            Err(SocialError::Conflict(_))
+        ));
+        set_paused(&context, false, Some(true)).unwrap();
+        assert_eq!(role_state(&context).unwrap()["mode"], "silent");
+    }
+
+    #[test]
+    fn pause_serializes_with_mode_until_reminder_maintenance_finishes() {
+        let root = TestDir::new("participation-schedule");
+        let context = test_context(&root, json!({}));
+        // The store skips locking entirely when the schedule file is absent.
+        std::fs::write(root.0.join("data/schedule.json"), r#"{"version":1,"items":[]}"#).unwrap();
+        let schedule = context.open_locked_file(RuntimeArea::Data, "locks/schedule.lock").unwrap();
+        std::thread::scope(|threads| {
+            let writer = threads.spawn(|| set_paused(&context, true, Some(false)));
+            let path = root.0.join("data/social-v2.json");
+            let published = loop {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+                    if doc["paused"] == true {
+                        break true;
+                    }
+                }
+                if writer.is_finished() {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            let locked = crate::closed_agent::try_lock(&context).unwrap().is_none();
+            drop(schedule);
+            writer.join().unwrap().unwrap();
+            assert!(published && locked, "another mode writer could overtake the paused flag");
+        });
+    }
+
+    #[test]
+    fn pause_takes_the_restore_writer_gate_before_the_interaction_lock() {
+        let root = TestDir::new("participation-restore-order");
+        let context = test_context(&root, json!({}));
+        std::fs::write(root.0.join("data/schedule.json"), r#"{"version":1,"items":[]}"#).unwrap();
+        let restore = context
+            .open_locked_file(RuntimeArea::Data, "locks/restore-writers.lock")
+            .unwrap();
+        let schedule = context
+            .open_locked_file(RuntimeArea::Data, "locks/schedule.lock")
+            .unwrap();
+        std::thread::scope(|threads| {
+            let writer = threads.spawn(|| set_paused(&context, true, Some(false)));
+            crate::restore::wait_until_writer_gate_contended(&[writer.thread().id()]);
+            assert!(
+                crate::closed_agent::try_lock(&context).unwrap().is_some(),
+                "set_paused held the interaction lock while waiting for restore writers"
+            );
+            drop(restore);
+            drop(schedule);
+            writer.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
     fn observation_cap_receipt_survives_an_unavailable_lease_probe() {
         let root = TestDir::new("observation-cap-lease-probe");
         let context = test_context(&root, json!({}));
@@ -4521,7 +4690,7 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
             let stopper = FakeStopper::new(true);
             for input in [old, canonical] {
-                let reply = set_mode_with(&context, input, Some(&json!("unused")), &*stopper).unwrap();
+                let reply = set_mode_with(&context, input, Some(&json!("unused")), None, &*stopper).unwrap();
                 assert_eq!(reply["mode"], canonical);
                 let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
                 assert_eq!(stored["mode"], canonical);
@@ -4551,19 +4720,19 @@ mod tests {
                 std::fs::write(&path, text).unwrap();
             }
             assert_eq!(mode_stamp(&context).unwrap(), before);
-            set_mode_with(&context, "mimic", None, &*stopper).unwrap();
+            set_mode_with(&context, "mimic", None, None, &*stopper).unwrap();
             assert_eq!(mode_stamp(&context).unwrap(), before);
             assert_eq!(token(&context, key).unwrap().as_deref(), Some(token_before.as_str()));
         }
         for invalid in [r#"{"mode":"mimic","revision":false}"#, r#"{"conversations":{"group:42":"reserved"}}"#] {
             std::fs::write(&path, invalid).unwrap();
-            assert!(set_mode_with(&context, "mimic", None, &*stopper).is_err());
+            assert!(set_mode_with(&context, "mimic", None, None, &*stopper).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
             assert_eq!(token(&context, key).unwrap().as_deref(), Some(token_before.as_str()));
         }
         std::fs::write(&path, r#"{"mode":"reserved"}"#).unwrap();
         assert!(mode_checked(&context).is_err());
-        set_mode_with(&context, "chatonly", None, &*stopper).unwrap();
+        set_mode_with(&context, "chatonly", None, None, &*stopper).unwrap();
         assert_eq!(mode_checked(&context).unwrap(), Mode::ChatOnly);
         assert_ne!(token(&context, key).unwrap().as_deref(), Some(token_before.as_str()));
     }
@@ -4594,6 +4763,129 @@ mod tests {
     }
 
     #[test]
+    fn mode_change_busy_transport_or_inbox_preserves_tokens_and_queued_input_until_retry() {
+        use crate::schedule::{Creator, ItemStatus, NewItem, PendingApprovalRequest, Repeat, ScheduleStore};
+
+        let root = TestDir::new("mode-authority-busy");
+        let context = test_context(&root, json!({"ownerQQ":7001,"allow":{"groups":[42],"private":[7001]}}));
+        let stopper = FakeStopper::new(true);
+        set_mode_with(&context, "mimic", None, None, &*stopper).unwrap();
+        let key = "group:42";
+        let original = ensure_or_rotate(&context, key, false).unwrap();
+        crate::harness::store::seed_session(&context, key, "mode-session", &original);
+        let store = ScheduleStore::new(&context);
+        let now = crate::parity_clock::now_ms();
+        let active = store
+            .create(
+                NewItem {
+                    creator: Creator::Her,
+                    conversation: "private:7001".into(),
+                    text: "喝水".into(),
+                    at: now + 60_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: key.into(),
+                    text: "待审批提醒".into(),
+                    at: now + 120_000,
+                    repeat: Repeat::Once,
+                    target_user_id: Some("1001".into()),
+                    target_name: Some("审批对象".into()),
+                }),
+                now,
+            )
+            .unwrap();
+        let admission = capture_admission(&context, key).unwrap();
+        let journal = crate::inbound::Journal::open(&context).unwrap();
+        let event = "group:42|message:1";
+        journal.record_received_with_admission_sync(event, key, "{}", now_ms(), Some(&admission)).unwrap();
+        let processing = "group:42|message:2";
+        journal.record_received_with_admission_sync(processing, key, "{}", now_ms(), Some(&admission)).unwrap();
+        journal.mark_processing(&[processing.to_string()], now_ms()).unwrap();
+        let backfilled = "group:42|message:3";
+        journal.record_backfilled(backfilled, key, "{}", now_ms(), now_ms()).unwrap();
+        drop(journal);
+
+        let inbox_db = root.0.join("data/inbound.db");
+        let state = |event_key: &str| -> (String, String) {
+            let conn = rusqlite::Connection::open(&inbox_db).unwrap();
+            conn.query_row(
+                "SELECT stage, origin FROM inbound_events WHERE event_key = ?1",
+                [event_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        let queued = || crate::inbound::Journal::open(&context).unwrap().replayable().unwrap();
+        assert_eq!(queued().len(), 1);
+
+        let side_effects = || {
+            (
+                stopper.recorded_stops().len(),
+                store.item(&active.id).unwrap().unwrap().status,
+                store.pending_approvals().unwrap().len(),
+            )
+        };
+        let assert_preserved = || {
+            assert_eq!(mode_checked(&context).unwrap(), Mode::Mimic);
+            assert_eq!(token(&context, key).unwrap().as_deref(), Some(original.as_str()));
+            assert_eq!(
+                live_sessions(&context).unwrap().get(key).map(String::as_str),
+                Some("mode-session")
+            );
+            let replayable = queued();
+            assert_eq!(replayable.len(), 1);
+            assert_eq!(replayable[0].event_key, event);
+            assert_eq!(state(event), ("received".to_string(), "live".to_string()));
+            assert_eq!(state(processing), ("processing".to_string(), "live".to_string()));
+            assert_eq!(state(backfilled), ("backfilled".to_string(), "backfill".to_string()));
+            assert_eq!(side_effects(), (0, ItemStatus::Active, 1));
+        };
+        let change = || set_mode_with(&context, "closed-agent", None, None, &*stopper);
+
+        let guard = context.authority_gate().unwrap();
+        let err = change().unwrap_err();
+        drop(guard);
+        assert_eq!(err.http_status(), 503);
+        assert_preserved();
+
+        let inbox = rusqlite::Connection::open(&inbox_db).unwrap();
+        let blocker = rusqlite::Transaction::new_unchecked(
+            &inbox,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .unwrap();
+        let err = change().unwrap_err();
+        assert_eq!(err.http_status(), 503);
+        assert_preserved();
+        blocker.commit().unwrap();
+        drop(inbox);
+
+        let err = crate::inbound::Journal::publish_mode_change(&context, now_ms(), || {
+            Err("synthetic social publish failed".to_string())
+        }).unwrap_err();
+        assert_eq!(err, "synthetic social publish failed");
+        assert_preserved();
+
+        change().unwrap();
+        assert_eq!(mode_checked(&context).unwrap(), Mode::ClosedAgent);
+        assert_ne!(token(&context, key).unwrap().as_deref(), Some(original.as_str()));
+        assert!(queued().is_empty());
+        assert_eq!(side_effects(), (1, ItemStatus::Paused, 0));
+        assert_eq!(stopper.recorded_stops(), [(key.to_owned(), "mode-session".to_owned())]);
+        assert_eq!(state(processing), ("processing".to_string(), "live".to_string()));
+        assert_eq!(state(backfilled), ("backfilled".to_string(), "backfill".to_string()));
+    }
+
+    #[test]
     fn mode_transitions_normalize_aliases_reject_invalid_files_and_retire_sessions_via_stopper() {
         let root = TestDir::new("mode");
         let cfg = json!({
@@ -4604,15 +4896,15 @@ mod tests {
         let tok = ensure_or_rotate(&context, "group:42", false).unwrap();
         crate::harness::store::seed_session(&context, "group:42", "mode-session", &tok);
 
-        let bad = set_mode_with(&context, "bogus", None, &*FakeStopper::new(true)).unwrap_err();
+        let bad = set_mode_with(&context, "bogus", None, None, &*FakeStopper::new(true)).unwrap_err();
         assert_eq!(bad.http_status(), 400);
 
         let stopper = FakeStopper::new(true);
-        let reply = set_mode_with(&context, "simulation", None, &*stopper).unwrap();
+        let reply = set_mode_with(&context, "simulation", None, None, &*stopper).unwrap();
         assert_eq!(reply["mode"], "mimic");
         assert_eq!(mode_checked(&context).unwrap(), Mode::Mimic);
 
-        let reply = set_mode_with(&context, "closed-agent", Some(&json!("p1")), &*stopper).unwrap();
+        let reply = set_mode_with(&context, "closed-agent", Some(&json!("p1")), None, &*stopper).unwrap();
         assert_eq!(reply["mode"], "closed-agent");
         assert!(reply.get("dshSynced").is_none());
         assert_eq!(
@@ -4684,10 +4976,10 @@ mod tests {
         store.set_item_paused(&owner_paused.id, true).unwrap();
 
         let stopper = FakeStopper::new(true);
-        set_mode_with(&context, "mimic", None, &*stopper).unwrap();
+        set_mode_with(&context, "mimic", None, None, &*stopper).unwrap();
         assert_eq!(store.item(&active.id).unwrap().unwrap().status, ItemStatus::Active);
         assert_eq!(store.item(&owner_paused.id).unwrap().unwrap().status, ItemStatus::Paused);
-        set_mode_with(&context, "chat", None, &*stopper).unwrap();
+        set_mode_with(&context, "chat", None, None, &*stopper).unwrap();
         assert_eq!(
             store.item(&active.id).unwrap().unwrap().status,
             ItemStatus::Paused,
@@ -4698,7 +4990,7 @@ mod tests {
             ItemStatus::Paused
         );
 
-        set_mode_with(&context, "reserved2", None, &*stopper).unwrap();
+        set_mode_with(&context, "reserved2", None, None, &*stopper).unwrap();
         assert_eq!(
             store.item(&active.id).unwrap().unwrap().status,
             ItemStatus::Active,
@@ -5086,7 +5378,7 @@ mod tests {
         drop(store);
 
         let stopper = FakeStopper::new(true);
-        set_mode_with(&context, "closed-agent", None, &*stopper).unwrap();
+        set_mode_with(&context, "closed-agent", None, None, &*stopper).unwrap();
 
         let store = crate::memory::open_store(&context, &cfg).unwrap();
         assert_eq!(
@@ -5096,7 +5388,7 @@ mod tests {
         );
         drop(store);
 
-        set_mode_with(&context, "reserved2", None, &*stopper).unwrap();
+        set_mode_with(&context, "reserved2", None, None, &*stopper).unwrap();
 
         let store = crate::memory::open_store(&context, &cfg).unwrap();
         let gen_after = store
@@ -5662,7 +5954,7 @@ mod tests {
         let root = TestDir::new("retired-reserved-mode");
         let context = test_context(&root, json!({}));
         std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-        let err = set_mode_with(&context, "reserved", None, &*FakeStopper::new(true)).unwrap_err();
+        let err = set_mode_with(&context, "reserved", None, None, &*FakeStopper::new(true)).unwrap_err();
         assert_eq!(err.http_status(), 400);
         assert!(
             err.message().contains("reserved") && err.message().contains("mimic") && err.message().contains("chatonly"),

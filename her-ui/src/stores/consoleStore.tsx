@@ -13,13 +13,13 @@ import {
   captureDesktopTokenFromUrl,
   clearDesktopBearer,
   fetchAuthStatus,
-  fetchConsoleStatus,
+  markSessionChanged,
+  getSessionRevision,
+  subscribeSession,
   fetchConversationStates,
-  fetchPendingItems,
   fetchQqLoginState,
   fetchReleaseStatus,
   fetchSettingsList,
-  getSessionRevision,
   isDesktopOrigin,
   isSettingWriteLocked,
   readDesktopBearer,
@@ -28,7 +28,12 @@ import {
   setUnauthorizedHandler,
   submitLogout,
 } from '../api/client';
-import { canonicalMode } from '../utils/participationMode';
+import { fetchSocialV2Activity } from '../api/config';
+import {
+  saveRoleMode, saveSocialV2Activity,
+  fetchPendingDetailed, fetchStatusDetail, sameSelection, saveMode, selectionOf, withoutExpiredQuestions,
+  type ModeSelection, type PendingQueue, type StatusDetail,
+} from '../api/run';
 import {
   InspectorTarget,
   LEGACY_REDIRECTS,
@@ -85,7 +90,19 @@ export interface DirtyEntry {
   onDiscard: () => void;
 }
 
-interface ConsoleContextValue {
+type SwitchValue = 'active' | 'silent' | boolean;
+
+interface Observation {
+  socialPaused: boolean | null;
+  statusDetail: StatusDetail | null;
+  statusPhase: 'loading' | 'ready' | 'stale' | 'unavailable';
+  statusAt: number | null;
+  retiredMode: boolean;
+}
+
+const initialObservation: Observation = { socialPaused: null, statusDetail: null, statusPhase: 'loading', statusAt: null, retiredMode: false };
+
+interface ConsoleContextValue extends Observation {
   page: PageId;
   activeTabs: Record<string, string>;
   setActiveTab: (pageId: string, tabId: string) => void;
@@ -99,6 +116,11 @@ interface ConsoleContextValue {
   authenticate: (submit: () => Promise<void>, destination: string) => Promise<void>;
   refreshAuthAndShell: () => Promise<void>;
   refreshLiveData: () => Promise<SettingItemView[] | null>;
+  modeSaving: boolean;
+  commitMode: (next: ModeSelection, expected: ModeSelection | 'retired') => Promise<boolean>;
+  roleMode: StatusDetail['roleMode'];
+  commitSwitch: (next: SwitchValue) => Promise<void>;
+  switchSaving: boolean;
   liveDisconnected: boolean;
   signOut: () => Promise<void>;
   theme: ThemeMode;
@@ -117,7 +139,13 @@ interface ConsoleContextValue {
   jumpToSetting: (key: string, openDrawer?: boolean) => void;
   runState: string;
   globalMode: string;
-  pendingCount: number;
+  queue: PendingQueue | null;
+  pendingLoading: boolean;
+  pendingCount: number | null;
+  refreshAfterDecision: () => Promise<void>;
+  decisionSaving: boolean;
+  settledDecisions: ReadonlySet<string>;
+  runScheduleDecision: (id: string, submit: () => Promise<unknown>) => Promise<boolean>;
   updateAvailable: string | null;
   qqLoginState: string;
   triggerQqLoginWindow: () => void;
@@ -219,9 +247,31 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [expiredNotice, setExpiredNotice] = useState<string | null>(null);
-  const [runState, setRunState] = useState('检查中');
-  const [globalMode, setGlobalMode] = useState('—');
-  const [pendingCount, setPendingCount] = useState(0);
+  const [observation, setObservation] = useState(initialObservation);
+  const { statusDetail, statusPhase, socialPaused } = observation;
+  const roleMode = statusPhase === 'ready' && (statusDetail?.roleMode === 'active' || statusDetail?.roleMode === 'silent')
+    ? statusDetail.roleMode : null;
+  const globalMode = statusDetail?.mode ?? '—';
+  const runState = statusPhase === 'loading' ? '检查中'
+    : statusPhase === 'unavailable' ? '状态不可用'
+    : statusPhase === 'stale' ? '状态已过期'
+    : socialPaused === true ? '已暂停'
+    : socialPaused === false ? '运行中' : '调度状态未知';
+  const [modeSaving, setModeSaving] = useState(false);
+  const [lastQueue, setQueue] = useState<PendingQueue | null | undefined>(undefined);
+  // A mode switch can retire the entire conversation while earlier polls are in flight.
+  const queue = modeSaving ? undefined : lastQueue;
+  const pendingSeq = useRef(0);
+  const pendingCount = queue?.sources.interactions && queue.sources.reminders ? queue.pending.length : null;
+  useEffect(() => {
+    if (!queue) return;
+    const next = Math.min(...queue.pending.map(item => item.kind === 'question' ? item.expiresAt! : Infinity));
+    if (!Number.isFinite(next)) return;
+    const timer = window.setTimeout(() => {
+      setQueue(current => current === queue ? withoutExpiredQuestions(queue) : current);
+    }, Math.max(0, next - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [queue]);
   const [updateAvailable, setUpdateAvailable] = useState<string | null>(null);
   const [qqLoginState, setQqLoginState] = useState('unknown');
   const [liveDisconnected, setLiveDisconnected] = useState(false);
@@ -423,6 +473,49 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setActiveTabs((prev) => ({ ...prev, [pageId]: tabId }));
   }, []);
 
+  const decisionInFlight = useRef(false);
+  const [decisionSaving, setDecisionSaving] = useState(false);
+  const [settledDecisions, setSettledDecisions] = useState<ReadonlySet<string>>(() => new Set());
+  const runScheduleDecision = useCallback(async (id: string, submit: () => Promise<unknown>) => {
+    if (decisionInFlight.current || signingOutRef.current) return false;
+    const session = getSessionRevision();
+    decisionInFlight.current = true;
+    setDecisionSaving(true);
+    try {
+      await submit();
+      if (session !== getSessionRevision() || signingOutRef.current) return false;
+      setSettledDecisions(previous => new Set(previous).add(id));
+      return true;
+    } finally {
+      if (session === getSessionRevision()) {
+        decisionInFlight.current = false;
+        setDecisionSaving(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => subscribeSession(() => {
+    decisionInFlight.current = false;
+    setDecisionSaving(false);
+    setSettledDecisions(new Set());
+    liveSeqRef.current++;
+    pendingSeq.current++;
+    setQueue(undefined);
+    setObservation(initialObservation);
+  }), []);
+
+  const refreshAfterDecision = useCallback(async () => {
+    const seq = ++pendingSeq.current;
+    setQueue(undefined);
+    // The decision is committed. Only the read can be retried.
+    const next = await fetchPendingDetailed().catch(() => null);
+    if (seq !== pendingSeq.current || signingOutRef.current) return;
+    setQueue(next && withoutExpiredQuestions(next));
+    if (!next?.sources.reminders || !next.sources.interactions) pushToast('审批已处理，待办未能完整刷新，请刷新总览。', 'warn');
+  }, [pushToast]);
+
+  const latestObservation = useRef<Promise<{ status: StatusDetail | undefined; paused: boolean | null } | undefined> | null>(null);
+
   useLayoutEffect(() => {
     return subscribeSettingsRead((rows, writing) => {
       if (!writing || signingOutRef.current) return;
@@ -439,35 +532,66 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (signingOutRef.current) return null;
     const session = getSessionRevision();
     const seq = ++liveSeqRef.current;
+    const queueRequest = ++pendingSeq.current;
     const generation = hasActiveScheduleWrites() ? null : getSettingsWriteGen();
     // A poll during publication cannot replace or invalidate its verified receipt.
     if (generation !== null) settingsRef.current = null;
     const qqEpoch = qqEventSeqRef.current;
+    const current = () => seq === liveSeqRef.current && !signingOutRef.current && session === getSessionRevision();
+    const statusRead = fetchStatusDetail();
+    const pendingRead = fetchPendingDetailed();
+    // Do not leave settled questions or stale mode controls usable while another source is slow.
+    const observe = async () => {
+      const [result] = await Promise.allSettled([statusRead]);
+      if (!current()) return;
+      const status = result.status === 'fulfilled' ? result.value : undefined;
+      const paused = typeof status?.socialV2Paused === 'boolean' ? status.socialV2Paused : null;
+      if (status) {
+        setObservation({ statusDetail: status, socialPaused: paused, statusPhase: 'ready', statusAt: Date.now(), retiredMode: false });
+      } else {
+        const error = result.status === 'rejected' ? result.reason : undefined;
+        if (error instanceof ApiRequestError && error.status === 401) return;
+        const retiredMode = error instanceof ApiRequestError && error.status === 500 &&
+          error.payload.ok === false && error.payload.retiredMode === true;
+        setObservation(previous => ({
+          ...previous, retiredMode, socialPaused: null, statusPhase: previous.statusDetail ? 'stale' : 'unavailable',
+        }));
+      }
+      if (paused !== null) return { status, paused };
+      const [activity] = await Promise.allSettled([fetchSocialV2Activity()]);
+      if (!current()) return;
+      if (activity.status === 'fulfilled' && activity.value?.ok !== false && typeof activity.value?.paused === 'boolean') {
+        const verified = activity.value.paused;
+        setObservation(previous => ({ ...previous, socialPaused: verified }));
+        return { status, paused: verified };
+      }
+      return { status, paused: null };
+    };
+    const observationRead = observe();
+    latestObservation.current = observationRead;
+    const publishPending = async () => {
+      const [result] = await Promise.allSettled([pendingRead]);
+      if (current() && queueRequest === pendingSeq.current) {
+        setQueue(result.status === 'fulfilled' ? withoutExpiredQuestions(result.value) : null);
+      }
+    };
+    const pendingUpdate = publishPending();
     const results = await Promise.allSettled([
-      fetchConsoleStatus(),
-      fetchPendingItems(),
-      fetchSettingsList(),
-      fetchConversationStates(),
-      fetchQqLoginState(),
-      fetchReleaseStatus(),
+      statusRead, pendingRead, fetchSettingsList(), fetchConversationStates(), fetchQqLoginState(), fetchReleaseStatus(),
     ]);
-    const [statusRes, pendingRes, settingsRes, statesRes, qqRes, releasesRes] = results;
-
-    if (seq !== liveSeqRef.current || signingOutRef.current || session !== getSessionRevision()) {
-      return null;
-    }
-
-    const hasUnauthorized = results.some(
-      (res) =>
-        res.status === 'rejected' &&
-        res.reason instanceof ApiRequestError &&
-        res.reason.status === 401,
-    );
-    const anyFulfilled = results.some((res) => res.status === 'fulfilled');
+    const [statusRes, , settingsRes, statesRes, qqRes, releasesRes] = results;
+    const [observed] = await Promise.all([observationRead, pendingUpdate]);
+    if (!current()) return null;
+    const hasUnauthorized = results.some(result => result.status === 'rejected' &&
+      result.reason instanceof ApiRequestError && result.reason.status === 401);
+    const anyFulfilled = typeof observed?.paused === 'boolean' || results.some(result => result.status === 'fulfilled');
 
     if (hasUnauthorized) {
       consecutiveLiveFailuresRef.current = 0;
       setLiveDisconnected(false);
+      setObservation(initialObservation);
+      setQueue(undefined);
+      return null;
     } else if (anyFulfilled) {
       consecutiveLiveFailuresRef.current = 0;
       setLiveDisconnected(false);
@@ -478,31 +602,13 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     }
 
-    let fallbackUpdate: string | null = null;
-    if (statusRes.status === 'fulfilled') {
-      const s = statusRes.value;
-      const stopped = s.socialV2Paused === true || s.stopped === true || s.paused === true;
-      setRunState(stopped ? '已暂停' : '运行中');
-      if (typeof s.mode === 'string' && s.mode) {
-        setGlobalMode(canonicalMode(s.mode));
-      }
-      if (typeof s.updateAvailable === 'string' && s.updateAvailable) {
-        fallbackUpdate = s.updateAvailable;
-      }
-    }
-
+    const fallbackUpdate = statusRes.status === 'fulfilled' && typeof statusRes.value.updateAvailable === 'string'
+      ? statusRes.value.updateAvailable || null : null;
     if (releasesRes.status === 'fulfilled') {
       const tag = releasesRes.value.available?.tag;
       setUpdateAvailable(typeof tag === 'string' && tag ? tag : fallbackUpdate);
     } else if (statusRes.status === 'fulfilled') {
       setUpdateAvailable(fallbackUpdate);
-    }
-
-    if (pendingRes.status === 'fulfilled') {
-      const items = Array.isArray(pendingRes.value.pending)
-        ? pendingRes.value.pending
-        : pendingRes.value.items;
-      setPendingCount(Array.isArray(items) ? items.length : 0);
     }
 
     let verifiedRows: SettingItemView[] | null = null;
@@ -563,14 +669,134 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return verifiedRows;
   }, []);
 
+  const readLiveData = useCallback(async () => {
+    const session = getSessionRevision();
+    void refreshLiveData();
+    // If another poll wins, verify the write against that newer read in this session.
+    while (!signingOutRef.current && session === getSessionRevision()) {
+      const request = latestObservation.current;
+      const accepted = await request;
+      if (request === latestObservation.current) return accepted;
+    }
+  }, [refreshLiveData]);
+  const modeInFlight = useRef(false);
+  const commitMode = useCallback(async (next: ModeSelection, expected: ModeSelection | 'retired') => {
+    if (modeInFlight.current || signingOutRef.current) return false;
+    const repair = expected === 'retired';
+    const matches = (actual: ModeSelection) => repair ? actual.mode === next.mode : sameSelection(actual, next);
+    const session = getSessionRevision();
+    const current = () => session === getSessionRevision() && !signingOutRef.current;
+    modeInFlight.current = true;
+    setModeSaving(true);
+    try {
+      let acknowledged = false;
+      let rejection: ApiRequestError | undefined;
+      try {
+        acknowledged = matches(await saveMode(next, expected));
+      } catch (error) {
+        // A lost reply may follow a successful commit. Verify by reading, never replaying.
+        if (error instanceof ApiRequestError && error.status >= 400 && error.status !== 408 && error.status < 500) {
+          rejection = error;
+        }
+      }
+      if (!current()) return false;
+      setQueue(undefined);
+      const observed = (await readLiveData())?.status;
+      if (!current()) return false;
+      if (rejection) {
+        const conflict = repair ? '修复条件已变更，请核对当前模式。' : '参与模式或预设已在别处变更，已保留草稿。';
+        pushToast(rejection.status === 409 ? conflict : rejection.message, 'danger');
+        return false;
+      }
+      if (!observed || !matches(selectionOf(observed))) {
+        const uncertain = repair ? '未确认修复结果，请刷新后检查。' : '未确认参与模式，已保留草稿。请先刷新检查。';
+        pushToast(acknowledged ? '模式已提交，当前状态未能核实。请刷新后检查。' : uncertain, 'warn');
+        return false;
+      }
+      pushToast(acknowledged ? '参与模式已保存。' : '已重新读取并确认参与模式。', 'success');
+      return true;
+    } finally {
+      if (session === getSessionRevision()) {
+        modeInFlight.current = false;
+        setModeSaving(false);
+      }
+    }
+  }, [pushToast, readLiveData]);
+
+  const switchInFlight = useRef(false);
+  const [switchSaving, setSwitchSaving] = useState(false);
+  useEffect(() => subscribeSession(() => {
+    modeInFlight.current = false;
+    setModeSaving(false);
+    switchInFlight.current = false;
+    setSwitchSaving(false);
+  }), []);
+  const commitSwitch = useCallback(async (next: SwitchValue) => {
+    if (switchInFlight.current || signingOutRef.current) return;
+    let write: () => Promise<unknown>;
+    if (typeof next === 'boolean') {
+      if (socialPaused === null || socialPaused === next) return;
+      write = () => saveSocialV2Activity(next, socialPaused);
+    } else {
+      if (roleMode === null || roleMode === next) return;
+      write = () => saveRoleMode(next, roleMode);
+    }
+    const session = getSessionRevision();
+    const current = () => session === getSessionRevision() && !signingOutRef.current;
+    switchInFlight.current = true;
+    setSwitchSaving(true);
+    try {
+      let failed = false;
+      let failure: unknown;
+      try {
+        await write();
+      } catch (error) {
+        failed = true;
+        failure = error;
+      }
+      if (!current()) return;
+      // Even a failed request can have committed the pause before reminder maintenance failed.
+      const observed = await readLiveData();
+      if (!current()) return;
+      const actual = typeof next === 'boolean' ? observed?.paused : observed?.status?.roleMode;
+      if (failure instanceof ApiRequestError && failure.status === 409) {
+        pushToast('状态已在别处变更，请核对后再操作。', 'danger');
+      } else if (actual !== next) {
+        pushToast('未能核实开关状态，请刷新后检查。', 'warn');
+      } else if (failed && failure instanceof ApiRequestError) {
+        pushToast(typeof next === 'boolean'
+          ? '暂停状态已核实，但操作报错。请检查提醒处理是否失败。'
+          : '操作报错，已重新读取并核实静默状态。', 'danger');
+      } else if (failed) {
+        pushToast('未收到确认，已重新读取并核实开关状态。', 'warn');
+      } else {
+        pushToast(typeof next === 'boolean'
+          ? next ? '已暂停二代仿真调度' : '已恢复二代仿真调度'
+          : next === 'silent' ? '已开启全局静默模式' : '已恢复全局活跃响应', 'success');
+      }
+    } finally {
+      if (session === getSessionRevision()) {
+        switchInFlight.current = false;
+        setSwitchSaving(false);
+      }
+    }
+  }, [socialPaused, roleMode, pushToast, readLiveData]);
+
   const cancelRefresh = useCallback(() => {
     authSeqRef.current++;
     liveSeqRef.current++;
+    pendingSeq.current++;
     settingsRef.current = null;
   }, []);
 
   const clearSession = useCallback(() => {
     hadTimingBaseline.current = false;
+    modeInFlight.current = false;
+    setModeSaving(false);
+    switchInFlight.current = false;
+    setSwitchSaving(false);
+    setObservation(initialObservation);
+    setQueue(undefined);
     settingsRef.current = null;
     setSettingJump(null);
     setConfirmRequest(null);
@@ -596,6 +822,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setAuthStatus(status);
       if (!status.authenticated) {
         liveSeqRef.current++;
+        setObservation(initialObservation);
+        pendingSeq.current++;
+        setQueue(undefined);
         settingsRef.current = null;
       }
       if (!status.passwordSet && !isDesktopOrigin()) {
@@ -653,6 +882,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setUnauthorizedHandler(() => {
       if (signingOutRef.current) return;
       cancelRefresh();
+      markSessionChanged();
       setAuthLoading(false);
       clearSession();
       const current = `${window.location.pathname}${window.location.search}`;
@@ -668,9 +898,11 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   useEffect(() => {
     if (!isAuthenticated || isAuthRoute) return undefined;
+    let polling = false;
     const timer = window.setInterval(() => {
-      if (!document.hidden && !signingOutRef.current) {
-        void refreshLiveData();
+      if (!polling && !document.hidden && !signingOutRef.current) {
+        polling = true;
+        void refreshLiveData().finally(() => { polling = false; });
       }
     }, 15_000);
     const onVisibility = () => {
@@ -964,6 +1196,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         );
         return;
       }
+      // The desktop bearer is discarded below even when logout could not reach
+      // the server. Fence delayed work and clear session-scoped listeners first.
+      markSessionChanged();
     } finally {
       signingOutRef.current = false;
     }
@@ -1121,6 +1356,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         authenticate,
         refreshAuthAndShell,
         refreshLiveData,
+        modeSaving,
+        commitMode,
+        roleMode, commitSwitch, switchSaving,
         liveDisconnected,
         signOut,
         theme,
@@ -1134,9 +1372,14 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setInspectorDirty,
         settingJump,
         jumpToSetting,
+        ...observation,
         runState,
         globalMode,
+        queue: queue ?? null,
+        pendingLoading: queue === undefined,
         pendingCount,
+        refreshAfterDecision,
+        decisionSaving, settledDecisions, runScheduleDecision,
         updateAvailable,
         qqLoginState,
         triggerQqLoginWindow,

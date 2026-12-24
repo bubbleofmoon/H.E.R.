@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { ApiRequestError, apiRequest, sessionRevisionNow, subscribeSession } from '../api/client';
+import { ApiRequestError, apiRequest, getSessionRevision, subscribeSession } from '../api/client';
 import { Button } from './Primitives';
 
 type Evidence = { seq: number; [key: string]: unknown };
@@ -105,8 +105,8 @@ function TimelineEvent({ event }: { event: Evidence }) {
 }
 
 function Timeline({ turnId, conversation }: Target) {
-  const [session] = useState(sessionRevisionNow);
-  const current = useSyncExternalStore(subscribeSession, sessionRevisionNow);
+  const [session] = useState(getSessionRevision);
+  const current = useSyncExternalStore(subscribeSession, getSessionRevision);
   const changed = session !== current;
   const [view, setView] = useState<Timeline | null>(null);
   const [request, setRequest] = useState<{ previous: Timeline | null }>({ previous: null });
@@ -119,12 +119,12 @@ function Timeline({ turnId, conversation }: Target) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let previous = request.previous;
     const read = async () => {
-      if (cancelled || sessionRevisionNow() !== session) return;
+      if (cancelled || getSessionRevision() !== session) return;
       try {
         for (;;) {
           const params = new URLSearchParams({ turnId, conversation, after: String(previous?.nextAfter ?? 0) });
           const body = await apiRequest<unknown>(`/api/inspector/turn?${params}`);
-          if (cancelled || sessionRevisionNow() !== session) return;
+          if (cancelled || getSessionRevision() !== session) return;
           const page = readTimeline(body, turnId, conversation, previous);
           previous = page.view;
           setView(page.view);
@@ -138,7 +138,7 @@ function Timeline({ turnId, conversation }: Target) {
           return;
         }
       } catch (reason) {
-        if (cancelled || sessionRevisionNow() !== session) return;
+        if (cancelled || getSessionRevision() !== session) return;
         setError(failure(reason));
         setReading(false);
       }

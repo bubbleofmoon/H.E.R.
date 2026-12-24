@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -10,19 +10,14 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import {
-  PendingItem,
-  StatusDetail,
   TokenSeriesResponse,
   TokenSummaryResponse,
   fetchInboundGaps,
-  fetchPendingDetailed,
-  fetchStatusDetail,
   fetchTokenSeries24h,
   fetchTokenSummary,
+  type PendingItem,
+  pendingIdentity,
   fetchTurns,
-  saveMode,
-  saveRoleMode,
-  saveSocialV2Activity,
 } from '../api/run';
 import { EmptyState, SkeletonLines } from '../components/ConsoleWidgets';
 import {
@@ -36,7 +31,9 @@ import {
   Switch,
   TextInput,
 } from '../components/Primitives';
+import { getSessionRevision, subscribeSession } from '../api/client';
 import { useConsole, usePageEditor } from '../stores/consoleStore';
+import { useModeEditor } from '../stores/useModeEditor';
 import { MODE_OPTIONS } from '../utils/participationMode';
 
 function formatCost(symbol: string | undefined, cost: number | undefined): string {
@@ -52,30 +49,71 @@ export const OverviewPage: React.FC = () => {
     conversations,
     pushToast,
     refreshLiveData,
+    setDirtyEntry,
+    statusDetail: status,
+    statusPhase,
+    roleMode, socialPaused, commitSwitch, switchSaving: busyAction,
+    statusAt,
+    runState,
+    queue,
+    pendingCount,
+    pendingLoading,
   } = useConsole();
 
   const [loading, setLoading] = useState(true);
-  const [lastUpdated, setLastUpdated] = useState<string>('—');
-  const [partialError, setPartialError] = useState<string | null>(null);
-  const [status, setStatus] = useState<StatusDetail | null>(null);
-  const [pending, setPending] = useState<PendingItem[]>([]);
+  const lastUpdated = statusAt === null ? '—' : new Date(statusAt).toLocaleTimeString('zh-CN', { hour12: false });
+  const [failed, setFailed] = useState<string[]>([]);
+  const pending = queue?.pending ?? [];
+  const missing = pendingLoading ? '' : !queue ? '待处理队列暂不可用'
+    : !queue.sources.interactions ? '管理员交互暂不可用'
+    : !queue.sources.reminders ? '提醒审批暂不可用' : '';
+  const errors = missing ? ['待处理队列', ...failed] : failed;
+  const countLabel = pendingLoading ? '读取中' : pendingCount === null ? '总数未知' : `${pendingCount} 项`;
   const [series24h, setSeries24h] = useState<TokenSeriesResponse | null>(null);
   const [tokenSummary, setTokenSummary] = useState<TokenSummaryResponse | null>(null);
   const [pausedTurnCount, setPausedTurnCount] = useState(0);
   const [unresolvedGapCount, setUnresolvedGapCount] = useState(0);
 
-  const [modeDraft, setModeDraft] = useState('mimic');
-  const [presetDraft, setPresetDraft] = useState('');
-  const [busyAction, setBusyAction] = useState(false);
-  const [customReplies, setCustomReplies] = useState<Record<string, string>>({});
-  usePageEditor(busyAction, React.useMemo(() => {
-    const changed = modeDraft !== (status?.mode ?? 'mimic') || presetDraft !== (status?.closedAgentPreset ?? '');
-    return changed || Object.values(customReplies).some(Boolean) ? { label: '总览中的未保存内容' } : null;
-  }, [modeDraft, presetDraft, status?.mode, status?.closedAgentPreset, customReplies]));
+  const {
+    mode: modeDraft, preset: presetDraft, draft, change, available: modeAvailable,
+    saving: savingMode, conflict, canSave, save, discard,
+  } = useModeEditor();
+  const [customReplies, setCustomReplies] = useState<Record<string, { text: string; expiresAt: number }>>({});
+  useEffect(() => subscribeSession(() => setCustomReplies({})), []);
+  const [checkedQueue, setCheckedQueue] = useState(queue);
+  if (checkedQueue !== queue) {
+    setCheckedQueue(queue);
+    // A missing source hides controls. Only a verified response can settle a draft.
+    if (queue?.sources.interactions) {
+      const current = new Set(queue.pending.map(pendingIdentity));
+      setCustomReplies(replies => Object.fromEntries(Object.entries(replies).filter(([key]) => current.has(key))));
+    }
+  }
+  useEffect(() => {
+    // Visible expiry belongs to the shared queue. Hidden drafts expire during an outage too.
+    if (queue?.sources.interactions) return;
+    const next = Math.min(...Object.values(customReplies).map(reply => reply.expiresAt));
+    if (!Number.isFinite(next)) return;
+    const timer = window.setTimeout(() => {
+      const now = Date.now();
+      setCustomReplies(replies => Object.fromEntries(Object.entries(replies).filter(([, draft]) => draft.expiresAt > now)));
+    }, Math.max(0, next - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [queue, customReplies]);
+  usePageEditor(busyAction || savingMode, React.useMemo(() =>
+    Object.values(customReplies).some(reply => reply.text) ? { label: '总览中的答复草稿' } : null,
+  [customReplies]));
+  useLayoutEffect(() => {
+    if (!draft) return;
+    setDirtyEntry({
+      revision: draft, count: 1, label: '未应用的参与模式变更',
+      hasValidationErrors: busyAction || !canSave, onSave: save, onDiscard: discard,
+    });
+    return () => setDirtyEntry(null);
+  }, [draft, setDirtyEntry, busyAction, canSave, save, discard]);
 
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
-  const modeTouchedRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -84,14 +122,12 @@ export const OverviewPage: React.FC = () => {
     };
   }, []);
 
-  const loadAll = useCallback(async (quiet = false, resetModeDraft = false) => {
+  const loadAll = useCallback(async (quiet = false) => {
     const seq = ++loadSeqRef.current;
     if (!quiet) setLoading(true);
 
-    const [statusRes, pendingRes, seriesRes, summaryRes, turnsRes, gapsRes] =
+    const [seriesRes, summaryRes, turnsRes, gapsRes] =
       await Promise.allSettled([
-        fetchStatusDetail(),
-        fetchPendingDetailed(),
         fetchTokenSeries24h(),
         fetchTokenSummary(),
         fetchTurns(),
@@ -101,24 +137,6 @@ export const OverviewPage: React.FC = () => {
     if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
     const failedSources: string[] = [];
-
-    if (statusRes.status === 'fulfilled') {
-      const s = statusRes.value;
-      setStatus(s);
-      if (resetModeDraft || !modeTouchedRef.current) {
-        setModeDraft(s.mode);
-        setPresetDraft(s.closedAgentPreset || '');
-        modeTouchedRef.current = false;
-      }
-    } else {
-      failedSources.push('运行状态');
-    }
-
-    if (pendingRes.status === 'fulfilled') {
-      setPending(pendingRes.value.pending);
-    } else {
-      failedSources.push('待处理队列');
-    }
 
     if (seriesRes.status === 'fulfilled') {
       setSeries24h(seriesRes.value);
@@ -144,25 +162,14 @@ export const OverviewPage: React.FC = () => {
       failedSources.push('入站缺口');
     }
 
-    if (failedSources.length > 0) {
-      setPartialError(`部分监控数据读取失败：${failedSources.join('、')}`);
-    } else {
-      setPartialError(null);
-    }
-
-    if (statusRes.status === 'fulfilled') {
-      const now = new Date();
-      setLastUpdated(
-        `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`,
-      );
-    }
+    setFailed(failedSources);
 
     setLoading(false);
   }, []);
 
   const refreshAll = useCallback(
-    async (quiet = false, resetModeDraft = false) => {
-      await Promise.all([loadAll(quiet, resetModeDraft), refreshLiveData()]);
+    async (quiet = false) => {
+      await Promise.all([loadAll(quiet), refreshLiveData()]);
     },
     [loadAll, refreshLiveData],
   );
@@ -171,17 +178,17 @@ export const OverviewPage: React.FC = () => {
     let cancelled = false;
     void Promise.resolve().then(() => {
       if (!cancelled) {
-        void loadAll(false, true);
+        void loadAll();
       }
     });
     const timer = window.setInterval(() => {
       if (!document.hidden) {
-        void loadAll(true, false);
+        void loadAll(true);
       }
     }, 15_000);
     const onVisibility = () => {
       if (!document.hidden) {
-        void loadAll(true, false);
+        void loadAll(true);
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
@@ -193,59 +200,41 @@ export const OverviewPage: React.FC = () => {
   }, [loadAll]);
 
   const selectedMode = MODE_OPTIONS.find((option) => option.value === modeDraft);
+  const ready = statusPhase === 'ready';
+  const roleAvailable = roleMode !== null;
+  const pauseAvailable = socialPaused !== null;
+  const gateway = ready ? status?.snowluma : undefined;
+  const gatewayReady = gateway?.ready === true;
 
-  const handleSaveMode = async () => {
-    if (busyAction) return;
-    setBusyAction(true);
-    try {
-      await saveMode(modeDraft, modeDraft === 'closed-agent' ? presetDraft : undefined);
-      modeTouchedRef.current = false;
-      pushToast(`参与模式已切换为 ${selectedMode?.label || modeDraft}`, 'success');
-      await refreshAll(true, true);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : '切换参与模式失败', 'danger');
-    } finally {
-      if (mountedRef.current) setBusyAction(false);
-    }
-  };
+  const currentQueue = useRef(queue);
+  useLayoutEffect(() => {
+    currentQueue.current = queue;
+    return () => { currentQueue.current = null; };
+  }, [queue]);
 
-  const handleToggleSilent = async (nextSilent: boolean) => {
-    if (busyAction) return;
-    setBusyAction(true);
-    try {
-      const target = nextSilent ? 'silent' : 'active';
-      await saveRoleMode(target);
-      pushToast(nextSilent ? '已开启全局静默模式' : '已恢复全局活跃响应', 'success');
-      await Promise.all([loadAll(true, false), refreshLiveData()]);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : '切换静默状态失败', 'danger');
-    } finally {
-      if (mountedRef.current) setBusyAction(false);
-    }
-  };
-
-  const handleTogglePaused = async (nextPaused: boolean) => {
-    if (busyAction) return;
-    setBusyAction(true);
-    try {
-      await saveSocialV2Activity(nextPaused);
-      pushToast(nextPaused ? '已暂停二代仿真调度' : '已恢复二代仿真调度', 'success');
-      await Promise.all([loadAll(true, false), refreshLiveData()]);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : '切换暂停状态失败', 'danger');
-    } finally {
-      if (mountedRef.current) setBusyAction(false);
-    }
-  };
-
-  const copyCommand = async (text: string) => {
+  const copyCommand = useCallback(async (text: string, origin: PendingItem) => {
+    const session = getSessionRevision();
+    const key = pendingIdentity(origin);
+    const current = () => currentQueue.current?.pending.some(item =>
+      pendingIdentity(item) === key && item.expiresAt === origin.expiresAt &&
+      item.status !== 'outcome-unknown' && (item.expiresAt === undefined || item.expiresAt > Date.now()));
+    if (!current()) return;
+    const reply = origin.kind === 'question';
     try {
       await navigator.clipboard.writeText(text);
-      pushToast(`已复制指令：${text}`, 'success');
     } catch {
-      pushToast(`请手动复制：${text}`, 'info');
+      if (session === getSessionRevision() && current()) {
+        pushToast(reply ? '无法访问剪贴板，请手动复制答复。' : `请手动复制：${text}`, 'info');
+      }
+      return;
     }
-  };
+    if (session !== getSessionRevision()) return;
+    if (!current()) {
+      pushToast('待办已变化，请勿发送刚复制的内容。', 'warn');
+    } else {
+      pushToast(reply ? '已复制答复，请在 QQ 私聊中发送。' : `已复制指令：${text}`, 'success');
+    }
+  }, [pushToast]);
 
   const inspectConversation = (key: string) => {
     navigate('conversations');
@@ -265,13 +254,7 @@ export const OverviewPage: React.FC = () => {
       <PageHeader
         title="总览"
         description="实时运行态势、待处理审批与提问、快捷模式切换及近期活动日志。"
-        badge={
-          status?.socialV2Paused ? (
-            <Badge tone="warn">已暂停</Badge>
-          ) : (
-            <Badge tone="success">运行中</Badge>
-          )
-        }
+        badge={<Badge tone={runState === '运行中' ? 'success' : 'warn'}>{runState}</Badge>}
         actions={
           <div className="flex items-center gap-2 text-compact text-fg-muted">
             <span className="inline-flex items-center gap-1 tabular-nums">
@@ -282,7 +265,7 @@ export const OverviewPage: React.FC = () => {
               size="sm"
               variant="secondary"
               disabled={loading}
-              onClick={() => void refreshAll(false, false)}
+              onClick={() => void refreshAll()}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden={true} />
               立即刷新
@@ -291,9 +274,9 @@ export const OverviewPage: React.FC = () => {
         }
       />
 
-      {partialError && (
+      {errors.length > 0 && (
         <Callout tone="warn" role="alert" compact>
-          {partialError}
+          部分监控数据读取失败：{errors.join('、')}
         </Callout>
       )}
 
@@ -311,7 +294,7 @@ export const OverviewPage: React.FC = () => {
         </Callout>
       )}
 
-      {status?.quotaBackoff?.active && (
+      {ready && status?.quotaBackoff?.active && (
         <Callout tone="warn" role="alert" compact className="quota-backoff-banner">
           <div>
             配额退避中：已暂停机会型唤醒与主动搭话，指向性唤醒和管理员私聊不受影响。
@@ -344,28 +327,30 @@ export const OverviewPage: React.FC = () => {
         <Card className="p-3.5">
           <div className="text-micro font-medium text-fg-muted">桥接与网关</div>
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
-            <Badge tone={status?.snowluma?.connected ? 'success' : 'warn'}>
-              {status?.snowluma?.connected ? 'QQ 网关已连接' : 'QQ 网关未知/断开'}
+            <Badge tone={gatewayReady ? 'success' : 'warn'}>
+              {gatewayReady ? 'QQ 网关就绪'
+                : gateway?.connected === true && gateway.ready === false ? 'QQ 网关已连接，尚未就绪'
+                : gateway?.connected === false ? 'QQ 网关已断开' : 'QQ 网关状态未知'}
             </Badge>
-            {status?.quotaBackoff && (
-              <Badge tone={status.quotaBackoff.active ? 'warn' : 'neutral'}>
-                {status.quotaBackoff.active ? '配额退避中' : '配额正常'}
-              </Badge>
-            )}
+            <Badge tone={ready && status?.quotaBackoff?.active ? 'warn' : 'neutral'}>
+              {!ready || typeof status?.quotaBackoff?.active !== 'boolean' ? '配额状态未知'
+                : status.quotaBackoff.active ? '配额退避中' : '配额正常'}
+            </Badge>
           </div>
           <div className="mt-2 truncate text-micro text-fg-secondary">
-            {status?.snowluma?.hint ||
-              (status?.role ? `当前人设：${status.role}` : '使用默认人设分配')}
+            {gateway?.hint || (!ready ? '参与状态尚未确认' :
+              status?.role ? `当前人设：${status.role}` : '使用默认人设分配')}
           </div>
         </Card>
 
         <Card className="p-3.5">
           <div className="text-micro font-medium text-fg-muted">待处理审批与提问</div>
           <div className="mt-1 text-title font-semibold tabular-nums text-fg">
-            {pending.length}
+            {pendingCount ?? countLabel}
           </div>
           <div className="mt-1 text-micro text-fg-secondary">
-            {pending.length > 0 ? '需管理员在 QQ 私聊确认/答复' : '当前无阻塞的待办项'}
+            {pendingLoading ? '正在核实待办' : missing ? `已确认 ${pending.length} 项`
+              : pending.length > 0 ? '需管理员在 QQ 私聊确认/答复' : '当前无阻塞的待办项'}
           </div>
         </Card>
 
@@ -421,14 +406,15 @@ export const OverviewPage: React.FC = () => {
           <CardHeader
             title="待处理审批与提问"
             subtitle="只读展示 /api/pending 队列：当前后端通过管理员 QQ 私聊接收答复，可在此一键复制指令或答复文本"
-            actions={<Badge tone={pending.length > 0 ? 'warn' : 'neutral'}>{pending.length} 项</Badge>}
+            actions={<Badge tone={pendingCount === 0 ? 'neutral' : 'warn'}>{countLabel}</Badge>}
           />
           <div className="divide-y divide-hairline">
-            {loading && status === null && pending.length === 0 ? (
+            {missing && <div className="p-4 text-warn-fg" role="status">{missing}，请刷新重试。</div>}
+            {pendingLoading ? (
               <div className="p-4">
                 <SkeletonLines lines={3} />
               </div>
-            ) : pending.length === 0 ? (
+            ) : pendingCount === 0 ? (
               <div className="p-4">
                 <EmptyState
                   title="暂无待处理审批或提问"
@@ -437,7 +423,7 @@ export const OverviewPage: React.FC = () => {
               </div>
             ) : (
               pending.map((item, idx) => {
-                const itemKey = `${item.key}-${item.requestId || item.sessionId || idx}`;
+                const itemKey = item.kind === 'question' ? pendingIdentity(item) : `${item.key}-${item.requestId || item.sessionId || idx}`;
                 return (
                 <div key={itemKey} className="space-y-2 p-4 text-compact">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -493,7 +479,7 @@ export const OverviewPage: React.FC = () => {
                     </Callout>
                   ) : (
                     <>
-                      {item.questions && item.questions.length > 0 && (
+                      {item.kind === 'question' && item.questions && item.questions.length > 0 && (
                         <div className="space-y-2">
                           {item.questions.length > 1 && (
                             <Callout tone="warn" compact>
@@ -513,7 +499,7 @@ export const OverviewPage: React.FC = () => {
                                       key={opt.label}
                                       size="sm"
                                       variant="secondary"
-                                      onClick={() => void copyCommand(opt.label)}
+                                      onClick={() => void copyCommand(opt.label, item)}
                                     >
                                       <Copy className="h-3 w-3" aria-hidden={true} />
                                       复制答复「{opt.label}」
@@ -524,8 +510,7 @@ export const OverviewPage: React.FC = () => {
                             </div>
                           ))}
                           {(() => {
-                            const replyStateKey = `${itemKey}-reply`;
-                            const customReply = customReplies[replyStateKey] || '';
+                            const customReply = customReplies[itemKey]?.text ?? '';
                             const isMulti = item.questions.length > 1;
                             return (
                               <div className="flex flex-wrap items-center gap-1.5">
@@ -541,7 +526,7 @@ export const OverviewPage: React.FC = () => {
                                   onChange={(e) =>
                                     setCustomReplies((prev) => ({
                                       ...prev,
-                                      [replyStateKey]: e.target.value,
+                                      [itemKey]: { text: e.target.value, expiresAt: item.expiresAt! },
                                     }))
                                   }
                                   placeholder={
@@ -555,7 +540,7 @@ export const OverviewPage: React.FC = () => {
                                   size="sm"
                                   variant="secondary"
                                   disabled={!customReply.trim()}
-                                  onClick={() => void copyCommand(customReply.trim())}
+                                  onClick={() => void copyCommand(customReply.trim(), item)}
                                 >
                                   <Copy className="h-3 w-3" aria-hidden={true} />
                                   {isMulti ? '复制统一回复' : '复制回复'}
@@ -573,7 +558,7 @@ export const OverviewPage: React.FC = () => {
                               <Button
                                 size="sm"
                                 variant="primary"
-                                onClick={() => void copyCommand(`/approve ${item.requestId}`)}
+                                onClick={() => void copyCommand(`/approve ${item.requestId}`, item)}
                               >
                                 <Copy className="h-3 w-3" aria-hidden={true} />
                                 复制批准指令
@@ -581,7 +566,7 @@ export const OverviewPage: React.FC = () => {
                               <Button
                                 size="sm"
                                 variant="danger"
-                                onClick={() => void copyCommand(`/deny ${item.requestId}`)}
+                                onClick={() => void copyCommand(`/deny ${item.requestId}`, item)}
                               >
                                 <Copy className="h-3 w-3" aria-hidden={true} />
                                 复制拒绝指令
@@ -589,11 +574,11 @@ export const OverviewPage: React.FC = () => {
                             </>
                           ) : (
                             <>
-                              <Button size="sm" variant="primary" onClick={() => void copyCommand('通过')}>
+                              <Button size="sm" variant="primary" onClick={() => void copyCommand('通过', item)}>
                                 <Copy className="h-3 w-3" aria-hidden={true} />
                                 复制「通过」
                               </Button>
-                              <Button size="sm" variant="danger" onClick={() => void copyCommand('拒绝')}>
+                              <Button size="sm" variant="danger" onClick={() => void copyCommand('拒绝', item)}>
                                 <Copy className="h-3 w-3" aria-hidden={true} />
                                 复制「拒绝」
                               </Button>
@@ -614,6 +599,11 @@ export const OverviewPage: React.FC = () => {
           <CardHeader title="快捷运行控制" subtitle="即时生效的全局参与开关与模式切换" />
           <div className="space-y-4 p-4 text-compact">
             <div className="space-y-2">
+              <p className="text-caption text-fg-muted">
+                {statusPhase === 'stale' ? '上次确认的参与模式' : '已保存的参与模式'} {status?.mode ?? '—'}
+                {status?.mode === 'closed-agent' && ` · 预设 ${status.closedAgentPreset || '默认'}`}
+                {ready && !modeAvailable && '（暂不支持）'}
+              </p>
               <div className="space-y-1">
                 <label htmlFor="overview-global-mode" className="block text-fg-secondary">
                   全局参与模式
@@ -621,13 +611,11 @@ export const OverviewPage: React.FC = () => {
                 <Select
                   id="overview-global-mode"
                   value={modeDraft}
-                  onChange={(e) => {
-                    modeTouchedRef.current = true;
-                    setModeDraft(e.target.value);
-                  }}
+                  disabled={busyAction || !modeAvailable}
+                  onChange={e => change(e.target.value, presetDraft)}
                 >
                   {!selectedMode && (
-                    <option value={modeDraft}>{modeDraft}</option>
+                    <option value={modeDraft}>{modeDraft || '—'}</option>
                   )}
                   {MODE_OPTIONS.map(({ value, label }) => (
                     <option key={value} value={value}>
@@ -646,20 +634,23 @@ export const OverviewPage: React.FC = () => {
                     id="overview-closed-agent-preset"
                     type="text"
                     value={presetDraft}
-                    onChange={(e) => {
-                      modeTouchedRef.current = true;
-                      setPresetDraft(e.target.value);
-                    }}
+                    disabled={busyAction || !modeAvailable}
+                    onChange={e => change(modeDraft, e.target.value)}
                     placeholder="可选预设 ID"
                   />
                 </div>
               )}
 
+              {conflict && (
+                <p className="text-caption text-warn-fg" role="status">
+                  模式或预设已在别处变更。请核对已保存的值，放弃旧草稿后重新编辑。
+                </p>
+              )}
               <Button
                 size="sm"
                 variant="primary"
-                disabled={busyAction}
-                onClick={() => void handleSaveMode()}
+                disabled={busyAction || !canSave}
+                onClick={() => void save()}
                 className="w-full"
               >
                 切换参与模式
@@ -670,32 +661,32 @@ export const OverviewPage: React.FC = () => {
               <div className="flex items-center justify-between">
                 <div>
                   <div className="font-medium text-fg">全局静默模式</div>
-                  <div className="text-micro text-fg-muted">关闭主动及被动发送（工具例外除外）</div>
+                  <div className="text-micro text-fg-muted">{roleAvailable ? '关闭主动及被动发送（工具例外除外）' : '静默状态未知'}</div>
                 </div>
                 <Switch
-                  checked={status?.roleMode === 'silent'}
-                  disabled={busyAction || !status}
-                  onChange={(next) => void handleToggleSilent(next)}
+                  checked={roleMode === 'silent'}
+                  disabled={busyAction || !roleAvailable}
+                  onChange={(next) => void commitSwitch(next ? 'silent' : 'active')}
                   label="全局静默模式"
                 />
               </div>
 
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5">
-                  {status?.socialV2Paused ? (
+                  {pauseAvailable && (socialPaused ? (
                     <PauseCircle className="h-3.5 w-3.5 text-warn-fg" aria-hidden={true} />
                   ) : (
                     <PlayCircle className="h-3.5 w-3.5 text-success-fg" aria-hidden={true} />
-                  )}
+                  ))}
                   <div>
                     <div className="font-medium text-fg">暂停二代仿真调度</div>
-                    <div className="text-micro text-fg-muted">仅冻结 mimic 唤醒与代理派发</div>
+                    <div className="text-micro text-fg-muted">{pauseAvailable ? '仅冻结 mimic 唤醒与代理派发' : '暂停状态未知'}</div>
                   </div>
                 </div>
                 <Switch
-                  checked={status?.socialV2Paused === true}
-                  disabled={busyAction || !status}
-                  onChange={(next) => void handleTogglePaused(next)}
+                  checked={socialPaused === true}
+                  disabled={busyAction || !pauseAvailable}
+                  onChange={(next) => void commitSwitch(next)}
                   label="暂停二代仿真调度"
                 />
               </div>

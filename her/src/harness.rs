@@ -2033,8 +2033,12 @@ fn turn_owner(context: &RuntimeContext, turn: &str) -> Result<std::fs::File, Str
     )
 }
 
-fn turn_is_live(context: &RuntimeContext, turn: &str) -> bool {
-    matches!(turn_owner(context, turn), Err(error) if error == "runtime file is already locked")
+fn turn_is_live(context: &RuntimeContext, turn: &str) -> Result<bool, String> {
+    match turn_owner(context, turn) {
+        Ok(_) => Ok(false),
+        Err(error) if error == "runtime file is already locked" => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 /// Whether `(conversation, generation)` already completed at least one wake briefing.

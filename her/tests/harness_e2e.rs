@@ -11,6 +11,17 @@ mod owner_approvals;
 #[path = "harness_interactions/questions.rs"]
 mod owner_questions;
 
+fn empty_pending() -> (u16, Value) {
+    (
+        200,
+        json!({
+            "ok": true,
+            "pending": [],
+            "sources": {"interactions": true, "reminders": true},
+        }),
+    )
+}
+
 #[cfg(feature = "parity-clock")]
 fn advance_clock(path: &Path, ms: i64) {
     let next = fs::read_to_string(path)

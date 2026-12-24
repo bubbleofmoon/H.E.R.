@@ -185,10 +185,7 @@ fn only_the_current_approval_id_can_send_and_it_sends_once() {
     assert!(wait_for(LONG, || lock(&model.requests).len() == 2));
     assert_eq!(rig.texts_to(GROUP_KEY), ["approved group text"]);
     assert_eq!(conversation_facts(&rig)["tools"][0]["state"], "completed");
-    assert_eq!(
-        rig.console("GET", "/api/pending", None),
-        (200, json!({"pending":[]}))
-    );
+    assert_eq!(rig.console("GET", "/api/pending", None), empty_pending());
 }
 
 #[test]

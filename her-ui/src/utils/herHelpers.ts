@@ -1,4 +1,4 @@
-import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiRequestError, getSessionRevision, fetchSettingsList, isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
 import { Timing, isTimingKey, publishTiming, readTiming, sameTiming, timingNotice, timingReview } from '../api/scheduleTiming';
 import { useTimingRestore } from './useTimingRestore';
@@ -303,7 +303,7 @@ export function useSettingsDrafts(
     onSettledRef.current = options.onSettled;
   }, [items, options.activeEndpoint, options.onSettled]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -800,6 +800,7 @@ export function useSettingsDrafts(
     [checkLiveBaseline, currentTiming, dirtyKeys, drafts, executeSaveBatch, openConfirm, pushToast, refreshLiveData],
   );
 
+  // Publish the dirty entry with the controls so an immediate Ctrl+S sees this edit.
   useLayoutEffect(() => {
     if (!manageDirtyBar) return;
     const extraCount = extraDirty?.count ?? 0;

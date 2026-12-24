@@ -1676,7 +1676,7 @@ impl Hub {
         } else {
             None
         };
-        let facts = Facts { plain: &plain, is_owner, quote_self, role: role.clone(), role_mode: role_mode.clone(), session, allowed: allowed(cfg, inb.kind, &conv) };
+        let facts = Facts { plain: &plain, is_owner, quote_self, role, role_mode: role_mode.clone(), session, allowed: allowed(cfg, inb.kind, &conv) };
         let allow_group_admin = group.is_some() && !crate::rules::no_group_admin_enabled(cfg);
         let decision = decide_with_group_admin(&facts, allow_group_admin);
         match decision {
@@ -1697,7 +1697,7 @@ impl Hub {
                 Ok(Outcome::Done)
             }
             Decision::SetRoleMode { mode, say } => {
-                crate::social_state::write_role_state(&self.context, role.as_deref(), mode)?;
+                crate::social_state::set_role_mode(&self.context, mode, None)?;
                 self.say(cfg, &key, &inb.mode_stamp, say);
                 self.settle(inbound_key).await?;
                 Ok(Outcome::Done)

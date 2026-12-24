@@ -1,9 +1,10 @@
 import { apiRequest } from './client';
 import type { DetailedModelRoute } from './config';
-import { canonicalMode } from '../utils/participationMode';
+import { canonicalMode, MODE_OPTIONS } from '../utils/participationMode';
 
 export interface SnowlumaHealth {
   connected: boolean;
+  ready: boolean;
   accountOnline: boolean | null;
   good: boolean | null;
   goodSource: string | null;
@@ -36,13 +37,14 @@ export interface QuotaBackoffStatus {
 
 export interface StatusDetail {
   mode: string;
+  updateAvailable?: string;
   closedAgentPreset?: string;
   role: string | null;
-  roleMode: 'silent' | 'active';
+  roleMode: 'silent' | 'active' | null;
   ownerQQ?: number;
   allowGroups?: string[];
   allowPrivate?: string[];
-  socialV2Paused: boolean;
+  socialV2Paused: boolean | null;
   activity: string;
   snowluma?: SnowlumaHealth;
   quotaBackoff?: QuotaBackoffStatus;
@@ -66,6 +68,7 @@ export interface PendingItem {
   target?: string;
   message?: string;
   requestId?: string;
+  expiresAt?: number;
   status?: string;
   questions?: PendingQuestionItem[];
 }
@@ -342,47 +345,111 @@ export interface ModelRoutesResponse {
 
 export async function fetchStatusDetail(): Promise<StatusDetail> {
   const status = await apiRequest<StatusDetail>('/api/status', { method: 'GET' });
-  return { ...status, mode: canonicalMode(status.mode || 'mimic') };
+  return { ...status, ...normalizeModeSelection(status) };
 }
 
-export async function saveMode(
-  selected: string,
-  closedAgentPreset?: string,
-): Promise<{ ok: boolean; mode: string; closedAgentPreset?: string }> {
-  const mode = canonicalMode(selected);
-  const body =
-    mode === 'closed-agent'
-      ? { mode, closedAgentPreset: closedAgentPreset ?? '' }
-      : closedAgentPreset !== undefined
-        ? { mode, closedAgentPreset }
-        : { mode };
-  return apiRequest('/api/mode', {
+export interface ModeSelection {
+  mode: string;
+  closedAgentPreset: string;
+}
+
+function normalizeModeSelection(status: unknown): ModeSelection {
+  const value = status && typeof status === 'object'
+    ? status as { mode?: unknown; closedAgentPreset?: unknown }
+    : {};
+  if (typeof value.mode !== 'string' || !value.mode.trim() ||
+      (value.closedAgentPreset !== undefined && typeof value.closedAgentPreset !== 'string')) {
+    throw new Error('参与状态不可用');
+  }
+  return { mode: canonicalMode(value.mode), closedAgentPreset: value.closedAgentPreset ?? '' };
+}
+
+export function selectionOf(status: StatusDetail): ModeSelection {
+  return normalizeModeSelection(status);
+}
+
+export function sameSelection(a: ModeSelection, b: ModeSelection): boolean {
+  return a.mode === b.mode && a.closedAgentPreset === b.closedAgentPreset;
+}
+
+export async function saveMode(next: ModeSelection, expected: ModeSelection | 'retired'): Promise<ModeSelection> {
+  const mode = canonicalMode(next.mode);
+  if (!MODE_OPTIONS.some(option => option.value === mode)) throw new Error('请选择支持的参与模式');
+  const response = await apiRequest<unknown>('/api/mode', {
     method: 'POST',
-    body,
+    body: expected === 'retired'
+      ? { mode, expected: { retired: true } }
+      : mode === 'closed-agent'
+        ? { mode, closedAgentPreset: next.closedAgentPreset, expected }
+        : { mode, expected },
   });
+  return normalizeModeSelection(response);
 }
 
 export async function saveRoleMode(
   mode: 'silent' | 'active',
+  expected: 'silent' | 'active',
 ): Promise<{ ok: boolean; roleMode: 'silent' | 'active' }> {
   return apiRequest('/api/role-mode', {
     method: 'POST',
-    body: { mode },
+    body: { mode, expected },
   });
 }
 
 export async function saveSocialV2Activity(
   paused: boolean,
+  expected: boolean,
 ): Promise<{ ok: boolean; paused: boolean }> {
   return apiRequest('/api/socialV2/activity', {
     method: 'POST',
-    body: { paused },
+    body: { paused, expected },
   });
 }
 
-export async function fetchPendingDetailed(): Promise<{ pending: PendingItem[] }> {
-  const res = await apiRequest<{ pending?: PendingItem[] }>('/api/pending', { method: 'GET' });
-  return { pending: Array.isArray(res.pending) ? res.pending : [] };
+export interface PendingQueue {
+  pending: PendingItem[];
+  sources: { interactions: boolean; reminders: boolean };
+}
+
+export function pendingIdentity(item: PendingItem): string {
+  return JSON.stringify([item.kind, item.key, item.sessionId, item.requestId]);
+}
+
+export function withoutExpiredQuestions(queue: PendingQueue): PendingQueue {
+  const now = Date.now();
+  const pending = queue.pending.filter(item => item.kind !== 'question' || (item.expiresAt ?? 0) > now);
+  return pending.length === queue.pending.length ? queue : { ...queue, pending };
+}
+
+export async function fetchPendingDetailed(): Promise<PendingQueue> {
+  const { pending, sources } = await apiRequest<PendingQueue>('/api/pending', { method: 'GET' });
+  if (!Array.isArray(pending) || typeof sources?.interactions !== 'boolean' ||
+      typeof sources.reminders !== 'boolean' || !(sources.interactions || sources.reminders)) {
+    throw new Error('待处理队列不可用');
+  }
+  const identities = new Set<string>();
+  for (const item of pending) {
+    const reminder = item?.kind === 'reminderApproval' || (item?.kind === 'approval' &&
+      (item.toolName === 'reminder_create' || item.toolName === 'reminder_change'));
+    if (typeof item?.key !== 'string' || !item.key.trim() ||
+        !['approval', 'reminderApproval', 'question'].includes(item.kind) ||
+        !(reminder ? sources.reminders : sources.interactions)) {
+      throw new Error('待处理项来源未确认');
+    }
+    if (item.kind === 'question') {
+      const id = pendingIdentity(item);
+      if (typeof item.requestId !== 'string' || !item.requestId.trim() ||
+          typeof item.sessionId !== 'string' || !item.sessionId.trim() ||
+          !Number.isSafeInteger(item.expiresAt) || identities.has(id) ||
+          !Array.isArray(item.questions) || !item.questions.length || item.questions.some(q =>
+            typeof q?.question !== 'string' || !q.question.trim() ||
+            (q.options !== undefined && (!Array.isArray(q.options) || q.options.some(o => typeof o?.label !== 'string'))))) {
+        throw new Error('待答问题信息不完整');
+      }
+      identities.add(id);
+    }
+  }
+  return { pending, sources };
 }
 
 export async function fetchTokenSeries24h(): Promise<TokenSeriesResponse> {

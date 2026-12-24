@@ -65,10 +65,7 @@ fn owner_answer_resumes_the_same_tool_call_without_a_second_user_turn() {
         conversation_facts(&rig)["turns"].as_array().unwrap().len(),
         1
     );
-    assert_eq!(
-        rig.console("GET", "/api/pending", None),
-        (200, json!({"pending":[]}))
-    );
+    assert_eq!(rig.console("GET", "/api/pending", None), empty_pending());
 }
 
 #[test]
@@ -92,10 +89,7 @@ fn unanswered_question_expires_without_a_model_continuation() {
         ["state"]
         == "failed"));
     assert_eq!(conversation_facts(&rig)["tools"][0]["state"], "refused");
-    assert_eq!(
-        rig.console("GET", "/api/pending", None),
-        (200, json!({"pending":[]}))
-    );
+    assert_eq!(rig.console("GET", "/api/pending", None), empty_pending());
     assert_eq!(lock(&model.requests).len(), 1);
     assert_one_closure_notice(&rig);
 }
@@ -117,10 +111,7 @@ fn the_turn_deadline_tells_the_owner_the_question_is_closed() {
         ["state"]
         == "failed"));
     assert_eq!(conversation_facts(&rig)["tools"][0]["state"], "refused");
-    assert_eq!(
-        rig.console("GET", "/api/pending", None),
-        (200, json!({"pending":[]}))
-    );
+    assert_eq!(rig.console("GET", "/api/pending", None), empty_pending());
     assert_eq!(lock(&model.requests).len(), 1);
     assert_one_closure_notice(&rig);
 }
@@ -148,10 +139,7 @@ fn the_turn_deadline_closes_a_question_whose_delivery_confirms_late() {
     let token =
         || rig.data_json("social-v2.json")["conversations"][OWNER_KEY]["agentToken"].clone();
     let admitted_token = token();
-    assert_eq!(
-        rig.console("GET", "/api/pending", None),
-        (200, json!({"pending":[]}))
-    );
+    assert_eq!(rig.console("GET", "/api/pending", None), empty_pending());
     assert!(
         wait_for(LONG, || token() != admitted_token),
         "the turn deadline did not revoke the interaction"
@@ -160,10 +148,7 @@ fn the_turn_deadline_closes_a_question_whose_delivery_confirms_late() {
     assert!(wait_for(LONG, || conversation_facts(&rig)["turns"][0]
         ["state"]
         == "failed"));
-    assert_eq!(
-        rig.console("GET", "/api/pending", None),
-        (200, json!({"pending":[]}))
-    );
+    assert_eq!(rig.console("GET", "/api/pending", None), empty_pending());
     assert_eq!(lock(&model.requests).len(), 1);
     assert_one_closure_notice(&rig);
 }
@@ -181,10 +166,7 @@ fn qq_reset_and_new_end_a_pending_question_without_answering_it() {
                 == "cancelled"),
             "{command} did not cancel the suspended turn"
         );
-        assert_eq!(
-            rig.console("GET", "/api/pending", None),
-            (200, json!({"pending":[]}))
-        );
+        assert_eq!(rig.console("GET", "/api/pending", None), empty_pending());
         assert_eq!(lock(&model.requests).len(), 1);
     }
 }
@@ -221,17 +203,14 @@ fn bridge_restart_does_not_restore_or_resend_a_pending_question() {
     stop_bridge(&mut rig);
     assert_eq!(
         rig.console("GET", "/api/pending", None),
-        (200, json!({"pending":[]})),
+        empty_pending(),
         "the console exposed a question whose turn no longer has an owner"
     );
     rig.start();
     assert!(wait_for(LONG, || rig.console("GET", "/api/turns", None).1
         ["pausedCount"]
         == 1));
-    assert_eq!(
-        rig.console("GET", "/api/pending", None),
-        (200, json!({"pending":[]}))
-    );
+    assert_eq!(rig.console("GET", "/api/pending", None), empty_pending());
     assert_eq!(lock(&model.requests).len(), 1);
     assert_eq!(
         rig.texts_to(OWNER_KEY)

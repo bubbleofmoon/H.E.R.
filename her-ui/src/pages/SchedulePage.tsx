@@ -48,6 +48,7 @@ export const SchedulePage: React.FC = () => {
     conversations,
     refreshLiveData,
     openConfirm,
+    decisionSaving, settledDecisions,
     pushToast,
     setDirtyEntry,
   } = useConsole();
@@ -671,9 +672,9 @@ export const SchedulePage: React.FC = () => {
       {tab === 'upcoming' ? (
         <UpcomingScheduleTab
           loading={loading}
-          busy={busy}
+          busy={busy || decisionSaving}
           setBusy={setBusy}
-          entries={entries}
+          entries={entries.filter(entry => !settledDecisions.has(entry.id))}
           history={history}
           timeZone={timeZone}
           conversations={conversations}

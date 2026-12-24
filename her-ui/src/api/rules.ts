@@ -1,4 +1,4 @@
-import { apiRequest, sessionRevisionNow } from './client';
+import { apiRequest, getSessionRevision } from './client';
 
 export type RuleCategory = 'redLine' | 'triggered' | 'boundary';
 
@@ -69,9 +69,9 @@ let pendingToggle: Promise<RuleToggleResponse> | null = null;
 
 export async function fetchRules(): Promise<RulesListResponse> {
   // A new mount must observe the outcome even when the previous page no longer exists.
-  const session = sessionRevisionNow();
+  const session = getSessionRevision();
   if (pendingToggle) await Promise.allSettled([pendingToggle]);
-  if (session !== sessionRevisionNow()) throw new Error('浏览器会话已变化');
+  if (session !== getSessionRevision()) throw new Error('浏览器会话已变化');
   const result = await apiRequest<RulesListResponse>('/api/rules', { method: 'GET' });
   const { rules, recentAudit } = result;
   if (result.ok !== true || !Array.isArray(rules) || !rules.every(validRule)) {

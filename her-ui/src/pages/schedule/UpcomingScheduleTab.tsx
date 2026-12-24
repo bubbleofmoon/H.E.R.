@@ -3,6 +3,7 @@ import { CalendarClock, History, Pause, Play, Search, Trash2 } from 'lucide-reac
 import {
   ConversationStateSummary,
   SettingItemView,
+  getSessionRevision,
 } from '../../api/client';
 import {
   ScheduleActionName,
@@ -69,7 +70,7 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
   mountedRef,
   onRefreshUpcoming,
 }) => {
-  const { openConfirm, pushToast } = useConsole();
+  const { openConfirm, pushToast, refreshAfterDecision, runScheduleDecision } = useConsole();
   const fieldIdPrefix = useId();
 
   const [kindFilter, setKindFilter] = useState<string>('all');
@@ -115,6 +116,7 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
     }
 
     const execute = async (rethrow = false) => {
+      const session = getSessionRevision();
       setBusy(true);
       try {
         const body: Record<string, unknown> = {};
@@ -137,10 +139,19 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
           }
           body.at = entry.nextRunAt;
         }
-        await runScheduleAction(entry.id, action, body);
+        const submit = () => runScheduleAction(entry.id, action, body);
+        if (action === 'approve' || action === 'deny') {
+          if (!await runScheduleDecision(entry.id, submit)) return;
+          pushToast(action === 'approve' ? '已批准提醒' : '已拒绝提醒', 'success');
+          await refreshAfterDecision();
+          return;
+        }
+        await submit();
+        if (session !== getSessionRevision()) return;
         pushToast(`已提交操作：${entry.id} -> ${action}`, 'success');
         await onRefreshUpcoming();
       } catch (err) {
+        if (session !== getSessionRevision()) return;
         const msg = formatErrorMessage(err, '执行日程操作失败');
         if (rethrow) {
           throw new Error(msg);

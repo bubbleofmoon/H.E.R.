@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile, unlink } from 'node:fs/promises';
+import path from 'node:path';
 import { verifyRuleHistory } from './walk.mjs';
 import { verifyBackupRace } from './backupTiming.mjs';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
@@ -10,6 +11,7 @@ import { verifyBehaviorLinks, verifyRetainedList } from './inspection.mjs';
 
 const LIVE_POLL_PATHS = new Set([
   '/api/status',
+  '/api/socialV2/activity',
   '/api/pending',
   '/api/settings',
   '/api/socialV2/states',
@@ -23,6 +25,67 @@ function deferred() {
     resolve = res;
   });
   return { promise, resolve };
+}
+
+export async function verifySharedStatus(page, allowHttpErrors) {
+  const modeSelect = page.getByLabel('全局参与模式');
+  const refresh = page.getByRole('button', { name: '立即刷新' });
+  const header = page.locator('header');
+  const staleBadge = header.getByText('状态已过期', { exact: true });
+  const writes = [];
+  const track = request => {
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method())) writes.push(new URL(request.url()).pathname);
+  };
+  const waitMode = async mode => {
+    await page.waitForFunction(([el, value]) => el.value === value && !el.disabled, [await modeSelect.elementHandle(), mode]);
+    await header.getByText(mode, { exact: true }).waitFor({ state: 'visible' });
+  };
+  const pressRefresh = async () => {
+    await page.waitForFunction(button => !button.disabled, await refresh.elementHandle());
+    await refresh.focus();
+    await page.keyboard.press('Enter');
+  };
+  await waitMode('mimic');
+  const gate = deferred();
+  let count = 0;
+  const handler = async route => {
+    const call = ++count;
+    if (call === 1) return route.fulfill({ status: 503, json: { ok: false } });
+    if (call === 3) await gate.promise;
+    const mode = call === 2 ? 'chatonly' : call === 3 ? 'mimic' : 'closed-agent';
+    await route.fulfill({ json: { mode, roleMode: 'silent', socialV2Paused: call === 4, activity: '' } });
+  };
+  page.on('request', track);
+  await page.route('**/api/status', handler);
+  try {
+    await allowHttpErrors(page, [503], async () => {
+      await pressRefresh();
+      await staleBadge.waitFor({ state: 'visible' });
+      assert.equal(await modeSelect.isDisabled(), true);
+      assert.equal(await modeSelect.inputValue(), 'mimic');
+      assert.equal(count, 1);
+    }, '/api/status');
+    await pressRefresh();
+    await waitMode('chatonly');
+    assert.equal(count, 2);
+    const [older] = await Promise.all([page.waitForRequest('**/api/status'), pressRefresh()]);
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await waitMode('closed-agent');
+    const delayed = page.waitForResponse(response => response.request() === older);
+    gate.resolve();
+    await delayed;
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    assert.equal(await modeSelect.inputValue(), 'closed-agent');
+    assert.equal(await header.getByText('已暂停', { exact: true }).isVisible(), true);
+    assert.equal(count, 4);
+    assert.deepEqual(writes, []);
+  } finally {
+    gate.resolve();
+    await page.unroute('**/api/status', handler);
+    page.off('request', track);
+  }
+  await pressRefresh();
+  await waitMode('mimic');
 }
 
 function errorMessage(error) {
@@ -40,6 +103,335 @@ async function runCheck(results, page, watcher, id, label, fn) {
   } catch (error) {
     await watcher.drain().catch(() => []);
     results.push({ id, label, status: 'fail', detail: errorMessage(error) });
+  }
+}
+
+export async function verifyPendingSources(page, fixture, allowHttpErrors) {
+  const dataDir = path.join(fixture.root, 'data');
+  const interactions = path.join(dataDir, 'pending-owner-interaction.json');
+  const reminders = path.join(dataDir, 'schedule.json');
+  const schedule = await readFile(reminders);
+  const original = await readFile(interactions).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  const restore = () => original === null ? unlink(interactions) : writeFile(interactions, original);
+  const injected = 'invalid-fixture-input';
+  const refresh = page.getByRole('button', { name: '立即刷新' });
+  const unknown = page.getByRole('button', { name: '待处理队列总数未知' });
+  const approval = page.getByText('Fixture group approval approve', { exact: false }).first();
+  const waitReady = async () => {
+    await page.waitForFunction(button => button && !button.disabled, await refresh.elementHandle());
+  };
+  const isPendingGet = response =>
+    response.request().method() === 'GET' && new URL(response.url()).pathname === '/api/pending';
+
+  let pendingGets = 0;
+  const writes = [];
+  const onRequest = request => {
+    const pathname = new URL(request.url()).pathname;
+    if (request.method() === 'GET' && pathname === '/api/pending') pendingGets++;
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method())) writes.push(pathname);
+  };
+
+  const refreshPending = async () => {
+    await waitReady();
+    const before = pendingGets;
+    const [response] = await Promise.all([
+      page.waitForResponse(isPendingGet),
+      refresh.click(),
+    ]);
+    assert.equal(pendingGets, before + 1, 'one GET per refresh');
+    return response;
+  };
+  async function check(interactionOk, reminderOk, label) {
+    const response = await refreshPending();
+    assert.equal(response.status(), interactionOk || reminderOk ? 200 : 503);
+    const body = await response.json();
+    if (interactionOk || reminderOk) {
+      assert.deepEqual(body.sources, { interactions: interactionOk, reminders: reminderOk });
+      assert.equal(body.pending.length, reminderOk ? 2 : 0);
+    } else {
+      assert.equal(body.ok, false);
+    }
+    assert.equal(JSON.stringify(body).includes(injected), false);
+    await page.getByText(label).first().waitFor({ state: 'visible' });
+    await unknown.waitFor({ state: interactionOk && reminderOk ? 'hidden' : 'visible' });
+    await approval.waitFor({ state: reminderOk ? 'visible' : 'hidden' });
+    assert.equal(await page.getByText(injected).count(), 0);
+  }
+
+  await approval.waitFor({ state: 'visible' });
+  page.on('request', onRequest);
+  async function breakSources() {
+    try {
+      await writeFile(interactions, injected);
+      await check(false, true, '管理员交互暂不可用');
+      await writeFile(reminders, injected);
+      await allowHttpErrors(page, [503], () => check(false, false, '待处理队列暂不可用'), '/api/pending');
+    } finally {
+      await restore();
+    }
+    await check(true, false, '提醒审批暂不可用');
+  }
+
+  try {
+    try {
+      await breakSources();
+    } finally {
+      await writeFile(reminders, schedule);
+    }
+    await check(true, true, '需管理员在 QQ 私聊确认/答复');
+  } finally {
+    page.off('request', onRequest);
+  }
+  assert.deepEqual(writes, []);
+}
+
+export async function verifyReplyIdentity(page) {
+  const label = '输入要回复给 QQ 的自定义文本';
+  const fields = page.getByLabel(label, { exact: true });
+  const refresh = page.getByRole('button', { name: '立即刷新' });
+  const first = { kind: 'question', key: 'private:42', sessionId: 'owner-a', requestId: 'ask-a',
+    expiresAt: Date.now() + 60_000, questions: [{ id: 'q', question: '选个颜色', options: [{ label: '蓝' }] }] };
+  const second = { ...first, requestId: 'ask-b' };
+  let response = { ok: true, pending: [], sources: { reminders: true, interactions: true } };
+  const writes = [];
+  const onRequest = request => {
+    if (request.method() !== 'GET') writes.push(new URL(request.url()).pathname);
+  };
+  const handler = route => route.fulfill({ json: response });
+  const reload = async (pending, interactions = true) => {
+    response = { ok: true, pending, sources: { reminders: true, interactions } };
+    await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === '/api/pending' && r.request().method() === 'GET'),
+      refresh.click(),
+    ]);
+  };
+  const expectDrafts = async values => {
+    await page.waitForFunction(({ label, values }) => {
+      const fields = Array.from(document.querySelectorAll('input')).filter(el => el.getAttribute('aria-label') === label);
+      return fields.length === values.length && fields.every((el, i) => el.value === values[i]);
+    }, { label, values });
+  };
+
+  // Use an isolated clipboard for synthetic replies, including denied access.
+  await page.evaluate(() => {
+    window.fixtureCopies = [];
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      writeText: async text => {
+        if (window.fixtureCopies.length) throw new Error('fixture access denied');
+        window.fixtureCopies.push(text);
+      },
+    } });
+  });
+  await page.route('**/api/pending', handler);
+  page.on('request', onRequest);
+  try {
+    await reload([first, second]);
+    await expectDrafts(['', '']);
+    await fields.nth(0).fill('甲的答复');
+    await fields.nth(1).fill('乙的答复');
+    await reload([second, first]);
+    await expectDrafts(['乙的答复', '甲的答复']);
+    const copy = page.getByRole('button', { name: '复制回复', exact: true });
+    await copy.nth(0).click();
+    await page.getByText('已复制答复，请在 QQ 私聊中发送。', { exact: true }).waitFor();
+    await copy.nth(1).click();
+    await page.getByText('无法访问剪贴板，请手动复制答复。', { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.fixtureCopies), ['乙的答复']);
+    await reload([], false);
+    await expectDrafts([]);
+    await page.getByText(/管理员交互暂不可用/).first().waitFor();
+    await reload([first]);
+    await expectDrafts(['甲的答复']);
+    await reload([second]);
+    await expectDrafts(['']);
+    await reload([]);
+    await expectDrafts([]);
+    assert.deepEqual(writes, []);
+  } finally {
+    page.off('request', onRequest);
+    await page.unroute('**/api/pending', handler);
+    await page.evaluate(() => {
+      delete navigator.clipboard;
+      delete window.fixtureCopies;
+    });
+  }
+}
+
+export async function verifyModeTwoBrowsers(page, peer, fixture, allowHttpErrors, allowNetworkAborts) {
+  const pageMode = page.getByLabel('选择运行模式');
+  const pagePresetField = page.getByLabel('closed-agent 预设');
+  const pageSave = page.getByRole('button', { name: '应用运行模式' });
+  const peerMode = peer.getByLabel('全局参与模式');
+  const peerSave = peer.getByRole('button', { name: '切换参与模式' });
+  const settingsValue = async key => {
+    const rows = (await fixture.api('/api/settings')).settings;
+    return rows.find(row => row.key === key)?.value;
+  };
+  const actual = async () => {
+    const status = await page.evaluate(async () => (await fetch('/api/status')).json());
+    return { mode: status.mode, closedAgentPreset: status.closedAgentPreset ?? '' };
+  };
+  const postMode = async (target, label, action, status) => {
+    const run = async () => {
+      const response = target.waitForResponse(res =>
+        res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/mode');
+      await action();
+      const result = await response;
+      assert.equal(result.status(), status);
+      return result;
+    };
+    try {
+      return status === 409 ? await allowHttpErrors(target, [409], run, '/api/mode') : await run();
+    } catch (error) {
+      throw new Error(`${label}: ${errorMessage(error)}`);
+    }
+  };
+
+  let lostPosts = 0;
+  let lostHandler;
+  const lostRoute = async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    lostPosts += 1;
+    if (lostPosts === 1) {
+      await fixture.api('/api/mode', route.request().postDataJSON());
+      return route.abort('failed');
+    }
+    return route.continue();
+  };
+  try {
+    await page.waitForFunction(el => el && !el.disabled && el.value === 'mimic', await pageMode.elementHandle());
+    await peer.waitForFunction(el => el && !el.disabled && el.value === 'mimic', await peerMode.elementHandle());
+
+    await pageMode.selectOption('closed-agent');
+    await pagePresetField.fill('alpha');
+    const saved = await postMode(page, 'save Behavior mode', () => pageSave.click(), 200);
+    assert.deepEqual(saved.request().postDataJSON(), {
+      mode: 'closed-agent', closedAgentPreset: 'alpha',
+      expected: { mode: 'mimic', closedAgentPreset: '' },
+    });
+    await page.locator('header').getByText('closed-agent', { exact: true }).waitFor({ state: 'visible' });
+    assert.deepEqual(await actual(), { mode: 'closed-agent', closedAgentPreset: 'alpha' });
+
+    await peerMode.selectOption('chatonly');
+    const refused = await postMode(peer, 'refuse stale Overview mode', () => peerSave.click(), 409);
+    assert.deepEqual(refused.request().postDataJSON(), {
+      mode: 'chatonly', expected: { mode: 'mimic', closedAgentPreset: '' },
+    });
+    await peer.getByText(/参与模式或预设已在别处变更/).waitFor({ state: 'visible' });
+    assert.equal(await peerMode.inputValue(), 'chatonly');
+    assert.deepEqual(await actual(), { mode: 'closed-agent', closedAgentPreset: 'alpha' });
+
+    await peer.reload({ waitUntil: 'domcontentloaded' });
+    await peer.waitForFunction(el => el && !el.disabled && el.value === 'closed-agent', await peerMode.elementHandle());
+    await peerMode.selectOption('chatonly');
+    const peerSaved = await postMode(peer, 'save refreshed Overview mode', () => peerSave.click(), 200);
+    assert.deepEqual(peerSaved.request().postDataJSON(), {
+      mode: 'chatonly', expected: { mode: 'closed-agent', closedAgentPreset: 'alpha' },
+    });
+    await peer.locator('header').getByText('chatonly', { exact: true }).waitFor({ state: 'visible' });
+    assert.deepEqual(await actual(), { mode: 'chatonly', closedAgentPreset: 'alpha' });
+
+    const quiet = page.getByLabel('消息唤醒前静默时间（毫秒）');
+    await quiet.waitFor({ state: 'visible' });
+    await quiet.fill('3001');
+    await pageMode.selectOption('closed-agent');
+    await pagePresetField.fill('beta');
+    const saveBar = page.locator('div.fixed.bottom-0').filter({ hasText: '未应用的运行模式变更' });
+    await saveBar.waitFor({ state: 'visible' });
+    await allowHttpErrors(page, [409], async () => {
+      await saveBar.getByRole('button', { name: '保存', exact: true }).click();
+      await page.getByText(/模式或预设已在别处变更/).waitFor({ state: 'visible' });
+    }, '/api/mode');
+    assert.equal(await settingsValue('reply.wakeQuietMs'), 3001, 'the independent setting outcome was lost');
+    assert.deepEqual(await actual(), { mode: 'chatonly', closedAgentPreset: 'alpha' });
+    assert.equal(await pagePresetField.inputValue(), 'beta');
+
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(el => el && !el.disabled && el.value === 'chatonly', await pageMode.elementHandle());
+    await pageMode.selectOption('closed-agent');
+    await pagePresetField.fill('gamma');
+    lostHandler = lostRoute;
+    await page.route('**/api/mode', lostHandler);
+    await allowNetworkAborts(page, async () => {
+      const requested = page.waitForRequest(req =>
+        req.method() === 'POST' && new URL(req.url()).pathname === '/api/mode');
+      await pageSave.click();
+      await requested;
+      await page.locator('header').getByText('closed-agent', { exact: true }).waitFor({ state: 'visible' });
+      await page.getByText('已重新读取并确认参与模式。', { exact: true }).waitFor({ state: 'visible' });
+    });
+    assert.equal(lostPosts, 1, 'a lost mode response was replayed');
+    assert.deepEqual(await actual(), { mode: 'closed-agent', closedAgentPreset: 'gamma' });
+    assert.equal(await settingsValue('reply.wakeQuietMs'), 3001);
+  } finally {
+    if (lostHandler) await page.unroute('**/api/mode', lostHandler).catch(() => {});
+    try {
+      const status = await actual();
+      await fixture.api('/api/mode', {
+        mode: 'mimic', expected: { mode: status.mode, closedAgentPreset: status.closedAgentPreset },
+      });
+      await fixture.api('/api/settings/set', { setting: 'reply.wakeQuietMs', value: 3000 });
+    } catch {
+      // Keep original failures visible; cleanup is best-effort in the disposable fixture.
+    } finally {
+      const origin = new URL(page.url()).origin;
+      await page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' }).catch(() => {});
+    }
+  }
+}
+
+export async function verifyRetiredModeRepair(page, fixture, canonical, openPage, pages, allowHttpErrors) {
+  const modePath = path.join(fixture.root, 'data/mode.json');
+  const original = await readFile(modePath).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  const posts = [];
+  const onRequest = request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/mode') posts.push(request.url());
+  };
+  page.on('request', onRequest);
+  try {
+    await writeFile(modePath, JSON.stringify({
+      mode: 'reserved', closedAgentPreset: 'keep', revision: 'retired-fixture',
+    }));
+    await allowHttpErrors(page, [500], async () => {
+      await page.goto(`${canonical}/`, { waitUntil: 'domcontentloaded' });
+      await page.locator('header').getByText('状态不可用', { exact: true }).waitFor({ state: 'visible' });
+      assert.equal(await page.getByRole('button', { name: '修复参与模式' }).count(), 0);
+
+      await page.goto(`${canonical}/behavior`, { waitUntil: 'domcontentloaded' });
+      const repair = page.getByRole('button', { name: '修复参与模式' });
+      await repair.waitFor({ state: 'visible' });
+      assert.equal(await page.getByLabel('选择运行模式').count(), 0);
+      await page.getByLabel('替代参与模式').selectOption('chatonly');
+      await repair.click();
+      await page.getByRole('button', { name: '取消', exact: true }).click();
+      await page.getByRole('dialog').waitFor({ state: 'hidden' });
+      assert.equal(posts.length, 0);
+      assert.equal(JSON.parse(await readFile(modePath, 'utf8')).mode, 'reserved');
+
+      await repair.click();
+      const [response] = await Promise.all([
+        page.waitForResponse(res => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/mode'),
+        page.getByRole('button', { name: '确认修复', exact: true }).click(),
+      ]);
+      assert.equal(response.status(), 200);
+      await page.locator('header').getByText('chatonly', { exact: true }).waitFor({ state: 'visible' });
+      await page.waitForFunction(el => el && !el.disabled && el.value === 'chatonly', await page.getByLabel('选择运行模式').elementHandle());
+    }, '/api/status');
+    assert.equal(posts.length, 1);
+    const repaired = JSON.parse(await readFile(modePath, 'utf8'));
+    assert.equal(repaired.mode, 'chatonly');
+    assert.equal(repaired.closedAgentPreset, 'keep');
+  } finally {
+    page.off('request', onRequest);
+    if (original === null) await unlink(modePath).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    else await writeFile(modePath, original);
+    await openPage(page, canonical, '/', pages.overview).catch(() => {});
   }
 }
 
@@ -79,85 +471,16 @@ export async function runFaultSuite({
       await openPage(page, canonical, '/', pages.overview);
 
       await runCheck(results, page, watcher, 'delayed-out-of-order',
-        'Delayed earlier /api/status response is discarded when newer response arrives first', async () => {
-          const modeSelect = page.getByLabel('全局参与模式');
-          await page.waitForFunction(el => el.value === 'mimic', await modeSelect.elementHandle());
+        'Share status across the header and Overview, recover by keyboard and drop older replies',
+        () => verifySharedStatus(page, allowHttpErrors));
 
-          let reqCount = 0;
-          const wave1Gate = deferred();
-          const wave1Captured = [];
-          const wave1Ready = deferred();
-          let wave1ResSeen = 0;
-          const wave1ResponsesDone = deferred();
-          const onWave1Response = res => {
-            if (new URL(res.url()).pathname === '/api/status') {
-              wave1ResSeen += 1;
-              if (wave1ResSeen >= 4) {
-                wave1ResponsesDone.resolve();
-              }
-            }
-          };
-          const handler = async route => {
-            reqCount += 1;
-            const seq = reqCount;
-            if (seq <= 2) {
-              wave1Captured.push(seq);
-              if (wave1Captured.length === 2) wave1Ready.resolve();
-              await wave1Gate.promise;
-              await route.fulfill({
-                status: 200,
-                contentType: 'application/json',
-                body: JSON.stringify({
-                  ok: true,
-                  mode: 'closed-agent',
-                  role: null,
-                  roleMode: 'active',
-                  socialV2Paused: true,
-                  activity: '',
-                }),
-              });
-              return;
-            }
-            if (seq <= 4) {
-              await route.fulfill({
-                status: 200,
-                contentType: 'application/json',
-                body: JSON.stringify({
-                  ok: true,
-                  mode: 'chatonly',
-                  role: null,
-                  roleMode: 'active',
-                  socialV2Paused: false,
-                  activity: '',
-                }),
-              });
-              return;
-            }
-            await route.continue();
-          };
-          page.on('response', onWave1Response);
-          await page.route('**/api/status', handler);
-          try {
-            await page.getByRole('button', { name: '立即刷新' }).click();
-            await wave1Ready.promise;
-            await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-            await page.waitForFunction(el => el.value === 'chatonly', await modeSelect.elementHandle(), { timeout: 8000 });
-            await page.locator('header').getByText('chatonly', { exact: true }).waitFor({ state: 'visible', timeout: 8000 });
+      await runCheck(results, page, watcher, 'pending-sources',
+        'Verify partial pending sources, total outage and recovery without writes',
+        () => verifyPendingSources(page, fixture, allowHttpErrors));
 
-            wave1Gate.resolve();
-            await wave1ResponsesDone.promise;
-            await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
-
-            assert.equal(await modeSelect.inputValue(), 'chatonly', 'Stale delayed /api/status overwrote newer modeDraft');
-            assert.equal(await page.locator('header').getByText('chatonly', { exact: true }).isVisible(), true);
-            assert.equal(await page.locator('header').getByText('已暂停').count(), 0);
-          } finally {
-            page.off('response', onWave1Response);
-            await page.unroute('**/api/status', handler);
-          }
-          await page.getByRole('button', { name: '立即刷新' }).click();
-          await page.waitForFunction(el => el.value === 'mimic', await modeSelect.elementHandle(), { timeout: 8000 });
-        });
+      await runCheck(results, page, watcher, 'reply-identity',
+        'Preserve verified question drafts and copy without sending or settling',
+        () => verifyReplyIdentity(page));
 
       await runCheck(results, page, watcher, 'partial-500-malformed-json',
         'Partial HTTP 500 + malformed JSON render graceful error notices without pageerror/CSP', async () => {
@@ -896,6 +1219,26 @@ export async function runFaultSuite({
           await verifyRuleHistory(page);
         });
 
+      await runCheck(results, page, watcher, 'mode-two-browsers',
+        'Refuse, recover and preserve mode outcomes across two sessions and independent setting saves', async () => {
+          await withPage(browser, viewport, fixture.origin, async peer => {
+            const peerWatcher = attachIssueWatchers(peer);
+            try {
+              await openPage(page, canonical, '/behavior', pages.behavior);
+              await openPage(peer, canonical, '/', pages.overview);
+              await verifyModeTwoBrowsers(page, peer, fixture, allowHttpErrors, allowNetworkAborts);
+              const issues = await peerWatcher.drain();
+              assert.equal(issues.length, 0, issues.join('; '));
+            } finally {
+              peerWatcher.detach();
+            }
+          }, { storageState: authState });
+        });
+
+      await runCheck(results, page, watcher, 'retired-mode-repair',
+        'Show repair only in Behavior and require deliberate confirmation against persisted state',
+        () => verifyRetiredModeRepair(page, fixture, canonical, openPage, pages, allowHttpErrors));
+
       await runCheck(results, page, watcher, 'mid-edit-401-expiry',
         'HTTP 401 during settings save redirects to /login?next=... with expiry notice and 0 pageerror', async () => {
           await openPage(page, canonical, '/settings', pages.settings);
@@ -908,16 +1251,34 @@ export async function runFaultSuite({
             contentType: 'application/json',
             body: JSON.stringify({ ok: false, error: 'unauthorized' }),
           });
+          const held = deferred();
+          const pendingStatus = async route => {
+            await held.promise;
+            await route.fulfill({ json: { mode: 'closed-agent', socialV2Paused: true } });
+          };
+          await page.route('**/api/status', pendingStatus);
           await page.route('**/api/settings/set', unauthHandler);
           try {
             await allowHttpErrors(page, [401], async () => {
+              const [older] = await Promise.all([
+                page.waitForRequest('**/api/status'),
+                page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))),
+              ]);
               await saveBtn.click();
               await page.waitForURL(url => url.pathname === '/login', { timeout: 8000 });
               const current = new URL(page.url());
               assert.equal(current.searchParams.get('next'), '/settings');
               await page.getByText('会话已过期，请重新登录').waitFor({ state: 'visible', timeout: 8000 });
+              const delayed = page.waitForResponse(response => response.request() === older);
+              held.resolve();
+              await delayed;
+              await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+              assert.equal(new URL(page.url()).pathname, '/login');
+              assert.equal(await page.getByText('closed-agent', { exact: true }).count(), 0);
             }, '/api/settings/set');
           } finally {
+            held.resolve();
+            await page.unroute('**/api/status', pendingStatus);
             await page.unroute('**/api/settings/set', unauthHandler);
           }
         });

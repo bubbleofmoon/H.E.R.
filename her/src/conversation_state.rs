@@ -1360,6 +1360,18 @@ impl SocialDocument {
         Value::Object(reorder_map(&self.key_order, out))
     }
 
+    pub(crate) fn pause_from_raw(raw: Option<&Value>) -> Option<bool> {
+        match raw {
+            None => Some(false),
+            Some(value) => value.as_bool(),
+        }
+    }
+
+    pub(crate) fn verified_pause(&self) -> Result<bool, Failure> {
+        Self::pause_from_raw(self.paused_raw.as_ref())
+            .ok_or_else(|| (503, "暂停状态无效".to_string()))
+    }
+
     pub(crate) fn paused(&self) -> bool {
         self.paused_raw.as_ref().and_then(Value::as_bool) == Some(true)
     }
@@ -1756,10 +1768,13 @@ pub(crate) fn write_console_document(
     context: &RuntimeContext,
     state: &Value,
 ) -> Result<(), String> {
+    context.write_atomic(RuntimeArea::Data, FILE, &console_document_bytes(state)?)
+}
+
+pub(crate) fn console_document_bytes(state: &Value) -> Result<Vec<u8>, String> {
     let mut state = state.clone();
     strip_receipts(&mut state);
-    let text = serde_json::to_string_pretty(&state).map_err(|e| format!("序列化失败：{e}"))?;
-    context.write_atomic(RuntimeArea::Data, FILE, text.as_bytes())
+    serde_json::to_vec_pretty(&state).map_err(|e| format!("序列化失败：{e}"))
 }
 
 /// Social gate guard for one runtime root (`locks/social-v2.lock`).

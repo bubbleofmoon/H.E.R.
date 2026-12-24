@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { ApiRequestError, apiRequest, sessionRevisionNow, subscribeSession } from '../api/client';
+import { ApiRequestError, apiRequest, getSessionRevision, subscribeSession } from '../api/client';
 import { Button, containTab } from './Primitives';
 import { RetainedTimeline } from './RetainedTimeline';
 
@@ -126,8 +126,8 @@ export function RetainedTurnDialog({ conversation, directId, origin, fallback, o
   onReturn: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  const [session] = useState(sessionRevisionNow);
-  const current = useSyncExternalStore(subscribeSession, sessionRevisionNow);
+  const [session] = useState(getSessionRevision);
+  const current = useSyncExternalStore(subscribeSession, getSessionRevision);
   const [selected, setTurnId] = useState<string | null>(null);
   const turnId = directId ?? selected;
   const turnButton = useRef<HTMLButtonElement | null>(null);

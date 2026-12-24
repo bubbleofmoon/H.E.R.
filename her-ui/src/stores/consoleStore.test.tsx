@@ -1,7 +1,8 @@
 import React from 'react';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConsoleProvider, useConsole } from './consoleStore';
+import { getSessionRevision, subscribeSession } from '../api/client';
 
 function mockConsoleFetch(authenticated = true) {
   vi.stubGlobal(
@@ -581,5 +582,42 @@ describe('ConsoleProvider signOut live-poll guard', () => {
 
     expect(screen.getByTestId('page')).toHaveTextContent('login');
     expect(screen.getByTestId('expired')).toHaveTextContent('');
+  });
+
+  it('notifies session listeners before local desktop sign-out fallback', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/status') {
+          return Response.json({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
+        }
+        if (url === '/api/auth/logout') throw new TypeError('network unavailable');
+        return Response.json({ ok: true });
+      }),
+    );
+    const listener = vi.fn();
+    const unsubscribe = subscribeSession(listener);
+    const Probe: React.FC = () => {
+      const { signOut, page } = useConsole();
+      return (
+        <div>
+          <span data-testid="fallback-page">{page}</span>
+          <button type="button" onClick={() => void signOut()}>fallback-sign-out</button>
+        </div>
+      );
+    };
+    try {
+      render(<ConsoleProvider><Probe /></ConsoleProvider>);
+      const before = getSessionRevision();
+      await act(async () => {
+        screen.getByRole('button', { name: 'fallback-sign-out' }).click();
+      });
+      await waitFor(() => expect(screen.getByTestId('fallback-page')).toHaveTextContent('login'));
+      expect(getSessionRevision()).toBe(before + 1);
+      expect(listener).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+    }
   });
 });

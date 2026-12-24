@@ -4,7 +4,7 @@ import { request as httpRequest } from 'node:http';
 import path from 'node:path';
 import { developmentRoot } from '../../../scripts/fixture-paths.mjs';
 import { validateCatalogue } from './catalogue.mjs';
-import { runFaultSuite } from './faults.mjs';
+import { runFaultSuite, verifySharedStatus } from './faults.mjs';
 import { verifyPalette } from './palette.mjs';
 import { verifyBehaviorLinks, verifyRetainedList } from './inspection.mjs';
 import { CONSOLE_TOKEN, withFixture } from './fixture.mjs';
@@ -631,6 +631,9 @@ if (isWindows) {
         }
         const paletteWatcher = attachIssueWatchers(page);
         try {
+          await openPage(page, fixture.origin, '/', pages.overview, session);
+          await verifySharedStatus(page, allowHttpErrors);
+          report.faults.push({ id: 'shared-status-webview', label: 'Keyboard refresh, stale state and response order', status: 'pass' });
           await verifyBehaviorLinks(page, () => openPage(page, fixture.origin, '/behavior', pages.behavior, session));
           report.faults.push({ id: 'behavior-links-webview', label: 'Behavior keyboard navigation and draft retention', status: 'pass' });
           await openPage(page, fixture.origin, '/conversations', pages.conversations, session);
