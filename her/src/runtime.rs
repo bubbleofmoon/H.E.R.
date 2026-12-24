@@ -1679,7 +1679,7 @@ pub(crate) fn resolve_contained_path(
         .map_err(PathResolutionError::diagnostic)
 }
 
-fn resolve_contained_path_inner(
+pub(crate) fn resolve_contained_path_inner(
     pinned_root: &Path,
     area_relative: &str,
     relative: &str,
