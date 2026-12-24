@@ -31,7 +31,7 @@ import {
   Switch,
   TextInput,
 } from '../components/Primitives';
-import { sessionRevisionNow, subscribeSession } from '../api/client';
+import { getSessionRevision, subscribeSession } from '../api/client';
 import { useConsole, usePageEditor } from '../stores/consoleStore';
 import { useModeEditor } from '../stores/useModeEditor';
 import { MODE_OPTIONS } from '../utils/participationMode';
@@ -213,7 +213,7 @@ export const OverviewPage: React.FC = () => {
   }, [queue]);
 
   const copyCommand = useCallback(async (text: string, origin: PendingItem) => {
-    const session = sessionRevisionNow();
+    const session = getSessionRevision();
     const key = pendingIdentity(origin);
     const current = () => currentQueue.current?.pending.some(item =>
       pendingIdentity(item) === key && item.expiresAt === origin.expiresAt &&
@@ -223,12 +223,12 @@ export const OverviewPage: React.FC = () => {
     try {
       await navigator.clipboard.writeText(text);
     } catch {
-      if (session === sessionRevisionNow() && current()) {
+      if (session === getSessionRevision() && current()) {
         pushToast(reply ? '无法访问剪贴板，请手动复制答复。' : `请手动复制：${text}`, 'info');
       }
       return;
     }
-    if (session !== sessionRevisionNow()) return;
+    if (session !== getSessionRevision()) return;
     if (!current()) {
       pushToast('待办已变化，请勿发送刚复制的内容。', 'warn');
     } else {

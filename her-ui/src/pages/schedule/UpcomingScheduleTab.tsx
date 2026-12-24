@@ -3,7 +3,7 @@ import { CalendarClock, History, Pause, Play, Search, Trash2 } from 'lucide-reac
 import {
   ConversationStateSummary,
   SettingItemView,
-  sessionRevisionNow,
+  getSessionRevision,
 } from '../../api/client';
 import {
   ScheduleActionName,
@@ -138,7 +138,7 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
           }
           body.at = entry.nextRunAt;
         }
-        const session = sessionRevisionNow();
+        const session = getSessionRevision();
         const submit = () => runScheduleAction(entry.id, action, body);
         if (action === 'approve' || action === 'deny') {
           if (!await runScheduleDecision(entry.id, submit)) return;
@@ -147,7 +147,7 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
           return;
         }
         await submit();
-        if (session !== sessionRevisionNow()) return;
+        if (session !== getSessionRevision()) return;
         pushToast(`已提交操作：${entry.id} -> ${action}`, 'success');
         await onRefreshUpcoming();
       } catch (err) {
