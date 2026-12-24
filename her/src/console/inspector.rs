@@ -74,6 +74,8 @@ fn conversations(context: &RuntimeContext, req: &Request) -> Result<Value, (u16,
     };
     Ok(json!({
         "ok": true,
+        "conversation": req.query.get("conversation"),
+        "before": req.query.get("before"),
         "conversations": keys,
         "turns": rows,
         "nextBefore": next_before,
@@ -96,6 +98,11 @@ fn timeline(context: &RuntimeContext, cfg: &Value, req: &Request) -> Result<Valu
     // Read the ledger first so a terminal outcome cannot hide a harness event committed before it.
     let turn = turn_ledger::read_turn(context, id)
         .map_err(|_| (503, "turn ledger is unavailable".to_string()))?
+        .filter(|turn| {
+            req.query
+                .get("conversation")
+                .is_none_or(|expected| expected == &turn.key)
+        })
         .ok_or((404, "turn not found".to_string()))?;
     let (events, more) = if turn.backend == "harness" {
         let price_table = crate::pricing::resolve(cfg.get("pricing"));
@@ -114,6 +121,8 @@ fn timeline(context: &RuntimeContext, cfg: &Value, req: &Request) -> Result<Valu
     });
     Ok(json!({
         "ok": true,
+        "conversation": turn.key,
+        "after": after,
         "turn": summary(&turn),
         "ledger": ledger,
         "events": events,

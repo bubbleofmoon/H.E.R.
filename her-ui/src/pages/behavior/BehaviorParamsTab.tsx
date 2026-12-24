@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronRight, RefreshCw, Sliders } from 'lucide-react';
-import { sessionRevisionNow, SettingItemView } from '../../api/client';
+import { getSessionRevision, SettingItemView } from '../../api/client';
 import {
   resetSocialV2,
 } from '../../api/config';
@@ -43,14 +43,14 @@ function RetiredModeRepair() {
 
   const confirm = () => {
     if (!selected || modeSaving) return;
-    const session = sessionRevisionNow();
+    const session = getSessionRevision();
     openConfirm({
       title: '确认修复参与模式？',
       description: `将已停用的全局模式替换为“${selected.label}”，保留已保存的预设。切换模式可能结束当前会话并调整提醒。`,
       confirmLabel: '确认修复',
       danger: true,
       onConfirm: async () => {
-        if (session === sessionRevisionNow()) await commitMode({ mode, closedAgentPreset: '' }, 'retired');
+        if (session === getSessionRevision()) await commitMode({ mode, closedAgentPreset: '' }, 'retired');
       },
     });
   };
@@ -71,7 +71,7 @@ function RetiredModeRepair() {
 
 export const BehaviorParamsTab: React.FC = () => {
   const {
-    settings, settingsAvailable, authLoading, navigate, jumpToSetting,
+    settings, settingsAvailable, authLoading, savingPage, navigate, jumpToSetting,
     statusDetail, statusPhase, retiredMode, refreshLiveData, openConfirm, pushToast,
     roleMode: currentRoleMode, socialPaused, switchSaving, commitSwitch,
   } = useConsole();
@@ -91,7 +91,8 @@ export const BehaviorParamsTab: React.FC = () => {
     mode: modeValue, preset: presetValue, draft, change, supported: savedModeSupported,
     available: canEditMode, saving: savingMode, conflict, canSave, save, discard,
   } = useModeEditor();
-  usePageEditor(savingMode || switchSaving);
+  const runtimeBusy = savingMode || switchSaving;
+  usePageEditor(runtimeBusy);
 
   const [toolSearch, setToolSearch] = useState('');
   const [toolFilter, setToolFilter] = useState<'all' | 'on' | 'off' | 'modified'>('all');
@@ -382,21 +383,17 @@ export const BehaviorParamsTab: React.FC = () => {
 
       <Card className="p-4">
         <CardHeader
-          title="规则集（即将推出 · #22）"
-          subtitle="计划用于按群组/好友编排可复用规则集；当前可先在下方参数区按全局设置调优。"
-          actions={<Badge tone="neutral">规划占位</Badge>}
+          title="全局规则与会话设置"
+          subtitle="在规则集里调整全局开关。要为某个群或好友单独设置，请先选择会话，再打开详情。"
         />
-        <p className="text-compact leading-relaxed text-fg-secondary">
-          该卡位预留给即将到来的规则集功能（#22）。在此之前，对话级覆盖请在{' '}
-          <button
-            type="button"
-            onClick={() => navigate('conversations')}
-            className="font-medium text-accent-fg hover:underline"
-          >
-            会话面板
-          </button>{' '}
-          调整，全局参数可直接在下方各分组保存。
-        </p>
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" variant="secondary" disabled={savingPage || runtimeBusy} onClick={() => navigate('rules')}>
+            全局规则集
+          </Button>
+          <Button type="button" variant="secondary" disabled={savingPage || runtimeBusy} onClick={() => navigate('conversations')}>
+            会话级覆盖
+          </Button>
+        </div>
       </Card>
 
       <Card className="p-4">

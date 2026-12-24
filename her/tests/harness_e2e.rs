@@ -346,6 +346,20 @@ fn conversation_facts(rig: &Rig) -> Value {
     })
 }
 
+fn conversation_ledger_reset_count(rig: &Rig, key: &str) -> Result<usize, rusqlite::Error> {
+    let db = rusqlite::Connection::open_with_flags(
+        rig.root.join("data/conversations.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    db.busy_timeout(Duration::from_millis(250))?;
+    db.query_row(
+        "SELECT COUNT(*) FROM turn_ledger_resets WHERE key=?1 OR key='*' OR key='*policy'",
+        [key],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count as usize)
+}
+
 #[test]
 fn harness_conversation_facts_and_history_survive_a_bridge_and_console_restart() {
     let model = FakeModel::start(vec!["first harness reply", "second harness reply"]);
@@ -553,6 +567,26 @@ fn provider_error_bodies_cannot_leak_the_model_key_or_trigger_a_dsh_fallback() {
 }
 
 #[test]
+fn revoking_an_idle_harness_group_completes_synchronously() {
+    let model = FakeModel::start(Vec::new());
+    let mut rig = harness_rig("harness-idle-revocation", &model);
+    t48_harness_persona(&rig);
+    rig.start();
+
+    rig.revoke_group();
+
+    let pending = rig.data_json("access-revocations-pending.json");
+    assert!(
+        pending.is_null() || pending["pending"].as_array().is_some_and(Vec::is_empty),
+        "completed idle revocation stayed pending: {pending}"
+    );
+    assert!(
+        conversation_ledger_reset_count(&rig, GROUP_KEY).unwrap() > 0,
+        "synchronous idle revocation did not commit its policy reset"
+    );
+}
+
+#[test]
 fn revoking_a_harness_conversation_cancels_the_model_wait_and_fences_late_output() {
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let model = FakeModel::script(vec![ModelReply::Delayed {
@@ -571,7 +605,7 @@ fn revoking_a_harness_conversation_cancels_the_model_wait_and_fences_late_output
     ));
     assert!(wait_for(LONG, || lock(&model.requests).len() == 1));
     rig.wait_texts(GROUP_KEY, 1);
-    rig.revoke_group();
+    rig.revoke_group_while_turn_active();
     assert!(wait_for(LONG, || conversation_facts(&rig)["turns"][0]
         ["state"]
         == "cancelled"));
@@ -593,6 +627,96 @@ fn revoking_a_harness_conversation_cancels_the_model_wait_and_fences_late_output
         .data_lines("send-outbox.jsonl")
         .iter()
         .any(|r| r["k"] == "intent" && r["purpose"] == "reply"));
+}
+
+#[test]
+fn revoking_a_harness_conversation_keeps_a_busy_ledger_pending_until_background_retry() {
+    let (model_socket_tx, model_socket_rx) = std::sync::mpsc::channel();
+    let model = FakeModel::script(vec![ModelReply::HandOff(model_socket_tx)]);
+    let mut rig = harness_rig("harness-revoked-busy-ledger", &model);
+    t48_harness_persona(&rig);
+    rig.start();
+    rig.push(group_event(
+        67007,
+        1001,
+        "tester",
+        "",
+        vec![text_seg("wait for a contended revocation")],
+    ));
+    assert!(wait_for(LONG, || lock(&model.requests).len() == 1));
+    let _pending_model_socket = model_socket_rx
+        .recv_timeout(LONG)
+        .expect("fixture did not hand off the in-flight model connection");
+    rig.wait_texts(GROUP_KEY, 1);
+    let resets_before = conversation_ledger_reset_count(&rig, GROUP_KEY).unwrap();
+
+    let ledger = rusqlite::Connection::open(rig.root.join("data/conversations.db")).unwrap();
+    ledger.busy_timeout(Duration::from_secs(5)).unwrap();
+    ledger.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = Instant::now();
+    let (status, reply) = rig.revoke_group_while_turn_active();
+    let elapsed = started.elapsed();
+    assert_eq!(status, 500, "{reply}");
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "revocation waited for the busy ledger under the interaction gate: {elapsed:?}"
+    );
+    let error = reply["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("立即撤销未完成"),
+        "expected the policy-saved partial success, got {reply}"
+    );
+    let pending = rig.data_json("access-revocations-pending.json");
+    let entries = pending["pending"].as_array().unwrap_or_else(|| {
+        panic!("pending revocation record is missing its pending array: {pending}")
+    });
+    assert!(
+        entries.iter().any(|entry| entry["targets"]
+            .as_array()
+            .is_some_and(|targets| targets.iter().any(|target| target == GROUP_KEY))),
+        "busy ledger did not retain the revoked group: {pending}"
+    );
+    ledger.execute_batch("ROLLBACK").unwrap();
+    drop(ledger);
+
+    assert!(
+        wait_for(LONG, || {
+            rig.data_json("access-revocations-pending.json")["pending"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        }),
+        "background maintenance did not drain the pending revocation"
+    );
+    assert!(
+        wait_for(LONG, || {
+            match conversation_ledger_reset_count(&rig, GROUP_KEY) {
+                Ok(count) => count > resets_before,
+                Err(error)
+                    if matches!(
+                        error.sqlite_error_code(),
+                        Some(
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                    ) =>
+                {
+                    false
+                }
+                Err(error) => panic!("reading the revocation reset failed: {error}"),
+            }
+        }),
+        "background maintenance did not commit the revocation reset"
+    );
+    assert!(
+        wait_for(LONG, || {
+            let facts = conversation_facts(&rig);
+            facts["turns"][0]["state"] == "cancelled"
+                && facts["attempts"][0]["state"] == "cancelled"
+        }),
+        "bridge did not settle the revoked turn"
+    );
+    let facts = conversation_facts(&rig);
+    assert_eq!(facts["turns"][0]["state"], "cancelled");
+    assert_eq!(facts["attempts"][0]["state"], "cancelled");
 }
 
 fn stop_bridge(rig: &mut Rig) {
@@ -862,7 +986,7 @@ fn cancelling_a_harness_turn_during_an_active_sse_stream_never_sends_or_complete
             .load(std::sync::atomic::Ordering::SeqCst)),
         "fixture never sent headers and an SSE content delta before cancellation"
     );
-    rig.revoke_group();
+    rig.revoke_group_while_turn_active();
     assert!(wait_for(LONG, || conversation_facts(&rig)["turns"][0]
         ["state"]
         == "cancelled"));

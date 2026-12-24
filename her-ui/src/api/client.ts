@@ -1,3 +1,5 @@
+import type { Timing } from './scheduleTiming';
+
 export interface AuthStatusResponse {
   ok: boolean;
   passwordSet: boolean;
@@ -109,7 +111,7 @@ export function subscribeSession(listener: () => void): () => void {
   return () => { sessionListeners.delete(listener); };
 }
 
-export function sessionRevisionNow(): number {
+export function getSessionRevision(): number {
   return sessionRevision;
 }
 
@@ -380,9 +382,11 @@ export async function resetSettingValue(
   setting: string,
   confirm = false,
   expectedRevision?: string,
+  expectedTiming?: Timing,
 ): Promise<Record<string, unknown>> {
   const body: Record<string, unknown> = confirm ? { setting, confirm: true } : { setting };
   if (expectedRevision !== undefined) body.expectedRevision = expectedRevision;
+  if (expectedTiming !== undefined) body.expectedTiming = expectedTiming;
   return runWithSettingWriteLock(setting, () =>
     apiRequest('/api/settings/reset', {
       method: 'POST',

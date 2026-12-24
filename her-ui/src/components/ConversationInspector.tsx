@@ -42,6 +42,7 @@ import {
   Textarea,
 } from './Primitives';
 import { useConsole } from '../stores/consoleStore';
+import { InspectTurnButton, RetainedTurnDialog, type TurnInspection } from './RetainedTurnList';
 import { useLatestCallback } from '../utils/herHelpers';
 import {
   ConversationPolicyFields,
@@ -168,6 +169,8 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const forwardSelectId = useId();
 
   const [tab, setTab] = useState<'interact' | 'recovery' | 'settings'>('interact');
+  const [inspection, setInspection] = useState<TurnInspection | null>(null);
+  const turnHeading = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState(true);
   const [loadNotice, setLoadNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1001,7 +1004,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
             </Card>
 
             <Card className="p-3 space-y-2">
-              <div className="font-semibold text-fg">近期与暂停轮次</div>
+              <div ref={turnHeading} tabIndex={-1} className="font-semibold text-fg">近期与暂停轮次</div>
               {turns.length === 0 ? (
                 <div className="text-micro text-fg-muted">暂无轮次记录</div>
               ) : (
@@ -1013,12 +1016,13 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono font-medium">
-                          {turn.code || turn.turnId.slice(0, 10)}
+                          {turn.code || turn.turnId?.slice(0, 10) || '—'}
                         </span>
                         <Badge tone={turn.pauseReason ? 'danger' : 'neutral'}>
                           {turn.pauseReason || turn.state}
                         </Badge>
                       </div>
+                      {turn.key === conversationKey && <InspectTurnButton turn={turn} onOpen={setInspection} />}
                       {turn.pauseDetail && (
                         <div className="text-micro text-warn-fg break-all">
                           {turn.pauseDetail}
@@ -1113,14 +1117,14 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
               )}
             </Card>
 
-            <Card className="border-dashed p-3">
-              <div className="flex items-center gap-2 font-medium text-fg">
-                <Eye className="h-3.5 w-3.5 text-accent-fg" />
-                <span>会话检视 (#9 预留槽位)</span>
-              </div>
-              <p className="mt-1 text-micro text-fg-muted">
-                单回合上下文裁剪快照与工具思考链检视面板将在 #9 接入此位置。
-              </p>
+            <Card className="p-3">
+              <Button onClick={event => setInspection({ conversation: conversationKey, origin: event.currentTarget })}>
+                <Eye aria-hidden className="h-3.5 w-3.5" />
+                检视保留轮次
+              </Button>
+              {inspection?.conversation === conversationKey && (
+                <RetainedTurnDialog {...inspection} fallback={turnHeading} onReturn={() => setInspection(null)} />
+              )}
             </Card>
           </>
         )}

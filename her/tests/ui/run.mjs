@@ -6,9 +6,11 @@ import { developmentRoot } from '../../../scripts/fixture-paths.mjs';
 import { validateCatalogue } from './catalogue.mjs';
 import { runFaultSuite, verifySharedStatus } from './faults.mjs';
 import { verifyPalette } from './palette.mjs';
+import { verifyBehaviorLinks, verifyRetainedList } from './inspection.mjs';
 import { CONSOLE_TOKEN, withFixture } from './fixture.mjs';
 import { writeReport } from './report.mjs';
 import { allowHttpErrors, allowNetworkAborts, openPage, pages, unavailablePages, walks } from './walk.mjs';
+import { verifySchedule } from './schedule.mjs';
 
 const catalogue = JSON.parse(await fs.readFile(new URL('./catalogue.json', import.meta.url)));
 validateCatalogue(catalogue, walks, unavailablePages);
@@ -556,6 +558,21 @@ async function runLinuxViewport(browser, { viewport, theme, includeCaptures }) {
   });
 }
 
+async function runWebViewSchedule(page, fixture, token) {
+  const watcher = attachIssueWatchers(page);
+  try {
+    await openPage(page, fixture.origin, '/schedule', pages.schedule, token);
+    await allowHttpErrors(page, [409], () => verifySchedule(page, fixture.api), '/api/settings/schedule');
+    const issues = await watcher.drain();
+    assert.equal(issues.length, 0, issues.join('; '));
+    report.faults.push({
+      id: 'schedule-webview', label: 'Atomic schedule, midnight boundary, history and keyboard retry', status: 'pass',
+    });
+  } finally {
+    watcher.detach();
+  }
+}
+
 if (isWindows) {
   const browser = 'WebView2';
   let nativeSize;
@@ -606,6 +623,7 @@ if (isWindows) {
           bannerWatcher.detach();
         }
 
+        await runWebViewSchedule(page, fixture, session);
         for (const { route, heading } of WEBVIEW_ROUTES) {
           await captureRoute(page, {
             browser, size: nativeSize, route, theme: 'light', origin: fixture.origin, token: session, expectedHeading: heading,
@@ -616,6 +634,11 @@ if (isWindows) {
           await openPage(page, fixture.origin, '/', pages.overview, session);
           await verifySharedStatus(page, allowHttpErrors);
           report.faults.push({ id: 'shared-status-webview', label: 'Keyboard refresh, stale state and response order', status: 'pass' });
+          await verifyBehaviorLinks(page, () => openPage(page, fixture.origin, '/behavior', pages.behavior, session));
+          report.faults.push({ id: 'behavior-links-webview', label: 'Behavior keyboard navigation and draft retention', status: 'pass' });
+          await openPage(page, fixture.origin, '/conversations', pages.conversations, session);
+          await verifyRetainedList(page, fixture, () => openPage(page, fixture.origin, '/audit', pages.audit, session));
+          report.faults.push({ id: 'retained-list-webview', label: 'Read retained turns with keyboard and restore the drawer draft', status: 'pass' });
           await openPage(page, fixture.origin, '/settings', pages.settings, session);
           await verifyPalette(page, fixture, allowHttpErrors);
           const issues = await paletteWatcher.drain();

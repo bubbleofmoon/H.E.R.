@@ -3374,7 +3374,7 @@ fn candidate_keys(
             match doc.session_generations() {
                 Ok(generations) => {
                     inventory.owner_bound.extend(generations.keys().cloned());
-                    match crate::harness::store::Store::live_sessions(context, generations) {
+                    match crate::harness::store::Store::revocation_sessions(context, generations) {
                         Ok(sessions) => inventory.live = sessions,
                         Err(error) => failures.push(format!("读取会话失败：{error}")),
                     }
@@ -3391,7 +3391,7 @@ fn candidate_keys(
         }
         Err((_, error)) => failures.push(format!("读取会话状态失败：{error}")),
     }
-    match crate::turn_ledger::read_turns(context) {
+    match crate::turn_ledger::read_turns_for_revocation(context) {
         Ok(turns) => {
             keys.extend(
                 turns
@@ -3464,7 +3464,7 @@ fn cancel_ledger_turns_with_filter(
     why: &str,
 ) -> Result<(), String> {
     let turns =
-        crate::turn_ledger::read_turns(context).map_err(|e| format!("读取回合账本失败：{e}"))?;
+        crate::turn_ledger::read_turns_for_revocation(context).map_err(|e| format!("读取回合账本失败：{e}"))?;
     let mut failures = Vec::new();
     for turn in turns.iter().filter(|t| {
         key.is_none_or(|k| t.key == k)
@@ -3472,7 +3472,7 @@ fn cancel_ledger_turns_with_filter(
             && (t.state.is_open() || t.state == crate::turn_ledger::State::Paused)
     }) {
         if let Err(error) =
-            crate::turn_ledger::Recorder::attach(context, &turn.id, &turn.key).end("cancelled", why)
+            crate::turn_ledger::Recorder::attach(context, &turn.id, &turn.key).try_cancel_revoked(why)
         {
             failures.push(format!("{}：取消回合 {} 失败：{error}", turn.key, turn.id));
         }
@@ -5099,6 +5099,74 @@ mod tests {
         );
         drop(guard);
         assert!(tracker.wait(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn cold_start_revocation_keeps_pending_work_on_a_busy_ledger() {
+        use crate::harness::store::INSPECT_BUSY_TIMEOUT_OBSERVER;
+        use std::time::{Duration, Instant};
+
+        let root = TestDir::new("cold-start-revocation-busy-ledger");
+        let cfg = json!({
+            "ownerQQ": 7001,
+            "allow": { "groups": [], "private": [7001] },
+        });
+        let context = test_context(&root, cfg.clone());
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        assert!(store.current_admission_generation("group:42").unwrap().is_some());
+        drop(store);
+
+        let before = json!({ "allow": { "groups": [42], "private": [7001] } });
+        let after = json!({ "allow": { "groups": [], "private": [7001] } });
+        let pending_id = begin_access_change(&context, &before, &after, "access-revoked")
+            .unwrap()
+            .unwrap();
+
+        let key = "group:42";
+        let turn_id = crate::turn_ledger::Recorder::begin(
+            &context, key, "harness", "mention", "epoch", &[], None,
+        ).unwrap().id;
+
+        let busy = rusqlite::Connection::open(root.0.join("data/conversations.db")).unwrap();
+        let mode: String = busy
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        for begin in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+            busy.execute_batch(begin).unwrap();
+            let observed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let record = observed.clone();
+            INSPECT_BUSY_TIMEOUT_OBSERVER.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |ms| record.borrow_mut().push(ms)));
+            });
+            let started = Instant::now();
+            let (_, failures) = finish_pending_revocations(&context).unwrap();
+            let elapsed = started.elapsed();
+            INSPECT_BUSY_TIMEOUT_OBSERVER.with(|cell| cell.borrow_mut().take());
+            busy.execute_batch("ROLLBACK").unwrap();
+            assert!(!failures.is_empty(), "busy ledger must leave revocation pending");
+            assert!(
+                elapsed < Duration::from_secs(4),
+                "revocation waited for a WAL upgrade under {begin}, took {elapsed:?}"
+            );
+            let waits = observed.borrow();
+            assert!(!waits.is_empty() && waits.iter().all(|ms| *ms == 0), "{begin}: {waits:?}");
+            let pending = pending_revocations(&context).unwrap();
+            assert!(pending.iter().any(|entry| entry["id"] == pending_id));
+        }
+        drop(busy);
+
+        let (revoked, failures) = finish_pending_revocations(&context).unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(revoked, vec!["group:42".to_string()]);
+
+        let turn = crate::turn_ledger::read_turn(&context, &turn_id)
+            .unwrap()
+            .expect("seeded turn must remain readable");
+        assert_eq!(turn.state, crate::turn_ledger::State::Cancelled);
+        assert_eq!(turn.outcome_reason, "access-revoked");
+        assert_eq!(crate::turn_ledger::reset_count(&context, key).unwrap(), 1);
+        assert!(pending_revocations(&context).unwrap().is_empty());
     }
 
     #[test]

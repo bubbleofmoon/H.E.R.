@@ -3486,6 +3486,61 @@ pub(crate) fn apply_checked(
     store(context, setting, Some(value), normalized, actor, source, checks)
 }
 
+pub(crate) const TIMING_CONFLICT: &str = "The schedule changed. Review its three current values before saving.";
+
+/// Called inside the administrator's configuration gate, before publishing any changes.
+/// Compare effective values, including defaults. Unrelated writes and restored values are fine.
+pub(crate) fn check_expected_timing(
+    context: &RuntimeContext,
+    expected: Option<&Value>,
+) -> Result<(), (u16, String)> {
+    let Some(expected) = expected else { return Ok(()) };
+    let normalized = normalize_expected_timing(expected)?;
+
+    let document = raw_config(context).map_err(|error| (503, error))?;
+    let stored = stored_values(context).map_err(|error| (503, error))?;
+    check_effective_timing(&document, &stored, &normalized)
+}
+
+fn normalize_expected_timing(expected: &Value) -> Result<serde_json::Map<String, Value>, (u16, String)> {
+    let keys = [&super::DIGEST_TIME, &super::BACKUP_TIME, &super::DIGEST_CHECK_MINUTE];
+    if expected.as_object().map(|values| values.len()) != Some(keys.len()) {
+        return Err((400, "expectedTiming must contain all three valid schedule times".to_string()));
+    }
+    let mut normalized = serde_json::Map::with_capacity(keys.len());
+    for key in keys {
+        let value = key
+            .normalize(&expected[key.key])
+            .ok_or_else(|| (400, "expectedTiming must contain all three valid schedule times".to_string()))?;
+        normalized.insert(key.key.to_string(), value);
+    }
+    Ok(normalized)
+}
+
+fn check_effective_timing(
+    document: &Value,
+    stored: &[(&'static Setting, Value)],
+    normalized: &serde_json::Map<String, Value>,
+) -> Result<(), (u16, String)> {
+    let keys = [&super::DIGEST_TIME, &super::BACKUP_TIME, &super::DIGEST_CHECK_MINUTE];
+    let mut effective = document.clone();
+    overlay_values(&mut effective, stored);
+    if keys.iter().any(|key| key.read(&effective) != normalized[key.key]) {
+        return Err((409, TIMING_CONFLICT.to_string()));
+    }
+    Ok(())
+}
+
+fn check_expected_timing_in_transaction(
+    conn: &Connection,
+    document: &Value,
+    expected: &Value,
+) -> Result<(), (u16, String)> {
+    let normalized = normalize_expected_timing(expected)?;
+    let stored = read_stored_values(conn).map_err(|error| (503, error))?;
+    check_effective_timing(document, &stored, &normalized)
+}
+
 /// Tests the effective schedule after applying all writes in this request. Callers hold the configuration gate.
 fn check_schedule_change(
     mut document: Value,
@@ -4191,10 +4246,12 @@ pub(crate) struct Undone {
 /// plain path, which looked at the entry before it existed or before it was known, refuses a security setting here).
 /// An entry whose scope is not `global` is a conversation's (#218, `conversation::undo_entry`, the same rules for that
 /// conversation; `permit` is not asked, no conversation setting being a security setting). An undo never migrates.
-pub(crate) fn undo(
+/// `expected_timing` is the console's optional schedule guard, checked from the transaction's own store snapshot.
+pub(crate) fn undo_with_timing(
     context: &RuntimeContext,
     entry: i64,
     actor: &str,
+    expected_timing: Option<&Value>,
     permit: &dyn Fn(&Setting) -> Result<(), (u16, String)>,
 ) -> Result<Undone, (u16, String)> {
     // An undone setting has audit rows, which the seed skips, so an undo names no key to seed.
@@ -4213,14 +4270,21 @@ pub(crate) fn undo(
             .map_err(failed)?;
         let (scope, key, source, old_text, new_text) = row.ok_or((404, UNKNOWN_ENTRY_ERROR.to_string()))?;
         if scope != "global" {
+            if expected_timing.is_some() {
+                return Err((400, "expectedTiming requires a schedule time".to_string()));
+            }
             return conversation::undo_entry(conn, context, document, entry, (scope, key, source, old_text, new_text), actor)
                 .map(|undone| (undone, false));
+        }
+        let candidate = find(&key);
+        if expected_timing.is_some() && !candidate.is_some_and(|setting| super::checks_schedule(setting.key)) {
+            return Err((400, "expectedTiming requires a schedule time".to_string()));
         }
         let raw_old = old_text
             .as_deref()
             .and_then(|text| serde_json::from_str::<Value>(text).ok());
         if key == HARNESS_API_BASE_URL.key {
-            if let Some(setting) = find(&key) {
+            if let Some(setting) = candidate {
                 permit(setting)?;
             }
             let scrubbed_hashes =
@@ -4244,9 +4308,12 @@ pub(crate) fn undo(
                 return Err((400, "setting text contains a credential".to_string()));
             }
         }
-        let setting = find(&key)
+        let setting = candidate
             .filter(|setting| !setting.secret && scope == "global" && source != "migration")
             .ok_or((409, NOT_UNDOABLE_ERROR.to_string()))?;
+        if let Some(expected) = expected_timing {
+            check_expected_timing_in_transaction(conn, document, expected)?;
+        }
         permit(setting)?;
         let later: i64 = conn
             .query_row(
@@ -4311,8 +4378,119 @@ pub(crate) fn undo(
     })?.finish()
 }
 
+#[cfg(test)]
+pub(crate) fn undo(
+    context: &RuntimeContext,
+    entry: i64,
+    actor: &str,
+    permit: &dyn Fn(&Setting) -> Result<(), (u16, String)>,
+) -> Result<Undone, (u16, String)> {
+    undo_with_timing(context, entry, actor, None, permit)
+}
+
 /// Maximum number of settings audit entries returned at once.
 pub(crate) const HISTORY_PAGE: usize = 100;
+
+#[derive(Default)]
+pub(crate) struct RuleHistory {
+    pub(crate) latest: std::collections::HashMap<String, Value>,
+    pub(crate) recent: Vec<Value>,
+}
+
+/// Read the switches and their retained audit in one SQLite snapshot. Corrupt history
+/// is independent of the live setting values.
+pub(crate) fn rule_snapshot(context: &RuntimeContext) -> Result<(Value, Option<RuleHistory>), String> {
+    let mut raw = raw_config(context)?;
+    let deadline = std::time::Instant::now() + WAL_SWITCH_WAIT;
+    let (stored, snowluma, history) = read_store_snapshot_until(context, deadline, |conn| {
+        migration::require_live_store(context, &raw, conn).map_err(InspectError::Fatal)?;
+        let Some(conn) = conn else {
+            return Ok((Vec::new(), Vec::new(), Some(RuleHistory::default())));
+        };
+        let stored = read_stored_values_checked(conn)?;
+        let snowluma = read_snowluma_overrides_checked(conn)?;
+        let history = match read_rule_history(conn, None) {
+            Ok(history) => Some(history),
+            Err(error) => {
+                eprintln!("[rules] 规则历史暂不可用：{}", error.into_message());
+                None
+            }
+        };
+        Ok((stored, snowluma, history))
+    })?;
+    overlay_policy_checked(&mut raw, &stored)?;
+    apply_snowluma_overrides(&mut raw, &snowluma);
+    Ok((context.normalized_config(&raw)?, history))
+}
+
+/// After releasing the writer gate, include only the audit row for this commit.
+pub(crate) fn rule_receipt(context: &RuntimeContext, key: &str, revision: i64) -> Result<Value, String> {
+    let deadline = std::time::Instant::now() + WAL_SWITCH_WAIT;
+    read_store_now(context, deadline, |conn| {
+        let conn = conn.ok_or_else(|| InspectError::Fatal(STORAGE_ERROR.into()))?;
+        read_snapshot_tx(conn, |tx| {
+            let current: i64 = tx.query_row("SELECT revision FROM settings WHERE key=?1", [key], |r| r.get(0))
+                .map_err(InspectError::from_sqlite)?;
+            if current != revision {
+                return Err(InspectError::Fatal("rule changed after commit".into()));
+            }
+            read_rule_history(tx, Some(key))?.latest.remove(key)
+                .ok_or_else(|| InspectError::Fatal("missing rule receipt".into()))
+        })
+    })
+}
+
+fn read_rule_history(tx: &Connection, only: Option<&str>) -> Result<RuleHistory, InspectError> {
+    #[cfg(test)]
+    crate::console_rules::BEFORE_RULE_HISTORY.with(|slot| {
+        if let Some(run) = slot.take() {
+            run();
+        }
+    });
+    const LIMIT: usize = 20;
+    fn recorded(text: Option<String>) -> Result<(Value, bool), InspectError> {
+        let Some(text) = text else { return Ok((Value::Null, false)) };
+        let value: Option<bool> = serde_json::from_str(&text)
+            .map_err(|_| InspectError::Fatal("invalid rule history value".into()))?;
+        Ok((json!(value), value.is_none()))
+    }
+
+    let keys: Vec<_> = crate::rules::CATALOG.iter().map(|rule| rule.setting.key)
+        .filter(|key| only.is_none_or(|wanted| *key == wanted)).collect();
+    let marks = std::iter::repeat_n("?", keys.len()).collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT key, id, at_ms, actor, source, old_value, new_value
+         FROM settings_audit WHERE scope = 'global' AND key IN ({marks}) ORDER BY id DESC"
+    );
+    let mut history = RuleHistory::default();
+    let mut stmt = tx.prepare(&sql).map_err(InspectError::from_sqlite)?;
+    let params = rusqlite::params_from_iter(keys.iter());
+    let mut rows = stmt.query(params).map_err(InspectError::from_sqlite)?;
+    while let Some(row) = rows.next().map_err(InspectError::from_sqlite)? {
+        let key: String = row.get(0).map_err(InspectError::from_sqlite)?;
+        if history.recent.len() == LIMIT && history.latest.contains_key(&key) {
+            continue;
+        }
+        let (old, old_none) = recorded(row.get(5).map_err(InspectError::from_sqlite)?)?;
+        let (new, new_none) = recorded(row.get(6).map_err(InspectError::from_sqlite)?)?;
+        let entry = json!({
+            "entry": row.get::<_, i64>(1).map_err(InspectError::from_sqlite)?,
+            "atMs": row.get::<_, i64>(2).map_err(InspectError::from_sqlite)?,
+            "actor": row.get::<_, String>(3).map_err(InspectError::from_sqlite)?,
+            "source": row.get::<_, String>(4).map_err(InspectError::from_sqlite)?,
+            "scope": "global", "setting": key,
+            "old": old, "oldStoredNone": old_none, "new": new, "newStoredNone": new_none,
+        });
+        if history.recent.len() < LIMIT {
+            history.recent.push(entry.clone());
+        }
+        history.latest.entry(key).or_insert(entry);
+        if history.latest.len() == keys.len() && history.recent.len() == LIMIT {
+            break;
+        }
+    }
+    Ok(history)
+}
 
 /// The change history (`settings_audit`), newest first: at most `HISTORY_PAGE` entries with an id below `before` (from
 /// the newest when `None`), only `setting`'s when given (a key of either scope; an unknown setting is 400), and only

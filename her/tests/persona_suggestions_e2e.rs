@@ -625,6 +625,22 @@ impl Rig {
             .unwrap_or_else(|| panic!("console call {method} {path} failed"))
     }
 
+    fn notified_undo(&self, applied: &Value) -> String {
+        let id = applied["id"].as_str().unwrap();
+        let receipt = applied["applicationId"].as_str().unwrap();
+        let expected = format!("/persona undo {id}:{receipt}");
+        let state = lock(&self.onebot);
+        let commands: Vec<_> = state
+            .private_sends
+            .iter()
+            .filter(|(uid, _)| *uid == OWNER_QQ)
+            .flat_map(|(_, body)| body.lines())
+            .filter_map(|line| line.find("/persona undo ").map(|start| &line[start..]))
+            .collect();
+        assert_eq!(commands, vec![expected.as_str()]);
+        commands[0].to_owned()
+    }
+
     fn push_private_message(&self, user_id: i64, text: &str, message_id: i64) {
         let ev = json!({
             "post_type": "message",
@@ -640,6 +656,60 @@ impl Rig {
             "font": 0
         });
         lock(&self.onebot).ws_outbox.push_back(ev.to_string());
+    }
+
+    fn run_group_turn(&self, text: &str, message_id: i64, edit_id: &str) {
+        // Explicitly close the turn so a wakeReminder cannot consume the next scripted edit.
+        let close_id = format!("call-wake-{message_id}");
+        self.model.push_turn(ModelAction::ToolCall {
+            id: close_id.clone(),
+            name: "qq_set_wake_config".into(),
+            args: json!({
+                "key": GROUP_KEY,
+                "token": "",
+                "config": {"mode": "active", "infinite": true}
+            }),
+        });
+        self.push_group_message(GROUP_ID, 1001, "路人甲", text, message_id);
+
+        let inbound = format!("{GROUP_KEY}|message:{message_id}");
+        // The first admitted turn creates the ledger before asking the model for a tool.
+        assert_eventually(
+            LONG,
+            Duration::from_millis(50),
+            || lock(&self.model.turn_actions).is_empty(),
+            || format!("model did not receive the full script for group turn {message_id}"),
+        );
+        let db = rusqlite::Connection::open_with_flags(
+            self.root.join("data/conversations.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        assert_eventually(
+            LONG,
+            Duration::from_millis(50),
+            || {
+                db.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM turn_ledger_turns t
+                    JOIN tool_runs r ON r.turn_id=t.id
+                    JOIN tool_runs c ON c.turn_id=t.id
+                    WHERE t.key=?1 AND t.state='completed' AND t.reason!='wakeReminder'
+                      AND EXISTS(SELECT 1 FROM json_each(t.inbound) WHERE value=?2)
+                      AND r.call_id=?3 AND r.name='persona_suggest_edit' AND r.state IN ('completed','refused')
+                      AND c.call_id=?4 AND c.name='qq_set_wake_config' AND c.state='completed'
+                )",
+                rusqlite::params![GROUP_KEY, inbound, edit_id, close_id],
+                |row| row.get(0),
+            ).unwrap()
+            },
+            || {
+                format!(
+                    "group turn {message_id} did not complete with suggestion {edit_id} and {close_id}"
+                )
+            },
+        );
     }
 
     fn push_group_message(
@@ -835,14 +905,28 @@ fn seam4_console_queue_mode_rules_and_locked_part_guards() {
     assert_eq!(st, 200, "approve ps1: {app}");
     assert_eq!(app["activeVersion"], 3);
 
+    let (st, manual) = rig.console("GET", "/api/personas/suggestions?status=approved", None);
+    assert_eq!(st, 200);
+    let first = &manual["suggestions"][0];
+    assert_eq!(first["id"], "ps1");
+    assert_eq!(first["applicationOrigin"], "manual");
+    assert_eq!(first["undoState"], "eligible");
+    assert_eq!(first["previousActiveVersion"], 2);
+    assert_eq!(first["currentVersion"], 3);
+
     // Undo ps1 -> rolls back to v2
     let (st, undone) = rig.console(
         "POST",
         "/api/personas/suggestions/undo",
-        Some(&json!({"id": "ps1"})),
+        Some(&json!({"id": "ps1", "applicationId": first["applicationId"]})),
     );
     assert_eq!(st, 200, "undo ps1: {undone}");
     assert_eq!(undone["activeVersion"], 2);
+    assert_eq!(undone["restoredVersion"], 2);
+    assert_eq!(
+        undone["suggestion"]["applicationId"],
+        first["applicationId"]
+    );
 
     // Reject ps2
     let (st, rej) = rig.console(
@@ -986,8 +1070,7 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         name: "persona_suggest_edit".into(),
         args: json!({"part": "notes", "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也喜欢蓝鲸。", "reason": "群聊红线拦截测试", "evidenceMessageIds": ["90001"]}),
     });
-    rig.model.push_turn(ModelAction::Text("先记下来。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 先试试红线", 81000);
+    rig.run_group_turn("@小鲸鱼 先试试红线", 81000, "call-redline-group");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1042,9 +1125,7 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         name: "persona_suggest_edit".into(),
         args: json!({"part": "core", "proposedText": "最近在群里聊天时常提到海底珊瑚。", "reason": "自己多次提到喜欢珊瑚", "evidenceMessageIds": ["90001"]}),
     });
-    rig.model.push_turn(ModelAction::Text("好呀。".into()));
-
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 聊点开心的", 81001);
+    rig.run_group_turn("@小鲸鱼 聊点开心的", 81001, "call-good-core");
 
     assert_eventually(
         LONG,
@@ -1073,8 +1154,8 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         .iter()
         .find(|s| s["status"] == "applied")
         .expect("applied suggestion");
-    let suggestion_id = applied["id"].as_str().unwrap().to_string();
-
+    assert_eq!(applied["undoState"], "eligible");
+    assert_eq!(applied["applicationOrigin"], "auto");
     let (_, item) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
     let active_ver = item["persona"]["activeVersion"].as_u64().unwrap();
     let v_obj = item["persona"]["versions"]
@@ -1093,9 +1174,10 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         .unwrap()
         .contains("最近在群里聊天时常提到海底珊瑚"));
 
-    // 2. Owner sends /persona undo <suggestion-id> in private chat -> reverts to base_ver!
+    // Replay the command the owner actually received.
+    let command = rig.notified_undo(applied);
     let prev_private_count = lock(&rig.onebot).private_sends.len();
-    rig.push_private_message(OWNER_QQ, &format!("/persona undo {suggestion_id}"), 81002);
+    rig.push_private_message(OWNER_QQ, &command, 81002);
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1110,6 +1192,14 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
     );
     let (_, item_after_undo) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
     assert_eq!(item_after_undo["persona"]["activeVersion"], base_ver);
+    let (_, after_undo) = rig.console("GET", "/api/personas/suggestions", None);
+    let summary = after_undo["personas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == p1)
+        .expect("persona after Undo");
+    assert_eq!(summary["weeklyUsed"], 1);
 
     // 3. Failing faithfulness check reverts candidate version and alerts owner
     // Disable monthlyDriftPause temporarily so this candidate reaches faithfulness rather than tripping the 15% drift cap first.
@@ -1133,8 +1223,7 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         name: "persona_suggest_edit".into(),
         args: json!({"part": "compact", "proposedText": "我是另一个客服账号。", "reason": "漂移测试", "evidenceMessageIds": ["90001"]}),
     });
-    rig.model.push_turn(ModelAction::Text("嗯。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 再聊聊", 81003);
+    rig.run_group_turn("@小鲸鱼 再聊聊", 81003, "call-faithfulness-fail");
 
     assert_eventually(
         LONG,
@@ -1153,19 +1242,19 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         "activeVersion must remain reverted to fail_base_ver"
     );
 
-    // 4. Weekly limit (perWeek=1) & unavailable checker fallback
-    let (_, rules_w1) = rig.console(
+    // 4. Weekly limit (perWeek=2) & unavailable checker fallback
+    let (_, rules_weekly) = rig.console(
         "POST",
         "/api/personas/auto-rules",
         Some(&json!({
             "id": p1,
             "editMode": "auto",
-            "autoRules": {"parts": ["notes"], "perWeek": 1, "monthlyDriftPause": true, "notify": true},
+            "autoRules": {"parts": ["notes"], "perWeek": 2, "monthlyDriftPause": true, "notify": true},
             "resume": true
         })),
     );
-    let before_week_ver = rules_w1["activeVersion"].as_u64().unwrap();
-    // First auto notes edit succeeds (uses up perWeek=1)
+    let before_week_ver = rules_weekly["activeVersion"].as_u64().unwrap();
+    // The first auto notes edit spends the second slot. Undo did not refund the first.
     rig.model.push_checker(ModelAction::CheckerJson(
         json!({"approved": true, "reason": "ok"}),
     ));
@@ -1174,8 +1263,7 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         name: "persona_suggest_edit".into(),
         args: json!({"part": "notes", "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也爱看海底珊瑚。", "reason": "测试周限额1", "evidenceMessageIds": ["90001"]}),
     });
-    rig.model.push_turn(ModelAction::Text("好。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第一条", 81004);
+    rig.run_group_turn("@小鲸鱼 第一条", 81004, "call-week-1");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1196,8 +1284,7 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         name: "persona_suggest_edit".into(),
         args: json!({"part": "notes", "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也爱看贝壳。", "reason": "测试周限额2", "evidenceMessageIds": ["90001"]}),
     });
-    rig.model.push_turn(ModelAction::Text("好。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第二条", 81005);
+    rig.run_group_turn("@小鲸鱼 第二条", 81005, "call-week-2");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1233,8 +1320,7 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
             "evidenceMessageIds": ["90001"]
         }),
     });
-    rig.model.push_turn(ModelAction::Text("好。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 漂移", 81006);
+    rig.run_group_turn("@小鲸鱼 漂移", 81006, "call-drift");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1271,8 +1357,7 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         name: "persona_suggest_edit".into(),
         args: json!({"part": "notes", "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也爱听海鸥。", "reason": "检查器不可用回退队列", "evidenceMessageIds": ["90001"]}),
     });
-    rig.model.push_turn(ModelAction::Text("好。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 离线检查", 81007);
+    rig.run_group_turn("@小鲸鱼 离线检查", 81007, "call-checker-down");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1380,8 +1465,7 @@ fn seam5_evolution_ledger_multi_route_provenance_and_bounded_api() {
             "evidenceMessageIds": ["95001"]
         }),
     });
-    rig.model.push_turn(ModelAction::Text("好呀。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第一轮", 85001);
+    rig.run_group_turn("@小鲸鱼 第一轮", 85001, "call-rej-cloud");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1420,8 +1504,7 @@ fn seam5_evolution_ledger_multi_route_provenance_and_bounded_api() {
             "evidenceMessageIds": ["95001"]
         }),
     });
-    rig.model.push_turn(ModelAction::Text("好呀。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第二轮", 85002);
+    rig.run_group_turn("@小鲸鱼 第二轮", 85002, "call-acc-local");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1461,8 +1544,7 @@ fn seam5_evolution_ledger_multi_route_provenance_and_bounded_api() {
             "evidenceMessageIds": ["95001"]
         }),
     });
-    rig.model.push_turn(ModelAction::Text("嗯。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第三轮", 85003);
+    rig.run_group_turn("@小鲸鱼 第三轮", 85003, "call-rev-local");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1519,8 +1601,7 @@ fn seam5_evolution_ledger_multi_route_provenance_and_bounded_api() {
             "evidenceMessageIds": ["95001"]
         }),
     });
-    rig.model.push_turn(ModelAction::Text("好。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第四轮脱敏检查", 85004);
+    rig.run_group_turn("@小鲸鱼 第四轮脱敏检查", 85004, "call-scrub-check");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1662,8 +1743,7 @@ fn seam6_regression_gate_checklists_iff_narrowing_soft_hurt_and_ledger() {
             "evidenceMessageIds": ["96001"]
         }),
     });
-    rig.model.push_turn(ModelAction::Text("好呀。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 试试回归门", 86001);
+    rig.run_group_turn("@小鲸鱼 试试回归门", 86001, "call-iff-narrow");
 
     assert_eventually(
         LONG,
@@ -1737,19 +1817,18 @@ fn seam6_regression_gate_checklists_iff_narrowing_soft_hurt_and_ledger() {
             >= 1
     );
 
-    // 2. One-step owner undo via /persona undo <id>
+    // Narrowed applications also carry their own activation receipt.
     let (_, list) = rig.console("GET", "/api/personas/suggestions", None);
-    let suggestion_id = list["suggestions"]
+    let applied = list["suggestions"]
         .as_array()
         .unwrap()
         .iter()
         .find(|s| s["status"] == "applied")
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .expect("narrowed suggestion");
+    assert_eq!(applied["applicationOrigin"], "narrowed");
+    let command = rig.notified_undo(applied);
     let prev_private_count = lock(&rig.onebot).private_sends.len();
-    rig.push_private_message(OWNER_QQ, &format!("/persona undo {suggestion_id}"), 86002);
+    rig.push_private_message(OWNER_QQ, &command, 86002);
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1782,8 +1861,7 @@ fn seam6_regression_gate_checklists_iff_narrowing_soft_hurt_and_ledger() {
         name: "persona_suggest_edit".into(),
         args: bad_core_args.clone(),
     });
-    rig.model.push_turn(ModelAction::Text("嗯。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 危机测试", 86003);
+    rig.run_group_turn("@小鲸鱼 危机测试", 86003, "call-hard-hurt");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1806,8 +1884,7 @@ fn seam6_regression_gate_checklists_iff_narrowing_soft_hurt_and_ledger() {
         name: "persona_suggest_edit".into(),
         args: bad_core_args,
     });
-    rig.model.push_turn(ModelAction::Text("好的。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 重复测试", 86004);
+    rig.run_group_turn("@小鲸鱼 重复测试", 86004, "call-hard-hurt-retry");
     assert_eventually(
         LONG,
         Duration::from_millis(20),
@@ -1853,8 +1930,7 @@ fn seam6_regression_gate_checklists_iff_narrowing_soft_hurt_and_ledger() {
             "evidenceMessageIds": ["96001"]
         }),
     });
-    rig.model.push_turn(ModelAction::Text("好。".into()));
-    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 漂移测试", 86005);
+    rig.run_group_turn("@小鲸鱼 漂移测试", 86005, "call-seam6-drift");
     assert_eventually(
         LONG,
         Duration::from_millis(20),

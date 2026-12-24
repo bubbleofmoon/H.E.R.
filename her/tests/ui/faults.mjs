@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { verifyRuleHistory } from './walk.mjs';
+import { verifyBackupRace } from './backupTiming.mjs';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
+import { verifySchedule, verifyScheduleRace, verifySharedEditors } from './schedule.mjs';
+import { verifyTimingRestart, verifyTimingRestore } from './timingRestore.mjs';
 import { verifyPalette } from './palette.mjs';
+import { verifyBehaviorLinks, verifyRetainedList } from './inspection.mjs';
 
 const LIVE_POLL_PATHS = new Set([
   '/api/status',
@@ -423,6 +428,9 @@ export async function runFaultSuite({
           await drawer.getByRole('button', { name: '关闭抽屉' }).click();
           await drawer.waitFor({ state: 'hidden', timeout: 8000 });
         });
+      await runCheck(results, page, watcher, 'retained-list-keyboard',
+        'Read retained and exact turns from drawer and Audit without a write', () =>
+          verifyRetainedList(page, fixture, () => openPage(page, canonical, '/audit', pages.audit)));
 
       await openPage(page, canonical, '/settings', pages.settings);
 
@@ -964,10 +972,76 @@ export async function runFaultSuite({
           await saveBar.waitFor({ state: 'hidden', timeout: 5000 });
         });
 
+      await runCheck(results, page, watcher, 'behavior-rule-links',
+        'Navigate from Behavior with one keyboard discard decision', () =>
+          verifyBehaviorLinks(page, () => openPage(page, canonical, '/behavior', pages.behavior)));
+
+      await runCheck(results, page, watcher, 'schedule-keyboard',
+        'Atomic schedule, midnight boundary, history and keyboard retry', async () => {
+          await openPage(page, canonical, '/schedule', pages.schedule);
+          await allowHttpErrors(page, [409], () => verifySchedule(page, fixture.api), '/api/settings/schedule');
+        });
+
+      await runCheck(results, page, watcher, 'schedule-two-browsers',
+        'Review competing Schedule, Settings, Memory and drawer drafts in two browsers', async () => {
+          await withPage(browser, viewport, fixture.origin, async peer => {
+            const peerWatcher = attachIssueWatchers(peer);
+            try {
+              await peer.goto(`${canonical}/login`, { waitUntil: 'domcontentloaded' });
+              await peer.getByPlaceholder('输入管理员密码…').fill('fixture-phrase-one');
+              await peer.getByRole('button', { name: '登录' }).first().click();
+              await peer.waitForURL(url => url.pathname === '/');
+              await Promise.all([page, peer].map(p => openPage(p, canonical, '/schedule', pages.schedule)));
+              const path = '/api/settings/schedule';
+              await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+                () => verifyScheduleRace(page, peer, fixture.api), path), path);
+              await Promise.all([
+                openPage(page, canonical, '/settings', pages.settings),
+                openPage(peer, canonical, '/memory', pages.memory),
+              ]);
+              await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+                () => verifySharedEditors(page, peer, fixture.api), path), path);
+              const issues = await peerWatcher.drain();
+              assert.equal(issues.length, 0, issues.join('; '));
+            } finally {
+              peerWatcher.detach();
+            }
+          });
+        });
+
+      await runCheck(results, page, watcher, 'backup-schedule-conflicts',
+        'Backups and Schedule refuse stale changes in both directions', async () => {
+          await withPage(browser, viewport, fixture.origin, async peer => {
+            const peerWatcher = attachIssueWatchers(peer);
+            try {
+              await peer.goto(`${canonical}/login`, { waitUntil: 'domcontentloaded' });
+              await peer.getByPlaceholder('输入管理员密码…').fill('fixture-phrase-one');
+              await peer.getByRole('button', { name: '登录' }).first().click();
+              await peer.waitForURL(url => url.pathname === '/');
+              await Promise.all([
+                openPage(page, canonical, '/system', pages.system),
+                openPage(peer, canonical, '/schedule', pages.schedule),
+              ]);
+              await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+                () => verifyBackupRace(page, peer, fixture.api), '/api/settings/schedule'), '/api/backups/settings');
+              const issues = await peerWatcher.drain();
+              assert.equal(issues.length, 0, issues.join('; '));
+            } finally {
+              peerWatcher.detach();
+            }
+          });
+        });
+
       await runCheck(results, page, watcher, 'palette-setting-keyboard',
         'Keyboard traversal, composition and expiry in the settings palette', async () => {
           await openPage(page, canonical, '/settings', pages.settings);
           await verifyPalette(page, fixture, allowHttpErrors);
+        });
+
+      await runCheck(results, page, watcher, 'rules-post-commit-read',
+        'Rule history read failure keeps the committed switch and retry only reads', async () => {
+          await openPage(page, canonical, '/rules', pages.rules);
+          await verifyRuleHistory(page);
         });
 
       await runCheck(results, page, watcher, 'mid-edit-401-expiry',
@@ -1051,6 +1125,17 @@ export async function runFaultSuite({
           assert.equal(storedTheme, null, `Expected unset localStorage.herTheme, got ${storedTheme}`);
           const hasDark = await darkPage.evaluate(() => document.documentElement.classList.contains('dark'));
           assert.equal(hasDark, true, 'Expected documentElement.classList.contains("dark") === true');
+        });
+      await runCheck(results, darkPage, watcher, 'timing-reset-undo',
+        'Restore one default and refuse stale or colliding undo before a verified retry', async () => {
+          await allowHttpErrors(darkPage, [409], () => verifyTimingRestore(
+            darkPage, fixture.api, () => openPage(darkPage, canonical, '/settings', pages.settings),
+          ), '/api/settings/undo');
+        });
+      await runCheck(results, darkPage, watcher, 'timing-restart',
+        'Preserve timing revisions, history and backup policy across a real fixture restart', async () => {
+          await darkPage.goto('about:blank');
+          await verifyTimingRestart(fixture);
         });
     } finally {
       watcher.detach();

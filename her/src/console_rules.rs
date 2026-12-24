@@ -4,9 +4,16 @@
 use crate::console_front::AdminCaller;
 use crate::runtime::RuntimeContext;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
 
 const JSON_TYPE: &str = "application/json; charset=utf-8";
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static BEFORE_RULE_HISTORY: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    pub(crate) static BEFORE_RULE_WRITE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
 
 pub fn is_route(path: &str) -> bool {
     path == "/api/rules" || path == "/api/rules/toggle"
@@ -45,32 +52,7 @@ fn body_fields(body: &str, allowed: &[&str]) -> Result<Map<String, Value>, (u16,
     Ok(fields)
 }
 
-fn rule_audit_map(context: &RuntimeContext) -> (HashMap<&'static str, Value>, Vec<Value>) {
-    let Ok(history) = crate::settings::history(context, None, None, None) else {
-        return (HashMap::new(), Vec::new());
-    };
-    let Some(entries) = history["entries"].as_array() else {
-        return (HashMap::new(), Vec::new());
-    };
-    let mut latest: HashMap<&'static str, Value> = HashMap::new();
-    let mut recent: Vec<Value> = Vec::new();
-    for entry in entries {
-        let Some(key) = entry["setting"].as_str() else {
-            continue;
-        };
-        let Some(rule) = crate::rules::find(key) else {
-            continue;
-        };
-        latest.entry(rule.id).or_insert_with(|| entry.clone());
-        if recent.len() < 20 {
-            recent.push(entry.clone());
-        }
-    }
-    (latest, recent)
-}
-
-fn rule_view(entry: &crate::rules::RuleEntry, cfg: &Value, last_audit: Option<&Value>) -> Value {
-    let enabled = crate::rules::enabled(entry, cfg);
+fn rule_view(entry: &crate::rules::RuleEntry, cfg: &Value, enabled: bool, last_audit: Option<&Value>) -> Value {
     let (effective_enabled, dependency_note) = if entry.id == "rules.redLines.noLeaks" {
         let legacy_guard = crate::settings::OUTBOUND_GUARD.switch(cfg);
         let eff = enabled && legacy_guard;
@@ -96,18 +78,18 @@ fn rule_view(entry: &crate::rules::RuleEntry, cfg: &Value, last_audit: Option<&V
 }
 
 fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
-    let cfg = context
-        .load_config()
-        .map_err(|e| (503, e.to_string()))?;
-    let (latest, recent) = rule_audit_map(context);
+    let (cfg, history) = crate::settings::rule_snapshot(context).map_err(|error| (503, error))?;
+    let available = history.is_some();
+    let history = history.unwrap_or_default();
     let rules: Vec<Value> = crate::rules::CATALOG
         .iter()
-        .map(|entry| rule_view(entry, &cfg, latest.get(entry.id)))
+        .map(|entry| rule_view(entry, &cfg, crate::rules::enabled(entry, &cfg), history.latest.get(entry.setting.key)))
         .collect();
     Ok(json!({
         "ok": true,
         "rules": rules,
-        "recentAudit": recent,
+        "recentAudit": history.recent,
+        "historyAvailable": available,
     }))
 }
 
@@ -126,8 +108,19 @@ fn toggle(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
         .ok_or((400, "enabled must be true or false".to_string()))?;
     let confirm = crate::settings::confirm_field(&Value::Object(fields.clone()))?;
     crate::settings::check_confirmation(confirm, &[entry.setting])?;
-    caller.with_authority(|authority| {
+    #[cfg(test)]
+    BEFORE_RULE_WRITE.with(|slot| {
+        if let Some(run) = slot.take() {
+            run();
+        }
+    });
+    let mut reply = caller.with_authority(|authority| {
         crate::config_tx::commit_setting_write(context, authority, || {
+            // A concurrent Settings save may have changed the guard before we took the gate.
+            // Read once without queuing behind another writer or querying after commit.
+            let deadline = std::time::Instant::now() + crate::settings::WAL_SWITCH_WAIT;
+            let cfg = context.load_config_document_now(deadline, None)
+                .map_err(|_| (503, "rule configuration is unavailable".to_string()))?;
             let applied = crate::settings::apply(
                 context,
                 entry.setting.key,
@@ -135,21 +128,26 @@ fn toggle(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
                 "administrator",
                 "console",
             )?;
-            let cfg = context
-                .load_config()
-                .map_err(|e| (503, e.to_string()))?;
-            let last_audit = crate::settings::history(context, Some(entry.id), None, None)
-                .ok()
-                .and_then(|h| h["entries"].as_array().and_then(|a| a.first().cloned()));
-            let reply = json!({
+            Ok(json!({
                 "ok": true,
                 "id": entry.id,
-                "enabled": enabled,
+                "enabled": applied.value,
                 "changed": applied.changed,
                 "revision": applied.revision,
-                "rule": rule_view(entry, &cfg, last_audit.as_ref()),
-            });
-            Ok(reply)
+                "historyAvailable": false,
+                "rule": rule_view(entry, &cfg, enabled, None),
+            }))
         })
-    })
+    })?;
+    // The switch already committed. An unavailable receipt must never turn this into a failed write.
+    if let Some(revision) = reply["revision"].as_i64() {
+        match crate::settings::rule_receipt(context, entry.setting.key, revision) {
+            Ok(audit) => {
+                reply["rule"]["lastAudit"] = audit;
+                reply["historyAvailable"] = json!(true);
+            }
+            Err(error) => eprintln!("[rules] 变更记录暂不可用：{error}"),
+        }
+    }
+    Ok(reply)
 }
