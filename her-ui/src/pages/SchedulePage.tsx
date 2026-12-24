@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Plus, RefreshCw } from 'lucide-react';
 import {
   ApiRequestError,
@@ -30,6 +30,7 @@ import {
   refreshSharedScheduleSettings,
   runTaskNow,
   subscribeScheduleSync,
+  subscribeSettingsRead,
 } from '../api/system';
 import { Badge, Button, Callout, PageHeader, Tabs } from '../components/Primitives';
 import { useConsole, usePageEditor } from '../stores/consoleStore';
@@ -112,6 +113,24 @@ export const SchedulePage: React.FC = () => {
       setDirtyEntry(null);
     };
   }, [setDirtyEntry]);
+
+  // A delayed trusted read can be the first confirmation of an interrupted timing save.
+  const reconcileTimingRead = useCallback((rows: SettingItemView[] | null, writing: boolean) => {
+    if (writing || !rows) return;
+    setDirtyDrafts((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const item of rows) {
+        if (item.scope === 'global' && isTimingKey(item.key) && item.key in next &&
+            !isSettingDraftDirty(item, next[item.key])) {
+          delete next[item.key];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+  useLayoutEffect(() => subscribeSettingsRead(reconcileTimingRead), [reconcileTimingRead]);
 
   const scheduleSettings = useMemo(
     () => (verifiedSettings ?? settings).filter((s) => s.group === 'schedule'),
@@ -450,7 +469,9 @@ export const SchedulePage: React.FC = () => {
     }));
     const touchesBackup = changes.some(c => c.setting.key === 'backup.time');
     const saved: typeof changes = [];
+    const settledTiming: typeof changes = [];
     const failures: string[] = [];
+    let timingNeedsReadback = false;
     const current = ({ setting, generation }: typeof changes[number]) =>
       (settingEditGenRef.current[setting.key] ?? 0) === generation;
 
@@ -480,6 +501,7 @@ export const SchedulePage: React.FC = () => {
           if (mountedRef.current) setTimingConflict(true);
           failures.push('日程时间已在别处更改，草稿已保留');
         } else {
+          timingNeedsReadback = result.state === 'uncertain';
           const outcome = result.state === 'refused' ? '保存被拒绝' : '结果未确认';
           failures.push(`日程时间${outcome}：${formatErrorMessage(result.error)}`);
         }
@@ -502,10 +524,21 @@ export const SchedulePage: React.FC = () => {
       const verified = await verifyLiveScheduleBaseline();
       if (!mountedRef.current || session !== getSessionRevision()) return;
       if (!verified) failures.push('刷新失败，请刷新核对后再操作');
-      if (saved.length) {
+      if (timingNeedsReadback && verified) {
+        const current = readTiming(getSharedScheduleState().settings);
+        const matched = current
+          ? timing.filter(({ setting, value }) =>
+              isTimingKey(setting.key) && current[setting.key] === value)
+          : [];
+        if (matched.length) {
+          settledTiming.push(...matched);
+          if (current) setTimingBase(current);
+        }
+      }
+      if (saved.length || settledTiming.length) {
         setDirtyDrafts(prev => {
           const next = { ...prev };
-          for (const item of saved) {
+          for (const item of [...saved, ...settledTiming]) {
             if (current(item)) delete next[item.setting.key];
           }
           return next;

@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { markSessionChanged } from '../api/client';
-import { hasActiveScheduleWrites } from '../api/system';
+import { readTiming } from '../api/scheduleTiming';
+import { hasActiveScheduleWrites, refreshSharedScheduleSettings } from '../api/system';
 import { ConfirmModal, StickySaveBar, ToastHost } from '../components/Primitives';
 import { ConsoleProvider } from '../stores/consoleStore';
 import { SchedulePage } from './SchedulePage';
@@ -167,6 +168,39 @@ it('reads back an interrupted response without replaying a write', async () => {
   expect(screen.getByLabelText(BACKUP)).toHaveValue('06:00');
   expect(screen.queryByRole('button', { name: '保存' })).toBeNull();
   expect(screen.getByLabelText(DIGEST)).toHaveValue('02:17');
+});
+
+it('retires a lost timing draft after verified readback before an external revert', async () => {
+  const { saved, write, requests, failReads, enableReads } = await fixture();
+  write.mockImplementationOnce(async settings => {
+    Object.assign(saved, settings);
+    failReads();
+    throw new Error('interrupted');
+  });
+  edit({ [DIGEST]: '05:00' });
+  save();
+  await screen.findByText(/结果未确认/);
+  expect(screen.getByLabelText(DIGEST)).toHaveValue('05:00');
+
+  enableReads();
+  await act(async () => {
+    expect(readTiming(await refreshSharedScheduleSettings())).toMatchObject({ [DIGEST]: '05:00' });
+  });
+  await waitFor(() => expect(screen.queryByRole('button', { name: '保存' })).toBeNull());
+
+  saved[DIGEST] = INITIAL[DIGEST];
+  await act(async () => {
+    await refreshSharedScheduleSettings();
+  });
+  await waitFor(() => expect(screen.getByLabelText(DIGEST)).toHaveValue(INITIAL[DIGEST]));
+
+  edit({ [CHECK]: 22 });
+  save();
+  await waitFor(() => expect(requests).toHaveLength(2));
+  expect(requests[1]).toEqual({
+    path: BATCH,
+    body: { settings: { [CHECK]: 22 }, expectedTiming: INITIAL },
+  });
 });
 
 it('blocks a remounted editor during a pending save and refreshes the new page without replay', async () => {

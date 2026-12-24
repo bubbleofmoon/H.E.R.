@@ -83,7 +83,7 @@ export function restoreTiming(
       const raw = await undoGlobalSetting(entry.entry, Boolean(item.confirm), expected);
       return raw.ok === true && raw.entry === entry.entry && raw.setting === item.key && raw.stored === entry.old;
     }
-    const raw = await resetSettingValue(item.key, Boolean(item.confirm), item.editRevision, expected);
+    const raw = await resetSettingValue(item.key, Boolean(item.confirm), undefined, expected);
     return raw.ok === true && raw.setting === item.key && raw.value === item.default &&
       typeof raw.revision === 'number' && Number.isSafeInteger(raw.revision) && raw.revision > 0 && typeof raw.changed === 'boolean';
   }));

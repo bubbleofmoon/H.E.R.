@@ -99,6 +99,39 @@ fn timing_undo_absent_predecessor_honors_guards_and_refuses_stale_entry() {
 }
 
 #[test]
+fn timing_undo_resolves_its_target_after_the_first_look_under_the_commit_gate() {
+    let (_root, context) = settings_fixture("undo-authoritative-target");
+    let key = "memory.digest.time";
+    assert_eq!(schedule_setting(&context, key, json!("05:00")).0, 200);
+    let entry = history_page(&context, "?setting=memory.digest.time").0[0]["entry"]
+        .as_i64()
+        .unwrap()
+        + 1;
+    let other = context.clone();
+    crate::console_settings::AFTER_UNDO_LOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            assert_eq!(schedule_setting(&other, key, json!("06:10")).0, 200);
+        }));
+    });
+
+    let (status, body) = post(
+        &context,
+        "/api/settings/undo",
+        json!({"entry": entry, "expectedTiming": timing("06:10", "04:00")}),
+    );
+
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(setting_view(&context, key)["value"], json!("05:00"));
+
+    let (status, body) = post(
+        &context,
+        "/api/settings/undo",
+        json!({"entry": entry + 100, "expectedTiming": timing("05:00", "04:00")}),
+    );
+    assert_eq!(status, 404, "unknown entries must win over expectedTiming validation: {body}");
+}
+
+#[test]
 fn schedule_rejects_bad_expected_timing_and_stale_untouched_baseline() {
     let (root, context) = settings_fixture("schedule-conflict");
     let invalid = [

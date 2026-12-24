@@ -336,7 +336,8 @@ fn undo(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     };
     confirmed(&fields, target)?;
     let commit = || -> Result<Value, (u16, String)> {
-        check_restore_timing(context, target, fields.get("expectedTiming"))?;
+        let restore_target = entry_setting(context, entry)?;
+        check_restore_timing(context, Some(restore_target), fields.get("expectedTiming"))?;
         let permit = |setting: &crate::settings::Setting| -> Result<(), (u16, String)> {
             if target.is_none() && !access && setting.confirmed() {
                 return Err((409, format!("{} is a security setting: send the undo again", setting.key)));

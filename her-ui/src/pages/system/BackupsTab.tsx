@@ -290,6 +290,12 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
   };
 
   const save = useLatestCallback(handleSaveBackupSettings);
+  const discardBackupDirty = useLatestCallback(() => {
+    for (const field of ['dir', 'keepDays', 'time', 'includeState'] as const) {
+      backupFieldGenRef.current[field] = (backupFieldGenRef.current[field] ?? 0) + 1;
+    }
+    setBackupDirty({});
+  });
   const dirtyCount = Object.keys(backupDirty).length;
   useLayoutEffect(() => {
     if (!dirtyCount) return;
@@ -298,10 +304,10 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
       label: `备份策略有 ${dirtyCount} 项未保存更改`,
       hasValidationErrors: busy || backupSaveActive,
       onSave: save,
-      onDiscard: () => setBackupDirty({}),
+      onDiscard: discardBackupDirty,
     });
     return () => setDirtyEntry(null);
-  }, [backupSaveActive, busy, dirtyCount, save, setBackupDirty, setDirtyEntry]);
+  }, [backupSaveActive, busy, dirtyCount, discardBackupDirty, save, setDirtyEntry]);
 
   const handleRunBackupNow = () => {
     if (busy) return;

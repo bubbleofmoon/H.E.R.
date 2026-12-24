@@ -501,7 +501,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setPendingCount(Array.isArray(items) ? items.length : 0);
     }
 
-    if (generation === getSettingsWriteGen()) {
+    if (generation !== null && generation === getSettingsWriteGen() && !hasActiveScheduleWrites()) {
       const response = settingsRes.status === 'fulfilled' ? settingsRes.value : null;
       const rows = response?.settings;
       const checked = Boolean(response?.ok && !response.storeError && Array.isArray(rows));

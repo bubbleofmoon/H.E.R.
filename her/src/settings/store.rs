@@ -3496,16 +3496,21 @@ pub(crate) fn check_expected_timing(
 ) -> Result<(), (u16, String)> {
     let Some(expected) = expected else { return Ok(()) };
     let keys = [&super::DIGEST_TIME, &super::BACKUP_TIME, &super::DIGEST_CHECK_MINUTE];
-    if expected.as_object().map(|values| values.len()) != Some(keys.len())
-        || keys.iter().any(|key| key.normalize(&expected[key.key]).is_none())
-    {
+    if expected.as_object().map(|values| values.len()) != Some(keys.len()) {
         return Err((400, "expectedTiming must contain all three valid schedule times".to_string()));
+    }
+    let mut normalized = serde_json::Map::with_capacity(keys.len());
+    for key in keys {
+        let value = key
+            .normalize(&expected[key.key])
+            .ok_or_else(|| (400, "expectedTiming must contain all three valid schedule times".to_string()))?;
+        normalized.insert(key.key.to_string(), value);
     }
 
     let mut document = raw_config(context).map_err(|error| (503, error))?;
     let stored = stored_values(context).map_err(|error| (503, error))?;
     overlay_values(&mut document, &stored);
-    if keys.iter().any(|key| key.read(&document) != expected[key.key]) {
+    if keys.iter().any(|key| key.read(&document) != normalized[key.key]) {
         return Err((409, TIMING_CONFLICT.to_string()));
     }
     Ok(())

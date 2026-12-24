@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { readTiming, saveTiming } from './scheduleTiming';
+import type { SettingItemView } from './client';
+import { readTiming, restoreTiming, saveTiming } from './scheduleTiming';
 
 type Applied = { setting: string; value: unknown; revision: unknown; changed?: unknown };
 const baseline = { 'memory.digest.time': '03:00', 'backup.time': '04:00', 'memory.digest.checkMinute': 21 };
@@ -82,5 +83,42 @@ describe('effective timing snapshots', () => {
     { rows: [...rows.slice(0, 2), { ...rows[2], value: '21' }] },
   ])('refuses incomplete or unreliable timing snapshots', ({ rows }) => {
     expect(readTiming(rows)).toBeNull();
+  });
+
+  it('resets timing from the effective snapshot without an edit revision', async () => {
+    const resetBodies: Record<string, unknown>[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input, init) => {
+      const path = String(input);
+      if (path === '/api/settings/reset') {
+        resetBodies.push(JSON.parse(String(init?.body)));
+        return Response.json({
+          ok: true,
+          setting: 'memory.digest.time',
+          value: '03:00',
+          revision: 2,
+          changed: true,
+        });
+      }
+      if (path === '/api/settings') {
+        return Response.json({ ok: true, settings: rows });
+      }
+      throw new Error(`unexpected request ${path}`);
+    }));
+    const item = {
+      ...rows[0],
+      value: '02:00',
+      default: '03:00',
+      confirm: false,
+      editRevision: 'a'.repeat(64),
+      applies: 'live',
+      label: 'Digest time',
+      hint: '',
+    } as unknown as SettingItemView;
+
+    const result = await restoreTiming(item, baseline);
+
+    expect(result).toMatchObject({ state: 'committed' });
+    expect(resetBodies).toEqual([{ setting: 'memory.digest.time', expectedTiming: baseline }]);
+    expect(resetBodies[0]).not.toHaveProperty('expectedRevision');
   });
 });

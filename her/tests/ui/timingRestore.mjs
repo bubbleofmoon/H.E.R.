@@ -26,7 +26,9 @@ export async function verifyTimingRestore(page, api, showSettings) {
   assert.equal(reset.status(), 200);
   const resetBody = await reset.json();
   assert.equal(resetBody.setting, DIGEST);
-  assert.deepEqual(reset.request().postDataJSON().expectedTiming, timing('06:10', '04:00', 21));
+  assert.deepEqual(reset.request().postDataJSON(), {
+    setting: DIGEST, expectedTiming: timing('06:10', '04:00', 21),
+  });
   assert.equal(resetBody.value, '03:00');
   const rows = Object.fromEntries((await api('/api/settings')).settings.map(row => [row.key, row.value]));
   assert.deepEqual([rows[DIGEST], rows[BACKUP], rows[MINUTE]], ['03:00', '04:00', 21]);
