@@ -100,6 +100,9 @@ impl VisualGate {
         pixels: &[u8],
         point: Point,
     ) -> Result<Point, Refusal> {
+        if self.selected == Some(current.window) && current.revision > self.latest_revision {
+            self.latest_revision = current.revision;
+        }
         let Some((pending_frame, pending_view, pending_pixels)) = self.pending.as_ref() else {
             return Err(Refusal::Stale);
         };
@@ -397,6 +400,9 @@ mod tests {
                 Err(Refusal::Stale)
             );
 
+            let mut gate = VisualGate::default();
+            gate.select(3);
+            gate.grant_input(3).unwrap();
             let older = gate.observe(base, &image).unwrap();
             let pending = gate.observe(base, &image).unwrap();
             assert_eq!(
@@ -408,6 +414,9 @@ mod tests {
                 Err(Refusal::Stale)
             );
 
+            let mut gate = VisualGate::default();
+            gate.select(3);
+            gate.grant_input(3).unwrap();
             let pending = gate.observe(base, &image).unwrap();
             let newer = gate.observe(change, &pixels(change));
             if change.eligible {
@@ -433,5 +442,30 @@ mod tests {
         assert_eq!(gate.observe(view(1, 1), &image), Err(Refusal::Stale));
         assert_eq!(gate.dispatch(current, v, &image, HIT), Ok(HIT));
         assert_eq!(gate.observe(view(1, 1), &image), Err(Refusal::Stale));
+    }
+
+    #[test]
+    fn a_live_revision_seen_by_dispatch_rejects_delayed_captures() {
+        let first = view(1, 1);
+        let delayed = view(1, 2);
+        let live = view(1, 3);
+        let newer = view(1, 4);
+        let mut gate = VisualGate::default();
+        gate.select(1);
+        gate.grant_input(1).unwrap();
+        let pending = gate.observe(first, &pixels(first)).unwrap();
+
+        assert_eq!(
+            gate.dispatch(pending, live, &pixels(live), HIT),
+            Err(Refusal::Stale)
+        );
+        assert_eq!(gate.observe(delayed, &pixels(delayed)), Err(Refusal::Stale));
+
+        assert_eq!(
+            gate.dispatch(pending, newer, &pixels(newer), HIT),
+            Err(Refusal::Stale)
+        );
+        assert_eq!(gate.observe(live, &pixels(live)), Err(Refusal::Stale));
+        assert!(gate.pending.is_none());
     }
 }
