@@ -116,6 +116,7 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
     }
 
     const execute = async (rethrow = false) => {
+      const session = getSessionRevision();
       setBusy(true);
       try {
         const body: Record<string, unknown> = {};
@@ -138,7 +139,6 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
           }
           body.at = entry.nextRunAt;
         }
-        const session = getSessionRevision();
         const submit = () => runScheduleAction(entry.id, action, body);
         if (action === 'approve' || action === 'deny') {
           if (!await runScheduleDecision(entry.id, submit)) return;
@@ -151,6 +151,7 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
         pushToast(`已提交操作：${entry.id} -> ${action}`, 'success');
         await onRefreshUpcoming();
       } catch (err) {
+        if (session !== getSessionRevision()) return;
         const msg = formatErrorMessage(err, '执行日程操作失败');
         if (rethrow) {
           throw new Error(msg);

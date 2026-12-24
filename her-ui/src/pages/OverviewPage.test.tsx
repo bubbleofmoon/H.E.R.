@@ -370,6 +370,22 @@ describe('participation mode controls', () => {
     expect(ui.behavior()).toHaveValue('saved 2');
   });
 
+  it('preserves a trailing space typed while the earlier preset save is pending', async () => {
+    const { state, posts, mount } = installModeMock({ mode: 'closed-agent', closedAgentPreset: 'saved' });
+    const ui = mount();
+    await waitFor(() => expect(ui.behavior()).toHaveValue('saved'));
+    fireEvent.change(ui.behavior(), { target: { value: 'submitted' } });
+    ui.submitBehavior();
+    await waitFor(() => expect(posts).toHaveLength(1));
+
+    fireEvent.change(ui.behavior(), { target: { value: 'submitted ' } });
+    const before = ui.reads();
+    state.closedAgentPreset = 'submitted';
+    await act(async () => { posts[0].resolve(Response.json({ ok: true, ...state })); });
+    await waitFor(() => expect(ui.reads()).toBeGreaterThan(before));
+    expect(ui.behavior()).toHaveValue('submitted ');
+  });
+
   it('releases a superseded mode write lock while its response is still pending', async () => {
     const { state, posts, mount } = installModeMock({ mode: 'closed-agent', closedAgentPreset: 'saved' });
     const ui = mount();

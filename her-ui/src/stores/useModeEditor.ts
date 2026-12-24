@@ -17,6 +17,11 @@ function submitted(edit: ModeDraft): ModeSelection {
   };
 }
 
+function matchesCommittedDraft(edit: ModeDraft, committed: ModeSelection): boolean {
+  return edit.mode === committed.mode &&
+    (edit.mode !== 'closed-agent' || edit.preset === committed.closedAgentPreset);
+}
+
 export function useModeEditor() {
   const { statusDetail, statusPhase, modeSaving, commitMode } = useConsole();
   const saved = statusDetail ? selectionOf(statusDetail) : null;
@@ -51,7 +56,7 @@ export function useModeEditor() {
     const next = submitted(draft);
     if (await commitMode(next, draft.expected)) {
       // Keep later typing against our confirmed commit. A discarded draft stays discarded.
-      setDraft(current => current && current !== draft && !sameSelection(submitted(current), next)
+      setDraft(current => current && current !== draft && !matchesCommittedDraft(current, next)
         ? { ...current, expected: next } : null);
     }
   }, [commitMode, draft, setDraft]);

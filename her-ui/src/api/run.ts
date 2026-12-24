@@ -345,11 +345,7 @@ export interface ModelRoutesResponse {
 
 export async function fetchStatusDetail(): Promise<StatusDetail> {
   const status = await apiRequest<StatusDetail>('/api/status', { method: 'GET' });
-  if (typeof status?.mode !== 'string' || !status.mode.trim() ||
-      (status.closedAgentPreset !== undefined && typeof status.closedAgentPreset !== 'string')) {
-    throw new Error('参与状态不可用');
-  }
-  return { ...status, mode: canonicalMode(status.mode) };
+  return { ...status, ...normalizeModeSelection(status) };
 }
 
 export interface ModeSelection {
@@ -357,8 +353,19 @@ export interface ModeSelection {
   closedAgentPreset: string;
 }
 
+function normalizeModeSelection(status: unknown): ModeSelection {
+  const value = status && typeof status === 'object'
+    ? status as { mode?: unknown; closedAgentPreset?: unknown }
+    : {};
+  if (typeof value.mode !== 'string' || !value.mode.trim() ||
+      (value.closedAgentPreset !== undefined && typeof value.closedAgentPreset !== 'string')) {
+    throw new Error('参与状态不可用');
+  }
+  return { mode: canonicalMode(value.mode), closedAgentPreset: value.closedAgentPreset ?? '' };
+}
+
 export function selectionOf(status: StatusDetail): ModeSelection {
-  return { mode: status.mode, closedAgentPreset: status.closedAgentPreset ?? '' };
+  return normalizeModeSelection(status);
 }
 
 export function sameSelection(a: ModeSelection, b: ModeSelection): boolean {
@@ -368,15 +375,15 @@ export function sameSelection(a: ModeSelection, b: ModeSelection): boolean {
 export async function saveMode(next: ModeSelection, expected: ModeSelection | 'retired'): Promise<ModeSelection> {
   const mode = canonicalMode(next.mode);
   if (!MODE_OPTIONS.some(option => option.value === mode)) throw new Error('请选择支持的参与模式');
-  if (expected === 'retired') {
-    return apiRequest('/api/mode', { method: 'POST', body: { mode, expected: { retired: true } } });
-  }
-  return apiRequest('/api/mode', {
+  const response = await apiRequest<unknown>('/api/mode', {
     method: 'POST',
-    body: mode === 'closed-agent'
-      ? { mode, closedAgentPreset: next.closedAgentPreset, expected }
-      : { mode, expected },
+    body: expected === 'retired'
+      ? { mode, expected: { retired: true } }
+      : mode === 'closed-agent'
+        ? { mode, closedAgentPreset: next.closedAgentPreset, expected }
+        : { mode, expected },
   });
+  return normalizeModeSelection(response);
 }
 
 export async function saveRoleMode(

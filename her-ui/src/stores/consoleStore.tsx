@@ -1196,6 +1196,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         );
         return;
       }
+      // The desktop bearer is discarded below even when logout could not reach
+      // the server. Fence delayed work and clear session-scoped listeners first.
+      markSessionChanged();
     } finally {
       signingOutRef.current = false;
     }

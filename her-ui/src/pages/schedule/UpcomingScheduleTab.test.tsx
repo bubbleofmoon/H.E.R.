@@ -1,8 +1,9 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { UpcomingScheduleTab } from './UpcomingScheduleTab';
+import { markSessionChanged } from '../../api/client';
 
 const runScheduleActionMock = vi.fn().mockResolvedValue({ ok: true });
 const openConfirmMock = vi.fn();
@@ -99,6 +100,52 @@ describe('UpcomingScheduleTab HER attribution and group approvals', () => {
     expect(runScheduleActionMock).toHaveBeenCalledWith('approval:remapp-1', action, {});
     expect(refreshAfterDecision).toHaveBeenCalledTimes(1);
     expect(runScheduleDecision).toHaveBeenCalledWith('approval:remapp-1', expect.any(Function));
+    expect(onRefreshUpcoming).not.toHaveBeenCalled();
+  });
+
+  it('drops a late action failure after the browser session changes', async () => {
+    vi.clearAllMocks();
+    let rejectAction!: (reason?: unknown) => void;
+    runScheduleActionMock.mockReturnValueOnce(new Promise((_, reject) => { rejectAction = reject; }));
+    const user = userEvent.setup();
+    const setBusy = vi.fn();
+    const onRefreshUpcoming = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <UpcomingScheduleTab
+        loading={false}
+        busy={false}
+        setBusy={setBusy}
+        entries={[{
+          id: 'item:late-failure', kind: 'reminder', creator: 'her', conversation: 'group:420042',
+          nextRunAt: Date.UTC(2026, 5, 1, 9, 0), repeat: '一次', action: '旧会话动作',
+          status: 'active', createdAt: Date.UTC(2026, 5, 1, 8, 0), lastResult: null,
+          actions: ['pause'], targetUserId: '1001', targetName: '小明',
+        }]}
+        history={[]}
+        timeZone={{ name: 'UTC', offsetSeconds: 0, label: 'UTC' }}
+        conversations={[]}
+        scheduleSettings={[]}
+        dirtyDrafts={{}}
+        onDraftChange={vi.fn()}
+        onResetSetting={vi.fn()}
+        createOpen={false}
+        setCreateOpen={vi.fn()}
+        createGenRef={{ current: 0 }}
+        mountedRef={{ current: true }}
+        onRefreshUpcoming={onRefreshUpcoming}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: '暂停' }));
+    expect(runScheduleActionMock).toHaveBeenCalledWith('item:late-failure', 'pause', {});
+    await act(async () => {
+      markSessionChanged();
+      rejectAction(new Error('late failure'));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(setBusy).toHaveBeenLastCalledWith(false));
+    expect(pushToastMock).not.toHaveBeenCalled();
     expect(onRefreshUpcoming).not.toHaveBeenCalled();
   });
 });
