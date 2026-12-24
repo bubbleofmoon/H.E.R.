@@ -15,7 +15,7 @@ import {
 } from '../../api/system';
 import { EmptyState, SkeletonRows } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader, Select, SettingField, TextInput } from '../../components/Primitives';
-import { useConsole } from '../../stores/consoleStore';
+import { useConsole, usePageEditor } from '../../stores/consoleStore';
 import {
   RuntimeZoneInfo,
   formatErrorMessage,
@@ -86,6 +86,13 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
   const [editingEntry, setEditingEntry] = useState<ScheduleEntry | null>(null);
   const [editText, setEditText] = useState('');
   const [editLocalAt, setEditLocalAt] = useState('');
+  usePageEditor(false, React.useMemo(() => {
+    const creating = remText || (createOpen && (remConv || remLocalAt || remRepeatKind !== 'once' ||
+      remEveryMinutes !== '60' || remDailyHour !== '9' || remDailyMinute !== '0'));
+    const editing = editingEntry && (editText !== (editingEntry.action || '') || editLocalAt);
+    return creating || editing ? { label: '提醒草稿' } : null;
+  }, [createOpen, remConv, remText, remLocalAt, remRepeatKind, remEveryMinutes, remDailyHour, remDailyMinute,
+    editingEntry, editText, editLocalAt]));
 
   const tabMountedRef = React.useRef(true);
   React.useEffect(() => {

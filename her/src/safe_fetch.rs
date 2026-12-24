@@ -75,19 +75,44 @@ fn media_options(
 
 /// Fetch an image URL with SSRF protection, following at most 5 revalidated redirects.
 pub fn fetch_bytes(raw_url: &str, max_bytes: usize) -> Result<Fetched, String> {
+    fetch_image_until(raw_url, max_bytes, None, &|| false)
+}
+
+pub(crate) fn fetch_image_until(
+    raw_url: &str,
+    max_bytes: usize,
+    deadline: Option<std::time::Instant>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Fetched, String> {
+    let attempt_cap = Some(Duration::from_secs(8));
+    let budget = match deadline {
+        Some(deadline) => BudgetMode::Deadline { deadline, attempt_cap },
+        None => BudgetMode::PerHop {
+            hop_timeout: Duration::from_secs(20),
+            attempt_cap,
+        },
+    };
     let options = media_options(
         max_bytes,
         5,
-        BudgetMode::PerHop {
-            hop_timeout: Duration::from_secs(20),
-            attempt_cap: Some(Duration::from_secs(8)),
-        },
+        budget,
         crate::media_normalize::looks_like_image,
         "远端响应并非合法图档（仅接受 PNG、JPEG、GIF 或 WebP）",
         #[cfg(test)]
         false,
     );
-    let out = fetch_bytes_with(raw_url, &options, &SystemDnsResolver, &CurlTransfer)?;
+    let incoming = crate::guarded_fetch::FnBoundedResolver(crate::guarded_fetch::resolve_media);
+    let out = crate::guarded_fetch::fetch_bytes_with_clock(
+        raw_url,
+        &options,
+        match deadline {
+            Some(_) => &incoming,
+            None => &SystemDnsResolver,
+        },
+        &CurlTransfer,
+        &crate::guarded_fetch::SystemClock,
+        cancelled,
+    )?;
     Ok(Fetched {
         bytes: out.bytes,
         url: out.url,

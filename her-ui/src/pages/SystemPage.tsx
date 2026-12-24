@@ -27,8 +27,9 @@ import {
   subscribeSystemSync,
 } from '../api/system';
 import { Badge, Button, Callout, PageHeader, Tabs } from '../components/Primitives';
-import { useConsole } from '../stores/consoleStore';
+import { useConsole, usePageEditor } from '../stores/consoleStore';
 import { formatErrorMessage } from '../utils/systemFormat';
+import { useGuardedTab } from '../utils/herHelpers';
 import {
   BackupSettingsDirtyPatch,
   BackupsTab,
@@ -41,13 +42,11 @@ import {
   pruneRevertedReleaseDirty,
 } from './system/UpdatesTab';
 
-export const SystemPage: React.FC = () => {
-  const { activeTabs, setActiveTab, qqLoginState, refreshLiveData } = useConsole();
+const systemTabs = ['runtime', 'backups', 'updates'] as const;
 
-  const tab =
-    activeTabs.system === 'backups' || activeTabs.system === 'updates'
-      ? activeTabs.system
-      : 'runtime';
+export const SystemPage: React.FC = () => {
+  const { qqLoginState, refreshLiveData } = useConsole();
+  const [tab, changeTab] = useGuardedTab('system', 'runtime', systemTabs);
 
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -76,6 +75,9 @@ export const SystemPage: React.FC = () => {
   const [releaseSaveActive, setReleaseSaveActive] = useState(() => hasActiveReleaseSaves());
   const [releasesLoading, setReleasesLoading] = useState(false);
   const [releaseDirty, setReleaseDirty] = useState<ReleaseDirtyPatch>({});
+  usePageEditor(busy || backupSaveActive || releaseSaveActive, React.useMemo(() =>
+    Object.keys(backupDirty).length || Object.keys(releaseDirty).length ? { label: '备份与更新设置草稿' } : null,
+  [backupDirty, releaseDirty]));
   const [deps, setDeps] = useState<DependenciesResponse | null>(null);
 
   const [mountId] = useState<number>(() => nextSystemMountId());
@@ -315,7 +317,7 @@ export const SystemPage: React.FC = () => {
           { id: 'updates', label: '更新与依赖' },
         ]}
         active={tab}
-        onChange={(id) => setActiveTab('system', id)}
+        onChange={changeTab}
       />
 
       {loadNotice && (

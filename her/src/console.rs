@@ -167,7 +167,7 @@ fn handle_backup_settings_post_tx(
     };
     if fields
         .keys()
-        .any(|key| !matches!(key.as_str(), "dir" | "keepDays" | "time" | "includeState"))
+        .any(|key| !matches!(key.as_str(), "dir" | "keepDays" | "time" | "includeState" | "expectedTiming"))
     {
         return Err(crate::config_tx::CommitError::plain(
             400,
@@ -175,6 +175,12 @@ fn handle_backup_settings_post_tx(
         ));
     }
     crate::config_tx::commit_page_config(context, |ctx| {
+        if let Some(expected) = fields.remove("expectedTiming") {
+            if !fields.contains_key("time") {
+                return Err((400, "expectedTiming requires a backup time".to_owned()));
+            }
+            crate::settings::check_expected_timing(ctx, Some(&expected))?;
+        }
         let current = selected_config_for_handler(ctx)?;
         let mut cfg = raw_config_for_write(ctx)?;
         if cfg.get("backup").is_none_or(Value::is_null) {
@@ -7726,6 +7732,9 @@ fn json_tx_result(
         Err(error) => {
             caller.record_config_diff(error.config_diff);
             let mut body = json!({ "ok": false, "error": error.message });
+            if error.status == 409 && error.message == crate::settings::TIMING_CONFLICT {
+                body["code"] = json!("scheduleTimingConflict");
+            }
             if let Some(committed) = error.committed {
                 if !committed.is_empty() {
                     body["committed"] = Value::Object(*committed);

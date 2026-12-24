@@ -1,4 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getSessionRevision } from '../../api/client';
+import { undoAction, undoNotice, undoReceipt, sameRestore, undoFailure } from './personaUndo';
 import { Check, PauseCircle, Play, RefreshCw, RotateCcw, ShieldAlert, X } from 'lucide-react';
 import {
   approvePersonaSuggestion,
@@ -7,6 +9,7 @@ import {
   PersonaEditMode,
   PersonaSuggestion,
   PersonaSuggestionSummary,
+  recoverPersonaSuggestion,
   rejectPersonaSuggestion,
   undoPersonaSuggestion,
   updatePersonaAutoRules,
@@ -22,7 +25,7 @@ import {
   Switch,
   TextInput,
 } from '../../components/Primitives';
-import { useConsole } from '../../stores/consoleStore';
+import { useConsole, usePageEditor } from '../../stores/consoleStore';
 
 const EVOLVING_PART_OPTIONS: Array<{ id: string; label: string }> = [
   { id: 'notes', label: 'notes（笔记与观察）' },
@@ -32,12 +35,16 @@ const EVOLVING_PART_OPTIONS: Array<{ id: string; label: string }> = [
   { id: 'traits', label: 'traits（主动度）' },
 ];
 
+const ORIGINS = { manual: '人工批准', auto: '自动应用', narrowed: '收窄后自动应用' };
+
 const STATUS_META: Record<string, { label: string; tone: BadgeTone }> = {
   pending: { label: '待审核', tone: 'warn' },
+  verifying: { label: '校验中', tone: 'neutral' },
   applied: { label: '已应用', tone: 'success' },
   approved: { label: '已应用', tone: 'success' },
   rejected: { label: '已拒绝', tone: 'neutral' },
   reverted: { label: '已撤销', tone: 'danger' },
+  'revert-failed': { label: '校验未通过，回滚失败', tone: 'danger' },
 };
 
 interface RulesDraft {
@@ -77,6 +84,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
   const { openConfirm, pushToast, setDirtyEntry } = useConsole();
   const [loading, setLoading] = useState(true);
   const [savingRules, setSavingRules] = useState(false);
+  usePageEditor(savingRules);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [personas, setPersonas] = useState<PersonaSuggestionSummary[]>([]);
   const [suggestions, setSuggestions] = useState<PersonaSuggestion[]>([]);
@@ -84,24 +92,55 @@ export const PersonaSuggestionsTab: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [draftOverrides, setDraftOverrides] = useState<Record<string, RulesDraft>>({});
 
+  const revision = useRef(0);
+  const publishing = useRef(false);
+  const [undoBusy, setUndoBusy] = useState(false);
+  const [outcome, setOutcome] = useState('');
+
   const loadData = useCallback(async () => {
+    const read = ++revision.current;
+    const session = getSessionRevision();
+    const current = () => read === revision.current && session === getSessionRevision();
     setLoading(true);
-    setLoadError(null);
+    setOutcome('');
     try {
       const res = await fetchPersonaSuggestions();
+      if (!current()) return null;
       const nextPersonas = res.personas ?? [];
+      const nextItems = res.suggestions ?? [];
+      setLoadError(null);
       setPersonas(nextPersonas);
-      setSuggestions(res.suggestions ?? []);
-      setSelectedPersonaId((prev) => {
-        if (prev && nextPersonas.some((p) => p.id === prev)) return prev;
-        return nextPersonas[0]?.id ?? '';
+      setSuggestions(nextItems);
+      setSelectedPersonaId(prev => {
+        if (prev && (nextPersonas.some(p => p.id === prev) || nextItems.some(s => s.personaId === prev))) return prev;
+        return nextPersonas[0]?.id ?? nextItems[0]?.personaId ?? '';
       });
+      return nextItems;
     } catch (err) {
+      if (!current()) return null;
       setLoadError(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
-      setLoading(false);
+      if (read === revision.current) setLoading(false);
     }
   }, []);
+
+  const invalidate = useCallback(() => { revision.current++; }, []);
+
+  const changeSelection = (update: () => void) => {
+    invalidate();
+    setLoading(false);
+    setOutcome('');
+    update();
+  };
+
+  const deleted = useMemo(() => {
+    const former = new Map<string, string>();
+    for (const s of suggestions) {
+      if (!personas.some(p => p.id === s.personaId)) former.set(s.personaId, s.personaName);
+    }
+    return Array.from(former);
+  }, [suggestions, personas]);
 
   useEffect(() => {
     let cancelled = false;
@@ -112,11 +151,12 @@ export const PersonaSuggestionsTab: React.FC = () => {
     });
     return () => {
       cancelled = true;
+      invalidate();
     };
-  }, [loadData]);
+  }, [invalidate, loadData]);
 
   const activePersona = useMemo(
-    () => personas.find((p) => p.id === selectedPersonaId) ?? personas[0] ?? null,
+    () => personas.find((p) => p.id === selectedPersonaId) ?? null,
     [personas, selectedPersonaId],
   );
 
@@ -281,16 +321,92 @@ export const PersonaSuggestionsTab: React.FC = () => {
     });
   };
 
-  const handleUndo = (item: PersonaSuggestion) => {
+  const handleRecovery = (item: PersonaSuggestion) => {
+    const recoveryId = item.recoveryId;
+    if (item.status !== 'verifying' || !recoveryId || loadError || publishing.current) return;
+    const view = revision.current;
+    const session = getSessionRevision();
+    const current = () => view === revision.current && session === getSessionRevision();
     openConfirm({
-      title: '撤销已应用的版本修改？',
-      description: `将把「${item.personaName}」回退到应用该建议前的激活版本。`,
+      title: '核对自动应用？',
+      description: `核对「${item.personaName}」的写入凭据。若已有结果，将核实校验记录。若尚未写入，将终止本次校验并转入人工审核。不会重复应用。`,
+      confirmLabel: '确认核对',
+      onConfirm: async () => {
+        if (publishing.current || !current()) return;
+        publishing.current = true;
+        setUndoBusy(true);
+        setOutcome('');
+        try {
+          let message = '自动应用结果未确认，请检查最新记录。';
+          try {
+            const result = await recoverPersonaSuggestion(item.id, recoveryId);
+            if (result.ok && result.id === item.id) {
+              if (result.status === 'applied') message = '已核实自动应用。';
+              if (result.status === 'pending') message = '已转入人工审核。';
+              if (result.status === 'reverted') message = '校验未通过，候选版本未启用。';
+            }
+          } catch (error) {
+            message = error instanceof Error ? `核对未确认，${error.message}` : message;
+          }
+          if (!current()) return;
+          const refreshed = await loadData();
+          if (refreshed === null || session !== getSessionRevision()) return;
+          setOutcome(refreshed ? message : message + '刷新失败，当前状态未知。');
+        } finally {
+          publishing.current = false;
+          setUndoBusy(false);
+        }
+      },
+    });
+  };
+
+  const handleUndo = (item: PersonaSuggestion) => {
+    const action = undoAction(item);
+    if (!action || loadError || publishing.current) return;
+    const view = revision.current;
+    const session = getSessionRevision();
+    const current = () => view === revision.current && session === getSessionRevision();
+    openConfirm({
+      title: action.label === '撤销' ? '撤销已应用的版本修改？' : '核实上次撤销？',
+      description: action.description,
       confirmLabel: '一键撤销',
       danger: true,
       onConfirm: async () => {
-        const res = await undoPersonaSuggestion(item.id);
-        pushToast(`已撤销并回退至 v${res.activeVersion}`, 'success');
-        await loadData();
+        if (publishing.current || !current()) return;
+        publishing.current = true;
+        setUndoBusy(true);
+        setOutcome('');
+        try {
+          let confirmed = false;
+          let problem: string;
+          try {
+            const result = await undoPersonaSuggestion(item.id, action.applicationId);
+            if (!current()) return;
+            confirmed = undoReceipt(item, result);
+            problem = '撤销回复与所选应用记录不符，结果未知。';
+            if (confirmed) {
+              // Keep the historical fact visible even if the follow-up read fails.
+              setSuggestions(rows => rows.map(s => s.id === item.id && s.applicationId === item.applicationId
+                ? { ...result.suggestion, undoState: 'settled', currentVersion: result.activeVersion } : s));
+            }
+          } catch (error) {
+            if (!current()) return;
+            problem = undoFailure(error);
+          }
+          const refreshed = await loadData();
+          if (refreshed === null || session !== getSessionRevision()) return;
+          const recovered = refreshed && refreshed.some(s => s.undoState === 'settled' && sameRestore(item, s));
+          if (confirmed && !refreshed) {
+            setOutcome(`撤销已确认，恢复至 v${item.previousActiveVersion}。刷新失败，当前版本未知。`);
+          } else if (confirmed || recovered) {
+            setOutcome(`已核实「${item.personaName}」的撤销，当时恢复至 v${item.previousActiveVersion}。`);
+          } else {
+            setOutcome(problem);
+          }
+        } finally {
+          publishing.current = false;
+          setUndoBusy(false);
+        }
       },
     });
   };
@@ -320,17 +436,18 @@ export const PersonaSuggestionsTab: React.FC = () => {
                   aria-label="按人设筛选"
                   controlSize="sm"
                   value={selectedPersonaId}
-                  onChange={(e) => setSelectedPersonaId(e.target.value)}
+                  onChange={(e) => changeSelection(() => setSelectedPersonaId(e.target.value))}
                 >
-                  {personas.length === 0 ? (
+                  {personas.length === 0 && deleted.length === 0 ? (
                     <option value="">暂无人设</option>
                   ) : (
                     personas.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {p.name} (v{p.activeVersion ?? '-'})
+                        {p.name} ({loadError ? '版本未知' : `v${p.activeVersion ?? '-'}`})
                       </option>
                     ))
                   )}
+                  {deleted.map(([id, name]) => <option key={id} value={id}>{name} (已删除)</option>)}
                 </Select>
               </div>
 
@@ -342,21 +459,25 @@ export const PersonaSuggestionsTab: React.FC = () => {
                   id="suggestion-status-filter"
                   aria-label="按状态筛选"
                   controlSize="sm"
+                  disabled={loading}
                   value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value)}
+                  onChange={(e) => changeSelection(() => setStatusFilter(e.target.value))}
                 >
                   <option value="all">全部状态</option>
                   <option value="pending">待审核</option>
-                  <option value="applied">已应用</option>
+                  <option value="verifying">校验中</option>
+                  <option value="applied">已应用（自动）</option>
+                  <option value="approved">已应用（人工）</option>
                   <option value="rejected">已拒绝</option>
-                  <option value="reverted">已撤销</option>
+                  <option value="reverted">已撤销或回滚</option>
+                  <option value="revert-failed">校验未通过，回滚失败</option>
                 </Select>
               </div>
 
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={loading}
+                disabled={loading || undoBusy}
                 onClick={() => void loadData()}
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden={true} />
@@ -366,6 +487,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
           }
         />
 
+        {outcome && <p role="status" className="m-4 text-compact">{outcome}</p>}
         {loadError && (
           <Callout tone="danger" role="alert" compact className="m-4">
             加载失败：{loadError}
@@ -379,7 +501,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
                 <span className="font-semibold text-fg">
                   {activePersona.name}
                 </span>
-                <Badge tone="neutral">v{activePersona.activeVersion ?? '-'}</Badge>
+                <Badge tone="neutral">{loadError ? '版本未知' : `v${activePersona.activeVersion ?? '-'}`}</Badge>
                 <Badge tone={draft.editMode === 'auto' ? 'accent' : 'neutral'}>
                   {draft.editMode === 'auto' ? '自动模式 (auto)' : '人工审核 (manual)'}
                 </Badge>
@@ -552,11 +674,16 @@ export const PersonaSuggestionsTab: React.FC = () => {
         ) : (
           <ul className="divide-y divide-hairline">
             {filteredSuggestions.map((item) => {
-              const statusMeta = STATUS_META[item.status] ?? {
+              const statusMeta = item.status === 'reverted' && item.resolvedBy === 'faithfulness'
+                ? { label: '校验未通过，已回滚', tone: 'warn' as const }
+                : item.status === 'reverted' && item.undoState === 'unknown'
+                  ? { label: '撤销未核实', tone: 'warn' as const }
+                  : STATUS_META[item.status] ?? {
                 label: item.status,
                 tone: 'neutral' as BadgeTone,
               };
-              const canUndo = item.status === 'applied' || item.status === 'approved';
+              const action = !loadError && undoAction(item);
+              const notice = undoNotice(item, Boolean(loadError));
               return (
                 <li key={item.id} className="space-y-2.5 p-4">
                   <div className="flex flex-wrap items-start justify-between gap-2">
@@ -569,6 +696,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
                         {item.mode}
                       </Badge>
                       <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
+                      {item.applicationOrigin && <Badge tone="neutral">{ORIGINS[item.applicationOrigin]}</Badge>}
                       {item.appliedVersion ? (
                         <Badge tone="success">v{item.appliedVersion}</Badge>
                       ) : null}
@@ -598,19 +726,31 @@ export const PersonaSuggestionsTab: React.FC = () => {
                           </Button>
                         </>
                       )}
-                      {canUndo && (
+                      {!loadError && item.status === 'verifying' && item.recoveryId && (
                         <Button
                           size="sm"
                           variant="secondary"
+                          disabled={undoBusy || savingRules}
+                          onClick={() => handleRecovery(item)}
+                        >
+                          核对自动应用
+                        </Button>
+                      )}
+                      {action && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={undoBusy || savingRules}
                           onClick={() => handleUndo(item)}
                         >
                           <RotateCcw className="h-3.5 w-3.5" aria-hidden={true} />
-                          <span>撤销</span>
+                          <span>{action.label}</span>
                         </Button>
                       )}
                     </div>
                   </div>
 
+                  {notice && <p className="text-compact text-fg-secondary">{notice}</p>}
                   <p className="text-compact text-fg-secondary">
                     <span className="font-medium text-fg">依据：</span>
                     {item.reason}

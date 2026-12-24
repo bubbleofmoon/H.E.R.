@@ -454,7 +454,14 @@ export async function withFixture(cli, action) {
       if (payload !== null) req.write(payload);
       req.end();
     });
-    await action({ origin: console.origin, api, backupDir: path.join(workspace, 'backups'), root, env });
+    const restart = async () => {
+      await console.stop();
+      console = undefined;
+      // Keep the actual persisted policy, including edits made since first launch.
+      const saved = JSON.parse(await fs.readFile(path.join(root, 'config/config.json'), 'utf8'));
+      console = await startConsole(root, cli, env, consolePort => write('config/config.json', { ...saved, consolePort }));
+    };
+    await action({ get origin() { return console.origin; }, api, restart, backupDir: path.join(workspace, 'backups'), root, env });
   } finally {
     try {
       await Promise.allSettled([console?.stop(), world?.close(), feed?.listening ? close(feed) : undefined])

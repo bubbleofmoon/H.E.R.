@@ -411,15 +411,13 @@ fn open_write_with_wait(context: &RuntimeContext, wait: Duration) -> Result<Conn
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| STORAGE_ERROR)?;
-    conn.busy_timeout(wait)
-        .map_err(|_| STORAGE_ERROR)?;
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-        .map_err(|_| STORAGE_ERROR)?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        conn.execute_batch("PRAGMA journal_mode=WAL;")
-            .map_err(|_| STORAGE_ERROR)?;
-    }
+    enable_wal(&conn, wait)?;
+    #[cfg(test)]
+    AFTER_WAL_BEFORE_SCHEMA.with(|hook| {
+        if let Some(run) = hook.take() {
+            run();
+        }
+    });
     conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
         .map_err(|_| STORAGE_ERROR)?;
     let tx = conn
@@ -432,6 +430,38 @@ fn open_write_with_wait(context: &RuntimeContext, wait: Duration) -> Result<Conn
     Ok(conn)
 }
 
+// A journal-mode upgrade can report SQLITE_BUSY immediately even with a
+// busy handler. Retry the upgrade only, before schema or ledger work starts.
+fn enable_wal(conn: &Connection, wait: Duration) -> Result<(), String> {
+    conn.busy_timeout(Duration::ZERO)
+        .map_err(|_| STORAGE_ERROR)?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        // Step through completion so a late failure cannot authorize migration.
+        match conn.query_one("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => break,
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(
+                    e.code,
+                    rusqlite::ErrorCode::DatabaseBusy
+                        | rusqlite::ErrorCode::DatabaseLocked
+                        | rusqlite::ErrorCode::FileLockingProtocolFailed
+                ) => {}
+            Err(_) => return Err(STORAGE_ERROR.into()),
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(STORAGE_ERROR.into());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        if std::time::Instant::now() >= deadline {
+            return Err(STORAGE_ERROR.into());
+        }
+    }
+    conn.busy_timeout(wait).map_err(|_| STORAGE_ERROR.into())
+}
+
 pub(crate) fn open_read_only_if_migrated(
     context: &RuntimeContext,
 ) -> Result<Option<Connection>, String> {
@@ -442,6 +472,13 @@ pub(crate) fn try_open_read_only_if_migrated(
     context: &RuntimeContext,
 ) -> Result<Option<Connection>, String> {
     open_read_only_if_migrated_with_wait(context, TRY_READ_WAIT)
+}
+
+/// A revocation already owns the restore gate and can retain the work for retry.
+pub(crate) fn open_revocation_ledger(
+    context: &RuntimeContext,
+) -> Result<Option<Connection>, String> {
+    open_read_only_if_migrated_with_wait(context, Duration::ZERO)
 }
 
 fn open_read_only_if_migrated_with_wait(
@@ -472,6 +509,10 @@ fn open_read_only_if_migrated_with_wait(
 
 #[cfg(test)]
 std::thread_local! {
+    static AFTER_WAL_BEFORE_SCHEMA: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_EMPTY_VERSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     pub(crate) static INSPECT_BUSY_TIMEOUT_OBSERVER: std::cell::RefCell<Option<Box<dyn FnMut(i64)>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -618,48 +659,55 @@ impl Store {
             ),
             None => None,
         };
-        let inspected = (|| -> Result<i64, String> {
-            let version: i64 = conn
+        // A cold writer can commit between two independent reads. Classify
+        // version zero and an empty schema in one snapshot, then release it.
+        let inspected = (|| -> Result<Option<i64>, String> {
+            let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
+            let version: i64 = tx
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .map_err(|_| STORAGE_ERROR.to_string())?;
+                .map_err(|_| STORAGE_ERROR)?;
             if !(0..=SCHEMA_VERSION).contains(&version) {
                 return Err(UNSUPPORTED_VERSION_ERROR.into());
             }
-            if deadline.is_some() && version == 0 {
-                let empty: bool = conn
-                    .query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| row.get(0))
-                    .map_err(|_| STORAGE_ERROR.to_string())?;
-                if !empty {
-                    return Err(UNSUPPORTED_VERSION_ERROR.into());
-                }
+            #[cfg(test)]
+            if version == 0 {
+                AFTER_EMPTY_VERSION.with(|hook| {
+                    if let Some(run) = hook.take() {
+                        run();
+                    }
+                });
             }
-            Ok(version)
+            let empty = version == 0
+                && tx
+                    .query_row(
+                        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(|_| STORAGE_ERROR)?;
+            tx.commit().map_err(|_| STORAGE_ERROR)?;
+            Ok((!empty).then_some(version))
         })();
         if deadline_guard.is_some_and(her_memory::SqlDeadlineGuard::finish) {
             return Err("wake briefing read budget expired".into());
         }
-        let version = inspected?;
-        if deadline.is_some() && version == 0 {
+        let Some(version) = inspected? else {
             return Ok(None);
+        };
+        if version == 0 && deadline.is_some() {
+            return Err(UNSUPPORTED_VERSION_ERROR.into());
         }
         Ok(Some((conn, version)))
     }
 
-    fn open_read_only(context: &RuntimeContext, wait: Duration) -> Result<Option<Connection>, String> {
+    fn open_read_only(
+        context: &RuntimeContext,
+        wait: Duration,
+    ) -> Result<Option<Connection>, String> {
         let Some((conn, version)) = Self::inspect_read_only(context, wait)? else {
             return Ok(None);
         };
-        Self::finish_open_read_only(conn, version)
-    }
-
-    fn finish_open_read_only(conn: Connection, version: i64) -> Result<Option<Connection>, String> {
         if version == 0 {
-            let empty: bool = conn
-                .query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| row.get(0))
-                .map_err(|_| STORAGE_ERROR)?;
-            if empty {
-                return Ok(None);
-            }
             return Err(UNSUPPORTED_VERSION_ERROR.into());
         }
         Ok(Some(conn))
@@ -681,6 +729,13 @@ impl Store {
         generations: std::collections::BTreeMap<String, String>,
     ) -> Result<std::collections::BTreeMap<String, String>, String> {
         Self::read_sessions(context, generations, TRY_READ_WAIT)
+    }
+
+    pub(crate) fn revocation_sessions(
+        context: &RuntimeContext,
+        generations: std::collections::BTreeMap<String, String>,
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        Self::read_sessions(context, generations, Duration::ZERO)
     }
 
     fn read_sessions(
@@ -3300,6 +3355,157 @@ mod tests {
         drop(conn);
         assert!(assistant_texts(&context, "group:1", (0, 0)).is_err(), "assistant_texts must fail closed on unsupported user_version");
         assert!(last_call(&context, "group:1", "g1").is_err(), "last_call must fail closed on unsupported user_version");
+    }
+
+    fn startup_fixture(name: &str) -> (crate::runtime::tests::FixtureRoot, RuntimeContext) {
+        let root = runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id(name)),
+            &json!({"consoleToken":"fixture-console"}),
+            &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        (root, context)
+    }
+
+    #[test]
+    fn cold_start_wal_switch_honors_the_writer_budget() {
+        let (_root, context) = startup_fixture("her-cold-wal-");
+        let path = database_path(&context, PathIntent::WriteFile).unwrap();
+        let owner = Connection::open(path).unwrap();
+        owner.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(try_open_write_connection(&context).is_err());
+        let budget = Duration::from_millis(80);
+        let start = std::time::Instant::now();
+        assert!(open_write_with_wait(&context, budget).is_err());
+        assert!(
+            start.elapsed() >= budget,
+            "a lock upgrade returned busy before its deadline"
+        );
+        owner.execute_batch("ROLLBACK").unwrap();
+        let writer = open_write_connection(&context).unwrap();
+        let mode: String = writer
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn cold_start_readers_do_not_pair_an_empty_version_with_a_new_schema() {
+        let (_root, context) = startup_fixture("her-cold-read-");
+        let path = database_path(&context, PathIntent::WriteFile).unwrap();
+        assert!(open_read_only_if_migrated(&context).unwrap().is_none());
+        assert!(!path.exists());
+
+        let sibling = Connection::open(&path).unwrap();
+        sibling.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        AFTER_EMPTY_VERSION.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                sibling
+                    .execute_batch("CREATE TABLE other (id INTEGER)")
+                    .unwrap();
+            })));
+        });
+        assert!(Store::open_read_only(&context, BUSY_WAIT)
+            .unwrap()
+            .is_none());
+
+        // A second inspection must see the committed unversioned schema.
+        assert!(
+            matches!(Store::open_read_only(&context, BUSY_WAIT), Err(e) if e == UNSUPPORTED_VERSION_ERROR)
+        );
+        assert!(open_read_only_if_migrated(&context).unwrap().is_none());
+
+        let writer = open_write_connection(&context).unwrap();
+        let conn = open_read_only_if_migrated(&context).unwrap().unwrap();
+        assert!(conn.is_readonly(rusqlite::MAIN_DB).unwrap());
+        assert!(conn.is_autocommit());
+        drop(writer);
+    }
+
+    #[test]
+    fn cold_start_writer_and_reader_share_one_schema_snapshot() {
+        let root = runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-cold-concurrent-")),
+            &json!({"consoleToken":"fixture-console"}),
+            &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let writer_context = context.clone();
+        let (wal_ready_tx, wal_ready_rx) = std::sync::mpsc::channel();
+        let (reader_paused_tx, reader_paused_rx) = std::sync::mpsc::channel();
+        let (writer_done_tx, writer_done_rx) = std::sync::mpsc::channel();
+        let reader_paused_seen =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_saw_reader = reader_paused_seen.clone();
+
+        let writer = std::thread::spawn(move || {
+            AFTER_WAL_BEFORE_SCHEMA.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let _ = wal_ready_tx.send(());
+                    writer_saw_reader.store(
+                        reader_paused_rx.recv().is_ok(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }));
+            });
+            let opened = open_write_connection(&writer_context);
+            let _ = writer_done_tx.send(());
+            opened
+        });
+        if wal_ready_rx.recv().is_err() {
+            let writer = writer.join();
+            match writer {
+                Ok(result) => panic!("writer returned before signaling WAL readiness: {result:?}"),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+
+        let reader_context = context.clone();
+        let reader_reached_writer = writer_done_seen.clone();
+        let reader = std::thread::spawn(move || {
+            AFTER_EMPTY_VERSION.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let _ = reader_paused_tx.send(());
+                    reader_reached_writer.store(
+                        writer_done_rx.recv().is_ok(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }));
+            });
+            Store::open_read_only(&reader_context, BUSY_WAIT)
+        });
+
+        let writer = writer.join();
+        let reader = reader.join();
+        let (writer, reader) = match (writer, reader) {
+            (Err(payload), _) => std::panic::resume_unwind(payload),
+            (_, Err(payload)) => std::panic::resume_unwind(payload),
+            (Ok(writer), Ok(reader)) => (writer, reader),
+        };
+        let writer_failure = writer.as_ref().err();
+        let reader_failure = reader.as_ref().err();
+        assert!(
+            writer_failure.is_none() && reader_failure.is_none(),
+            "concurrent cold-start open failed: writer={writer_failure:?}, reader={reader_failure:?}"
+        );
+        assert!(
+            reader_paused_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "reader did not pause after reading the empty schema version"
+        );
+        assert!(
+            writer_done_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "writer did not finish its schema commit before the reader resumed"
+        );
+        let writer = writer.expect("writer succeeded after its result was checked");
+        let reader = reader.expect("reader succeeded after its result was checked");
+        assert!(reader.is_none());
+        drop(writer);
+
+        let conn = open_read_only_if_migrated(&context).unwrap().unwrap();
+        assert!(conn.is_readonly(rusqlite::MAIN_DB).unwrap());
+        assert!(conn.is_autocommit());
+        drop(conn);
     }
 
     #[test]

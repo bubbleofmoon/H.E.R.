@@ -66,6 +66,25 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("gh release create", text)
         self.assertNotIn("gh release edit", text)
 
+    def test_only_exact_main_builds_issue_provenance(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        build, _, attest = workflow.partition("\n  attest:")
+        self.assertIn('"$GITHUB_SHA" != "$RELEASE_SHA"', build)
+        self.assertIn('"$GITHUB_REF" != "refs/heads/main"', build)
+        self.assertNotIn("id-token: write", build)
+        self.assertNotIn("attestations: write", build)
+        self.assertIn("needs: build", attest)
+        self.assertIn("!inputs.dry_run", attest)
+        self.assertIn("github.ref == 'refs/heads/main'", attest)
+        self.assertIn("github.sha == inputs.commit_sha", attest)
+        self.assertIn("id-token: write", attest)
+        self.assertIn("attestations: write", attest)
+        self.assertIn("actions/attest@", attest)
+        self.assertIn("artifact-ids: ${{ needs.build.outputs.artifact_id }}", attest)
+        self.assertNotIn("contents: write", workflow)
+        for name in _vb.IMAGES:
+            self.assertIn(f"images/{name}\n", attest)
+
 
 class VerifyReleaseBuildTests(unittest.TestCase):
     def setUp(self):
@@ -311,78 +330,16 @@ class ReleasePipelineTests(unittest.TestCase):
         self.assertEqual(_rp.select_latest_published_tag(tags), "v0.10.0")
         self.assertIsNone(_rp.select_latest_published_tag([{"tagName": "nightly"}]))
 
-    def test_stage_workflow_branch_check(self):
-        ps = shutil.which("powershell.exe") or shutil.which("powershell") or shutil.which("pwsh")
-        if os.name == "nt" and ps:
-            bin_dir = self.tmp / "ps-shims"
-            bin_dir.mkdir(exist_ok=True)
-            sentinel = self.tmp / "download-called.txt"
-            (bin_dir / "signtool.cmd").write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
-            (bin_dir / "minisign.cmd").write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
-            gh_cmd = (
-                "@echo off\r\n"
-                "if \"%1 %2\"==\"release view\" (\r\n"
-                "  echo release not found 1>&2\r\n"
-                "  exit /b 1\r\n"
-                ")\r\n"
-                "if \"%1 %2\"==\"run view\" (\r\n"
-                "  echo {\"workflowName\":\"release-build\",\"status\":\"completed\",\"conclusion\":\"success\",\"headSha\":\""
-                + ("a" * 40)
-                + "\",\"headBranch\":\"evil-branch\"}\r\n"
-                "  exit /b 0\r\n"
-                ")\r\n"
-                "if \"%1 %2\"==\"run download\" (\r\n"
-                f"  echo called > \"{sentinel}\"\r\n"
-                "  exit /b 1\r\n"
-                ")\r\n"
-                "exit /b 1\r\n"
-            )
-            (bin_dir / "gh.cmd").write_text(gh_cmd, encoding="utf-8")
-            notes = self.tmp / "notes.md"
-            notes.write_text("Release notes\n", encoding="utf-8")
-            key = self.tmp / "primary.key"
-            key.write_text("dummy\n", encoding="utf-8")
-            env = os.environ.copy()
-            env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
-            proc = subprocess.run(
-                [
-                    ps,
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    str(ROOT / "scripts" / "release.ps1"),
-                    "-Action",
-                    "Stage",
-                    "-Tag",
-                    "v0.1.0",
-                    "-RunId",
-                    "123",
-                    "-CertThumbprint",
-                    "0000",
-                    "-MinisignKey",
-                    str(key),
-                    "-MinisignPath",
-                    str(bin_dir / "minisign.cmd"),
-                    "-NotesFile",
-                    str(notes),
-                    "-OrchRoot",
-                    str(self.tmp / "orch"),
-                ],
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=30,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertFalse(sentinel.exists(), "gh run download must not run when headBranch != main")
-            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-            self.assertIn("headBranch", combined)
-            self.assertIn("main", combined)
-
-        release_ps1 = (ROOT / "scripts" / "release.ps1").read_text(encoding="utf-8")
-        self.assertIn("workflowName,status,conclusion,headSha,headBranch", release_ps1)
-        self.assertIn("$runInfo.headBranch -ne 'main'", release_ps1)
+    @unittest.skipUnless(os.name == "nt", "Windows release command")
+    def test_release_command_gates_stage_and_publish(self):
+        subprocess.run(
+            [
+                "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                str(Path(__file__).with_name("release-boundary.ps1")), "-Root", str(self.tmp),
+            ],
+            check=True,
+            timeout=60,
+        )
 
 
 if __name__ == "__main__":

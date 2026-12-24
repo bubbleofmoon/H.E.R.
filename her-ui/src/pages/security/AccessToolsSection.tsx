@@ -17,7 +17,7 @@ import {
   Select,
   TextInput,
 } from '../../components/Primitives';
-import { useConsole } from '../../stores/consoleStore';
+import { useConsole, usePageEditor } from '../../stores/consoleStore';
 import { formatErrorMessage } from '../../utils/format';
 
 interface AccessToolsSectionProps {
@@ -58,6 +58,9 @@ export const AccessToolsSection: React.FC<AccessToolsSectionProps> = ({
   const [customToken, setCustomToken] = useState('');
   const [rotatedToken, setRotatedToken] = useState<string | null>(null);
   const [rotateBusy, setRotateBusy] = useState(false);
+  usePageEditor(readBusy || aclBusy || rotateBusy, React.useMemo(() =>
+    customToken || aclForm.readerId || aclForm.readId || readKey || readToken ? { label: '访问权限表单' } : null,
+  [customToken, aclForm, readKey, readToken]));
 
   const wildcardScope =
     aclForm.readType === '*' ||

@@ -23,9 +23,9 @@ Keep files used by the Rust runtime, build, tests, CI or agent workflow; memory 
 
 ## Agent workflow
 
-- Follow `docs/agents/coordinator.md` for two-axis review, merges and the GitHub API budget. Wait via `scripts/ci-wait.py`. Never poll GitHub.
-- Ordinary ticket branches (`her/<n>-<slug>` in `C:/her-wt/<ticket>`) start at `origin/main`. Merge all work through CI-gated PRs (`checks.yml`). Never push directly to `main` or force-push.
-- Hosted CI compiles, lints, formats and tests Rust; native build/test rules, `fmt-patch`/`clippy` handling and Windows shell notes live in `docs/agents/rust-validation.md`.
+- Follow `docs/agents/coordinator.md` for review, local validation, merges and the GitHub API budget. Every change gets Codex self-review and a fresh `agy` Gemini Neon independent review. Run validation locally; do not wait for or gate merges on hosted CI. Never poll GitHub.
+- Ordinary ticket branches (`her/<n>-<slug>` in `C:/her-wt/<ticket>`) start at `origin/main`. Merge all work through reviewed, locally validated PRs. Never push directly to `main` or force-push.
+- Local validation compiles, lints, formats and runs affected tests; build/test rules and Windows shell notes live in `docs/agents/rust-validation.md`.
 - A case called "bounded" or "unlikely" is a finding: fix it or name a follow-up.
 - Stop only processes you started, by recorded PID and creation time, never by name or pattern. Replace scripts atomically via a temporary sibling move.
 - Keep ticket run artifacts under `C:/her-orch/<ticket>/`, never in the checkout.

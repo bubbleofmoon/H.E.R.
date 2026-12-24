@@ -6,11 +6,11 @@ import { ConfirmModal, StickySaveBar, ToastHost } from '../components/Primitives
 import { ConsoleProvider } from '../stores/consoleStore';
 import {
   isSettingDraftDirty,
-  localizeSettingItem,
   parseSettingDraftForSave,
   settingValuesEqual,
   useSettingsDrafts,
 } from './herHelpers';
+import { localizeSettingItem } from './settingSearch';
 
 function makeSetting(
   overrides: Partial<SettingItemView> & { kind: SettingItemView['kind'] },
