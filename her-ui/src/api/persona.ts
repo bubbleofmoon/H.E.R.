@@ -2,7 +2,7 @@ import { apiRequest } from './client';
 
 export type PersonaEditMode = 'auto' | 'manual';
 
-export type PersonaSuggestionStatus = 'pending' | 'applied' | 'rejected' | 'reverted';
+export type PersonaSuggestionStatus = 'pending' | 'applied' | 'approved' | 'verifying' | 'rejected' | 'reverted' | 'revert-failed';
 
 export interface PersonaAutoRules {
   parts: string[];
@@ -30,6 +30,13 @@ export interface PersonaSuggestion {
   mode: PersonaEditMode | string;
   status: PersonaSuggestionStatus | string;
   createdAt: number;
+  applicationId?: string;
+  recoveryId?: string;
+  applicationOrigin?: 'manual' | 'auto' | 'narrowed';
+  undoState?: 'eligible' | 'unavailable' | 'uncertain' | 'settled' | 'unknown';
+  undoReason?: string;
+  restoredVersion?: number;
+  currentVersion?: number | null;
   resolvedAt?: number | null;
   resolvedBy?: string | null;
   appliedVersion?: number | null;
@@ -83,7 +90,8 @@ export interface UndoSuggestionResponse {
   id: string;
   personaId: string;
   personaName: string;
-  activeVersion: number;
+  restoredVersion: number;
+  activeVersion: number | null;
   suggestion: PersonaSuggestion;
 }
 
@@ -138,10 +146,17 @@ export async function rejectPersonaSuggestion(
   });
 }
 
-export async function undoPersonaSuggestion(id: string): Promise<UndoSuggestionResponse> {
+export async function recoverPersonaSuggestion(id: string, recoveryId: string) {
+  return apiRequest<{ ok: true; id: string; status: 'pending' | 'applied' | 'reverted' }>('/api/personas/suggestions/recover', {
+    method: 'POST',
+    body: { id, recoveryId },
+  });
+}
+
+export async function undoPersonaSuggestion(id: string, applicationId: string): Promise<UndoSuggestionResponse> {
   return apiRequest<UndoSuggestionResponse>('/api/personas/suggestions/undo', {
     method: 'POST',
-    body: { id },
+    body: { id, applicationId },
   });
 }
 

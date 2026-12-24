@@ -5,8 +5,10 @@ import {
   SettingsResponse,
   apiRequest,
   fetchSettingsList,
+  getSessionRevision,
 } from './client';
 import type { QuotaBackoffStatus } from './run';
+import { type Timing, isDailyTime, readTiming } from './timingValues';
 
 export interface OptionalResult<T> {
   available: boolean;
@@ -429,17 +431,33 @@ export function fetchBackups(): Promise<{
   return apiRequest('/api/backups', { method: 'GET' });
 }
 
+function checkedBackupSettings(raw: Record<string, unknown>) {
+  const settings = raw.settings;
+  if (raw.ok === true && settings && typeof settings === 'object') {
+    const { dir, keepDays, time, includeState, resolvedDir } = settings as Record<string, unknown>;
+    // Existing positive u64 policies can exceed the editor's exact range.
+    if ((dir === null || typeof dir === 'string') &&
+        typeof keepDays === 'number' && Number.isInteger(keepDays) && keepDays > 0 &&
+        isDailyTime(time) &&
+        typeof includeState === 'boolean' && typeof resolvedDir === 'string') {
+      return { ok: true, settings: { dir, keepDays, time, includeState, resolvedDir } };
+    }
+  }
+  throw new Error('备份设置回执不完整');
+}
+
 export function fetchBackupSettings(): Promise<{ ok: boolean; settings: BackupSettings }> {
-  return apiRequest('/api/backups/settings', { method: 'GET' });
+  return apiRequest('/api/backups/settings', { method: 'GET' }).then(checkedBackupSettings);
 }
 
 export function saveBackupSettings(payload: {
+  expectedTiming?: Timing;
   dir?: string | null;
   keepDays?: number;
   time?: string | null;
   includeState?: boolean;
 }): Promise<{ ok: boolean; settings: BackupSettings }> {
-  return apiRequest('/api/backups/settings', { method: 'POST', body: payload });
+  return apiRequest('/api/backups/settings', { method: 'POST', body: payload }).then(checkedBackupSettings);
 }
 
 export function previewBackupRestore(
@@ -512,14 +530,15 @@ let settingsWriteGen = 0;
 let activeScheduleWrites = 0;
 let sharedScheduleSettings: SettingItemView[] | null = null;
 let sharedScheduleStale = false;
+let sharedSession = getSessionRevision();
 const scheduleSyncListeners = new Set<() => void>();
 
 function emitScheduleSync(): void {
   scheduleSyncListeners.forEach((fn) => fn());
 }
 
-export function getSettingsWriteGen(): number {
-  return settingsWriteGen;
+export function getSettingsWriteGen(): string {
+  return `${getSessionRevision()}:${settingsWriteGen}`;
 }
 
 export function bumpSettingsWriteGen(): void {
@@ -536,8 +555,8 @@ export function getSharedScheduleState(): {
   activeWrites: number;
 } {
   return {
-    settings: sharedScheduleSettings,
-    stale: sharedScheduleStale,
+    settings: sharedSession === getSessionRevision() ? sharedScheduleSettings : null,
+    stale: sharedSession !== getSessionRevision() || sharedScheduleStale,
     activeWrites: activeScheduleWrites,
   };
 }
@@ -555,27 +574,29 @@ export function finishScheduleWrite(): void {
 
 export function commitSharedSettingsRead(
   response: SettingsResponse,
-  readStartGen: number,
+  readStartGen: string,
 ): boolean {
-  if (readStartGen !== settingsWriteGen) {
+  if (readStartGen !== getSettingsWriteGen()) {
     return false;
   }
-  if (!response.ok || response.storeError || !Array.isArray(response.settings)) {
+  if (!response.ok || response.storeError || !Array.isArray(response.settings) || !readTiming(response.settings)) {
     markSharedSettingsReadFailed(readStartGen);
     return false;
   }
+  sharedSession = getSessionRevision();
   sharedScheduleSettings = response.settings;
   sharedScheduleStale = false;
+  settingsReaders.forEach(listener => listener(response.settings, hasActiveScheduleWrites()));
   emitScheduleSync();
   return true;
 }
 
-export function markSharedSettingsReadFailed(readStartGen: number): void {
-  if (readStartGen !== settingsWriteGen) {
+export function markSharedSettingsReadFailed(readStartGen: string): void {
+  if (readStartGen !== getSettingsWriteGen()) {
     return;
   }
-  sharedScheduleStale = true;
-  emitScheduleSync();
+  settingsReaders.forEach(listener => listener(null, hasActiveScheduleWrites()));
+  markSharedScheduleStale();
 }
 
 export function markSharedScheduleStale(): void {
@@ -584,7 +605,7 @@ export function markSharedScheduleStale(): void {
 }
 
 export async function refreshSharedScheduleSettings(): Promise<SettingItemView[] | null> {
-  const readStartGen = settingsWriteGen;
+  const readStartGen = getSettingsWriteGen();
   try {
     const res = await fetchSettingsList();
     return commitSharedSettingsRead(res, readStartGen) ? res.settings : null;
@@ -599,6 +620,15 @@ export function subscribeScheduleSync(listener: () => void): () => void {
   return () => {
     scheduleSyncListeners.delete(listener);
   };
+}
+
+// A write in progress can invalidate the shared snapshot without failing a read.
+type SettingsReader = (rows: SettingItemView[] | null, writing: boolean) => void;
+const settingsReaders = new Set<SettingsReader>();
+
+export function subscribeSettingsRead(listener: SettingsReader): () => void {
+  settingsReaders.add(listener);
+  return () => { settingsReaders.delete(listener); };
 }
 
 let nextSystemMountSeq = 1;

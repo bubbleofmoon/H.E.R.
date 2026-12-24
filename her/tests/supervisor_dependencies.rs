@@ -188,11 +188,13 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
             json!({"port":ports[0]}).to_string(),
         )
         .unwrap();
+        // Unrelated scheduled failures also send private alerts to the fake gateway.
         let config = json!({"consoleToken":"fixture-console","update":{"policy":"off"},"consolePort":ports[2],"snowluma":{"accessToken":"fixture-snow"},
             "backends":{"mcpRustBridge":false},"rollout":{"rustGroups":[]},
             "dependencies":{
                 "snowluma":{"program":root.join(if cfg!(windows) {"snow/node.exe"} else {"snow/node"}),"script":root.join("snow/index.mjs"),"workingDirectory":root.join("snow")}},
-            "tasks":{"watchdog":{"enabled":false},"memory-digest":{"enabled":false},"memory-digest-check":{"enabled":false},"backup":{"enabled":false}}});
+            "tasks":{"watchdog":{"enabled":false},"memory-digest":{"enabled":false},"memory-digest-check":{"enabled":false},
+                "backup":{"enabled":false},"memory-backup":{"enabled":false},"memory-restore-test":{"enabled":false}}});
         std::fs::write(root.join("config/config.json"), config.to_string()).unwrap();
         std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
         std::fs::write(

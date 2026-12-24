@@ -70,7 +70,7 @@ pub(crate) use registry::{
 pub(crate) use store::LearningScope;
 pub(crate) use registry::{REMINDER_CONVERSATION_CAP, REMINDER_HORIZON, REMINDER_REPEAT_FLOOR, REMINDER_TOTAL_CAP};
 pub(crate) use registry::{
-    daily, material_item_limit, BACKUP_CLOCK, BACKUP_TIME, DIGEST_CHECK_MINUTE, DIGEST_CHECK_PHASE, DIGEST_CLOCK, DIGEST_TIME, TIME_ZONE,
+    checks_schedule, daily, material_item_limit, BACKUP_CLOCK, BACKUP_TIME, DIGEST_CHECK_MINUTE, DIGEST_CHECK_PHASE, DIGEST_CLOCK, DIGEST_TIME, TIME_ZONE,
     RELATED_TOP_K,
     LEARNING_MODE,
     TEMPORARY,
@@ -146,7 +146,7 @@ pub(crate) use store::{
     archive_effective_model_endpoint, archive_known_secrets, archive_model_endpoint_override,
     backup_source, bootstrap_credentials,
     canonical_conversation, check_store_schema, classify_archive_model_endpoint_override,
-    complete_timing, console_changes,
+    check_expected_timing, complete_timing, console_changes,
     conversation_admitted, conversation_value, conversation_value_checked, conversation_value_checked_now, conversation_view,
     direct_change_error, learning_allowed, learning_allowed_now, temporary, learning_scope_within,
     harness_credential, has_endpoint_credentials,
@@ -162,12 +162,15 @@ pub(crate) use store::{
     scrub_restored_settings_db,
     secret_row_with_revision_checked, security_restore, snowluma_overrides, store_mark,
     store_path, store_schema_version,
-    stored_secrets, stored_setting_row, stored_setting_row_checked, undo, view,
+    stored_secrets, stored_setting_row, stored_setting_row_checked, undo_with_timing, view,
     apply_policy_changes, apply_policy_undo, policy_undo_changes, PolicyChange, PolicyReceipt,
     original_settings_config, scrub_config_endpoint, verify_archive_store, POLICY_BINDING,
     Applied, Change, InspectError, ModelEndpointSource, StoreInspection, WriteChecks,
-    StoredEndpointOverride, CONVERSATION_ERROR, STORAGE_ERROR, STORE_SIDECARS, WAL_SWITCH_WAIT, REVISION_CONFLICT,
+    StoredEndpointOverride, CONVERSATION_ERROR, STORAGE_ERROR, STORE_SIDECARS, TIMING_CONFLICT, WAL_SWITCH_WAIT, REVISION_CONFLICT,
 };
+
+#[cfg(test)]
+pub(crate) use store::undo;
 
 /// #154: a request's `confirm` member: missing is false, a boolean is itself, anything else is 400.
 pub(crate) fn confirm_field(body: &Value) -> Result<bool, (u16, String)> {

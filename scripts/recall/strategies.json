@@ -1,0 +1,49 @@
+{
+  "format": 1,
+  "arms": ["sparse", "hybrid", "compact", "lookup", "reuse"],
+  "horizons": [100, 500, 1000],
+  "languages": ["en", "zh"],
+  "start_utc": "2023-11-14T22:46:40Z",
+  "phases": ["direct", "repeat", "correction", "revoked", "none"],
+  "excluded": [],
+  "max_extra_tokens": 96,
+  "request_budget": 128000,
+  "lookup_budget": 1,
+  "default_change": false,
+  "hybrid": {
+    "max_distance": 0.153,
+    "min_gap": 0.01
+  },
+  "stories": [
+    {
+      "id": "gallery",
+      "en": ["gallery ticket", "museum pass"],
+      "zh": ["画廊门票", "美术馆入场券"],
+      "old": "R06Almond",
+      "current": "R06Lilac"
+    },
+    {
+      "id": "rail",
+      "en": ["station locker", "rail depot cabinet"],
+      "zh": ["车站储物柜", "火车站寄存箱"],
+      "old": "R06Cedar",
+      "current": "R06Pepper"
+    },
+    {
+      "id": "camp",
+      "en": ["camp supply", "tent provisions"],
+      "zh": ["营地补给", "露营物资"],
+      "old": "R06Birch",
+      "current": "R06Mint"
+    },
+    {
+      "id": "garden",
+      "en": ["orchard gate", "fruit farm entrance"],
+      "zh": ["果园大门", "水果农场入口"],
+      "old": "R06Sandy",
+      "current": "R06Copper"
+    }
+  ],
+  "noise": "R06Slate",
+  "hidden": "R06Hazel"
+}

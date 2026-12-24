@@ -601,15 +601,13 @@ enum ReadSource {
 /// If `open_read_only_if_migrated` returns `Ok(None)` and `turn-ledger.jsonl` is absent,
 /// re-check `open_read_only_if_migrated` once in case migration just committed and retired it.
 fn open_read_source(context: &RuntimeContext) -> Result<ReadSource, String> {
-    open_read_source_with_wait(context, true)
+    read_source_with(context, open_read_only_migrated)
 }
 
-fn open_read_source_with_wait(context: &RuntimeContext, wait: bool) -> Result<ReadSource, String> {
-    let open_migrated = if wait {
-        open_read_only_migrated
-    } else {
-        try_open_read_only_migrated
-    };
+fn read_source_with(
+    context: &RuntimeContext,
+    open_migrated: fn(&RuntimeContext) -> Result<Option<Connection>, String>,
+) -> Result<ReadSource, String> {
     if let Some(conn) = open_migrated(context)? {
         return Ok(ReadSource::Sqlite(conn));
     }
@@ -842,7 +840,15 @@ fn load_replacements_from_conn(conn: &Connection) -> Result<Vec<Replacement>, St
 }
 
 pub(crate) fn read_turns(context: &RuntimeContext) -> Result<Vec<Turn>, String> {
-    match open_read_source(context)? {
+    load_turns(open_read_source(context)?)
+}
+
+pub(crate) fn read_turns_for_revocation(context: &RuntimeContext) -> Result<Vec<Turn>, String> {
+    load_turns(read_source_with(context, crate::harness::store::open_revocation_ledger)?)
+}
+
+fn load_turns(source: ReadSource) -> Result<Vec<Turn>, String> {
+    match source {
         ReadSource::Sqlite(conn) => load_turns_from_conn(&conn, None),
         ReadSource::LegacyJsonl(records) => Ok(fold(&records).0),
     }
@@ -1323,7 +1329,7 @@ fn global_reset_committed_with(
 }
 
 pub fn record_reset_why(context: &RuntimeContext, key: &str, why: &str) -> Result<(), String> {
-    apply_json_record(context, &json!({"k": "reset", "t": now_ms(), "key": key, "why": why}))
+    record_reset(context, key, Some(why))
 }
 
 pub fn record_policy_reset(
@@ -1332,8 +1338,8 @@ pub fn record_policy_reset(
     mode: crate::config::Mode,
     why: &str,
 ) -> Result<(), String> {
-    apply_json_record(
-        context,
+    write_record(
+        crate::harness::store::try_open_write_connection(context)?,
         &json!({"k": "reset", "t": now_ms(), "key": POLICY_RESET, "why": why, "policy": policy, "mode": mode.as_str()}),
     )
 }
@@ -1395,15 +1401,15 @@ pub(crate) fn reset_count_in_tx(conn: &Connection, key: &str) -> Result<usize, S
 }
 
 pub fn reset_count(context: &RuntimeContext, key: &str) -> Result<usize, String> {
-    reset_count_with(context, key, true)
+    reset_count_with(open_read_source(context)?, key)
 }
 
 pub(crate) fn try_reset_count(context: &RuntimeContext, key: &str) -> Result<usize, String> {
-    reset_count_with(context, key, false)
+    reset_count_with(read_source_with(context, try_open_read_only_migrated)?, key)
 }
 
-fn reset_count_with(context: &RuntimeContext, key: &str, wait: bool) -> Result<usize, String> {
-    let records = match open_read_source_with_wait(context, wait)? {
+fn reset_count_with(source: ReadSource, key: &str) -> Result<usize, String> {
+    let records = match source {
         ReadSource::Sqlite(conn) => return reset_count_in_tx(&conn, key),
         ReadSource::LegacyJsonl(records) => records,
     };
@@ -2810,6 +2816,7 @@ impl Recorder {
 
     pub fn end(&self, outcome: &str, reason: &str) -> Result<(), String> {
         self.end_inner(
+            open_write(&self.context)?,
             outcome,
             reason,
             if outcome == "cancelled" {
@@ -2821,20 +2828,32 @@ impl Recorder {
         )
     }
 
+    /// Revocation retains its pending record on contention. Never wait for a
+    /// ledger writer while the restore and interaction gates are held.
+    pub(crate) fn try_cancel_revoked(&self, reason: &str) -> Result<(), String> {
+        self.end_inner(
+            crate::harness::store::try_open_write_connection(&self.context)?,
+            "cancelled",
+            reason,
+            "cancel-requested",
+            None,
+        )
+    }
+
     /// Includes clean observation sleep, which is completed but owned by cancellation.
     pub fn end_cancellation(&self, outcome: &str, reason: &str) -> Result<(), String> {
-        self.end_inner(outcome, reason, "cancel-requested", None)
+        self.end_inner(open_write(&self.context)?, outcome, reason, "cancel-requested", None)
     }
 
     /// Recovery may settle a crashed owner's claim only with its owned outcome. A stale
     /// verdict or terminal race is an error, so its caller cannot replay input after a no-op.
     pub fn end_reconciled(&self, outcome: &str, reason: &str) -> Result<(), String> {
-        self.end_inner(outcome, reason, "reconciled", None)
+        self.end_inner(open_write(&self.context)?, outcome, reason, "reconciled", None)
     }
 
     /// Accept a classified result and commit it as this attempt's terminal outcome atomically.
     pub fn end_attempt(&self, rpc_id: &str, outcome: &str, reason: &str) -> Result<(), String> {
-        self.end_inner(outcome, reason, "completion-observed", Some(rpc_id))
+        self.end_inner(open_write(&self.context)?, outcome, reason, "completion-observed", Some(rpc_id))
     }
 
     fn load_turn_in_tx(&self, tx: &Transaction<'_>) -> Result<Option<Turn>, String> {
@@ -2843,12 +2862,12 @@ impl Recorder {
 
     fn end_inner(
         &self,
+        mut conn: Connection,
         outcome: &str,
         reason: &str,
         owner: &str,
         rpc_id: Option<&str>,
     ) -> Result<(), String> {
-        let mut conn = open_write(&self.context)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
