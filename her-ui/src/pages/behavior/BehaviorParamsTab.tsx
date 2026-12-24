@@ -39,7 +39,7 @@ function isAdvancedBehaviorSetting(item: SettingItemView): boolean {
 
 export const BehaviorParamsTab: React.FC = () => {
   const {
-    settings, settingsAvailable, authLoading, navigate, jumpToSetting, refreshLiveData, openConfirm, pushToast,
+    settings, settingsAvailable, authLoading, savingPage, navigate, jumpToSetting, refreshLiveData, openConfirm, pushToast,
   } = useConsole();
 
   const [statusDetail, setStatusDetail] = useState<StatusDetail | null>(null);
@@ -52,7 +52,8 @@ export const BehaviorParamsTab: React.FC = () => {
   const [savingMode, setSavingMode] = useState(false);
   const [togglingRoleMode, setTogglingRoleMode] = useState(false);
   const [togglingActivity, setTogglingActivity] = useState(false);
-  usePageEditor(savingMode || togglingRoleMode || togglingActivity);
+  const runtimeBusy = savingMode || togglingRoleMode || togglingActivity;
+  usePageEditor(runtimeBusy);
 
   const [toolSearch, setToolSearch] = useState('');
   const [toolFilter, setToolFilter] = useState<'all' | 'on' | 'off' | 'modified'>('all');
@@ -474,21 +475,17 @@ export const BehaviorParamsTab: React.FC = () => {
 
       <Card className="p-4">
         <CardHeader
-          title="规则集（即将推出 · #22）"
-          subtitle="计划用于按群组/好友编排可复用规则集；当前可先在下方参数区按全局设置调优。"
-          actions={<Badge tone="neutral">规划占位</Badge>}
+          title="全局规则与会话设置"
+          subtitle="在规则集里调整全局开关。要为某个群或好友单独设置，请先选择会话，再打开详情。"
         />
-        <p className="text-compact leading-relaxed text-fg-secondary">
-          该卡位预留给即将到来的规则集功能（#22）。在此之前，对话级覆盖请在{' '}
-          <button
-            type="button"
-            onClick={() => navigate('conversations')}
-            className="font-medium text-accent-fg hover:underline"
-          >
-            会话面板
-          </button>{' '}
-          调整，全局参数可直接在下方各分组保存。
-        </p>
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" variant="secondary" disabled={savingPage || runtimeBusy} onClick={() => navigate('rules')}>
+            全局规则集
+          </Button>
+          <Button type="button" variant="secondary" disabled={savingPage || runtimeBusy} onClick={() => navigate('conversations')}>
+            会话级覆盖
+          </Button>
+        </div>
       </Card>
 
       <Card className="p-4">

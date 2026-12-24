@@ -65,6 +65,55 @@ function click(page, control, method, route, status = 200, ok = (Array.isArray(s
   }, status, ok, checkRequest);
 }
 
+export async function verifyRuleHistory(page) {
+  const sw = page.getByRole('switch', { name: '被冒犯时可回怼拒绝' });
+  await usable(sw, true);
+  const before = await sw.getAttribute('aria-checked');
+  assert.ok(['true', 'false'].includes(before));
+  const posts = [];
+  const track = request => {
+    if (request.method() === 'POST') posts.push(new URL(request.url()).pathname);
+  };
+  const failRead = route => route.fulfill({ status: 503, json: { ok: false, error: 'controlled read failure' } });
+  page.on('request', track);
+  await page.route('**/api/rules', failRead, { times: 1 });
+  try {
+    const saved = await allowHttpErrors(page, [503], async () => {
+      const reply = await click(page, sw, 'POST', '/api/rules/toggle');
+      await page.getByText(/规则变更历史暂不可用/).waitFor({ state: 'visible' });
+      return reply;
+    }, '/api/rules');
+    assert.equal(saved.changed, true);
+    assert.equal(saved.enabled, before === 'false');
+    assert.equal(await sw.getAttribute('aria-checked'), String(saved.enabled));
+    const retry = page.getByRole('alert').getByRole('button', { name: '重试' });
+    const read = await click(page, retry, 'GET', '/api/rules');
+    assert.equal(read.historyAvailable, true);
+    assert.deepEqual(posts, ['/api/rules/toggle']);
+    const entry = read.recentAudit[0];
+    assert.deepEqual(entry, saved.rule.lastAudit);
+    assert.equal(entry.setting, saved.id);
+    assert.equal(entry.scope, 'global');
+    assert.equal(entry.actor, 'administrator');
+    assert.equal(entry.source, 'console');
+    assert.equal(entry.new, saved.enabled);
+    const row = page.locator('ol[aria-label="最近规则变更"] li').first();
+    await row.getByText(`#${entry.entry}`, { exact: true }).waitFor({ state: 'visible' });
+    const old = entry.old === null ? (entry.oldStoredNone ? '空值' : '未设置') : entry.old ? '开启' : '关闭';
+    const text = await row.innerText();
+    assert.ok(text.includes('administrator · console'));
+    assert.ok(text.includes(`${old} → ${entry.new ? '开启' : '关闭'}`));
+    const restored = await click(page, sw, 'POST', '/api/rules/toggle');
+    assert.equal(restored.enabled, before === 'true');
+    assert.equal(restored.rule.lastAudit.old, saved.enabled);
+    await row.getByText(`#${restored.rule.lastAudit.entry}`, { exact: true }).waitFor({ state: 'visible' });
+    assert.deepEqual(posts, ['/api/rules/toggle', '/api/rules/toggle']);
+  } finally {
+    page.off('request', track);
+    await page.unroute('**/api/rules', failRead);
+  }
+}
+
 async function confirmDialog(page, buttonLabel = /确认|批准|删除|清空|吊销|撤销|执行|重置|放弃|切换|开始导入|立即运行|立即备份|保存白名单/) {
   const dialog = page.locator('[role="dialog"]');
   await dialog.waitFor({ state: 'visible', timeout: 5000 });

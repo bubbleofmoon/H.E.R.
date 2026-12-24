@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { verifyRuleHistory } from './walk.mjs';
 import { verifyBackupRace } from './backupTiming.mjs';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
 import { verifySchedule, verifyScheduleRace, verifySharedEditors } from './schedule.mjs';
 import { verifyTimingRestart, verifyTimingRestore } from './timingRestore.mjs';
 import { verifyPalette } from './palette.mjs';
+import { verifyBehaviorLinks, verifyRetainedList } from './inspection.mjs';
 
 const LIVE_POLL_PATHS = new Set([
   '/api/status',
@@ -278,6 +280,9 @@ export async function runFaultSuite({
           await drawer.getByRole('button', { name: '关闭抽屉' }).click();
           await drawer.waitFor({ state: 'hidden', timeout: 8000 });
         });
+      await runCheck(results, page, watcher, 'retained-list-keyboard',
+        'Read retained and exact turns from drawer and Audit without a write', () =>
+          verifyRetainedList(page, fixture, () => openPage(page, canonical, '/audit', pages.audit)));
 
       await openPage(page, canonical, '/settings', pages.settings);
 
@@ -819,6 +824,10 @@ export async function runFaultSuite({
           await saveBar.waitFor({ state: 'hidden', timeout: 5000 });
         });
 
+      await runCheck(results, page, watcher, 'behavior-rule-links',
+        'Navigate from Behavior with one keyboard discard decision', () =>
+          verifyBehaviorLinks(page, () => openPage(page, canonical, '/behavior', pages.behavior)));
+
       await runCheck(results, page, watcher, 'schedule-keyboard',
         'Atomic schedule, midnight boundary, history and keyboard retry', async () => {
           await openPage(page, canonical, '/schedule', pages.schedule);
@@ -879,6 +888,12 @@ export async function runFaultSuite({
         'Keyboard traversal, composition and expiry in the settings palette', async () => {
           await openPage(page, canonical, '/settings', pages.settings);
           await verifyPalette(page, fixture, allowHttpErrors);
+        });
+
+      await runCheck(results, page, watcher, 'rules-post-commit-read',
+        'Rule history read failure keeps the committed switch and retry only reads', async () => {
+          await openPage(page, canonical, '/rules', pages.rules);
+          await verifyRuleHistory(page);
         });
 
       await runCheck(results, page, watcher, 'mid-edit-401-expiry',
