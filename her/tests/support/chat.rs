@@ -869,6 +869,10 @@ impl Rig {
     }
 
     fn start_with_clock(&mut self, advance_file: Option<&Path>) {
+        self.start_candidate(advance_file, None);
+    }
+
+    fn start_candidate(&mut self, advance_file: Option<&Path>, media_window: Option<usize>) {
         let log = |name: &str| fs::OpenOptions::new().create(true).append(true).open(self.root.join(name)).unwrap();
         let ambient = self.root.join("ambient");
         let mut command = Command::new(env!("CARGO_BIN_EXE_her"));
@@ -882,6 +886,10 @@ impl Rig {
             .env("APPDATA", ambient.join("Roaming")).env("LOCALAPPDATA", ambient.join("Local"))
             .stdout(Stdio::from(log("candidate-out.log")))
             .stderr(Stdio::from(log("candidate-err.log")));
+        command.env_remove("HER_TEST_MEDIA_WINDOW");
+        if let Some(width) = media_window {
+            command.env("HER_TEST_MEDIA_WINDOW", width.to_string());
+        }
         seed_reserved_fixture(&mut command, &self.root);
         if let Some(path) = advance_file {
             command.env("HER_PARITY_EPOCH_MS", now_ms().to_string()).env("HER_PARITY_ADVANCE_FILE", path);
@@ -900,14 +908,38 @@ impl Rig {
         http_call(self.console_port, method, path, &[("x-console-token", CONSOLE_TOKEN)], body).unwrap_or((0, Value::Null))
     }
 
-    fn revoke_group(&self) {
-        let (status, reply) = self.console(
+    fn request_group_revocation(&self) -> (u16, Value) {
+        self.console(
             "POST",
             "/api/whitelist",
             Some(&json!({"allow": {"groups": []}, "confirm": true})),
-        );
-        assert_eq!(status, 200, "{reply}");
+        )
+    }
+
+    fn assert_group_revoked(&self) {
         assert_eq!(self.console("GET", "/api/whitelist", None).1["allow"]["groups"], json!([]));
+    }
+
+    #[allow(dead_code)] // Used by harness_e2e.rs for idle synchronous revocation.
+    fn revoke_group(&self) {
+        let (status, reply) = self.request_group_revocation();
+        assert_eq!(status, 200, "{reply}");
+        self.assert_group_revoked();
+    }
+
+    fn revoke_group_while_turn_active(&self) -> (u16, Value) {
+        let (status, reply) = self.request_group_revocation();
+        if status != 200 {
+            assert_eq!(status, 500, "{reply}");
+            let error = reply["error"].as_str().unwrap_or_default();
+            assert!(
+                error.contains("立即撤销未完成")
+                    || error.contains("immediate revocation did not finish"),
+                "expected a policy-saved partial success, got {reply}"
+            );
+        }
+        self.assert_group_revoked();
+        (status, reply)
     }
 
     fn data_json(&self, name: &str) -> Value {

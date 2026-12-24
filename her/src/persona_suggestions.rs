@@ -2,28 +2,56 @@
 //! guard, locked-part guard, independent checker, faithfulness verification, weekly/monthly drift
 //! limits, owner notices, and one-step undo (`docs/agents/prompts-modes.md`, Ticket #31 / #553).
 
+mod automatic;
+pub(crate) use automatic::recover_automatic;
 mod manual;
+mod undo;
 
 use crate::conversation_state::ConversationState;
 use crate::evolution_store::{
     clear_persona_auto_paused_tx, find_persona_suggestion, insert_ledger_entry_in_tx,
     insert_new_suggestion_tx, is_persona_auto_paused_tx, load_persona_suggestions_doc,
-    load_suggestion_tx, mutate_persona_suggestions, save_suggestion_tx,
+    load_suggestion_tx, prune_suggestions_in_tx, ManualDecisions, save_suggestion_tx,
     set_persona_auto_paused_tx, weekly_auto_applied_count_tx,
 };
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Transaction};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 const EVIDENCE_IDS_MAX: usize = 20;
-const WEEK_MS: i64 = 7 * 86_400_000;
+pub(crate) const WEEK_MS: i64 = 7 * 86_400_000;
 const MONTH_MS: i64 = 30 * 86_400_000;
 const MONTHLY_DRIFT_CAP: f64 = 0.15;
 const CHECKER_TIMEOUT: Duration = Duration::from_secs(60);
 
 type Failure = (u16, String);
+
+/// Prepare the database before taking any application lock. Only a pinned
+/// library can distinguish a live Undo from a deleted or superseded Persona.
+fn mutate_suggestion_queue<T>(
+    context: &RuntimeContext,
+    authority: crate::persona::Authority<'_>,
+    change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let mut store = ManualDecisions::prepare_queue(context)?;
+    crate::persona::with_library_writer(context, authority, |writer| {
+        store.commit(|tx| {
+            let result = change(tx)?;
+            prune_suggestions_in_tx(tx, Some(&writer.doc))?;
+            Ok(result)
+        })
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn mutate_persona_suggestions<T>(
+    context: &RuntimeContext,
+    f: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    mutate_suggestion_queue(context, &crate::persona::no_authority, f)
+}
 
 fn fail(status: u16, message: &str) -> Failure {
     (status, message.to_string())
@@ -749,8 +777,11 @@ fn weekly_auto_applied_count(doc: &Value, persona_id: &str, now_ms: i64) -> usiz
                 .filter(|s| {
                     s["personaId"].as_str() == Some(persona_id)
                         && s["mode"].as_str() == Some("auto")
-                        && s["status"].as_str() == Some("applied")
-                        && s["createdAt"].as_i64().is_some_and(|t| t >= cutoff)
+                        && (s["status"] == "applied"
+                            || (s["status"] == "reverted" && s["resolvedBy"] == "undo"
+                                && matches!(s["applicationOrigin"].as_str(), Some("auto" | "narrowed"))))
+                        && s["resolvedAt"].as_i64().or_else(|| s["createdAt"].as_i64())
+                            .is_some_and(|t| t >= cutoff)
                 })
                 .count()
         })
@@ -910,7 +941,7 @@ pub(crate) fn submit_from_tool(
     conversation: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    submit_from_tool_with_route(context, cfg, conversation, args, None)
+    submit_from_tool_with_route(context, cfg, conversation, args, None, None, &crate::persona::open_authority)
 }
 
 pub(crate) fn submit_from_tool_with_route(
@@ -919,9 +950,14 @@ pub(crate) fn submit_from_tool_with_route(
     conversation: &str,
     args: &Value,
     active_route: Option<(&str, &str)>,
+    request_key: Option<&str>,
+    authority: crate::persona::Authority<'_>,
 ) -> Result<Value, String> {
     if !crate::persona::applies(context) {
         return Err("当前模式不使用人设。".to_string());
+    }
+    if let Some(result) = automatic::resume(context, request_key, authority).map_err(|(_, e)| e)? {
+        return Ok(result);
     }
     let part = args["part"]
         .as_str()
@@ -1065,7 +1101,7 @@ pub(crate) fn submit_from_tool_with_route(
     // Bounded rejection-window deduplication via evolution_ledger::is_recently_rejected:
     // reject verbatim retries before running expensive checker/faithfulness checks or mutating versions.
     if crate::evolution_ledger::is_recently_rejected(context, &persona_id, &edit_fingerprint)
-        .unwrap_or(false)
+        .map_err(|(_, e)| e)?
     {
         return Ok(json!({
             "ok": true,
@@ -1139,7 +1175,7 @@ pub(crate) fn submit_from_tool_with_route(
     let group_rewrite_blocked = conversation.starts_with("group:")
         && crate::rules::no_group_rewrite_owner_or_persona_enabled(cfg);
     if edit_mode != "auto" || !part_allowed_for_auto || group_rewrite_blocked {
-        let saved = mutate_persona_suggestions(context, |tx| {
+        let saved = mutate_suggestion_queue(context, authority, |tx| {
             base_record["status"] = json!("pending");
             base_record["queueReason"] = json!(if group_rewrite_blocked {
                 "group-rewrite-red-line"
@@ -1172,7 +1208,7 @@ pub(crate) fn submit_from_tool_with_route(
         PauseHit { reason: &'static str, detail: String },
     }
 
-    let gate_decision = mutate_persona_suggestions(context, |tx| {
+    let gate_decision = mutate_suggestion_queue(context, authority, |tx| {
         if is_persona_auto_paused_tx(tx, &persona_id)? {
             base_record["status"] = json!("pending");
             base_record["queueReason"] = json!("auto-paused");
@@ -1301,7 +1337,7 @@ pub(crate) fn submit_from_tool_with_route(
         Ok(res) => res,
         Err(_) => {
             // Checker unavailable: NEVER self-approve; fall back to manual queue.
-            let saved = mutate_persona_suggestions(context, |tx| {
+            let saved = mutate_suggestion_queue(context, authority, |tx| {
                 base_record["status"] = json!("pending");
                 base_record["queueReason"] = json!("checker-unavailable");
                 insert_new_suggestion_tx(tx, base_record)
@@ -1319,7 +1355,7 @@ pub(crate) fn submit_from_tool_with_route(
 
     let Some((approved, checker_reason)) = parse_checker_json(&checker_text) else {
         // Malformed checker output: NEVER self-approve; fall back to manual queue.
-        let saved = mutate_persona_suggestions(context, |tx| {
+        let saved = mutate_suggestion_queue(context, authority, |tx| {
             base_record["status"] = json!("pending");
             base_record["queueReason"] = json!("checker-invalid-output");
             insert_new_suggestion_tx(tx, base_record)
@@ -1385,7 +1421,7 @@ pub(crate) fn submit_from_tool_with_route(
     });
 
     if !effective_approved {
-        let saved = mutate_persona_suggestions(context, |tx| {
+        let saved = mutate_suggestion_queue(context, authority, |tx| {
             base_record["status"] = json!("rejected");
             base_record["resolvedAt"] = json!(now());
             base_record["resolvedBy"] = json!("checker");
@@ -1415,16 +1451,20 @@ pub(crate) fn submit_from_tool_with_route(
         }));
     }
 
-    // Reserve suggestion id before running Regression Gate + faithfulness (ZERO locks held!).
-    let suggestion_id = mutate_persona_suggestions(context, |tx| {
+    // Keep the complete pre-evaluation proposal for the deciding transaction.
+    let original = mutate_suggestion_queue(context, authority, |tx| {
+        if let Some(key) = request_key {
+            crate::evolution_store::require_new_application_tx(tx, key)?;
+            base_record["applicationRequest"] = json!(key);
+        }
         base_record["status"] = json!("verifying");
+        base_record["evaluationSelection"] = personas_doc["personas"][&persona_id]["selectionId"].clone();
         base_record["checkerDecision"] = checker_decision.clone();
         base_record["proposedText"] = json!(effective_proposed_text.clone());
         base_record["patch"] = effective_patch.clone();
-        let saved = insert_new_suggestion_tx(tx, base_record)?;
-        Ok(saved["id"].as_str().unwrap_or("").to_string())
-    })
-    .map_err(|(_, e)| e)?;
+        insert_new_suggestion_tx(tx, base_record)
+    }).map_err(|(_,e)| e)?;
+    let suggestion_id = original["id"].as_str().ok_or("missing suggestion ID")?.to_owned();
 
     let gate_result = crate::regression_gate::evaluate(
         context,
@@ -1461,410 +1501,53 @@ pub(crate) fn submit_from_tool_with_route(
         gate
     });
 
-    match gate_result {
-        Ok(gate) if gate.passed => {
-            let summary_val = crate::regression_gate::gate_summary_json(&gate.summary);
-            // Recheck group rewrite red line and monthly drift (in case narrowing altered length) before activating.
-            let latest_cfg = context.load_config().unwrap_or_else(|_| cfg.clone());
-            if conversation.starts_with("group:")
-                && crate::rules::no_group_rewrite_owner_or_persona_enabled(&latest_cfg)
-            {
-                mutate_persona_suggestions(context, |tx| {
-                    if let Some(mut item) = load_suggestion_tx(tx, &suggestion_id)? {
-                        item["status"] = json!("pending");
-                        item["queueReason"] = json!("group-rewrite-red-line");
-                        item["gateSummary"] = summary_val.clone();
-                        save_suggestion_tx(tx, &item)?;
-                    }
-                    Ok(())
-                })
-                .map_err(|(_, e)| format!("群聊改写红线已拦截激活，但建议记录写入失败：{e}"))?;
-                return Ok(json!({
-                    "ok": true,
-                    "queued": true,
-                    "status": "pending",
-                    "id": suggestion_id,
-                    "reason": "group-rewrite-red-line"
-                }));
-            }
-
-            if gate.summary.narrowed || gate.summary.pruned_lines > 0 {
-                let drift_after =
-                    crate::persona::baseline_version_for_drift(&persona_entry, created_at - MONTH_MS)
-                        .map(|baseline| text_drift_ratio(&baseline, &gate.final_candidate))
-                        .unwrap_or(0.0);
-                if monthly_drift_pause && drift_after >= MONTHLY_DRIFT_CAP {
-                    let pct = (drift_after * 100.0).round();
-                    let detail = format!("近 30 天人设文本漂移约 {pct}%，已达到 15% 暂停阈值");
-                    let pause_record = json!({
-                        "paused": true,
-                        "reason": "monthlyDrift",
-                        "detail": detail,
-                        "driftPercent": pct,
-                        "pausedAt": created_at
-                    });
-                    mutate_persona_suggestions(context, |tx| {
-                        set_persona_auto_paused_tx(tx, &persona_id, &pause_record)?;
-                        if let Some(mut item) = load_suggestion_tx(tx, &suggestion_id)? {
-                            item["status"] = json!("pending");
-                            item["queueReason"] = json!("monthlyDrift");
-                            item["proposedText"] = json!(gate.final_proposed_text.clone());
-                            item["patch"] = gate.final_patch.clone();
-                            item["gateSummary"] = summary_val.clone();
-                            save_suggestion_tx(tx, &item)?;
-                        }
-                        Ok(())
-                    })
-                    .map_err(|(_, e)| format!("月度漂移暂停写入失败：{e}"))?;
-                    let alert = format!(
-                        "人设「{persona_name}」的自动演化已暂停（{detail}），提案 {suggestion_id} 已转入待审队列。"
-                    );
-                    send_owner_alert(
-                        context,
-                        cfg,
-                        &alert,
-                        &format!("persona-auto-pause:{persona_id}:monthlyDrift"),
-                    );
-                    return Ok(json!({
-                        "ok": true,
-                        "queued": true,
-                        "status": "pending",
-                        "id": suggestion_id,
-                        "autoPaused": true,
-                        "pauseReason": "monthlyDrift"
-                    }));
-                }
-            }
-
-            let (candidate_version, _) = match crate::persona::create_candidate_version(
-                context,
-                &persona_id,
-                base_version,
-                &gate.final_patch,
-                "auto",
-                false,
-                &crate::persona::no_authority,
-            ) {
-                Ok(created) => created,
-                Err((_, err)) => {
-                    if let Err((_, store_err)) = mutate_persona_suggestions(context, |tx| {
-                        if let Some(mut item) = load_suggestion_tx(tx, &suggestion_id)? {
-                            item["status"] = json!("pending");
-                            item["queueReason"] = json!(err);
-                            item["gateSummary"] = summary_val.clone();
-                            save_suggestion_tx(tx, &item)?;
-                        }
-                        Ok(())
-                    }) {
-                        crate::safe_eprintln!(
-                            "[persona-suggestions] failed to revert verifying suggestion {suggestion_id} to pending: {store_err}"
-                        );
-                    }
-                    return Err(err);
-                }
-            };
-
-            match crate::persona::finalize_auto_candidate(
-                context,
-                &persona_id,
-                candidate_version,
-                base_version,
-                true,
-                None,
-                &crate::persona::no_authority,
-            ) {
-                Ok(active_now) => {
-                    let outcome_msg = if gate.summary.narrowed {
-                        format!("auto-accepted after [iff] narrowing and activated as v{active_now}")
-                    } else {
-                        format!("auto-accepted by regression gate and activated as v{active_now}")
-                    };
-                    let mut full_summary = summary_val.clone();
-                    if let Some(obj) = full_summary.as_object_mut() {
-                        obj.insert("stage".to_string(), json!("auto"));
-                        obj.insert("checker".to_string(), checker_decision.clone());
-                    }
-                    let store_res = mutate_persona_suggestions(context, |tx| {
-                        let Some(mut item) = load_suggestion_tx(tx, &suggestion_id)? else {
-                            return Ok(());
-                        };
-                        item["status"] = json!("applied");
-                        item["resolvedAt"] = json!(now());
-                        item["resolvedBy"] = json!("regression_gate");
-                        item["appliedVersion"] = json!(active_now);
-                        item["previousActiveVersion"] = json!(base_version);
-                        item["proposedText"] = json!(gate.final_proposed_text.clone());
-                        item["patch"] = gate.final_patch.clone();
-                        item["gateSummary"] = summary_val.clone();
-                        save_suggestion_tx(tx, &item)?;
-                        insert_ledger_entry_in_tx(
-                            tx,
-                            ledger_entry_from_suggestion(
-                                context,
-                                &item,
-                                crate::evolution_ledger::LedgerStatus::Accepted,
-                                Some(base_version),
-                                Some(active_now),
-                                outcome_msg.clone(),
-                                Some(full_summary.clone()),
-                            ),
-                        )?;
-                        Ok(())
-                    });
-                    if let Err((_, store_err)) = store_res {
-                        let alert = format!(
-                            "人设「{persona_name}」已激活至 v{active_now}（提案 {suggestion_id}），但建议状态记录写入失败：{store_err}"
-                        );
-                        send_owner_alert(
-                            context,
-                            cfg,
-                            &alert,
-                            &format!("persona-auto-edit-store-err:{suggestion_id}"),
-                        );
-                        return Err(format!(
-                            "人设已更新至 v{active_now}，但建议状态记录写入失败：{store_err}"
-                        ));
-                    }
-                    if notify {
-                        let narrow_note = if gate.summary.narrowed {
-                            format!(
-                                "（已自动收敛条件：{}）",
-                                gate.summary.narrowed_condition.as_deref().unwrap_or("iff")
-                            )
-                        } else {
-                            String::new()
-                        };
-                        let notice = format!(
-                            "人设「{persona_name}」已自动更新{narrow_note}（{canonical_part}，v{active_now}，提案 {suggestion_id}）。理由：{reason}\n如需一步撤销请发送：/persona undo {suggestion_id}"
-                        );
-                        send_owner_alert(
-                            context,
-                            cfg,
-                            &notice,
-                            &format!("persona-auto-edit:{suggestion_id}"),
-                        );
-                    }
-                    Ok(json!({
-                        "ok": true,
-                        "approved": true,
-                        "status": "applied",
-                        "id": suggestion_id,
-                        "version": active_now,
-                        "narrowed": gate.summary.narrowed,
-                        "gateSummary": summary_val,
-                        "undoCommand": format!("/persona undo {suggestion_id}")
-                    }))
-                }
-                Err((_, err)) => {
-                    let rollback_res = crate::persona::finalize_auto_candidate(
-                        context,
-                        &persona_id,
-                        candidate_version,
-                        base_version,
-                        false,
-                        Some(&err),
-                        &crate::persona::no_authority,
-                    );
-                    let store_res = mutate_persona_suggestions(context, |tx| {
-                        if let Some(mut item) = load_suggestion_tx(tx, &suggestion_id)? {
-                            item["status"] = json!("pending");
-                            item["queueReason"] = json!(err);
-                            if let Err((_, ref rb_err)) = rollback_res {
-                                item["revertError"] = json!(rb_err);
-                            }
-                            save_suggestion_tx(tx, &item)?;
-                        }
-                        Ok(())
-                    });
-                    match (rollback_res, store_res) {
-                        (Err((_, rb_err)), Err((_, st_err))) => Err(format!(
-                            "激活候选版本失败（{err}），候选回滚失败（{rb_err}），且建议记录更新失败（{st_err}）"
-                        )),
-                        (Err((_, rb_err)), Ok(_)) => Err(format!(
-                            "激活候选版本失败（{err}），且候选回滚失败（{rb_err}）"
-                        )),
-                        (Ok(_), Err((_, st_err))) => Err(format!(
-                            "激活候选版本失败（{err}），且建议记录更新失败（{st_err}）"
-                        )),
-                        (Ok(_), Ok(_)) => Err(err),
-                    }
-                }
+    let gate = match gate_result {
+        Ok(gate) => gate,
+        Err(error) => {
+            // No verdict exists to publish. Preserve the proposal for review.
+            automatic::hand_to_review(context, &original, authority).map_err(|(_, e)| e)?;
+            return Err(error);
+        }
+    };
+    let item = match automatic::settle(context, &original, &active_ver, gate, authority) {
+        Ok(item) => item,
+        Err((409, error)) => {
+            // Only a pre-publication conflict can hand back the same proposal.
+            // A concurrent owner decision is final and must not be overwritten.
+            match automatic::hand_to_review(context, &original, authority) {
+                Ok(_) | Err((409, _)) => return Err(error),
+                Err((_, unavailable)) => return Err(unavailable),
             }
         }
-        other => {
-            let (fail_summary, summary_val) = match other {
-                Ok(gate) => (
-                    gate.summary
-                        .rejection_reason
-                        .clone()
-                        .unwrap_or_else(|| "regression gate rejected candidate".to_string()),
-                    crate::regression_gate::gate_summary_json(&gate.summary),
-                ),
-                Err(err) => (err.clone(), json!({ "passed": false, "error": err })),
-            };
-            let (candidate_version, _) = match crate::persona::create_candidate_version(
-                context,
-                &persona_id,
-                base_version,
-                &patch,
-                "auto",
-                false,
-                &crate::persona::no_authority,
-            ) {
-                Ok(created) => created,
-                Err((_, err)) => {
-                    if let Err((_, store_err)) = mutate_persona_suggestions(context, |tx| {
-                        if let Some(mut item) = load_suggestion_tx(tx, &suggestion_id)? {
-                            item["status"] = json!("rejected");
-                            item["resolvedAt"] = json!(now());
-                            item["resolvedBy"] = json!("regression_gate");
-                            item["gateSummary"] = summary_val.clone();
-                            save_suggestion_tx(tx, &item)?;
-                        }
-                        Ok(())
-                    }) {
-                        crate::safe_eprintln!(
-                            "[persona-suggestions] failed to mark verifying suggestion {suggestion_id} rejected: {store_err}"
-                        );
-                    }
-                    return Err(err);
-                }
-            };
-            settle_failed_faithfulness(
-                context,
-                cfg,
-                &persona_id,
-                &persona_name,
-                &suggestion_id,
-                candidate_version,
-                base_version,
-                &fail_summary,
-                summary_val,
-            )
-        }
+        // A failed sync or final commit may already have published the file.
+        // Preserve the indeterminate result and its original recovery receipt.
+        Err((_, error)) => return Err(error),
+    };
+    let result = automatic::response(context, &item, authority).map_err(|(_, e)| e)?;
+    if let (Some(undo), Some(application)) = (
+        result["undoCommand"].as_str().filter(|_| notify), item["applicationId"].as_str(),
+    ) {
+        let note = if item["gateSummary"]["narrowed"] == true {
+            format!("（已自动收敛条件：{}）",
+                item["gateSummary"]["narrowedCondition"].as_str().unwrap_or("iff"))
+        } else { String::new() };
+        let notice = format!(
+            "人设已自动更新，如需一步撤销请发送：\n{undo}\n人设「{persona_name}」{note}（{canonical_part}，v{}，提案 {suggestion_id}）。理由：{reason}",
+            item["appliedVersion"]
+        );
+        crate::admin_alert::notify_persona_undo(context, cfg, &notice, &suggestion_id, application);
+    } else if matches!(item["queueReason"].as_str(), Some("monthlyDrift"|"weeklyLimit")) {
+        let limit = &item["queueReason"];
+        let notice = format!("人设「{persona_name}」的自动演化已暂停，提案 {suggestion_id} 已转入待审队列。");
+        send_owner_alert(context, cfg, &notice, &format!("persona-auto-pause:{persona_id}:{limit}"));
+    } else if item["resolvedBy"] == "faithfulness" {
+        let version = &item["appliedVersion"];
+        let alert = format!(
+            "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{version}）未通过忠实度校验，候选版本未启用，保留 v{base_version}。"
+        );
+        send_owner_alert(context, cfg, &alert, &format!("persona-faithfulness-revert:{suggestion_id}"));
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn settle_failed_faithfulness(
-    context: &RuntimeContext,
-    cfg: &Value,
-    persona_id: &str,
-    persona_name: &str,
-    suggestion_id: &str,
-    candidate_version: u64,
-    base_version: u64,
-    fail_summary: &str,
-    report_val: Value,
-) -> Result<Value, String> {
-    let finalize_res = crate::persona::finalize_auto_candidate(
-        context,
-        persona_id,
-        candidate_version,
-        base_version,
-        false,
-        Some(fail_summary),
-        &crate::persona::no_authority,
-    );
-    match finalize_res {
-        Ok(_) => {
-            let mut ledger_summary = report_val.clone();
-            if let Some(obj) = ledger_summary.as_object_mut() {
-                obj.insert("stage".to_string(), json!("regression_gate"));
-                obj.insert("candidateVersion".to_string(), json!(candidate_version));
-                obj.insert("revertedTo".to_string(), json!(base_version));
-            }
-            let store_res = mutate_persona_suggestions(context, |tx| {
-                let Some(mut item) = load_suggestion_tx(tx, suggestion_id)? else {
-                    return Ok(());
-                };
-                item["status"] = json!("reverted");
-                item["resolvedAt"] = json!(now());
-                item["resolvedBy"] = json!("faithfulness");
-                item["appliedVersion"] = json!(candidate_version);
-                item["previousActiveVersion"] = json!(base_version);
-                item["faithfulnessReport"] = report_val.clone();
-                item["gateSummary"] = report_val.clone();
-                save_suggestion_tx(tx, &item)?;
-                insert_ledger_entry_in_tx(
-                    tx,
-                    ledger_entry_from_suggestion(
-                        context,
-                        &item,
-                        crate::evolution_ledger::LedgerStatus::Reverted,
-                        Some(base_version),
-                        Some(base_version),
-                        format!("regression gate failed and reverted v{candidate_version} to v{base_version}: {fail_summary}"),
-                        Some(ledger_summary.clone()),
-                    ),
-                )?;
-                Ok(())
-            });
-            if let Err((_, store_err)) = store_res {
-                let alert = format!(
-                    "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验并已回滚至 v{base_version}，但建议记录写入失败：{store_err}"
-                );
-                send_owner_alert(
-                    context,
-                    cfg,
-                    &alert,
-                    &format!("persona-faithfulness-store-err:{suggestion_id}"),
-                );
-                return Err(format!(
-                    "忠实度校验未通过并已回滚至 v{base_version}，但建议记录写入失败：{store_err}"
-                ));
-            }
-            let alert = format!(
-                "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验，已自动回滚至 v{base_version}。详情：{fail_summary}"
-            );
-            send_owner_alert(
-                context,
-                cfg,
-                &alert,
-                &format!("persona-faithfulness-revert:{suggestion_id}"),
-            );
-            Ok(json!({
-                "ok": false,
-                "approved": false,
-                "status": "reverted",
-                "id": suggestion_id,
-                "revertedTo": base_version,
-                "reason": "忠实度校验未通过，已回滚至原版本"
-            }))
-        }
-        Err((_, revert_err)) => {
-            let store_res = mutate_persona_suggestions(context, |tx| {
-                if let Some(mut item) = load_suggestion_tx(tx, suggestion_id)? {
-                    item["status"] = json!("revert-failed");
-                    item["resolvedAt"] = json!(now());
-                    item["resolvedBy"] = json!("faithfulness");
-                    item["appliedVersion"] = json!(candidate_version);
-                    item["previousActiveVersion"] = json!(base_version);
-                    item["revertError"] = json!(revert_err);
-                    item["faithfulnessReport"] = report_val.clone();
-                    save_suggestion_tx(tx, &item)?;
-                }
-                Ok(())
-            });
-            let alert = format!(
-                "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验（{fail_summary}），且自动回滚失败：{revert_err}"
-            );
-            send_owner_alert(
-                context,
-                cfg,
-                &alert,
-                &format!("persona-faithfulness-revert-failed:{suggestion_id}"),
-            );
-            match store_res {
-                Ok(_) => Err(format!(
-                    "忠实度校验未通过（{fail_summary}），且候选版本回滚失败：{revert_err}"
-                )),
-                Err((_, store_err)) => Err(format!(
-                    "忠实度校验未通过（{fail_summary}），候选版本回滚失败（{revert_err}），且建议记录写入失败：{store_err}"
-                )),
-            }
-        }
-    }
+    Ok(result)
 }
 
 /// Console `GET /api/personas/suggestions`.
@@ -1873,8 +1556,14 @@ pub(crate) fn list(
     persona_filter: Option<&str>,
     status_filter: Option<&str>,
 ) -> Result<Value, Failure> {
-    let doc = load(context)?;
     let personas_doc = crate::persona::load(context)?;
+    let doc = crate::evolution_store::read_persona_suggestions(context, |tx, item| {
+        undo::describe(tx, &personas_doc, item)
+    })?;
+    // A publication between reads could otherwise mix a settled ledger with the prior library.
+    if crate::persona::load(context)? != personas_doc {
+        return Err(fail(503, "persona changed during suggestion read"));
+    }
     let current_ms = now();
 
     let mut suggestions: Vec<Value> = doc["suggestions"]
@@ -2049,67 +1738,17 @@ pub(crate) fn reject(
     manual::reject(context, body, authority)
 }
 
-/// One-step undo for an applied/approved suggestion (`/persona undo <id>` and
-/// `POST /api/personas/suggestions/undo`).
+/// A sequential ID alone can identify a different approval after restore.
+/// Bind the owner's command to the same application as the console POST.
 pub(crate) fn undo(
     context: &RuntimeContext,
     id: &str,
     authority: crate::persona::Authority<'_>,
 ) -> Result<Value, Failure> {
-    let id = id.trim();
-    if id.is_empty() {
-        return Err(fail(400, "id is required"));
-    }
-    let _auth_check = authority()?;
-    drop(_auth_check);
-
-    let suggestion = find_persona_suggestion(context, id)?
-        .ok_or_else(|| fail(404, "suggestion not found"))?;
-    let status = suggestion["status"].as_str().unwrap_or("");
-    if status != "applied" && status != "approved" {
-        return Err(fail(409, "suggestion is not in an undoable state"));
-    }
-    let persona_id = suggestion["personaId"]
-        .as_str()
-        .ok_or_else(|| fail(409, "suggestion missing personaId"))?
-        .to_string();
-    let prev_ver = suggestion["previousActiveVersion"]
-        .as_u64()
-        .ok_or_else(|| fail(409, "suggestion has no previous version to restore"))?;
-
-    let (active_ver, persona_name) =
-        crate::persona::rollback_to_version(context, &persona_id, prev_ver, authority)?;
-
-    let updated = mutate_persona_suggestions(context, |tx| {
-        let mut item = load_suggestion_tx(tx, id)?
-            .ok_or_else(|| fail(404, "suggestion not found"))?;
-        item["status"] = json!("reverted");
-        item["resolvedBy"] = json!("undo");
-        item["undoneAt"] = json!(now());
-        save_suggestion_tx(tx, &item)?;
-        insert_ledger_entry_in_tx(
-            tx,
-            ledger_entry_from_suggestion(
-                context,
-                &item,
-                crate::evolution_ledger::LedgerStatus::Reverted,
-                item["appliedVersion"].as_u64(),
-                Some(active_ver),
-                format!("undone by owner; rolled back to v{active_ver}"),
-                Some(json!({"stage": "undo", "resolvedBy": "owner"})),
-            ),
-        )?;
-        Ok(item)
-    })?;
-
-    Ok(json!({
-        "ok": true,
-        "id": id,
-        "personaId": persona_id,
-        "personaName": persona_name,
-        "activeVersion": active_ver,
-        "suggestion": updated
-    }))
+    let (suggestion, application) = id.split_once(':')
+        .filter(|(s, a)| !s.is_empty() && !a.is_empty())
+        .ok_or_else(|| fail(400, "请复制通知中的完整撤销指令，或刷新控制台后重试"))?;
+    undo::apply(context, suggestion, application, authority)
 }
 
 /// Console `POST /api/personas/auto-rules`: updates `editMode` / `autoRules` and optionally
@@ -2139,7 +1778,7 @@ pub(crate) fn update_auto_rules(
     let resume = body["resume"].as_bool() == Some(true);
 
     let auto_paused = if resume {
-        mutate_persona_suggestions(context, |tx| {
+        mutate_suggestion_queue(context, authority, |tx| {
             clear_persona_auto_paused_tx(tx, &id)?;
             Ok(Value::Null)
         })?
@@ -2162,7 +1801,7 @@ pub(crate) fn update_auto_rules(
     }))
 }
 
-/// Console `POST /api/personas/suggestions/undo` adapter accepting JSON body `{ id }`.
+/// The console must return the identity it actually reviewed.
 pub(crate) fn undo_from_body(
     context: &RuntimeContext,
     body: &Value,
@@ -2172,7 +1811,9 @@ pub(crate) fn undo_from_body(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| fail(400, "id is required"))?;
-    undo(context, id, authority)
+    let expected = body["applicationId"].as_str().filter(|v| !v.is_empty())
+        .ok_or_else(|| fail(400, "applicationId is required"))?;
+    undo::apply(context, id, expected, authority)
 }
 
 #[cfg(test)]
@@ -2264,6 +1905,208 @@ mod tests {
             .0
     }
 
+    fn undo_request(ctx: &RuntimeContext, id: &str) -> Value {
+        let item = find_persona_suggestion(ctx, id).unwrap().unwrap();
+        json!({"id":id, "applicationId":item["applicationId"]})
+    }
+
+    fn undo_target(ctx: &RuntimeContext, id: &str) -> String {
+        let request = undo_request(ctx, id);
+        format!("{id}:{}", request["applicationId"].as_str().unwrap())
+    }
+
+    // These fixtures exercise publication and undo, independently of the slow evaluator.
+    fn passed_gate(item: &Value) -> crate::regression_gate::GateOutcome {
+        use crate::regression_gate::{scoring, GateOutcome, GateSummary};
+        GateOutcome {
+            passed: true,
+            final_proposed_text: item["proposedText"].as_str().unwrap().to_owned(),
+            final_patch: json!({"notes": item["proposedText"]}),
+            final_candidate: Value::Null,
+            summary: GateSummary {
+                passed: true,
+                deduplicated_rejection: false,
+                narrowed: false,
+                narrowing_attempts: 0,
+                narrowed_condition: None,
+                layer1_failures: vec![],
+                delta_hurt: 0,
+                delta_gap: 0,
+                delta_gain: 1,
+                pinned_count: 0,
+                delta_tokens: 0,
+                cost_budget_tokens: scoring::annealed_cost_budget(0, 1),
+                cost_ok: true,
+                leakage_ok: true,
+                leakage_findings: vec![],
+                pruned_lines: 0,
+                regret_summary: vec![],
+                rejection_reason: None,
+                faithfulness_passed: Some(true),
+                model_l2_passed: None,
+            },
+        }
+    }
+
+    fn settle_passed(
+        ctx: &RuntimeContext,
+        item: &Value,
+        authority: crate::persona::Authority<'_>,
+    ) -> Result<Value, Failure> {
+        let doc = crate::persona::load(ctx).unwrap();
+        let base = crate::persona::active_version_record(&doc, "p1").unwrap();
+        let mut gate = passed_gate(item);
+        let rounds = crate::evolution_store::accepted_rounds_count(ctx, "p1");
+        gate.summary.cost_budget_tokens = crate::regression_gate::scoring::annealed_cost_budget(rounds, 1);
+        manual::settle(ctx, item, &base, gate, authority)
+    }
+
+    fn approved_manual(label: &str) -> Fixture {
+        let (fix, item) = pending_manual(label, false);
+        let approved = settle_passed(&fix.context, &item, &crate::persona::open_authority).unwrap();
+        assert_eq!(approved["activeVersion"], 2);
+        fix
+    }
+
+    #[test]
+    fn console_undo_explains_verified_stale_and_recovered_applications() {
+        let fix = approved_manual("console-receipt");
+        let ctx = &fix.context;
+        let open = &crate::persona::open_authority;
+        let listed = |status| list(ctx, Some("p1"), Some(status)).unwrap()["suggestions"][0].clone();
+        let ready = listed("approved");
+        assert_eq!(ready["undoState"], "eligible");
+        assert_eq!(ready["applicationOrigin"], "manual");
+        assert_eq!(ready["currentVersion"], 2);
+        assert!(listed("applied").is_null());
+        assert_eq!(undo_from_body(ctx, &json!({"id":"ps1", "applicationId":"wrong"}), open).unwrap_err().0, 409);
+        let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER stop_undo BEFORE UPDATE ON persona_suggestions
+             WHEN NEW.status='reverted' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        ).unwrap();
+        let request = json!({"id":"ps1","applicationId":ready["applicationId"]});
+        assert_eq!(undo_from_body(ctx, &request, open).unwrap_err().0, 503);
+        let uncertain = listed("approved");
+        assert_eq!(uncertain["undoState"], "uncertain");
+        assert!(uncertain.get("publication").is_none());
+        assert_eq!(manual_outcomes(ctx).len(), 1);
+        db.execute_batch("DROP TRIGGER stop_undo").unwrap();
+        assert_eq!(undo_from_body(ctx, &request, open).unwrap()["restoredVersion"], 1);
+        crate::persona::approve(ctx, &json!({"id":"p1","version":2}), open).unwrap();
+        let restored = listed("reverted");
+        assert_eq!(restored["undoState"], "settled");
+        assert_eq!(restored["restoredVersion"], 1);
+        assert_eq!(restored["currentVersion"], 2);
+        assert_eq!(manual_outcomes(ctx).len(), 2);
+    }
+
+    #[test]
+    fn console_undo_does_not_advertise_a_reselected_application() {
+        let fix = approved_manual("console-reselected");
+        let ctx = &fix.context;
+        let open = &crate::persona::open_authority;
+        crate::persona::approve(ctx, &json!({"id":"p1","version":2}), open).unwrap();
+        let item = &list(ctx, None, None).unwrap()["suggestions"][0];
+        assert_eq!(item["undoState"], "unavailable");
+        assert!(item["undoReason"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    fn assert_undo_refused(fix: &Fixture, active: u64, from_body: bool) {
+        let open = &crate::persona::open_authority;
+        let ctx = RuntimeContext::from_root(&fix.root).unwrap();
+        let before = manual_outcomes(&ctx).len();
+        let err = if from_body {
+            undo_from_body(&ctx, &undo_request(&ctx, "ps1"), open)
+        } else {
+            undo(&ctx, &undo_target(&ctx, "ps1"), open)
+        }.unwrap_err();
+        assert_eq!(err.0, 409);
+        let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+        assert_eq!(crate::persona::load(&reopened).unwrap()["personas"]["p1"]["activeVersion"], active);
+        assert_eq!(find_persona_suggestion(&reopened, "ps1").unwrap().unwrap()["status"], "approved");
+        assert_eq!(manual_outcomes(&reopened).len(), before);
+    }
+
+    #[test]
+    fn undo_refuses_after_update_activates_newer_version() {
+        let fix = approved_manual("undo-newer");
+        let updated = crate::persona::update(
+            &fix.context, &json!({"id":"p1","notes":"new"}), &crate::persona::open_authority,
+        ).unwrap();
+        assert_eq!(updated["activeVersion"], 3);
+        assert_undo_refused(&fix, 3, false);
+    }
+
+    #[test]
+    fn undo_refuses_an_explicit_reselection_even_after_switching_back() {
+        for steps in [&[2][..], &[1, 2]] {
+            let fix = approved_manual(&format!("undo-reselect-{}", steps.len()));
+            for version in steps {
+                crate::persona::approve(
+                    &fix.context, &json!({"id":"p1", "version":version}), &crate::persona::open_authority,
+                ).unwrap();
+            }
+            assert_undo_refused(&fix, 2, true);
+        }
+    }
+
+    #[test]
+    fn undo_refuses_when_activation_proof_is_missing() {
+        let fix = approved_manual("undo-no-proof");
+        let mut doc = crate::persona::load(&fix.context).unwrap();
+        doc["personas"]["p1"].as_object_mut().unwrap().remove("suggestionActivation");
+        std::fs::write(fix.root.join("data/personas.json"), doc.to_string()).unwrap();
+        assert_undo_refused(&fix, 2, false);
+    }
+
+    #[test]
+    fn undo_requires_exact_predecessor_application_decision_and_permission() {
+        let fix = approved_manual("undo-proof");
+        let ctx = &fix.context;
+        let path = fix.root.join("data/personas.json");
+        let doc = crate::persona::load(ctx).unwrap();
+        let mut damaged = doc.clone();
+        damaged["personas"]["p1"]["versions"][0]["notes"] = json!("replaced");
+        std::fs::write(&path, damaged.to_string()).unwrap();
+        assert_undo_refused(&fix, 2, true);
+        damaged = doc.clone();
+        damaged["personas"]["p1"]["versions"][0]["approved"] = json!(false);
+        std::fs::write(&path, damaged.to_string()).unwrap();
+        assert_undo_refused(&fix, 2, false);
+        std::fs::write(&path, doc.to_string()).unwrap();
+
+        let authority_calls = std::cell::Cell::new(0);
+        let revoked = || {
+            authority_calls.set(authority_calls.get() + 1);
+            if authority_calls.get() == 1 { Ok(None) } else { Err(fail(403, "revoked")) }
+        };
+        assert_eq!(undo(ctx, &undo_target(ctx, "ps1"), &revoked).unwrap_err().0, 403);
+        assert_eq!(crate::persona::load(ctx).unwrap(), doc);
+        let mut changed = find_persona_suggestion(ctx, "ps1").unwrap().unwrap();
+        assert_eq!(changed["applicationOrigin"], "manual");
+        changed["reason"] = json!("changed");
+        mutate_persona_suggestions(ctx, |tx| save_suggestion_tx(tx, &changed)).unwrap();
+        assert_undo_refused(&fix, 2, false);
+    }
+
+    #[test]
+    fn undo_succeeds_when_only_inactive_core_draft_exists() {
+        let fix = approved_manual("undo-inactive-core-draft");
+        let ctx = &fix.context;
+        let open = &crate::persona::open_authority;
+        let draft = crate::persona::update(ctx, &json!({"id": "p1", "core": "changed core"}), open).unwrap();
+        assert_eq!(draft["activeVersion"], 2);
+        crate::persona::assign(ctx, &json!({"default": "p1"}), open).unwrap();
+        undo(ctx, &undo_target(ctx, "ps1"), open).unwrap();
+        let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+        assert_eq!(crate::persona::load(&reopened).unwrap()["personas"]["p1"]["activeVersion"], 1);
+        assert_eq!(find_persona_suggestion(&reopened, "ps1").unwrap().unwrap()["status"], "reverted");
+    }
+
+    mod automatic_recovery;
+    mod undo_recovery;
+
     struct EvalHookGuard;
     impl Drop for EvalHookGuard {
         fn drop(&mut self) {
@@ -2285,6 +2128,7 @@ mod tests {
             *slot.borrow_mut() = Some(Box::new(move || {
                 let _ = entered_tx.send(());
                 let _ = release_rx.recv();
+                None
             }));
         });
         std::thread::scope(|scope| {
@@ -2424,26 +2268,23 @@ mod tests {
         let mut prior = crate::persona::load(ctx).unwrap();
         prior["lastManualApproval"] = json!("approval-previous");
         std::fs::write(fix.root.join("data/personas.json"), prior.to_string()).unwrap();
-        let checked = std::cell::Cell::new(false);
         let interrupt = || {
-            if checked.replace(true) {
-                crate::guarded_file::STEP_HOOK.with(|slot| {
-                    // An existing receipt is synced before reservation. Inject only
-                    // into the subsequent library replacement itself.
-                    let mut writing = false;
-                    *slot.borrow_mut() = Some(Box::new(move |current| {
-                        writing |= current == "temp/sync";
-                        if writing && current == step {
-                            Err(std::io::Error::other("interrupted decision"))
-                        } else {
-                            Ok(())
-                        }
-                    }));
-                });
-            }
+            crate::guarded_file::STEP_HOOK.with(|slot| {
+                // An existing receipt is synced before reservation. Inject only
+                // into the subsequent library replacement itself.
+                let mut writing = false;
+                *slot.borrow_mut() = Some(Box::new(move |current| {
+                    writing |= current == "temp/sync";
+                    if writing && current == step {
+                        Err(std::io::Error::other("interrupted decision"))
+                    } else {
+                        Ok(())
+                    }
+                }));
+            });
             Ok(None)
         };
-        let result = approve(ctx, &item, &interrupt);
+        let result = settle_passed(ctx, &item, &interrupt);
         crate::guarded_file::STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
         assert_eq!(result.unwrap_err().0, 503);
         let row = find_persona_suggestion(ctx, "ps1").unwrap().unwrap();
@@ -2509,18 +2350,15 @@ mod tests {
         let ctx = &fix.context;
         let open = &crate::persona::open_authority;
         for _ in 0..2 {
-            let checked = std::cell::Cell::new(false);
-            let attempt = approve(ctx, &item, &|| {
-                if checked.replace(true) {
-                    crate::guarded_file::STEP_HOOK.with(|slot| {
-                        *slot.borrow_mut() = Some(Box::new(|step| {
-                            if step == "dir/sync" {
-                                return Err(std::io::Error::other("initial directory failure"));
-                            }
-                            Ok(())
-                        }));
-                    });
-                }
+            let attempt = settle_passed(ctx, &item, &|| {
+                crate::guarded_file::STEP_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(|step| {
+                        if step == "dir/sync" {
+                            return Err(std::io::Error::other("initial directory failure"));
+                        }
+                        Ok(())
+                    }));
+                });
                 Ok(None)
             });
             crate::guarded_file::STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
@@ -2531,7 +2369,7 @@ mod tests {
             assert!(doc["lastManualApproval"].is_string());
             assert!(manual_outcomes(ctx).is_empty());
         }
-        assert_eq!(approve(ctx, &item, open).unwrap()["activeVersion"], 2);
+        assert_eq!(settle_passed(ctx, &item, open).unwrap()["activeVersion"], 2);
         assert_eq!(manual_outcomes(ctx).len(), 1);
     }
 
@@ -2589,7 +2427,7 @@ mod tests {
                 let events = manual_outcomes(ctx);
                 assert_eq!(events.len(), 1);
                 assert_eq!(events[0].version_after, Some(2));
-                undo(ctx, "ps1", open).unwrap();
+                undo(ctx, &undo_target(ctx, "ps1"), open).unwrap();
                 assert_eq!(
                     crate::persona::load(ctx).unwrap()["personas"]["p1"]["activeVersion"],
                     1
@@ -2673,7 +2511,7 @@ mod tests {
         std::fs::write(fix.root.join("data/personas.json"), doc.to_string()).unwrap();
         let open = &crate::persona::open_authority;
         assert_eq!(approve(ctx, &item, open).unwrap()["activeVersion"], 51);
-        undo(ctx, "ps1", open).unwrap();
+        undo(ctx, &undo_target(ctx, "ps1"), open).unwrap();
         let result = crate::persona::load(ctx).unwrap();
         assert_eq!(result["personas"]["p1"]["activeVersion"], 1);
         assert_eq!(
@@ -2806,7 +2644,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            approve(&fix.context, &item, &crate::persona::open_authority)
+            settle_passed(&fix.context, &item, &crate::persona::open_authority)
                 .unwrap_err()
                 .0,
             503
@@ -3078,7 +2916,7 @@ mod tests {
         let (fix, first) = pending_manual("approval-ledger-id", false);
         let ctx = &fix.context;
         let open = &crate::persona::open_authority;
-        let first_res = approve(ctx, &first, open).unwrap();
+        let first_res = settle_passed(ctx, &first, open).unwrap();
         assert_eq!(first_res["activeVersion"], 2);
         let mut second_doc = first;
         second_doc["baseVersion"] = json!(2);
@@ -3094,7 +2932,7 @@ mod tests {
             .unwrap(),
             1
         );
-        assert_eq!(approve(ctx, &next, open).unwrap_err().0, 503);
+        assert_eq!(settle_passed(ctx, &next, open).unwrap_err().0, 503);
         assert_eq!(
             crate::persona::load(ctx).unwrap()["personas"]["p1"]["activeVersion"],
             2,
@@ -3632,66 +3470,19 @@ mod tests {
 
     #[test]
     fn rollback_failure_is_reported_honestly_and_not_marked_reverted() {
-        let fix = Fixture::new("honest-rollback-fail");
-        let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
-        let p1 = crate::persona::create(
-            &fix.context,
-            &json!({
-                "name": "小鲸鱼",
-                "core": "你是小鲸鱼，一条住在群里的蓝色小鲸鱼。你聪明、嘴硬心软，爱吃白米饭，有自己的想法。",
-                "compact": "你是小鲸鱼，蓝色小鲸鱼。"
-            }),
-            open,
-        )
-        .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        crate::persona::approve(&fix.context, &json!({"id": p1, "version": 1}), open).unwrap();
-        crate::persona::assign(&fix.context, &json!({"default": p1}), open).unwrap();
-        std::fs::write(
-            fix.root.join("data/social-v2.json"),
-            json!({
-                "conversations": {
-                    "private:8808": {
-                        "recentMessages": [
-                            {"seq": 1, "messageId": "m-self-1", "isSelf": true, "text": "哼哼"}
-                        ]
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        // Checker approves, then while verify_persona_version runs, hold personas.lock so rollback
-        // finalize_auto_candidate fails (hold personas.lock!).
-        // Even simpler: use a custom checker? No, verify_persona_version takes ~1-2s; instead test
-        // the extracted helper `handle_failed_faithfulness_outcome` OR hold the file lock in a thread!
-        // Let's hold `locks/personas.lock` right inside a background thread while faithfulness runs?
-        // Actually `finalize_auto_candidate` waits up to GATE_WAIT (5s), so a thread holding `locks/personas.lock`
-        // for 6 seconds after candidate creation is deterministic if we spawn it during faithfulness!
-        // Wait: even cleaner & instant (no 5s wait): test `settle_failed_faithfulness` directly!
-        let err_outcome = settle_failed_faithfulness(
-            &fix.context,
-            &fix.context.load_config().unwrap(),
-            &p1,
-            "小鲸鱼",
-            "ps-test-1",
-            999, // nonexistent candidate_version -> finalize_auto_candidate returns Err!
-            1,
-            "simulated faithfulness failure",
-            json!({"passed": false}),
-        );
-        assert!(
-            err_outcome.is_err(),
-            "rollback failure must return Err instead of ok:false/status:reverted: {err_outcome:?}"
-        );
-        let msg = err_outcome.unwrap_err();
-        assert!(
-            msg.contains("回滚失败") || msg.contains("revert") || msg.contains("rollback"),
-            "error message must mention rollback failure honestly: {msg}"
-        );
+        // An unevaluated or missing proposal cannot publish even an inactive version.
+        let (fix, item) = pending_manual("honest-rollback-fail", false);
+        let ctx = &fix.context;
+        let before = crate::persona::load(ctx).unwrap();
+        let base = crate::persona::active_version_record(&before, "p1").unwrap();
+        let mut failed = passed_gate(&item);
+        failed.passed = false;
+        failed.summary.passed = false;
+        let result = automatic::settle(ctx, &item, &base, failed, &crate::persona::open_authority);
+        assert_eq!(result.unwrap_err().0, 409);
+        assert_eq!(crate::persona::load(ctx).unwrap(), before);
+        assert_eq!(find_persona_suggestion(ctx, "ps1").unwrap().unwrap(), item);
+        assert!(manual_outcomes(ctx).is_empty());
     }
 
     #[test]
@@ -3842,7 +3633,7 @@ mod tests {
         .unwrap();
         let id_a = pending_a["id"].as_str().unwrap().to_string();
         approve(&fix.context, &json!({"id": id_a}), open).unwrap();
-        undo(&fix.context, &id_a, open).unwrap();
+        undo(&fix.context, &undo_target(&fix.context, &id_a), open).unwrap();
 
         let pending_b = submit_from_tool(
             &fix.context,
@@ -3943,9 +3734,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn regression_gate_auto_iff_narrowing_and_manual_approve_gate_summary() {
-        let fix = Fixture::new("gate-auto-manual");
+    fn automatic_fixture(label: &str) -> (Fixture, String, Value) {
+        let fix = Fixture::new(label);
         let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
         let p1 = crate::persona::create(
             &fix.context,
@@ -3992,20 +3782,54 @@ mod tests {
                 r#"{"approved":true,"reason":"ok"}"#.to_string(),
             )])))),
         );
+        let args = json!({
+            "part": "core",
+            "proposedText": "聊天时一律用傲娇玩笑回应，不要太严肃。",
+            "reason": "平时闲聊喜欢用傲娇玩笑语气",
+            "evidenceMessageIds": ["m-priv-1"]
+        });
+        (fix, p1, args)
+    }
+
+    #[test]
+    fn automatic_publication_preserves_a_changed_decision_during_evaluation() {
+        let (fix, _, args) = automatic_fixture("auto-race");
+        let ctx = &fix.context;
+        let cfg = ctx.load_config().unwrap();
+        let before = crate::persona::load(ctx).unwrap();
+        let path = fix.root.clone();
+        let _guard = EvalHookGuard;
+        crate::regression_gate::PERSONA_EVALUATE_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let other = RuntimeContext::from_root(&path).unwrap();
+                mutate_persona_suggestions(&other, |tx| {
+                    let mut row = load_suggestion_tx(tx, "ps1")?.unwrap();
+                    assert_eq!(row["status"], "verifying");
+                    row["status"] = json!("rejected");
+                    row["resolvedBy"] = json!("owner");
+                    save_suggestion_tx(tx, &row)
+                }).unwrap();
+                None
+            }));
+        });
+        let result = submit_from_tool(ctx, &cfg, "private:8808", &args);
+        let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+        assert_eq!(find_persona_suggestion(&reopened, "ps1").unwrap().unwrap()["status"], "rejected");
+        assert!(result.is_err());
+        assert_eq!(crate::persona::load(&reopened).unwrap(), before);
+        assert!(manual_outcomes(&reopened).is_empty());
+    }
+
+    #[test]
+    fn regression_gate_auto_iff_narrowing_and_manual_approve_gate_summary() {
+        let (fix, p1, args) = automatic_fixture("gate-auto-manual");
         let cfg = fix.context.load_config().unwrap();
-        let auto_res = submit_from_tool(
-            &fix.context,
-            &cfg,
-            "private:8808",
-            &json!({
-                "part": "core",
-                "proposedText": "聊天时一律用傲娇玩笑回应，不要太严肃。",
-                "reason": "平时闲聊喜欢用傲娇玩笑语气",
-                "evidenceMessageIds": ["m-priv-1"]
-            }),
-        )
-        .unwrap();
+        let open = &crate::persona::open_authority;
+        let auto_res = submit_from_tool(&fix.context, &cfg, "private:8808", &args).unwrap();
         assert_eq!(auto_res["status"], "applied", "{auto_res}");
+        let page = list(&fix.context, Some(&p1), Some("applied")).unwrap();
+        assert_eq!(page["suggestions"][0]["applicationOrigin"], "narrowed");
+        assert_eq!(page["suggestions"][0]["undoState"], "eligible");
 
         let doc = crate::persona::load(&fix.context).unwrap();
         let active_ver = crate::persona::active_version_record(&doc, &p1).unwrap();
@@ -4029,6 +3853,13 @@ mod tests {
         assert_eq!(gs["deltaHurt"], 0, "{gs}");
         assert!(gs["deltaGain"].as_u64().unwrap_or(0) >= 1, "{gs}");
         assert!(gs["pinnedCount"].as_u64().unwrap_or(0) >= 1, "{gs}");
+
+        let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+        let id = auto_res["id"].as_str().unwrap();
+        let accepted = find_persona_suggestion(&reopened, id).unwrap().unwrap();
+        assert_eq!(accepted["applicationOrigin"], "narrowed");
+        let restored = undo(&reopened, &undo_target(&reopened, id), open).unwrap();
+        assert_eq!(restored["activeVersion"], accepted["previousActiveVersion"]);
 
         // Manual approve also runs Regression Gate and refuses fabricated/contradictory edits
         update_auto_rules(
