@@ -110,7 +110,7 @@ export const SettingsRegistryTab: React.FC = () => {
     setNonDefaultOnly(false);
   };
 
-  if (!settingsAvailable) {
+  if (!settingsAvailable && settings.length === 0) {
     return authLoading ? <p role="status">正在读取设置…</p> : (
       <EmptyState
         icon={<SlidersHorizontal className="h-5 w-5" />}
@@ -121,7 +121,8 @@ export const SettingsRegistryTab: React.FC = () => {
   }
 
   return (
-    <div className="space-y-4">
+    <fieldset className="min-w-0 space-y-4" disabled={!settingsAvailable}>
+      {!settingsAvailable && <p role="alert">设置读取失败。仅显示上次确认的设置和草稿，请刷新后再编辑。</p>}
       <div role="status" className="sr-only" aria-atomic="true">
         {settingJump && <span key={settingJump.id}>{announcement}</span>}
       </div>
@@ -166,7 +167,7 @@ export const SettingsRegistryTab: React.FC = () => {
         </div>
       </Card>
 
-      {groupedSections.length === 0 ? (
+      {settingsAvailable && groupedSections.length === 0 ? (
         <EmptyState
           icon={<SlidersHorizontal className="h-5 w-5" />}
           title="没有匹配的设置项"
@@ -241,6 +242,6 @@ export const SettingsRegistryTab: React.FC = () => {
           </Card>
         ))
       )}
-    </div>
+    </fieldset>
   );
 };

@@ -1,3 +1,5 @@
+import type { Timing } from './scheduleTiming';
+
 export interface AuthStatusResponse {
   ok: boolean;
   passwordSet: boolean;
@@ -102,6 +104,10 @@ type UnauthorizedHandler = () => void;
 
 let onUnauthorized: UnauthorizedHandler | null = null;
 let sessionRevision = 0;
+
+export function getSessionRevision(): number {
+  return sessionRevision;
+}
 
 // Requests from a prior browser session still reject, but cannot redirect its replacement.
 export function markSessionChanged(): void {
@@ -377,9 +383,11 @@ export async function resetSettingValue(
   setting: string,
   confirm = false,
   expectedRevision?: string,
+  expectedTiming?: Timing,
 ): Promise<Record<string, unknown>> {
   const body: Record<string, unknown> = confirm ? { setting, confirm: true } : { setting };
   if (expectedRevision !== undefined) body.expectedRevision = expectedRevision;
+  if (expectedTiming !== undefined) body.expectedTiming = expectedTiming;
   return runWithSettingWriteLock(setting, () =>
     apiRequest('/api/settings/reset', {
       method: 'POST',

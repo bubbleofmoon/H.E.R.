@@ -232,7 +232,7 @@ fn set(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
 /// can be repaired atomically without intermediate 409 failures.
 fn schedule(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let context = caller.context();
-    let fields = body_fields(body, &["settings"])?;
+    let fields = body_fields(body, &["settings", "expectedTiming"])?;
     let settings = fields
         .get("settings")
         .and_then(Value::as_object)
@@ -242,6 +242,7 @@ fn schedule(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)>
         settings.iter().map(|(key, value)| (key.as_str(), value)).collect();
     caller.with_authority(|authority| {
         crate::config_tx::commit_setting_write(context, authority, || {
+            crate::settings::check_expected_timing(context, fields.get("expectedTiming"))?;
             let applied =
                 crate::settings::apply_schedule(context, &updates, "administrator", "console")?;
             let entries: Vec<Value> = applied
@@ -260,16 +261,28 @@ fn schedule(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)>
     })
 }
 
+fn check_restore_timing(
+    context: &RuntimeContext,
+    target: Option<&crate::settings::Setting>,
+    expected: Option<&Value>,
+) -> Result<(), (u16, String)> {
+    if expected.is_some() && !target.is_some_and(|s| crate::settings::checks_schedule(s.key)) {
+        return Err((400, "expectedTiming requires a schedule time".to_string()));
+    }
+    crate::settings::check_expected_timing(context, expected)
+}
+
 /// `{"setting": <registry key>}`, plus `"confirm": true` for a security setting: stores the setting's default.
 fn reset(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let context = caller.context();
-    let fields = body_fields(body, &["setting", "confirm", "expectedRevision"])?;
+    let fields = body_fields(body, &["setting", "confirm", "expectedRevision", "expectedTiming"])?;
     let setting = setting_field(&fields)?;
     let revision = expected_revision(&fields)?;
     let found = crate::settings::find(setting);
     confirmed(&fields, found)?;
     let removed_decision_route = std::cell::RefCell::new(None);
     let commit = || -> Result<Value, (u16, String)> {
+        check_restore_timing(context, found, fields.get("expectedTiming"))?;
         let mut applied = if revision.is_some() {
             crate::settings::reset_checked(context, setting, "administrator", revision)
         } else {
@@ -296,7 +309,7 @@ fn reset(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
 /// names the entry, setting and stored value. Access changes revoke like a whitelist write.
 fn undo(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let context = caller.context();
-    let fields = body_fields(body, &["entry", "confirm"])?;
+    let fields = body_fields(body, &["entry", "confirm", "expectedTiming"])?;
     let entry = fields
         .get("entry")
         .and_then(Value::as_i64)
@@ -329,7 +342,13 @@ fn undo(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
             }
             Ok(())
         };
-        let undone = crate::settings::undo(context, entry, "administrator", &permit)?;
+        let undone = crate::settings::undo_with_timing(
+            context,
+            entry,
+            "administrator",
+            fields.get("expectedTiming"),
+            &permit,
+        )?;
         let mut reply = json!({"ok": true, "entry": entry, "setting": undone.key, "stored": undone.stored});
         if let Some(conversation) = undone.conversation {
             reply["conversation"] = json!(conversation);
@@ -366,6 +385,8 @@ fn failure(status: u16, message: &str) -> (u16, &'static str, String) {
     let mut body = json!({"ok": false, "error": message});
     if status == 409 && message == crate::settings::REVISION_CONFLICT {
         body["code"] = json!("settingsRevisionConflict");
+    } else if status == 409 && message == crate::settings::TIMING_CONFLICT {
+        body["code"] = json!("scheduleTimingConflict");
     }
     (status, JSON_TYPE, body.to_string())
 }

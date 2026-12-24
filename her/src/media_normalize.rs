@@ -135,6 +135,7 @@ pub enum NormalizeError {
     DecodeFailed,
     FrameCountMismatch,
     EncodeFailed,
+    Stopped,
     Panicked,
 }
 
@@ -177,6 +178,7 @@ impl NormalizeError {
             Self::DecodeFailed => "decode_failed".to_string(),
             Self::FrameCountMismatch => "frame_count_mismatch".to_string(),
             Self::EncodeFailed => "encode_failed".to_string(),
+            Self::Stopped => "preparation_stopped".to_string(),
             Self::Panicked => "panicked".to_string(),
         }
     }
@@ -184,7 +186,19 @@ impl NormalizeError {
 
 /// Decode, validate, and compact-encode image bytes while returning a content-free failure reason.
 pub fn normalize_diagnosed(bytes: &[u8], max_pixels: u64) -> Result<Normalized, NormalizeError> {
+    normalize_while(bytes, max_pixels, || true)
+}
+
+pub(crate) fn normalize_while(
+    bytes: &[u8],
+    max_pixels: u64,
+    current: impl FnOnce() -> bool,
+) -> Result<Normalized, NormalizeError> {
     let _gate = DECODE_GATE.lock().unwrap_or_else(|p| p.into_inner());
+    // A queued turn can expire while another image owns the decoder.
+    if !current() {
+        return Err(NormalizeError::Stopped);
+    }
     // Decoder failures never cross a public boundary with paths or library diagnostics.
     std::panic::catch_unwind(|| normalize_inner(bytes, max_pixels))
         .unwrap_or(Err(NormalizeError::Panicked))

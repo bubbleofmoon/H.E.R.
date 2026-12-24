@@ -87,7 +87,7 @@ The monotonic integer inside a release manifest identifying the active pair of o
 _Avoid_: key version, epoch, sequence number
 
 **Release go-ahead (发布批准)**:
-The owner's recorded approval in the vault for a specific staged release tag, commit, manifest hash, and smoke-check record; publishing refuses without a matching record.
+The owner's recorded approval in the vault for a specific draft ID, tag, commit, notes digest, manifest hash and smoke-check record. Publishing requires a matching committed record.
 _Avoid_: sign-off, release ticket
 
 **Update policy (更新策略)**:

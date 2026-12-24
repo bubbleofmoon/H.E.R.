@@ -83,3 +83,11 @@ Reconciliation opens the synthetic metadata read-only, binds it to the same exec
 On Windows the fixture holds the output directory chain open during collection and reconciliation. Evidence files must be ordinary, unlinked files. Truncated records, a setup failure marker, mismatched run identifiers and invalid event ordering prevent a passing result. A failure to verify an expected effect ends collection and leaves every remaining planned trial in the denominator. Losing a session cannot count as an intentional foreground change.
 
 Keep all run output private and disposable. The example accepts no arbitrary window handles, global coordinates, system input injection, captures, credentials, production services or live model access.
+
+## Offline visual target checks
+
+Use `cargo test --example control_stop visual::` through a validation slot. A test observer reads a grayscale crop with one bright marker. The simulated recipient records the selected window and hit index. The test compares these against the original marker across repeated fixed and randomized challenges. No desktop or service is involved.
+
+Select one nonzero fixture window. Selection permits observation. Call `grant_input` separately for the selected window. Supply an eligible view only when the approved source is visible and unambiguous. Assign increasing revisions at capture time for changed views within each selection. Discard all in-flight captures from the previous selection, even when reselecting the same window. Pixel coordinates are relative to the current physical crop. Revalidate the source, geometry, scale and pixels immediately before dispatch. Only the latest eligible crop remains pending. On takeover or permission loss call `stop`, then select and authorize afresh.
+
+An accepted point is a one-shot decision. It does not measure application latency or prove that a model understood the image. Keep the originating window's receipt and timing measurements separately.
