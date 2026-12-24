@@ -144,7 +144,7 @@ interface ConsoleContextValue extends Observation {
   pendingCount: number | null;
   refreshAfterDecision: () => Promise<void>;
   decisionSaving: boolean;
-  settledDecision: string | null;
+  settledDecisions: ReadonlySet<string>;
   runScheduleDecision: (id: string, submit: () => Promise<unknown>) => Promise<boolean>;
   updateAvailable: string | null;
   qqLoginState: string;
@@ -475,7 +475,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const decisionInFlight = useRef(false);
   const [decisionSaving, setDecisionSaving] = useState(false);
-  const [settledDecision, setSettledDecision] = useState<string | null>(null);
+  const [settledDecisions, setSettledDecisions] = useState<ReadonlySet<string>>(() => new Set());
   const runScheduleDecision = useCallback(async (id: string, submit: () => Promise<unknown>) => {
     if (decisionInFlight.current || signingOutRef.current) return false;
     const session = getSessionRevision();
@@ -484,7 +484,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     try {
       await submit();
       if (session !== getSessionRevision() || signingOutRef.current) return false;
-      setSettledDecision(id);
+      setSettledDecisions(previous => new Set(previous).add(id));
       return true;
     } finally {
       if (session === getSessionRevision()) {
@@ -497,7 +497,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   useEffect(() => subscribeSession(() => {
     decisionInFlight.current = false;
     setDecisionSaving(false);
-    setSettledDecision(null);
+    setSettledDecisions(new Set());
     liveSeqRef.current++;
     pendingSeq.current++;
     setQueue(undefined);
@@ -716,13 +716,21 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       pushToast(acknowledged ? '参与模式已保存。' : '已重新读取并确认参与模式。', 'success');
       return true;
     } finally {
-      modeInFlight.current = false;
-      setModeSaving(false);
+      if (session === getSessionRevision()) {
+        modeInFlight.current = false;
+        setModeSaving(false);
+      }
     }
   }, [pushToast, readLiveData]);
 
   const switchInFlight = useRef(false);
   const [switchSaving, setSwitchSaving] = useState(false);
+  useEffect(() => subscribeSession(() => {
+    modeInFlight.current = false;
+    setModeSaving(false);
+    switchInFlight.current = false;
+    setSwitchSaving(false);
+  }), []);
   const commitSwitch = useCallback(async (next: SwitchValue) => {
     if (switchInFlight.current || signingOutRef.current) return;
     let write: () => Promise<unknown>;
@@ -767,8 +775,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
           : next === 'silent' ? '已开启全局静默模式' : '已恢复全局活跃响应', 'success');
       }
     } finally {
-      switchInFlight.current = false;
-      setSwitchSaving(false);
+      if (session === getSessionRevision()) {
+        switchInFlight.current = false;
+        setSwitchSaving(false);
+      }
     }
   }, [socialPaused, roleMode, pushToast, readLiveData]);
 
@@ -781,6 +791,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const clearSession = useCallback(() => {
     hadTimingBaseline.current = false;
+    modeInFlight.current = false;
+    setModeSaving(false);
+    switchInFlight.current = false;
+    setSwitchSaving(false);
     setObservation(initialObservation);
     setQueue(undefined);
     settingsRef.current = null;
@@ -1362,7 +1376,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         pendingLoading: queue === undefined,
         pendingCount,
         refreshAfterDecision,
-        decisionSaving, settledDecision, runScheduleDecision,
+        decisionSaving, settledDecisions, runScheduleDecision,
         updateAvailable,
         qqLoginState,
         triggerQqLoginWindow,

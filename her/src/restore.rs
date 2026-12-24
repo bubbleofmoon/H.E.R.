@@ -431,7 +431,7 @@ fn note_writer_gate_contended() {
 }
 
 #[cfg(test)]
-fn wait_until_writer_gate_contended(ids: &[std::thread::ThreadId]) {
+pub(crate) fn wait_until_writer_gate_contended(ids: &[std::thread::ThreadId]) {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
         let ready = WRITER_GATE_CONTENDED_THREADS

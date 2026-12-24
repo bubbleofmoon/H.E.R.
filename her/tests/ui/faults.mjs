@@ -260,6 +260,181 @@ export async function verifyReplyIdentity(page) {
   }
 }
 
+export async function verifyModeTwoBrowsers(page, peer, fixture, allowHttpErrors, allowNetworkAborts) {
+  const pageMode = page.getByLabel('选择运行模式');
+  const pagePresetField = page.getByLabel('closed-agent 预设');
+  const pageSave = page.getByRole('button', { name: '应用运行模式' });
+  const peerMode = peer.getByLabel('全局参与模式');
+  const peerSave = peer.getByRole('button', { name: '切换参与模式' });
+  const settingsValue = async key => {
+    const rows = (await fixture.api('/api/settings')).settings;
+    return rows.find(row => row.key === key)?.value;
+  };
+  const actual = async () => {
+    const status = await page.evaluate(async () => (await fetch('/api/status')).json());
+    return { mode: status.mode, closedAgentPreset: status.closedAgentPreset ?? '' };
+  };
+  const postMode = async (target, label, action, status) => {
+    const run = async () => {
+      const response = target.waitForResponse(res =>
+        res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/mode');
+      await action();
+      const result = await response;
+      assert.equal(result.status(), status);
+      return result;
+    };
+    try {
+      return status === 409 ? await allowHttpErrors(target, [409], run, '/api/mode') : await run();
+    } catch (error) {
+      throw new Error(`${label}: ${errorMessage(error)}`);
+    }
+  };
+
+  let lostPosts = 0;
+  let lostHandler;
+  const lostRoute = async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    lostPosts += 1;
+    if (lostPosts === 1) {
+      await fixture.api('/api/mode', route.request().postDataJSON());
+      return route.abort('failed');
+    }
+    return route.continue();
+  };
+  try {
+    await page.waitForFunction(el => el && !el.disabled && el.value === 'mimic', await pageMode.elementHandle());
+    await peer.waitForFunction(el => el && !el.disabled && el.value === 'mimic', await peerMode.elementHandle());
+
+    await pageMode.selectOption('closed-agent');
+    await pagePresetField.fill('alpha');
+    const saved = await postMode(page, 'save Behavior mode', () => pageSave.click(), 200);
+    assert.deepEqual(saved.request().postDataJSON(), {
+      mode: 'closed-agent', closedAgentPreset: 'alpha',
+      expected: { mode: 'mimic', closedAgentPreset: '' },
+    });
+    await page.locator('header').getByText('closed-agent', { exact: true }).waitFor({ state: 'visible' });
+    assert.deepEqual(await actual(), { mode: 'closed-agent', closedAgentPreset: 'alpha' });
+
+    await peerMode.selectOption('chatonly');
+    const refused = await postMode(peer, 'refuse stale Overview mode', () => peerSave.click(), 409);
+    assert.deepEqual(refused.request().postDataJSON(), {
+      mode: 'chatonly', expected: { mode: 'mimic', closedAgentPreset: '' },
+    });
+    await peer.getByText(/参与模式或预设已在别处变更/).waitFor({ state: 'visible' });
+    assert.equal(await peerMode.inputValue(), 'chatonly');
+    assert.deepEqual(await actual(), { mode: 'closed-agent', closedAgentPreset: 'alpha' });
+
+    await peer.reload({ waitUntil: 'domcontentloaded' });
+    await peer.waitForFunction(el => el && !el.disabled && el.value === 'closed-agent', await peerMode.elementHandle());
+    await peerMode.selectOption('chatonly');
+    const peerSaved = await postMode(peer, 'save refreshed Overview mode', () => peerSave.click(), 200);
+    assert.deepEqual(peerSaved.request().postDataJSON(), {
+      mode: 'chatonly', expected: { mode: 'closed-agent', closedAgentPreset: 'alpha' },
+    });
+    await peer.locator('header').getByText('chatonly', { exact: true }).waitFor({ state: 'visible' });
+    assert.deepEqual(await actual(), { mode: 'chatonly', closedAgentPreset: 'alpha' });
+
+    const quiet = page.getByLabel('消息唤醒前静默时间（毫秒）');
+    await quiet.waitFor({ state: 'visible' });
+    await quiet.fill('3001');
+    await pageMode.selectOption('closed-agent');
+    await pagePresetField.fill('beta');
+    const saveBar = page.locator('div.fixed.bottom-0').filter({ hasText: '未应用的运行模式变更' });
+    await saveBar.waitFor({ state: 'visible' });
+    await allowHttpErrors(page, [409], async () => {
+      await saveBar.getByRole('button', { name: '保存', exact: true }).click();
+      await page.getByText(/模式或预设已在别处变更/).waitFor({ state: 'visible' });
+    }, '/api/mode');
+    assert.equal(await settingsValue('reply.wakeQuietMs'), 3001, 'the independent setting outcome was lost');
+    assert.deepEqual(await actual(), { mode: 'chatonly', closedAgentPreset: 'alpha' });
+    assert.equal(await pagePresetField.inputValue(), 'beta');
+
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(el => el && !el.disabled && el.value === 'chatonly', await pageMode.elementHandle());
+    await pageMode.selectOption('closed-agent');
+    await pagePresetField.fill('gamma');
+    lostHandler = lostRoute;
+    await page.route('**/api/mode', lostHandler);
+    await allowNetworkAborts(page, async () => {
+      const requested = page.waitForRequest(req =>
+        req.method() === 'POST' && new URL(req.url()).pathname === '/api/mode');
+      await pageSave.click();
+      await requested;
+      await page.locator('header').getByText('closed-agent', { exact: true }).waitFor({ state: 'visible' });
+      await page.getByText('已重新读取并确认参与模式。', { exact: true }).waitFor({ state: 'visible' });
+    });
+    assert.equal(lostPosts, 1, 'a lost mode response was replayed');
+    assert.deepEqual(await actual(), { mode: 'closed-agent', closedAgentPreset: 'gamma' });
+    assert.equal(await settingsValue('reply.wakeQuietMs'), 3001);
+  } finally {
+    if (lostHandler) await page.unroute('**/api/mode', lostHandler).catch(() => {});
+    try {
+      const status = await actual();
+      await fixture.api('/api/mode', {
+        mode: 'mimic', expected: { mode: status.mode, closedAgentPreset: status.closedAgentPreset },
+      });
+      await fixture.api('/api/settings/set', { setting: 'reply.wakeQuietMs', value: 3000 });
+    } catch {
+      // Keep original failures visible; cleanup is best-effort in the disposable fixture.
+    } finally {
+      const origin = new URL(page.url()).origin;
+      await page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' }).catch(() => {});
+    }
+  }
+}
+
+export async function verifyRetiredModeRepair(page, fixture, canonical, openPage, pages, allowHttpErrors) {
+  const modePath = path.join(fixture.root, 'data/mode.json');
+  const original = await readFile(modePath).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  const posts = [];
+  const onRequest = request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/mode') posts.push(request.url());
+  };
+  page.on('request', onRequest);
+  try {
+    await writeFile(modePath, JSON.stringify({
+      mode: 'reserved', closedAgentPreset: 'keep', revision: 'retired-fixture',
+    }));
+    await allowHttpErrors(page, [500], async () => {
+      await page.goto(`${canonical}/`, { waitUntil: 'domcontentloaded' });
+      await page.locator('header').getByText('状态不可用', { exact: true }).waitFor({ state: 'visible' });
+      assert.equal(await page.getByRole('button', { name: '修复参与模式' }).count(), 0);
+
+      await page.goto(`${canonical}/behavior`, { waitUntil: 'domcontentloaded' });
+      const repair = page.getByRole('button', { name: '修复参与模式' });
+      await repair.waitFor({ state: 'visible' });
+      assert.equal(await page.getByLabel('选择运行模式').count(), 0);
+      await page.getByLabel('替代参与模式').selectOption('chatonly');
+      await repair.click();
+      await page.getByRole('button', { name: '取消', exact: true }).click();
+      await page.getByRole('dialog').waitFor({ state: 'hidden' });
+      assert.equal(posts.length, 0);
+      assert.equal(JSON.parse(await readFile(modePath, 'utf8')).mode, 'reserved');
+
+      await repair.click();
+      const [response] = await Promise.all([
+        page.waitForResponse(res => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/mode'),
+        page.getByRole('button', { name: '确认修复', exact: true }).click(),
+      ]);
+      assert.equal(response.status(), 200);
+      await page.locator('header').getByText('chatonly', { exact: true }).waitFor({ state: 'visible' });
+      await page.waitForFunction(el => el && !el.disabled && el.value === 'chatonly', await page.getByLabel('选择运行模式').elementHandle());
+    }, '/api/status');
+    assert.equal(posts.length, 1);
+    const repaired = JSON.parse(await readFile(modePath, 'utf8'));
+    assert.equal(repaired.mode, 'chatonly');
+    assert.equal(repaired.closedAgentPreset, 'keep');
+  } finally {
+    page.off('request', onRequest);
+    if (original === null) await unlink(modePath).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    else await writeFile(modePath, original);
+    await openPage(page, canonical, '/', pages.overview).catch(() => {});
+  }
+}
+
 export async function runFaultSuite({
   browser,
   viewport,
@@ -1043,6 +1218,26 @@ export async function runFaultSuite({
           await openPage(page, canonical, '/rules', pages.rules);
           await verifyRuleHistory(page);
         });
+
+      await runCheck(results, page, watcher, 'mode-two-browsers',
+        'Refuse, recover and preserve mode outcomes across two sessions and independent setting saves', async () => {
+          await withPage(browser, viewport, fixture.origin, async peer => {
+            const peerWatcher = attachIssueWatchers(peer);
+            try {
+              await openPage(page, canonical, '/behavior', pages.behavior);
+              await openPage(peer, canonical, '/', pages.overview);
+              await verifyModeTwoBrowsers(page, peer, fixture, allowHttpErrors, allowNetworkAborts);
+              const issues = await peerWatcher.drain();
+              assert.equal(issues.length, 0, issues.join('; '));
+            } finally {
+              peerWatcher.detach();
+            }
+          }, { storageState: authState });
+        });
+
+      await runCheck(results, page, watcher, 'retired-mode-repair',
+        'Show repair only in Behavior and require deliberate confirmation against persisted state',
+        () => verifyRetiredModeRepair(page, fixture, canonical, openPage, pages, allowHttpErrors));
 
       await runCheck(results, page, watcher, 'mid-edit-401-expiry',
         'HTTP 401 during settings save redirects to /login?next=... with expiry notice and 0 pageerror', async () => {

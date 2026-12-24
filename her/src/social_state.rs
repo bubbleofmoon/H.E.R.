@@ -1240,6 +1240,8 @@ pub(crate) fn set_paused(
 ) -> Result<(), SocialError> {
     // Mode switches also reconcile reminders. Keep their outer lock through
     // that work, but release the social writer before opening the schedule.
+    let _restore_gate = crate::restore::writer_gate_shared(context)
+        .map_err(SocialError::Unavailable)?;
     let _interaction = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
     ConversationState::for_runtime(context)
         .update_document(|doc| {
@@ -4400,6 +4402,30 @@ mod tests {
             drop(schedule);
             writer.join().unwrap().unwrap();
             assert!(published && locked, "another mode writer could overtake the paused flag");
+        });
+    }
+
+    #[test]
+    fn pause_takes_the_restore_writer_gate_before_the_interaction_lock() {
+        let root = TestDir::new("participation-restore-order");
+        let context = test_context(&root, json!({}));
+        std::fs::write(root.0.join("data/schedule.json"), r#"{"version":1,"items":[]}"#).unwrap();
+        let restore = context
+            .open_locked_file(RuntimeArea::Data, "locks/restore-writers.lock")
+            .unwrap();
+        let schedule = context
+            .open_locked_file(RuntimeArea::Data, "locks/schedule.lock")
+            .unwrap();
+        std::thread::scope(|threads| {
+            let writer = threads.spawn(|| set_paused(&context, true, Some(false)));
+            crate::restore::wait_until_writer_gate_contended(&[writer.thread().id()]);
+            assert!(
+                crate::closed_agent::try_lock(&context).unwrap().is_some(),
+                "set_paused held the interaction lock while waiting for restore writers"
+            );
+            drop(restore);
+            drop(schedule);
+            writer.join().unwrap().unwrap();
         });
     }
 

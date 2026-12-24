@@ -360,6 +360,42 @@ describe('participation mode controls', () => {
     await act(async () => { posts[1].resolve(Response.json({ ok: true, ...state })); });
   });
 
+  it('keeps a controlled preset edit while trimming only at submission', async () => {
+    const { mount } = installModeMock({ mode: 'closed-agent', closedAgentPreset: 'saved' });
+    const ui = mount();
+    await waitFor(() => expect(ui.behavior()).toHaveValue('saved'));
+    fireEvent.change(ui.behavior(), { target: { value: 'saved ' } });
+    expect(ui.behavior()).toHaveValue('saved ');
+    fireEvent.change(ui.behavior(), { target: { value: 'saved 2' } });
+    expect(ui.behavior()).toHaveValue('saved 2');
+  });
+
+  it('releases a superseded mode write lock while its response is still pending', async () => {
+    const { state, posts, mount } = installModeMock({ mode: 'closed-agent', closedAgentPreset: 'saved' });
+    const ui = mount();
+    await waitFor(() => expect(ui.behavior()).toHaveValue('saved'));
+    fireEvent.change(ui.behavior(), { target: { value: 'superseded' } });
+    ui.submitBehavior();
+    await waitFor(() => expect(posts).toHaveLength(1));
+
+    act(() => markSessionChanged());
+    fireEvent.click(screen.getByRole('button', { name: 'reload queue' }));
+    await waitFor(() => expect(screen.getByTestId('queue-count')).toHaveTextContent('0'));
+    await waitFor(() => expect(ui.behavior()).toBeEnabled());
+    fireEvent.change(ui.behavior(), { target: { value: 'replacement' } });
+    ui.submitBehavior();
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(ui.saveBehavior()).toBeDisabled();
+
+    await act(async () => {
+      posts[0].resolve(Response.json({ ok: true, mode: 'closed-agent', closedAgentPreset: 'superseded' }));
+    });
+    expect(ui.saveBehavior()).toBeDisabled();
+    state.closedAgentPreset = 'replacement';
+    await act(async () => { posts[1].resolve(Response.json({ ok: true, ...state })); });
+    await waitFor(() => expect(ui.behavior()).toHaveValue('replacement'));
+  });
+
   it.each(['lost', 'truncated'])('resolves a %s reply via exact readback without duplicate POST', async kind => {
     const { state, posts, mount } = installModeMock({ mode: 'closed-agent', closedAgentPreset: '' });
     const ui = mount();
@@ -711,9 +747,96 @@ describe('pending queue source health', () => {
     approved = true;
     await act(async () => releasePost());
     await waitFor(() => expect(screen.queryByRole('button', { name: approveName })).not.toBeInTheDocument());
-    await waitFor(() => expect(scheduleReads).toBe(3));
+    await waitFor(() => expect(scheduleReads).toBe(2));
     await waitFor(() => expect(screen.getByTestId('queue-count')).toHaveTextContent('0'));
     expect(posts).toEqual(['/api/schedule/approval:remapp-a/approve']);
+  });
+
+  it('warns when pending refresh fails after a settled Schedule approval', async () => {
+    let releasePost!: () => void;
+    let approved = false;
+    const postGate = new Promise<void>(resolve => { releasePost = resolve; });
+    const posts: string[] = [];
+    let postPendingReads = 0;
+    let resolveFirstPending!: (response: Response) => void;
+    const approval = { id: 'approval:remapp-warn', kind: 'reminderApproval', creator: 'her', conversation: 'group:42',
+      nextRunAt: Date.UTC(2026, 5, 1, 10, 0), repeat: '一次', action: '群内待审批提醒', status: 'pending',
+      createdAt: Date.UTC(2026, 5, 1, 8, 5), lastResult: null, actions: ['approve', 'deny'] };
+    installFetchMock({ active: false });
+    const base = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'POST') {
+        posts.push(url);
+        await postGate;
+        approved = true;
+        return Response.json({ ok: true });
+      }
+      if (url === '/api/schedule/tasks') return Response.json({ ok: true, tasks: [], legacy: [] });
+      if (url === '/api/schedule') {
+        return Response.json({ ok: true, entries: [approval], timeZone: { name: 'UTC', offsetSeconds: 0, label: 'UTC' } });
+      }
+      if (url.startsWith('/api/pending')) {
+        if (!approved) return Response.json({ ok: true, pending: [], sources: ALL_SOURCES });
+        postPendingReads += 1;
+        if (postPendingReads === 1) {
+          return new Promise<Response>(resolve => { resolveFirstPending = resolve; });
+        }
+        return Response.json({ ok: true, pending: [], sources: ALL_SOURCES });
+      }
+      return base(input, init);
+    }));
+
+    render(<ConsoleProvider><SchedulePage /><QueueProbe /></ConsoleProvider>);
+    fireEvent.click(await screen.findByRole('button', { name: '批准' }));
+    await waitFor(() => expect(posts).toEqual(['/api/schedule/approval:remapp-warn/approve']));
+    await act(async () => releasePost());
+    await waitFor(() => expect(resolveFirstPending).toBeDefined());
+    await act(async () => {
+      resolveFirstPending(Response.json({ ok: false, error: 'pending unavailable' }, { status: 503 }));
+    });
+    await screen.findByText('审批已处理，待办未能完整刷新，请刷新总览。');
+    expect(postPendingReads).toBe(1);
+    expect(posts).toHaveLength(1);
+  });
+
+  it('keeps every settled reminder hidden when stale Schedule reads still return both', async () => {
+    const posts: string[] = [];
+    let scheduleReads = 0;
+    const approval = (id: string, action: string) => ({ id, kind: 'reminderApproval', creator: 'her',
+      conversation: 'group:42', nextRunAt: Date.UTC(2026, 5, 1, 10, 0), repeat: '一次', action,
+      status: 'pending', createdAt: Date.UTC(2026, 5, 1, 8, 5), lastResult: null, actions: ['approve', 'deny'] });
+    const entries = [approval('approval:remapp-a', '待审批提醒 A'), approval('approval:remapp-b', '待审批提醒 B')];
+    installFetchMock({ active: false });
+    const base = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if ((init?.method ?? 'GET').toUpperCase() === 'POST') {
+        posts.push(url);
+        return Response.json({ ok: true });
+      }
+      if (url === '/api/schedule/tasks') return Response.json({ ok: true, tasks: [], legacy: [] });
+      if (url === '/api/schedule') {
+        scheduleReads += 1;
+        return scheduleReads === 1
+          ? Response.json({ ok: true, entries, timeZone: { name: 'UTC', offsetSeconds: 0, label: 'UTC' } })
+          : Response.json({ ok: false, error: 'schedule unavailable' }, { status: 503 });
+      }
+      if (url.startsWith('/api/pending')) return Response.json({ ok: true, pending: [], sources: ALL_SOURCES });
+      return base(input, init);
+    }));
+
+    render(<ConsoleProvider><SchedulePage /><QueueProbe /></ConsoleProvider>);
+    const approve = () => screen.queryAllByRole('button', { name: '批准' });
+    await waitFor(() => expect(approve()).toHaveLength(2));
+    fireEvent.click(approve()[0]);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await waitFor(() => expect(approve()).toHaveLength(1));
+    fireEvent.click(approve()[0]);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await waitFor(() => expect(approve()).toHaveLength(0));
+    expect(scheduleReads).toBe(1);
   });
 
   it('publishes status and clears a settled row despite unrelated stalled reads', async () => {

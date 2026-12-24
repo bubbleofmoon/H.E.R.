@@ -34,7 +34,10 @@ export function useModeEditor() {
   const change = (nextMode: string, nextPreset: string) => {
     if (!available || !saved) return;
     const next = { expected: draft?.expected ?? saved, mode: nextMode, preset: nextPreset };
-    setDraft(!modeSaving && sameSelection(submitted(next), saved) ? null : next);
+    const unchanged = nextMode === 'closed-agent'
+      ? saved.mode === 'closed-agent' && nextPreset === saved.closedAgentPreset
+      : sameSelection(submitted(next), saved);
+    setDraft(!modeSaving && unchanged ? null : next);
   };
 
   // A page save may pause for confirmation or write settings before reaching this draft.

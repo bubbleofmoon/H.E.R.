@@ -48,7 +48,7 @@ export const SchedulePage: React.FC = () => {
     conversations,
     refreshLiveData,
     openConfirm,
-    decisionSaving, settledDecision,
+    decisionSaving, settledDecisions,
     pushToast,
     setDirtyEntry,
   } = useConsole();
@@ -194,8 +194,6 @@ export const SchedulePage: React.FC = () => {
     ? timingReview(timingBase, currentTiming, proposedTiming) : null;
 
   const loadUpcoming = useCallback(async (readSettings = true) => {
-    // A confirmed decision belongs to the session even if Schedule was remounted during the POST.
-    if (settledDecision) setEntries(previous => previous.filter(entry => entry.id !== settledDecision));
     const seq = ++loadSeqRef.current;
     activeLoadsRef.current += 1;
     setLoading(true);
@@ -211,7 +209,7 @@ export const SchedulePage: React.FC = () => {
 
       const warnings: string[] = [];
       if (schedRes.status === 'fulfilled') {
-        setEntries((schedRes.value.entries || []).filter(entry => entry.id !== settledDecision));
+        setEntries(schedRes.value.entries || []);
         setTimeZone(schedRes.value.timeZone ?? null);
       } else {
         warnings.push(`日程列表 (${formatErrorMessage(schedRes.reason, '读取失败')})`);
@@ -235,7 +233,7 @@ export const SchedulePage: React.FC = () => {
       activeLoadsRef.current = Math.max(0, activeLoadsRef.current - 1);
       if (mountedRef.current) setLoading(activeLoadsRef.current > 0);
     }
-  }, [refreshLiveData, settledDecision]);
+  }, [refreshLiveData]);
 
   const loadRuns = useCallback(
     async (opts?: { task?: string; before?: number | null; append?: boolean }) => {
@@ -676,7 +674,7 @@ export const SchedulePage: React.FC = () => {
           loading={loading}
           busy={busy || decisionSaving}
           setBusy={setBusy}
-          entries={settledDecision ? entries.filter(entry => entry.id !== settledDecision) : entries}
+          entries={entries.filter(entry => !settledDecisions.has(entry.id))}
           history={history}
           timeZone={timeZone}
           conversations={conversations}
