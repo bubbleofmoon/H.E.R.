@@ -101,6 +101,11 @@ pub(crate) struct ScenarioContext {
     workers: [tokio::task::AbortHandle; 2],
     pub(crate) alerts: crate::admin_alert::ScenarioAlerts,
     pub(crate) caches: ScenarioCaches,
+    /// Lock order: `CASE_SLOTS` -> nonblocking `policy_checks` permit ->
+    /// worker's social gate, settings, and memory locks. Teardown waits on
+    /// `policy_checks` after `alerts.drain()` with `CASE_SLOTS` held;
+    /// policy-check workers never require `CASE_SLOTS`.
+    pub(crate) policy_checks: Arc<tokio::sync::Semaphore>,
     pub(crate) writer: std::sync::OnceLock<Arc<crate::run_record::RunRecordWriter>>,
 }
 
@@ -170,6 +175,15 @@ impl EvalServers {
 
     async fn finish(mut self) -> Result<(), String> {
         let mut result = self.alerts.drain().await;
+        // Acquire every permit before closing so timed-out policy-check workers
+        // cannot outlive listener shutdown or scenario directory removal.
+        let permits = self
+            .scenario
+            .policy_checks
+            .acquire_many(crate::harness::store::extraction::MAX_POLICY_CHECKS as u32)
+            .await;
+        self.scenario.policy_checks.close();
+        drop(permits);
         let exited_early = !self.scenario.serving();
         self.listeners.abort_all();
         while let Some(exit) = self.listeners.join_next().await {
@@ -409,6 +423,9 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
             alerts,
             writer: Default::default(),
             caches: Default::default(),
+            policy_checks: Arc::new(tokio::sync::Semaphore::new(
+                crate::harness::store::extraction::MAX_POLICY_CHECKS,
+            )),
             workers: [model_worker, onebot_worker],
             model_url: format!("http://127.0.0.1:{model_port}"),
             onebot_url: format!("http://127.0.0.1:{onebot_port}"),
@@ -2914,6 +2931,67 @@ mod tests {
         assert_eq!(checks.verbatim_recovered, checks.verbatim_eligible, "{checks:?}");
         assert!(checks.gap_non_recovered_verified, "{checks:?}");
         assert_eq!(checks.hidden_term_oracle_leaks, 0, "{checks:?}");
+        assert!(checks.failure_reasons.is_empty(), "{checks:?}");
+    }
+
+    #[tokio::test]
+    async fn closing_a_scenario_drains_only_its_own_policy_workers() {
+        use crate::harness::store::extraction::try_acquire_policy_check;
+
+        let (_fix, mut ctx) = test_context();
+        let first = start_eval_servers().await.unwrap();
+        let second = start_eval_servers().await.unwrap();
+        let first_scenario = first.scenario.clone();
+        let pool = first_scenario.policy_checks.clone();
+        ctx.scenario = Some(Arc::downgrade(&first_scenario));
+        let permit = pool.clone().try_acquire_owned().unwrap();
+        assert!(pool.available_permits() > 0);
+        let finish = tokio::spawn(first.finish());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while pool.available_permits() != 0 {
+                assert!(!finish.is_finished(), "finish exited before draining policy workers");
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("finish did not queue acquire_many while a permit was held");
+        second.finish().await.unwrap();
+        assert!(!pool.is_closed());
+        assert!(!finish.is_finished());
+        assert_eq!(try_acquire_policy_check(&ctx).unwrap_err(), "busy");
+        drop(permit);
+        finish.await.unwrap().unwrap();
+        assert!(pool.is_closed());
+        assert!(ctx.scenario.as_ref().unwrap().upgrade().is_some());
+        assert_eq!(try_acquire_policy_check(&ctx).unwrap_err(), "unavailable");
+        drop(first_scenario);
+        assert!(ctx.scenario.as_ref().unwrap().upgrade().is_none());
+        assert_eq!(try_acquire_policy_check(&ctx).unwrap_err(), "unavailable");
+    }
+
+    #[test]
+    fn gate1_scripted_suite_succeeds_while_ordinary_policy_checks_are_busy() {
+        // Saturate the ordinary pool only in a private test process.
+        const CHILD: &str = "HER_TEST_POLICY_POOL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = crate::subprocess::command_without_console(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "faithfulness::tests::gate1_scripted_suite_succeeds_while_ordinary_policy_checks_are_busy",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{output:?}");
+            return;
+        }
+        let _ordinary = crate::harness::store::extraction::hold_ordinary_policy_checks();
+        let checks = crate::harness::routes::block_on_shared(run_gate1_scripted_suite())
+            .unwrap()
+            .unwrap();
+        assert_eq!(checks.verbatim_eligible, 2);
+        assert_eq!(checks.verbatim_recovered, checks.verbatim_eligible, "{checks:?}");
         assert!(checks.failure_reasons.is_empty(), "{checks:?}");
     }
 }
