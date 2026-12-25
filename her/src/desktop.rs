@@ -149,7 +149,13 @@ pub fn run_cli(args: &[String]) -> i32 {
             })? {
                 return Ok(());
             }
-            windows::run(root, context, cli, hidden).inspect_err(|error| windows::show_error(error))
+            let result = windows::run(root, context, cli, hidden);
+            if let Err(ref error) = result {
+                if !windows::suppress_error_modal() {
+                    windows::show_error(error);
+                }
+            }
+            result
         }
         #[cfg(not(windows))]
         {
@@ -238,6 +244,170 @@ mod windows {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
     use wry::{WebContext, WebViewBuilder};
+    #[cfg(debug_assertions)]
+    use wry::WebViewExtWindows;
+
+    #[cfg(debug_assertions)]
+    const WEBVIEW_TEST_CONTROL_PORT_FILE: &str = "desktop-webview2/test-control-port";
+
+    pub(super) fn suppress_error_modal() -> bool {
+        cfg!(debug_assertions) && std::env::var_os("HER_WEBVIEW2_TEST_CONTROL_TOKEN").is_some()
+    }
+
+    #[cfg(debug_assertions)]
+    fn webview_test_control(
+        debug_build: bool,
+        raw_token: Option<&std::ffi::OsStr>,
+    ) -> Option<String> {
+        if !debug_build {
+            return None;
+        }
+        let token = raw_token?.to_str()?;
+        if token.len() < 16 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(token.to_string())
+    }
+
+    #[cfg(debug_assertions)]
+    fn is_allowed_test_method(method: &str) -> bool {
+        matches!(
+            method,
+            "Runtime.evaluate"
+                | "Input.dispatchKeyEvent"
+                | "Page.enable"
+                | "Page.addScriptToEvaluateOnNewDocument"
+                | "Page.reload"
+                | "Page.removeScriptToEvaluateOnNewDocument"
+        )
+    }
+
+    #[cfg(debug_assertions)]
+    fn parse_test_request(line: &str, token: &str) -> Result<(String, String), String> {
+        let request: Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
+        let presented = request["token"].as_str().unwrap_or_default();
+        if !crate::console_auth::credential_eq(token, presented) {
+            return Err("WebView2 test token is invalid".into());
+        }
+        let method = request["method"]
+            .as_str()
+            .ok_or("WebView2 test method is missing")?
+            .to_string();
+        if !is_allowed_test_method(&method) {
+            return Err("WebView2 test method is not allowed".into());
+        }
+        let params = request
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| json!({}))
+            .to_string();
+        Ok((method, params))
+    }
+
+    #[cfg(debug_assertions)]
+    fn call_devtools_protocol(
+        webview: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+        method: &str,
+        params: &str,
+        reply: mpsc::SyncSender<Result<String, String>>,
+    ) {
+        let error_reply = reply.clone();
+        let handler = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+            move |outcome, result| {
+                let _ = reply.try_send(outcome.map(|()| result).map_err(|error| error.to_string()));
+                Ok(())
+            },
+        ));
+        // SAFETY: called on the UI event-loop thread with a live ICoreWebView2, valid HSTRINGs and handler.
+        let submitted = unsafe {
+            webview.CallDevToolsProtocolMethod(
+                &windows_core::HSTRING::from(method),
+                &windows_core::HSTRING::from(params),
+                &handler,
+            )
+        };
+        if let Err(error) = submitted {
+            let _ = error_reply.try_send(Err(error.to_string()));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn bind_webview_test_control(
+        context: &RuntimeContext,
+    ) -> Result<(std::net::TcpListener, u16), String> {
+        context
+            .resolve_path(
+                RuntimeArea::Data,
+                "desktop-webview2",
+                PathIntent::CreateDirectory,
+            )
+            .map_err(str::to_string)?;
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|error| format!("cannot start WebView2 test control: {error}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| format!("cannot read WebView2 test control port: {error}"))?
+            .port();
+        context.write_atomic(
+            RuntimeArea::Data,
+            WEBVIEW_TEST_CONTROL_PORT_FILE,
+            format!("{port}\n").as_bytes(),
+        )?;
+        Ok((listener, port))
+    }
+
+    #[cfg(debug_assertions)]
+    fn start_webview_test_control(
+        context: &RuntimeContext,
+        token: String,
+        proxy: EventLoopProxy<Ui>,
+    ) -> Result<(), String> {
+        use std::io::BufRead;
+
+        let allowed_user = process_identity::current_user()?;
+        let (listener, _port) = bind_webview_test_control(context)?;
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue; };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                let response = (|| -> Result<Value, String> {
+                    if process_identity::tcp_peer_user(&stream)? != allowed_user {
+                        return Err("WebView2 test caller cannot be verified".into());
+                    }
+                    let mut line = String::new();
+                    std::io::BufReader::new(&mut stream)
+                        .take(1024 * 1024 + 1)
+                        .read_line(&mut line)
+                        .map_err(|error| error.to_string())?;
+                    if line.len() > 1024 * 1024 {
+                        return Err("WebView2 test request is too large".into());
+                    }
+                    let (method, params) = parse_test_request(&line, &token)?;
+                    let (reply, result) = mpsc::sync_channel(1);
+                    proxy
+                        .send_event(Ui::TestCall { method, params, reply })
+                        .map_err(|_| "WebView2 test UI is unavailable".to_string())?;
+                    match result
+                        .recv_timeout(Duration::from_secs(10))
+                        .map_err(|_| "WebView2 test control timed out".to_string())?
+                    {
+                        Ok(result) => Ok(json!({"ok": true, "result": result})),
+                        Err(error) => Ok(json!({"ok": false, "error": error})),
+                    }
+                })();
+                let payload = match response {
+                    Ok(value) => value,
+                    Err(error) => json!({"ok": false, "error": error}),
+                }
+                .to_string();
+                let _ = stream.write_all(payload.as_bytes());
+                let _ = stream.write_all(b"\n");
+                let _ = stream.flush();
+            }
+        });
+        Ok(())
+    }
 
     pub(super) fn read_private_token(context: &RuntimeContext) -> Result<String, String> {
         let error = || "protected console token file is unavailable or has unsafe ownership/ACL".to_string();
@@ -398,6 +568,12 @@ mod windows {
         Menu(String),
         Notice(String),
         Restart(Result<(), String>),
+        #[cfg(debug_assertions)]
+        TestCall {
+            method: String,
+            params: String,
+            reply: mpsc::SyncSender<Result<String, String>>,
+        },
     }
     enum Action {
         Update(Value),
@@ -881,6 +1057,12 @@ mod windows {
         let mut web_context = WebContext::new(Some(PathBuf::from(
             crate::subprocess::external_path(profile)?,
         )));
+        let suppress_modal = suppress_error_modal();
+        #[cfg(debug_assertions)]
+        let test_control_token = webview_test_control(
+            true,
+            std::env::var_os("HER_WEBVIEW2_TEST_CONTROL_TOKEN").as_deref(),
+        );
         let webview = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_html("<!doctype html><title>HER</title><body style='font:18px system-ui;padding:40px'>Connecting to HER…</body>")
             .with_devtools(false)
@@ -913,7 +1095,13 @@ mod windows {
                 false
             })
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-            .build(&window).map_err(|error| format!("Cannot open the HER window. Check the WebView2 Runtime: {error}"))?;
+            .build(&window).map_err(|error| {
+            format!("Cannot open the HER window. Check the WebView2 Runtime: {error}")
+        })?;
+        #[cfg(debug_assertions)]
+        if let Some(token) = test_control_token {
+            start_webview_test_control(&context, token, event_loop.create_proxy())?;
+        }
         let (tx, rx) = mpsc::channel();
         let proxy = event_loop.create_proxy();
         std::thread::spawn(move || worker(root, context, cli, rx, proxy));
@@ -931,6 +1119,16 @@ mod windows {
                 Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => window.set_visible(false),
                 Event::WindowEvent { event: WindowEvent::Resized(size), .. } => {
                     let _ = webview.set_bounds(wry::Rect { position: PhysicalPosition::new(0, 0).into(), size: PhysicalSize::new(size.width, size.height).into() });
+                }
+                #[cfg(debug_assertions)]
+                Event::UserEvent(Ui::TestCall { method, params, reply }) => {
+                    // SAFETY: runs on the UI event-loop thread while webview and its controller remain live.
+                    match unsafe { webview.controller().CoreWebView2() } {
+                        Ok(core) => call_devtools_protocol(&core, &method, &params, reply),
+                        Err(error) => {
+                            let _ = reply.try_send(Err(error.to_string()));
+                        }
+                    }
                 }
                 Event::UserEvent(Ui::Menu(id)) => match id.as_str() {
                     "open" => { window.set_visible(true); window.set_focus(); let _ = tx.send(Action::Open); }
@@ -974,9 +1172,9 @@ mod windows {
                 }
                 Event::UserEvent(Ui::UpdateResult(result)) => match result {
                     Ok(()) => { update_approval = None; updates.set_enabled(false); updates.set_text("Update approved"); }
-                    Err(error) => show_error(&error),
+                    Err(error) => if suppress_modal { crate::safe_eprintln!("[desktop] {error}"); } else { show_error(&error); },
                 },
-                Event::UserEvent(Ui::Login(Err(error))) => show_error(&error),
+                Event::UserEvent(Ui::Login(Err(error))) => if suppress_modal { crate::safe_eprintln!("[desktop] {error}"); } else { show_error(&error); },
                 Event::UserEvent(Ui::Session { url, token, navigate }) => {
                     if let Ok(mut current) = current.lock() { *current = Some(token.clone()); }
                     if navigate || !loaded {
@@ -997,7 +1195,7 @@ mod windows {
                 }
                 Event::UserEvent(Ui::Restart(result)) => match result {
                     Ok(()) => { if let Some(tray) = tray.as_ref() { let _ = tray.set_tooltip(Some("HER: restart requested")); } }
-                    Err(error) => show_error(&error),
+                    Err(error) => if suppress_modal { crate::safe_eprintln!("[desktop] {error}"); } else { show_error(&error); },
                 },
                 _ => {}
             }
@@ -1073,6 +1271,100 @@ mod windows {
             assert!(matches!(state, Health::Unknown) && !ready, "a stalled CLI must show unknown health");
             assert!(started.elapsed() < Duration::from_secs(11), "the child wait needs its own ten-second bound");
             assert!(other.0.try_wait().unwrap().is_none(), "a different child must remain alive");
+        }
+
+        #[cfg(debug_assertions)]
+        #[test]
+        fn webview_test_control_requires_debug_build_and_valid_token() {
+            let token: &str = &"ab".repeat(16);
+            let token_os = std::ffi::OsStr::new(token);
+            assert_eq!(webview_test_control(false, Some(token_os)), None);
+            assert_eq!(webview_test_control(true, None), None);
+            assert_eq!(webview_test_control(true, Some(std::ffi::OsStr::new("short"))), None);
+            assert_eq!(
+                webview_test_control(true, Some(std::ffi::OsStr::new("z0b1c2d3e4f5a6b7"))),
+                None
+            );
+            assert_eq!(
+                webview_test_control(true, Some(token_os)),
+                Some(token.to_owned())
+            );
+            for allowed in [
+                "Runtime.evaluate",
+                "Input.dispatchKeyEvent",
+                "Page.enable",
+                "Page.addScriptToEvaluateOnNewDocument",
+                "Page.reload",
+                "Page.removeScriptToEvaluateOnNewDocument",
+            ] {
+                assert!(is_allowed_test_method(allowed), "{allowed}");
+            }
+            for denied in [
+                "Browser.getVersion",
+                "Network.enable",
+                "Page.navigate",
+                "Page.setDownloadBehavior",
+            ] {
+                assert!(!is_allowed_test_method(denied), "{denied}");
+            }
+            assert_eq!(
+                parse_test_request(
+                    &json!({"token": "wrong", "method": "Browser.getVersion"}).to_string(),
+                    token,
+                ),
+                Err("WebView2 test token is invalid".into()),
+                "token authentication must run before method validation"
+            );
+            assert_eq!(
+                parse_test_request(
+                    &json!({"token": token, "method": "Browser.getVersion"}).to_string(),
+                    token,
+                ),
+                Err("WebView2 test method is not allowed".into())
+            );
+            assert_eq!(
+                parse_test_request(&json!({"token": token}).to_string(), token),
+                Err("WebView2 test method is missing".into())
+            );
+            assert_eq!(
+                parse_test_request(
+                    &json!({"token": token, "method": "Runtime.evaluate", "params": {"expression": "1"}})
+                        .to_string(),
+                    token,
+                ),
+                Ok(("Runtime.evaluate".into(), r#"{"expression":"1"}"#.into()))
+            );
+        }
+
+        #[cfg(debug_assertions)]
+        #[test]
+        fn webview_test_control_binds_loopback_zero_and_publishes_port() {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let fixture = crate::runtime::tests::runtime_fixture(
+                std::env::temp_dir().join(format!(
+                    "her-desktop-test-control-{}-{unique}",
+                    std::process::id()
+                )),
+                &json!({"consoleToken": "fixture-desktop-test-control"}),
+                &json!({
+                    "dsh": "http://127.0.0.1:1",
+                    "model": "http://127.0.0.1:1",
+                    "onebot": "http://127.0.0.1:1",
+                }),
+            );
+            let context = RuntimeContext::from_root(&fixture.0).unwrap();
+            let (listener, port) = bind_webview_test_control(&context).unwrap();
+            assert!(port > 0);
+            assert_eq!(listener.local_addr().unwrap().port(), port);
+            assert_eq!(listener.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+            let published = std::fs::read_to_string(
+                context.data_dir().join(WEBVIEW_TEST_CONTROL_PORT_FILE),
+            )
+            .unwrap();
+            assert_eq!(published.trim(), port.to_string());
         }
     }
 }

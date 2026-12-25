@@ -20,17 +20,36 @@ if (process.argv.includes('--validate-catalogue')) {
   process.exit(0);
 }
 
-const [{ default: AxeBuilder }, { chromium }, { withWebView }] = await Promise.all([
-  import('@axe-core/playwright'),
-  import('playwright'),
-  import('./webview.mjs'),
-]);
-
 const { HER_TEST_CLI, HER_UI_COMMIT, HER_UI_OUTPUT } = process.env;
+const browserOption = process.env.HER_UI_BROWSER ?? '';
 assert(HER_TEST_CLI && path.isAbsolute(HER_TEST_CLI), 'Set HER_TEST_CLI to the absolute path of the development her-cli');
 assert(HER_UI_OUTPUT && path.isAbsolute(HER_UI_OUTPUT), 'Set HER_UI_OUTPUT to an absolute artifact parent directory');
 assert(/^[a-f0-9]{40}$/.test(HER_UI_COMMIT ?? ''), 'Set HER_UI_COMMIT to the full source commit SHA');
 assert(['linux', 'win32'].includes(process.platform), 'The hosted matrix supports Linux and Windows');
+assert(['', 'webview-status', 'chromium'].includes(browserOption),
+  `Unsupported HER_UI_BROWSER value: ${browserOption} (expected unset, chromium or webview-status)`);
+
+const isWindows = process.platform === 'win32';
+const useWebView = isWindows && browserOption !== 'chromium';
+const isWebViewStatus = browserOption === 'webview-status';
+if (isWebViewStatus) {
+  assert(isWindows, 'HER_UI_BROWSER=webview-status is only supported on Windows');
+}
+
+let AxeBuilder;
+let chromium;
+let withWebView;
+let withWebViewStatus;
+let verifySharedStatusWebView;
+if (isWebViewStatus) {
+  ({ withWebView: withWebViewStatus, verifySharedStatusWebView } = await import('./webviewStatus.mjs'));
+} else {
+  ([{ default: AxeBuilder }, { chromium }, { withWebView }] = await Promise.all([
+    import('@axe-core/playwright'),
+    import('playwright'),
+    import('./webview.mjs'),
+  ]));
+}
 
 const PRIMARY_VIEWPORT = { width: 1100, height: 760 };
 const NARROW_VIEWPORT = { width: 900, height: 800 };
@@ -55,10 +74,8 @@ const WEBVIEW_ROUTES = [
 ];
 
 const viewportSize = ({ width, height }) => `${width}x${height}`;
-const isWindows = process.platform === 'win32';
-const useWebView = isWindows && process.env.HER_UI_BROWSER !== 'chromium';
 const platform = isWindows ? 'windows' : 'linux';
-const directory = path.join(HER_UI_OUTPUT, `console-ui-${HER_UI_COMMIT}-${platform}`);
+const directory = path.join(HER_UI_OUTPUT, `console-ui-${HER_UI_COMMIT}-${platform}${isWindows && browserOption ? '-' + browserOption : ''}`);
 developmentRoot(HER_UI_OUTPUT, HER_TEST_CLI);
 developmentRoot(directory, HER_TEST_CLI);
 await fs.mkdir(HER_UI_OUTPUT, { recursive: true });
@@ -517,7 +534,31 @@ async function runWebViewSchedule(page, fixture, token) {
   }
 }
 
-if (useWebView) {
+if (isWebViewStatus) {
+  const browser = 'WebView2';
+  const faultId = 'shared-status-webview';
+  const faultLabel = 'Initial loading, unavailable, stale and recovered status via WebView2 keyboard refresh and response ordering';
+  try {
+    await withFixture(HER_TEST_CLI, async fixture => {
+      await withWebViewStatus(HER_TEST_CLI, fixture, async (control, _session, version) => {
+        report.browsers[browser] = version;
+        await verifySharedStatusWebView(control, fixture.origin);
+        report.faults.push({
+          id: faultId,
+          label: faultLabel,
+          status: 'pass',
+        });
+      });
+    });
+  } catch (error) {
+    report.faults.push({
+      id: faultId,
+      label: faultLabel,
+      status: 'fail',
+      detail: fixtureMessage(error),
+    });
+  }
+} else if (useWebView) {
   const browser = 'WebView2';
   let nativeSize;
   try {
