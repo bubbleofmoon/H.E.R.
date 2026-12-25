@@ -668,9 +668,9 @@ mod windows {
     use windows_sys::Win32::Security::{
         CreateWellKnownSid, EqualSid, GetAce, GetSecurityDescriptorControl,
         InitializeSecurityDescriptor, IsValidAcl, IsValidSid, SetSecurityDescriptorControl,
-        SetSecurityDescriptorDacl, WinBuiltinAdministratorsSid, WinLocalSystemSid,
-        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-        INHERITED_ACE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, WinBuiltinAdministratorsSid,
+        WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE,
+        DACL_SECURITY_INFORMATION, INHERITED_ACE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
         SECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
     };
@@ -856,13 +856,22 @@ mod windows {
 
     pub(super) fn create_protected_file(path: &Path, policy: AclPolicy) -> io::Result<File> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        with_policy_acl(path, false, policy, |acl, _| {
+        with_policy_acl(path, false, policy, |acl, sids| {
             let mut descriptor = std::mem::MaybeUninit::<SECURITY_DESCRIPTOR>::uninit();
             let ptr = descriptor.as_mut_ptr().cast();
             // SAFETY: aligned descriptor storage; `acl` outlives CreateFileW.
             if unsafe { InitializeSecurityDescriptor(ptr, 1) } == 0
                 || unsafe { SetSecurityDescriptorDacl(ptr, 1, acl, 0) } == 0
                 || unsafe { SetSecurityDescriptorControl(ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) }
+                    == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // An elevated token can default to the Administrators group as owner.
+            // SAFETY: the initialized descriptor and the token user's SID both live
+            // through CreateFileW. SetSecurityDescriptorOwner borrows the SID.
+            if policy == AclPolicy::OwnerOnly
+                && unsafe { SetSecurityDescriptorOwner(ptr, sids[0].as_ptr().cast_mut().cast(), 0) }
                     == 0
             {
                 return Err(io::Error::last_os_error());
@@ -1591,18 +1600,27 @@ mod native_tests {
 
     #[test]
     fn private_credential_creation_allows_read_sharing() {
+        use std::io::Write;
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
         let fixture = Fixture::new("share");
         let path = fixture.0.join("capture.out");
-        let _writer = create_protected_file(&path, AclPolicy::OwnerOnly).unwrap();
+        let mut writer = create_protected_file(&path, AclPolicy::OwnerOnly).unwrap();
         let reader = fs::OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(&path);
-        assert!(reader.is_ok(), "credential creation refused a concurrent reader");
+            .open(&path)
+            .expect("credential creation refused a concurrent reader");
         assert_dacl_owner_only(&path, true, 0);
+        verify_handle_trustees(&reader, AclPolicy::OwnerOnly)
+            .expect("the owner-only file must belong to the user even under elevation");
+        let payload = b"fixture";
+        writer.write_all(payload).unwrap();
+        drop(reader);
+        drop(writer);
+        let bytes = read_verified_private_file(&path, AclPolicy::OwnerOnly).unwrap();
+        assert_eq!(bytes, payload);
     }
 
     #[test]
