@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import path from 'node:path';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
+import { normalizeHttpAllowanceRule } from './httpAllowance.mjs';
 import { OWNER, TOKENS } from '../fixtures/rust-world.mjs';
 
 export const unavailablePages = {};
@@ -134,12 +135,8 @@ async function switchTab(page, label) {
   await tab.click();
 }
 
-export async function allowHttpErrors(page, expectedStatuses, fn, pathPrefixes = null) {
-  const prefixes = pathPrefixes == null ? [] : (Array.isArray(pathPrefixes) ? pathPrefixes : [pathPrefixes]);
-  const rule = {
-    statuses: new Set(expectedStatuses),
-    pathPrefixes: prefixes,
-  };
+export async function allowHttpErrors(page, expectedStatuses, fn, scope = null) {
+  const rule = normalizeHttpAllowanceRule(expectedStatuses, scope);
   const rules = Array.isArray(page.__herAllowedHttpErrors) ? page.__herAllowedHttpErrors : [];
   rules.push(rule);
   page.__herAllowedHttpErrors = rules;

@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node run.mjs"
+    "test": "node httpAllowance.test.mjs && node run.mjs"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",

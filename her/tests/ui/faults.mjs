@@ -26,6 +26,7 @@ const INDEPENDENT_POLL_PATHS = [
   '/api/qq/login',
   '/api/releases',
 ];
+const INDEPENDENT_POLL_SCOPE = { methods: ['GET'], exactPaths: INDEPENDENT_POLL_PATHS };
 
 function deferred() {
   let resolve;
@@ -1177,15 +1178,16 @@ export async function runFaultSuite({
               await Promise.all([page, peer].map(p => openPage(p, canonical, '/schedule', pages.schedule)));
               const path = '/api/settings/schedule';
               const allowConfigReads = fn => allowHttpErrors(page, [503], () =>
-                allowHttpErrors(peer, [503], fn, INDEPENDENT_POLL_PATHS), INDEPENDENT_POLL_PATHS);
+                allowHttpErrors(peer, [503], fn, INDEPENDENT_POLL_SCOPE), INDEPENDENT_POLL_SCOPE);
+              const target = { methods: ['POST'], exactPaths: [path] };
               await allowConfigReads(() => allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
-                () => verifyScheduleRace(page, peer, fixture.api), path), path));
+                () => verifyScheduleRace(page, peer, fixture.api), target), target));
               await Promise.all([
                 openPage(page, canonical, '/settings', pages.settings),
                 openPage(peer, canonical, '/memory', pages.memory),
               ]);
               await allowConfigReads(() => allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
-                () => verifySharedEditors(page, peer, fixture.api), path), path));
+                () => verifySharedEditors(page, peer, fixture.api), target), target));
               const issues = await peerWatcher.drain();
               assert.equal(issues.length, 0, issues.join('; '));
             } finally {
@@ -1207,10 +1209,12 @@ export async function runFaultSuite({
                 openPage(page, canonical, '/system', pages.system),
                 openPage(peer, canonical, '/schedule', pages.schedule),
               ]);
+              const scheduleTarget = { methods: ['POST'], exactPaths: ['/api/settings/schedule'] };
+              const backupTarget = { methods: ['POST'], exactPaths: ['/api/backups/settings'] };
               await allowHttpErrors(page, [503], () => allowHttpErrors(peer, [503], () =>
                 allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
-                  () => verifyBackupRace(page, peer, fixture.api), '/api/settings/schedule'),
-                '/api/backups/settings'), INDEPENDENT_POLL_PATHS), INDEPENDENT_POLL_PATHS);
+                  () => verifyBackupRace(page, peer, fixture.api), scheduleTarget),
+                backupTarget), INDEPENDENT_POLL_SCOPE), INDEPENDENT_POLL_SCOPE);
               const issues = await peerWatcher.drain();
               assert.equal(issues.length, 0, issues.join('; '));
             } finally {

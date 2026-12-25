@@ -5,6 +5,7 @@ import path from 'node:path';
 import { developmentRoot } from '../../../scripts/fixture-paths.mjs';
 import { validateCatalogue } from './catalogue.mjs';
 import { runFaultSuite, verifySharedStatus } from './faults.mjs';
+import { httpAllowanceMatches } from './httpAllowance.mjs';
 import { verifyPalette } from './palette.mjs';
 import { verifyBehaviorLinks, verifyRetainedList } from './inspection.mjs';
 import { CONSOLE_TOKEN, withFixture } from './fixture.mjs';
@@ -100,10 +101,9 @@ async function restrictToConsole(context, origin) {
 function attachIssueWatchers(page) {
   const issues = [];
   const allowedConsoleStatuses = new Set();
-  const isAllowedHttp = (status, pathname) => {
+  const isAllowedHttp = (status, pathname, method) => {
     const rules = Array.isArray(page.__herAllowedHttpErrors) ? page.__herAllowedHttpErrors : [];
-    return rules.some(rule => rule.statuses.has(status)
-      && (rule.pathPrefixes.length === 0 || rule.pathPrefixes.some(prefix => pathname.startsWith(prefix))));
+    return httpAllowanceMatches(rules, status, pathname, method);
   };
   const onResponse = res => {
     const status = res.status();
@@ -114,7 +114,7 @@ function attachIssueWatchers(page) {
     } catch {
       pathname = res.url();
     }
-    if (isAllowedHttp(status, pathname)) {
+    if (isAllowedHttp(status, pathname, res.request().method())) {
       allowedConsoleStatuses.add(status);
       return;
     }
