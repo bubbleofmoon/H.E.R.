@@ -8,6 +8,10 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const MAX_PACKET_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_POLICY_CHECKS: usize = 2;
+// Candidate admission tries one permit after releasing the store connection, never
+// waits for it, and transfers it to the policy worker. A scenario can already hold
+// CASE_SLOTS. The permit precedes the worker's social gate, settings and memory
+// reads and is released when that worker exits, even if its caller timed out.
 static ORDINARY_CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_POLICY_CHECKS);
 static SCENARIO_CHECKS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(MAX_POLICY_CHECKS);
@@ -22,14 +26,8 @@ fn policy_checks(context: &RuntimeContext) -> &'static tokio::sync::Semaphore {
 }
 
 #[cfg(test)]
-pub(crate) async fn hold_ordinary_policy_checks() -> tokio::sync::SemaphorePermit<'static> {
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        ORDINARY_CHECKS.acquire_many(MAX_POLICY_CHECKS as u32),
-    )
-    .await
-    .expect("prior ordinary policy workers did not finish")
-    .unwrap()
+pub(crate) fn hold_ordinary_policy_checks() -> tokio::sync::SemaphorePermit<'static> {
+    ORDINARY_CHECKS.try_acquire_many(MAX_POLICY_CHECKS as u32).unwrap()
 }
 
 pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> String {

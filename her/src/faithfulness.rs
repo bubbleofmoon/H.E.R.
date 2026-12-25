@@ -2919,12 +2919,25 @@ mod tests {
 
     #[test]
     fn gate1_scripted_suite_succeeds_while_ordinary_policy_checks_are_busy() {
-        let checks = crate::harness::routes::block_on_shared(async {
-            let _ordinary = crate::harness::store::extraction::hold_ordinary_policy_checks().await;
-            run_gate1_scripted_suite().await
-        })
-        .unwrap()
-        .unwrap();
+        // Saturate the ordinary pool only in a private test process.
+        const CHILD: &str = "HER_TEST_POLICY_POOL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = crate::subprocess::command_without_console(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "faithfulness::tests::gate1_scripted_suite_succeeds_while_ordinary_policy_checks_are_busy",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{output:?}");
+            return;
+        }
+        let _ordinary = crate::harness::store::extraction::hold_ordinary_policy_checks();
+        let checks = crate::harness::routes::block_on_shared(run_gate1_scripted_suite())
+            .unwrap()
+            .unwrap();
         assert_eq!(checks.verbatim_eligible, 2);
         assert_eq!(checks.verbatim_recovered, checks.verbatim_eligible, "{checks:?}");
         assert!(checks.failure_reasons.is_empty(), "{checks:?}");
