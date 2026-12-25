@@ -104,6 +104,40 @@ class FailedTests(unittest.TestCase):
         self.assertEqual(ci_suite.failed_tests(text.splitlines()), ['a', 'b'])
 
 
+class WindowsSlotEnvironment(unittest.TestCase):
+    def test_replaces_caller_git_and_powershell_environment(self):
+        source = {
+            'USERPROFILE': r'C:\Profiles\fixture',
+            'ProgramFiles': r'C:\Program Files',
+            'SystemRoot': r'C:\Windows',
+            'PSModulePath': r'C:\Program Files\PowerShell\7\Modules;C:\runtime\Modules',
+            'GIT_CONFIG_COUNT': '2',
+            'GIT_CONFIG_KEY_0': 'credential.helper',
+            'git_config_value_0': 'fixture',
+            'CARGO_TARGET_DIR': r'D:\targets',
+            'HER_TEST_BLOCK_PUBLIC_HOSTS': '1',
+        }
+
+        child = ci_suite.windows_slot_environment(source)
+
+        self.assertEqual(child['PSModulePath'], ';'.join([
+            r'C:\Profiles\fixture\Documents\WindowsPowerShell\Modules',
+            r'C:\Program Files\WindowsPowerShell\Modules',
+            r'C:\Windows\System32\WindowsPowerShell\v1.0\Modules',
+        ]))
+        self.assertFalse(any(key.upper().startswith('GIT_CONFIG_') for key in child))
+        self.assertEqual(child['CARGO_TARGET_DIR'], r'D:\targets')
+        self.assertEqual(child['HER_TEST_BLOCK_PUBLIC_HOSTS'], '1')
+        self.assertEqual(source['GIT_CONFIG_COUNT'], '2', 'caller environment must remain unchanged')
+
+    def test_does_not_require_a_caller_psmodulepath(self):
+        child = ci_suite.windows_slot_environment({'USERPROFILE': r'C:\Profiles\fixture'})
+        self.assertTrue(child['PSModulePath'].startswith(
+            r'C:\Profiles\fixture\Documents\WindowsPowerShell\Modules;'))
+        self.assertTrue(child['PSModulePath'].endswith(
+            r'C:\Windows\System32\WindowsPowerShell\v1.0\Modules'))
+
+
 class Classify(unittest.TestCase):
     def entries(self, text):
         return ci_suite.parse_known_red(text)

@@ -57,10 +57,12 @@ if args.known_red:
 ev = args.evidence.resolve()
 ev.mkdir(parents=True, exist_ok=True)
 env = os.environ.copy()
+slot_env = env
 if os.name == 'nt':
     actual = subprocess.check_output(['whoami'], text=True).strip().split('\\')[-1]
     print(f'USERNAME inherited={env.get("USERNAME")} actual={actual}', flush=True)
     env['USERNAME'] = actual
+    slot_env = ci_suite.windows_slot_environment(env)
 env.setdefault('CARGO_TARGET_DIR', str(root.parent / 'her-ci-target'))
 env.setdefault('HER_INSTALL_ROOT', str(ev / 'unused-install-root'))
 env.setdefault('HER_TASK_SCHEDULER_FILE', str(ev / 'task-scheduler.xml'))
@@ -116,7 +118,7 @@ for name, command in commands:
         cmd = ['powershell.exe', '-NoProfile', '-File', str(args.slot_script or root / 'scripts/cargo-slot.ps1'),
                '-Ticket', args.slot_ticket, '-WorkTree', str(args.slot_worktree or root), '-EvidenceDir', str(ev),
                '-RunName', name, '-Cargo', slot_command]
-        result = subprocess.run(cmd, env=env, creationflags=subprocess.CREATE_NO_WINDOW)
+        result = subprocess.run(cmd, env=slot_env, creationflags=subprocess.CREATE_NO_WINDOW)
         code = result.returncode
         logs = [ev / (name + '.stdout.log'), ev / (name + '.stderr.log')]
     else:

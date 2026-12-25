@@ -8,6 +8,7 @@ error, timeout or count mismatch is never known. ticket: the open issue that tra
 lines and lines starting with '#' are ignored; any other malformed line is an error.
 """
 import http.client
+import ntpath
 import os
 from pathlib import PurePosixPath
 import re
@@ -20,6 +21,26 @@ RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504, 618})
 DEFAULT_REPO = 'bubbleofmoon/H.E.R.'
 DEFAULT_FETCH_TIMEOUT = 60.0
 DEFAULT_FETCH_ATTEMPTS = 3
+
+
+def windows_slot_environment(source):
+    """Build the PowerShell 5.1 environment for a Windows cargo-slot child."""
+    child = dict(source)
+    for key in list(child):
+        if key.upper().startswith('GIT_CONFIG_'):
+            child.pop(key)
+    for key in list(child):
+        if key.upper() == 'PSMODULEPATH':
+            child.pop(key)
+    profile = source.get('USERPROFILE') or os.path.expanduser('~')
+    program_files = source.get('ProgramFiles') or r'C:\Program Files'
+    system_root = source.get('SystemRoot') or r'C:\Windows'
+    child['PSModulePath'] = ';'.join([
+        ntpath.join(profile, 'Documents', 'WindowsPowerShell', 'Modules'),
+        ntpath.join(program_files, 'WindowsPowerShell', 'Modules'),
+        ntpath.join(system_root, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules'),
+    ])
+    return child
 
 
 def fetch_bytes(
