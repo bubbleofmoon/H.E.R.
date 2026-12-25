@@ -1276,8 +1276,8 @@ mod windows {
         #[cfg(debug_assertions)]
         #[test]
         fn webview_test_control_requires_debug_build_and_valid_token() {
-            let token = "ab".repeat(16);
-            let token_os = std::ffi::OsStr::new(&token);
+            let token: &str = &"ab".repeat(16);
+            let token_os = std::ffi::OsStr::new(token);
             assert_eq!(webview_test_control(false, Some(token_os)), None);
             assert_eq!(webview_test_control(true, None), None);
             assert_eq!(webview_test_control(true, Some(std::ffi::OsStr::new("short"))), None);
@@ -1287,7 +1287,7 @@ mod windows {
             );
             assert_eq!(
                 webview_test_control(true, Some(token_os)),
-                Some(token.clone())
+                Some(token.to_owned())
             );
             for allowed in [
                 "Runtime.evaluate",
