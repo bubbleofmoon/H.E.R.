@@ -6,7 +6,7 @@ use super::findings::{Envelope, Findings, MemorySection, JOINT, MEMORY};
 use super::review::{self, Review};
 use super::{Digest, DigestError, Limits, Outcome};
 use crate::harness::store::{
-    extraction::{Binding, Lease, Publication},
+    extraction::{Binding, Lease, PolicyError, Publication},
     preparation::{foreground, Reservation, Sharing},
     verbatim,
 };
@@ -42,14 +42,42 @@ fn learning_paused(context: &RuntimeContext) -> bool {
         || crate::schedule::system_job_paused(context, "memory-digest-check")
 }
 
+fn policy_error(err: PolicyError) -> DigestError {
+    match err {
+        PolicyError::PolicyChanged => DigestError::CancelledAt("cancelled:policy-changed"),
+        PolicyError::StoreReplaced => DigestError::CancelledAt("cancelled:store-replaced"),
+        PolicyError::Withdrawn => DigestError::CancelledAt("cancelled:authority-withdrawn"),
+        PolicyError::Read => DigestError::PolicyRead,
+    }
+}
+
+fn hold_cancelled(hold: &dyn Hold) -> DigestError {
+    DigestError::CancelledAt(if hold.cancelled() {
+        "cancelled:hold"
+    } else {
+        "cancelled:lifecycle-hold"
+    })
+}
+
 impl Job<'_> {
     fn check(&self) -> Result<(), DigestError> {
-        if self.hold.held()
-            || (self.shared && learning_paused(self.context))
-            || foreground(self.context) != Ok(false)
-            || !self.binding.valid(self.context, self.key)
+        if self.hold.held() {
+            return Err(hold_cancelled(self.hold));
+        }
+        if self.shared && learning_paused(self.context) {
+            return Err(DigestError::CancelledAt("cancelled:paused"));
+        }
+        match foreground(self.context) {
+            Ok(false) => {}
+            Ok(true) => return Err(DigestError::CancelledAt("cancelled:foreground")),
+            Err(_) => return Err(DigestError::Storage),
+        }
+        if !self
+            .binding
+            .verify(self.context, self.key)
+            .map_err(policy_error)?
         {
-            return Err(DigestError::Cancelled);
+            return Err(DigestError::CancelledAt("cancelled:binding-changed"));
         }
         if Instant::now() >= self.deadline {
             return Err(DigestError::Model("timeout"));
@@ -57,12 +85,41 @@ impl Job<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn probed_preflight(&self) -> Result<Option<crate::harness::store::extraction::Policy>, PolicyError> {
+        use crate::faithfulness::PreflightProbe;
+        let probe = self.context.scenario.as_ref().and_then(|w| w.upgrade()).and_then(|s| s.preflight_probe);
+        match probe {
+            Some(PreflightProbe::Contention) => std::thread::scope(|scope| {
+                let (ready, started) = std::sync::mpsc::sync_channel(1);
+                let (release, done) = std::sync::mpsc::sync_channel::<()>(1);
+                let ctx = self.context.clone();
+                scope.spawn(move || {
+                    let _gate = crate::conversation_state::acquire(&ctx).unwrap();
+                    ready.send(()).unwrap();
+                    let _ = done.recv();
+                });
+                started.recv().unwrap();
+                let result = self.binding.preflight(self.context, self.key);
+                drop(release);
+                result
+            }),
+            Some(PreflightProbe::ChangedBinding) => {
+                crate::social_state::ensure_or_rotate(self.context, self.key, true).unwrap();
+                self.binding.preflight(self.context, self.key)
+            }
+            None => self.binding.preflight(self.context, self.key),
+        }
+    }
+
     fn commit_policy(&self) -> Result<crate::harness::store::extraction::Policy, DigestError> {
-        let policy = self
-            .binding
-            .preflight(self.context, self.key)
-            .map_err(|_| DigestError::Cancelled)?
-            .ok_or(DigestError::Cancelled)?;
+        #[cfg(test)]
+        let preflight = self.probed_preflight();
+        #[cfg(not(test))]
+        let preflight = self.binding.preflight(self.context, self.key);
+        let policy = preflight
+            .map_err(policy_error)?
+            .ok_or(DigestError::CancelledAt("cancelled:binding-changed"))?;
         // A pause or a source edit during any subsequent reads invalidates
         // the same marker checked at publication.
         self.check()?;
@@ -79,7 +136,7 @@ impl Job<'_> {
             .same_store(self.context)
             .map_err(|_| DigestError::Storage)?
         {
-            return Err(DigestError::Cancelled);
+            return Err(DigestError::CancelledAt("cancelled:store-replaced"));
         }
         crate::memory::open_store_under_gate(self.context, self.cfg, gate)
             .map_err(|_| DigestError::Storage)
@@ -87,7 +144,7 @@ impl Job<'_> {
 
     fn commit(&self, lease: &Lease<'_>, pending: &Pending) -> Result<Outcome, DigestError> {
         if pending.binding != self.binding {
-            return Err(DigestError::Cancelled);
+            return Err(DigestError::CancelledAt("cancelled:binding-changed"));
         }
         let review = &pending.review;
         let ids: Vec<_> = review.receipts.iter().map(|r| r.identity.clone()).collect();
@@ -151,8 +208,16 @@ impl Job<'_> {
             .busy_timeout(std::time::Duration::ZERO)
             .map_err(|_| DigestError::Storage)?;
         let outcome = commit.apply(&store, self.key, parsed, || {
-            let approval = policy.under_restore(self.context)?;
-            (!self.hold.cancelled() && Instant::now() < self.deadline).then_some(approval)
+            let approval = policy
+                .under_restore(self.context)
+                .map_err(policy_error)?;
+            if self.hold.cancelled() {
+                return Err(DigestError::CancelledAt("cancelled:hold"));
+            }
+            if Instant::now() >= self.deadline {
+                return Err(DigestError::Model("timeout"));
+            }
+            Ok(approval)
         })?;
         drop(store);
         lease.acknowledge().map_err(|_| DigestError::Storage)?;
@@ -307,6 +372,7 @@ impl Job<'_> {
             &lease.id,
             reservation.is_some(),
         ));
+        let stop_reason = std::cell::Cell::new(None);
         let dispatch = (|| {
             let model = one_shot::extraction_model(context, cfg, key, job, Some(meter.clone()))
                 .map_err(|e| DigestError::Model(e.0))?;
@@ -321,8 +387,17 @@ impl Job<'_> {
                 &input,
                 self.deadline.saturating_duration_since(Instant::now()),
                 &|| {
-                    self.check().is_err()
-                        || (!meter.was_sent() && !matches!(throttled(context, cfg), Ok(false)))
+                    if stop_reason.get().is_some() {
+                        return true;
+                    }
+                    let check = self.check().and_then(|()| {
+                        if !meter.was_sent() && throttled(context, cfg)? {
+                            return Err(DigestError::CancelledAt("cancelled:throttled"));
+                        }
+                        Ok(())
+                    });
+                    stop_reason.set(check.err());
+                    check.is_err()
                 },
             ))
         })();
@@ -350,8 +425,11 @@ impl Job<'_> {
                 .ok()
                 .and_then(|(_, spent)| (*spent > 0).then_some(*spent as i64))
         });
-        let checked = self.check();
-        let cancelled = matches!(checked, Err(DigestError::Cancelled))
+        let checked = match (&result, stop_reason.get()) {
+            (Err(one_shot::ModelError("cancelled")), Some(error)) => Err(error),
+            _ => self.check(),
+        };
+        let cancelled = checked.as_ref().is_err_and(DigestError::is_cancelled)
             || (checked.is_ok() && matches!(result, Err(one_shot::ModelError("cancelled"))));
         let charge = measured
             .filter(|_| reading.is_some() && meter.was_sent())
@@ -385,7 +463,7 @@ impl Job<'_> {
         if cancelled || checked.is_err() {
             settle(if cancelled { None } else { failed_space.as_deref() })?;
             checked?;
-            return Err(DigestError::Cancelled);
+            return Err(DigestError::CancelledAt("cancelled:model-cancelled"));
         }
         let envelope = match result {
             Err(error) => {
@@ -571,7 +649,7 @@ fn run(
     scheduled: Option<&Limits>,
 ) -> Result<(bool, Outcome), DigestError> {
     if hold.held() {
-        return Err(DigestError::Cancelled);
+        return Err(hold_cancelled(hold));
     }
     let cfg = context.load_config().map_err(|_| DigestError::Evidence)?;
     let cfg = &cfg;
@@ -609,7 +687,10 @@ fn run(
     {
         drop(crate::memory::open_store(context, cfg).map_err(|_| DigestError::Storage)?);
     }
-    let binding = Binding::current(context, cfg, key).map_err(|_| DigestError::Evidence)?;
+    let binding = Binding::current(context, cfg, key).map_err(|err| match err {
+        PolicyError::Read => DigestError::Evidence,
+        other => policy_error(other),
+    })?;
     // The claim can wait. A newly temporary scope can narrow the original
     // decision, but a later grant cannot expand this attempt.
     let blocked = blocked.or(binding.temporary.then_some(Sharing::Temporary));
@@ -647,7 +728,7 @@ pub(crate) fn prepare_checkpoint(
     run(context, key, &super::JobHold { context, cancel }, None)
         .map(|(ready, _)| ready)
         .inspect_err(|err| {
-            if !matches!(err, DigestError::Cancelled) {
+            if !err.is_cancelled() {
                 handover::record(
                     context,
                     key,

@@ -150,6 +150,16 @@ impl OneShot for NormalizedTestModel {
         self.0.complete_with_usage(system, input)
     }
 
+    fn complete_guarded(
+        &self,
+        system: &str,
+        input: &str,
+        within: Duration,
+        held: &dyn Fn() -> bool,
+    ) -> Result<(String, u64), ModelError> {
+        self.0.complete_guarded(system, input, within, held)
+    }
+
     fn complete_failure(&self, system: &str, input: &str) -> Result<String, Failure> {
         self.0
             .complete_failure(system, input)

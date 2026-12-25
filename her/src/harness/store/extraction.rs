@@ -8,6 +8,16 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const MAX_PACKET_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_POLICY_CHECKS: usize = 2;
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PolicyError {
+    PolicyChanged,
+    StoreReplaced,
+    Withdrawn,
+    Read,
+}
+
 // Candidate admission tries one permit after releasing the store connection, never
 // waits for it (including under CASE_SLOTS), and transfers it without retaining
 // ScenarioContext on that worker. Each live scenario owns its own bounded pool
@@ -89,19 +99,32 @@ impl Policy {
     pub(crate) fn under_restore(
         self,
         context: &RuntimeContext,
-    ) -> Option<crate::conversation_state::Gate> {
-        let gate = self.read.try_finish(context).ok()??;
-        if crate::restore::recovery_pending(context) || self.file != memory_file(context).ok()? {
-            return None;
+    ) -> Result<crate::conversation_state::Gate, PolicyError> {
+        let gate = self
+            .read
+            .try_finish(context)
+            .map_err(|(status, _)| {
+                if status == 401 {
+                    PolicyError::Withdrawn
+                } else {
+                    PolicyError::Read
+                }
+            })?
+            .ok_or(PolicyError::PolicyChanged)?;
+        if crate::restore::recovery_pending(context) {
+            return Err(PolicyError::Withdrawn);
         }
-        Some(gate)
+        if self.file != memory_file(context).map_err(|_| PolicyError::Read)? {
+            return Err(PolicyError::StoreReplaced);
+        }
+        Ok(gate)
     }
 
     fn approve(self, context: &RuntimeContext) -> Option<Approval> {
         let restore =
             crate::restore::writer_gate_shared_within(context, std::time::Instant::now()).ok()?;
         Some(Approval {
-            _gate: self.under_restore(context)?,
+            _gate: self.under_restore(context).ok()?,
             _restore: restore,
         })
     }
@@ -111,28 +134,40 @@ impl Binding {
     /// Resolve credentials and settings before entering the conversation writer.
     /// Store only a fingerprint. A replacement database invalidates pending work
     /// even where the restored copy carries the same logical cursor.
-    pub fn current(context: &RuntimeContext, cfg: &Value, key: &str) -> Result<Self, String> {
-        let mode = crate::social_state::mode_stamp_now(context).map_err(|_| STORAGE_ERROR)?;
-        if crate::restore::recovery_pending(context)
-            || !crate::digest::scope_admitted(context, cfg, mode.mode, key)?
+    pub(crate) fn current(
+        context: &RuntimeContext,
+        cfg: &Value,
+        key: &str,
+    ) -> Result<Self, PolicyError> {
+        let mode = crate::social_state::mode_stamp_now(context).map_err(|_| PolicyError::Read)?;
+        if crate::restore::recovery_pending(context) {
+            return Err(PolicyError::Withdrawn);
+        }
+        if !crate::digest::scope_admitted(context, cfg, mode.mode, key)
+            .map_err(|_| PolicyError::Read)?
         {
-            return Err("extraction authority withdrawn".into());
+            return Err(PolicyError::Withdrawn);
         }
         let generation = crate::social_state::token(context, key)
-            .map_err(|_| STORAGE_ERROR)?
+            .map_err(|_| PolicyError::Read)?
             .map(|token| crate::social_state::generation(&token));
-        let view = crate::model_view::with_blacklist_checked(context, cfg)?;
-        let model = crate::settings::resolve_model_endpoint_and_key(context)?;
-        let store = memory_file(context)?;
-        let temporary = crate::settings::temporary(context, cfg, key)?;
-        let (clear, restore) = verbatim::epochs(context, key)?.unwrap_or_default();
+        let view =
+            crate::model_view::with_blacklist_checked(context, cfg).map_err(|_| PolicyError::Read)?;
+        let model =
+            crate::settings::resolve_model_endpoint_and_key(context).map_err(|_| PolicyError::Read)?;
+        let store = memory_file(context).map_err(|_| PolicyError::Read)?;
+        let temporary =
+            crate::settings::temporary(context, cfg, key).map_err(|_| PolicyError::Read)?;
+        let (clear, restore) = verbatim::epochs(context, key)
+            .map_err(|_| PolicyError::Read)?
+            .unwrap_or_default();
         let policy = digest(
             json!([
                 key,
                 mode.mode,
                 mode.revision(),
                 mode.closed_agent_preset,
-                crate::settings::store_mark(context).ok_or(STORAGE_ERROR)?,
+                crate::settings::store_mark(context).ok_or(PolicyError::Read)?,
                 view,
                 temporary,
                 crate::harness::routes::selected(context, cfg, key),
@@ -156,19 +191,16 @@ impl Binding {
         Ok(self.store == memory_file(context)?)
     }
 
-    pub fn valid(&self, context: &RuntimeContext, key: &str) -> bool {
-        context
-            .load_config()
-            .map_err(str::to_string)
-            .and_then(|cfg| Self::current(context, &cfg, key))
-            .is_ok_and(|binding| binding == *self)
+    pub(crate) fn verify(&self, context: &RuntimeContext, key: &str) -> Result<bool, PolicyError> {
+        let cfg = context.load_config().map_err(|_| PolicyError::Read)?;
+        Ok(Self::current(context, &cfg, key)? == *self)
     }
 
     pub(crate) fn preflight(
         &self,
         context: &RuntimeContext,
         key: &str,
-    ) -> Result<Option<Policy>, String> {
+    ) -> Result<Option<Policy>, PolicyError> {
         let (read, cfg) = crate::conversation_state::PolicyRead::begin(
             context,
             std::time::Instant::now() + Duration::from_millis(50),
@@ -178,7 +210,13 @@ impl Binding {
                     .map_err(|error| (503, error.to_owned()))
             },
         )
-        .map_err(|(_, reason)| reason)?;
+        .map_err(|(status, _)| {
+            if status == 401 {
+                PolicyError::Withdrawn
+            } else {
+                PolicyError::Read
+            }
+        })?;
         let current = Self::current(context, &cfg, key)?;
         Ok((current == *self).then_some(Policy {
             read,
@@ -444,7 +482,7 @@ impl<'a> Lease<'a> {
                 && serde_json::from_str::<Candidate>(&raw).is_ok_and(|packet| {
                     packet.expires > now
                         && packet.checksum().is_ok_and(|hash| hash == packet.checksum)
-                        && packet.binding.valid(context, key)
+                        && packet.binding.verify(context, key) == Ok(true)
                 });
             if !lease.ready {
                 lease.clear("candidate")?;

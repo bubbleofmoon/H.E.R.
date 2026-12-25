@@ -93,9 +93,18 @@ struct EvalOneBotState {
     private_sends: Vec<Value>,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum PreflightProbe {
+    Contention,
+    ChangedBinding,
+}
+
 /// Shared only by clones of one disposable runtime. Log writers themselves hold
 /// runtime contexts, so the link from a context back to its scenario must be weak.
 pub(crate) struct ScenarioContext {
+    #[cfg(test)]
+    pub(crate) preflight_probe: Option<PreflightProbe>,
     model_url: String,
     onebot_url: String,
     workers: [tokio::task::AbortHandle; 2],
@@ -420,6 +429,8 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
     let (alerts, outbox) = crate::admin_alert::ScenarioOutbox::start();
     Ok(EvalServers {
         scenario: Arc::new(ScenarioContext {
+            #[cfg(test)]
+            preflight_probe: None,
             alerts,
             writer: Default::default(),
             caches: Default::default(),
@@ -1492,6 +1503,11 @@ async fn run_gate1_scripted_suite() -> Result<Gate1Checks, String> {
 
 #[cfg(test)]
 async fn gate1_with_directory(show_directory: bool) -> Result<Gate1Checks, String> {
+    gate1_with_probe(show_directory, None).await
+}
+
+#[cfg(test)]
+async fn gate1_with_probe(show_directory: bool, probe: Option<PreflightProbe>) -> Result<Gate1Checks, String> {
     use futures_util::FutureExt;
     let permit = CASE_SLOTS
         .clone()
@@ -1502,7 +1518,8 @@ async fn gate1_with_directory(show_directory: bool) -> Result<Gate1Checks, Strin
         let _slot = permit;
         tokio::runtime::Handle::current().block_on(async {
             let root = EvalRootGuard::create()?;
-            let servers = start_eval_servers().await?;
+            let mut servers = start_eval_servers().await?;
+            Arc::get_mut(&mut servers.scenario).unwrap().preflight_probe = probe;
             let result =
                 std::panic::AssertUnwindSafe(run_gate1_cases(&root.path, &servers, show_directory))
                     .catch_unwind()
@@ -2919,6 +2936,28 @@ mod tests {
         );
         assert!(!checks.failure_reasons.is_empty());
         assert!(checks.gap_non_recovered_verified);
+    }
+
+    fn gate1_preflight_error(probe: PreflightProbe) -> String {
+        crate::harness::routes::block_on_shared(gate1_with_probe(true, Some(probe)))
+            .unwrap()
+            .unwrap_err()
+    }
+
+    #[test]
+    fn gate1_social_gate_contention_during_preflight_is_not_cancelled() {
+        assert_eq!(
+            gate1_preflight_error(PreflightProbe::Contention),
+            "history preparation failed (policy-read)"
+        );
+    }
+
+    #[test]
+    fn gate1_changed_binding_during_preflight_still_cancels() {
+        assert_eq!(
+            gate1_preflight_error(PreflightProbe::ChangedBinding),
+            "history preparation failed (cancelled:binding-changed)"
+        );
     }
 
     #[test]
