@@ -34,7 +34,7 @@ assert(['linux', 'win32'].includes(process.platform), 'The hosted matrix support
 
 const PRIMARY_VIEWPORT = { width: 1100, height: 760 };
 const NARROW_VIEWPORT = { width: 900, height: 800 };
-const LINUX_MATRIX = [
+const CHROMIUM_MATRIX = [
   { viewport: PRIMARY_VIEWPORT, theme: 'light', includeCaptures: true },
   { viewport: NARROW_VIEWPORT, theme: 'dark', includeCaptures: false },
 ];
@@ -56,6 +56,7 @@ const WEBVIEW_ROUTES = [
 
 const viewportSize = ({ width, height }) => `${width}x${height}`;
 const isWindows = process.platform === 'win32';
+const useWebView = isWindows && process.env.HER_UI_BROWSER !== 'chromium';
 const platform = isWindows ? 'windows' : 'linux';
 const directory = path.join(HER_UI_OUTPUT, `console-ui-${HER_UI_COMMIT}-${platform}`);
 developmentRoot(HER_UI_OUTPUT, HER_TEST_CLI);
@@ -358,7 +359,7 @@ async function runWalk(page, group, fixture, browser, size, sharedState, existin
   }
 }
 
-async function runLinuxViewport(browser, { viewport, theme, includeCaptures }) {
+async function runChromiumViewport(browser, { viewport, theme, includeCaptures }) {
   const size = viewportSize(viewport);
   // Fixture A: captures + 11 independent functional groups (may mutate social-v2 tokens via v2-reset).
   await withFixture(HER_TEST_CLI, async fixture => {
@@ -516,7 +517,7 @@ async function runWebViewSchedule(page, fixture, token) {
   }
 }
 
-if (isWindows && process.env.HER_UI_BROWSER !== 'chromium') {
+if (useWebView) {
   const browser = 'WebView2';
   let nativeSize;
   try {
@@ -600,10 +601,10 @@ if (isWindows && process.env.HER_UI_BROWSER !== 'chromium') {
   try {
     browser = await chromium.launch();
     report.browsers.chromium = browser.version();
-    for (const runSpec of LINUX_MATRIX) {
+    for (const runSpec of CHROMIUM_MATRIX) {
       const size = viewportSize(runSpec.viewport);
       try {
-        await runLinuxViewport(browser, runSpec);
+        await runChromiumViewport(browser, runSpec);
       } catch (error) {
         const detail = `Fixture: ${fixtureMessage(error)}`;
         blocked.set(`chromium/${size}`, detail);
@@ -651,13 +652,13 @@ if (isWindows && process.env.HER_UI_BROWSER !== 'chromium') {
 
 const functionCount = Object.keys(catalogue.functions).length;
 for (const [id, placement] of Object.entries(catalogue.functions)) {
-  if (isWindows) {
+  if (useWebView) {
     report.functions.push({
-      id, ...placement, status: 'skipped', detail: `${functionCount}-function walk runs on Linux Chromium.`, checks: [],
+      id, ...placement, status: 'skipped', detail: `${functionCount}-function walk does not run in the WebView2 subset.`, checks: [],
     });
     continue;
   }
-  const results = placement.sources.flatMap(source => LINUX_MATRIX.map(({ viewport }) => {
+  const results = placement.sources.flatMap(source => CHROMIUM_MATRIX.map(({ viewport }) => {
     const size = viewportSize(viewport);
     const result = checks.get(`chromium/${size}/${source}`)
       ?? { source, browser: 'chromium', size, status: 'fail',

@@ -20,16 +20,7 @@ const LIVE_POLL_PATHS = new Set([
 ]);
 export const INDEPENDENT_POLL_SCOPE = {
   methods: ['GET'],
-  exactPaths: [
-    '/api/status',
-    '/api/socialV2/activity',
-    '/api/pending',
-    '/api/socialV2/states',
-    '/api/qq/login',
-    '/api/releases',
-    '/api/dependencies',
-    '/api/health',
-  ],
+  exactPaths: ['/api/qq/login', '/api/releases'],
 };
 
 function deferred() {

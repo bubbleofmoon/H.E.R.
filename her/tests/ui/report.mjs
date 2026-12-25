@@ -64,14 +64,14 @@ ul{margin:0;padding-left:1.25em}
 <h2 id="a11y">Accessibility Summary (WCAG 2.1 AA)</h2>
 ${a11yScans.length ? `<table>
 <thead><tr><th>Route</th><th>Theme</th><th>Viewport</th><th>Status</th><th>Blocking</th><th>Findings</th><th>Detail</th></tr></thead>
-<tbody>${a11yScans.map(a11yScanRow).join('')}</tbody></table>` : '<p>Accessibility scans run on Linux Chromium only.</p>'}
+<tbody>${a11yScans.map(a11yScanRow).join('')}</tbody></table>` : '<p>Accessibility scans run in Chromium.</p>'}
 ${a11yFindings.length ? `<h3>WCAG 2.1 AA Findings</h3><table>
 <thead><tr><th>Route</th><th>Theme</th><th>Impact</th><th>Rule ID</th><th>Description</th><th>Target Nodes</th></tr></thead>
 <tbody>${a11yFindings.map(a11yFindingRow).join('')}</tbody></table>` : (a11yScans.length ? '<p>0 WCAG 2.1 AA findings recorded.</p>' : '')}
 <h2 id="faults">Fault-Injection &amp; Ergonomics</h2>
 ${faults.length ? `<table>
 <thead><tr><th>Check ID</th><th>Scenario / Assertion</th><th>Status</th><th>Detail</th></tr></thead>
-<tbody>${faults.map(faultRow).join('')}</tbody></table>` : '<p>Fault-injection and ergonomics checks run on Linux Chromium only.</p>'}
+<tbody>${faults.map(faultRow).join('')}</tbody></table>` : '<p>Fault-injection and ergonomics checks run in Chromium.</p>'}
 <h2 id="functions">Function walk</h2><table>
 <thead><tr><th>Function</th><th>Shell placement</th><th>Result</th><th>Checks</th></tr></thead>
 <tbody>${report.functions.map(row).join('')}</tbody></table></html>

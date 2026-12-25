@@ -31,7 +31,7 @@ export function attachIssueWatchers(page, clean = defaultClean) {
       let pathname = '';
       try { pathname = new URL(message.location().url).pathname; } catch { pathname = ''; }
       const index = allowedResponses.findIndex(item => item.status === Number(match[1])
-        && (!pathname || item.pathname === pathname));
+        && item.pathname === pathname);
       if (index >= 0) {
         allowedResponses.splice(index, 1);
         return;
