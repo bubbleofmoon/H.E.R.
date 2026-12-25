@@ -50,7 +50,7 @@ function controlCall(port, token, method, params) {
   });
 }
 
-function makeControl(port, token) {
+function makeControl(port, token, child) {
   const cdp = async (method, params = {}) => {
     const response = await controlCall(port, token, method, params);
     return JSON.parse(response);
@@ -65,6 +65,17 @@ function makeControl(port, token) {
         throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text || 'WebView2 evaluation failed');
       }
       return response.result?.value;
+    },
+    async duringNavigation(expression) {
+      assertDesktopRunning(child);
+      try {
+        return await this.evaluate(expression);
+      } catch (error) {
+        if (/execution context was destroyed|cannot find context with specified id|inspected target navigated/i.test(error.message)) {
+          return false;
+        }
+        throw error;
+      }
     },
     async pressEnter() {
       await cdp('Input.dispatchKeyEvent', {
@@ -91,7 +102,7 @@ async function waitFor(check, label, timeout = 15_000) {
 }
 
 async function waitForDocument(control, origin) {
-  return waitFor(() => control.evaluate(`(() => {
+  return waitFor(() => control.duringNavigation(`(() => {
     if (window.location.origin !== ${JSON.stringify(origin)}) return false;
     const token = window.sessionStorage?.getItem('consoleToken') || window.localStorage?.getItem('consoleToken');
     return !new URLSearchParams(window.location.search).has('token')
@@ -129,7 +140,7 @@ export async function withWebView(cli, fixture, run) {
     await spawned;
     spawnedOk = true;
     const controlPort = await readControlPort(controlPortFile, child);
-    const control = makeControl(controlPort, controlToken);
+    const control = makeControl(controlPort, controlToken, child);
     await waitFor(async () => {
       assertDesktopRunning(child);
       try {
@@ -225,7 +236,7 @@ export async function verifySharedStatusWebView(control, origin) {
   });
   try {
     await control.cdp('Page.reload', {});
-    await waitFor(() => control.evaluate(`(() => {
+    await waitFor(() => control.duringNavigation(`(() => {
       const mode = document.querySelector('#overview-global-mode');
       return window.__herTest?.statusCalls === 1 && mode?.disabled
         && document.querySelector('header')?.innerText.includes('检查中');
@@ -321,7 +332,6 @@ export async function verifySharedStatusWebView(control, origin) {
       state.releaseOlder();
       await state.olderConsumed;
       await new Promise(resolve => setTimeout(resolve, 0));
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       return true;
     })()`);
     const final = await control.evaluate(`(() => {
