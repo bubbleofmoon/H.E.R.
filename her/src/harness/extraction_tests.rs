@@ -2208,50 +2208,29 @@ async fn extraction_preflight_distinguishes_withdrawn_authority_from_read_error(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn extraction_foreground_guard_distinguishes_active_turn_from_storage_error() {
-    for case in ["active", "unreadable"] {
-        let rig = rig(case, window_40k(), |_| Ok("unused".into())).await;
-        rig.seed(1..=19, long_prompt, json!({}));
-        let (release, worker) = rig.stall(Arc::new(AtomicBool::new(false))).await;
-        if case == "active" {
-            store::Store::open(&rig.context)
-                .unwrap()
-                .admit(&rig.request("active-foreground", "hi"))
-                .unwrap();
-        } else {
-            rig.db()
-                .execute_batch("ALTER TABLE turns RENAME TO turns_hidden")
-                .unwrap();
-        }
-        release.send(()).unwrap();
-        let result = worker.await.unwrap();
-        if case == "unreadable" {
-            rig.db()
-                .execute_batch("ALTER TABLE turns_hidden RENAME TO turns")
-                .unwrap();
-        }
-        let outcome: String = rig
-            .db()
-            .query_row(
-                "SELECT outcome FROM checkpoint_attempts ORDER BY rowid DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        if case == "active" {
-            assert_eq!(
-                result,
-                Err(crate::digest::DigestError::CancelledAt("cancelled:foreground"))
-            );
-            assert_eq!(outcome, "cancelled");
-            assert!(rig.records("summary-failed").is_empty());
-        } else {
-            assert_eq!(result, Err(crate::digest::DigestError::Storage));
-            // Removing the table also prevents opening a writer for settlement.
-            assert_eq!(outcome, "unknown");
-            assert!(rig.records("summary-failed").iter().any(|r| r.contains("storage")));
-        }
-    }
+async fn extraction_foreground_guard_cancels_for_an_active_turn() {
+    let rig = rig("active", window_40k(), |_| Ok("unused".into())).await;
+    rig.seed(1..=19, long_prompt, json!({}));
+    let (release, worker) = rig.stall(Arc::new(AtomicBool::new(false))).await;
+    store::Store::open(&rig.context)
+        .unwrap()
+        .admit(&rig.request("active-foreground", "hi"))
+        .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(
+        worker.await.unwrap(),
+        Err(crate::digest::DigestError::CancelledAt("cancelled:foreground"))
+    );
+    let outcome: String = rig
+        .db()
+        .query_row(
+            "SELECT outcome FROM checkpoint_attempts ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(outcome, "cancelled");
+    assert!(rig.records("summary-failed").is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2278,7 +2257,7 @@ async fn extraction_complete_guarded_preserves_first_guard_error_kind() {
         }
     }
 
-    for case in ["policy-read", "hold"] {
+    for case in ["policy-read", "foreground-read", "hold"] {
         let rig = rig(case, window_40k(), |_| unreachable!()).await;
         rig.seed(1..=19, long_prompt, json!({}));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2289,6 +2268,20 @@ async fn extraction_complete_guarded_preserves_first_guard_error_kind() {
             Arc::new(GuardModel {
                 trigger: Box::new(move || std::fs::write(&write_path, "{invalid").unwrap()),
                 restore: Box::new(move || std::fs::write(&cfg_path, &saved_cfg).unwrap()),
+            })
+        } else if case == "foreground-read" {
+            // Interrupt just the guard read, then restore the schema before settlement.
+            let path = rig.root.join("data/conversations.db");
+            let restore_path = path.clone();
+            Arc::new(GuardModel {
+                trigger: Box::new(move || {
+                    rusqlite::Connection::open(&path).unwrap()
+                        .execute_batch("ALTER TABLE turns RENAME TO turns_hidden").unwrap();
+                }),
+                restore: Box::new(move || {
+                    rusqlite::Connection::open(&restore_path).unwrap()
+                        .execute_batch("ALTER TABLE turns_hidden RENAME TO turns").unwrap();
+                }),
             })
         } else {
             let stop = cancel.clone();
@@ -2314,6 +2307,10 @@ async fn extraction_complete_guarded_preserves_first_guard_error_kind() {
                 .records("summary-failed")
                 .iter()
                 .any(|r| r.contains("policy-read")));
+        } else if case == "foreground-read" {
+            assert_eq!(result, Err(crate::digest::DigestError::Storage));
+            assert_eq!(outcome, "failed");
+            assert!(rig.records("summary-failed").iter().any(|r| r.contains("storage")));
         } else {
             assert_eq!(
                 result,
