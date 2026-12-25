@@ -8,7 +8,29 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const MAX_PACKET_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_POLICY_CHECKS: usize = 2;
+static ORDINARY_CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_POLICY_CHECKS);
+static SCENARIO_CHECKS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_POLICY_CHECKS);
 const VALID_FOR_MS: i64 = 24 * 60 * 60 * 1000;
+
+fn policy_checks(context: &RuntimeContext) -> &'static tokio::sync::Semaphore {
+    if context.scenario.is_some() {
+        &SCENARIO_CHECKS
+    } else {
+        &ORDINARY_CHECKS
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn hold_ordinary_policy_checks() -> tokio::sync::SemaphorePermit<'static> {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        ORDINARY_CHECKS.acquire_many(MAX_POLICY_CHECKS as u32),
+    )
+    .await
+    .expect("prior ordinary policy workers did not finish")
+    .unwrap()
+}
 
 pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -620,9 +642,10 @@ impl Store {
         }
         // Optional policy reads can retry a settings WAL transition for many
         // seconds. Bound both their time on this path and the number left in
-        // flight. No gate is held while reading settings or waiting on the worker.
-        static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_POLICY_CHECKS);
-        let Ok(permit) = CHECKS.try_acquire() else {
+        // flight. Keep synthetic evaluation scenarios on a separate bounded
+        // pool so prior ordinary work cannot starve them or consume live slots.
+        // No gate is held while reading settings or waiting on the worker.
+        let Ok(permit) = policy_checks(&self.context).try_acquire() else {
             return Ok(Skip("busy"));
         };
         let context = self.context.clone();

@@ -2916,4 +2916,17 @@ mod tests {
         assert_eq!(checks.hidden_term_oracle_leaks, 0, "{checks:?}");
         assert!(checks.failure_reasons.is_empty(), "{checks:?}");
     }
+
+    #[test]
+    fn gate1_scripted_suite_succeeds_while_ordinary_policy_checks_are_busy() {
+        let checks = crate::harness::routes::block_on_shared(async {
+            let _ordinary = crate::harness::store::extraction::hold_ordinary_policy_checks().await;
+            run_gate1_scripted_suite().await
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(checks.verbatim_eligible, 2);
+        assert_eq!(checks.verbatim_recovered, checks.verbatim_eligible, "{checks:?}");
+        assert!(checks.failure_reasons.is_empty(), "{checks:?}");
+    }
 }
