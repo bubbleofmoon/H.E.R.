@@ -1235,19 +1235,39 @@ export const walks = {
       await usable(page.getByText('已取消').first());
     },
     'reminder-approval-approve': async ({ page }) => {
-      const row = page.locator('table tbody tr').filter({ hasText: 'Fixture group approval approve' }).first();
-      await click(
+      const text = 'Fixture group approval approve';
+      const pendingId = 'approval:appr-fixture-approve';
+      const row = page.locator('table tbody tr').filter({ hasText: text }).first();
+      const approved = await click(
         page,
         row.getByRole('button', { name: '批准', exact: true }),
         'POST',
-        '/api/schedule/approval:appr-fixture-approve/approve',
+        `/api/schedule/${pendingId}/approve`,
       );
-      await page.locator('table tbody tr').filter({ hasText: 'approval:appr-fixture-approve' }).waitFor({ state: 'hidden', timeout: 8000 });
+      assert.equal(approved.id, pendingId);
+      assert.equal(typeof approved.item?.id, 'string');
+      assert.match(approved.item.id, /^rem-.+/);
+      assert.equal(approved.item.text, text);
+      await page.locator('table tbody tr').filter({ hasText: pendingId }).waitFor({ state: 'hidden', timeout: 8000 });
+      const createdId = `item:${approved.item.id}`;
+      const refreshed = await click(
+        page,
+        page.getByRole('button', { name: '刷新', exact: true }).first(),
+        'GET',
+        '/api/schedule',
+      );
+      assert.equal(refreshed.ok, true);
+      assert(Array.isArray(refreshed.entries));
+      assert(!refreshed.entries.some(entry => entry.id === pendingId),
+        `Pending approval ${pendingId} remained in /api/schedule after approval`);
+      const createdEntry = refreshed.entries.find(entry => entry.id === createdId);
+      assert(createdEntry, `Missing approved reminder ${createdId} in /api/schedule`);
+      assert.equal(createdEntry.kind, 'reminder');
+      assert.equal(createdEntry.action, text);
       await usable(
         page.locator('table tbody tr')
-          .filter({ hasText: 'Fixture group approval approve' })
-          .filter({ hasText: 'rem-' })
-          .first(),
+          .filter({ has: page.getByText(createdId, { exact: true }) })
+          .filter({ has: page.getByText(text, { exact: true }) }),
       );
     },
     'reminder-approval-deny': async ({ page }) => {
@@ -1475,7 +1495,12 @@ export const walks = {
       await page.locator('#setup-console-token').fill(state.token);
       await page.locator('#setup-password').fill(initialPhrase);
       await page.locator('#setup-password-confirm').fill(initialPhrase);
-      await click(page, page.getByRole('button', { name: '完成设置并进入控制台' }), 'POST', '/api/auth/first-run');
+      // Both reads can outlive the first render and race the following logout.
+      await Promise.all([
+        observe(page, 'GET', '/api/tokens/series', async () => {}),
+        observe(page, 'GET', '/api/qq/login', async () => {}),
+        click(page, page.getByRole('button', { name: '完成设置并进入控制台' }), 'POST', '/api/auth/first-run'),
+      ]);
       await page.waitForURL(url => url.pathname === '/');
       // Setup navigates before the shell and overview have finished their authenticated reads.
       await usable(page.locator('header').getByText(/^(运行中|已暂停)$/));
