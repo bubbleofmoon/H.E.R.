@@ -516,7 +516,7 @@ async function runWebViewSchedule(page, fixture, token) {
   }
 }
 
-if (isWindows) {
+if (isWindows && process.env.HER_UI_BROWSER !== 'chromium') {
   const browser = 'WebView2';
   let nativeSize;
   try {
