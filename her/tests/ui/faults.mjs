@@ -441,11 +441,15 @@ export async function verifyRetiredModeRepair(page, fixture, canonical, openPage
 
 async function waitForConfigReadable(fixture) {
   const deadline = Date.now() + 5000;
+  let stable = 0;
   while (true) {
     try {
       await fixture.api('/api/settings');
-      return;
+      stable += 1;
+      if (stable === 3) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
     } catch (error) {
+      stable = 0;
       if (!errorMessage(error).includes('503') || Date.now() >= deadline) throw error;
       await new Promise(resolve => setTimeout(resolve, 50));
     }
