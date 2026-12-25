@@ -92,9 +92,9 @@ async function waitFor(check, label, timeout = 15_000) {
 
 async function waitForDocument(control, origin) {
   return waitFor(() => control.evaluate(`(() => {
+    if (window.location.origin !== ${JSON.stringify(origin)}) return false;
     const token = window.sessionStorage?.getItem('consoleToken') || window.localStorage?.getItem('consoleToken');
-    return window.location.origin === ${JSON.stringify(origin)}
-      && !new URLSearchParams(window.location.search).has('token')
+    return !new URLSearchParams(window.location.search).has('token')
       && Boolean(token) && typeof window.herQqLogin === 'function'
       && Boolean(document.querySelector('h1'));
   })()`), 'the signed-in console document', 30_000);
