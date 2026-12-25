@@ -82,17 +82,12 @@ function makeControl(port, token) {
 
 async function waitFor(check, label, timeout = 15_000) {
   const deadline = Date.now() + timeout;
-  let lastError;
   while (Date.now() < deadline) {
-    try {
-      const value = await check();
-      if (value) return value;
-    } catch (error) {
-      lastError = error;
-    }
+    const value = await check();
+    if (value) return value;
     await delay(100);
   }
-  throw new Error(`WebView2 timed out waiting for ${label}${lastError ? `: ${lastError.message}` : ''}`);
+  throw new Error(`WebView2 timed out waiting for ${label}`);
 }
 
 async function waitForDocument(control, origin) {
