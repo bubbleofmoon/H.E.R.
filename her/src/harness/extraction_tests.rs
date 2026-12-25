@@ -125,7 +125,10 @@ async fn work_coverage_links_only_matching_submissions_and_committed_originals()
         if pending {
             assert_eq!(result, Err(crate::digest::DigestError::Storage));
         } else if case == "cancelled" {
-            assert_eq!(result, Err(crate::digest::DigestError::Cancelled));
+            assert_eq!(
+                result,
+                Err(crate::digest::DigestError::CancelledAt("cancelled:model-cancelled"))
+            );
         } else {
             assert_eq!(result, Ok(true));
         }
@@ -632,9 +635,15 @@ async fn extraction_withdrawal_reset_clear_and_memory_replacement_reject_infligh
         }
         rig.save_config();
         release.send(()).unwrap();
+        let expected = match cause {
+            "deny" => "cancelled:authority-withdrawn",
+            "replacement" => "cancelled:store-replaced",
+            "cancel" => "cancelled:hold",
+            _ => "cancelled:binding-changed",
+        };
         assert_eq!(
             worker.await.unwrap(),
-            Err(crate::digest::DigestError::Cancelled),
+            Err(crate::digest::DigestError::CancelledAt(expected)),
             "{cause}"
         );
         assert!(rig.events("checkpoint").is_empty(), "{cause}");
@@ -1172,7 +1181,10 @@ async fn extraction_voice_edit_after_review_withholds_the_original_receipt() {
 
     let settled = rig.prepare();
     assert!(store::extraction::BEFORE_COMMIT.take().is_none());
-    assert_eq!(settled, Err(crate::digest::DigestError::Cancelled));
+    assert_eq!(
+        settled,
+        Err(crate::digest::DigestError::CancelledAt("cancelled:policy-changed"))
+    );
     assert!(rig.memory_cursor("msg").is_none());
     let seen = rig.summaries();
     assert_eq!(seen.len(), 1);
@@ -1234,7 +1246,7 @@ async fn extraction_withdrawal_after_policy_read_stops_both_commits() {
             );
             assert!(matches!(
                 settled,
-                Err(crate::digest::DigestError::Cancelled)
+                Err(crate::digest::DigestError::CancelledAt("cancelled:policy-changed"))
             ));
         }
         assert!(store::extraction::BEFORE_COMMIT.take().is_none());
@@ -2146,5 +2158,169 @@ async fn extraction_responses_joint_wire_preserves_bounded_coverage_and_independ
         assert_eq!(rows[0]["attemptId"], rows[1]["attemptId"]);
         assert_eq!(rows[1]["usage"]["total"], 92);
         assert_eq!(checkpoints[0]["extractionId"], rows[0]["attemptId"]);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn extraction_preflight_distinguishes_withdrawn_authority_from_read_error() {
+    use store::extraction::{Binding, PolicyError};
+
+    let mut rig = rig("preflight-reasons", rotating(json!({})), |_| unreachable!()).await;
+    rig.mimic();
+    let binding = Binding::current(&rig.context, &rig.context.load_config().unwrap(), KEY).unwrap();
+    assert!(matches!(binding.preflight(&rig.context, KEY), Ok(Some(_))));
+
+    let original_cfg = rig.cfg.clone();
+    rig.cfg["deny"]["private"] = json!([8808]);
+    rig.save_config();
+    assert_eq!(
+        Binding::current(&rig.context, &rig.cfg, KEY),
+        Err(PolicyError::Withdrawn)
+    );
+    assert_eq!(binding.verify(&rig.context, KEY), Err(PolicyError::Withdrawn));
+    assert_eq!(
+        binding.preflight(&rig.context, KEY).err(),
+        Some(PolicyError::Withdrawn)
+    );
+
+    rig.cfg = original_cfg;
+    rig.save_config();
+    let intent = rig.root.join("data").join(crate::restore::RECOVERY_INTENT);
+    std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
+    std::fs::write(&intent, "{}").unwrap();
+    assert_eq!(
+        Binding::current(&rig.context, &rig.cfg, KEY),
+        Err(PolicyError::Withdrawn)
+    );
+    assert_eq!(binding.verify(&rig.context, KEY), Err(PolicyError::Withdrawn));
+    assert_eq!(
+        binding.preflight(&rig.context, KEY).err(),
+        Some(PolicyError::Withdrawn)
+    );
+    std::fs::remove_file(&intent).unwrap();
+
+    std::fs::write(rig.root.join("config/config.json"), "{invalid").unwrap();
+    assert_eq!(binding.verify(&rig.context, KEY), Err(PolicyError::Read));
+    assert_eq!(
+        binding.preflight(&rig.context, KEY).err(),
+        Some(PolicyError::Read)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn extraction_foreground_guard_distinguishes_active_turn_from_storage_error() {
+    for case in ["active", "unreadable"] {
+        let rig = rig(case, window_40k(), |_| Ok("unused".into())).await;
+        rig.seed(1..=19, long_prompt, json!({}));
+        let (release, worker) = rig.stall(Arc::new(AtomicBool::new(false))).await;
+        if case == "active" {
+            store::Store::open(&rig.context)
+                .unwrap()
+                .admit(&rig.request("active-foreground", "hi"))
+                .unwrap();
+        } else {
+            rig.db()
+                .execute_batch("ALTER TABLE turns RENAME TO turns_hidden")
+                .unwrap();
+        }
+        release.send(()).unwrap();
+        let result = worker.await.unwrap();
+        if case == "unreadable" {
+            rig.db()
+                .execute_batch("ALTER TABLE turns_hidden RENAME TO turns")
+                .unwrap();
+        }
+        let outcome: String = rig
+            .db()
+            .query_row(
+                "SELECT outcome FROM checkpoint_attempts ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if case == "active" {
+            assert_eq!(
+                result,
+                Err(crate::digest::DigestError::CancelledAt("cancelled:foreground"))
+            );
+            assert_eq!(outcome, "cancelled");
+            assert!(rig.records("summary-failed").is_empty());
+        } else {
+            assert_eq!(result, Err(crate::digest::DigestError::Storage));
+            // Removing the table also prevents opening a writer for settlement.
+            assert_eq!(outcome, "unknown");
+            assert!(rig.records("summary-failed").iter().any(|r| r.contains("storage")));
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn extraction_complete_guarded_preserves_first_guard_error_kind() {
+    struct GuardModel {
+        trigger: Box<dyn Fn() + Send + Sync>,
+        restore: Box<dyn Fn() + Send + Sync>,
+    }
+    impl OneShot for GuardModel {
+        fn complete(&self, _system: &str, _input: &str) -> Result<String, ModelError> {
+            unreachable!("extraction must invoke complete_guarded")
+        }
+        fn complete_guarded(
+            &self,
+            _system: &str,
+            _input: &str,
+            _within: Duration,
+            held: &dyn Fn() -> bool,
+        ) -> Result<(String, u64), ModelError> {
+            (self.trigger)();
+            assert!(held(), "guard callback must report stop");
+            (self.restore)();
+            Err(ModelError("cancelled"))
+        }
+    }
+
+    for case in ["policy-read", "hold"] {
+        let rig = rig(case, window_40k(), |_| unreachable!()).await;
+        rig.seed(1..=19, long_prompt, json!({}));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cfg_path = rig.root.join("config/config.json");
+        let saved_cfg = rig.cfg.to_string();
+        let model: Arc<dyn OneShot> = if case == "policy-read" {
+            let write_path = cfg_path.clone();
+            Arc::new(GuardModel {
+                trigger: Box::new(move || std::fs::write(&write_path, "{invalid").unwrap()),
+                restore: Box::new(move || std::fs::write(&cfg_path, &saved_cfg).unwrap()),
+            })
+        } else {
+            let stop = cancel.clone();
+            Arc::new(GuardModel {
+                trigger: Box::new(move || stop.store(true, Ordering::SeqCst)),
+                restore: Box::new(|| {}),
+            })
+        };
+        install_test_model(&rig.context, Job::Digest, model);
+        let result = crate::digest::prepare_checkpoint(&rig.context, OWNER, &cancel);
+        let outcome: String = rig
+            .db()
+            .query_row(
+                "SELECT outcome FROM checkpoint_attempts ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if case == "policy-read" {
+            assert_eq!(result, Err(crate::digest::DigestError::PolicyRead));
+            assert_eq!(outcome, "failed");
+            assert!(rig
+                .records("summary-failed")
+                .iter()
+                .any(|r| r.contains("policy-read")));
+        } else {
+            assert_eq!(
+                result,
+                Err(crate::digest::DigestError::CancelledAt("cancelled:hold"))
+            );
+            assert_eq!(outcome, "cancelled");
+            assert!(rig.records("summary-failed").is_empty());
+        }
     }
 }

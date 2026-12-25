@@ -333,7 +333,7 @@ async fn idle_schedule_pause_withdraws_a_shared_reading_before_publication() {
     release.send(()).unwrap();
     assert_eq!(
         worker.await.unwrap(),
-        Err(crate::digest::DigestError::Cancelled),
+        Err(crate::digest::DigestError::CancelledAt("cancelled:paused")),
         "paused job published late work"
     );
     assert!(crate::memory::open_store(&rig.context, &rig.cfg)
@@ -548,7 +548,7 @@ async fn idle_matched_arrival_measures_first_dispatch_and_first_useful_result() 
                 release.send(()).unwrap();
                 assert_eq!(
                     task.await.unwrap(),
-                    Err(crate::digest::DigestError::Cancelled)
+                    Err(crate::digest::DigestError::CancelledAt("cancelled:hold"))
                 );
             }
             "held" => pending = Some(rig.stall(Arc::new(AtomicBool::new(false))).await),
@@ -902,7 +902,10 @@ async fn idle_cancel_interrupts_a_submitted_one_shot_and_keeps_the_unknown_charg
             panic!("cancelled extraction still waited for the held provider")
         }
     };
-    assert_eq!(outcome, Err(crate::digest::DigestError::Cancelled));
+    assert_eq!(
+        outcome,
+        Err(crate::digest::DigestError::CancelledAt("cancelled:hold"))
+    );
     let ledger = std::fs::read_to_string(rig.root.join("data/token-usage-rust.jsonl")).unwrap();
     let charges: Vec<Value> = ledger
         .lines()

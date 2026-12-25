@@ -35,22 +35,39 @@ pub(crate) enum Outcome {
 }
 
 /// Fixed vocabulary only; never model or storage text.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DigestError {
     Evidence,
     Model(&'static str),
     Output(&'static str),
     Storage,
+    PolicyRead,
     Cancelled,
+    CancelledAt(&'static str),
 }
 
 impl DigestError {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled | Self::CancelledAt(_))
+    }
     pub(crate) fn step(&self) -> &'static str {
-        match self { Self::Evidence => "evidence", Self::Model(_) => "model", Self::Output(_) => "digest-result",
-            Self::Storage => "memory-write", Self::Cancelled => "cancel" }
+        match self {
+            Self::Evidence => "evidence",
+            Self::Model(_) => "model",
+            Self::Output(_) => "digest-result",
+            Self::Storage => "memory-write",
+            Self::PolicyRead => "policy",
+            Self::Cancelled | Self::CancelledAt(_) => "cancel",
+        }
     }
     pub(crate) fn kind(&self) -> &'static str {
-        match self { Self::Evidence | Self::Storage => "storage", Self::Model(kind) | Self::Output(kind) => kind, Self::Cancelled => "cancelled" }
+        match self {
+            Self::Evidence | Self::Storage => "storage",
+            Self::Model(kind) | Self::Output(kind) => kind,
+            Self::PolicyRead => "policy-read",
+            Self::Cancelled => "cancelled",
+            Self::CancelledAt(reason) => reason,
+        }
     }
 }
 
@@ -319,7 +336,7 @@ impl<'a> Digest<'a> {
                 cards: verified_cards,
                 cfg: self.cfg,
             }
-            .apply(store, key, parsed, || approve(policy))
+            .apply(store, key, parsed, || approve(policy).ok_or(DigestError::Cancelled))
         })
     }
 }
@@ -352,7 +369,7 @@ impl Commit<'_> {
         store: &MemoryStore,
         key: &str,
         parsed: ParsedOutput,
-        authorize: impl FnOnce() -> Option<G>,
+        authorize: impl FnOnce() -> Result<G, DigestError>,
     ) -> Result<Outcome, DigestError> {
         let reader = store.for_reader(key);
         let now = crate::social_state::now_ms();
@@ -441,7 +458,7 @@ impl Commit<'_> {
                 source_kind: "digest",
             })
             .collect();
-        let _approval = authorize().ok_or(DigestError::Cancelled)?;
+        let _approval = authorize()?;
         let outcome = match reader
             .write_covered_digest(
                 space,

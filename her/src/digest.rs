@@ -205,7 +205,7 @@ pub fn run(context: &RuntimeContext, def: &TaskDef, log: &mut RunHandle, cancel:
                 written += 1;
                 memories += count;
             }
-            Err(DigestError::Cancelled) => {
+            Err(error) if error.is_cancelled() => {
                 if !is_cancelled() && matches!(current_scope(context, &key), Ok((_, false))) {
                     quiet += 1;
                     continue;

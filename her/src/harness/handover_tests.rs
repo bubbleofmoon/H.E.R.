@@ -620,7 +620,7 @@ async fn harness_summary_stopped_preparation_has_no_late_checkpoint_or_turn_effe
     release.send(()).unwrap();
     assert_eq!(
         worker.await.unwrap(),
-        Err(crate::digest::DigestError::Cancelled)
+        Err(crate::digest::DigestError::CancelledAt("cancelled:hold"))
     );
     let body = rig.turn("mid-summary-21", "再回复", answer("好", 12)).await;
     assert!(rig.events("checkpoint").is_empty());
