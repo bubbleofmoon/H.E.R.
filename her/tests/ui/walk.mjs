@@ -134,15 +134,21 @@ async function switchTab(page, label) {
   await tab.click();
 }
 
-export async function allowHttpErrors(page, expectedStatuses, fn, pathPrefix = null) {
-  page.__herAllowedHttpErrors = {
+export async function allowHttpErrors(page, expectedStatuses, fn, pathPrefixes = null) {
+  const prefixes = pathPrefixes == null ? [] : (Array.isArray(pathPrefixes) ? pathPrefixes : [pathPrefixes]);
+  const rule = {
     statuses: new Set(expectedStatuses),
-    pathPrefix,
+    pathPrefixes: prefixes,
   };
+  const rules = Array.isArray(page.__herAllowedHttpErrors) ? page.__herAllowedHttpErrors : [];
+  rules.push(rule);
+  page.__herAllowedHttpErrors = rules;
   try {
     return await fn();
   } finally {
-    page.__herAllowedHttpErrors = null;
+    const index = rules.indexOf(rule);
+    if (index >= 0) rules.splice(index, 1);
+    if (rules.length === 0) page.__herAllowedHttpErrors = null;
   }
 }
 

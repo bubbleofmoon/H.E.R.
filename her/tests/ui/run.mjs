@@ -101,9 +101,9 @@ function attachIssueWatchers(page) {
   const issues = [];
   const allowedConsoleStatuses = new Set();
   const isAllowedHttp = (status, pathname) => {
-    const allowed = page.__herAllowedHttpErrors;
-    if (!allowed?.statuses?.has(status)) return false;
-    return !allowed.pathPrefix || pathname.startsWith(allowed.pathPrefix);
+    const rules = Array.isArray(page.__herAllowedHttpErrors) ? page.__herAllowedHttpErrors : [];
+    return rules.some(rule => rule.statuses.has(status)
+      && (rule.pathPrefixes.length === 0 || rule.pathPrefixes.some(prefix => pathname.startsWith(prefix))));
   };
   const onResponse = res => {
     const status = res.status();
