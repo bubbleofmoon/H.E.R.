@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { httpAllowanceMatches, normalizeHttpAllowanceRule } from './httpAllowance.mjs';
 
-const poll = { methods: ['GET'], exactPaths: ['/api/status', '/api/releases'] };
+const poll = { methods: ['GET'], exactPaths: ['/api/status', '/api/settings', '/api/releases'] };
 const rules = [
   normalizeHttpAllowanceRule([503], poll),
   normalizeHttpAllowanceRule([409], { methods: ['POST'], exactPaths: ['/api/settings/schedule'] }),
@@ -10,6 +10,8 @@ const rules = [
 assert.equal(httpAllowanceMatches(rules, 503, '/api/status', 'GET'), true);
 assert.equal(httpAllowanceMatches(rules, 503, '/api/status/extra', 'GET'), false);
 assert.equal(httpAllowanceMatches(rules, 503, '/api/status', 'POST'), false);
+assert.equal(httpAllowanceMatches(rules, 503, '/api/settings', 'GET'), true);
+assert.equal(httpAllowanceMatches(rules, 503, '/api/settings', 'POST'), false);
 assert.equal(httpAllowanceMatches(rules, 503, '/api/releases/approve', 'POST'), false);
 assert.equal(httpAllowanceMatches(rules, 409, '/api/settings/schedule', 'POST'), true);
 assert.equal(httpAllowanceMatches(rules, 409, '/api/settings/schedule/extra', 'POST'), false);

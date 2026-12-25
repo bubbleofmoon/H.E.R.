@@ -23,6 +23,8 @@ const INDEPENDENT_POLL_PATHS = [
   '/api/socialV2/activity',
   '/api/pending',
   '/api/socialV2/states',
+  '/api/settings',
+  '/api/schedule/tasks',
   '/api/qq/login',
   '/api/releases',
 ];
