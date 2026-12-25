@@ -5,7 +5,7 @@ import path from 'node:path';
 import { developmentRoot } from '../../../scripts/fixture-paths.mjs';
 import { validateCatalogue } from './catalogue.mjs';
 import { runFaultSuite, verifySharedStatus } from './faults.mjs';
-import { httpAllowanceMatches } from './httpAllowance.mjs';
+import { attachIssueWatchers as attachSharedIssueWatchers } from './issueWatchers.mjs';
 import { verifyPalette } from './palette.mjs';
 import { verifyBehaviorLinks, verifyRetainedList } from './inspection.mjs';
 import { CONSOLE_TOKEN, withFixture } from './fixture.mjs';
@@ -98,69 +98,7 @@ async function restrictToConsole(context, origin) {
   await context.routeWebSocket('**/*', socket => socket.close());
 }
 
-function attachIssueWatchers(page) {
-  const issues = [];
-  const allowedResponses = [];
-  const isAllowedHttp = (status, pathname, method) => {
-    const rules = Array.isArray(page.__herAllowedHttpErrors) ? page.__herAllowedHttpErrors : [];
-    return httpAllowanceMatches(rules, status, pathname, method);
-  };
-  const onResponse = res => {
-    const status = res.status();
-    if (status < 400) return;
-    let pathname = '';
-    try {
-      pathname = new URL(res.url()).pathname;
-    } catch {
-      pathname = res.url();
-    }
-    if (isAllowedHttp(status, pathname, res.request().method())) {
-      allowedResponses.push({ status, pathname });
-      return;
-    }
-    issues.push(`http ${status}: ${res.request().method()} ${pathname}`);
-  };
-  const onPageError = err => issues.push(`pageerror: ${fixtureMessage(err)}`);
-  const onConsole = msg => {
-    if (msg.type() !== 'error') return;
-    const text = msg.text();
-    if (page.__herAllowNetworkAborts && text === 'Failed to load resource: net::ERR_FAILED') return;
-    const m = text.match(/^Failed to load resource: the server responded with a status of (\d{3})\b/);
-    if (m) {
-      let pathname = '';
-      try { pathname = new URL(msg.location().url).pathname; } catch { pathname = ''; }
-      if (allowedResponses.some(item => item.status === Number(m[1])
-        && (!pathname || item.pathname === pathname))) return;
-    }
-    issues.push(`console.error: ${text}`);
-  };
-  page.on('response', onResponse);
-  page.on('pageerror', onPageError);
-  page.on('console', onConsole);
-  return {
-    reset: async () => {
-      // Retain any delayed issues/CSP events emitted between checks so drain() cannot miss them.
-      allowedResponses.length = 0;
-    },
-    drain: async () => {
-      const csp = await page.evaluate(() => {
-        const list = window.__herCspViolations ?? [];
-        window.__herCspViolations = [];
-        return list;
-      }).catch(() => []);
-      const startup = page.__herStartupIssues?.splice(0) ?? [];
-      const out = [...startup, ...issues, ...csp.map(v => `csp: ${v}`)];
-      issues.length = 0;
-      allowedResponses.length = 0;
-      return out;
-    },
-    detach: () => {
-      page.off('response', onResponse);
-      page.off('pageerror', onPageError);
-      page.off('console', onConsole);
-    },
-  };
-}
+const attachIssueWatchers = page => attachSharedIssueWatchers(page, fixtureMessage);
 
 async function assertNoOverflow(page, label) {
   const metrics = await page.evaluate(() => {

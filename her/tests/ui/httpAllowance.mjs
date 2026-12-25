@@ -4,9 +4,13 @@ export function normalizeHttpAllowanceRule(expectedStatuses, scope = null) {
     return { statuses, methods: null, exactPaths: null, pathPrefixes: null };
   }
   if (typeof scope === 'string') {
+    if (!scope) throw new TypeError('invalid HTTP allowance path prefix');
     return { statuses, methods: null, exactPaths: null, pathPrefixes: [scope] };
   }
   if (Array.isArray(scope)) {
+    if (scope.some(item => typeof item !== 'string' || !item)) {
+      throw new TypeError('invalid HTTP allowance exact path');
+    }
     return { statuses, methods: null, exactPaths: new Set(scope), pathPrefixes: null };
   }
   if (!scope || typeof scope !== 'object') throw new TypeError('invalid HTTP allowance scope');
@@ -15,8 +19,8 @@ export function normalizeHttpAllowanceRule(expectedStatuses, scope = null) {
     throw new TypeError('invalid HTTP allowance scope');
   }
   const list = (key) => {
+    if (!Object.hasOwn(scope, key)) return null;
     const value = scope[key];
-    if (value == null) return null;
     if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !item)) {
       throw new TypeError(`invalid HTTP allowance ${key}`);
     }

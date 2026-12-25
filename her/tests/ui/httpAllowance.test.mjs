@@ -30,6 +30,11 @@ mutablePaths.push('/api/settings/schedule');
 assert.equal(httpAllowanceMatches([copied], 503, '/api/settings/schedule', 'GET'), false);
 assert.throws(() => normalizeHttpAllowanceRule([503], { pathPrefix: '/api/' }), /invalid HTTP allowance scope/);
 assert.throws(() => normalizeHttpAllowanceRule([503], {}), /invalid HTTP allowance scope/);
+assert.throws(() => normalizeHttpAllowanceRule([503], { exactPaths: undefined }), /invalid HTTP allowance exactPaths/);
+assert.throws(() => normalizeHttpAllowanceRule([503], { methods: null }), /invalid HTTP allowance methods/);
+assert.throws(() => normalizeHttpAllowanceRule([503], ''), /invalid HTTP allowance path prefix/);
+assert.throws(() => normalizeHttpAllowanceRule([503], ['']), /invalid HTTP allowance exact path/);
+assert.throws(() => normalizeHttpAllowanceRule([503], [123]), /invalid HTTP allowance exact path/);
 
 const backgroundReads = [normalizeHttpAllowanceRule([503], INDEPENDENT_POLL_SCOPE)];
 assert.equal(httpAllowanceMatches(backgroundReads, 503, '/api/dependencies', 'GET'), true);
