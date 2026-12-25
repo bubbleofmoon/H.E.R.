@@ -447,6 +447,19 @@ export async function verifyRetiredModeRepair(page, fixture, canonical, openPage
   }
 }
 
+async function waitForConfigReadable(fixture) {
+  const deadline = Date.now() + 5000;
+  while (true) {
+    try {
+      await fixture.api('/api/settings');
+      return;
+    } catch (error) {
+      if (!errorMessage(error).includes('503') || Date.now() >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
+}
+
 export async function runFaultSuite({
   browser,
   viewport,
@@ -1203,6 +1216,7 @@ export async function runFaultSuite({
 
       await allowHttpErrors(page, [503], () => runCheck(results, page, watcher, 'backup-schedule-conflicts',
         'Backups and Schedule refuse stale changes in both directions', async () => {
+          await waitForConfigReadable(fixture);
           await withPage(browser, viewport, fixture.origin, async peer => {
             await allowHttpErrors(peer, [503], async () => {
               const peerWatcher = attachIssueWatchers(peer);
