@@ -28,4 +28,12 @@ const copied = normalizeHttpAllowanceRule([503], { methods: ['GET'], exactPaths:
 mutablePaths.push('/api/settings/schedule');
 assert.equal(httpAllowanceMatches([copied], 503, '/api/settings/schedule', 'GET'), false);
 
+const backgroundReads = [normalizeHttpAllowanceRule([503], {
+  methods: ['GET'], pathPrefixes: ['/api/'],
+})];
+assert.equal(httpAllowanceMatches(backgroundReads, 503, '/api/dependencies', 'GET'), true);
+assert.equal(httpAllowanceMatches(backgroundReads, 503, '/api/socialV2/activity', 'POST'), false);
+assert.equal(httpAllowanceMatches(backgroundReads, 503, '/api/releases/approve', 'POST'), false);
+assert.equal(httpAllowanceMatches(backgroundReads, 503, '/api/backups/settings', 'POST'), false);
+
 console.log('HTTP allowance matcher: passed');

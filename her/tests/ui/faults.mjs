@@ -18,18 +18,7 @@ const LIVE_POLL_PATHS = new Set([
   '/api/qq/login',
   '/api/releases',
 ]);
-const INDEPENDENT_POLL_PATHS = [
-  '/api/status',
-  '/api/socialV2/activity',
-  '/api/pending',
-  '/api/socialV2/states',
-  '/api/settings',
-  '/api/schedule/tasks',
-  '/api/schedule/history',
-  '/api/qq/login',
-  '/api/releases',
-];
-const INDEPENDENT_POLL_SCOPE = { methods: ['GET'], exactPaths: INDEPENDENT_POLL_PATHS };
+const INDEPENDENT_POLL_SCOPE = { methods: ['GET'], pathPrefixes: ['/api/'] };
 
 function deferred() {
   let resolve;
