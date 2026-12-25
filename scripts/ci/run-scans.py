@@ -15,6 +15,8 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ci_suite  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TIMEOUT = 900
@@ -140,13 +142,19 @@ def _decode_output(data: str | bytes | None) -> str:
     return data
 
 
-def _run_one_suite(rel: str, root: Path, timeout: float) -> SuiteResult:
+def child_environment(source=None):
+    env = os.environ if source is None else source
+    return ci_suite.windows_slot_environment(env) if os.name == "nt" else dict(env)
+
+
+def _run_one_suite(rel: str, root: Path, timeout: float, environment=None) -> SuiteResult:
     path = root / rel
     started = time.monotonic()
     try:
         done = subprocess.run(
             [sys.executable, "-I", str(path)],
             cwd=root,
+            env=environment,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -229,6 +237,7 @@ def run_suites(
     *,
     jobs: int | None = None,
     timeout: float = DEFAULT_TIMEOUT,
+    environment=None,
 ) -> int:
     """Execute suites concurrently, streaming each result on completion, and return 0 iff all pass."""
     if not suites:
@@ -242,7 +251,7 @@ def run_suites(
     failed: list[str] = []
     results_count = 0
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = [pool.submit(_run_one_suite, rel, root, timeout) for rel in suites]
+        futures = [pool.submit(_run_one_suite, rel, root, timeout, environment) for rel in suites]
         for future in as_completed(futures):
             res = future.result()
             results_count += 1
@@ -307,7 +316,7 @@ def main(argv: list[str] | None = None) -> int:
             print(rel)
         return 0
 
-    return run_suites(suites, ROOT, jobs=args.jobs, timeout=args.timeout)
+    return run_suites(suites, ROOT, jobs=args.jobs, timeout=args.timeout, environment=child_environment())
 
 
 if __name__ == "__main__":
