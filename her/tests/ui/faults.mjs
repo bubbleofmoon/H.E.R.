@@ -103,6 +103,7 @@ function errorMessage(error) {
 }
 
 async function runCheck(results, page, watcher, id, label, fn) {
+  if (page.__herFaultOnlyIds && !page.__herFaultOnlyIds.has(id)) return;
   await watcher.reset();
   try {
     await fn();
@@ -457,6 +458,7 @@ export async function runFaultSuite({
   openPage,
   pages,
   CONSOLE_TOKEN,
+  only = null,
 }) {
   const results = [];
   let authState;
@@ -476,6 +478,7 @@ export async function runFaultSuite({
 
   await withPage(browser, viewport, fixture.origin, async page => {
     const watcher = attachIssueWatchers(page);
+    page.__herFaultOnlyIds = only ? new Set(only) : null;
     try {
       await openPage(page, canonical, '/', pages.overview);
 
@@ -1299,6 +1302,7 @@ export async function runFaultSuite({
           }
         });
     } finally {
+      page.__herFaultOnlyIds = null;
       watcher.detach();
     }
   }, { theme: 'light', storageState: authState });
@@ -1325,6 +1329,7 @@ export async function runFaultSuite({
     const darkPage = await darkContext.newPage();
     darkPage.setDefaultTimeout(8000);
     darkPage.setDefaultNavigationTimeout(8000);
+    darkPage.__herFaultOnlyIds = only ? new Set(only) : null;
     const watcher = attachIssueWatchers(darkPage);
     try {
       await runCheck(results, darkPage, watcher, 'os-theme-init',
