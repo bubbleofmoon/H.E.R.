@@ -18,7 +18,7 @@ static ORDINARY_CHECKS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphor
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_POLICY_CHECKS)));
 const VALID_FOR_MS: i64 = 24 * 60 * 60 * 1000;
 
-fn try_acquire_policy_check(context: &RuntimeContext) -> Result<tokio::sync::OwnedSemaphorePermit, &'static str> {
+pub(crate) fn try_acquire_policy_check(context: &RuntimeContext) -> Result<tokio::sync::OwnedSemaphorePermit, &'static str> {
     let checks = match &context.scenario {
         Some(binding) => binding.upgrade().ok_or("unavailable")?.policy_checks.clone(),
         None => ORDINARY_CHECKS.clone(),

@@ -101,6 +101,10 @@ pub(crate) struct ScenarioContext {
     workers: [tokio::task::AbortHandle; 2],
     pub(crate) alerts: crate::admin_alert::ScenarioAlerts,
     pub(crate) caches: ScenarioCaches,
+    /// Lock order: `CASE_SLOTS` -> nonblocking `policy_checks` permit ->
+    /// worker's social gate, settings, and memory locks. Teardown waits on
+    /// `policy_checks` after `alerts.drain()` with `CASE_SLOTS` held;
+    /// policy-check workers never require `CASE_SLOTS`.
     pub(crate) policy_checks: Arc<tokio::sync::Semaphore>,
     pub(crate) writer: std::sync::OnceLock<Arc<crate::run_record::RunRecordWriter>>,
 }
@@ -2932,18 +2936,37 @@ mod tests {
 
     #[tokio::test]
     async fn closing_a_scenario_drains_only_its_own_policy_workers() {
+        use crate::harness::store::extraction::try_acquire_policy_check;
+
+        let (_fix, mut ctx) = test_context();
         let first = start_eval_servers().await.unwrap();
         let second = start_eval_servers().await.unwrap();
-        let pool = first.scenario.policy_checks.clone();
+        let first_scenario = first.scenario.clone();
+        let pool = first_scenario.policy_checks.clone();
+        ctx.scenario = Some(Arc::downgrade(&first_scenario));
         let permit = pool.clone().try_acquire_owned().unwrap();
-        let finish = first.finish();
-        tokio::pin!(finish);
-        assert!(futures_util::poll!(&mut finish).is_pending());
+        assert!(pool.available_permits() > 0);
+        let finish = tokio::spawn(first.finish());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while pool.available_permits() != 0 {
+                assert!(!finish.is_finished(), "finish exited before draining policy workers");
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("finish did not queue acquire_many while a permit was held");
         second.finish().await.unwrap();
         assert!(!pool.is_closed());
+        assert!(!finish.is_finished());
+        assert_eq!(try_acquire_policy_check(&ctx).unwrap_err(), "busy");
         drop(permit);
-        finish.await.unwrap();
+        finish.await.unwrap().unwrap();
         assert!(pool.is_closed());
+        assert!(ctx.scenario.as_ref().unwrap().upgrade().is_some());
+        assert_eq!(try_acquire_policy_check(&ctx).unwrap_err(), "unavailable");
+        drop(first_scenario);
+        assert!(ctx.scenario.as_ref().unwrap().upgrade().is_none());
+        assert_eq!(try_acquire_policy_check(&ctx).unwrap_err(), "unavailable");
     }
 
     #[test]
