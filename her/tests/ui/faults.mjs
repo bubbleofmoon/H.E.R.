@@ -18,10 +18,10 @@ const LIVE_POLL_PATHS = new Set([
   '/api/qq/login',
   '/api/releases',
 ]);
-export const INDEPENDENT_POLL_SCOPE = {
-  methods: ['GET'],
-  exactPaths: ['/api/qq/login', '/api/releases'],
-};
+export const INDEPENDENT_POLL_SCOPE = Object.freeze({
+  methods: Object.freeze(['GET']),
+  exactPaths: Object.freeze(['/api/qq/login', '/api/releases']),
+});
 
 function deferred() {
   let resolve;
@@ -1305,7 +1305,7 @@ export async function runFaultSuite({
     await darkContext.close();
   }
 
-  const runIsolated = async (id, label, execute) => {
+  const runIsolated = async (id, label, pageRoute, peerRoute, execute) => {
     if (only && !new Set(only).has(id)) return;
     try {
       if (!withFreshFixture) throw new Error('fresh fixture factory is unavailable');
@@ -1316,7 +1316,26 @@ export async function runFaultSuite({
         const freshAuth = await setupAuth(
           browser, viewport, fresh, freshCanonical, withPage, CONSOLE_TOKEN,
         );
-        await execute(fresh, freshCanonical, freshAuth);
+        const withObservedPage = (fn) => withPage(browser, viewport, fresh.origin, async target => {
+          const targetWatcher = attachIssueWatchers(target);
+          try {
+            await allowHttpErrors(target, [503], async () => {
+              await fn(target);
+              const issues = await targetWatcher.drain();
+              assert.equal(issues.length, 0, issues.join('; '));
+            }, INDEPENDENT_POLL_SCOPE);
+          } finally {
+            targetWatcher.detach();
+          }
+        }, { theme: 'light', storageState: freshAuth });
+
+        await withObservedPage(async page => {
+          await openPage(page, freshCanonical, pageRoute.route, pageRoute);
+          await withObservedPage(async peer => {
+            await openPage(peer, freshCanonical, peerRoute.route, peerRoute);
+            await execute(page, peer, fresh, freshCanonical);
+          });
+        });
       });
       results.push({ id, label, status: 'pass' });
     } catch (error) {
@@ -1324,73 +1343,31 @@ export async function runFaultSuite({
     }
   };
 
+  const scheduleTarget = { methods: ['POST'], exactPaths: ['/api/settings/schedule'] };
+  const backupTarget = { methods: ['POST'], exactPaths: ['/api/backups/settings'] };
+
   await runIsolated('schedule-two-browsers',
-    'Review competing Schedule, Settings, Memory and drawer drafts in two browsers', async (fresh, freshCanonical, freshAuth) => {
-      await withPage(browser, viewport, fresh.origin, async page => {
-        const pageWatcher = attachIssueWatchers(page);
-        try {
-          await allowHttpErrors(page, [503], async () => {
-            await openPage(page, freshCanonical, '/schedule', pages.schedule);
-            await withPage(browser, viewport, fresh.origin, async peer => {
-              const peerWatcher = attachIssueWatchers(peer);
-              try {
-                await allowHttpErrors(peer, [503], async () => {
-                  await openPage(peer, freshCanonical, '/schedule', pages.schedule);
-                  const target = { methods: ['POST'], exactPaths: ['/api/settings/schedule'] };
-                  await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
-                    () => verifyScheduleRace(page, peer, fresh.api), target), target);
-                  await Promise.all([
-                    openPage(page, freshCanonical, '/settings', pages.settings),
-                    openPage(peer, freshCanonical, '/memory', pages.memory),
-                  ]);
-                  await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
-                    () => verifySharedEditors(page, peer, fresh.api), target), target);
-                  const issues = await peerWatcher.drain();
-                  assert.equal(issues.length, 0, issues.join('; '));
-                }, INDEPENDENT_POLL_SCOPE);
-              } finally {
-                peerWatcher.detach();
-              }
-            }, { theme: 'light', storageState: freshAuth });
-            const issues = await pageWatcher.drain();
-            assert.equal(issues.length, 0, issues.join('; '));
-          }, INDEPENDENT_POLL_SCOPE);
-        } finally {
-          pageWatcher.detach();
-        }
-      }, { theme: 'light', storageState: freshAuth });
+    'Review competing Schedule, Settings, Memory and drawer drafts in two browsers',
+    pages.schedule,
+    pages.schedule,
+    async (page, peer, fresh, freshCanonical) => {
+      await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+        () => verifyScheduleRace(page, peer, fresh.api), scheduleTarget), scheduleTarget);
+      await Promise.all([
+        openPage(page, freshCanonical, '/settings', pages.settings),
+        openPage(peer, freshCanonical, '/memory', pages.memory),
+      ]);
+      await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+        () => verifySharedEditors(page, peer, fresh.api), scheduleTarget), scheduleTarget);
     });
 
   await runIsolated('backup-schedule-conflicts',
-    'Backups and Schedule refuse stale changes in both directions', async (fresh, freshCanonical, freshAuth) => {
-      await withPage(browser, viewport, fresh.origin, async page => {
-        const pageWatcher = attachIssueWatchers(page);
-        try {
-          await allowHttpErrors(page, [503], async () => {
-            await openPage(page, freshCanonical, '/system', pages.system);
-            await withPage(browser, viewport, fresh.origin, async peer => {
-              const peerWatcher = attachIssueWatchers(peer);
-              try {
-                await allowHttpErrors(peer, [503], async () => {
-                  await openPage(peer, freshCanonical, '/schedule', pages.schedule);
-                  const scheduleTarget = { methods: ['POST'], exactPaths: ['/api/settings/schedule'] };
-                  const backupTarget = { methods: ['POST'], exactPaths: ['/api/backups/settings'] };
-                  await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
-                    () => verifyBackupRace(page, peer, fresh.api), scheduleTarget), backupTarget);
-                  const issues = await peerWatcher.drain();
-                  assert.equal(issues.length, 0, issues.join('; '));
-                }, INDEPENDENT_POLL_SCOPE);
-              } finally {
-                peerWatcher.detach();
-              }
-            }, { theme: 'light', storageState: freshAuth });
-            const issues = await pageWatcher.drain();
-            assert.equal(issues.length, 0, issues.join('; '));
-          }, INDEPENDENT_POLL_SCOPE);
-        } finally {
-          pageWatcher.detach();
-        }
-      }, { theme: 'light', storageState: freshAuth });
+    'Backups and Schedule refuse stale changes in both directions',
+    pages.system,
+    pages.schedule,
+    async (page, peer, fresh) => {
+      await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+        () => verifyBackupRace(page, peer, fresh.api), scheduleTarget), backupTarget);
     });
 
   return results;
