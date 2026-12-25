@@ -56,15 +56,13 @@ if args.known_red:
         print(f'  {entry["target"]}::{entry["test"]} {entry["ticket"]}', flush=True)
 ev = args.evidence.resolve()
 ev.mkdir(parents=True, exist_ok=True)
-env = os.environ.copy()
+actual_username = None
 if os.name == 'nt':
-    actual = subprocess.check_output(['whoami'], text=True).strip().split('\\')[-1]
-    print(f'USERNAME inherited={env.get("USERNAME")} actual={actual}', flush=True)
-    env['USERNAME'] = actual
-env.setdefault('CARGO_TARGET_DIR', str(root.parent / 'her-ci-target'))
-env.setdefault('HER_INSTALL_ROOT', str(ev / 'unused-install-root'))
-env.setdefault('HER_TASK_SCHEDULER_FILE', str(ev / 'task-scheduler.xml'))
-env['HER_TEST_BLOCK_PUBLIC_HOSTS'] = '1'
+    actual_username = subprocess.check_output(['whoami'], text=True).strip().split('\\')[-1]
+    print(f'USERNAME inherited={os.environ.get("USERNAME")} actual={actual_username}', flush=True)
+env, slot_env = ci_suite.run_tests_environment(
+    os.environ, evidence=ev, repo=root, actual_username=actual_username,
+)
 commands = [
     ('build', 'build --locked --features parity-clock --bins'),
     ('unit', 'test --locked --features parity-clock --bin her -- --test-threads=1'),
@@ -116,7 +114,7 @@ for name, command in commands:
         cmd = ['powershell.exe', '-NoProfile', '-File', str(args.slot_script or root / 'scripts/cargo-slot.ps1'),
                '-Ticket', args.slot_ticket, '-WorkTree', str(args.slot_worktree or root), '-EvidenceDir', str(ev),
                '-RunName', name, '-Cargo', slot_command]
-        result = subprocess.run(cmd, env=env, creationflags=subprocess.CREATE_NO_WINDOW)
+        result = subprocess.run(cmd, env=slot_env, creationflags=subprocess.CREATE_NO_WINDOW)
         code = result.returncode
         logs = [ev / (name + '.stdout.log'), ev / (name + '.stderr.log')]
     else:

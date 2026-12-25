@@ -8,12 +8,14 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 RUN_SCANS_SCRIPT = ROOT / "scripts" / "ci" / "run-scans.py"
@@ -29,6 +31,36 @@ def load_run_scans():
 
 
 class RunScansTests(unittest.TestCase):
+    def test_windows_child_environment_is_sanitized(self):
+        mod = load_run_scans()
+        source = {
+            "USERPROFILE": r"C:\Profiles\fixture",
+            "PROGRAMFILES": r"D:\Applications",
+            "SYSTEMROOT": r"D:\Windows",
+            "PSMODULEPATH": r"D:\PowerShell\7\Modules",
+            "GIT_CONFIG_COUNT": "1",
+            "UNRELATED": "kept",
+        }
+        with patch.object(mod.os, "name", "nt"):
+            env = mod.child_environment(source)
+        self.assertFalse(any(key.upper().startswith("GIT_CONFIG_") for key in env))
+        self.assertNotIn("PSMODULEPATH", env)
+        self.assertIn(r"D:\Applications\WindowsPowerShell\Modules", env["PSModulePath"])
+        self.assertIn(r"D:\Windows\System32\WindowsPowerShell\v1.0\Modules", env["PSModulePath"])
+        self.assertEqual(env["UNRELATED"], "kept")
+
+    def test_run_one_suite_receives_explicit_environment(self):
+        mod = load_run_scans()
+        tmp = Path(tempfile.mkdtemp(prefix="run-scans-env-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "probe.py").write_text(
+            "import os\nassert os.environ['PROBE'] == 'present'\nprint('ok')\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ, PROBE="present")
+        result = mod._run_one_suite("probe.py", tmp, 15, env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_repo_completeness_matches_test_suites_on_disk(self):
         mod = load_run_scans()
         discovered = mod.discover_test_suites(ROOT / "scripts" / "tests")
