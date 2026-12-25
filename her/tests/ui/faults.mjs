@@ -25,6 +25,7 @@ const INDEPENDENT_POLL_PATHS = [
   '/api/socialV2/states',
   '/api/settings',
   '/api/schedule/tasks',
+  '/api/schedule/history',
   '/api/qq/login',
   '/api/releases',
 ];
@@ -1196,7 +1197,9 @@ export async function runFaultSuite({
                 await peer.getByPlaceholder('输入管理员密码…').fill('fixture-phrase-one');
                 await peer.getByRole('button', { name: '登录' }).first().click();
                 await peer.waitForURL(url => url.pathname === '/');
-                await Promise.all([page, peer].map(p => openPage(p, canonical, '/schedule', pages.schedule)));
+                const setupRead = { methods: ['GET'], exactPaths: ['/api/schedule'] };
+                await Promise.all([page, peer].map(target => allowHttpErrors(target, [503],
+                  () => openPage(target, canonical, '/schedule', pages.schedule), setupRead)));
                 const path = '/api/settings/schedule';
                 const target = { methods: ['POST'], exactPaths: [path] };
                 await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
@@ -1228,8 +1231,10 @@ export async function runFaultSuite({
                 await peer.getByRole('button', { name: '登录' }).first().click();
                 await peer.waitForURL(url => url.pathname === '/');
                 await Promise.all([
-                  openPage(page, canonical, '/system', pages.system),
-                  openPage(peer, canonical, '/schedule', pages.schedule),
+                  allowHttpErrors(page, [503], () => openPage(page, canonical, '/system', pages.system),
+                    { methods: ['GET'], exactPaths: ['/api/health', '/api/schedule/tasks'] }),
+                  allowHttpErrors(peer, [503], () => openPage(peer, canonical, '/schedule', pages.schedule),
+                    { methods: ['GET'], exactPaths: ['/api/schedule'] }),
                 ]);
                 const scheduleTarget = { methods: ['POST'], exactPaths: ['/api/settings/schedule'] };
                 const backupTarget = { methods: ['POST'], exactPaths: ['/api/backups/settings'] };

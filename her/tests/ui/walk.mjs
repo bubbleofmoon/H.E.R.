@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import path from 'node:path';
 import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
-import { normalizeHttpAllowanceRule } from './httpAllowance.mjs';
+import { httpAllowanceMatches, normalizeHttpAllowanceRule } from './httpAllowance.mjs';
 import { OWNER, TOKENS } from '../fixtures/rust-world.mjs';
 
 export const unavailablePages = {};
@@ -159,19 +159,32 @@ export async function allowNetworkAborts(page, fn) {
 }
 
 export async function openPage(page, origin, route, spec, token) {
-  if (page.url() !== 'about:blank') await page.goto('about:blank');
   const url = new URL(route, origin);
   if (token) url.searchParams.set('token', token);
-  const reads = (spec.ready ?? []).map(r => page.waitForResponse(res => responseMatches(res, 'GET', r))
-    .then(res => {
-      assert.equal(res.status(), 200, `GET ${r} returned HTTP ${res.status()}`);
-      return res;
-    }));
-  const [navigation] = await Promise.all([
-    page.goto(url.toString(), { waitUntil: 'domcontentloaded' }),
-    ...reads,
-  ]);
-  assert.equal(navigation?.status(), 200, `GET ${route}: console document`);
+  for (let attempt = 0; ; attempt += 1) {
+    if (page.url() !== 'about:blank') await page.goto('about:blank');
+    const reads = (spec.ready ?? []).map(routeName => page.waitForResponse(
+      res => responseMatches(res, 'GET', routeName),
+    ));
+    const [navigation, ...responses] = await Promise.all([
+      page.goto(url.toString(), { waitUntil: 'domcontentloaded' }),
+      ...reads,
+    ]);
+    const retry = responses.some((res) => {
+      if (res.status() === 200) return false;
+      const pathname = new URL(res.url()).pathname;
+      return httpAllowanceMatches(page.__herAllowedHttpErrors, res.status(), pathname, 'GET');
+    });
+    if (retry && attempt < 2) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      continue;
+    }
+    assert.equal(navigation?.status(), 200, `GET ${route}: console document`);
+    for (const [index, res] of responses.entries()) {
+      assert.equal(res.status(), 200, `GET ${spec.ready[index]} returned HTTP ${res.status()}`);
+    }
+    break;
+  }
   if (token && url.hostname === '127.0.0.1') {
     await page.waitForFunction(() => !new URLSearchParams(window.location.search).has('token'), null, { timeout: 8000 });
     assert(await page.evaluate(value => sessionStorage.getItem('consoleToken') === value
