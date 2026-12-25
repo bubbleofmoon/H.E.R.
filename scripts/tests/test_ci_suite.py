@@ -108,9 +108,9 @@ class WindowsSlotEnvironment(unittest.TestCase):
     def test_replaces_caller_git_and_powershell_environment(self):
         source = {
             'USERPROFILE': r'C:\Profiles\fixture',
-            'ProgramFiles': r'C:\Program Files',
-            'SystemRoot': r'C:\Windows',
-            'PSModulePath': r'C:\Program Files\PowerShell\7\Modules;C:\runtime\Modules',
+            'PROGRAMFILES': r'D:\Applications',
+            'SYSTEMROOT': r'D:\Windows',
+            'PSMODULEPATH': r'D:\PowerShell\7\Modules;D:\runtime\Modules',
             'GIT_CONFIG_COUNT': '2',
             'GIT_CONFIG_KEY_0': 'credential.helper',
             'git_config_value_0': 'fixture',
@@ -122,8 +122,8 @@ class WindowsSlotEnvironment(unittest.TestCase):
 
         self.assertEqual(child['PSModulePath'], ';'.join([
             r'C:\Profiles\fixture\Documents\WindowsPowerShell\Modules',
-            r'C:\Program Files\WindowsPowerShell\Modules',
-            r'C:\Windows\System32\WindowsPowerShell\v1.0\Modules',
+            r'D:\Applications\WindowsPowerShell\Modules',
+            r'D:\Windows\System32\WindowsPowerShell\v1.0\Modules',
         ]))
         self.assertFalse(any(key.upper().startswith('GIT_CONFIG_') for key in child))
         self.assertEqual(child['CARGO_TARGET_DIR'], r'D:\targets')
@@ -136,6 +136,37 @@ class WindowsSlotEnvironment(unittest.TestCase):
             r'C:\Profiles\fixture\Documents\WindowsPowerShell\Modules;'))
         self.assertTrue(child['PSModulePath'].endswith(
             r'C:\Windows\System32\WindowsPowerShell\v1.0\Modules'))
+
+    def test_runner_applies_isolation_before_building_the_slot_environment(self):
+        source = {
+            'USERPROFILE': r'C:\Profiles\fixture',
+            'PSMODULEPATH': r'C:\Program Files\PowerShell\7\Modules',
+            'GIT_CONFIG_COUNT': '1',
+            'HER_TEST_BLOCK_PUBLIC_HOSTS': '0',
+        }
+        evidence = Path('evidence')
+        repo = Path('workspace/repo')
+        env, slot = ci_suite.run_tests_environment(
+            source,
+            evidence=evidence,
+            repo=repo,
+            actual_username='fixture',
+        )
+        expected = {
+            'CARGO_TARGET_DIR': str(repo.parent / 'her-ci-target'),
+            'HER_INSTALL_ROOT': str(evidence / 'unused-install-root'),
+            'HER_TASK_SCHEDULER_FILE': str(evidence / 'task-scheduler.xml'),
+            'HER_TEST_BLOCK_PUBLIC_HOSTS': '1',
+            'USERNAME': 'fixture',
+        }
+        for key, value in expected.items():
+            with self.subTest(environment='base', key=key):
+                self.assertEqual(env[key], value)
+            with self.subTest(environment='slot', key=key):
+                self.assertEqual(slot[key], value)
+        self.assertFalse(any(key.upper().startswith('GIT_CONFIG_') for key in slot))
+        self.assertNotIn('PSMODULEPATH', slot)
+        self.assertIn('PSModulePath', slot)
 
 
 class Classify(unittest.TestCase):

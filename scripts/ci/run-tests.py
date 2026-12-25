@@ -56,17 +56,13 @@ if args.known_red:
         print(f'  {entry["target"]}::{entry["test"]} {entry["ticket"]}', flush=True)
 ev = args.evidence.resolve()
 ev.mkdir(parents=True, exist_ok=True)
-env = os.environ.copy()
-slot_env = env
+actual_username = None
 if os.name == 'nt':
-    actual = subprocess.check_output(['whoami'], text=True).strip().split('\\')[-1]
-    print(f'USERNAME inherited={env.get("USERNAME")} actual={actual}', flush=True)
-    env['USERNAME'] = actual
-    slot_env = ci_suite.windows_slot_environment(env)
-env.setdefault('CARGO_TARGET_DIR', str(root.parent / 'her-ci-target'))
-env.setdefault('HER_INSTALL_ROOT', str(ev / 'unused-install-root'))
-env.setdefault('HER_TASK_SCHEDULER_FILE', str(ev / 'task-scheduler.xml'))
-env['HER_TEST_BLOCK_PUBLIC_HOSTS'] = '1'
+    actual_username = subprocess.check_output(['whoami'], text=True).strip().split('\\')[-1]
+    print(f'USERNAME inherited={os.environ.get("USERNAME")} actual={actual_username}', flush=True)
+env, slot_env = ci_suite.run_tests_environment(
+    os.environ, evidence=ev, repo=root, actual_username=actual_username,
+)
 commands = [
     ('build', 'build --locked --features parity-clock --bins'),
     ('unit', 'test --locked --features parity-clock --bin her -- --test-threads=1'),
