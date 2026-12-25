@@ -355,7 +355,9 @@ export async function verifyModeTwoBrowsers(page, peer, fixture, allowHttpErrors
     await saveBar.waitFor({ state: 'visible' });
     await allowHttpErrors(page, [409], async () => {
       await saveBar.getByRole('button', { name: '保存', exact: true }).click();
-      await page.getByText(/模式或预设已在别处变更/).waitFor({ state: 'visible' });
+      await page.getByText('模式或预设已在别处变更。请核对已保存的值，放弃旧草稿后重新编辑。', {
+        exact: true,
+      }).waitFor({ state: 'visible' });
     }, '/api/mode');
     assert.equal(await settingsValue('reply.wakeQuietMs'), 3001, 'the independent setting outcome was lost');
     assert.deepEqual(await actual(), { mode: 'chatonly', closedAgentPreset: 'alpha' });
