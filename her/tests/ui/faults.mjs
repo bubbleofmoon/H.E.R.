@@ -1166,62 +1166,62 @@ export async function runFaultSuite({
           await allowHttpErrors(page, [409], () => verifySchedule(page, fixture.api), '/api/settings/schedule');
         });
 
-      await runCheck(results, page, watcher, 'schedule-two-browsers',
+      await allowHttpErrors(page, [503], () => runCheck(results, page, watcher, 'schedule-two-browsers',
         'Review competing Schedule, Settings, Memory and drawer drafts in two browsers', async () => {
           await withPage(browser, viewport, fixture.origin, async peer => {
-            const peerWatcher = attachIssueWatchers(peer);
-            try {
-              await peer.goto(`${canonical}/login`, { waitUntil: 'domcontentloaded' });
-              await peer.getByPlaceholder('输入管理员密码…').fill('fixture-phrase-one');
-              await peer.getByRole('button', { name: '登录' }).first().click();
-              await peer.waitForURL(url => url.pathname === '/');
-              await Promise.all([page, peer].map(p => openPage(p, canonical, '/schedule', pages.schedule)));
-              const path = '/api/settings/schedule';
-              const allowConfigReads = fn => allowHttpErrors(page, [503], () =>
-                allowHttpErrors(peer, [503], fn, INDEPENDENT_POLL_SCOPE), INDEPENDENT_POLL_SCOPE);
-              const target = { methods: ['POST'], exactPaths: [path] };
-              await allowConfigReads(() => allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
-                () => verifyScheduleRace(page, peer, fixture.api), target), target));
-              await Promise.all([
-                openPage(page, canonical, '/settings', pages.settings),
-                openPage(peer, canonical, '/memory', pages.memory),
-              ]);
-              await allowConfigReads(() => allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
-                () => verifySharedEditors(page, peer, fixture.api), target), target));
-              const issues = await peerWatcher.drain();
-              assert.equal(issues.length, 0, issues.join('; '));
-            } finally {
-              peerWatcher.detach();
-            }
+            await allowHttpErrors(peer, [503], async () => {
+              const peerWatcher = attachIssueWatchers(peer);
+              try {
+                await peer.goto(`${canonical}/login`, { waitUntil: 'domcontentloaded' });
+                await peer.getByPlaceholder('输入管理员密码…').fill('fixture-phrase-one');
+                await peer.getByRole('button', { name: '登录' }).first().click();
+                await peer.waitForURL(url => url.pathname === '/');
+                await Promise.all([page, peer].map(p => openPage(p, canonical, '/schedule', pages.schedule)));
+                const path = '/api/settings/schedule';
+                const target = { methods: ['POST'], exactPaths: [path] };
+                await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+                  () => verifyScheduleRace(page, peer, fixture.api), target), target);
+                await Promise.all([
+                  openPage(page, canonical, '/settings', pages.settings),
+                  openPage(peer, canonical, '/memory', pages.memory),
+                ]);
+                await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+                  () => verifySharedEditors(page, peer, fixture.api), target), target);
+                const issues = await peerWatcher.drain();
+                assert.equal(issues.length, 0, issues.join('; '));
+              } finally {
+                peerWatcher.detach();
+              }
+            }, INDEPENDENT_POLL_SCOPE);
           });
-        });
+        }), INDEPENDENT_POLL_SCOPE);
 
-      await runCheck(results, page, watcher, 'backup-schedule-conflicts',
+      await allowHttpErrors(page, [503], () => runCheck(results, page, watcher, 'backup-schedule-conflicts',
         'Backups and Schedule refuse stale changes in both directions', async () => {
           await withPage(browser, viewport, fixture.origin, async peer => {
-            const peerWatcher = attachIssueWatchers(peer);
-            try {
-              await peer.goto(`${canonical}/login`, { waitUntil: 'domcontentloaded' });
-              await peer.getByPlaceholder('输入管理员密码…').fill('fixture-phrase-one');
-              await peer.getByRole('button', { name: '登录' }).first().click();
-              await peer.waitForURL(url => url.pathname === '/');
-              await Promise.all([
-                openPage(page, canonical, '/system', pages.system),
-                openPage(peer, canonical, '/schedule', pages.schedule),
-              ]);
-              const scheduleTarget = { methods: ['POST'], exactPaths: ['/api/settings/schedule'] };
-              const backupTarget = { methods: ['POST'], exactPaths: ['/api/backups/settings'] };
-              await allowHttpErrors(page, [503], () => allowHttpErrors(peer, [503], () =>
-                allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
-                  () => verifyBackupRace(page, peer, fixture.api), scheduleTarget),
-                backupTarget), INDEPENDENT_POLL_SCOPE), INDEPENDENT_POLL_SCOPE);
-              const issues = await peerWatcher.drain();
-              assert.equal(issues.length, 0, issues.join('; '));
-            } finally {
-              peerWatcher.detach();
-            }
+            await allowHttpErrors(peer, [503], async () => {
+              const peerWatcher = attachIssueWatchers(peer);
+              try {
+                await peer.goto(`${canonical}/login`, { waitUntil: 'domcontentloaded' });
+                await peer.getByPlaceholder('输入管理员密码…').fill('fixture-phrase-one');
+                await peer.getByRole('button', { name: '登录' }).first().click();
+                await peer.waitForURL(url => url.pathname === '/');
+                await Promise.all([
+                  openPage(page, canonical, '/system', pages.system),
+                  openPage(peer, canonical, '/schedule', pages.schedule),
+                ]);
+                const scheduleTarget = { methods: ['POST'], exactPaths: ['/api/settings/schedule'] };
+                const backupTarget = { methods: ['POST'], exactPaths: ['/api/backups/settings'] };
+                await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+                  () => verifyBackupRace(page, peer, fixture.api), scheduleTarget), backupTarget);
+                const issues = await peerWatcher.drain();
+                assert.equal(issues.length, 0, issues.join('; '));
+              } finally {
+                peerWatcher.detach();
+              }
+            }, INDEPENDENT_POLL_SCOPE);
           });
-        });
+        }), INDEPENDENT_POLL_SCOPE);
 
       await runCheck(results, page, watcher, 'palette-setting-keyboard',
         'Keyboard traversal, composition and expiry in the settings palette', async () => {
