@@ -9,20 +9,24 @@ use sha2::{Digest, Sha256};
 pub(crate) const MAX_PACKET_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_POLICY_CHECKS: usize = 2;
 // Candidate admission tries one permit after releasing the store connection, never
-// waits for it, and transfers it to the policy worker. A scenario can already hold
-// CASE_SLOTS. The permit precedes the worker's social gate, settings and memory
-// reads and is released when that worker exits, even if its caller timed out.
-static ORDINARY_CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_POLICY_CHECKS);
-static SCENARIO_CHECKS: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(MAX_POLICY_CHECKS);
+// waits for it (including under CASE_SLOTS), and transfers it without retaining
+// ScenarioContext on that worker. Each live scenario owns its own bounded pool
+// so lingering synthetic workers cannot cross scenarios or consume live slots.
+// The permit precedes the worker's social gate, settings and memory reads and is
+// released when that worker exits, even if its caller timed out.
+static ORDINARY_CHECKS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_POLICY_CHECKS)));
 const VALID_FOR_MS: i64 = 24 * 60 * 60 * 1000;
 
-fn policy_checks(context: &RuntimeContext) -> &'static tokio::sync::Semaphore {
-    if context.scenario.is_some() {
-        &SCENARIO_CHECKS
-    } else {
-        &ORDINARY_CHECKS
-    }
+fn try_acquire_policy_check(context: &RuntimeContext) -> Result<tokio::sync::OwnedSemaphorePermit, &'static str> {
+    let checks = match &context.scenario {
+        Some(binding) => binding.upgrade().ok_or("unavailable")?.policy_checks.clone(),
+        None => ORDINARY_CHECKS.clone(),
+    };
+    checks.try_acquire_owned().map_err(|err| match err {
+        tokio::sync::TryAcquireError::Closed => "unavailable",
+        tokio::sync::TryAcquireError::NoPermits => "busy",
+    })
 }
 
 #[cfg(test)]
@@ -640,11 +644,14 @@ impl Store {
         }
         // Optional policy reads can retry a settings WAL transition for many
         // seconds. Bound both their time on this path and the number left in
-        // flight. Keep synthetic evaluation scenarios on a separate bounded
-        // pool so prior ordinary work cannot starve them or consume live slots.
-        // No gate is held while reading settings or waiting on the worker.
-        let Ok(permit) = policy_checks(&self.context).try_acquire() else {
-            return Ok(Skip("busy"));
+        // flight. Each live synthetic evaluation scenario uses its own bounded
+        // pool, failing closed if expired, so neither prior ordinary work nor
+        // lingering synthetic workers from other scenarios can starve it or
+        // consume live slots. No gate is held while reading settings or waiting
+        // on the worker.
+        let permit = match try_acquire_policy_check(&self.context) {
+            Ok(permit) => permit,
+            Err(status) => return Ok(Skip(status)),
         };
         let context = self.context.clone();
         let key = key.clone();
