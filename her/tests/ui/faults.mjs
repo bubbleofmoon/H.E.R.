@@ -18,6 +18,10 @@ const LIVE_POLL_PATHS = new Set([
   '/api/qq/login',
   '/api/releases',
 ]);
+export const INDEPENDENT_POLL_SCOPE = Object.freeze({
+  methods: Object.freeze(['GET']),
+  exactPaths: Object.freeze(['/api/qq/login', '/api/releases']),
+});
 
 function deferred() {
   let resolve;
@@ -94,6 +98,7 @@ function errorMessage(error) {
 }
 
 async function runCheck(results, page, watcher, id, label, fn) {
+  if (page.__herFaultOnlyIds && !page.__herFaultOnlyIds.has(id)) return;
   await watcher.reset();
   try {
     await fn();
@@ -343,7 +348,9 @@ export async function verifyModeTwoBrowsers(page, peer, fixture, allowHttpErrors
     await saveBar.waitFor({ state: 'visible' });
     await allowHttpErrors(page, [409], async () => {
       await saveBar.getByRole('button', { name: '保存', exact: true }).click();
-      await page.getByText(/模式或预设已在别处变更/).waitFor({ state: 'visible' });
+      await page.getByText('模式或预设已在别处变更。请核对已保存的值，放弃旧草稿后重新编辑。', {
+        exact: true,
+      }).waitFor({ state: 'visible' });
     }, '/api/mode');
     assert.equal(await settingsValue('reply.wakeQuietMs'), 3001, 'the independent setting outcome was lost');
     assert.deepEqual(await actual(), { mode: 'chatonly', closedAgentPreset: 'alpha' });
@@ -435,6 +442,23 @@ export async function verifyRetiredModeRepair(page, fixture, canonical, openPage
   }
 }
 
+async function setupAuth(browser, viewport, fixture, canonical, withPage, CONSOLE_TOKEN) {
+  let authState;
+  await withPage(browser, viewport, fixture.origin, async (page, context) => {
+    await page.goto(`${canonical}/setup`, { waitUntil: 'domcontentloaded' });
+    await page.locator('#setup-console-token').fill(CONSOLE_TOKEN);
+    await page.locator('#setup-password').fill('fixture-phrase-one');
+    await page.locator('#setup-password-confirm').fill('fixture-phrase-one');
+    await Promise.all([
+      page.waitForResponse(res => new URL(res.url()).pathname === '/api/auth/first-run' && res.status() === 200),
+      page.getByRole('button', { name: '完成设置并进入控制台' }).click(),
+    ]);
+    await page.waitForURL(url => url.pathname === '/');
+    authState = await context.storageState();
+  }, { theme: 'light' });
+  return authState;
+}
+
 export async function runFaultSuite({
   browser,
   viewport,
@@ -448,25 +472,15 @@ export async function runFaultSuite({
   openPage,
   pages,
   CONSOLE_TOKEN,
+  withFreshFixture,
+  only = null,
 }) {
   const results = [];
-  let authState;
-
-  await withPage(browser, viewport, fixture.origin, async (page, context) => {
-    await page.goto(`${canonical}/setup`, { waitUntil: 'domcontentloaded' });
-    await page.locator('#setup-console-token').fill(CONSOLE_TOKEN);
-    await page.locator('#setup-password').fill('fixture-phrase-one');
-    await page.locator('#setup-password-confirm').fill('fixture-phrase-one');
-    await Promise.all([
-      page.waitForResponse(res => new URL(res.url()).pathname === '/api/auth/first-run' && res.status() === 200),
-      page.getByRole('button', { name: '完成设置并进入控制台' }).click(),
-    ]);
-    await page.waitForURL(url => url.pathname === '/');
-    authState = await context.storageState();
-  }, { theme: 'light' });
+  const authState = await setupAuth(browser, viewport, fixture, canonical, withPage, CONSOLE_TOKEN);
 
   await withPage(browser, viewport, fixture.origin, async page => {
     const watcher = attachIssueWatchers(page);
+    page.__herFaultOnlyIds = only ? new Set(only) : null;
     try {
       await openPage(page, canonical, '/', pages.overview);
 
@@ -1157,56 +1171,6 @@ export async function runFaultSuite({
           await allowHttpErrors(page, [409], () => verifySchedule(page, fixture.api), '/api/settings/schedule');
         });
 
-      await runCheck(results, page, watcher, 'schedule-two-browsers',
-        'Review competing Schedule, Settings, Memory and drawer drafts in two browsers', async () => {
-          await withPage(browser, viewport, fixture.origin, async peer => {
-            const peerWatcher = attachIssueWatchers(peer);
-            try {
-              await peer.goto(`${canonical}/login`, { waitUntil: 'domcontentloaded' });
-              await peer.getByPlaceholder('输入管理员密码…').fill('fixture-phrase-one');
-              await peer.getByRole('button', { name: '登录' }).first().click();
-              await peer.waitForURL(url => url.pathname === '/');
-              await Promise.all([page, peer].map(p => openPage(p, canonical, '/schedule', pages.schedule)));
-              const path = '/api/settings/schedule';
-              await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
-                () => verifyScheduleRace(page, peer, fixture.api), path), path);
-              await Promise.all([
-                openPage(page, canonical, '/settings', pages.settings),
-                openPage(peer, canonical, '/memory', pages.memory),
-              ]);
-              await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
-                () => verifySharedEditors(page, peer, fixture.api), path), path);
-              const issues = await peerWatcher.drain();
-              assert.equal(issues.length, 0, issues.join('; '));
-            } finally {
-              peerWatcher.detach();
-            }
-          });
-        });
-
-      await runCheck(results, page, watcher, 'backup-schedule-conflicts',
-        'Backups and Schedule refuse stale changes in both directions', async () => {
-          await withPage(browser, viewport, fixture.origin, async peer => {
-            const peerWatcher = attachIssueWatchers(peer);
-            try {
-              await peer.goto(`${canonical}/login`, { waitUntil: 'domcontentloaded' });
-              await peer.getByPlaceholder('输入管理员密码…').fill('fixture-phrase-one');
-              await peer.getByRole('button', { name: '登录' }).first().click();
-              await peer.waitForURL(url => url.pathname === '/');
-              await Promise.all([
-                openPage(page, canonical, '/system', pages.system),
-                openPage(peer, canonical, '/schedule', pages.schedule),
-              ]);
-              await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
-                () => verifyBackupRace(page, peer, fixture.api), '/api/settings/schedule'), '/api/backups/settings');
-              const issues = await peerWatcher.drain();
-              assert.equal(issues.length, 0, issues.join('; '));
-            } finally {
-              peerWatcher.detach();
-            }
-          });
-        });
-
       await runCheck(results, page, watcher, 'palette-setting-keyboard',
         'Keyboard traversal, composition and expiry in the settings palette', async () => {
           await openPage(page, canonical, '/settings', pages.settings);
@@ -1283,6 +1247,7 @@ export async function runFaultSuite({
           }
         });
     } finally {
+      page.__herFaultOnlyIds = null;
       watcher.detach();
     }
   }, { theme: 'light', storageState: authState });
@@ -1309,6 +1274,7 @@ export async function runFaultSuite({
     const darkPage = await darkContext.newPage();
     darkPage.setDefaultTimeout(8000);
     darkPage.setDefaultNavigationTimeout(8000);
+    darkPage.__herFaultOnlyIds = only ? new Set(only) : null;
     const watcher = attachIssueWatchers(darkPage);
     try {
       await runCheck(results, darkPage, watcher, 'os-theme-init',
@@ -1338,6 +1304,71 @@ export async function runFaultSuite({
   } finally {
     await darkContext.close();
   }
+
+  const runIsolated = async (id, label, pageRoute, peerRoute, execute) => {
+    if (only && !new Set(only).has(id)) return;
+    try {
+      if (!withFreshFixture) throw new Error('fresh fixture factory is unavailable');
+      await withFreshFixture(async (fresh) => {
+        const freshUrl = new URL(fresh.origin);
+        freshUrl.hostname = 'her.localhost';
+        const freshCanonical = freshUrl.origin;
+        const freshAuth = await setupAuth(
+          browser, viewport, fresh, freshCanonical, withPage, CONSOLE_TOKEN,
+        );
+        const withObservedPage = (fn) => withPage(browser, viewport, fresh.origin, async target => {
+          const targetWatcher = attachIssueWatchers(target);
+          try {
+            await allowHttpErrors(target, [503], async () => {
+              await fn(target);
+              const issues = await targetWatcher.drain();
+              assert.equal(issues.length, 0, issues.join('; '));
+            }, INDEPENDENT_POLL_SCOPE);
+          } finally {
+            targetWatcher.detach();
+          }
+        }, { theme: 'light', storageState: freshAuth });
+
+        await withObservedPage(async page => {
+          await openPage(page, freshCanonical, pageRoute.route, pageRoute);
+          await withObservedPage(async peer => {
+            await openPage(peer, freshCanonical, peerRoute.route, peerRoute);
+            await execute(page, peer, fresh, freshCanonical);
+          });
+        });
+      });
+      results.push({ id, label, status: 'pass' });
+    } catch (error) {
+      results.push({ id, label, status: 'fail', detail: errorMessage(error) });
+    }
+  };
+
+  const scheduleTarget = { methods: ['POST'], exactPaths: ['/api/settings/schedule'] };
+  const backupTarget = { methods: ['POST'], exactPaths: ['/api/backups/settings'] };
+
+  await runIsolated('schedule-two-browsers',
+    'Review competing Schedule, Settings, Memory and drawer drafts in two browsers',
+    pages.schedule,
+    pages.schedule,
+    async (page, peer, fresh, freshCanonical) => {
+      await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+        () => verifyScheduleRace(page, peer, fresh.api), scheduleTarget), scheduleTarget);
+      await Promise.all([
+        openPage(page, freshCanonical, '/settings', pages.settings),
+        openPage(peer, freshCanonical, '/memory', pages.memory),
+      ]);
+      await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+        () => verifySharedEditors(page, peer, fresh.api), scheduleTarget), scheduleTarget);
+    });
+
+  await runIsolated('backup-schedule-conflicts',
+    'Backups and Schedule refuse stale changes in both directions',
+    pages.system,
+    pages.schedule,
+    async (page, peer, fresh) => {
+      await allowHttpErrors(page, [409], () => allowHttpErrors(peer, [409],
+        () => verifyBackupRace(page, peer, fresh.api), scheduleTarget), backupTarget);
+    });
 
   return results;
 }

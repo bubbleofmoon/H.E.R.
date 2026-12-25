@@ -5,6 +5,7 @@ import path from 'node:path';
 import { developmentRoot } from '../../../scripts/fixture-paths.mjs';
 import { validateCatalogue } from './catalogue.mjs';
 import { runFaultSuite, verifySharedStatus } from './faults.mjs';
+import { attachIssueWatchers as attachSharedIssueWatchers } from './issueWatchers.mjs';
 import { verifyPalette } from './palette.mjs';
 import { verifyBehaviorLinks, verifyRetainedList } from './inspection.mjs';
 import { CONSOLE_TOKEN, withFixture } from './fixture.mjs';
@@ -25,10 +26,11 @@ assert(HER_TEST_CLI && path.isAbsolute(HER_TEST_CLI), 'Set HER_TEST_CLI to the a
 assert(HER_UI_OUTPUT && path.isAbsolute(HER_UI_OUTPUT), 'Set HER_UI_OUTPUT to an absolute artifact parent directory');
 assert(/^[a-f0-9]{40}$/.test(HER_UI_COMMIT ?? ''), 'Set HER_UI_COMMIT to the full source commit SHA');
 assert(['linux', 'win32'].includes(process.platform), 'The hosted matrix supports Linux and Windows');
-assert(browserOption === '' || browserOption === 'webview-status',
-  `Unsupported HER_UI_BROWSER value: ${browserOption} (expected unset or webview-status)`);
+assert(['', 'webview-status', 'chromium'].includes(browserOption),
+  `Unsupported HER_UI_BROWSER value: ${browserOption} (expected unset, chromium or webview-status)`);
 
 const isWindows = process.platform === 'win32';
+const useWebView = isWindows && browserOption !== 'chromium';
 const isWebViewStatus = browserOption === 'webview-status';
 if (isWebViewStatus) {
   assert(isWindows, 'HER_UI_BROWSER=webview-status is only supported on Windows');
@@ -51,7 +53,7 @@ if (isWebViewStatus) {
 
 const PRIMARY_VIEWPORT = { width: 1100, height: 760 };
 const NARROW_VIEWPORT = { width: 900, height: 800 };
-const LINUX_MATRIX = [
+const CHROMIUM_MATRIX = [
   { viewport: PRIMARY_VIEWPORT, theme: 'light', includeCaptures: true },
   { viewport: NARROW_VIEWPORT, theme: 'dark', includeCaptures: false },
 ];
@@ -73,7 +75,7 @@ const WEBVIEW_ROUTES = [
 
 const viewportSize = ({ width, height }) => `${width}x${height}`;
 const platform = isWindows ? 'windows' : 'linux';
-const directory = path.join(HER_UI_OUTPUT, `console-ui-${HER_UI_COMMIT}-${platform}${isWebViewStatus ? '-webview-status' : ''}`);
+const directory = path.join(HER_UI_OUTPUT, `console-ui-${HER_UI_COMMIT}-${platform}${isWindows && browserOption ? '-' + browserOption : ''}`);
 developmentRoot(HER_UI_OUTPUT, HER_TEST_CLI);
 developmentRoot(directory, HER_TEST_CLI);
 await fs.mkdir(HER_UI_OUTPUT, { recursive: true });
@@ -114,65 +116,7 @@ async function restrictToConsole(context, origin) {
   await context.routeWebSocket('**/*', socket => socket.close());
 }
 
-function attachIssueWatchers(page) {
-  const issues = [];
-  const allowedConsoleStatuses = new Set();
-  const isAllowedHttp = (status, pathname) => {
-    const allowed = page.__herAllowedHttpErrors;
-    if (!allowed?.statuses?.has(status)) return false;
-    return !allowed.pathPrefix || pathname.startsWith(allowed.pathPrefix);
-  };
-  const onResponse = res => {
-    const status = res.status();
-    if (status < 400) return;
-    let pathname = '';
-    try {
-      pathname = new URL(res.url()).pathname;
-    } catch {
-      pathname = res.url();
-    }
-    if (isAllowedHttp(status, pathname)) {
-      allowedConsoleStatuses.add(status);
-      return;
-    }
-    issues.push(`http ${status}: ${res.request().method()} ${pathname}`);
-  };
-  const onPageError = err => issues.push(`pageerror: ${fixtureMessage(err)}`);
-  const onConsole = msg => {
-    if (msg.type() !== 'error') return;
-    const text = msg.text();
-    if (page.__herAllowNetworkAborts && text === 'Failed to load resource: net::ERR_FAILED') return;
-    const m = text.match(/status of (\d{3})\b/);
-    if (m && allowedConsoleStatuses.has(Number(m[1]))) return;
-    issues.push(`console.error: ${text}`);
-  };
-  page.on('response', onResponse);
-  page.on('pageerror', onPageError);
-  page.on('console', onConsole);
-  return {
-    reset: async () => {
-      // Retain any delayed issues/CSP events emitted between checks so drain() cannot miss them.
-      allowedConsoleStatuses.clear();
-    },
-    drain: async () => {
-      const csp = await page.evaluate(() => {
-        const list = window.__herCspViolations ?? [];
-        window.__herCspViolations = [];
-        return list;
-      }).catch(() => []);
-      const startup = page.__herStartupIssues?.splice(0) ?? [];
-      const out = [...startup, ...issues, ...csp.map(v => `csp: ${v}`)];
-      issues.length = 0;
-      allowedConsoleStatuses.clear();
-      return out;
-    },
-    detach: () => {
-      page.off('response', onResponse);
-      page.off('pageerror', onPageError);
-      page.off('console', onConsole);
-    },
-  };
-}
+const attachIssueWatchers = page => attachSharedIssueWatchers(page, fixtureMessage);
 
 async function assertNoOverflow(page, label) {
   const metrics = await page.evaluate(() => {
@@ -432,7 +376,7 @@ async function runWalk(page, group, fixture, browser, size, sharedState, existin
   }
 }
 
-async function runLinuxViewport(browser, { viewport, theme, includeCaptures }) {
+async function runChromiumViewport(browser, { viewport, theme, includeCaptures }) {
   const size = viewportSize(viewport);
   // Fixture A: captures + 11 independent functional groups (may mutate social-v2 tokens via v2-reset).
   await withFixture(HER_TEST_CLI, async fixture => {
@@ -590,7 +534,7 @@ async function runWebViewSchedule(page, fixture, token) {
   }
 }
 
-if (isWindows && isWebViewStatus) {
+if (isWebViewStatus) {
   const browser = 'WebView2';
   const faultId = 'shared-status-webview';
   const faultLabel = 'Initial loading, unavailable, stale and recovered status via WebView2 keyboard refresh and response ordering';
@@ -614,7 +558,7 @@ if (isWindows && isWebViewStatus) {
       detail: fixtureMessage(error),
     });
   }
-} else if (isWindows) {
+} else if (useWebView) {
   const browser = 'WebView2';
   let nativeSize;
   try {
@@ -698,10 +642,10 @@ if (isWindows && isWebViewStatus) {
   try {
     browser = await chromium.launch();
     report.browsers.chromium = browser.version();
-    for (const runSpec of LINUX_MATRIX) {
+    for (const runSpec of CHROMIUM_MATRIX) {
       const size = viewportSize(runSpec.viewport);
       try {
-        await runLinuxViewport(browser, runSpec);
+        await runChromiumViewport(browser, runSpec);
       } catch (error) {
         const detail = `Fixture: ${fixtureMessage(error)}`;
         blocked.set(`chromium/${size}`, detail);
@@ -724,6 +668,7 @@ if (isWindows && isWebViewStatus) {
           openPage,
           pages,
           CONSOLE_TOKEN,
+          withFreshFixture: action => withFixture(HER_TEST_CLI, action),
         });
         report.faults.push(...faultResults);
       });
@@ -748,13 +693,13 @@ if (isWindows && isWebViewStatus) {
 
 const functionCount = Object.keys(catalogue.functions).length;
 for (const [id, placement] of Object.entries(catalogue.functions)) {
-  if (isWindows) {
+  if (useWebView) {
     report.functions.push({
-      id, ...placement, status: 'skipped', detail: `${functionCount}-function walk runs on Linux Chromium.`, checks: [],
+      id, ...placement, status: 'skipped', detail: `${functionCount}-function walk does not run in the WebView2 subset.`, checks: [],
     });
     continue;
   }
-  const results = placement.sources.flatMap(source => LINUX_MATRIX.map(({ viewport }) => {
+  const results = placement.sources.flatMap(source => CHROMIUM_MATRIX.map(({ viewport }) => {
     const size = viewportSize(viewport);
     const result = checks.get(`chromium/${size}/${source}`)
       ?? { source, browser: 'chromium', size, status: 'fail',
