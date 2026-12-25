@@ -9,11 +9,27 @@ export function normalizeHttpAllowanceRule(expectedStatuses, scope = null) {
   if (Array.isArray(scope)) {
     return { statuses, methods: null, exactPaths: new Set(scope), pathPrefixes: null };
   }
+  if (!scope || typeof scope !== 'object') throw new TypeError('invalid HTTP allowance scope');
+  const allowed = new Set(['methods', 'exactPaths', 'pathPrefixes']);
+  if (Object.keys(scope).length === 0 || Object.keys(scope).some(key => !allowed.has(key))) {
+    throw new TypeError('invalid HTTP allowance scope');
+  }
+  const list = (key) => {
+    const value = scope[key];
+    if (value == null) return null;
+    if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !item)) {
+      throw new TypeError(`invalid HTTP allowance ${key}`);
+    }
+    return value;
+  };
+  const methods = list('methods');
+  const exactPaths = list('exactPaths');
+  const pathPrefixes = list('pathPrefixes');
   return {
     statuses,
-    methods: scope.methods == null ? null : new Set(scope.methods),
-    exactPaths: scope.exactPaths == null ? null : new Set(scope.exactPaths),
-    pathPrefixes: scope.pathPrefixes == null ? null : [...scope.pathPrefixes],
+    methods: methods == null ? null : new Set(methods),
+    exactPaths: exactPaths == null ? null : new Set(exactPaths),
+    pathPrefixes: pathPrefixes == null ? null : [...pathPrefixes],
   };
 }
 

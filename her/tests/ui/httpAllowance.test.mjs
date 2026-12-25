@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { httpAllowanceMatches, normalizeHttpAllowanceRule } from './httpAllowance.mjs';
+import { INDEPENDENT_POLL_SCOPE } from './faults.mjs';
 
 const poll = { methods: ['GET'], exactPaths: ['/api/status', '/api/settings', '/api/releases'] };
 const rules = [
@@ -27,11 +28,14 @@ const mutablePaths = ['/api/status'];
 const copied = normalizeHttpAllowanceRule([503], { methods: ['GET'], exactPaths: mutablePaths });
 mutablePaths.push('/api/settings/schedule');
 assert.equal(httpAllowanceMatches([copied], 503, '/api/settings/schedule', 'GET'), false);
+assert.throws(() => normalizeHttpAllowanceRule([503], { pathPrefix: '/api/' }), /invalid HTTP allowance scope/);
+assert.throws(() => normalizeHttpAllowanceRule([503], {}), /invalid HTTP allowance scope/);
 
-const backgroundReads = [normalizeHttpAllowanceRule([503], {
-  methods: ['GET'], pathPrefixes: ['/api/'],
-})];
+const backgroundReads = [normalizeHttpAllowanceRule([503], INDEPENDENT_POLL_SCOPE)];
 assert.equal(httpAllowanceMatches(backgroundReads, 503, '/api/dependencies', 'GET'), true);
+assert.equal(httpAllowanceMatches(backgroundReads, 503, '/api/schedule', 'GET'), false);
+assert.equal(httpAllowanceMatches(backgroundReads, 503, '/api/settings', 'GET'), false);
+assert.equal(httpAllowanceMatches(backgroundReads, 503, '/api/backups/settings', 'GET'), false);
 assert.equal(httpAllowanceMatches(backgroundReads, 503, '/api/socialV2/activity', 'POST'), false);
 assert.equal(httpAllowanceMatches(backgroundReads, 503, '/api/releases/approve', 'POST'), false);
 assert.equal(httpAllowanceMatches(backgroundReads, 503, '/api/backups/settings', 'POST'), false);

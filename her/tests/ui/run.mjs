@@ -100,7 +100,7 @@ async function restrictToConsole(context, origin) {
 
 function attachIssueWatchers(page) {
   const issues = [];
-  const allowedConsoleStatuses = new Set();
+  const allowedResponses = [];
   const isAllowedHttp = (status, pathname, method) => {
     const rules = Array.isArray(page.__herAllowedHttpErrors) ? page.__herAllowedHttpErrors : [];
     return httpAllowanceMatches(rules, status, pathname, method);
@@ -115,7 +115,7 @@ function attachIssueWatchers(page) {
       pathname = res.url();
     }
     if (isAllowedHttp(status, pathname, res.request().method())) {
-      allowedConsoleStatuses.add(status);
+      allowedResponses.push({ status, pathname });
       return;
     }
     issues.push(`http ${status}: ${res.request().method()} ${pathname}`);
@@ -125,8 +125,13 @@ function attachIssueWatchers(page) {
     if (msg.type() !== 'error') return;
     const text = msg.text();
     if (page.__herAllowNetworkAborts && text === 'Failed to load resource: net::ERR_FAILED') return;
-    const m = text.match(/status of (\d{3})\b/);
-    if (m && allowedConsoleStatuses.has(Number(m[1]))) return;
+    const m = text.match(/^Failed to load resource: the server responded with a status of (\d{3})\b/);
+    if (m) {
+      let pathname = '';
+      try { pathname = new URL(msg.location().url).pathname; } catch { pathname = ''; }
+      if (allowedResponses.some(item => item.status === Number(m[1])
+        && (!pathname || item.pathname === pathname))) return;
+    }
     issues.push(`console.error: ${text}`);
   };
   page.on('response', onResponse);
@@ -135,7 +140,7 @@ function attachIssueWatchers(page) {
   return {
     reset: async () => {
       // Retain any delayed issues/CSP events emitted between checks so drain() cannot miss them.
-      allowedConsoleStatuses.clear();
+      allowedResponses.length = 0;
     },
     drain: async () => {
       const csp = await page.evaluate(() => {
@@ -146,7 +151,7 @@ function attachIssueWatchers(page) {
       const startup = page.__herStartupIssues?.splice(0) ?? [];
       const out = [...startup, ...issues, ...csp.map(v => `csp: ${v}`)];
       issues.length = 0;
-      allowedConsoleStatuses.clear();
+      allowedResponses.length = 0;
       return out;
     },
     detach: () => {
@@ -683,6 +688,7 @@ if (isWindows) {
           openPage,
           pages,
           CONSOLE_TOKEN,
+          withFreshFixture: action => withFixture(HER_TEST_CLI, action),
         });
         report.faults.push(...faultResults);
       });

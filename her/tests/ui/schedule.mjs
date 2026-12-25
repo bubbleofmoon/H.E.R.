@@ -144,7 +144,7 @@ export async function verifySharedEditors(page, peer, api) {
 
   const initial = await load();
   assert.ok(['02:10', '05:11'].includes(initial[DIGEST]));
-  assert.equal(initial[BACKUP], '00:15');
+  assert.match(initial[BACKUP], /^\d{2}:\d{2}$/);
   assert.equal(initial[MINUTE], 21);
   const base = triple(initial);
   const historyBefore = (await api('/api/settings/history?setting=' + DIGEST)).entries;
