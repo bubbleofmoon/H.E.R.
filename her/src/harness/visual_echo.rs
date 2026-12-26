@@ -23,32 +23,57 @@ struct Index {
     _space: SemaphorePermit<'static>,
 }
 
-impl Retired {
-    pub(super) fn remember(&mut self, uri: &str, limit: usize) -> bool {
-        let Some((_, data)) = uri.split_once(',') else {
-            return false;
-        };
+struct Proof<'a> {
+    blocks: &'a [[u8; BLOCK]],
+    short: &'a [u8],
+}
+
+impl<'a> Proof<'a> {
+    fn new(uri: &'a str) -> Option<Self> {
+        let (_, data) = uri.split_once(',')?;
         let blocks = data.as_bytes().as_chunks::<BLOCK>().0;
         let short = if blocks.is_empty() {
             data.as_bytes()
         } else {
             &[]
         };
-        let bytes = blocks.len() * size_of::<u64>() + short.len() + size_of::<Index>();
-        if self.bytes + bytes > limit {
+        Some(Self { blocks, short })
+    }
+
+    fn bytes(&self) -> usize {
+        self.blocks.len() * size_of::<u64>() + self.short.len() + size_of::<Index>()
+    }
+}
+
+impl Retired {
+    pub(super) fn remaining(&self, limit: usize) -> usize {
+        limit - self.bytes
+    }
+
+    pub(super) fn cost(uri: &str) -> Option<usize> {
+        Some(Proof::new(uri)?.bytes())
+    }
+
+    pub(super) fn remember(&mut self, uri: &str, limit: usize) -> bool {
+        let Some(proof) = Proof::new(uri) else {
+            return false;
+        };
+        let bytes = proof.bytes();
+        if bytes > self.remaining(limit) {
             return false;
         }
         let Some(space) = crate::media::visual::reserve_encoded(bytes) else {
             return false;
         };
-        let mut blocks = blocks
+        let mut blocks = proof
+            .blocks
             .iter()
             .map(|v| self.hasher.hash_one(v))
             .collect::<Vec<_>>();
         blocks.sort_unstable();
         self.sources.push(Index {
             blocks: blocks.into_boxed_slice(),
-            short: short.into(),
+            short: proof.short.into(),
             _space: space,
         });
         self.bytes += bytes;
