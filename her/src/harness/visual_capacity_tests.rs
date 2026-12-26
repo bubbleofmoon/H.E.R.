@@ -937,6 +937,11 @@ async fn visual_capacity_counts_animated_pictures_as_videos_and_charges_raw_sour
 
 #[tokio::test(flavor = "current_thread")]
 async fn visual_read_keeps_group_ranking_and_follows_the_complete_tool_group() {
+    group_read(false).await;
+    group_read(true).await;
+}
+
+async fn group_read(during_admission: bool) {
     use crate::media::visual::{wake, Intake};
     use crate::turn_engine::{TurnControl, TurnEngine, TurnPayload};
     let mut rig = rig("visual-read", json!({"model":"qwen4-max"}), None).await;
@@ -999,36 +1004,112 @@ async fn visual_read_keeps_group_ranking_and_follows_the_complete_tool_group() {
             retries_remaining: Some(false),
         },
     });
+    let incoming = ctx.clone();
+    let cfg = rig.cfg.clone();
+    let arrival = move || {
+        let (admission, epoch) =
+            crate::social_state::capture_admission_with_epoch(&incoming, key, true).unwrap();
+        let intake = Intake::capture(&incoming, &cfg, key, "screen".into(), &admission.mode, true);
+        let event = crate::Event {
+            admission_key: Some("screen".into()),
+            message: json!([{"type":"image","data":{"file":"view.png"}},{"type":"image","data":{"file":"view.png"}}]),
+            ..Default::default()
+        };
+        let grant = wake::Grant::bind(&intake, &event, key, &admission, epoch).unwrap();
+        let row = json!({"userId":"41","sender":"Elm","text":"new picture","time":43,"isSelf":false,
+            "hasMedia":true,"media":[{"kind":"image","file":"view.png"},{"kind":"image","file":"view.png"}]});
+        let seq = crate::social_state::record_mimic_incoming_admitted(
+            &incoming,
+            &cfg,
+            &admission.mode,
+            Some(&admission),
+            key,
+            "screen",
+            row.clone(),
+            None,
+            |row, generation| control.wake_visuals.publish(grant, row, generation),
+        )
+        .unwrap();
+        assert_eq!(seq, Some(3));
+        crate::social_state::record_mimic_incoming_admitted(
+            &incoming,
+            &cfg,
+            &admission.mode,
+            Some(&admission),
+            key,
+            "screen",
+            row,
+            None,
+            |_, _| panic!("duplicate live receipt"),
+        )
+        .unwrap();
+        let (admission, epoch) =
+            crate::social_state::capture_admission_with_epoch(&incoming, key, true).unwrap();
+        let intake = Intake::capture(
+            &incoming,
+            &cfg,
+            key,
+            "private".into(),
+            &admission.mode,
+            true,
+        );
+        let event = crate::Event {
+            admission_key: Some("private".into()),
+            message: json!([{"type":"image","data":{"file":"hidden.png"}}]),
+            ..Default::default()
+        };
+        let grant = wake::Grant::bind(&intake, &event, key, &admission, epoch).unwrap();
+        let hidden = crate::social_state::token(&incoming, "private:8808")
+            .unwrap()
+            .unwrap();
+        let row = json!({"userId":"41","sender":"Elm","text":hidden,"time":44,"isSelf":false,
+            "hasMedia":true,"media":[{"kind":"image","file":"hidden.png"}]});
+        crate::social_state::record_mimic_incoming_admitted(
+            &incoming,
+            &cfg,
+            &admission.mode,
+            Some(&admission),
+            key,
+            "private",
+            row,
+            None,
+            |row, generation| control.wake_visuals.publish(grant, row, generation),
+        )
+        .unwrap();
+    };
+    let arrival = if during_admission {
+        AFTER_STORE_ADMIT.set(Some(Box::new(arrival)));
+        None
+    } else {
+        Some(arrival)
+    };
+    let (finish, done) = tokio::sync::watch::channel(false);
     let peer = async {
         let mut files = vec![];
         let (mut first, opening) = wake_model_request(&rig, &mut files).await;
         let body = opening.to_string();
         assert!(body.find("orchard 42").unwrap() < body.find("orchard 41").unwrap());
         assert!(!body.contains("image_url"));
-        let (admission, epoch) =
-            crate::social_state::capture_admission_with_epoch(ctx, key, true).unwrap();
-        let intake = Intake::capture(ctx, &rig.cfg, key, "screen".into(), &admission.mode, true);
-        let event = crate::Event {
-            admission_key: Some("screen".into()),
-            message: json!([{"type":"image","data":{"file":"view.png"}}]),
-            ..Default::default()
-        };
-        let grant = wake::Grant::bind(&intake, &event, key, &admission, epoch).unwrap();
-        let row = json!({"userId":"41","sender":"Elm","text":"new picture","time":43,"isSelf":false,
-            "hasMedia":true,"media":[{"kind":"image","file":"view.png"}]});
-        let seq = crate::social_state::record_reserved2_incoming(ctx, &rig.cfg, key, "screen", row)
-            .unwrap();
-        assert_eq!(seq, 3);
-        let mut inbox = wake::Inbox::default();
-        inbox.admit(
-            grant,
-            &ctx.read_social_state().unwrap()["conversations"][key],
-            "screen",
-            seq,
-            43,
-            &token,
-        );
-        control.receive_wake_visuals(inbox);
+        if let Some(arrival) = arrival {
+            arrival();
+        }
+        if during_admission {
+            let path = rig.root.clone();
+            BEFORE_MODEL_SUBMISSION.set(Some(Box::new(move || {
+                let context = RuntimeContext::from_root(&path).unwrap();
+                let cfg = context.load_config().unwrap();
+                crate::memory::open_store(&context, &cfg)
+                    .unwrap()
+                    .correct_card_line(
+                        "41",
+                        key,
+                        Some("orchard 41"),
+                        "updated orchard",
+                        Some("owner:console"),
+                    )
+                    .unwrap();
+            })));
+        }
         let read = json!({"key":key,"token":"","afterSeq":2});
         let lookup = json!({"key":key,"token":"","query":"weather"});
         let calls = json!([
@@ -1040,16 +1121,62 @@ async fn visual_read_keeps_group_ranking_and_follows_the_complete_tool_group() {
             stop("tool_calls"),
         ]);
         first.write_all(response.as_bytes()).await.unwrap();
-        let (mut next, request) = wake_model_request(&rig, &mut files).await;
-        next.write_all(text("[SILENT]").as_bytes()).await.unwrap();
+        let mut done = done;
+        let request = tokio::select! {
+            (mut next,request)=wake_model_request(&rig,&mut files)=>{
+                next.write_all(text("[SILENT]").as_bytes()).await.unwrap();
+                Some(request)
+            }
+            _=done.changed()=>None
+        };
         (request, files)
     };
-    let (out, (request, files)) =
-        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(turn, peer) })
-            .await
-            .unwrap();
-    assert!(out.is_completed(), "{out:?}");
+    let (out, (request, files)) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            async {
+                let outcome = turn.await;
+                finish.send_replace(true);
+                outcome
+            },
+            peer
+        )
+    })
+    .await
+    .unwrap();
     server.join().unwrap().unwrap();
+    assert_eq!(
+        files,
+        ["view.png"],
+        "missing same-turn source after a complete unread response"
+    );
+    let (events, more) = store::inspect_events(
+        ctx,
+        out.turn_id.as_deref().unwrap(),
+        key,
+        0,
+        &crate::pricing::resolve(None),
+    )
+    .unwrap();
+    assert!(!more);
+    assert!(!events.is_empty());
+    assert!(!json!(events).to_string().contains(&visual_png()));
+    if during_admission {
+        assert!(request.is_none(), "corrected card reached the provider");
+        assert!(
+            matches!(out.disposition,crate::turn_engine::TurnDisposition::Failed{
+            attribution:crate::turn_engine::FailureAttribution::BridgeFailure{message},..
+        } if message.contains(crate::briefing::WAKE_BRIEFING_CHANGED))
+        );
+        return;
+    }
+    assert!(out.is_completed(), "{out:?}");
+    let request = request.unwrap();
+    let start = events
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "model_attempt_started")
+        .unwrap();
+    assert_eq!(start["payload"]["requestBytes"], request.to_string().len());
     let body = request.to_string();
     assert!(body.find("orchard 42").unwrap() < body.find("orchard 41").unwrap());
     let messages = request["messages"].as_array().unwrap();
@@ -1065,17 +1192,14 @@ async fn visual_read_keeps_group_ranking_and_follows_the_complete_tool_group() {
         messages[read]
     );
     assert_eq!(messages[read + 1]["tool_call_id"], "lookup");
-    assert_eq!(
-        files,
-        ["view.png"],
-        "missing same-turn source after a complete unread response"
-    );
     assert_eq!(messages[read + 2]["role"], "user");
     let media = &messages[read + 2]["content"];
-    assert_eq!(media[0]["text"], "[seq=3 图片1]");
+    assert_eq!(media[0]["text"], "[seq=3 图片2]");
     assert_eq!(media[1]["image_url"]["url"], visual_png());
     assert!(!body.contains("view.png"));
-    assert!(!json!(visual_events(&rig))
-        .to_string()
-        .contains(&visual_png()));
+    assert!(!body.contains("seq=4 "));
+    assert!(media[2]["text"]
+        .as_str()
+        .unwrap()
+        .contains("seq=3 附件1重复"));
 }

@@ -942,6 +942,9 @@ fn call_tool_inner(name: &str, args: &Value, context: &RuntimeContext, filter_re
             let cfg = match config(context) { Ok(cfg) => cfg, Err(e) => return fail("等待失败：", e) };
             let mut call = with_token(ApiCall::post("/api/socialV2/wait", Value::Object(body)));
             call.long_poll = true;
+            if !filter_reads {
+                call.headers.push(("x-her-wait-sources".into(), "1".into()));
+            }
             call.timeout_ms = crate::social_state::wait_client_timeout_ms(&cfg, args);
             result(&api, call, "等待失败：")
         }
