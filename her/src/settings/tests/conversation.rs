@@ -1537,3 +1537,130 @@ fn automatic_visual_input_requires_a_known_policy_even_when_the_file_has_a_worki
     db.execute("UPDATE conversation_settings SET value='null' WHERE key=?1",[setting]).unwrap();
     assert_eq!(status(),"unavailable");
 }
+
+fn visual_fixture() -> (FixtureRoot, RuntimeContext) {
+    let (root, context) = settings_fixture("visual permissions");
+    std::fs::write(root.0.join("config/harness-api-key"), "local-fixture-credential").unwrap();
+    write_config(&root, |cfg| {
+        cfg["harness"] = json!({"routes":[{"id":"a","model":"qwen3.8-flash"}]});
+    });
+    (root, context)
+}
+
+fn visual_access(context: &RuntimeContext) -> crate::media::visual::wake::Access {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let (policy, access) = crate::settings::visual_input_for(context, OWNER_CHAT, end, true).unwrap();
+    assert!(matches!(policy, crate::settings::VisualPolicy::Enabled(_)));
+    access
+}
+
+#[test]
+fn automatic_visual_input_distinguishes_missing_wake_switches_from_malformed_ones() {
+    use crate::media::visual::wake::{Guard, INLINE, RECENT, UNREAD};
+    let (root, context) = visual_fixture();
+    let guard = Guard::new(visual_access(&context));
+    assert!(guard.allows(INLINE | UNREAD | RECENT));
+    for (social, expected) in [
+        (json!({"tools":{"getUnread":"false"}}), INLINE | RECENT),
+        (json!({"tools":{"getRecent":null}}), INLINE | UNREAD),
+        (json!({"tools":[]}), INLINE),
+        (json!({"context":{"inlineWakeMessages":1}}), UNREAD | RECENT),
+        (json!({"context":null}), UNREAD | RECENT),
+        (json!(false), 0),
+        (json!({"tools":{},"context":{}}), INLINE | UNREAD | RECENT),
+    ] {
+        write_config(&root, |cfg| cfg["socialV2"] = social.clone());
+        let access = visual_access(&context);
+        assert_eq!(Guard::new(access).mask() & (INLINE | UNREAD | RECENT), expected, "{social}");
+        guard.observe(access);
+    }
+    assert!(!guard.allows(UNREAD), "repair cannot renew a withdrawn read in this Wake");
+}
+
+#[test]
+fn automatic_visual_input_never_inherits_corrupt_wake_permissions_through_the_store() {
+    use crate::media::visual::wake::{sender, Guard, RECENT, UNREAD, WAIT};
+    let (root, context) = visual_fixture();
+    write_config(&root, |cfg| {
+        cfg["socialV2"] = json!({"tools":{"getUnread":null,"getImages":true}});
+    });
+    context.migrate_settings_from_config_json().unwrap();
+    let mut granted = Vec::new();
+    let allows_unread = || Guard::new(visual_access(&context)).allows(UNREAD);
+    if allows_unread() {
+        granted.push("migration");
+    }
+    assert!(crate::settings::tool_enabled(&context.load_config().unwrap(), "getUnread"));
+    write_config(&root, |cfg| cfg["socialV2"] = json!({"tools":null}));
+    if allows_unread() {
+        granted.push("null tools with stored sibling");
+    }
+    write_config(&root, |cfg| cfg["socialV2"] = json!({}));
+    let db = StoreProbe::at(&root.0);
+    let initial = Guard::new(visual_access(&context)).mask();
+    for (name, bit, invalid) in [
+        ("getUnread", UNREAD, "null"),
+        ("getRecent", RECENT, "42"),
+        ("waitMessages", WAIT, "invalid"),
+        ("sendMessage", sender("qq_send_message").unwrap(), "[]"),
+        ("sendBurst", sender("qq_send_burst").unwrap(), "null"),
+        ("sendGroup", sender("qq_send_group_message").unwrap(), "42"),
+        ("sendPrivate", sender("qq_send_private_message").unwrap(), "{}"),
+        ("reply", sender("qq_reply").unwrap(), "0"),
+    ] {
+        let key = format!("socialV2.tools.{name}");
+        crate::settings::apply(&context, &key, &json!(true), "owner", "console").unwrap();
+        let guard = Guard::new(visual_access(&context));
+        assert_eq!(guard.mask(), initial);
+        db.set_value(&key, invalid);
+        guard.observe(visual_access(&context));
+        db.set_value(&key, "true");
+        let repaired = visual_access(&context);
+        guard.observe(repaired);
+        assert_eq!(Guard::new(repaired).mask(), initial);
+        if guard.allows(bit) {
+            granted.push(name);
+        }
+        assert!(guard.allows(initial & !bit), "unrelated permissions changed for {name}");
+    }
+    assert!(granted.is_empty(), "corrupt settings granted visual reads: {granted:?}");
+}
+
+#[test]
+fn automatic_visual_input_requires_a_readable_primary_context_window() {
+    use crate::media::visual::Intake;
+    let (root, context) = visual_fixture();
+    let capture = || Intake::capture(
+        &context, &context.load_config().unwrap(), OWNER_CHAT, "receipt".into(),
+        &crate::social_state::ModeStamp::default(), true,
+    );
+    let status = || conversation_entry(&context, OWNER_CHAT).unwrap()["automaticVisualInputStatus"].clone();
+    let mut granted = Vec::new();
+    let mut check = |case| {
+        if !matches!(capture(), Intake::Restricted) || status() != "unavailable" {
+            granted.push(case);
+        }
+    };
+    for tokens in [json!({}), json!({"other":999}), json!({"a":32_000,"other":null})] {
+        write_config(&root, |cfg| cfg["harness"]["contextTokens"] = tokens);
+        assert!(matches!(capture(), Intake::Live { .. }));
+    }
+    for tokens in [Value::Null, json!([]), json!({"a":"32000"}), json!({"a":999})] {
+        write_config(&root, |cfg| cfg["harness"]["contextTokens"] = tokens);
+        check("file");
+    }
+    context.migrate_settings_from_config_json().unwrap();
+    check("migration");
+    let key = "harness.contextTokens";
+    crate::settings::apply(&context, key, &json!({"a":32_000}), "owner", "console").unwrap();
+    let Intake::Live { permission, .. } = capture() else { panic!("valid override") };
+    assert!(permission.input_capacity <= 32_000);
+    let db = StoreProbe::at(&root.0);
+    for bad in ["null", "invalid", r#"{"a":999}"#] {
+        db.set_value(key, bad);
+        check("store");
+    }
+    crate::settings::apply(&context, "harness.routes", &json!([{"id":"a","model":"other"}]), "owner", "console").unwrap();
+    assert!(matches!(capture(), Intake::Other), "unrelated model keeps its legacy path");
+    assert!(granted.is_empty(), "invalid visual window accepted: {granted:?}");
+}

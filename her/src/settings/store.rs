@@ -29,6 +29,7 @@ use super::{
 };
 use super::registry::{ALLOW_GROUPS, ALLOW_PRIVATE, ROLLOUT_GROUPS};
 use crate::guarded_fs::file_link_count;
+use crate::media::visual::wake::tool_index;
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 use rusqlite::config::DbConfig;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -1161,6 +1162,12 @@ pub(super) fn read_stored_values_checked_within(
     read_overlay(conn, deadline, false)
 }
 
+// Legacy seed and read rules can turn malformed switches on or drop a
+// route limit. Preserve the distinction between invalid and absent values.
+fn requires_visual_validation(key: &str) -> bool {
+    key == super::HARNESS_CONTEXT_TOKENS.key || tool_index(key).is_some()
+}
+
 fn read_overlay(
     conn: &Connection,
     deadline: Option<std::time::Instant>,
@@ -1181,6 +1188,9 @@ fn read_overlay(
         let Some(setting) = find(&key).filter(|setting| !setting.secret) else { continue };
         match serde_json::from_str::<Value>(&text).ok().and_then(|value| setting.storable(&value)) {
             Some(value) => values.push((setting, value)),
+            // Null is invalid for both kinds. Carry it only in the visual
+            // snapshot so the affected read or primary can decline the grant.
+            None if strict_visual && requires_visual_validation(setting.key) => values.push((setting, Value::Null)),
             None if setting.confirmed() || (strict_visual && matches!(
                 setting.key,
                 "harness.model" | "harness.routes" | "harness.firstRoute" | "harness.apiBaseUrl"
@@ -2640,8 +2650,8 @@ fn seed(
             || (setting.key.starts_with("allow.") && found.as_array().is_some_and(|items| {
                 !items.is_empty() && setting.read(document).as_array().is_some_and(Vec::is_empty)
             }));
-        let candidate = if own_write_only && setting.key != OWNER.key
-            && (!setting.access() || strict_list)
+        let candidate = if requires_visual_validation(setting.key)
+            || (own_write_only && setting.key != OWNER.key && (!setting.access() || strict_list))
         {
             // The legacy runtime compares IDs as strings. A lossy conversion such as
             // ["07001"] to [] would enable allowAllWhenEmpty.

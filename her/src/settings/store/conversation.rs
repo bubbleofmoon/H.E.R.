@@ -724,6 +724,14 @@ fn visual_policy(
         return Denied("ineligibleRoute");
     }
     let Some(credential) = service.harness_api_key() else { return Denied("unavailable") };
+    // The text budget drops invalid entries. Only a genuinely unlisted
+    // primary may inherit the default window for automatic attachments.
+    let window = crate::harness::budget::window(document, &primary.id);
+    if crate::settings::HARNESS_CONTEXT_TOKENS.found_in(document).is_some_and(|limits| {
+        !limits.is_object() || limits.get(&primary.id).is_some_and(|n| n.as_u64() != Some(window))
+    }) {
+        return Denied("unavailable");
+    }
     let explicit = |setting: &crate::settings::Setting| setting.found_in(document)
         .filter(|v| !v.is_null()).map(|_| setting.integer(document) as usize);
     VisualPolicy::Enabled(Box::new(VisualPermission {
@@ -735,9 +743,7 @@ fn visual_policy(
         credential: Sha256::digest(credential.as_bytes()).into(),
         bytes: explicit(&MEDIA_BYTES),
         pixels: MEDIA_PIXELS.integer(document) as u64,
-        input_capacity: crate::harness::budget::input_capacity(
-            crate::harness::budget::window(document, &primary.id), primary, primary.max_output_tokens,
-        ),
+        input_capacity: crate::harness::budget::input_capacity(window, primary, primary.max_output_tokens),
         count: explicit(&MEDIA_COUNT).unwrap_or(crate::media::visual::MAX_IMAGES + crate::media::visual::MAX_VIDEOS),
     }))
 }
@@ -783,7 +789,7 @@ pub(crate) fn visual_input_for(
                 [key], |row| row.get(0),
             ).map_err(InspectError::from_sqlite)?;
             if wake {
-                access = crate::media::visual::wake::Access::from_config(&document);
+                access = crate::media::visual::wake::Access::from_config(&raw, &document);
                 let mut query = tx.prepare(
                     "SELECT key,max(id) FROM settings_audit WHERE key GLOB 'socialV2.tools.*' GROUP BY key"
                 ).map_err(InspectError::from_sqlite)?;
@@ -794,7 +800,7 @@ pub(crate) fn visual_input_for(
                 }
             }
         } else if wake {
-            access = crate::media::visual::wake::Access::from_config(&document);
+            access = crate::media::visual::wake::Access::from_config(&raw, &document);
         }
         let enabled = scoped_switch_override(db, key, AUTOMATIC_VISUAL_INPUT.key)?.unwrap_or(true);
         let route = selected.unwrap_or_else(|| crate::settings::HARNESS_FIRST_ROUTE.read(&document));

@@ -273,15 +273,29 @@ pub(crate) struct Access {
     enabled: u16,
 }
 
+pub(crate) fn tool_index(key: &str) -> Option<usize> {
+    let name = key.strip_prefix("socialV2.tools.")?;
+    FLAGS.iter().position(|&flag| flag == name)
+}
+
 impl Access {
-    pub(crate) fn from_config(cfg: &Value) -> Self {
-        let mut enabled = if crate::config::social_v2(cfg).context.inline_wake_messages {
+    pub(crate) fn from_config(raw: &Value, cfg: &Value) -> Self {
+        // The ordinary overlay can replace a null parent when applying
+        // a sibling. Check parents on disk and switches after overrides.
+        let readable = |section: &str, name: &str| {
+            raw.get("socialV2").is_none_or(|social| {
+                social.is_object() && social.get(section).is_none_or(Value::is_object)
+            }) && cfg["socialV2"][section].get(name).is_none_or(Value::is_boolean)
+        };
+        let mut enabled = if readable("context", "inlineWakeMessages")
+            && crate::config::social_v2(cfg).context.inline_wake_messages
+        {
             INLINE
         } else {
             0
         };
         for (i, flag) in FLAGS.iter().enumerate() {
-            if crate::settings::tool_enabled(cfg, flag) {
+            if readable("tools", flag) && crate::settings::tool_enabled(cfg, flag) {
                 enabled |= 1 << i;
             }
         }
@@ -292,10 +306,7 @@ impl Access {
     }
 
     pub(crate) fn set_revision(&mut self, key: &str, revision: i64) {
-        if let Some(index) = FLAGS
-            .iter()
-            .position(|&flag| Some(flag) == key.strip_prefix("socialV2.tools."))
-        {
+        if let Some(index) = tool_index(key) {
             self.revisions[index] = revision;
         }
     }
@@ -331,7 +342,7 @@ impl Guard {
 
     pub(crate) fn restrict(&self, cfg: &Value) {
         self.enabled
-            .fetch_and(Access::from_config(cfg).enabled, Ordering::Relaxed);
+            .fetch_and(Access::from_config(cfg, cfg).enabled, Ordering::Relaxed);
     }
 
     pub(crate) fn mask(&self) -> u16 {
