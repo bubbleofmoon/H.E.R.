@@ -165,6 +165,7 @@ pub(crate) struct Channel(Arc<Mutex<Deliveries>>);
 
 pub(crate) struct Admission {
     pub channel: Channel,
+    pub opening: Inbox,
     pub permission: Arc<VisualPermission>,
     pub access: Access,
 }
@@ -176,6 +177,9 @@ impl Channel {
         key: &str,
         route: &crate::harness::ModelRoute,
     ) -> Option<Admission> {
+        // Only this admission can use opening receipts. A failed binding
+        // releases their space without disturbing arrivals on the channel.
+        let opening = std::mem::take(&mut self.0.lock().unwrap_or_else(|p| p.into_inner()).opening);
         if !route.routes[0].spec.visual_model() {
             return None;
         }
@@ -188,6 +192,7 @@ impl Channel {
         (route.routes[0].matches_visual(&permission) && std::time::Instant::now() < end).then(
             || Admission {
                 channel: self.clone(),
+                opening,
                 permission: permission.into(),
                 access,
             },
@@ -214,10 +219,6 @@ impl Channel {
             .arrivals
             .0
             .insert(seq, receipt);
-    }
-
-    pub(crate) fn opening(&self) -> Inbox {
-        std::mem::take(&mut self.0.lock().unwrap_or_else(|p| p.into_inner()).opening)
     }
 
     pub(crate) fn matches(&self, seq: i64, row: &Value) -> bool {

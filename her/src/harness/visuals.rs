@@ -98,8 +98,8 @@ struct Slot {
 }
 
 impl Wake {
-    pub(super) fn bind(request: &TurnRequest, delivery: &TurnDelivery) -> Option<Self> {
-        let grant = delivery.wake_visuals.as_ref()?;
+    pub(super) fn bind(request: &TurnRequest, delivery: &mut TurnDelivery) -> Option<Self> {
+        let grant = delivery.wake_visuals.take()?;
         if request.route.start != 0 || delivery.reserved2_budget.is_none() {
             return None;
         }
@@ -108,11 +108,11 @@ impl Wake {
             delivery.prompt,
             Some(super::PromptSource::Rendered { snapshot: true, .. })
         )
-        .then(|| grant.channel.opening());
+        .then_some(grant.opening);
         Some(Self {
             opening,
-            inbox: grant.channel.clone(),
-            batch: Batch::new(grant.permission.clone(), Some(guard.clone())),
+            inbox: grant.channel,
+            batch: Batch::new(grant.permission, Some(guard.clone())),
             retired: Default::default(),
             guard,
             ordinal: 0,
