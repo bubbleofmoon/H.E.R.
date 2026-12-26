@@ -18,7 +18,7 @@ The in-process readers in `media/video` check the complete container structure, 
 
 - MP4 and QuickTime MOV use one nonfragmented AVC or HEVC track, with optional local AAC or PCM audio. Check sample tables, composition intervals, supported edit lists and orientation.
 - Classic AVI supports Motion JPEG and MPEG-4 Part 2. Require complete samples and matching stream counts, clocks and indexes when present.
-- Matroska MKV uses one finite unlinked segment and unlaced AVC, HEVC or VP9 profile zero. Match block times and durations against the segment clock.
+- Matroska MKV uses one finite unlinked segment and unlaced AVC, HEVC or VP9 profile zero. Match block times and durations against the segment clock. An audio extension requires a continuous run of short packets spanning the video end, with a repeated interval of at most 128 ms and a final packet that supports the segment end. The video itself must still span at least two seconds.
 - FLV accepts Spark or AVC with matching metadata. ASF WMV accepts ordinary fixed-size packets with WMV or VC-1 video. Require the final presentation interval to support each reported end time.
 
 A QQ thumbnail URL on a gateway response also disqualifies its inline bytes and cache file. An acquisition timeout leaves completed originals available for the final permission check. Before each acquisition and during a long download, recheck permission off the async executor within 100 ms and the remaining turn time. A withdrawn or unreadable grant invalidates the batch. On these routes a QQ face without a URL remains text, including on replay.

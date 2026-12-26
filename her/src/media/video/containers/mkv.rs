@@ -112,7 +112,12 @@ struct Track {
     default_ns: Option<u64>,
 }
 
-fn tracks(mut data: &[u8], cancelled: &dyn Fn() -> bool) -> Option<(Track, Option<u64>)> {
+struct AudioTrack {
+    number: u64,
+    default_ns: Option<u64>,
+}
+
+fn tracks(mut data: &[u8], cancelled: &dyn Fn() -> bool) -> Option<(Track, Option<AudioTrack>)> {
     let (mut video, mut audio) = (None, None);
     while !data.is_empty() {
         let mut entry = match element(&mut data, cancelled)? {
@@ -163,13 +168,16 @@ fn tracks(mut data: &[u8], cancelled: &dyn Fn() -> bool) -> Option<(Track, Optio
                 });
             }
             (2, id) if id.starts_with(b"A_") && audio.is_none() && size.is_none() => {
-                audio = Some(number)
+                audio = Some(AudioTrack { number, default_ns })
             }
             _ => return None,
         }
     }
     let video = video?;
-    (audio != Some(video.number)).then_some((video, audio))
+    if audio.as_ref().is_some_and(|a| a.number == video.number) {
+        return None;
+    }
+    Some((video, audio))
 }
 
 fn group<'a>(mut data: &'a [u8], cancelled: &dyn Fn() -> bool) -> Option<(&'a [u8], Option<u64>)> {
@@ -185,12 +193,67 @@ fn group<'a>(mut data: &'a [u8], cancelled: &dyn Fn() -> bool) -> Option<(&'a [u
     Some((block?, duration))
 }
 
+// A segment can outlast its video. Keep the last run of regularly spaced
+// packets, allowing one tick of timestamp rounding between intervals.
+#[derive(Default)]
+struct Audio {
+    last: Option<u64>,
+    declared_end: Option<u64>,
+    since: u64,
+    interval: u64,
+    repeated: bool,
+}
+
+impl Audio {
+    fn push(&mut self, pts: u64, duration: Option<u64>, clock: &Clock) -> Option<()> {
+        if let Some(last) = self.last.replace(pts) {
+            let gap = pts.checked_sub(last)?;
+            self.repeated = self.interval > clock.scale
+                && gap > 0
+                && gap.abs_diff(self.interval) <= clock.scale
+                && self
+                    .declared_end
+                    .is_none_or(|end| end.abs_diff(pts) <= clock.scale);
+            if !self.repeated {
+                self.since = pts;
+                self.interval = gap;
+            }
+        }
+        self.declared_end = match duration {
+            Some(0) => return None,
+            Some(ns) => {
+                let end = pts.checked_add(ns)?;
+                if end > clock.end + clock.scale / 2 || end > 7_200_000_000_000 {
+                    return None;
+                }
+                Some(end)
+            }
+            None => None,
+        };
+        Some(())
+    }
+
+    fn covers(&self, video_end: u64, clock: &Clock) -> bool {
+        // Infer only short packets (up to 1024 samples at 8 kHz). The
+        // final packet may be trimmed, but cannot stretch to fill a gap.
+        self.repeated
+            && self.interval <= 128_000_000
+            && self.since <= video_end
+            && self
+                .declared_end
+                .is_none_or(|end| end.abs_diff(clock.end) <= clock.scale / 2)
+            && self.last.is_some_and(|last| {
+                last >= video_end && clock.end - last <= self.interval + clock.scale
+            })
+    }
+}
+
 #[derive(Default)]
 struct Timeline {
     first: Option<u64>,
     last_end: u64,
     frames: u64,
-    audio: super::Timeline,
+    audio: Audio,
 }
 
 impl Timeline {
@@ -199,7 +262,7 @@ impl Timeline {
         mut data: &[u8],
         clock: &Clock,
         track: &Track,
-        audio: Option<u64>,
+        audio: Option<&AudioTrack>,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<()> {
         let mut base = None;
@@ -222,8 +285,12 @@ impl Timeline {
             if take(&mut block, 1)?[0] & 0x0e != 0 || block.is_empty() || pts >= clock.end {
                 return None;
             }
-            if Some(number) == audio {
-                self.audio.push(pts);
+            if let Some(audio) = audio.filter(|a| a.number == number) {
+                let ns = match duration {
+                    Some(ticks) => Some(ticks.checked_mul(clock.scale)?),
+                    None => audio.default_ns,
+                };
+                self.audio.push(pts, ns, clock)?;
                 continue;
             }
             if number != track.number {
@@ -284,7 +351,7 @@ pub(super) fn inspect(mut bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Option<
             (0x1654_ae6b, v) if streams.is_none() => streams = Some(tracks(v, cancelled)?),
             (0x1f43_b675, v) => {
                 let (video, audio) = streams.as_ref()?;
-                timeline.cluster(v, info.as_ref()?, video, *audio, cancelled)?;
+                timeline.cluster(v, info.as_ref()?, video, audio.as_ref(), cancelled)?;
             }
             (0x114d_9b74 | 0x1254_c367 | 0x1c53_bb6b | 0xec | 0xbf, _) => (),
             _ => return None,
@@ -294,13 +361,10 @@ pub(super) fn inspect(mut bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Option<
     let clock = info?;
     // Half a segment tick can explain rounding between the two clocks, but
     // cannot extend the duration limit. Charge the later verified endpoint.
-    let sound = &timeline.audio;
-    let audio_tail = sound.frames >= 2
-        && sound.last >= timeline.last_end
-        && clock.end.saturating_sub(timeline.last_end) <= sound.last - sound.previous;
     let end = clock.end.max(timeline.last_end);
-    if audio.is_some() != (sound.frames > 0)
-        || (!audio_tail && clock.end.abs_diff(timeline.last_end) > clock.scale / 2)
+    if audio.is_some() != timeline.audio.last.is_some()
+        || (clock.end.abs_diff(timeline.last_end) > clock.scale / 2
+            && !timeline.audio.covers(timeline.last_end, &clock))
         || timeline.last_end.checked_sub(timeline.first?)? < 2_000_000_000
         || end > 7_200_000_000_000
     {

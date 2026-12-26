@@ -345,8 +345,13 @@ impl Batch {
     pub(crate) fn submitted(&self) -> impl Iterator<Item = &str> {
         self.items
             .iter()
-            .filter(|image| image.submitted.load(Ordering::Relaxed))
-            .map(|image| image.uri.as_str())
+            .filter(|item| item.submitted.load(Ordering::Relaxed))
+            .map(|item| item.uri.as_str())
+    }
+
+    fn revoke(&mut self) {
+        *self.revoked.get_mut() = true;
+        self.items.clear();
     }
 
     pub(crate) fn current(&self, context: &RuntimeContext, deadline: Instant) -> bool {
@@ -508,7 +513,7 @@ pub(crate) async fn prepare(
             _ = cancel.wait_for(|v| *v) => break,
             _ = &mut cutoff => break,
             allowed = check_grant(&context, &batch.permission, turn_end) => if !allowed? {
-                batch.items.clear();
+                batch.revoke();
                 break;
             }
         }
@@ -592,7 +597,7 @@ pub(crate) async fn prepare(
             _ = tokio::time::sleep_until(deadline.into()) => break,
             revoked = withdrawn => {
                 revoked?;
-                batch.items.clear();
+                batch.revoke();
                 break;
             }
             _ = cancel.wait_for(|v| *v) => break,

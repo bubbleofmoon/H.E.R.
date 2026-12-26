@@ -60,6 +60,53 @@ async fn visual_capacity_keeps_completed_original_when_a_sibling_times_out() {
     assert!(wire.contains(&uri), "completed original lost on timeout");
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn visual_preparation_withdrawal_survives_restored_configuration() {
+    let rig = rig("visual-withdraw", json!({"model":"qwen4-max"}), None).await;
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let crate::settings::VisualPolicy::Enabled(permission) =
+        crate::settings::visual_input(&rig.context, "private:8808", end).unwrap()
+    else {
+        panic!("eligible primary")
+    };
+    let write = |cfg: &Value| {
+        rig.context
+            .write_atomic(
+                RuntimeArea::Config,
+                "config.json",
+                cfg.to_string().as_bytes(),
+            )
+            .unwrap()
+    };
+    let mut denied = rig.cfg.clone();
+    denied["harness"]["imageInput"] = json!(false);
+    write(&denied);
+    let (_owner, cancel) = tokio::sync::watch::channel(false);
+    let batch = crate::media::visual::prepare(
+        rig.context.clone(),
+        &rig.cfg,
+        vec![json!({"kind":"image","file":"blocked.png"})],
+        permission.into(),
+        end,
+        cancel,
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+    write(&rig.cfg);
+    let server = serve(rig.model.clone(), vec![text("ok")]);
+    let mut turn = admit_visual_delivery(
+        &rig,
+        TurnDelivery {
+            visuals: Some(batch),
+            ..Default::default()
+        },
+    );
+    assert_eq!(ended(&mut turn).await.unwrap(), "ok");
+    let request = server.await.unwrap().pop().unwrap();
+    assert!(request.to_string().contains("部分图片或视频不可用"));
+}
+
 // Only the body class uses the fixture URL. The actual POST is always loopback.
 #[tokio::test(flavor = "current_thread")]
 async fn visual_capacity_applies_the_complete_inline_envelope() {

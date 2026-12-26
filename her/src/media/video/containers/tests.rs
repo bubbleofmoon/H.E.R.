@@ -51,6 +51,29 @@ fn matroska_requires_a_local_track_with_proven_end_time() {
     reject(&mkv, 1686, &[100]); // NAL exceeds block
 }
 
+fn audio_end() -> Vec<u8> {
+    STANDARD
+        .decode(include_str!("../../../../tests/fixtures/visual/audio-end.mkv.b64").trim())
+        .unwrap()
+}
+
+#[test]
+fn matroska_allows_continuous_audio_beyond_the_video() {
+    // Twelve video frames over 3 s, then AAC continues in 64 ms packets.
+    let mkv = audio_end();
+    let video = inspect(&mkv, PIXELS, &|| false).expect("continuous audio tail");
+    assert_eq!((video.duration_ms, video.frames), (3514, 12));
+    reject(&mkv, 6306, &[0xec]); // missing packet at 3200 ms
+    reject(&mkv, 265, &3522_f64.to_be_bytes()); // past the last packet
+}
+
+#[test]
+fn matroska_rejects_a_sparse_audio_tail() {
+    // Replace the packets at 2816 through 3392 ms with a single Void.
+    // The last packet at 3456 ms cannot explain the resulting 704 ms gap.
+    reject(&audio_end(), 5785, &[0xec, 0x43, 0x6e]);
+}
+
 #[test]
 fn flash_video_needs_frames_matching_the_declared_metadata() {
     let flv = original(
