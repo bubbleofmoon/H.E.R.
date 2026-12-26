@@ -1885,6 +1885,7 @@ impl Harness {
             let mut memory_incarnation = delivery.memory_incarnation.clone();
             let mut full_prompt = delivery.full_prompt.clone();
             let mut briefing_confirmed = false;
+            let fixed_deadline = delivery.reserved2_budget.is_none().then_some(deadline);
             let execution = tool_loop(
                 &context,
                 &client,
@@ -1892,7 +1893,7 @@ impl Harness {
                 &request,
                 history,
                 user,
-                &delivery,
+                &mut delivery,
                 &memory_store,
                 instruction,
                 &sent_flag,
@@ -1908,7 +1909,7 @@ impl Harness {
             );
             let (outcome, interrupted) = settle_turn(
                 execution,
-                delivery.reserved2_budget.is_none().then_some(deadline),
+                fixed_deadline,
                 &task_cancel,
                 cancelled,
                 &request.tools,
@@ -2132,7 +2133,7 @@ async fn tool_loop(
     request: &TurnRequest,
     history: store::History,
     user: ChatMessage,
-    delivery: &TurnDelivery,
+    delivery: &mut TurnDelivery,
     memory_store: &TurnMemoryStore,
     instruction: String,
     sent: &AtomicBool,
