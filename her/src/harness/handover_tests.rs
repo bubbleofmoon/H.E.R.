@@ -4614,6 +4614,7 @@ fn responses_texts(wire: &Value) -> Vec<String> {
 #[derive(Clone, Copy)]
 enum GroupChange {
     Reorder,
+    Rename,
     Join,
     Eviction,
     Correction,
@@ -4629,9 +4630,9 @@ async fn group_wake_after_tool(change: GroupChange) {
     crate::social_state::ensure_or_rotate(&rig.context, KEY, false).unwrap();
     let context = rig.context.clone();
     let cfg = rig.cfg.clone();
-    let incoming = move |id: u32, seq: u32| {
+    let incoming = move |id: u32, seq: u32, name: &str| {
         let message = json!({
-            "messageId": seq.to_string(), "userId": id.to_string(), "sender": format!("Elm {id}"),
+            "messageId": seq.to_string(), "userId": id.to_string(), "sender": format!("{name} {id}"),
             "text": "tea", "time": seq, "isSelf": false,
         });
         crate::social_state::record_reserved2_incoming(
@@ -4659,22 +4660,31 @@ async fn group_wake_after_tool(change: GroupChange) {
             )
             .unwrap();
     }
-    incoming(41, 1);
-    incoming(42, 2);
+    incoming(41, 1, "Elm");
+    incoming(42, 2, "Elm");
+    let assert_card_name = |body: &str, name: &str| {
+        let mut cards = body.lines().filter(|line| line.ends_with("：orchard 42"));
+        let card = cards.next().expect("speaker 42's card");
+        assert!(card.starts_with(&format!("- {name}（")), "{card}");
+        assert!(cards.next().is_none(), "duplicate card for speaker 42");
+    };
     let mut followup = None;
     let first = async {
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(8), rig.model.accept())
             .await
             .unwrap()
             .unwrap();
-        let body = texts(&read_body(&mut socket).await).join("\n");
+        let messages = texts(&read_body(&mut socket).await);
+        let body = messages.join("\n");
         assert!(body.find("orchard 42").unwrap() < body.find("orchard 41").unwrap());
+        assert_card_name(messages.last().unwrap(), "Elm 42");
         assert!(!body.contains("orchard 43"));
         // The next submission runs after the tool has confirmed the first projection.
         BEFORE_MODEL_SUBMISSION.set(Some(Box::new(move || match change {
-            GroupChange::Reorder => incoming(41, 3),
+            GroupChange::Reorder => incoming(41, 3, "Elm"),
+            GroupChange::Rename => incoming(42, 3, "Ash"),
             GroupChange::Join => {
-                incoming(43, 3);
+                incoming(43, 3, "Elm");
                 store
                     .correct_card_line(
                         "43",
@@ -4687,7 +4697,7 @@ async fn group_wake_after_tool(change: GroupChange) {
             }
             GroupChange::Eviction | GroupChange::Correction | GroupChange::Revocation => {
                 for seq in 3..=15 {
-                    incoming(seq + 40, seq);
+                    incoming(seq + 40, seq, "Elm");
                 }
                 if matches!(change, GroupChange::Correction) {
                     store
@@ -4723,7 +4733,7 @@ async fn group_wake_after_tool(change: GroupChange) {
     assert_eq!(rig.events("tool_result")[0]["state"], "completed");
     assert_eq!(rig.events("wake_briefing_confirmed").len(), 1);
     match change {
-        GroupChange::Reorder | GroupChange::Join | GroupChange::Eviction => {
+        GroupChange::Reorder | GroupChange::Rename | GroupChange::Join | GroupChange::Eviction => {
             if let TurnDisposition::Failed {
                 attribution: FailureAttribution::BridgeFailure { message },
                 ..
@@ -4732,10 +4742,22 @@ async fn group_wake_after_tool(change: GroupChange) {
                 panic!("{message}");
             }
             assert!(out.is_completed());
-            let sent = texts(&server.await.unwrap()[0]).join("\n");
+            let requests = server.await.unwrap();
+            let request = &requests[0];
+            let current = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rposition(|message| message["role"] == "user")
+                .unwrap();
+            let messages = texts(request);
+            let sent = messages.join("\n");
             assert!(sent.find("orchard 42").unwrap() < sent.find("orchard 41").unwrap());
+            assert_card_name(&messages[current], "Elm 42");
             assert!(!sent.contains("orchard 43") && !sent.contains("new orchard"));
-            if matches!(change, GroupChange::Join) {
+            if matches!(change, GroupChange::Rename) {
+                assert_card_name(rig.model_wake(KEY).await.last().unwrap(), "Ash 42");
+            } else if matches!(change, GroupChange::Join) {
                 assert!(rig.model_wake(KEY).await.join("\n").contains("new orchard"));
             }
         }
@@ -4758,6 +4780,11 @@ async fn group_wake_after_tool(change: GroupChange) {
 async fn mimic_group_wake_continues_across_tool_steps() {
     group_wake_after_tool(GroupChange::Reorder).await;
     group_wake_after_tool(GroupChange::Join).await;
+}
+
+#[tokio::test]
+async fn mimic_group_wake_adopts_a_speaker_rename_only_on_the_next_wake() {
+    group_wake_after_tool(GroupChange::Rename).await;
 }
 
 #[tokio::test]
