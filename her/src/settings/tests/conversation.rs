@@ -1549,9 +1549,53 @@ fn visual_fixture() -> (FixtureRoot, RuntimeContext) {
 
 fn visual_access(context: &RuntimeContext) -> crate::media::visual::wake::Access {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let (policy, access) = crate::settings::visual_input_for(context, OWNER_CHAT, end, true).unwrap();
+    let (policy, access) = crate::settings::visual_input_for(context, OWNER_CHAT, end, true, crate::settings::VisualRead::Preflight).unwrap();
     assert!(matches!(policy, crate::settings::VisualPolicy::Enabled(_)));
     access
+}
+
+#[test]
+fn automatic_visual_input_retries_transient_contention_only_before_dispatch() {
+    use crate::media::visual::{Batch, Intake};
+    use crate::settings::{OVERLAY_SNAPSHOT_SQL_HOOK, VisualPolicy, VisualRead};
+    use rusqlite::ffi::{SQLITE_BUSY_RECOVERY, SQLITE_CORRUPT};
+    use std::time::{Duration, Instant};
+
+    let (_root, context) = visual_fixture();
+    context.migrate_settings_from_config_json().unwrap();
+    let cfg = context.load_config().unwrap();
+    let end = || Instant::now() + Duration::from_secs(1);
+    let VisualPolicy::Enabled(permission) = crate::settings::visual_input(&context, OWNER_CHAT, end()).unwrap()
+    else { panic!("expected visual route") };
+    let batch = Batch::new(permission.into(), None);
+    let probe = |code, read: &dyn Fn() -> bool| {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = calls.clone();
+        OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |tx| {
+                let busy: i64 = tx.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+                assert_eq!(busy, 0);
+                count.set(count.get() + 1);
+                if count.get() <= 2 {
+                    return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None));
+                }
+                Ok(())
+            }));
+        });
+        let allowed = read();
+        OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
+        (allowed, calls.get())
+    };
+    let capture = || matches!(Intake::capture(
+        &context, &cfg, OWNER_CHAT, "receipt".into(), &crate::social_state::ModeStamp::default(), true,
+    ), Intake::Live { .. });
+    assert_eq!(probe(SQLITE_CORRUPT, &capture), (false, 1));
+    assert_eq!(probe(SQLITE_BUSY_RECOVERY, &capture), (true, 3), "receipt lost to transient readers");
+    let preflight = || batch.current(&context, end(), true, VisualRead::Preflight);
+    assert_eq!(probe(SQLITE_BUSY_RECOVERY, &preflight), (true, 3));
+    let dispatch = || batch.current(&context, end(), true, VisualRead::Immediate);
+    assert_eq!(probe(SQLITE_BUSY_RECOVERY, &dispatch), (false, 2));
+    assert!(!preflight(), "dispatch refusal must remain sticky");
 }
 
 #[test]

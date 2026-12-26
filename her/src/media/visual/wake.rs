@@ -185,7 +185,7 @@ impl Channel {
         }
         let end = std::time::Instant::now() + super::POLICY_READ;
         let (super::VisualPolicy::Enabled(permission), access) =
-            super::visual_input_for(context, key, end, true).ok()?
+            super::visual_input_for(context, key, end, true, super::VisualRead::Preflight).ok()?
         else {
             return None;
         };

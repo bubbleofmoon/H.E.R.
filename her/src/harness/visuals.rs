@@ -323,7 +323,7 @@ impl Wake {
     ) -> Result<bool, Failure> {
         // Only the first preparation can use opening receipts, even if denied.
         let mut opening = self.opening.take();
-        if !self.batch.current(context, deadline, primary) {
+        if !self.batch.current(context, deadline, primary, crate::settings::VisualRead::Preflight) {
             return Ok(false);
         }
         let Some(view) = View::new(base) else {

@@ -3,7 +3,7 @@ mod animation;
 
 use super::{video, Acquired, Budget, Limits};
 use crate::runtime::RuntimeContext;
-use crate::settings::{visual_input, visual_input_for, VisualPermission, VisualPolicy};
+use crate::settings::{visual_input, visual_input_for, VisualPermission, VisualPolicy, VisualRead};
 use crate::social_state::ModeStamp;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -106,7 +106,7 @@ impl Intake {
         } else {
             crate::chat::allowed_in_mode(cfg, mode.mode, key)
         };
-        match visual_input_for(context, key, Instant::now() + POLICY_READ, mimic) {
+        match visual_input_for(context, key, Instant::now() + POLICY_READ, mimic, VisualRead::Preflight) {
             Ok((VisualPolicy::Other, _)) => Self::Other,
             Ok((VisualPolicy::Enabled(permission), access)) if verified_sender && allowed => {
                 Self::Live {
@@ -436,6 +436,7 @@ impl Batch {
         context: &RuntimeContext,
         deadline: Instant,
         allowed: bool,
+        phase: VisualRead,
     ) -> bool {
         if self.revoked.load(Ordering::Relaxed) {
             return false;
@@ -446,6 +447,7 @@ impl Batch {
                 &self.permission,
                 self.reads.as_deref(),
                 deadline.min(Instant::now() + POLICY_READ),
+                phase,
             );
         if !valid {
             self.revoked.store(true, Ordering::Relaxed);
@@ -505,9 +507,10 @@ fn permitted(
     bound: &VisualPermission,
     reads: Option<&wake::Guard>,
     until: Instant,
+    phase: VisualRead,
 ) -> bool {
     let Ok((VisualPolicy::Enabled(live), access)) =
-        visual_input_for(context, &bound.conversation, until, reads.is_some())
+        visual_input_for(context, &bound.conversation, until, reads.is_some(), phase)
     else {
         return false;
     };
@@ -524,11 +527,12 @@ async fn check_grant(
     permission: &Arc<VisualPermission>,
     reads: Option<Arc<wake::Guard>>,
     end: Instant,
+    phase: VisualRead,
 ) -> Result<bool, tokio::task::JoinError> {
     let (context, permission) = (context.clone(), permission.clone());
     let until = end.min(Instant::now() + POLICY_READ);
     let read = tokio::task::spawn_blocking(move || {
-        permitted(&context, &permission, reads.as_deref(), until)
+        permitted(&context, &permission, reads.as_deref(), until, phase)
     });
     tokio::time::timeout_at(until.into(), read)
         .await
@@ -662,7 +666,7 @@ impl Batch {
                 _ = tokio::time::sleep_until(deadline.into()) => break,
                 _ = cancel.wait_for(|v| *v) => break,
                 _ = &mut cutoff => break,
-                allowed = check_grant(&context, &batch.permission, batch.reads.clone(), turn_end) => if !allowed? {
+                allowed = check_grant(&context, &batch.permission, batch.reads.clone(), turn_end, VisualRead::Preflight) => if !allowed? {
                     batch.revoke();
                     break;
                 }
@@ -755,7 +759,7 @@ impl Batch {
             let withdrawn = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(200)).await;
-                    if !check_grant(&context, &batch.permission, batch.reads.clone(), turn_end)
+                    if !check_grant(&context, &batch.permission, batch.reads.clone(), turn_end, VisualRead::Immediate)
                         .await?
                     {
                         return Ok::<_, tokio::task::JoinError>(());

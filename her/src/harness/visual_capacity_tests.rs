@@ -113,7 +113,7 @@ async fn visual_read_withdrawn_wait_leaves_the_same_file_available_to_unread() {
     let rig = rig("visual-read-dedup", json!({"model":"qwen4-max"}), None).await;
     let end = std::time::Instant::now() + Duration::from_secs(5);
     let (crate::settings::VisualPolicy::Enabled(permission), access) =
-        crate::settings::visual_input_for(&rig.context, "private:8808", end, true).unwrap()
+        crate::settings::visual_input_for(&rig.context, "private:8808", end, true, crate::settings::VisualRead::Preflight).unwrap()
     else {
         panic!("eligible primary")
     };

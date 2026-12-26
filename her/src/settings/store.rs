@@ -20,7 +20,7 @@ pub(crate) use conversation::{
     canonical_conversation, conversation_admitted, conversation_value, conversation_value_checked,
     conversation_value_checked_now, conversation_view, edit_conversation, learning_allowed, learning_allowed_now, temporary, learning_scope_within, CONVERSATION_ERROR,
 };
-pub(crate) use conversation::{LearningScope, visual_input, visual_input_for, VisualPolicy, VisualPermission};
+pub(crate) use conversation::{LearningScope, visual_input, visual_input_for, VisualPolicy, VisualPermission, VisualRead};
 
 use super::{
     find, find_conversation, registry, Setting, ADMINISTRATOR_PASSWORD,
@@ -200,6 +200,15 @@ std::thread_local! {
     > = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+fn check_overlay_hook(conn: &Connection) -> Result<(), InspectError> {
+    OVERLAY_SNAPSHOT_SQL_HOOK
+        .with(|slot| slot.borrow_mut().as_mut().map(|hook| hook(conn)))
+        .transpose()
+        .map_err(InspectError::from_sqlite)?;
+    Ok(())
+}
+
 /// Deadline-bounded variant of [`overlay_checked`] that bounds retries, busy waits, and SQLite
 /// statement execution inside a single Wake deadline.
 pub(crate) fn overlay_checked_within(
@@ -284,13 +293,7 @@ fn overlay_checked_inner(
                         .map_err(InspectError::Fatal)?;
                     check_read_deadline(hard_deadline)?;
                     #[cfg(test)]
-                    {
-                        let hook_res = OVERLAY_SNAPSHOT_SQL_HOOK
-                            .with(|slot| slot.borrow_mut().as_mut().map(|hook| hook(tx)));
-                        if let Some(Err(err)) = hook_res {
-                            return Err(InspectError::from_sqlite(err));
-                        }
-                    }
+                    check_overlay_hook(tx)?;
                     check_read_deadline(hard_deadline)?;
                     let hashes = if retained.is_empty() {
                         Vec::new()
@@ -1089,9 +1092,18 @@ pub(crate) fn read_store<T>(
 fn read_store_now<T>(
     context: &RuntimeContext,
     deadline: std::time::Instant,
+    read: impl FnMut(Option<&Connection>) -> Result<T, InspectError>,
+) -> Result<T, String> {
+    read_store_timed(context, deadline, false, read)
+}
+
+fn read_store_timed<T>(
+    context: &RuntimeContext,
+    deadline: std::time::Instant,
+    retry: bool,
     mut read: impl FnMut(Option<&Connection>) -> Result<T, InspectError>,
 ) -> Result<T, String> {
-    read_store_bounded(context, deadline, Some(deadline), false, |conn| {
+    read_store_bounded(context, deadline, Some(deadline), retry, |conn| {
         let value = match conn {
             Some(conn) => her_memory::run_sql_within(conn, deadline, || read(Some(conn)))
                 .map_err(|message| InspectError::Fatal(message.to_string()))?,
