@@ -4661,6 +4661,7 @@ async fn group_wake_after_tool(change: GroupChange) {
     }
     incoming(41, 1);
     incoming(42, 2);
+    let mut followup = None;
     let first = async {
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(8), rig.model.accept())
             .await
@@ -4715,9 +4716,10 @@ async fn group_wake_after_tool(change: GroupChange) {
                 "usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}),
         ]);
         socket.write_all(response.as_bytes()).await.unwrap();
-        serve(rig.model.clone(), vec![answer("[SILENT]", 40)])
+        followup = Some(serve(rig.model.clone(), vec![answer("[SILENT]", 40)]));
     };
-    let (out, server) = tokio::join!(rig.run_wake(KEY), first);
+    let (out, ()) = tokio::join!(rig.run_wake(KEY), first);
+    let server = followup.expect("first request received");
     assert_eq!(rig.events("tool_result")[0]["state"], "completed");
     assert_eq!(rig.events("wake_briefing_confirmed").len(), 1);
     match change {
