@@ -406,6 +406,7 @@ pub(crate) struct TurnDelivery {
     pub prompt: Option<PromptSource>,
     pub material_fit: Option<MaterialFit>,
     pub relationships: Vec<RelationshipSpan>,
+    pub impression_speakers: Vec<(String, String)>,
     pub recalled: Vec<i64>,
     pub memory_incarnation: Option<String>,
     pub reserved2_budget: Option<crate::pipeline::Reserved2Budget>,
@@ -981,6 +982,13 @@ fn message_has_exact_history(message: &ChatMessage) -> bool {
     message.content.first_text().is_some_and(has_marker)
 }
 
+/// Keep the admitted speaker selection in memory alongside the section hashes.
+/// New messages affect the next wake, never the meaning of the current receipt.
+struct PendingSections {
+    hashes: Value,
+    speakers: Vec<(String, String)>,
+}
+
 /// A grant or correction can change while a mandatory snapshot is in flight.
 /// Recreate only sections whose text the pending briefing authorizes for
 /// this request, including sections retained by a delta from prior rounds.
@@ -988,19 +996,27 @@ fn relationships_current(
     store: &crate::memory::MemoryStore,
     view: &Value,
     key: &str,
-    conv: &crate::conversation_state::Conversation,
-    sections: &Value,
+    sections: &PendingSections,
     credentials: &store::verbatim::Credentials,
     now: i64,
 ) -> bool {
     use sha2::{Digest, Sha256};
     let mask = |text: &str| credentials.mask_for_view(text, view);
     for name in ["impressions", "shared_history"] {
-        let Some(expected) = sections.get(name) else {
+        let Some(expected) = sections.hashes.get(name) else {
             continue;
         };
         let groups = if name == "impressions" {
-            crate::prompt::impression_groups_with_store(view, Some(store), conv, key, view, now, mask)
+            crate::prompt::impression_groups_with_store(
+                view,
+                Some(store),
+                crate::prompt::ImpressionSource::Selected(&sections.speakers),
+                key,
+                view,
+                now,
+                mask,
+            )
+            .groups
         } else {
             crate::prompt::shared_history_groups_with_store(view, Some(store), key, view, mask)
         };
@@ -1040,10 +1056,11 @@ impl<'a> MaterialView<'a> {
         request: &'a TurnRequest,
         memory_store: &TurnMemoryStore,
         mut ids: Vec<i64>,
-        sections: Option<&Value>,
+        sections: Option<&PendingSections>,
     ) -> Self {
-        let sections = sections
-            .filter(|s| s.get("impressions").is_some() || s.get("shared_history").is_some());
+        let sections = sections.filter(|s| {
+            s.hashes.get("impressions").is_some() || s.hashes.get("shared_history").is_some()
+        });
         let mut result = Self {
             view,
             request,
@@ -1078,12 +1095,6 @@ impl<'a> MaterialView<'a> {
         else {
             return result;
         };
-        let check = sections.map(|sections| {
-            (
-                doc.conversation(&request.conversation).unwrap_or_default(),
-                sections,
-            )
-        });
         let lookup = memory_store.read_for_delivery(context, view, deadline, |store| {
             let tx = store.conn().unchecked_transaction()?;
             let incarnation = store.incarnation()?;
@@ -1093,12 +1104,11 @@ impl<'a> MaterialView<'a> {
                 .as_ref()
                 .and_then(|s| s.recall_config().reference_now_ms)
                 .unwrap_or_else(crate::prompt::now_ms);
-            let current = check.as_ref().is_none_or(|(conv, sections)| {
+            let current = sections.is_none_or(|sections| {
                 relationships_current(
                     store,
                     view,
                     &request.conversation,
-                    conv,
                     sections,
                     &credentials,
                     now,
@@ -1284,7 +1294,7 @@ fn revalidate_all_material(
         &[std::ops::Range<usize>],
         &mut [Option<handover::ReplayRoundMaterial>],
     )>,
-    sections: Option<&Value>,
+    sections: Option<&PendingSections>,
 ) -> Result<(bool, String), String> {
     let mut ids = effective_recalled.clone();
     if let Some((_, _, rounds)) = &replay {
@@ -1305,6 +1315,11 @@ fn revalidate_all_material(
         sections,
     );
     if !material.relationships_current {
+        if material.credentials.is_some() {
+            crate::safe_eprintln!("[harness] wake relationship revision changed");
+        } else {
+            crate::safe_eprintln!("[harness] wake relationship verification unavailable");
+        }
         return Err(crate::briefing::WAKE_BRIEFING_CHANGED.to_owned());
     }
     let selected = if effective_full_prompt
@@ -2121,7 +2136,10 @@ async fn tool_loop(
         .briefing
         .as_ref()
         .and_then(|doc| doc.pointer("/pending/sections"))
-        .cloned();
+        .map(|hashes| PendingSections {
+            hashes: hashes.clone(),
+            speakers: delivery.impression_speakers.clone(),
+        });
     let (mut messages, rounds, mut replay_rounds, checkpoint_clipped) =
         handover::prepare(context, &request.conversation, history, user, instruction)?;
     let mut chain = routes::ChainExecutor::new(routes::ChainConfig {
@@ -2550,7 +2568,7 @@ struct TurnStep<'turn> {
     effective_recalled: &'turn mut Vec<i64>,
     effective_incarnation: &'turn mut Option<String>,
     effective_full_prompt: &'turn mut Option<RenderedProjection>,
-    effective_sections: &'turn mut Option<Value>,
+    effective_sections: &'turn mut Option<PendingSections>,
     has_briefing_or_recall: bool,
     briefing_confirmed: bool,
 }
@@ -2565,7 +2583,9 @@ async fn refresh_full_briefing(
     delivery: &TurnDelivery,
     memory_store: &TurnMemoryStore,
     mut record: Value,
-) -> Result<(ChatMessage, Value), String> {
+    sections: Option<&PendingSections>,
+) -> Result<(ChatMessage, Value, Vec<(String, String)>), String> {
+    let speakers = sections.map(|s| s.speakers.clone());
     let ctx = context.clone();
     let cfg = cfg.clone();
     let key = request.conversation.clone();
@@ -2598,6 +2618,7 @@ async fn refresh_full_briefing(
             &mut record,
             Some(&store),
             &material,
+            speakers.as_deref(),
         )
         .map_err(crate::briefing::BriefingError::into_message)?;
         if reason.as_deref() == Some("wakeReminder") {
@@ -2637,7 +2658,7 @@ async fn refresh_full_briefing(
         Some(fit),
         &projection.relationships,
     );
-    Ok((user, record))
+    Ok((user, record, wake.impression_speakers))
 }
 
 impl<'turn> routes::RouteStep for TurnStep<'turn> {
@@ -2843,38 +2864,44 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         );
                         // A missing base is a gap within this generation. The delta
                         // and its full view already share the same admitted selection.
-                        let rebuilt_user = if let Some(full) = self.effective_full_prompt.take() {
-                            self.delivery.full_user(self.request, &full)
-                        } else {
-                            let (user, fresh) = match refresh_full_briefing(
-                                self.context,
-                                &cfg,
-                                self.request,
-                                self.delivery,
-                                effective_memory_store,
-                                record,
-                            )
-                            .await
-                            {
-                                Ok(pair) => pair,
-                                Err(reason) => return abort(Failure::Failed(reason)),
+                        let (rebuilt_user, speakers) =
+                            if let Some(full) = self.effective_full_prompt.take() {
+                                (
+                                    self.delivery.full_user(self.request, &full),
+                                    self.delivery.impression_speakers.clone(),
+                                )
+                            } else {
+                                let (user, fresh, speakers) = match refresh_full_briefing(
+                                    self.context,
+                                    &cfg,
+                                    self.request,
+                                    self.delivery,
+                                    effective_memory_store,
+                                    record,
+                                    self.effective_sections.as_ref(),
+                                )
+                                .await
+                                {
+                                    Ok(pair) => pair,
+                                    Err(reason) => return abort(Failure::Failed(reason)),
+                                };
+                                record = fresh;
+                                if record["generation"] != generation
+                                    || record["pending"]["memoryIncarnation"].as_str()
+                                        != self.effective_incarnation.as_deref()
+                                {
+                                    self.effective_recalled.clear();
+                                    *self.effective_incarnation = None;
+                                }
+                                (user, speakers)
                             };
-                            record = fresh;
-                            if record["generation"] != generation
-                                || record["pending"]["memoryIncarnation"].as_str()
-                                    != self.effective_incarnation.as_deref()
-                            {
-                                self.effective_recalled.clear();
-                                *self.effective_incarnation = None;
-                            }
-                            user
-                        };
                         // Earlier rounds were admitted against the old revisions.
                         // Replacing only the current user cannot retract their text.
                         if let Some(previous) = self.effective_sections.as_ref() {
                             let next = &record["pending"]["sections"];
                             if ["impressions", "shared_history"].iter().any(|name| {
                                 previous
+                                    .hashes
                                     .get(*name)
                                     .is_some_and(|revision| next.get(*name) != Some(revision))
                             }) {
@@ -2886,7 +2913,13 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         if let Err(reason) = stage_full(&rebuilt_user, &mut record) {
                             return abort(Failure::Failed(reason));
                         }
-                        *self.effective_sections = record.pointer("/pending/sections").cloned();
+                        *self.effective_sections =
+                            record
+                                .pointer("/pending/sections")
+                                .map(|hashes| PendingSections {
+                                    hashes: hashes.clone(),
+                                    speakers,
+                                });
                         self.messages[current] = rebuilt_user;
                         (fitted, projection_view, material_start) =
                             match fit_and_finalize(self.messages, self.effective_full_prompt) {

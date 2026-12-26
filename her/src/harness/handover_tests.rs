@@ -2172,10 +2172,16 @@ fn history_rows(text: &str) -> Vec<&str> {
 
 impl Rig {
     async fn model_wake(&self, key: &str) -> Vec<String> {
+        let server = serve(self.model.clone(), vec![answer("[SILENT]", 40)]);
+        let out = self.run_wake(key).await;
+        assert!(out.is_completed(), "{out:?}");
+        texts(&server.await.unwrap()[0])
+    }
+
+    async fn run_wake(&self, key: &str) -> crate::turn_engine::TurnOutcome {
         use crate::turn_engine::{TurnControl, TurnEngine, TurnPayload};
         let token = crate::social_state::ensure_or_rotate(&self.context, key, false).unwrap();
-        let server = serve(self.model.clone(), vec![answer("[SILENT]", 40)]);
-        let out = TurnEngine::new(&self.context, &self.cfg, true)
+        TurnEngine::new(&self.context, &self.cfg, true)
             .unwrap()
             .with_preview_wake_snapshot()
             .run(crate::turn_engine::TurnRequest {
@@ -2194,9 +2200,7 @@ impl Rig {
                     retries_remaining: Some(false),
                 },
             })
-            .await;
-        assert!(out.is_completed(), "{out:?}");
-        texts(&server.await.unwrap()[0])
+            .await
     }
 
     async fn deliver_projection(
@@ -4605,4 +4609,156 @@ fn responses_texts(wire: &Value) -> Vec<String> {
         .iter()
         .filter_map(|message| message["content"].as_str().map(str::to_owned))
         .collect()
+}
+
+#[derive(Clone, Copy)]
+enum GroupChange {
+    Reorder,
+    Join,
+    Correction,
+    Revocation,
+}
+
+async fn group_wake_after_tool(change: GroupChange) {
+    use crate::turn_engine::{FailureAttribution, TurnDisposition};
+    const KEY: &str = "group:401";
+    const SOURCE: &str = "group:402";
+    let mut rig = rig("group-wake-tool", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    crate::social_state::ensure_or_rotate(&rig.context, KEY, false).unwrap();
+    let context = rig.context.clone();
+    let cfg = rig.cfg.clone();
+    let incoming = move |id: u32, seq: u32| {
+        let message = json!({
+            "messageId": seq.to_string(), "userId": id.to_string(), "sender": format!("Elm {id}"),
+            "text": "tea", "time": seq, "isSelf": false,
+        });
+        crate::social_state::record_reserved2_incoming(
+            &context,
+            &cfg,
+            KEY,
+            &format!("in-{seq}"),
+            message,
+        )
+        .unwrap();
+    };
+    let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+    store
+        .admin()
+        .grant("session", KEY, "session", SOURCE, "read", "fixture")
+        .unwrap();
+    for id in 41..=43 {
+        store
+            .correct_card_line(
+                &id.to_string(),
+                SOURCE,
+                None,
+                &format!("orchard {id}"),
+                Some("owner:console"),
+            )
+            .unwrap();
+    }
+    incoming(41, 1);
+    incoming(42, 2);
+    let first = async {
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(8), rig.model.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let body = texts(&read_body(&mut socket).await).join("\n");
+        assert!(body.find("orchard 42").unwrap() < body.find("orchard 41").unwrap());
+        assert!(!body.contains("orchard 43"));
+        // The next submission runs after the tool has confirmed the first projection.
+        BEFORE_MODEL_SUBMISSION.set(Some(Box::new(move || match change {
+            GroupChange::Reorder => incoming(41, 3),
+            GroupChange::Join => {
+                incoming(43, 3);
+                store
+                    .correct_card_line(
+                        "43",
+                        SOURCE,
+                        Some("orchard 43"),
+                        "new orchard",
+                        Some("owner:console"),
+                    )
+                    .unwrap();
+            }
+            GroupChange::Correction | GroupChange::Revocation => {
+                for seq in 3..=15 {
+                    incoming(seq + 40, seq);
+                }
+                if matches!(change, GroupChange::Correction) {
+                    store
+                        .correct_card_line(
+                            "41",
+                            SOURCE,
+                            Some("orchard 41"),
+                            "corrected orchard",
+                            Some("owner:console"),
+                        )
+                        .unwrap();
+                } else {
+                    assert!(store
+                        .admin()
+                        .revoke("session", KEY, "session", SOURCE, "fixture")
+                        .unwrap());
+                }
+            }
+        })));
+        let call = json!({"key":KEY,"token":"","query":"weather"});
+        let response = sse(&[
+            json!({"id":"test-wake","object":CHUNK,"model":"fake","choices":[{"index":0,
+                "delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call-test","type":"function",
+                    "function":{"name":"memory_search","arguments":call.to_string()}}]},"finish_reason":null}]}),
+            json!({"id":"test-wake","object":CHUNK,"model":"fake","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}),
+        ]);
+        socket.write_all(response.as_bytes()).await.unwrap();
+        serve(rig.model.clone(), vec![answer("[SILENT]", 40)])
+    };
+    let (out, server) = tokio::join!(rig.run_wake(KEY), first);
+    assert_eq!(rig.events("tool_result")[0]["state"], "completed");
+    assert_eq!(rig.events("wake_briefing_confirmed").len(), 1);
+    match change {
+        GroupChange::Reorder | GroupChange::Join => {
+            if let TurnDisposition::Failed {
+                attribution: FailureAttribution::BridgeFailure { message },
+                ..
+            } = &out.disposition
+            {
+                panic!("{message}");
+            }
+            assert!(out.is_completed());
+            let sent = texts(&server.await.unwrap()[0]).join("\n");
+            assert!(sent.find("orchard 42").unwrap() < sent.find("orchard 41").unwrap());
+            assert!(!sent.contains("orchard 43") && !sent.contains("new orchard"));
+            if matches!(change, GroupChange::Join) {
+                assert!(rig.model_wake(KEY).await.join("\n").contains("new orchard"));
+            }
+        }
+        GroupChange::Correction | GroupChange::Revocation => {
+            assert!(
+                !server.is_finished(),
+                "a stale group card reached the model"
+            );
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            assert!(matches!(out.disposition, TurnDisposition::Failed {
+                attribution: FailureAttribution::BridgeFailure { message }, unsubmitted:false, ..
+            } if message.contains(crate::briefing::WAKE_BRIEFING_CHANGED)));
+            assert_eq!(rig.events("model_not_submitted").len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mimic_group_wake_continues_across_tool_steps() {
+    group_wake_after_tool(GroupChange::Reorder).await;
+    group_wake_after_tool(GroupChange::Join).await;
+}
+
+#[tokio::test]
+async fn mimic_group_wake_rechecks_cards_even_after_speakers_leave_the_recent_window() {
+    group_wake_after_tool(GroupChange::Correction).await;
+    group_wake_after_tool(GroupChange::Revocation).await;
 }

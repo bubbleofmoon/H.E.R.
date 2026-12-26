@@ -2553,6 +2553,7 @@ impl TurnEngine {
                 delivery.full_prompt = wake.full_projection();
                 delivery.material_fit = Some(wake.material_fit);
                 delivery.relationships = wake.relationships;
+                delivery.impression_speakers = wake.impression_speakers;
                 delivery.prompt = Some(crate::harness::PromptSource::Rendered {
                     snapshot: wake.has_snapshot,
                     briefing: true,
