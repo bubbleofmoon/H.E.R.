@@ -811,10 +811,21 @@ pub(crate) fn capture_learning_revision(
     Ok(grant)
 }
 
+#[cfg(test)]
 pub(crate) fn capture_admission(
     context: &RuntimeContext,
     key: &str,
 ) -> Result<Admission, SocialError> {
+    capture_admission_with_epoch(context, key, false).map(|(admission, _)| admission)
+}
+
+/// Bind a live attachment to the generation in the existing admission read.
+/// A conversation without a token can still mint its first one at dispatch.
+pub(crate) fn capture_admission_with_epoch(
+    context: &RuntimeContext,
+    key: &str,
+    bind_visual: bool,
+) -> Result<(Admission, Option<String>), SocialError> {
     let mode1 = mode_stamp(context)?;
     let doc = ConversationState::for_runtime(context)
         .read_optional_document()
@@ -845,12 +856,15 @@ pub(crate) fn capture_admission(
             "reset epoch changed during admission".to_string(),
         ));
     }
-    Ok(Admission {
-        mode: mode1,
-        reset_epoch,
-        reset_count,
-        learning_revision,
-    })
+    let epoch = if bind_visual && mode1.mode == Mode::Mimic {
+        doc.conversation(key).and_then(|conv| conv.generation())
+    } else {
+        None
+    };
+    Ok((
+        Admission { mode: mode1, reset_epoch, reset_count, learning_revision },
+        epoch,
+    ))
 }
 
 pub(crate) fn validate_admission_now(

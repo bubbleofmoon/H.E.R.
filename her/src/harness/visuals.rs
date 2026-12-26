@@ -107,7 +107,7 @@ fn omitted(batch: &Batch, selected: &[usize]) -> String {
         }
         first = index + 1;
     }
-    format!("（附件{}不可用或超出请求限制）", ranges.join("、"))
+    format!("（附件{}重复、不可用或超出请求限制）", ranges.join("、"))
 }
 
 pub(super) fn fit(
@@ -116,7 +116,22 @@ pub(super) fn fit(
     capacity: u64,
     batch: Option<&Batch>,
     view: &Value,
+    wake: Option<&crate::media::visual::wake::Rows>,
+    preserve_base: bool,
 ) -> Option<Wire> {
+    let visible = if let Some(rows) = wake {
+        batch?;
+        if !crate::media::visual::wake::readable(view) {
+            return None;
+        }
+        let slots = rows.visible(base.current_user_text.as_deref()?);
+        if slots.is_empty() {
+            return None;
+        }
+        Some(slots)
+    } else {
+        None
+    };
     let user = base.user?;
     let messages = base.payload["messages"].as_array()?;
     if messages.get(user)?["role"] != "user" {
@@ -129,7 +144,9 @@ pub(super) fn fit(
     // Each prefix retains complete historical rounds. A whole removed round
     // includes the delimiter before the mandatory current turn.
     let mut suffixes = vec![cost];
-    for range in &base.wire_rounds {
+    // A delta depends on the full Briefing in the baseline. Only the
+    // ordinary fitter can replace that delta with its verified full form.
+    for range in base.wire_rounds.iter().take_while(|_| !preserve_base) {
         for message in &messages[range.clone()] {
             let mut removed = Cost::json(message);
             removed.history(message);
@@ -179,7 +196,20 @@ pub(super) fn fit(
             }
             _ => continue,
         };
-        let caption = label(&format!("[{name}{}]", item.index));
+        let caption = match &visible {
+            Some(slots) => {
+                let Some((seq, number)) = slots.get(&item.index) else {
+                    continue;
+                };
+                let text = format!("[seq={seq} {name}{number}]");
+                let caption = label(&text);
+                if caption["text"] != text {
+                    continue;
+                }
+                caption
+            }
+            None => label(&format!("[{name}{}]", item.index)),
+        };
         next.append(&caption);
         next.append(&media_part(item.kind, ""));
         next.bytes += item.uri.len();
@@ -198,8 +228,23 @@ pub(super) fn fit(
     } else {
         suffixes.iter().position(|s| fits(s, added))?
     };
-    if batch.is_none_or(|batch| selected.len() < batch.total) {
-        let detail = batch.map(|b| label(&omitted(b, &selected)));
+    if batch.is_none_or(|b| selected.len() < visible.as_ref().map_or(b.total, |slots| slots.len()))
+    {
+        let detail = if let Some(slots) = &visible {
+            let kept: std::collections::BTreeSet<_> =
+                selected.iter().map(|&i| items[i].index).collect();
+            let missing = slots
+                .iter()
+                .filter(|(i, _)| !kept.contains(i))
+                .map(|(_, (seq, number))| format!("seq={seq} 附件{number}"))
+                .collect::<Vec<_>>();
+            Some(label(&format!(
+                "（{}重复、不可用或超出请求限制）",
+                missing.join("、")
+            )))
+        } else {
+            batch.map(|b| label(&omitted(b, &selected)))
+        };
         for candidate in detail
             .into_iter()
             .chain([label("（部分图片或视频不可用）")])

@@ -20,7 +20,7 @@ pub(crate) use conversation::{
     canonical_conversation, conversation_admitted, conversation_value, conversation_value_checked,
     conversation_value_checked_now, conversation_view, edit_conversation, learning_allowed, learning_allowed_now, temporary, learning_scope_within, CONVERSATION_ERROR,
 };
-pub(crate) use conversation::{LearningScope, visual_input, VisualPolicy, VisualPermission};
+pub(crate) use conversation::{LearningScope, visual_input, visual_input_for, VisualPolicy, VisualPermission};
 
 use super::{
     find, find_conversation, registry, Setting, ADMINISTRATOR_PASSWORD,
